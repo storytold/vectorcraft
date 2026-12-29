@@ -660,6 +660,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         // Every copy is made first, and all of them go in with one insertion.
         let on_area_before = super::object::on_drawing_area(d, &roots);
         let originals: Vec<(NodeId, Node)> = roots.iter().filter_map(|id| d.node(*id).map(|n| (*id, n.clone()))).collect();
+        let placements = d.corner_placements(roots.iter().copied());
         let mut lists: Vec<(NodeId, Vec<Node>)> = originals.iter().map(|(id, _)| (*id, Vec::with_capacity(cells.len()))).collect();
         let mut copied: Vec<NodeId> = vec![];
         let mut copied_on_area: Vec<NodeId> = vec![];
@@ -670,6 +671,9 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             let m = place(c);
             for ((orig_id, original), (_, list)) in originals.iter().zip(lists.iter_mut()) {
                 let mut n = d.reid(original);
+                if let Some(placement) = placements.get(orig_id) {
+                    n.start_corner_axes(*placement, Some((m, sc.repeater_extent)));
+                }
                 n.transform(m, sc);
                 super::object::keep_pixel_aligned(&mut n, sc);
                 if on_area_before.contains(orig_id) {

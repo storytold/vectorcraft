@@ -1751,6 +1751,7 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     let spread = affects_density && !shift;
     // No undo step when no instance changes (none under the brush, or Average with each at the mean).
     let count = crate::cmd::colorcmds::edit_if_changed(s, label, |orig, d| {
+        let placements = orig.corner_placements(candidates.iter().copied().filter(|_| tool == "spin"));
         let mut touched = std::collections::BTreeSet::new();
         // The instances whose top fill this stroke took off: Alt leaves the fills under it alone.
         let mut taken_off = std::collections::BTreeSet::new();
@@ -1864,7 +1865,11 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                             (None, _) => 0.05 * w,
                         };
                         let turn = about(Affine::rotate(if alt && avg.is_none() { -a } else { a }));
-                        n.transform(turn, vectorcraft_doc::Scaling::default().for_edit());
+                        let sc = vectorcraft_doc::Scaling::default().for_edit();
+                        if let Some(placement) = placements.get(id) {
+                            n.start_corner_axes(*placement, Some((turn, sc.repeater_extent)));
+                        }
+                        n.transform(turn, sc);
                     }
                     "stain" | "style" => {
                         // The Styler's paint is the chosen style's fill; Average, which may have

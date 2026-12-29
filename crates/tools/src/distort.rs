@@ -19,8 +19,8 @@ mod width;
 
 use std::sync::Arc;
 
-use craft_geom::{Homography, Point, Rect};
-use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, Scaling, SymbolBoxes};
+use craft_geom::{Affine, Homography, Point, Rect};
+use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, RepeaterExtent, Scaling, SymbolBoxes};
 
 use crate::Tool;
 
@@ -46,6 +46,7 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
 /// editable points (text, images, symbols, meshes, live objects) get the approximation at their
 /// centre. Live shapes become plain paths.
 pub fn warp_node_with(n: &mut Node, f: &dyn Fn(Point) -> Point) {
+    n.start_corner_axes(Affine::IDENTITY, None);
     warp_node(n, f, None, None);
 }
 
@@ -63,8 +64,16 @@ pub fn project_node_with(n: &mut Node, h: &Homography, symbols: Option<&SymbolBo
     if !projects_finitely(n, h) {
         return false;
     }
+    n.start_corner_axes(Affine::IDENTITY, affine_of(h).map(|a| (a, RepeaterExtent::Whole)));
     warp_node(n, &|p| h.apply(p).unwrap_or(p), Some(h), symbols);
     true
+}
+
+/// The affine map that `h` is, or `None` when it converges.
+pub fn affine_of(h: &Homography) -> Option<Affine> {
+    let [[a, c, e], [b, d, f], [g, i, w]] = h.0;
+    let is_affine = g == 0.0 && i == 0.0;
+    is_affine.then(|| Affine::new([a / w, b / w, c / w, d / w, e / w, f / w])).filter(Affine::is_finite)
 }
 
 /// Whether every type and symbol instance that [`project_node`] reaches in `n` keeps a projection

@@ -18,6 +18,7 @@ use crate::{
     SymbolBoxes,
 };
 
+mod corner_axes;
 mod drawn;
 pub use drawn::{HeldKeys, drawn_as_stored, drawn_document, drawn_object, drawn_transforms, outermost, placed_within};
 use drawn::{lineage, places_keys};

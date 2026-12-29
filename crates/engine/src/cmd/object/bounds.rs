@@ -604,6 +604,7 @@ fn snapped_art(
     };
     let at = || ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice);
     if xf != Affine::IDENTITY || copy {
+        Arc::make_mut(&mut after).start_corner_axes(ids.iter().copied(), Some((xf, sc.repeater_extent)));
         transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false));
         if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
@@ -787,6 +788,9 @@ fn fitted_size(
     } else {
         HashMap::new()
     };
+    // Older envelopes in keys measured where they are stored, which the edit turns from where they are
+    // drawn. With `drawn` the roots are measured where they are drawn.
+    let corner_placements = d.corner_placements(ids.iter().copied().filter(|_| !is_drawn(p)));
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
@@ -877,6 +881,7 @@ fn fitted_size(
         {
             let mut n = st.doc.node(root.id)?.clone();
             let stored = crate::cmd::oncanvas::stored_transform_in(placement, xf);
+            n.start_corner_axes(placement, Some((stored, sc.repeater_extent)));
             n.transform(stored, Scaling { pattern_frame: sc.patterns.then_some(placement), ..sc });
             rebuild_extent_outlines(&mut n, extent);
             return Some((n, placement));
@@ -885,6 +890,9 @@ fn fitted_size(
         if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns.then_some(xf))) {
             if origin.is_some() && resize_areas && area_text(root).is_some() {
                 return None;
+            }
+            if let Some(&placement) = corner_placements.get(&root.id) {
+                n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
             }
             n.transform(xf, sc);
         }

@@ -686,7 +686,8 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         let bent_tops: BTreeSet<NodeId> = bends.iter().map(|&(id, _, _, _)| compound_or_self(doc, id)).collect();
         let bent_on_area = super::object::on_drawing_area(doc, &bent_tops.into_iter().collect::<Vec<_>>());
         for (by, part) in &moves {
-            let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
+            let motion =
+                SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames, corners: &HashMap::new() };
             transform_selected_in_frame(doc, part, live, &plain, motion, sc, interpolate)?;
         }
         for &(id, si, seg, by) in &bends {
@@ -888,9 +889,11 @@ pub(crate) fn transform_anchors(
     let extent_check = super::object::RepeaterExtentCheck::default();
     let edit = |doc: &mut Document, live: &mut Selection| {
         let before_extent = (sc.repeater_extent != RepeaterExtent::Whole).then(|| Document::clone(doc));
+        // Moving one key can change where its blend draws keys in later groups.
+        let corners = if xf.with_translation(Vec2::ZERO) == Affine::IDENTITY { HashMap::new() } else { doc.corner_placements(whole.iter().copied()) };
         let mut snapped = false;
         for (by, part) in &parts {
-            let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames };
+            let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames, corners: &corners };
             snapped |= transform_selected_in_frame(doc, part, live, &BTreeSet::new(), motion, sc, interpolate)?;
         }
         if let Some(before) = before_extent {
@@ -922,7 +925,8 @@ pub(super) fn transform_selected(
     sc: Scaling,
     interpolate: bool,
 ) -> Result<bool> {
-    let motion = SelectionTransform { stored: xf, canvas: xf, frames: &HashMap::new() };
+    let corners = doc.corner_placements(sel.whole());
+    let motion = SelectionTransform { stored: xf, canvas: xf, frames: &HashMap::new(), corners: &corners };
     transform_selected_in_frame(doc, sel, live_sel, plain, motion, sc, interpolate)
 }
 
@@ -934,7 +938,7 @@ pub(super) fn move_drawn(doc: &mut Document, live_sel: &mut Selection, d: Vec2, 
     let parts = by_offset(doc, &sel, d, |doc, id| stored_offset(doc, id, d));
     let frames: HashMap<_, _> = drawn_transforms(doc, sel.whole()).into_iter().collect();
     for (by, part) in &parts {
-        let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
+        let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames, corners: &HashMap::new() };
         transform_selected_in_frame(doc, part, live_sel, &BTreeSet::new(), motion, Scaling::default(), interpolate)?;
     }
     Ok(())
@@ -944,6 +948,7 @@ struct SelectionTransform<'a> {
     stored: Affine,
     canvas: Affine,
     frames: &'a HashMap<NodeId, Affine>,
+    corners: &'a HashMap<NodeId, Affine>,
 }
 
 fn transform_selected_in_frame(
@@ -997,6 +1002,9 @@ fn transform_selected_in_frame(
             None => {
                 let frame = motion.frames.get(id).copied().unwrap_or(Affine::IDENTITY);
                 if let Some(n) = doc.node_mut(*id) {
+                    if let Some(placement) = motion.corners.get(id) {
+                        n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
+                    }
                     snapped |= super::object::transform_node_in_frame(n, xf, motion.canvas, frame, sc, true);
                 }
                 snapped |= super::object::keep_compound_aligned_drawn(doc, *id, sc, frame);

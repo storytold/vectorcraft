@@ -1181,14 +1181,21 @@ pub(super) fn contents_edited(cmd: &str) -> EngineError {
     bad(cmd, "the envelope's contents are being edited: finish Edit Contents first")
 }
 
-/// The outline of top object envelope `n`, to edit; refused while its contents are edited.
-fn outline_mut<'a>(n: &'a mut Node, cmd: &str) -> Result<Outline<'a>> {
+/// The axes along the page where blends draw envelope `id` of `d`, in which the corners of a top object
+/// without axes of its own are found. `None` for the page's.
+fn drawn_axes(d: &Document, id: NodeId) -> Option<Affine> {
+    live::CornerAxes::along_page(d.corner_placement(id)).frame()
+}
+
+/// The outline of top object envelope `n`, to edit; refused while its contents are edited. `drawn` are
+/// its [`drawn_axes`].
+fn outline_mut<'a>(n: &'a mut Node, drawn: Option<Affine>, cmd: &str) -> Result<Outline<'a>> {
     let NodeKind::Envelope { kind, editing, .. } = &mut n.kind else { return Err(bad(cmd, "not a top object envelope")) };
     let EnvelopeKind::TopObject { path, corners, axes } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
     if *editing {
         return Err(contents_edited(cmd));
     }
-    Ok((path, corners, axes.and_then(live::CornerAxes::frame)))
+    Ok((path, corners, axes.map_or(drawn, live::CornerAxes::frame)))
 }
 
 /// An edit of one anchor of a top object's outline, given its envelope's id.
@@ -1196,10 +1203,10 @@ type AnchorEdit<'a> = &'a dyn Fn(NodeId, &mut Anchor) -> Result<()>;
 
 /// Run `f` on anchors `points` of top object envelope `n`'s outline
 /// ([`live::outline_anchor`] numbers; one past the last fails it, and so does a point it puts
-/// outside the coordinate range).
-fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit) -> Result<()> {
+/// outside the coordinate range). `drawn` are its [`drawn_axes`].
+fn edit_anchors(n: &mut Node, drawn: Option<Affine>, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit) -> Result<()> {
     let id = n.id;
-    let (path, corners, frame) = outline_mut(n, cmd)?;
+    let (path, corners, frame) = outline_mut(n, drawn, cmd)?;
     let far = far_outline_points(path);
     live::reshape_outline(path, corners, frame, |path| {
         let pairs = live::outline_anchor_pairs(path, points);
@@ -1219,7 +1226,8 @@ fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &
     if !d.is_editable(id) {
         return Err(bad(cmd, "the object is hidden or locked"));
     }
-    let (path, corners, frame) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, cmd)?;
+    let drawn = drawn_axes(d, id);
+    let (path, corners, frame) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, drawn, cmd)?;
     if points.last().is_some_and(|i| *i >= path.anchor_count()) {
         return Err(bad(cmd, "index out of range"));
     }
@@ -1274,8 +1282,9 @@ pub(super) fn place_outline_point(
     cmd: &str,
 ) -> Result<()> {
     let independent = switch_or(p, "independent", false, cmd)?;
+    let drawn = drawn_axes(&s.doc()?.doc, id);
     let place = |n: &mut Node| {
-        let (path, corners, frame) = outline_mut(n, cmd)?;
+        let (path, corners, frame) = outline_mut(n, drawn, cmd)?;
         let far = far_outline_points(path);
         live::reshape_outline(path, corners, frame, |path| {
             let past = || bad(cmd, "index out of range");
@@ -1371,7 +1380,7 @@ pub(in crate::cmd) fn listed_points(s: &mut Session, p: &Value, cmd: &str) -> Re
                 return Err(bad(cmd, format!("meshPoints: object {id} is locked, hidden or outside the isolated object")));
             }
             if is_top_object(n) {
-                edit_anchors(&mut n.clone(), points, cmd, &|_, _| Ok(()))?;
+                edit_anchors(&mut n.clone(), None, points, cmd, &|_, _| Ok(()))?;
                 continue;
             }
             let grid = grid_to_edit(&st.doc, *id, cmd, true)?;
@@ -1408,11 +1417,13 @@ fn edit_points(
     anchors: Option<AnchorEdit>,
     mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
 ) -> Result<()> {
-    for (id, points) in items {
+    // Taken before the first edit, which can turn the other keys of its blend.
+    let drawn: Vec<Option<Affine>> = items.iter().map(|(id, _)| drawn_axes(d, *id)).collect();
+    for ((id, points), drawn) in items.iter().zip(drawn) {
         if let Some(anchors) = anchors
             && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
         {
-            edit_anchors(n, points, cmd, anchors)?;
+            edit_anchors(n, drawn, points, cmd, anchors)?;
             continue;
         }
         edit_grid(d, *id, cmd, anchors.is_some(), |m| {
@@ -1449,7 +1460,7 @@ fn with_points(
                 return Err(bad(cmd, "the object is hidden or locked"));
             }
             let mut edited = n.clone();
-            edit_anchors(&mut edited, points, cmd, anchors)?;
+            edit_anchors(&mut edited, drawn_axes(doc, *id), points, cmd, anchors)?;
             changes |= edited.kind != n.kind;
             continue;
         }

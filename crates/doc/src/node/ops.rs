@@ -1061,7 +1061,12 @@ impl Node {
     /// `scaling` says what else scales by the transform's mean scale (a bool: stroke weights
     /// only, see [`Scaling`]).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<Scaling>) {
-        self.transform_scaled(a, &scaling.into(), &mut PlacedSources::default());
+        let sc = scaling.into();
+        if sc.start_corner_axes {
+            // Keys that the blends in this node draw turned.
+            self.start_corner_axes(Affine::IDENTITY, Some((a, sc.repeater_extent)));
+        }
+        self.transform_scaled(a, &sc, &mut PlacedSources::default());
     }
 
     /// Keep the Global Edit grid frame with an affine geometry change.
@@ -1281,6 +1286,11 @@ impl Node {
                     Arc::make_mut(c).transform_scaled(a, sc, placed);
                 }
                 **frame = crate::live::envelope_frame(a * **frame);
+                // A move or a stretch along the page leaves the content as upright as it was: axes would only
+                // turn it in the turned copies of a Repeat around the envelope.
+                if sc.start_corner_axes && crate::live::envelope_frame(a) != Affine::IDENTITY {
+                    kind.start_axes(Affine::IDENTITY);
+                }
                 match &mut **kind {
                     EnvelopeKind::Mesh { points, handles, .. } => {
                         for p in points.iter_mut() {
@@ -1293,18 +1303,7 @@ impl Node {
                             *h = (lin * h.to_point()).to_vec2();
                         }
                     }
-                    EnvelopeKind::TopObject { path, corners, axes } => {
-                        // A move or a stretch along the page leaves the content as upright as it was: axes would
-                        // only turn it in the turned copies of a Repeat around the envelope.
-                        let turns = crate::live::envelope_frame(a) != Affine::IDENTITY;
-                        if sc.start_corner_axes && turns && axes.is_none() {
-                            // Stored corners stay. The axes keep how each side shares out the content through a
-                            // shear, and find the corners again when an edit removes one of their anchors.
-                            if corners.is_none() {
-                                *corners = crate::live::Coons::top_object_corners(path, None, None);
-                            }
-                            *axes = Some(crate::live::CornerAxes::PAGE);
-                        }
+                    EnvelopeKind::TopObject { path, axes, .. } => {
                         *axes = axes.map(|x| x.turned(a));
                         path.transform(a);
                     }
