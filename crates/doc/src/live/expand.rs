@@ -2138,6 +2138,8 @@ pub fn within_placement_room<T>(room: usize, build: impl FnOnce() -> T) -> Optio
         Some(outer) if outer.refused || outer.anchors || outer.work || outer.left <= room => return Some(build()),
         _ => PlacementWork { left: room, refused: false, anchors: false, work: false },
     };
+    // Copies that a limit inside the one around this has refused do not end this work.
+    COPY_WORK_LEFT.set(COPY_WORK_LEFT.get().map(|work| CopyWork { refused: false, ..work }));
     let budget = PlacementBudget::replace(Some(limit));
     let made = build();
     let (spent, refused) = (room.saturating_sub(PlacementBudget::left()), PlacementBudget::refused());
@@ -3617,6 +3619,13 @@ mod placement_tests {
                 assert!(!reserve_copy_work(10 * COPY_WORK + 1));
             });
             assert!(room.is_none());
+            ((), 0)
+        });
+        assert!(whole.is_some());
+        // An inner limit refuses a copy on its own, and a room that makes no copies comes after it.
+        let whole = with_placement_work_limiting_copies(&mut left, || {
+            assert!(with_placement_work(&mut 5, || (fits_copied_path(11), 0)).is_none());
+            assert!(within_placement_room(5, || reserve_placement_work(|| 1)).is_some());
             ((), 0)
         });
         assert!(whole.is_some());
