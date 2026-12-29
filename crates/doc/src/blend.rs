@@ -66,7 +66,7 @@ use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_color::{
     Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve,
-    Paint,
+    Paint, gradient::TintSource,
 };
 
 use crate::ShapeMode;
@@ -127,21 +127,35 @@ fn solid_gradient(c: Color, swatch: Option<&str>, tint: f32, like: &Gradient) ->
         s.swatch = swatch.map(str::to_string);
         s.tint = tint;
         s.plates = None;
+        s.tints = None;
     }
     g
 }
 
-/// The swatch, tint and process plates `g` paints at `t`: a stop's own link, or the shared swatch
-/// of the two stops around `t` at the tint and plates between theirs (unlinked when they differ),
-/// as [`Gradient::sample_with`] walks.
-fn link_at(g: &Gradient, t: f32) -> (Option<String>, f32, Option<[f32; 4]>) {
-    link_in(&g.stops, g.painted_midpoints(), t)
+/// What a gradient's stop is linked to: its swatch, tint, process plates and tint source
+/// ([`GradientStop::tints`]).
+type Link = (Option<String>, f32, Option<[f32; 4]>, Option<TintSource>);
+
+/// The stop at `offset` of `color` and `opacity` with a link. A tint with a source shows the color
+/// that gives it.
+fn linked_stop(offset: f32, color: Color, opacity: f32, (swatch, tint, plates, tints): Link) -> GradientStop {
+    let color = tints.map_or(color, |source| source.shown);
+    GradientStop { opacity, swatch, tint, plates, tints, ..GradientStop::new(offset, color) }
 }
 
-/// [`link_at`] of a gradient's `stops`, with their midpoints on `curve`.
-fn link_in(stops: &[GradientStop], curve: MidpointCurve, t: f32) -> (Option<String>, f32, Option<[f32; 4]>) {
-    let link = |s: &GradientStop| (s.swatch.clone(), s.tint, s.plates);
-    let Some(first) = stops.first() else { return (None, 1.0, None) };
+/// The link `g` paints with at `t`: a stop's own, or the shared swatch of the two stops around `t` at
+/// the tint and plates between theirs (unlinked when they differ), as [`Gradient::sample_with`] walks.
+/// Between a stop with a tint source and paper white, it is the ink's too.
+fn link_at(g: &Gradient, t: f32) -> Link {
+    link_in(&g.stops, g.painted_midpoints(), g.method.is_classic(), t)
+}
+
+/// [`link_at`] of a gradient's `stops`, with their midpoints on `curve`. Only a `classic` gradient mixes
+/// the tints of an ink from its source: the other methods give the colors in between.
+fn link_in(stops: &[GradientStop], curve: MidpointCurve, classic: bool, t: f32) -> Link {
+    let link = |s: &GradientStop| (s.swatch.clone(), s.tint, s.plates, s.tints.filter(|_| s.tint_source().is_some()));
+    let source = |a: &GradientStop, b: &GradientStop, tint: f32| if classic { a.source_between(b, tint) } else { None };
+    let Some(first) = stops.first() else { return (None, 1.0, None, None) };
     if t <= first.offset {
         return link(first);
     }
@@ -152,12 +166,20 @@ fn link_in(stops: &[GradientStop], curve: MidpointCurve, t: f32) -> (Option<Stri
             return match (&a.swatch, &b.swatch) {
                 _ if v <= 0.0 => link(a),
                 _ if v >= 1.0 => link(b),
-                (Some(x), Some(y)) if x == y => (Some(x.clone()), lerp_f32(a.tint, b.tint, v), lerp_plates(a.plates, b.plates, v)),
-                _ => (None, 1.0, None),
+                (Some(x), Some(y)) if x == y => {
+                    let tint = lerp_f32(a.tint, b.tint, v);
+                    (Some(x.clone()), tint, lerp_plates(a.plates, b.plates, v), source(a, b, tint))
+                }
+                (Some(x), None) | (None, Some(x)) => {
+                    let tint_of = |s: &GradientStop| if s.swatch.is_some() { s.tint } else { 0.0 };
+                    let tint = lerp_f32(tint_of(a), tint_of(b), v);
+                    source(a, b, tint).map_or((None, 1.0, None, None), |source| (Some(x.clone()), tint, None, Some(source)))
+                }
+                _ => (None, 1.0, None, None),
             };
         }
     }
-    stops.last().map_or((None, 1.0, None), link)
+    stops.last().map_or((None, 1.0, None, None), link)
 }
 
 /// How close two places a gradient changes are for [`common_stops`] to give them one stop (two
@@ -189,13 +211,10 @@ fn resample_stops(g: &Gradient, offsets: &[f32]) -> Gradient {
             let stepped =
                 if after { g.stops.windows(2).rfind(|w| w[0].offset == w[1].offset && (w[0].offset - o).abs() < STEP).map(|w| &w[1]) } else { None };
             match stepped {
-                Some(s) => {
-                    GradientStop { opacity: s.opacity, swatch: s.swatch.clone(), tint: s.tint, plates: s.plates, ..GradientStop::new(o, s.color) }
-                }
+                Some(s) => GradientStop { offset: o, midpoint: 0.5, ..s.clone() },
                 None => {
                     let (color, opacity) = sample_exactly(g, o);
-                    let (swatch, tint, plates) = link_at(g, o);
-                    GradientStop { opacity, swatch, tint, plates, ..GradientStop::new(o, color) }
+                    linked_stop(o, color, opacity, link_at(g, o))
                 }
             }
         })
@@ -440,17 +459,17 @@ fn lerp_placed_gradient(a: &GradientPaint, b: &GradientPaint, t: f32, place: f64
         .map(|(sa, sb)| {
             // Stops on two tints of one swatch stay linked to it, as solids do (#3234), and keep
             // the process plates printed with it.
-            let (swatch, tint, plates) = match (&sa.swatch, &sb.swatch) {
-                (Some(x), Some(y)) if x == y => (Some(x.clone()), lerp_f32(sa.tint, sb.tint, t), lerp_plates(sa.plates, sb.plates, t)),
-                _ => (None, 1.0, None),
+            let link = match (&sa.swatch, &sb.swatch) {
+                (Some(x), Some(y)) if x == y => {
+                    let tint = lerp_f32(sa.tint, sb.tint, t);
+                    (Some(x.clone()), tint, lerp_plates(sa.plates, sb.plates, t), sa.source_between(sb, tint))
+                }
+                _ => (None, 1.0, None, None),
             };
+            let (offset, opacity) = (lerp_f32(sa.offset, sb.offset, t), lerp_f32(sa.opacity, sb.opacity, t));
             GradientStop {
-                opacity: lerp_f32(sa.opacity, sb.opacity, t),
                 midpoint: lerp_f32(sa.midpoint, sb.midpoint, t),
-                swatch,
-                tint,
-                plates,
-                ..GradientStop::new(lerp_f32(sa.offset, sb.offset, t), lerp_color(&sa.color, &sb.color, t))
+                ..linked_stop(offset, lerp_color(&sa.color, &sb.color, t), opacity, link)
             }
         })
         .collect();
@@ -2673,6 +2692,7 @@ fn gradient_from(g: &Gradient, s: f32) -> Gradient {
     // come from its own stops unrolled as a Classic gradient's, which keep them.
     let hue_reflect = g.is_spread() && g.spread == GradientSpread::Reflect && g.method.is_hue();
     let classic = hue_reflect.then(|| Gradient { method: GradientMethod::Classic, ..g.clone() });
+    let mixes_tints = g.method.is_classic();
     let g = g.unrolled();
     let links = classic.as_ref().map_or_else(|| g.clone(), |c| c.unrolled());
     let (mut own, curve) = (links.stops.clone(), links.painted_midpoints());
@@ -2698,14 +2718,18 @@ fn gradient_from(g: &Gradient, s: f32) -> Gradient {
             {
                 hit = near.filter(|&i| own.get(i).is_some_and(|o| o.offset == at) && same(i)).last().or(hit);
             }
-            let (swatch, tint, plates) = match hit.and_then(|i| own.get(i).map(|o| (i, o))) {
+            let link = match hit.and_then(|i| own.get(i).map(|o| (i, o))) {
                 Some((i, o)) => {
                     j = i + 1;
-                    (o.swatch.clone(), o.tint, o.plates)
+                    (o.swatch.clone(), o.tint, o.plates, o.tints.filter(|_| o.tint_source().is_some()))
                 }
-                None => link_in(own.get(j.saturating_sub(1)..(j + 1).min(own.len())).unwrap_or_default(), curve, p),
+                None => {
+                    // Stops closer than `STEP` before `p` aren't passed yet: up to the first one that isn't before it.
+                    let end = (j..own.len()).find(|&i| own.get(i).is_some_and(|o| o.offset >= p)).map_or(own.len(), |i| i + 1);
+                    link_in(own.get(j.saturating_sub(1)..end).unwrap_or_default(), curve, mixes_tints, p)
+                }
             };
-            stops.push(GradientStop { offset: at + (to - from) * st.offset, swatch, tint, plates, ..st });
+            stops.push(linked_stop(at + (to - from) * st.offset, st.color, st.opacity, link));
         }
     }
     Gradient { stops, method: GradientMethod::Classic, spread: GradientSpread::Pad, repeats: 1, ..g.into_owned() }
@@ -8320,15 +8344,24 @@ fn color_steps(d: f64, ba: Rect, bb: Rect, scale: f64) -> usize {
 /// The length Specified Distance divides into steps between keys `i` and `i + 1`, `a` and `b`: the
 /// arc length between them along a spine the blend stores, and otherwise the distance between their
 /// corresponding edges ([`edges_apart`]), which is also taken where a stored spine has no length
-/// between them. With `turned`, the most it can be once the blend is turned by any angle.
-fn spaced_length(a: &Node, b: &Node, i: usize, spec: &BlendSpec, rail: Option<&Rail>, turned: bool) -> f64 {
-    let edges = if turned { edges_apart_turned } else { edges_apart };
-    spacing_spine_length(i, spec, rail).unwrap_or_else(|| edges(a, b))
+/// between them. With `placed`, the scale the blend is placed at, it is the most the length can be once the
+/// blend is turned by any angle and scaled by `placed` or less; it is not scaled.
+fn spaced_length(a: &Node, b: &Node, i: usize, spec: &BlendSpec, rail: Option<&Rail>, placed: Option<f64>) -> f64 {
+    let along = length_along(i, spec, rail);
+    match placed {
+        Some(scale) => along.unwrap_or(0.0).max(edges_apart_turned(a, b) * edges_share(along, scale)),
+        None => along.filter(|l| *l > NO_SPAN).unwrap_or_else(|| edges_apart(a, b)),
+    }
 }
 
-/// The stored spine length used for spacing, if the span has length.
-fn spacing_spine_length(i: usize, spec: &BlendSpec, rail: Option<&Rail>) -> Option<f64> {
-    length_along(i, spec, rail).filter(|l| *l > 1e-9)
+/// The longest arc length between two keys along a stored spine, in points, that counts as none.
+const NO_SPAN: f64 = 1e-9;
+
+/// How much of the distance between the edges of two keys, `along` apart on a stored spine, can space a blend
+/// scaled by `scale` or less: all of it where the spine has no length at `scale`, and otherwise the part that
+/// is left at the largest scale at which it has none.
+fn edges_share(along: Option<f64>, scale: f64) -> f64 {
+    along.map(|l| l * scale).filter(|l| *l > NO_SPAN).map_or(1.0, |l| NO_SPAN / l)
 }
 
 /// The arc length between keys `i` and `i + 1` along the spine the blend stores, 0 when that has no
@@ -9468,7 +9501,7 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, pl
                 }
                 _ => {
                     let by_length = matches!(spec.spacing, BlendSpacing::Distance(_));
-                    let len = if by_length { spaced_length(a, b, i, spec, rail, placed.is_some()) } else { 0.0 };
+                    let len = if by_length { spaced_length(a, b, i, spec, rail, placed) } else { 0.0 };
                     blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings, scale)
                 }
             },
@@ -9970,26 +10003,33 @@ pub fn blend_steps(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
 }
 
 /// [`blend_steps`] of the blend scaled by `scale`, a positive number, with as many steps of a
-/// Specified Distance as it can make at any rotation. The scale changes the lengths used for spacing
-/// without resizing the keys. Where the blend or one in its keys has steps that turning changes, the
+/// Specified Distance as it can make at any rotation and at that scale or a smaller one, where a stored
+/// spine can be left without length. The scale changes the lengths used for spacing without resizing the
+/// keys. Where the blend or one in its keys has steps that turning or a smaller scale changes so, the
 /// counts are not lowered to [`MAX_BLEND_STEPS`] in all: a pair estimated too high would lower the
 /// others below what they make.
 pub fn blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64) -> Vec<usize> {
     let rail = Rail::new(keys, spec);
-    if turning_changes_steps(keys, spec, rail.as_ref()) {
+    if placing_changes_steps(keys, spec, rail.as_ref(), scale) {
         return requested_steps(keys, spec, rail.as_ref(), Some(scale));
     }
     StepCount { placed: Some(scale), ..StepCount::default() }.blend(keys, spec, rail.as_ref(), |_, _| ()).0
 }
 
-/// Whether turning a blend can change how far apart the edges are that Specified Distance measures,
-/// in the blend itself or in one in its keys.
-fn turning_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) -> bool {
+/// Whether [`spaced_length`] can ask for more steps than a blend scaled by `scale` makes, in the blend
+/// itself or in one in its keys: where the distance between the edges of two keys counts, and turning
+/// changes it or it counts only at a smaller scale.
+fn placing_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, scale: f64) -> bool {
+    let turning_changes =
+        |a: &Node, b: &Node| compared_bounds(a, b).is_some_and(|(ba, bb)| moved_copy_residual(a, b, ba.center(), bb.center()) != Some(0.0));
     let changes = |keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>| {
         matches!(spec.spacing, BlendSpacing::Distance(_))
             && keys.iter().zip(keys.iter().skip(1)).enumerate().any(|(i, (a, b))| {
-                spacing_spine_length(i, spec, rail).is_none()
-                    && compared_bounds(a, b).is_some_and(|(ba, bb)| moved_copy_residual(a, b, ba.center(), bb.center()) != Some(0.0))
+                let Some(along) = length_along(i, spec, rail).filter(|l| edges_share(Some(*l), scale) < 1.0) else {
+                    return turning_changes(a, b);
+                };
+                let steps = |len: f64| blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings, scale);
+                steps(along) < steps(spaced_length(a, b, i, spec, rail, Some(scale)))
             })
     };
     changes(keys, spec, rail)
@@ -16643,6 +16683,49 @@ mod tests {
         assert!(m.gradient.stops.iter().all(|s| s.swatch.is_none()), "{:?}", m.gradient.stops);
     }
 
+    /// A step between two gradients in an ink whose tints are mixed from an RGB color goes through those
+    /// tints too, also where one of them has more stops than the other.
+    #[test]
+    fn blend_steps_mix_the_tints_of_an_rgb_ink_in_rgb() {
+        let (ink, rgb) = (Color::cmyk(0.85, 0.55, 0.0, 0.0), Color::rgb(0.08, 0.43, 0.82));
+        let stop = |offset: f32, tint: f32| {
+            let color = if tint < 1.0 { rgb.tinted(tint) } else { ink };
+            let mut s = GradientStop { swatch: Some("Quay Ink".into()), tint, ..GradientStop::new(offset, color) };
+            s.tints = Some(TintSource { shown: color, ink: rgb });
+            s
+        };
+        let white = GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        let two = gradient_paint(vec![stop(0.0, 1.0), white.clone()]);
+        let Paint::Gradient(m) = lerp_paint(&two, &gradient_paint(vec![stop(0.0, 0.6), white.clone()]), 0.5) else { panic!() };
+        let first = &m.gradient.stops[0];
+        assert!((first.tint - 0.8).abs() < 1e-6, "{first:?}");
+        assert_eq!((first.color, first.tint_source()), (rgb.tinted(first.tint), Some(rgb)));
+        let three = gradient_paint(vec![stop(0.0, 1.0), stop(0.5, 0.5), white]);
+        let Paint::Gradient(m) = lerp_paint(&two, &three, 0.25) else { panic!() };
+        let middle = m.gradient.stops.iter().find(|s| s.offset == 0.5).unwrap();
+        assert!((middle.tint - 0.5).abs() < 1e-6, "{middle:?}");
+        assert_eq!((middle.swatch.as_deref(), middle.color, middle.tint_source()), (Some("Quay Ink"), rgb.tinted(middle.tint), Some(rgb)));
+        assert_eq!(m.gradient.stops[0].color, ink, "the full ink stays in CMYK");
+        // Another method has colors of its own between two stops.
+        let Paint::Gradient(mut hue) = two else { panic!() };
+        hue.gradient.method = GradientMethod::HueClockwise;
+        let resampled = resample_stops(&hue.gradient, &[0.0, 0.5, 1.0]);
+        assert_eq!(resampled.stops[1].color, hue.gradient.sample_keep_model(0.5).0);
+        // Along a closed path that starts elsewhere, the stops where it is cut are tints of the ink too.
+        let ramp = Gradient { stops: vec![stop(0.0, 1.0), stop(1.0, 0.2)], ..Gradient::default() };
+        let turned = gradient_from(&ramp, 0.25);
+        assert!(turned.stops.iter().any(|s| (s.tint - 0.8).abs() < 1e-6), "{:?}", turned.stops);
+        for s in &turned.stops {
+            let want = if s.tint < 1.0 { rgb.tinted(s.tint) } else { ink };
+            assert_eq!((s.color, s.tint_source()), (want, Some(rgb)), "{:?}", turned.stops);
+        }
+        // A cut just past two stops that are almost at one place starts with the tint after them.
+        let close = Gradient { stops: vec![stop(0.0, 1.0), stop(0.5, 1.0), stop(0.50002, 0.2), stop(1.0, 0.8)], ..Gradient::default() };
+        let cut = gradient_from(&close, 0.50003);
+        let first = &cut.stops[0];
+        assert!((first.tint - 0.2).abs() < 1e-3 && first.color == rgb.tinted(first.tint), "{first:?}");
+    }
+
     #[test]
     fn resampled_gradient_stops_keep_the_swatch_link() {
         let spot = |offset: f32, tint: f32| {
@@ -16959,6 +17042,39 @@ mod tests {
         assert_eq!(blend_steps_at(&keys, &spec, 2.0), [19]);
     }
 
+    /// A stored spine that has no length left once the blend is scaled gives way to the distance between
+    /// the edges of the keys, as it does in a blend that was scaled. A larger scale, which the size of a copy
+    /// is rounded up to, counts no fewer steps.
+    #[test]
+    fn a_placed_blend_ignores_a_spine_that_its_scale_leaves_without_length() {
+        let [square, _] = square_and_diamond_keys();
+        let mut smaller = square.clone();
+        smaller.transform(Affine::scale(0.6), false);
+        let keys = [square, smaller];
+        // Both keys are centered on the spine, so its layout leaves it as short as it is.
+        let spined = |length: f64| BlendSpec {
+            spacing: BlendSpacing::Distance(0.5),
+            spine: Some(PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(length, 0.0)], false))),
+            ..Default::default()
+        };
+        let scaled = |scale: f64| {
+            let keys = keys.clone().map(|mut key| {
+                key.transform(Affine::scale(scale), false);
+                Arc::new(key)
+            });
+            blend_steps(&keys, &spined(2e-9 * scale))
+        };
+        // At full size the spine has a length, which is shorter than one step.
+        assert_eq!(scaled(1.0), [0]);
+        // The edges are 20 pt apart each way, and at most 100 pt when the squares turn.
+        assert_eq!([scaled(0.125), scaled(0.45)], [[6], [24]]);
+        let keys = keys.clone().map(Arc::new);
+        let placed = |scale: f64| blend_steps_at(&keys, &spined(2e-9), scale);
+        assert_eq!([placed(0.125), placed(0.45)], [[24], [89]]);
+        // The spine has no length up to half the size.
+        assert_eq!([placed(0.6), placed(1.0), placed(8.0)], [[99], [99], [99]]);
+    }
+
     #[test]
     fn different_clipping_member_visibility_changes_the_steps_when_turned() {
         let clip_key = |show_square: bool| {
@@ -16998,7 +17114,7 @@ mod tests {
         assert_eq!(blend_steps(&keys, &outer), [99]);
         let mut placed = StepCount { placed: Some(1.0), ..Default::default() };
         assert!(placed.blend(&keys, &outer, None, |_, _| ()).0[0] < 99);
-        assert!(turning_changes_steps(&keys, &outer, None));
+        assert!(placing_changes_steps(&keys, &outer, None, 1.0));
         assert_eq!(blend_steps_at(&keys, &outer, 1.0), [99]);
     }
 

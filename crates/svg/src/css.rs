@@ -653,7 +653,16 @@ pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet 
 /// artboard the rule is positioned from. Art for which it gives `None` has no picture: its rule is
 /// its visual bounds, a symbol instance's those of its symbol's art, and a warning says so.
 pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<(Rect, Rect)>) -> CssSheet {
-    let mut w = Rules { doc, opts, picture, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
+    let mut w = Rules {
+        doc,
+        opts,
+        picture,
+        sheet: CssSheet::default(),
+        seen: HashSet::new(),
+        names: HashSet::new(),
+        next_suffix: HashMap::new(),
+        in_mask: false,
+    };
     for n in ids.iter().filter_map(|id| doc.node(*id)) {
         w.object(n);
     }
@@ -671,6 +680,8 @@ struct Rules<'a> {
     names: HashSet<String>,
     /// The next suffix to try for each base class name, lower case.
     next_suffix: HashMap<String, usize>,
+    /// Whether the current object's art is on the opacity mask editing layer.
+    in_mask: bool,
 }
 
 /// The CSS of one object's art, and why it is approximate.
@@ -690,6 +701,13 @@ impl Art {
 impl Rules<'_> {
     fn len(&self, points: f64) -> String {
         self.opts.units.len(points)
+    }
+
+    /// Solid color `c` at `opacity` ([`color_css`]), as the canvas shows it
+    /// ([`vectorcraft_doc::inks::shown_solid`]).
+    fn solid(&self, c: &Color, opacity: f32) -> String {
+        let shown = if self.in_mask { *c } else { vectorcraft_doc::inks::shown_solid(self.doc, c) };
+        color_css(&shown, opacity)
     }
 
     fn warn(&mut self, w: &str) {
@@ -742,6 +760,7 @@ impl Rules<'_> {
             }
         };
         let class = self.class_name(&name);
+        self.in_mask = self.doc.mask_edit.is_some_and(|edit| self.doc.ancestry(n.id).is_some_and(|ids| ids.contains(&edit.layer)));
         let art = self.art(n);
         let rasterized = self.opts.rasterize && art.unsupported.is_some();
         let picture = if rasterized { (self.picture)(n) } else { None };
@@ -845,7 +864,7 @@ impl Rules<'_> {
         // The topmost of each, as the canvas shows it on top.
         if let Some(f) = fills.last() {
             match &f.paint {
-                Paint::Solid { color, .. } => art.props.push(("background-color", color_css(color, f.opacity))),
+                Paint::Solid { color, .. } => art.props.push(("background-color", self.solid(color, f.opacity))),
                 Paint::Gradient(g) => match self.gradient(g, bounds, f.opacity) {
                     Some(css) => art.props.push(("background-image", css)),
                     None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
@@ -875,7 +894,7 @@ impl Rules<'_> {
         };
         let width = self.len(s.width);
         match &s.paint {
-            Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", color_css(color, s.opacity)))),
+            Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", self.solid(color, s.opacity)))),
             Paint::Gradient(g) => match self.gradient(g, s.paint_bounds(bounds), s.opacity) {
                 Some(css) => {
                     // A border image takes the place of the border's style
@@ -902,7 +921,7 @@ impl Rules<'_> {
         // (https://www.w3.org/TR/css-images-3/#repeating-gradients). A conic one: its stops
         // repeated around the turn. CSS holds no swatches, so the stops need no links.
         let kind = g.gradient.kind;
-        let shown = crate::export::shown_gradient(self.doc, &g.gradient, false);
+        let shown = crate::export::shown_gradient(self.doc, &g.gradient, self.in_mask);
         let mixes = matches!(shown, std::borrow::Cow::Owned(_));
         let shown = shown.without_links();
         let cycle = if kind == GradientKind::Conic { None } else { shown.cycle() };
@@ -1039,13 +1058,15 @@ impl Rules<'_> {
         let len = |v: f64| self.len(v);
         art.props.extend(font_props(&st, &face, &len));
         match &st.fill {
-            Paint::Solid { color, .. } => art.props.push(("color", color.to_hex())),
+            Paint::Solid { color, .. } => art.props.push(("color", self.solid(color, 1.0))),
             Paint::None => art.props.push(("color", "transparent".into())),
             _ => art.unsupported("type painted with a gradient or a pattern"),
         }
         if st.has_stroke() {
             match &st.stroke {
-                Paint::Solid { color, .. } => art.props.push(("-webkit-text-stroke", format!("{} {}", self.len(st.stroke_width), color.to_hex()))),
+                Paint::Solid { color, .. } => {
+                    art.props.push(("-webkit-text-stroke", format!("{} {}", self.len(st.stroke_width), self.solid(color, 1.0))))
+                }
                 _ => art.unsupported("type painted with a gradient or a pattern"),
             }
         }
@@ -1095,16 +1116,16 @@ impl Rules<'_> {
                     continue;
                 }
                 RasterFx::DropShadow { opacity, dx, dy, blur, color, .. } => {
-                    (format!("{} {}", self.len(dx), self.len(dy)), blur, color_css(&color, opacity))
+                    (format!("{} {}", self.len(dx), self.len(dy)), blur, self.solid(&color, opacity))
                 }
                 RasterFx::OuterGlow { opacity, blur, color, .. } => {
                     if blurred && opacity > 0.0 {
                         art.unsupported("an outer glow on blurred art");
                     }
-                    ("0 0".into(), blur, color_css(&color, opacity))
+                    ("0 0".into(), blur, self.solid(&color, opacity))
                 }
                 RasterFx::InnerGlow { opacity, blur, color, center: false, .. } if !text && !follows_paint => {
-                    shadows.push(format!("inset 0 0 {} {}", self.len(blur), color_css(&color, opacity)));
+                    shadows.push(format!("inset 0 0 {} {}", self.len(blur), self.solid(&color, opacity)));
                     continue;
                 }
                 RasterFx::GaussianBlur { radius, .. } => {
@@ -1355,6 +1376,7 @@ mod tests {
             seen: HashSet::new(),
             names: HashSet::new(),
             next_suffix: HashMap::new(),
+            in_mask: false,
         };
         assert_eq!(w.class_name("a-3"), "a-3");
         let names: Vec<String> = (0..4).map(|_| w.class_name("A")).collect();

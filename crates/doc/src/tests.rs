@@ -1341,7 +1341,7 @@ fn template_layers_in_live_objects_are_emptied() {
                 "blend" => NodeKind::Blend { children, spec: Box::default() },
                 "envelope" => NodeKind::Envelope {
                     content: children,
-                    kind: Box::new(EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), corners: None }),
+                    kind: Box::new(EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), corners: None, axes: None }),
                     fidelity: 50.0,
                     editing: false,
                     options: live::EnvelopeOptions::default(),
@@ -2196,20 +2196,70 @@ fn drawing_area_union_angled_and_infinite_canvas() {
     assert!(wide_pair.is_large_canvas());
     assert!(wide_pair.artboards.iter().all(|a| wide_pair.artboard_fits_drawing_area(a.rect)));
 
-    // Angled canvas guide span projects the drawing area corners along the guide direction.
+    // An angled canvas guide ends on the edges of the drawing area.
     let angled = Guide { angle: 45.0, ..Guide::new(false, 0.0) };
     let (a, b) = doc.guide_effective_span(&angled).expect("angled canvas guide has finite span");
     let (p0, p1) = doc.guide_line(&angled).expect("angled canvas guide has finite line");
     assert!(p0.distance(p1) > DRAWING_AREA_SIDE);
     assert!((angled.along(p0) - a).abs() < 1e-6 && (angled.along(p1) - b).abs() < 1e-6);
+    let ends_on_edge = |p: Point, r: Rect| {
+        let gaps = [p.x - r.x0, r.x1 - p.x, p.y - r.y0, r.y1 - p.y];
+        gaps.iter().all(|gap| *gap > -1e-6) && gaps.iter().any(|gap| gap.abs() < 1e-6)
+    };
+    let da = doc.drawing_area();
+    assert!(ends_on_edge(p0, da) && ends_on_edge(p1, da), "{p0:?} {p1:?} in {da:?}");
+    // One that misses the drawing area still has a span, as a vertical guide outside it has.
+    let missing = Guide { pos: 2.0 * DRAWING_AREA_SIDE, ..angled.clone() };
+    assert_eq!(missing.within(da), None);
+    assert!(doc.guide_effective_span(&missing).is_some_and(|(a, b)| a < b && b.is_finite()));
+    // One through a single corner has the same span as one beside it, at angles that round differently.
+    for angle in [30.0, 37.0, 45.0, 61.3] {
+        let mut touching = Guide { angle, ..Guide::new(false, 0.0) };
+        for (x, y) in [(da.x0, da.y0), (da.x1, da.y0), (da.x0, da.y1), (da.x1, da.y1)] {
+            touching.pos = touching.normal().dot(Vec2::new(x, y));
+            let (a, b) = doc.guide_effective_span(&touching).unwrap();
+            assert!(b - a > DRAWING_AREA_SIDE, "{angle} at ({x}, {y}): {a} to {b}");
+        }
+    }
 
     // Infinite canvas skips drawing-area bounds and canvas-guide spans.
     let mut inf_doc = Document::new(800.0, 600.0);
     inf_doc.canvas = CanvasKind::Infinite;
+    // As a path, an angled canvas guide there ends on the edges of the artboards' bounds.
+    let crossing = Guide { pos: angled.normal().dot(Vec2::new(400.0, 300.0)), ..angled.clone() };
+    let (p0, p1) = inf_doc.guide_line(&crossing).unwrap();
+    let boards = inf_doc.artboards[0].rect;
+    assert!(ends_on_edge(p0, boards) && ends_on_edge(p1, boards), "{p0:?} {p1:?} in {boards:?}");
     assert!(!inf_doc.is_large_canvas());
     assert!(!inf_doc.falls_off_drawing_area(Rect::new(1_400_000.0, 0.0, 1_400_100.0, 100.0)));
     assert!(inf_doc.artboard_fits_drawing_area(Rect::new(1_400_000.0, 0.0, 1_400_500.0, 600.0)));
     assert_eq!(inf_doc.guide_effective_span(&v_guide), None);
+}
+
+/// A move changes both edges on either axis. The new artboard sizes determine the drawing area.
+#[test]
+fn artboards_that_would_move_off_the_drawing_area_are_found() {
+    let mut doc = Document::new(800.0, 600.0);
+    let da = doc.drawing_area();
+    let board = |x: f64, w: f64| Rect::new(x, 0.0, x + w, 600.0);
+    assert!(doc.moves_artboard_off_drawing_area(&[(0, board(da.x1 - 100.0, 800.0))]));
+    assert!(!doc.moves_artboard_off_drawing_area(&[(0, board(da.x1 - 800.0, 800.0))]));
+    assert!(!doc.moves_artboard_off_drawing_area(&[(0, board(0.0, da.x1 + 100.0))]), "a new width is no move");
+
+    // A second artboard outside the area may go anywhere.
+    doc.artboards.push(Artboard { rect: board(20_000.0, 500.0), id: 2, ..doc.artboards[0].clone() });
+    assert!(!doc.moves_artboard_off_drawing_area(&[(1, board(50_000.0, 500.0))]));
+
+    // While one artboard is longer than the standard area, the larger one counts; made shorter, the standard one.
+    doc.artboards[0].rect = board(0.0, 20_000.0);
+    doc.artboards[1].rect = board(100.0, 500.0);
+    assert!(!doc.moves_artboard_off_drawing_area(&[(1, board(30_000.0, 500.0))]));
+    assert!(doc.moves_artboard_off_drawing_area(&[(0, board(0.0, 800.0)), (1, board(30_000.0, 500.0))]));
+    let left_resize = board(4_000.0, 16_000.0);
+    assert!(!doc.moves_artboard_off_drawing_area(&[(0, left_resize)]));
+    assert!(doc.moves_artboard_off_drawing_area(&[(0, left_resize), (1, board(30_000.0, 500.0))]));
+    doc.canvas = CanvasKind::Infinite;
+    assert!(!doc.moves_artboard_off_drawing_area(&[(0, board(0.0, 800.0)), (1, board(30_000.0, 500.0))]));
 }
 
 #[test]
@@ -2230,6 +2280,50 @@ fn on_canvas_art_bounds_keeps_full_bounds_of_partially_outside_objects() {
     let id2 = doc.alloc_id();
     doc.insert(Some(layer), 1, Node::path(id2, shapes::rectangle(far), look.clone())).unwrap();
     assert_eq!(doc.on_canvas_art_bounds(), Some(partial));
+
+    // A group with one member far outside: only the member on the drawing area counts, in a nested group too.
+    let near = Rect::new(da.x0 + 100.0, 0.0, da.x0 + 200.0, 100.0);
+    let mut member = |r| Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(r), look.clone()));
+    let (near_member, far_member) = (member(near), member(far));
+    let inner = Node::group(doc.alloc_id(), vec![near_member, far_member]);
+    let inner_id = inner.id;
+    let outer = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+    doc.insert(Some(layer), 2, outer.clone()).unwrap();
+    assert_eq!(doc.on_canvas_art_bounds(), Some(partial.union(near)));
+    // The paint of a group reaches past the members that count.
+    let stroke = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 10.0);
+    doc.node_mut(outer.id).unwrap().appearance = stroke.into();
+    let painted = doc.on_canvas_art_bounds();
+    assert!(painted.is_some_and(|b| b.x0 < near.x0 && b.x0 > da.x0));
+
+    doc.node_mut(inner_id).unwrap().visible = false;
+    assert_eq!(doc.on_canvas_art_bounds(), Some(partial.union(near)));
+    doc.node_mut(inner_id).unwrap().appearance = doc.node(outer.id).unwrap().appearance.clone();
+    assert_eq!(doc.on_canvas_art_bounds(), painted);
+
+    // A member just outside counts when the paint of its group reaches the drawing area.
+    let beside = Rect::new(da.x0 - 105.0, 0.0, da.x0 - 3.0, 100.0);
+    let mut beside_doc = Document::new(800.0, 600.0);
+    let member = Node::path(beside_doc.alloc_id(), shapes::rectangle(beside), look.clone());
+    let group = beside_doc.alloc_id();
+    let layer = beside_doc.layers[0].id;
+    beside_doc.insert(Some(layer), 0, Node::group(group, vec![Arc::new(member)])).unwrap();
+    assert_eq!(beside_doc.on_canvas_art_bounds(), None);
+    beside_doc.node_mut(group).unwrap().appearance = doc.node(outer.id).unwrap().appearance.clone();
+    assert!(beside_doc.on_canvas_art_bounds().is_some_and(|b| b.x0 < beside.x0 && b.x1 > da.x0));
+
+    // One the paint does not reach is left out, also where a sharp corner of the stroke could reach that far.
+    let NodeKind::Path { path, .. } = &mut Arc::make_mut(&mut beside_doc.node_mut(group).unwrap().children_mut().unwrap()[0]).kind else {
+        panic!("a path")
+    };
+    *path = shapes::rectangle(beside - Vec2::new(20.0, 0.0));
+    assert_eq!(beside_doc.on_canvas_art_bounds(), None);
+
+    // The artboards count the same way: whole when they meet the drawing area, else not at all.
+    let first = doc.artboards[0].rect;
+    doc.artboards.push(Artboard { rect: partial, id: 2, ..doc.artboards[0].clone() });
+    doc.artboards.push(Artboard { rect: far, id: 3, ..doc.artboards[0].clone() });
+    assert_eq!(doc.on_canvas_artboard_bounds(), Some(first.union(partial)));
 
     // Clipping layer: clipped-out artwork outside the clip path must not expand on_canvas_art_bounds.
     let mut clipped_doc = Document::new(800.0, 600.0);

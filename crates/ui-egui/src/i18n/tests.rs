@@ -1,5 +1,7 @@
 use super::*;
 
+mod warnings;
+
 const ZH: fn() -> Lang = || lang("zh-hant");
 
 /// The language with `code`.
@@ -109,6 +111,29 @@ fn compensation_warning_translates_alone_and_in_an_open_summary() {
     assert_eq!(message_in(&catalog, de, warning), translated);
     assert_eq!(message_in(&catalog, de, &format!("Opened with 1 note: {warning}")), format!("Opened: {translated}"));
     assert_eq!(message_in(&catalog, Lang::EN, warning), warning);
+}
+
+/// The message for a layer entering isolation mode shows in the interface language with the layer's name as it is,
+/// and a message a script raises with the same words shows as it was given.
+#[test]
+fn only_the_apps_own_queued_messages_are_translated() {
+    use vectorcraft_engine::cmd::toast::{Level, Toast};
+    let rows = "\tOpacity\tDeckkraft\n@msg\tLayer [{name}] entered isolation mode.\tEbene [{name}] ist isoliert.";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+
+    let mut s = vectorcraft_engine::Session::new();
+    s.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    s.execute("layer.setProps", &serde_json::json!({"id": layer, "name": "Opacity"})).unwrap();
+    s.execute("object.isolate", &serde_json::json!({"id": layer})).unwrap();
+    let [own] = &s.take_toasts()[..] else { panic!("one message") };
+    let given = Toast::new(own.message.clone(), Level::Info);
+    assert_eq!(toast_text_in(&catalog, de, own.clone()), "Ebene [Opacity] ist isoliert.");
+    assert_eq!(toast_text_in(&catalog, Lang::EN, own.clone()), own.message);
+    assert_eq!(toast_text_in(&catalog, de, given), own.message);
+    assert!(message_literals().contains("Layer [{name}] entered isolation mode."), "the list for translators has it");
 }
 
 /// A paste's message shows the feature it dropped by the label's exact message row, else its plain
@@ -1083,6 +1108,19 @@ fn the_plural_scan_reads_the_forms_given_to_trn() {
     assert_eq!(plural_literals_in(code), ["{n} glyph|{n} glyphs"]);
 }
 
+/// The report lists the choices of menus whose names come from another crate or from a table.
+#[test]
+fn untranslated_report_checks_the_choices_of_menus() {
+    let names = runtime_choice_names();
+    for name in ["No Dither", "Selective", "None (Color Preview)", "Copyrighted"] {
+        assert!(names.contains(name), "the report skips {name}");
+    }
+    let literals = tl_literals();
+    for name in ["Hex by Row", "Move All Objects", "Tabular Lining", "Smooth Color"] {
+        assert!(literals.contains(name), "the report skips {name}");
+    }
+}
+
 /// The report lists the Create Font window's own text, the names it looks up at run time, its counted strings and
 /// the errors of the font crate.
 #[test]
@@ -1192,6 +1230,8 @@ struct SourceFn<'a> {
     label: Option<usize>,
     /// Takes `self`: called as `.name(`, so a free function of the same name (`background::run`) is not it.
     method: bool,
+    /// What stands between its parameters and its body: the return type, and a `where` clause.
+    returns: &'a str,
     body: &'a str,
 }
 
@@ -1499,7 +1539,7 @@ fn source_fns(file: usize, text: &str) -> Vec<SourceFn<'_>> {
         let skip = usize::from(names.first().is_some_and(|n| n.ends_with("self")));
         let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
         let label = names.iter().position(|n| *n == "label").map(|k| k - skip);
-        out.push(SourceFn { file, name, public: line.contains("pub"), label, method: skip == 1, body });
+        out.push(SourceFn { file, name, public: line.contains("pub"), label, method: skip == 1, returns: &after_params[..open], body });
     }
     out
 }
@@ -1649,10 +1689,14 @@ fn dump_source_strings() {
 }
 
 /// Names the menus and captions look up at run time: document units, DXF drawing units, grid sizes,
-/// grid color choices, built-in flattener presets, and the character sets, font styles and drawings of Create Font.
+/// grid color choices, built-in flattener presets, the character sets, font styles and drawings of Create Font, and
+/// the choices of the menus whose types are outside the interface.
 fn runtime_choice_names() -> std::collections::BTreeSet<String> {
+    use vectorcraft_doc::{CopyrightStatus, ImageMap};
     use vectorcraft_engine::cmd::FlattenOptions;
+    use vectorcraft_engine::cmd::flatten::{Highlight, Overprints};
     use vectorcraft_engine::font_collection::{STYLES, face_detail};
+    use vectorcraft_render::encode::quantize::{Dither, Reduction};
 
     vectorcraft_doc::Unit::ALL
         .iter()
@@ -1664,6 +1708,16 @@ fn runtime_choice_names() -> std::collections::BTreeSet<String> {
         .chain(FlattenOptions::PRESETS.into_iter().filter_map(FlattenOptions::preset_label))
         .chain(vectorcraft_engine::font_export::CHARACTER_SETS.iter().map(|&(name, _)| name))
         .chain(STYLES.iter().map(|style| style.label()))
+        .chain(Dither::ALL.iter().map(|d| d.label()))
+        .chain(Reduction::ALL.iter().map(|r| r.label()))
+        .chain(Highlight::ALL.iter().map(|h| h.label()))
+        .chain(Overprints::ALL.iter().map(|o| o.label()))
+        .chain(ImageMap::ALL.iter().map(|m| m.label()))
+        .chain(CopyrightStatus::ALL.iter().map(|c| c.label()))
+        .chain(vectorcraft_brush::Variation::offered(true).iter().map(|v| v.label()))
+        .chain(vectorcraft_color::palette_io::PaletteFormat::ALL.iter().map(|f| f.label()))
+        .chain(vectorcraft_color::recolor::Method::ALL.iter().map(|m| m.label()))
+        .chain(vectorcraft_render::AntiAlias::ALL.iter().map(|a| a.label()))
         .map(String::from)
         .chain(STYLES.into_iter().map(face_detail))
         .collect()
@@ -1890,7 +1944,7 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 /// items, headers, command labels and menu paths), `tl!` and `tl_later!` literals and those given to `tr` (all under
 /// "tl! strings"), the plural forms given to `trn`, undo step names and their templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
 /// status and error messages, text item loss names, PostScript error meanings, default swatch names,
-/// run-time choice names and the words of the Missing Profile and Embedded Profile Mismatch questions. The interface
+/// PDF page box names (their `page-box` rows), run-time choice names and the words of the Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
 /// `--nocapture`.
@@ -1961,6 +2015,7 @@ fn untranslated_report() {
         let render_site =
             RENDER_SITE_ROWS.iter().filter(|(ctx, src)| catalog.get(lang, ctx, src).is_none()).map(|(ctx, src)| format!("{ctx}: {src}"));
         add(code, "render-site labels", render_site.collect());
+        add(code, "page box names", page_box_gaps(&catalog, lang));
         add(code, "swatch names", swatch_names.iter().filter(|n| catalog.get(lang, "swatch", n).is_none()).cloned().collect::<BTreeSet<_>>());
         add(code, "profile question words", framework_word_gaps(&catalog, lang));
         add(code, "run-time choice names", choice_names.iter().filter(|n| !has(lang, n)).cloned().collect());
@@ -1992,9 +2047,13 @@ fn untranslated_report() {
         add(code, "menu labels", missing.cloned().collect::<BTreeSet<_>>());
     }
 
+    // Message templates match by shape as well as by their exact catalog key.
+    let shapes = warnings::message_shapes();
     for code in COMPLETE_MESSAGES {
         let lang = lang(code);
-        add(code, "messages", messages.iter().filter(|m| !has_message_row(&catalog, lang, m)).cloned().collect::<BTreeSet<_>>());
+        let has_row =
+            |m: &String| has_message_row(&catalog, lang, m) || shapes.get(*code).is_some_and(|shapes| shapes.contains(&warnings::message_shape(m)));
+        add(code, "messages", messages.iter().filter(|m| !has_row(m)).cloned().collect::<BTreeSet<_>>());
         add(code, "text item loss names", text_item_loss_gaps(&catalog, lang));
         let meanings = vectorcraft_eps::POSTSCRIPT_ERRORS.iter().filter(|(_, m)| message(lang, m) == *m).map(|(_, m)| m.to_string());
         add(code, "PostScript error meanings", meanings.collect());
@@ -2043,7 +2102,8 @@ fn untranslated_report() {
 /// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
 /// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), the compensation warning
 /// that arrives in command replies, the templates for a paste that dropped features, the warnings
-/// for settings a text item does not keep, and the font messages ([`font_sentences`]). The Create Font window looks up
+/// for settings a text item does not keep, the warnings that files and commands report
+/// ([`warnings::warning_literals`]), and the font messages ([`font_sentences`]). The Create Font window looks up
 /// the first line of a font error by itself, so the error stands here without the detail on its second line.
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
@@ -2058,6 +2118,7 @@ fn reported_messages() -> std::collections::BTreeSet<String> {
     messages.insert(crate::sysclip::PASTED_WITH_LOSSES.join("|"));
     messages.insert(crate::sysclip::UNKNOWN_FEATURE.to_string());
     messages.extend(TEXT_ITEM_LOSS_WARNINGS.map(String::from));
+    messages.extend(warnings::warning_literals());
     messages
 }
 
@@ -2144,6 +2205,29 @@ fn untranslated_report_checks_the_names_of_background_jobs() {
     }
 }
 
+/// The page box names whose context has no row in `lang`.
+fn page_box_gaps(catalog: &I18n, lang: Lang) -> std::collections::BTreeSet<String> {
+    use vectorcraft_pdf::{Choice as _, CropTo};
+    CropTo::LABELS.iter().filter(|name| catalog.get(lang, PAGE_BOX_CONTEXT, name).is_none()).map(|name| name.to_string()).collect()
+}
+
+/// A page box is named by its `page-box` row. The plain row of the same English word has another meaning, so a box
+/// without a row of its own keeps its English name, and the report lists it.
+#[test]
+fn page_boxes_are_named_by_their_own_rows() {
+    use vectorcraft_pdf::{Choice as _, CropTo};
+    let rows = "page-box\tTrim\tEndformat-Rahmen\n\tTrim\tÜberlappungsbereich entfernen\n\tCrop\tSchnittmengenfläche";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+    assert_eq!(page_box_name_in(&catalog, de, CropTo::Trim), "Endformat-Rahmen");
+    assert_eq!(page_box_name_in(&catalog, de, CropTo::Crop), "Crop");
+    let gaps = page_box_gaps(&catalog, de);
+    assert!(!gaps.contains("Trim"), "a translated box is not listed");
+    assert!(gaps.contains("Crop"), "a box translated in another context only is listed");
+    assert_eq!(gaps.len() + 1, CropTo::LABELS.len(), "every other box is listed: {gaps:?}");
+}
+
 /// The text item setting names whose context has no row in `lang`.
 fn text_item_loss_gaps(catalog: &I18n, lang: Lang) -> std::collections::BTreeSet<String> {
     TEXT_ITEM_LOSSES.into_iter().filter(|name| catalog.get(lang, TEXT_ITEM_LOSS_CONTEXT, name).is_none()).map(String::from).collect()
@@ -2179,6 +2263,10 @@ fn untranslated_report_checks_every_message_crate() {
         ("color", "not a swatch library (.vcswatches or .gpl)"),
         ("render", "invalid scale {scale}"),
         ("three-d", "3D effects require one to ten lights"),
+        ("eps-read", "the file names no plate"),
+        ("import", "the image's size can't be read"),
+        ("cut", "nothing to cut: the objects hold no paths (type, images, symbols and live art are left out)"),
+        ("text-import", "not a Word document: its package has no main document part"),
     ];
     assert!(reported.contains(vectorcraft_tools::objects_on_path::CLICK_PATH), "the report skips the tools' statuses");
     for m in ["the shapes are too degenerate to combine", "the shapes cross themselves and each other too often to combine"] {
@@ -3041,9 +3129,8 @@ const COMPLETE_MESSAGES: &[&str] = &[
     "nl", "da", "id", "bg", "gu", "fa", "ar", "he", "ta",
 ];
 
-/// Crates whose error and status messages reach the status bar, the crates whose errors the
-/// engine and the effects pass on included (effects, swatch libraries, raster sizes and encoders,
-/// 3D solids). Path operation errors come from craft-libs ([`path_op_messages`]), and the tools'
+/// Crates whose errors, status messages, and warnings reach the user, including those the engine and effects pass on.
+/// Path operation errors come from craft-libs ([`path_op_messages`]), and the tools'
 /// statuses have a scan of their own ([`tool_statuses`]).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui",
@@ -3053,10 +3140,14 @@ const MESSAGE_CRATES: &[&str] = &[
     "svg",
     "pdf",
     "eps",
+    "eps-read",
+    "import",
     "text",
+    "text-import",
     "plugins",
     "metafile",
     "cad",
+    "cut",
     "trace",
     "js",
     "effects",
@@ -3068,11 +3159,11 @@ const MESSAGE_CRATES: &[&str] = &[
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.
-const MESSAGE_MARKERS: &[&str] = &[".status(", "ui.status = ", "status = ", "Other(", "Err(", "ok_or(", "ok_or_else(|| ", "#[error("];
+const MESSAGE_MARKERS: &[&str] = &[".status(", "ui.status = ", "status = ", "Other(", "Err(", "ok_or(", "ok_or_else(|| ", "#[error(", "Toast::own("];
 
 /// Helpers that make an error from a message, by crate, with the number of arguments before the
 /// message: the engine's `bad(cmd, msg)` (`EngineError::BadParams`), `err(msg)` (`cmd/fileio`)
-/// and `error(msg)` (`cmd/dimension.rs`), the script host's `fail(msg)` (`script/files.rs`,
+/// and `error(msg)` (`cmd/dimension.rs`), the same `err(msg)` and `bad(cmd, msg)` in the importers, the script host's `fail(msg)` (`script/files.rs`,
 /// `script/dollar.rs`) and `value(msg)`, which gives the messages the script `File` object's own
 /// code throws (`script/files.rs`), `.over(limit)` for a limit a run passes (`script/mod.rs`) and
 /// `param(msg)` for `script.run`'s parameters (`cmd/scripts.rs`), the PDF writer's `bad(why)` (`forms.rs`) and `failed(why)` (`encrypt.rs`, `linearize.rs`), the
@@ -3095,6 +3186,8 @@ const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("engine", "value(", 0),
     ("engine", ".over(", 0),
     ("engine", "param(", 0),
+    ("import", "err(", 0),
+    ("text-import", "bad(", 1),
     ("pdf", "bad(", 0),
     ("pdf", "failed(", 0),
     ("plugins", "bad(", 0),

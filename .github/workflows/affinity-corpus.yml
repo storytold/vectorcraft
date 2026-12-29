@@ -63,3 +63,8 @@ jobs:
         cargo test -p vectorcraft-affinity --all-features -- --nocapture
         # Every artboard, native save, SVG, PDF and PSD export.
         cargo test -p vectorcraft-engine --test affinity_artboards --test affinity_text --test affinity_corpus -- --nocapture
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      # plus the hosts this app's build reached in the audit logs.
+      egress-policy: block
+      allowed-endpoints: >
+        raw.githubusercontent.com:443

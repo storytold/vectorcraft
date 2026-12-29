@@ -136,6 +136,8 @@ pub(crate) struct Snapshot {
     pub lang: &'static str,
     pub effects: Arc<[EffectItem]>,
     pub filters: Arc<[FilterItem]>,
+    /// The scripts of the Scripts folder that have an entry.
+    pub scripts: Arc<[crate::scripts_menu::ScriptRow]>,
     pub entries: Arc<[Entry]>,
 }
 
@@ -170,6 +172,7 @@ fn with_scripts(base: &Snapshot, rows: &[crate::scripts_menu::ScriptRow]) -> Sna
         lang: base.lang,
         effects: base.effects.clone(),
         filters: base.filters.clone(),
+        scripts: rows.into(),
         entries: base.entries.iter().cloned().chain(scripts).collect(),
     }
 }
@@ -267,7 +270,7 @@ fn build_snapshot(revision: u64, lang: &'static str) -> Arc<Snapshot> {
         .chain(tail.iter().cloned())
         .collect();
     distinct_names(&mut entries);
-    Arc::new(Snapshot { revision, lang, effects, filters, entries: entries.into() })
+    Arc::new(Snapshot { revision, lang, effects, filters, scripts: Arc::default(), entries: entries.into() })
 }
 
 /// The group and label of plug-in `id`'s menu item, shown as `group` and `label` in UI language
@@ -282,8 +285,8 @@ fn own_plugin_text(id: &str, lang: &str, group: &str, label: &str) -> Option<(St
         return None;
     }
     // A plug-in with commands of its own has a submenu named after it.
-    let parts: Vec<&str> = group.split(" › ").collect();
-    let submenu = matches!(parts.as_slice(), ["Object" | "Effect", "Plug-ins", name, ..] if *name == shown);
+    let parts: Vec<&str> = group.splitn(3, " › ").collect();
+    let submenu = matches!(parts.as_slice(), ["Object" | "Effect", "Plug-ins", name] if *name == shown);
     let group = parts.iter().enumerate().map(|(i, s)| if submenu && i == 2 { own.as_str() } else { *s }).collect::<Vec<_>>().join(" › ");
     let label = match label.strip_prefix(shown.as_str()) {
         Some(rest) if own.ends_with('…') => format!("{own}{}", rest.trim_start_matches('…')),
@@ -610,8 +613,12 @@ fn build_filter_items() -> Vec<FilterItem> {
 }
 
 /// The label in the UI language of entry `key` when it is put together from translated parts: an opacity preset
-/// ([`opacity_preset_label`]) or a Settings page, whose menu item reads `Page…`.
+/// ([`opacity_preset_label`]), a Settings page, whose menu item reads `Page…`, or a plug-in's tool, whose name can have
+/// a translated marker after it ([`crate::i18n::tool_name`]).
 pub(crate) fn composed_label(key: &str) -> Option<String> {
+    if let Some(tool) = plugin_tool(key) {
+        return Some(crate::i18n::tool_name(crate::i18n::current(), tool).into_owned());
+    }
     if key.starts_with("edit.preferences ") {
         let command = craft::keymap::CommandRef::parse_key(key)?;
         return Some(format!("{}…", crate::i18n::t(command.params.get("category")?.as_str()?)));
@@ -644,36 +651,69 @@ fn shown_label(e: &Entry) -> Cow<'_, str> {
     if let Some(label) = composed_label(&e.key) {
         return Cow::Owned(label);
     }
-    // A key is `id` or `id {params}`, and an effect's is `effect:<effect id>`.
-    let id = e.key.split(' ').next().unwrap_or(&e.key);
-    let own_name = e.key.starts_with("plugin:")
-        || id == crate::scripts_menu::COMMAND
-        || vectorcraft_engine::cmd::plugin::is_command_id(&e.key)
-        || e.key.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id).is_some();
-    if own_name {
+    if has_own_text(&e.key) {
         return Cow::Borrowed(&e.label);
     }
     if let Some(tool) = e.key.strip_prefix("tool:").and_then(vectorcraft_tools::tool_info) {
         return crate::i18n::tool_name(crate::i18n::current(), tool);
     }
+    let id = key_id(&e.key);
     Cow::Borrowed(crate::i18n::t_id(id.strip_prefix("effect:").unwrap_or(id), &e.label))
 }
 
-/// A menu path in the UI language, one segment at a time; a plug-in's name after Object › Plug-ins
-/// or Effect › Plug-ins stays as the plug-in gives it ([`crate::dialogs::plugin::translate_path`]),
-/// and the subfolders after File › Scripts keep their names.
-pub(crate) fn shown_group(group: &str) -> String {
-    const SCRIPTS: &str = "File › Scripts";
-    match group.strip_prefix(SCRIPTS).and_then(|rest| rest.strip_prefix(" › ")) {
-        Some(folders) => format!("{} › {folders}", shown_group(SCRIPTS)),
-        None => crate::dialogs::plugin::translate_path(group, |s| tl!(s)),
+/// The id of entry key `key`, which is `id` or `id {params}`; an effect's is `effect:<effect id>`.
+fn key_id(key: &str) -> &str {
+    key.split(' ').next().unwrap_or(key)
+}
+
+/// The tool that entry key `key` names when an installed plug-in adds it.
+fn plugin_tool(key: &str) -> Option<&'static vectorcraft_tools::ToolInfo> {
+    let id = key.strip_prefix("tool:").filter(|id| vectorcraft_tools::plugin_tool::plugin_id(id).is_some())?;
+    vectorcraft_tools::tool_info(id)
+}
+
+/// Does `key` identify plug-in or script text, even after the plug-in or script is removed?
+fn has_own_text(key: &str) -> bool {
+    key.starts_with("plugin:")
+        || key_id(key) == crate::scripts_menu::COMMAND
+        || vectorcraft_engine::cmd::plugin::is_command_id(key)
+        || key.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id).is_some()
+        || key.strip_prefix("tool:").and_then(vectorcraft_tools::plugin_tool::plugin_id).is_some()
+}
+
+/// The menu path ending in `label` and the range of plug-in or script names in it.
+/// A name with ` › ` stays one part. For a script entry, `script` supplies the original folder names.
+pub(crate) fn menu_path(e: &Entry, label: String, script: Option<&crate::scripts_menu::ScriptRow>) -> (Vec<String>, std::ops::Range<usize>) {
+    let menus: Vec<&str> = match script {
+        Some(row) => row.path.iter().map(String::as_str).collect(),
+        None if e.group.is_empty() => vec![],
+        None => e.group.split(" › ").collect(),
+    };
+    let own_text = has_own_text(&e.key);
+    let titles = if own_text { crate::dialogs::plugin::app_titles(&menus) } else { menus.len() };
+    let (app, own) = menus.split_at(titles);
+    let mut path: Vec<String> = app.iter().map(|s| s.to_string()).collect();
+    if script.is_some() {
+        path.extend(own.iter().map(|s| s.to_string()));
+    } else if !own.is_empty() {
+        // A plug-in has one submenu, named after it.
+        path.push(own.join(" › "));
     }
+    path.push(label);
+    let names = if own_text { titles..path.len() } else { 0..0 };
+    (path, names)
+}
+
+/// The menu path of entry `e` in the UI language, one segment at a time; the names of plug-ins and
+/// of the Scripts folder's subfolders stay as they are ([`crate::dialogs::plugin::translate_path`]).
+fn shown_group(e: &Entry) -> String {
+    crate::dialogs::plugin::translate_path(&e.group, has_own_text(&e.key), |s| tl!(s))
 }
 
 /// How Keyboard Shortcuts names entry `e`: a tool by its label, the others after their menu, and
 /// an entry that [`Entry::shows_key`] with its key after the name.
 pub(crate) fn shown_name(e: &Entry) -> String {
-    name_of(e, &shown_group(&e.group), &shown_label(e))
+    name_of(e, &shown_group(e), &shown_label(e))
 }
 
 /// [`shown_name`] in English, for a status or error message, which is translated when shown; a
@@ -1481,7 +1521,7 @@ pub fn export_sections(keymap: &Keymap) -> Vec<crate::shortcut_sheet::Section> {
             tools.rows.push(Row { name: shown_name(e), shortcut });
             continue;
         }
-        let group = shown_group(&e.group);
+        let group = shown_group(e);
         let (top, rest) = group.split_once(" › ").unwrap_or((group.as_str(), ""));
         let top = if top.is_empty() { tl!(MENU_COMMANDS) } else { top };
         let label = shown_label(e);
@@ -3967,6 +4007,53 @@ mod tests {
         }
     }
 
+    /// A submenu of Object › Plug-ins that VectorCraft itself has is in the UI language, as the menu
+    /// shows it, and no part of its entry's menu path is marked as the user's own.
+    #[test]
+    fn a_built_in_submenu_of_plug_ins_is_translated() {
+        let de = crate::i18n::Lang::from_code("de").unwrap();
+        let e = entry("addon.pathtools.cornerRemove").unwrap();
+        let [object, plugins, tools] = ["Object", "Plug-ins", "Path Precision Tools"].map(|s| crate::i18n::tr(de, s));
+        assert_ne!(tools, "Path Precision Tools");
+        assert_eq!(crate::i18n::in_language(de, || shown_group(&e)), format!("{object} › {plugins} › {tools}"));
+        let (path, own) = menu_path(&e, e.label.clone(), None);
+        assert_eq!((path.join(" › "), own), (format!("{} › {}", e.group, e.label), 0..0));
+    }
+
+    /// The name of a plug-in with ` › ` in it is one part of the menu path of its items, and an entry
+    /// in no menu has its label alone.
+    #[test]
+    fn a_plugin_name_with_the_path_separator_stays_one_part() {
+        let row = |key: &str, group: &str| Entry {
+            key: key.into(),
+            label: "Go".into(),
+            group: group.into(),
+            is_tool: false,
+            shows_key: false,
+            english: None,
+        };
+        let (path, own) = menu_path(&row("plugin:a", "Object › Plug-ins › Batch › Output"), "Go".into(), None);
+        assert_eq!((path, own), (["Object", "Plug-ins", "Batch › Output", "Go"].map(String::from).to_vec(), 2..4));
+        assert_eq!(menu_path(&row("object.group", ""), "Go".into(), None), (vec!["Go".to_string()], 0..0));
+    }
+
+    #[test]
+    fn a_missing_plugin_tools_label_is_marked_as_its_own_text() {
+        let e = Entry {
+            key: "tool:plugin.test.shortcuts.missing_tool".into(),
+            label: "Open".into(),
+            group: "Tools".into(),
+            is_tool: true,
+            shows_key: false,
+            english: None,
+        };
+        assert!(plugin_tool(&e.key).is_none());
+        let de = crate::i18n::Lang::from_code("de").unwrap();
+        assert_ne!(crate::i18n::tr(de, "Open"), "Open");
+        assert_eq!(crate::i18n::in_language(de, || shown_label(&e)), "Open");
+        assert_eq!(menu_path(&e, e.label.clone(), None), (vec!["Tools".to_string(), "Open".to_string()], 1..2));
+    }
+
     /// No two entries of Keyboard Shortcuts have the same name in any UI language: each catalog
     /// translates two different English names two different ways.
     #[test]
@@ -4047,9 +4134,9 @@ mod tests {
     fn a_shortcut_conflict_names_a_translated_plugin_by_its_own_text() {
         let (mut app, ctx) = app();
         let id = "test.shortcuts.translated.conflict";
-        // Names no other test's plug-in has, since tests running beside this one share the registry.
+        // Use unique names because tests share the registry.
         let manifest = format!(
-            r#"{{"id":"{id}","name":"Neaten","kind":"filter","commands":[{{"id":"grow","label":"Grow Rim"}}],"translations":{{"de":{{"name":"Ordnen","commands":{{"grow":{{"label":"Rand wachsen"}}}}}}}}}}"#
+            r#"{{"id":"{id}","name":"Neaten","kind":"filter","commands":[{{"id":"grow","label":"Grow Rim"}}],"translations":{{"de":{{"name":"Ordnen › Alles","commands":{{"grow":{{"label":"Rand wachsen"}}}}}}}}}}"#
         );
         let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
         app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap();
@@ -4065,10 +4152,12 @@ mod tests {
             err
         };
         let (by_command, by_filter) = (conflict(&grow, &own), conflict(&own, &grow));
-        let label = entry(&grow).map(|e| e.label);
+        let command = entry(&grow);
         crate::i18n::set_current(crate::i18n::Lang::EN);
         app.run("plugin.remove", json!({"id": id})).unwrap();
-        assert_eq!(label.as_deref(), Some("Rand wachsen"), "the row is in German");
+        let command = command.expect("the command has a shortcut entry");
+        assert_eq!(command.group, "Object › Plug-ins › Ordnen › Alles");
+        assert_eq!(command.label, "Rand wachsen");
         assert!(by_command.ends_with("is already used by Object › Plug-ins › Neaten › Grow Rim"), "{by_command}");
         assert!(by_filter.ends_with("is already used by Object › Plug-ins › Neaten › Neaten"), "{by_filter}");
     }

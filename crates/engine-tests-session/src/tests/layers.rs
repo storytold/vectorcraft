@@ -509,7 +509,16 @@ fn identify_objects_by_xml_id_names_layers() {
     assert_eq!(node(&s, a).display_name(), "My Rect #2");
     assert_eq!(node(&s, a).identify_label(true), "My_Rect__x23_2");
     run(&mut s, "prefs.set", json!({"key": "identifyObjectsBy", "value": "xmlId"}));
-    assert!(s.execute("layer.setProps", &json!({"id": a.0, "name": "My Rect"})).is_err(), "spaces are refused");
+    for name in ["My Rect", " My_Rect", "My_Rect ", "\tMy_Rect", "My_Rect\n", "\u{a0}My_Rect"] {
+        assert!(s.execute("layer.setProps", &json!({"id": a.0, "name": name})).is_err(), "whitespace is refused: {name:?}");
+        assert_eq!(node(&s, a).display_name(), "My Rect #2");
+    }
+    for name in ["", " \t"] {
+        run(&mut s, "layer.setProps", json!({"id": a.0, "name": "_My_Rect_x20_"}));
+        assert_eq!(node(&s, a).display_name(), " My Rect ", "escaped whitespace is still valid");
+        run(&mut s, "layer.setProps", json!({"id": a.0, "name": name}));
+        assert_eq!(node(&s, a).display_name(), "<Rectangle>", "blank input still resets the object name");
+    }
     run(&mut s, "layer.setProps", json!({"id": a.0, "name": "My_Rect__x23_2"}));
     assert_eq!(node(&s, a).display_name(), "My Rect #2", "the XML id is stored as the object name");
     run(&mut s, "prefs.set", json!({"key": "identifyObjectsBy", "value": "objectName"}));
