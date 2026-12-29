@@ -1564,11 +1564,11 @@ impl Exporter<'_> {
                         let shown = mixed_inks.as_ref().unwrap_or(&g.gradient);
                         // The canvas masks with the colors on screen, so mask art keeps its stops.
                         let in_mask = self.image_left_out.is_some();
-                        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+                        let to_inks = self.writes_stops_in_inks();
                         // Stops of mixed models are written in RGB in an RGB document, whose canvas mixes them
-                        // there, so their midpoints do too.
+                        // there, so their midpoints do too, unless the file converts them to CMYK.
                         let one_model = || shown.stops.windows(2).all(|w| w[0].color.model() == w[1].color.model());
-                        let inked = if !in_mask && (cmyk_doc || one_model()) { shown.with_ink_midpoints() } else { None };
+                        let inked = if !in_mask && (to_inks || one_model()) { shown.with_ink_midpoints() } else { None };
                         let mut stops = inked.as_ref().unwrap_or(shown).expanded_stops();
                         if mixed_inks.is_some() {
                             self.count_rgb_stops(&g.gradient);
@@ -1580,18 +1580,18 @@ impl Exporter<'_> {
                             }
                         }
                         // The PDF writer needs every stop in one colour space: stops of mixed
-                        // models (midpoints sample in RGB) go through RGB, or stay CMYK in a CMYK
-                        // document, where `col` separates the rest and a gray is black ink alone
-                        // when all the others are written in inks.
+                        // models (midpoints sample in RGB) go through RGB, or stay CMYK where stops
+                        // are written in inks: there `col` separates the rest, and a gray is black
+                        // ink alone when all the others are written in inks.
                         let mixed = stops.windows(2).any(|w| w[0].1.model() != w[1].1.model());
                         let one = |c: Color| match c {
-                            Color::Cmyk { .. } if cmyk_doc => c,
+                            Color::Cmyk { .. } if to_inks => c,
                             _ if mixed => c.in_model(vectorcraft_color::cms::Model::Rgb),
                             _ => c,
                         };
                         let stops = if self.plain_rgb { ink_mixed_stops(stops, g.gradient.kind) } else { stops };
                         let gray = |c: &Color| matches!(c, Color::Gray { .. });
-                        let in_inks = cmyk_doc
+                        let in_inks = to_inks
                             && mixed
                             && !in_mask
                             && stops.iter().all(|(_, c, _)| gray(c) || matches!(self.page_color(&one(*c)), Color::Cmyk { .. }));
@@ -1960,13 +1960,20 @@ impl Exporter<'_> {
         g.stops.len() + g.stops.windows(2).map(|w| curve.stops_between(&w[0], &w[1]).len()).sum::<usize>() > MAX_SWEEP_STOPS
     }
 
+    /// Are the stops of a shading that mixes color models written in inks: in a CMYK document, or where the
+    /// file converts the colors of an RGB one to CMYK? Opacity mask art of an RGB document keeps the colors
+    /// on screen, which it masks with.
+    fn writes_stops_in_inks(&self) -> bool {
+        self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk || (self.convert && self.image_left_out.is_none() && self.out.blends_cmyk(false))
+    }
+
     /// The colors of the stops written on the curves of repeating gradient `g`'s midpoints: they keep the
-    /// amounts of ink of its CMYK and gray stops, and in a CMYK document mix a gray and a CMYK color in inks,
-    /// as the canvas does. In mask art they are the colors on screen.
+    /// amounts of ink of its CMYK and gray stops, and mix a gray and a CMYK color in inks where stops are
+    /// written so ([`Self::writes_stops_in_inks`]). In mask art they are the colors on screen.
     fn repeats_in(&self, g: &vectorcraft_color::Gradient) -> RunColors {
         if self.image_left_out.is_some() || !g.has_ink_colors() {
             RunColors::Shown
-        } else if self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk {
+        } else if self.writes_stops_in_inks() {
             RunColors::Inks
         } else {
             RunColors::Model
@@ -2176,7 +2183,7 @@ impl Exporter<'_> {
         let mut failed = Vec::new();
         for (scale, raster) in rasters {
             failed.push((scale, raster.bounds, (raster.width, raster.height)));
-            if self.write_contour_image(s, paint, g, style, raster, page).is_some() {
+            if self.write_contour_image(s, paint, &shown, style, raster, page).is_some() {
                 return;
             }
         }
@@ -2186,7 +2193,7 @@ impl Exporter<'_> {
             if whole_bounds.is_some_and(|whole| whole != *bounds)
                 && let Ok(Some(whole)) = self.contour_raster(&shown, geometry, even_odd, *scale, fill, (None, true))
                 && whole.bounds != *bounds
-                && self.write_contour_image(s, paint, g, style, whole, page).is_some()
+                && self.write_contour_image(s, paint, &shown, style, whole, page).is_some()
             {
                 return;
             }
@@ -2196,7 +2203,7 @@ impl Exporter<'_> {
         for (scale, _, size) in clipped {
             if let Ok(Some(image)) = self.contour_raster(&shown, geometry, even_odd, scale, fill, (Some(page), true))
                 && (image.width, image.height) != size
-                && self.write_contour_image(s, paint, g, style, image, page).is_some()
+                && self.write_contour_image(s, paint, &shown, style, image, page).is_some()
             {
                 return;
             }
@@ -2254,15 +2261,29 @@ impl Exporter<'_> {
         });
     }
 
+    /// Are `rgba`, the pixels of a gradient whose drawn stops are all grays (`grays`), written as gray levels,
+    /// as solid grays are: in black ink with a CMYK destination, and as they are with an RGB one? Gives them
+    /// one dither noise then ([`share_noise`]). Opacity mask art keeps the pixels the canvas shows.
+    fn writes_gray_levels(&self, grays: bool, rgba: &mut [u8]) -> bool {
+        let gray_levels = grays && self.image_left_out.is_none();
+        if gray_levels {
+            share_noise(rgba);
+        }
+        gray_levels
+    }
+
+    /// Draw `raster`, the image of the contour gradient `shown`, which is the one of `paint` as its pixels are
+    /// drawn, for [`Self::contour_image`]. `None` where it can't be written.
     fn write_contour_image(
         &mut self,
         s: &mut Surface,
         paint: &Paint,
-        g: &vectorcraft_color::GradientPaint,
+        shown: &vectorcraft_color::GradientPaint,
         style: (f32, BlendMode, PaintOverprint),
         mut raster: ContourRaster,
         page: Rect,
     ) -> Option<()> {
+        let Paint::Gradient(g) = paint else { return None };
         if !raster.has_visible_samples {
             return Some(());
         }
@@ -2284,11 +2305,9 @@ impl Exporter<'_> {
         } else {
             None
         };
-        let pixels = if self.convert { self.out.pixels() } else { None };
-        let grays = only_grays(&g.gradient);
-        if grays && self.grays_are_ink() {
-            share_noise(&mut raster.rgba);
-        }
+        let grays = only_grays(&shown.gradient);
+        let gray_levels = self.writes_gray_levels(grays, &mut raster.rgba);
+        let pixels = if self.convert && !gray_levels { self.out.pixels() } else { None };
         let keeps_rgb = self.keeps_neutral_rgb() && !grays;
         let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels, keeps_rgb)?;
         let size = Size::from_wh(bounds.width() as f32, bounds.height() as f32)?;
@@ -2480,10 +2499,8 @@ impl Exporter<'_> {
                     None => shown.pixels(bounds, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
                 };
                 let grays = field.as_ref().map_or_else(|| only_grays(&shown.gradient), |(field, _)| field.model() == Some(Model::Gray));
-                if !freeform && grays && self.grays_are_ink() {
-                    share_noise(&mut rgba);
-                }
-                let pixels = if self.convert { self.out.pixels() } else { None };
+                let gray_levels = self.writes_gray_levels(grays, &mut rgba);
+                let pixels = if self.convert && !gray_levels { self.out.pixels() } else { None };
                 crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels, self.keeps_neutral_rgb() && !grays)
             }
         }
@@ -2544,7 +2561,7 @@ impl Exporter<'_> {
 }
 
 /// Gives every channel of `rgba`, the pixels of a gradient between grays, the dither noise of the first. The
-/// noise differs in each, which would make an image of grays that are written as black ink an RGB one.
+/// noise differs in each, which would make an image of grays an RGB one, whose pixels print in four inks.
 fn share_noise(rgba: &mut [u8]) {
     for px in rgba.as_chunks_mut::<4>().0 {
         (px[1], px[2]) = (px[0], px[0]);

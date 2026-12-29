@@ -17899,7 +17899,9 @@ Grays and gray images in an opacity mask are written as before, and so are image
 between a gray and a CMYK color that is written as an RGB image, as a Contour one or one with Dither is, has no black ink
 of its own: it separates as other RGB colors do. So are the gray points of a mesh with RGB ones, and in an
 RGB document the gray stops of a gradient with other colors, which is written in RGB unless colors are converted to a
-CMYK `destination`. In an RGB document whose colors are not converted to a CMYK `destination`, transparency groups
+CMYK `destination` (as PDF/X-1a does). There, in any PDF, a gray stop is black ink alone, a CMYK stop has the inks it has as a
+solid color, and in a fill a moved midpoint between a gray and a CMYK stop mixes their inks. A dithered or Contour gradient between grays
+alone is a gray image in every PDF, outside opacity mask art. In an RGB document whose colors are not converted to a CMYK `destination`, transparency groups
 blend in RGB, so a gray in one can still print in four inks. A CMYK image that keeps its numbers carries the CMYK profile it embeds
 with `all` and `taggedSource`, and in PDF/A, PDF/X-3 and PDF/X-4 unless `profiles` is `destination`, but not when
 CMYK colors are DeviceCMYK and either its profile is the output intent's or `profiles` is `none` (a CMYK JPEG
