@@ -620,7 +620,7 @@ fn reshaped_images_of(doc: Option<&Document>, n: &Node, left: &mut Room, member:
         return None;
     }
 
-    let ImageArt { art, inner, effects } = image_art(doc, &stage, &|stage| whole_art(stage, member.art))?;
+    let ImageArt { mut art, inner, effects } = image_art(doc, &stage, &|stage| whole_art(stage, member.art))?;
     let nodes = art.count_with_masks();
     if nodes.saturating_mul(maps.len()) > crate::distort::max_copy_objects() {
         return None;
@@ -632,6 +632,7 @@ fn reshaped_images_of(doc: Option<&Document>, n: &Node, left: &mut Room, member:
         return None;
     }
     let one = maps.len() == 1;
+    freeze_live_outlines(&mut art);
     let look = Rc::new(Look { source: None, inner, effects, made: Some(art.clone()) });
     let inside = look.inside();
     let place = |map: Affine| {
@@ -938,18 +939,7 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut Room) ->
     // Reshaping raises the budget to fit the input path.
     let budget = left.take(maps.len(), art_cost(&leaf))?;
     let one = maps.len() == 1;
-    // Placement maps the current outline without rebuilding live shapes.
-    match &mut leaf.kind {
-        NodeKind::Path { live, .. } => *live = None,
-        NodeKind::Compound { children, .. } => {
-            for child in children.iter_mut().filter(|child| child.live_shape().is_some()) {
-                if let NodeKind::Path { live, .. } = &mut Arc::make_mut(child).kind {
-                    *live = None;
-                }
-            }
-        }
-        _ => {}
-    }
+    freeze_live_outlines(&mut leaf);
     // The raster effects of a stroke still cut to the outline of what it paints.
     let cuts_to_stroke = crate::cuts_to_stroke(n);
     leaf.extras_mut().image_marks = cuts_to_stroke.then(|| Box::new(ImageMarks { cuts_to_stroke, ..Default::default() }));
@@ -1009,6 +999,16 @@ fn type_stroke_differs(stage: &Node, text: &vectorcraft_doc::TextObject) -> bool
             && g.outline.iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).nth(1).is_some()
             && crate::stroke_boundary(&g.outline).is_some_and(|boundary| boundary != g.outline)
     })
+}
+
+/// Removes live shape data so placement transforms the current outlines.
+fn freeze_live_outlines(n: &mut Node) {
+    if let NodeKind::Path { live, .. } = &mut n.kind {
+        *live = None;
+    }
+    for child in n.children_mut().into_iter().flatten().filter(|child| child.live_shape().is_some() || child.children().is_some()) {
+        freeze_live_outlines(Arc::make_mut(child));
+    }
 }
 
 /// The art that `make` gives of `stage`, an object without the Transform effects that place its image, with
@@ -1791,6 +1791,49 @@ mod tests {
                 assert_eq!(carrying(&art, PLACED).len(), 0, "{what}: no place is left named");
             }
         }
+    }
+
+    /// Offset Path of a group takes the outline of a live rounded rectangle in a symbol as the Transform
+    /// effect that stretches its image does: with the corners stretched.
+    #[test]
+    fn offset_path_reshapes_the_stretched_outline_of_a_symbols_image() {
+        use craft_geom::{FillRule, Shape};
+
+        let live = LiveShape::Rectangle {
+            w: 20.0,
+            h: 16.0,
+            radii: [4.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::translate((10.0, 10.0)),
+        };
+        let mut outline = live.to_path();
+        let mut symbol = Node::path(NodeId(50), outline.clone(), Appearance::default());
+        let NodeKind::Path { live: shape, .. } = &mut symbol.kind else { panic!("a path") };
+        *shape = Some(Box::new(live));
+        symbol.appearance.items = vec![fill()];
+
+        let (mut doc, [_, instance]) = image_and_instance(&json!({"scaleH": 200}));
+        doc.symbols[0].art = Arc::new(symbol);
+        let mut g = Node::group(NodeId(2), vec![Arc::new(instance)]);
+        g.appearance.effects = vec![fx("path.offsetPath", json!({"offset": 2, "joins": "miter"}))];
+
+        let art = drawn_container(Some(&doc), &g).unwrap();
+        let images = carrying(&art, crate::RASTERIZE);
+        let [image] = images.as_slice() else { panic!("{} images", images.len()) };
+        assert!(image.extras().image_marks.as_ref().is_some_and(|marks| marks.placed_art));
+        assert_near(placed(image, (30.0, 18.0)), (40.0, 18.0), "stretched right edge");
+        let paths = paths(image);
+        let [path] = paths.as_slice() else { panic!("{} paths", paths.len()) };
+        let actual = path.path_data().unwrap().to_bezpath().area().abs();
+
+        // The reference outline takes the offset in page coordinates and returns to the image grid.
+        let stretch = Affine::translate((-20.0, 0.0)) * Affine::scale_non_uniform(2.0, 1.0);
+        outline.transform(stretch);
+        let mut expected = crate::offset_filled(&outline, FillRule::NonZero, 2.0, craft_pathops::Join::Miter, 4.0).unwrap();
+        expected.transform(stretch.inverse());
+        let expected = expected.to_bezpath().area().abs();
+        assert!((actual - expected).abs() < 0.05, "image outline area {actual}, expected {expected}");
     }
 
     /// Each copy that the own Transform effect of a placed image or a symbol instance makes keeps its pixel
