@@ -582,6 +582,16 @@ fn outlining_a_stroke_in_a_painted_group_keeps_its_look() {
         assert!(node(&s, NodeId(100)).appearance.items.is_empty(), "{command} of {what}: the group's stroke is a path");
     }
 
+    // A compound shape counts as the path of its area.
+    let mut shape = Node::group(NodeId(101), vec![square(102, 60.0, 60.0), square(103, 75.0, 60.0)]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = member.appearance.clone();
+    let mut s = holding(vec![painted_group(100, vec![Arc::new(shape)])], &[101]);
+    command_keeps_look(&mut s, "object.path.outlineStroke", json!({}), "a compound shape");
+    let made = node(&s, NodeId(100));
+    assert!(made.appearance.items.is_empty(), "the group's stroke is a path");
+    made.walk(&mut |n| assert!(!n.is_compound_shape(), "the compound shape is outlined"));
+
     let mut reshaped = group();
     reshaped.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
     let mut s = holding(vec![reshaped], &[101]);

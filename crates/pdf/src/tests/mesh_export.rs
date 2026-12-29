@@ -670,7 +670,11 @@ fn mesh_ink_loss_warnings_follow_exported_pieces() {
                         kind: Box::new(if nested == 1 {
                             EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }
                         } else {
-                            EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(20.0 + offset, 20.0, 420.0 + offset, 180.0)), corners: None }
+                            EnvelopeKind::TopObject {
+                                path: shapes::rectangle(Rect::new(20.0 + offset, 20.0, 420.0 + offset, 180.0)),
+                                corners: None,
+                                axes: None,
+                            }
                         }),
                         fidelity: 50.0,
                         editing: false,
