@@ -474,15 +474,17 @@ impl Near {
 
     /// Reuses an admitted key or takes a slot for a new one.
     pub(super) fn admit(&mut self, key: NearKey) -> bool {
-        if self.admitted.contains(&key) {
-            return true;
+        self.slot(key).is_some()
+    }
+
+    /// The slot of an admitted key, or a new one for another key. `None` when none is left.
+    fn slot(&mut self, key: NearKey) -> Option<usize> {
+        if let Some(slot) = self.admitted.iter().position(|admitted| *admitted == key) {
+            return Some(slot);
         }
-        if self.keys == 0 {
-            return false;
-        }
-        self.keys -= 1;
+        self.keys = self.keys.checked_sub(1)?;
         self.admitted.push(key);
-        true
+        Some(self.admitted.len() - 1)
     }
 }
 
@@ -671,13 +673,13 @@ fn matched(s: &Search, others: &[Piece], near: &mut Near, faces: &[Arc<FontFace>
 
 /// The near keys of `others` that take a slot of `near`, and whether some find none.
 fn admitted_keys(s: &Search, others: &[Piece], near: &mut Near) -> (Vec<NearKey>, bool) {
-    let (mut keys, mut limited) = (vec![], false);
+    let (mut keys, mut slots, mut limited) = (vec![], HashSet::new(), false);
     if s.tolerance > 0.0 {
         for key in others.iter().filter_map(|pc| near_key(&pc.path)) {
-            let admitted = near.admit(key);
-            limited |= !admitted;
-            if admitted && !keys.contains(&key) {
-                keys.push(key);
+            match near.slot(key) {
+                Some(slot) if slots.insert(slot) => keys.push(key),
+                Some(_) => {}
+                None => limited = true,
             }
         }
     }
