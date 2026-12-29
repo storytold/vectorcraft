@@ -152,6 +152,7 @@ pub use raster::{
 pub use reshape::FittedGradients;
 pub use reshape::builds_solid;
 pub use reshape::clear_clipping_text_paint;
+pub use reshape::inline_graphics_held;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects, add_instance_row_effects_to_parts,
     art_stage_maps, canvas_art, clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects,
@@ -227,7 +228,7 @@ pub use catalog::{
     EffectInfo, Lengths, WARP_STYLES, built_in_effect, effect_catalog, effect_info, is_length, length_range, level_range, number_range,
     plugin_effects, raster_px_range, texture_surface_range,
 };
-pub use distort::transform_translation;
+pub use distort::{transform_places, transform_translation};
 pub(crate) use geometry::{Budget, HiddenArt, apply_counted, painted_run_needs_document, spend_painted_run, trial_effects};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, STROKE_BOUNDS, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying,

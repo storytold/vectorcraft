@@ -495,10 +495,10 @@ picked. Apply runs `text.setStyle` (`text.setRangeStyle` while the Type tool edi
 searching the panel makes no request unless the font store's settings name a preview service. A click the control channel
 injects cannot allow downloads, install fonts or remove them.
 Font Sources… in the panel menu (`ui.fonts.sources`) opens a dialog with the built-in font sources and the ones the
-person added. The person adds one by the `https` address of its index, removes one or updates the font list there, and
-the Fonts panel and the Missing Fonts dialog use the new list. The Retype panel looks its similar fonts up in it too, in
-the built-in sources only. The dialog has no fields for
-`ui.dialog.set`, and an injected click or key cannot add, remove or update a source.
+person added. A person can add a source by the `https` address of its index, edit the address of an added source,
+remove an added source, or update the font list. The Fonts panel and the Missing Fonts dialog use the new list.
+The Retype panel looks up similar fonts in that list too, in the built-in sources only. The dialog has no fields for
+`ui.dialog.set`, and injected input cannot add or remove a source, edit its address, or update the font list.
 
 Color Themes panel (`window.panel {panel: "colorThemes"}`): its Create tab makes a theme on a harmony wheel and its
 My Themes tab lists the saved themes; every action runs a command (`colorTheme.save`, `colorTheme.delete`,
