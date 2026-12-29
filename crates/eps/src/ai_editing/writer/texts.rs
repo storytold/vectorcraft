@@ -3495,6 +3495,7 @@ mod tests {
     /// written and counted toward the document budget even when the story exceeds the reader's limit.
     #[test]
     fn stops_of_a_paragraph_style_count_only_toward_what_the_reader_takes_of_a_story() {
+        use vectorcraft_doc::TextStyleDef;
         let stops = |n: usize| -> Vec<TabStop> {
             (0..n).map(|i| TabStop { position: i as f64 + 1.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }).collect()
         };
