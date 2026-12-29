@@ -196,12 +196,15 @@ impl<'a> ShownArt<'a> {
 }
 
 /// What symbol instance `n` changes in the paints of its symbol's art, as far as it decides which
-/// swatches the art stays linked to: whether its fill stains the art and covers it, whether a
-/// Repeater color replaces the paints and is a solid one, which mesh points take, and its changes to
-/// objects of the art. `None` for nothing.
+/// swatches the art stays linked to: whether its fill stains the art and covers it, with the swatch of
+/// that fill, whether a Repeater color replaces the paints and is a solid one, which mesh points take,
+/// and its changes to objects of the art. `None` for nothing.
 fn repaint_key(n: &Node) -> Option<String> {
     let extras = n.extras();
-    let covers = symbol_overrides::stain(n).map(|(_, amount)| amount >= 1.0);
+    let covers = symbol_overrides::stain(n).map(|(_, amount)| {
+        let swatch = if let Paint::Solid { swatch, .. } = n.appearance.fill_paint() { swatch } else { None };
+        (amount >= 1.0, swatch)
+    });
     let sampled = extras.repeater_color.as_deref().map(|paint| paint.color().is_some());
     let repaints = covers.is_some() || sampled.is_some() || !extras.symbol_overrides.is_empty();
     repaints.then(|| format!("{:?}", (covers, sampled, &extras.symbol_overrides)))
@@ -324,8 +327,13 @@ mod tests {
             d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
         }
         let pair = Node::group(NodeId(3), vec![Arc::new(stained("Mark", 1.0)), Arc::new(instance("Mark"))]);
+        let mut gold = stained("Mark", 0.5);
+        gold.appearance.set_fill(Paint::Solid { color: Color::rgb(1.0, 0.8, 0.5), swatch: Some("Gold".into()), tint: 0.5 });
+        gold.appearance.fill_mut().unwrap().opacity = 0.5;
+        let half_stains = Node::group(NodeId(5), vec![Arc::new(gold), Arc::new(stained("Mark", 0.5))]);
         for (what, source, noted) in [
             ("an instance", instance("Mark"), true),
+            ("a half stain in the swatch of the mesh beside one in black", half_stains, true),
             ("a stain at 0%", stained("Mark", 0.0), true),
             ("a half stain", stained("Mark", 0.5), false),
             ("a full stain", stained("Mark", 1.0), false),

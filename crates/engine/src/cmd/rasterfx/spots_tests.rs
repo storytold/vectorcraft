@@ -289,20 +289,22 @@ fn a_stained_instance_is_in_the_image_of_the_ink_it_prints_in() {
         n
     };
     for (source, paint, opacity, around, covered) in [
-        (ink(), black.clone(), 0.5, None, false),
-        (black.clone(), ink(), 0.5, None, false),
-        (black.clone(), ink(), 1.0, None, true),
-        (ink(), black.clone(), 1.0, None, false),
-        // The nested half stain mixes black into the ink that the outer stain gives it.
-        (black.clone(), black.clone(), 0.5, Some(ink()), false),
-        (black.clone(), black.clone(), 1.0, Some(ink()), true),
+        (ink(), black.clone(), 0.5, [].as_slice(), false),
+        (black.clone(), ink(), 0.5, &[], false),
+        (black.clone(), ink(), 1.0, &[], true),
+        (ink(), black.clone(), 1.0, &[], false),
+        // The outer stain gives the half stain Ink to mix with the black mark.
+        (black.clone(), black.clone(), 0.5, &[ink()], false),
+        (black.clone(), black.clone(), 1.0, &[ink()], true),
+        // Both nested fills take Ink, so the half stain mixes Ink with itself.
+        (ink(), black.clone(), 0.5, &[black.clone(), ink()], true),
     ] {
         let what = format!("{paint:?} at {opacity} on {source:?} in {around:?}");
         let mut shown = stained(101, "Mark", &paint, opacity);
         d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(square(source)), dynamic: false }];
-        if let Some(around) = around {
-            d.symbols.push(Symbol { name: "Card".into(), art: Arc::new(shown), dynamic: false });
-            shown = stained(102, "Card", &around, 1.0);
+        for ((id, name), paint) in [(102, "Card"), (105, "Envelope")].into_iter().zip(around) {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(shown), dynamic: false });
+            shown = stained(id, name, paint, 1.0);
         }
         // A corner in the ink keeps its image in every case.
         let corner = Node::path(NodeId(104), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::basic(ink(), Paint::None, 0.0));
