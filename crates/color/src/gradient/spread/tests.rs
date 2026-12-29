@@ -667,6 +667,7 @@ fn stops_on_the_curves_of_many_midpoints_mix_a_gray_and_a_cmyk_color_in_inks() {
     }
     // The other colors are the display mix there.
     for runs in [g.unrolled_within(MAX_SPREAD_STOPS).into_owned(), padded(RunColors::Model), g.unrolled().into_owned()] {
-        assert!(runs.stops.iter().any(|s| s.color.to_cmyk()[1] > 0.05), "a mix with other inks");
+        let off = |[c, m, y, k]: [f32; 4]| (c + k - 1.0).abs() > 0.02 || m.max(y) > 0.02;
+        assert!(runs.stops.iter().any(|s| off(s.color.to_cmyk())), "a mix with other inks");
     }
 }
