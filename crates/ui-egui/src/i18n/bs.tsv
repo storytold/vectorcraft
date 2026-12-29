@@ -3027,9 +3027,9 @@ digits	Malayalam	Malajalam
 	Auto-Rotate (turn the paper to each artboard)	Automatska rotacija (okreni papir prema svakoj radnoj ploči)
 	Automatic flatness	Automatska ravnost
 	Can't print these settings: see the Summary	Nije moguće štampati s ovim postavkama: pogledajte Sažetak
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK boje se štampaju vlastitim vrijednostima; kad je isključeno, prolaze i kroz postavke boja.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK boje se štampaju vlastitim vrijednostima; kad je isključeno, prolaze i kroz postavke boja.
 	Collate	Složi po kopijama
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Kompozitne boje se pretvaraju u njega; separacije se razdvajaju njime kad je CMYK profil.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Kompozitne boje se pretvaraju u njega; separacije se razdvajaju njime kad je CMYK profil.
 	Convert All Spot Colors to Process	Pretvori sve spot boje u procesne
 	Convert {name} to process	Pretvori {name} u procesnu
 	Keep {name} as spot	Zadrži {name} kao spot
@@ -3045,7 +3045,7 @@ digits	Malayalam	Malajalam
 	Flatness:	Ravnost:
 	Frequencies and angles are the output device's to apply.	Frekvencije i uglove primjenjuje izlazni uređaj.
 	General › Placement › X	Općenito › Postavljanje › X
-	How colours outside the press's gamut are separated.	Kako se razdvajaju boje izvan gamuta štamparije.
+	How colors outside the press's gamut are separated.	Kako se razdvajaju boje izvan gamuta štamparije.
 	Ignore Artboards (all the art as one page)	Zanemari radne ploče (sav crtež kao jedna stranica)
 	Image:	Slika:
 	Marks and Bleed	Oznake i napust
@@ -4487,6 +4487,188 @@ effect	Points	Tačke
 	Difference	Razlika
 	Flatten Transparency	Spljošti prozirnost
 	Fonts	Fontovi
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Primijeni {style}
+	Available to all apps	Dostupno svim aplikacijama
+	Cancel the download	Otkaži preuzimanje
+	Cancel the download of {style}	Otkaži preuzimanje stila {style}
+	Couldn't save where this family should be available: {error}	Nije moguće sačuvati gdje ova porodica treba biti dostupna: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Ostavljeno u sistemskom folderu fontova jer su kopije izmijenjene: {files}
+	Couldn't copy to your system's fonts folder: {error}	Nije moguće kopirati u sistemski folder fontova: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Nije kopirano u sistemski folder fontova: smeta datoteka {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Nije kopirano u sistemski folder fontova: datoteka {file} već sadrži font s nazivom {name}
+	Couldn't download	Preuzimanje nije uspjelo
+	Couldn't install	Instaliranje nije uspjelo
+	Couldn't remove	Uklanjanje nije uspjelo
+	Couldn't update system fonts	Ažuriranje sistemskih fontova nije uspjelo
+	Designed by {designer}	Dizajn: {designer}
+	Downloading	Preuzimanje
+	Install All	Instaliraj sve
+	Install for All Apps	Instaliraj za sve aplikacije
+	More Install All options	Više opcija za Instaliraj sve
+	Install for Craft Apps Only	Instaliraj samo za aplikacije Craft
+	Install {style}	Instaliraj {style}
+	Installed on this system	Instalirano na ovom sistemu
+	Installing	Instaliranje
+	Keep in Craft apps only	Zadrži samo u aplikacijama Craft
+	Kept in Craft apps only	Zadržano samo u aplikacijama Craft
+	Languages · {n}	Jezici · {n}
+	{list} and {n} more	{list} i još {n}
+	License	Licenca
+	License text	Tekst licence
+	Loading…	Učitavanje…
+	Make available to all apps	Učini dostupnim svim aplikacijama
+	No styles	Nema stilova
+	Not curated	Nije pregledano
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Ova porodica dolazi iz izvora koji ste vi dodali ({url}). Craft ne pregledava njegove fontove ni njihove licence.
+	Select a font to see its styles.	Odaberite font da vidite njegove stilove.
+	Notice	Pravna napomena
+	Only in Craft apps: {reason}	Samo u aplikacijama Craft: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Pregled preuzima ovaj font ({size}) za ovu sesiju, bez instaliranja.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Ukloni sve
+	Remove {style}	Ukloni {style}
+	Removing	Uklanjanje
+	Retry	Pokušaj ponovo
+	Show License Text	Prikaži tekst licence
+	Show Notice	Prikaži pravnu napomenu
+@plural	{n} style|{n} styles	{n} stil|{n} stila|{n} stilova
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	Instaliran {n} stil|Instalirana {n} stila|Instalirano {n} stilova
+	Some styles haven't been copied to your system's fonts folder yet	Neki stilovi još nisu kopirani u sistemski folder fontova
+	System fonts are removed with your system's own font tools.	Sistemski fontovi se uklanjaju alatima za fontove vašeg sistema.
+	Remove it with your system's font tools	Uklonite ga alatima za fontove vašeg sistema
+	Updating system fonts	Ažuriranje sistemskih fontova
+	Upstream: {url}	Izvorni projekat: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Nije moguće ukloniti kopije iz sistemskog foldera fontova: {error}
+	Preview of {family} unavailable	Pregled porodice {family} nije dostupan
+	Unavailable	Nedostupno
+	Add a source	Dodaj izvor
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Izvor koji dodate niko ne pregledava: dodajte samo indekse kojima vjerujete. Svaki font se ipak prije upotrebe provjerava prema svom indeksu.
+	Added. It downloads once downloads are allowed.	Dodano. Izvor će se preuzeti kada preuzimanja budu dozvoljena.
+	Allow downloads to update	Dozvolite preuzimanja za ažuriranje
+	Changed since added	Promijenjeno od dodavanja
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Indeks na ovoj adresi nije onaj koji je prvi put preuzet s nje. Provjerite izvor prije nego što nešto instalirate iz njega.
+	The source couldn't be added: {error}	Nije moguće dodati izvor: {error}
+	The source couldn't be removed: {error}	Nije moguće ukloniti izvor: {error}
+	Downloading the sources…	Preuzimanje izvora…
+@plural	{n} family|{n} families	{n} porodica|{n} porodice|{n} porodica
+	Index address	Adresa indeksa
+	Font list from {date}	Lista fontova od {date}
+	Remove {source}	Ukloni {source}
+	Font sources	Izvori fontova
+	Update sources	Ažuriraj izvore
+	All categories	Sve kategorije
+	All sources	Svi izvori
+	Allow Downloads	Dozvoli preuzimanja
+	Allow font downloads	Dozvoli preuzimanje fontova
+	Alphabet	Abeceda
+	Answer the question about downloads first.	Prvo odgovorite na pitanje o preuzimanjima.
+	Any language	Bilo koji jezik
+	Any script	Bilo koje pismo
+	Apply {family}	Primijeni {family}
+	Cancel the download of {family}	Otkaži preuzimanje porodice {family}
+	Families	Porodice fontova
+	Clear Filters	Očisti filtere
+	Clear Search	Očisti pretragu
+	Keep fonts in Craft apps only	Zadrži fontove samo u aplikacijama Craft
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Isključeno: dugme Instaliraj kopira fontove i u sistemski folder fontova, za sve aplikacije. Već instalirani fontovi zadržavaju svoju postavku.
+	From each font's source, only when you install or preview a font.	Iz izvora svakog fonta, i to samo kada font instalirate ili otvorite njegov pregled.
+	Downloads are off	Preuzimanja su isključena
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Fontovi koji nisu instalirani prikazuju uzorak tek kada otvorite njihov pregled. Ništa se ne preuzima dok to ne dozvolite.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Filteri sužavaju listu. Očistite ih da pretražite sve fontove.
+@plural	Filters: {n} on|Filters: {n} on	Filteri: {n} uključen|Filteri: {n} uključena|Filteri: {n} uključeno
+	Hide installed fonts	Sakrij instalirane fontove
+	The font indexes can't be read: {error}	Indekse fontova nije moguće pročitati: {error}
+	Install {family}	Instaliraj {family}
+	Fonts you install from Browse go here, for every Craft app.	Ovdje se nalaze fontovi koje instalirate s kartice Pregledaj, za svaku aplikaciju Craft.
+	Installed from {source}	Instalirano iz izvora {source}
+	The {source} family of this name is installed. Install offers to replace it.	Porodica s ovim nazivom instalirana je iz izvora {source}. Dugme Instaliraj nudi njenu zamjenu.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Svaka aplikacija Craft koristi fontove iz skladišta fontova. Sistemski fontovi se dodaju i uklanjaju alatima za fontove vašeg sistema.
+	Nothing is installed until you allow downloads.	Ništa se ne instalira dok ne dozvolite preuzimanja.
+	Can't open the font list	Nije moguće otvoriti listu fontova
+	The list on this computer is damaged. Your installed fonts still work.	Lista na ovom računaru je oštećena. Vaši instalirani fontovi i dalje rade.
+	A newer font list couldn't be used in full, so the list in use stays.	Noviju listu fontova nije bilo moguće koristiti u cijelosti, pa ostaje trenutna lista.
+	A newer font list needs an app update.	Novija lista fontova zahtijeva ažuriranje aplikacije.
+	A newer font list failed its check, so it wasn't used.	Novija lista fontova nije prošla provjeru, pa nije korištena.
+	The font list offered is older than the one in use, so it wasn't used.	Ponuđena lista fontova starija je od trenutne, pa nije korištena.
+	Couldn't check for a newer font list. Showing the built-in list.	Nije moguće provjeriti postoji li novija lista fontova. Prikazuje se ugrađena lista.
+	Couldn't check for a newer font list. Showing the list from {date}.	Nije moguće provjeriti postoji li novija lista fontova. Prikazuje se lista od {date}.
+	Loading fonts…	Učitavanje fontova…
+	Looking for installed fonts…	Traženje instaliranih fontova…
+	More options for {family}	Više opcija za {family}
+	{shown} of {total} families	Porodice: {shown} od {total}
+	No installed fonts match	Nema odgovarajućih instaliranih fontova
+	No fonts match	Nema odgovarajućih fontova
+	No fonts match “{text}”	Nijedan font ne odgovara pretrazi „{text}”
+	This family comes from a source you added. Craft doesn't review it.	Ova porodica dolazi iz izvora koji ste vi dodali. Craft je ne pregledava.
+	You're offline	Niste povezani s internetom
+	Samples load when you reconnect.	Uzorci će se učitati kada se ponovo povežete.
+	Font previews are unavailable	Pregledi fontova nisu dostupni
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Server za preglede {server} nije dostupan: {error}. Provjerite adresu u Postavke → Napredno.
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent}% od {size}
+	Remove…	Ukloni…
+	Try {family} again	Pokušaj ponovo za {family}
+	Same name installed	Instaliran je font istog naziva
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Font instaliran izvan skladišta fontova ima ovaj naziv. Uklonite ga alatima za fontove vašeg sistema da biste instalirali ovaj.
+	Sample Text	Uzorak teksta
+@id	fontsBrowse.script	Pismo
+	Browse	Pregledaj
+	Category	Kategorija
+	Install	Instaliraj
+	Installed	Instalirano
+@id	fontsBrowse.tabInstalled	Instalirani
+	Source	Izvor
+	Sample	Uzorak
+@id	fontsPanel.display	Za naslove
+@id	fontPicker.scriptFilter	Pismo
+@id	fontPicker.classScript	Pisani
+@id	fontsBrowse.variable	Varijabilni
+@id	fontPicker.formatVariable	Varijabilni
+	Search fonts	Pretraži fontove
+	Search installed fonts	Pretraži instalirane fontove
+	Selected text	Odabrani tekst
+	Sentence	Rečenica
+	Show Details	Prikaži detalje
+	Show Installed	Prikaži instalirane
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	Nije moguće učitati {n} izvor fontova|Nije moguće učitati {n} izvora fontova|Nije moguće učitati {n} izvora fontova
+	Try Again	Pokušaj ponovo
+	Try another name.	Pokušajte s drugim nazivom.
+	Your text	Vaš tekst
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	Porodica {family} ima veličinu {size} i dolazi iz izvora {source}. Vaš odgovor važi za svaku aplikaciju ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	Porodica {family} ima veličinu {size} i dolazi sa {host}, servera izvora {source} koji ste vi dodali. Vaš odgovor važi za svaku aplikaciju ArtCraft.
+	Allow font downloads?	Dozvoliti preuzimanje fontova?
+	Downloads stay allowed until you turn them off.	Preuzimanja ostaju dozvoljena dok ih ne isključite.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager preuzima porodicu {family} ({size}) iz izvora {source} i provjerava svaku datoteku prije upotrebe.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager preuzima porodicu {family} ({size}) sa {host}, servera izvora {source} koji ste vi dodali, i provjerava svaku datoteku prije upotrebe.
+	Download from {source}?	Preuzeti iz izvora {source}?
+	The Craft apps only setting couldn't be applied: {error}	Nije moguće primijeniti postavku „samo u aplikacijama Craft”: {error}
+	Download canceled.	Preuzimanje je otkazano.
+	{family} is installed.	Porodica {family} je instalirana.
+	Font store	Skladište fontova
+	Handwriting	Rukopisni
+	Monospace	Jednake širine
+	There are no font files to remove.	Nema datoteka fontova za uklanjanje.
+	Not Now	Ne sada
+	Only you can make this change, with your own click or key press. An automation client can't.	Ovu promjenu možete napraviti samo vi, vlastitim klikom ili pritiskom tipke. Klijent za automatizaciju to ne može.
+	{family} couldn't be removed: {error}	Nije moguće ukloniti porodicu {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Aplikacije Craft prestat će koristiti ovaj font. Dokumenti koji ga koriste prikazivat će drugi font umjesto njega.
+	Remove {family}?	Ukloniti {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	Porodica {family} već je instalirana iz izvora {installed}. Zamijeniti je verzijom iz izvora {source}?
+	Replace {family}?	Zamijeniti {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	Porodica {family} iz izvora {installed} upravo se instalira. Kada se to završi, možete je zamijeniti verzijom iz izvora {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Font iz izvora {installed} upravo se uklanja. Pokušajte ponovo kada se to završi.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Font instaliran izvan skladišta fontova već ima naziv porodice {family} ili jednog od njenih stilova, a skladište fontova ga ne može zamijeniti. Da biste instalirali verziju iz izvora {source}, prvo uklonite taj font alatima za fontove vašeg sistema.
+	{family} can't be installed	Porodicu {family} nije moguće instalirati
+	Sans serif	Bez serifa
+	Serif	Serifni
+	The download setting couldn't be saved: {error}	Nije moguće sačuvati postavku preuzimanja: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Nije moguće ažurirati fontove za {families} u sistemskom folderu fontova. Otvorite porodicu da vidite razlog.
+	Your system's fonts folder couldn't be updated: {error}	Nije moguće ažurirati sistemski folder fontova: {error}
 	Off	Isključeno
 	above	iznad
 	Square	Kvadrat
@@ -4661,7 +4843,7 @@ effect	Regular	Obično
 	System	Sistem
 	  — substituted by {style}	  — zamijenjeno stilom {style}
 	  — {n} characters from another font	  — {n} znakova iz drugog fonta
-	All Scripts	Sve skripte
+	All Scripts	Sva pisma
 	Any Kind	Bilo koja vrsta
 	Font Technology	Tehnologija fonta
 font-technology	Variable	Varijabilni

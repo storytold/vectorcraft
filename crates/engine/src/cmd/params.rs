@@ -46,115 +46,24 @@ use vectorcraft_apischema::shown_key;
 use super::{bad, color_is_finite, command_specs, find_command};
 use crate::Result;
 
-/// What a params description says about the keys of the params object.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ParamKeys<'a> {
-    /// The keys it names.
-    pub keys: Vec<&'a str>,
-    /// Its `…` entries, without the `…`.
-    pub more: Vec<&'a str>,
-}
+mod text;
 
-/// The text between the braces of the object `doc` starts with and what follows it, or why it
-/// has none.
-pub(crate) fn object_body(doc: &str) -> std::result::Result<(&str, &str), String> {
-    // (Named, not written in the `Err`: these are for the tests of the descriptions, not messages
-    // the app shows, which the message catalogs would have to translate.)
-    let (no_object, not_closed) = ("the description doesn't start with the params object `{…}`", "the params object `{…}` isn't closed");
-    if !doc.starts_with('{') {
-        return Err(no_object.into());
-    }
-    let (mut depth, mut quote) = (0usize, None);
-    for (i, c) in doc.char_indices() {
-        match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '`') => quote = Some(c),
-            (None, '{' | '[' | '(') => depth += 1,
-            (None, '}' | ']' | ')') => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Ok((doc.get(1..i).unwrap_or_default(), doc.get(i + 1..).unwrap_or_default()));
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(not_closed.into())
-}
-
-/// `s` split at each `sep` that is outside brackets, quotes and backticks.
-pub(crate) fn split_top(s: &str, sep: char) -> Vec<&str> {
-    let (mut out, mut depth, mut quote, mut start) = (Vec::new(), 0usize, None, 0);
-    for (i, c) in s.char_indices() {
-        match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '`') => quote = Some(c),
-            (None, '{' | '[' | '(') => depth += 1,
-            (None, '}' | ']' | ')') => depth = depth.saturating_sub(1),
-            (None, _) if c == sep && depth == 0 => {
-                out.push(s.get(start..i).unwrap_or_default());
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    out.push(s.get(start..).unwrap_or_default());
-    out
-}
-
-pub(crate) fn is_key(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
+pub use text::ParamKeys;
+#[cfg(test)]
+pub(crate) use text::is_key;
+pub(crate) use text::{object_body, split_top};
 
 /// The keys a params description names, or what in it doesn't read as one.
 pub fn doc_keys(doc: &str) -> std::result::Result<ParamKeys<'_>, String> {
     #[cfg(test)]
     PARSES.with(|n| n.set(n.get() + 1));
-    let mut out = ParamKeys::default();
-    let (mut body, mut rest) = object_body(doc)?;
-    let mut entries = split_top(body, ',');
-    // `{…} or {…}`, `{…} | {…}`: the objects the command takes instead.
-    while let Some(next) = rest.trim_start().strip_prefix("or ").or_else(|| rest.trim_start().strip_prefix("| ")).filter(|r| r.starts_with('{')) {
-        (body, rest) = object_body(next)?;
-        entries.extend(split_top(body, ','));
-    }
-    for entry in entries.into_iter().map(str::trim).filter(|e| !e.is_empty()) {
-        if let Some(more) = entry.strip_prefix('…') {
-            out.more.push(more.trim());
-            continue;
-        }
-        // `a?|b?: note` names two keys, and so does `a?: note | b?: note`; in `a?: x|y` the `y`
-        // is a value.
-        let mut noted = false;
-        for alternative in split_top(entry, '|') {
-            let head = alternative.split([':', '=', '(']).next().unwrap_or_default();
-            let rest = alternative.get(head.len()..).unwrap_or_default();
-            let name = head.trim().trim_end_matches('?').trim_end();
-            if !noted {
-                if !is_key(name) {
-                    let start: String = entry.chars().take(60).collect();
-                    let why = format!("`{start}` doesn't start with a parameter name");
-                    return Err(why);
-                }
-                out.keys.push(name);
-                noted = !rest.is_empty();
-            } else if is_key(name) && (head.trim_end().ends_with('?') || rest.starts_with(':')) {
-                out.keys.push(name);
-            }
-        }
-    }
-    Ok(out)
+    text::doc_keys(doc)
 }
 
 /// The commands whose keys a `…` entry stands for: those it names after `as` or `of` (`settings as
 /// file.new`, `the PDF options of document.exportPdf`), not one it only points to (`see …`).
 fn named_commands(more: &str) -> impl Iterator<Item = &'static super::CommandSpec> + '_ {
-    let words: Vec<&str> = more.split_whitespace().collect();
-    let id = |w: &str| find_command(w.trim_matches(|c: char| !c.is_ascii_alphanumeric()));
-    (1..words.len()).filter_map(move |i| id(words.get(i)?).filter(|_| matches!(words.get(i - 1), Some(&"as" | &"of"))))
+    text::named_ids(more).filter_map(find_command)
 }
 
 /// Every key command `doc` accepts, the keys of the commands its `…` entries name included.
@@ -360,9 +269,26 @@ fn nearest<'a>(key: &str, keys: &[&'a str]) -> Option<&'a str> {
     (near.0 <= most).then_some(near.1)
 }
 
-/// `params` has only keys the description `doc` of command `id` names, or the parameter error
-/// naming the first one it doesn't, with the nearest accepted key or the accepted ones.
+/// `params` of command `id` are an object or null (none given), or the parameter error naming the
+/// kind of value they are: every key looked up in another value would read as left out, and the
+/// command would run with its defaults. The error leaves the value's content out, which can hold a
+/// path that the control channel hides from its client.
+pub fn check_object(id: &str, params: &Value) -> Result<()> {
+    let got = match params {
+        Value::Null | Value::Object(_) => return Ok(()),
+        Value::Array(_) => "an array",
+        Value::String(_) => "a string",
+        Value::Number(_) => "a number",
+        Value::Bool(_) => "true or false",
+    };
+    Err(bad(id, format!("the params must be an object, not {got}")))
+}
+
+/// `params` are an object or null ([`check_object`]) and have only keys the description `doc` of
+/// command `id` names, or the parameter error naming the first one it doesn't, with the nearest
+/// accepted key or the accepted ones.
 pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_object(id, params)?;
     let Value::Object(given) = params else { return Ok(()) };
     if given.is_empty() {
         return Ok(());
@@ -408,6 +334,58 @@ pub(crate) fn check_exclusive_keys(id: &str, params: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The type command `id`, described by `doc`, reads its top-level param `key` as when `key` says
+/// which file to use: a list under `paths` and `files`, and a string under every other key that
+/// names a file or a folder ([`super::key_location`]) and under `dataBase64`, the bytes given in
+/// place of a file, with its text (`data`, `csv`, `svg` or `xml`) and `name` beside it. `None` for
+/// any other key.
+fn file_value_type(id: &str, doc: &'static str, key: &str) -> Option<&'static str> {
+    let text = match key {
+        "dataBase64" => true,
+        "data" | "csv" | "svg" | "xml" | "name" => takes_key(doc, "dataBase64"),
+        _ => {
+            super::key_location(key)?;
+            // A key that names part of the document in this command is the command's to read.
+            super::ParamsPlace::of(id).member(key, None).1?;
+            !matches!(key, "paths" | "files")
+        }
+    };
+    text.then_some("a string").or((key == "paths" || key == "files").then_some("a list"))
+}
+
+/// Checks top-level file parameter types for command `id` using `doc` ([`file_value_type`]).
+/// Reports the first value of the wrong type. Commands handle explicit nulls, and plug-in
+/// manifests define parameter types for `plugin.run` and the plug-in's own commands.
+pub fn check_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_file_values_of(id, doc, params, |_| true)
+}
+
+/// [`check_file_values`] for a saved step that is played: a key `doc` doesn't name is one the
+/// command no longer reads, and passes.
+pub fn check_saved_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_file_values_of(id, doc, params, |key| takes_key(doc, key))
+}
+
+/// [`check_file_values`] for the keys `checked` picks.
+fn check_file_values_of(id: &str, doc: &'static str, params: &Value, checked: impl Fn(&str) -> bool) -> Result<()> {
+    let Value::Object(given) = params else { return Ok(()) };
+    if id == "plugin.run" || super::plugin::is_command_id(id) {
+        return Ok(());
+    }
+    for (key, v) in given.iter().filter(|(key, _)| checked(key)) {
+        let wrong = match file_value_type(id, doc, key) {
+            _ if v.is_null() => None,
+            Some("a list") if v.is_array() => None,
+            Some("a string") if v.is_string() => None,
+            what => what,
+        };
+        if let Some(what) = wrong {
+            return Err(bad(id, format!("`{key}` must be {what}")));
+        }
+    }
+    Ok(())
+}
+
 /// The parameter error of command `id` for `key`, which isn't one of `keys`: with the nearest of
 /// them, or all of them.
 pub(crate) fn unknown(id: &str, key: &str, keys: &[&str]) -> crate::EngineError {
@@ -429,6 +407,18 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("object.setLiveShape", "items", &["id", "corners"]),
     ("addon.pathtools.cornerSet", "items", &["id", "anchors"]),
     ("addon.pathtools.cornerRemove", "items", &["id", "anchors"]),
+    ("path.moveAnchors", "with", &["id", "anchors", "select", "outline"]),
+    ("path.moveAnchors", "meshPoints", &["id", "index", "points"]),
+    ("object.nudge", "with", &["id", "anchors", "segments", "select", "outline"]),
+    ("object.nudge", "meshPoints", &["id", "index", "points"]),
+    ("path.setHandle", "with", &["id", "subpath", "anchor", "which"]),
+    ("path.setHandle", "follow", &["id", "anchors"]),
+    ("path.moveHandles", "follow", &["id", "anchors"]),
+    ("path.removeAnchor", "with", &["id", "anchors"]),
+    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t"]),
+    ("path.editSegment", "with", &["id", "subpath", "segment", "reversed"]),
+    ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
+    ("path.reshapeSegment", "follow", &["id", "anchors"]),
 ];
 
 /// Each object in the arrays [`MEMBER_KEYS`] names for command `id` has only the keys it lists, or
@@ -467,8 +457,11 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
 /// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
-/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse, and a
-/// stored `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers.
+/// for a filter that keeps one must have four finite coefficients and a finite inverse, a
+/// Transform effect's stored `moveMap` and `referenceMap` four finite coefficients, a stored
+/// `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers, and a stored
+/// `_rasterEffects` for Transform must be a list of raster and Transform effects. A `textureImage` must be
+/// a texture's text or name a file with text ([`super::effectcmd::check_texture_type`]).
 /// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
 /// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
 /// and an unknown effect is the command's to report.
@@ -489,14 +482,29 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     if let Some(key) = given.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(unknown(id, key, &keys));
     }
-    if matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer")
+    if vectorcraft_render::effects::pixel::TEXTURE_BASIS_EFFECTS.contains(&effect)
         && let Some(basis) = given.get("_textureBasis")
         && vectorcraft_render::effects::pixel::valid_texture_basis(basis).is_none()
     {
         return Err(bad(id, "`_textureBasis` must be four finite coefficients [a, b, c, d] with a finite inverse"));
     }
+    if effect == "distort.transform"
+        && let Some(key) =
+            ["moveMap", "referenceMap"].into_iter().find(|k| given.get(*k).is_some_and(|m| !vectorcraft_render::effects::valid_placement_map(m)))
+    {
+        return Err(bad(id, format!("`{key}` must be four finite coefficients [a, b, c, d]")));
+    }
     if given.get("_scaled").is_some_and(|v| vectorcraft_render::effects::pixel::valid_scaled(effect, v) == Some(false)) {
         return Err(bad(id, "`_scaled` must be an object of the effect's sizes as numbers"));
+    }
+    if effect == "distort.transform"
+        && let Some(stored) = given.get("_rasterEffects")
+        && !vectorcraft_render::effects::valid_stored_raster_effects(stored)
+    {
+        return Err(bad(id, "`_rasterEffects` must be a list of raster effects and Transform effects {id, params, visible}"));
+    }
+    if let Some(texture) = given.get(vectorcraft_render::effects::pixel::TEXTURE_IMAGE) {
+        super::effectcmd::check_texture_type(id, texture)?;
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
@@ -529,9 +537,10 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     if effect == vectorcraft_render::effects::SVG_FILTER && given.contains_key("name") && !given.contains_key("xml") {
         return Err(bad(id, "an SVG filter is named by its id: give `xml` with `name`"));
     }
-    // A Warp's map is one this build draws: 0, the earlier map, or its style's Bézier net.
+    // A Warp's or Free Distort's map is one this build draws: 0, the earlier map, or 1, a Warp
+    // style's Bézier net or Free Distort's map of each point by itself.
     let newest = vectorcraft_render::effects::WARP_NET;
-    if effect.starts_with("warp.")
+    if vectorcraft_render::effects::takes_map_version(effect)
         && let Some(v) = given.get("version")
         && vectorcraft_render::effects::warp_version(v).is_none()
     {
@@ -543,6 +552,7 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_halftone_style(id, effect, params)?;
     check_effect_halftone_screening(id, effect, params)?;
     check_effect_halftone_inks(id, effect, params)?;
+    check_effect_vector_bevel(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)
 }
 
@@ -556,6 +566,33 @@ pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value
         return Ok(());
     }
     Err(bad(id, format!("`style` must be one of {}", style_ids(", "))))
+}
+
+/// The `profile`, `direction` and `join` in `params` of Vector Bevel (`effect`), as command `id`
+/// was given them: a parameter error unless each present value names a known choice, in any letter
+/// case. `effect.apply` and `effect.setParams` run this themselves before they edit, as they run
+/// [`check_effect_halftone_style`].
+pub(crate) fn check_effect_vector_bevel(id: &str, effect: &str, params: &Value) -> Result<()> {
+    use vectorcraft_render::effects::vector_bevel::{VECTOR_BEVEL, direction_id, join_id, profile_id, profile_ids};
+    if effect != VECTOR_BEVEL {
+        return Ok(());
+    }
+    if let Some(v) = params.get("profile")
+        && v.as_str().and_then(profile_id).is_none()
+    {
+        return Err(bad(id, format!("`profile` must be one of {}", profile_ids(", "))));
+    }
+    if let Some(v) = params.get("direction")
+        && v.as_str().and_then(direction_id).is_none()
+    {
+        return Err(bad(id, "`direction` must be `inside` or `outside`"));
+    }
+    if let Some(v) = params.get("join")
+        && v.as_str().and_then(join_id).is_none()
+    {
+        return Err(bad(id, "`join` must be `miter`, `round` or `bevel`"));
+    }
+    Ok(())
 }
 
 /// The `screening`, `minDot`, `spread` and `seed` in `params` of Vector Halftone (`effect`), as
@@ -580,7 +617,7 @@ pub(crate) fn check_effect_halftone_inks(id: &str, effect: &str, params: &Value)
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
 /// them: `precision` a number of points from 0.001 to 10, and `removeRedundantPoints` and
-/// `removeUnpainted` true or false. `effect.apply` and `effect.setParams` run this themselves
+/// `removeUnpainted` true or false, as `afterPaint` is. `effect.apply` and `effect.setParams` run this themselves
 /// before they edit, as they run [`check_effect_color`].
 pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) -> Result<()> {
     use vectorcraft_render::effects;
@@ -592,7 +629,7 @@ pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) ->
     {
         return Err(bad(id, "precision must be from 0.001 to 10 pt"));
     }
-    for key in ["removeRedundantPoints", "removeUnpainted"] {
+    for key in ["removeRedundantPoints", "removeUnpainted", effects::PATHFINDER_AFTER_PAINT] {
         if params.get(key).is_some_and(|v| !v.is_boolean()) {
             return Err(bad(id, format!("`{key}` must be true or false")));
         }
@@ -642,9 +679,10 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
 
 /// A value of the type effect `effect` reads for `key`, a parameter its params description names
 /// without a dialog default: the earlier 3D Perspective and light (`perspective`, `lightAzimuth`,
-/// `lightElevation`) and Scribble `variation` are numbers, an Outline Stroke's `width` is a number
-/// and a Gaussian Blur's `linear` is true or false. A Pathfinder effect's `precision` is a number and
-/// its `removeRedundantPoints` and `removeUnpainted` are true or false. A Glass, Texturizer or Rough
+/// `lightElevation`) and Scribble `variation` are numbers, an Outline Stroke's `width` is a number,
+/// and a Gaussian Blur's `linear`, a Feather's `wide`, a Warp's or Twist's `strokeBounds` and the `onArt` of
+/// Outline Stroke, Scribble and Convert to Shape are true or false. A Pathfinder effect's `precision` is a number and
+/// its `removeRedundantPoints`, `removeUnpainted` and `afterPaint` are true or false. A Glass, Texturizer or Rough
 /// Pastels `textureImage`, an SVG filter's `name` and `xml`, a Warp's `version`, the `style` of Crop
 /// Marks, Mosaic Tiles' and Patchwork's `_scaled` and an Extrude & Bevel's custom `bevelName` and
 /// `bevelProfile` have checks of their own; they aren't listed.
@@ -656,8 +694,14 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
         "variation" if effect == "stylize.scribble" => number(),
         "width" if effect == "path.outlineStroke" => number(),
         "linear" if effect == "blur.gaussian" => Some(Value::Bool(false)),
+        effects::STROKE_BOUNDS if effects::takes_stroke_bounds(effect) => Some(Value::Bool(false)),
+        "onArt" if effects::takes_on_art(effect) => Some(Value::Bool(false)),
+        "wide" if effect == "stylize.feather" => Some(Value::Bool(false)),
+        "scaleSharesSwapped" | "randomSettled" if effect == "distort.transform" => Some(Value::Bool(false)),
         "precision" if effects::takes_pathfinder_options(effect) => number(),
-        "removeRedundantPoints" | "removeUnpainted" if effects::takes_pathfinder_options(effect) => Some(Value::Bool(false)),
+        "removeRedundantPoints" | "removeUnpainted" | effects::PATHFINDER_AFTER_PAINT if effects::takes_pathfinder_options(effect) => {
+            Some(Value::Bool(false))
+        }
         _ => None,
     }
 }
@@ -822,8 +866,6 @@ pub const UNCHECKED: &[&str] = &[
     "library.renameGroup",
     "library.use",
     "links.placementOptions",
-    "livePaint.fill",
-    "livePaint.strokeEdge",
     "magicWand.set",
     "object.align",
     "object.blend.make",
@@ -838,7 +880,6 @@ pub const UNCHECKED: &[&str] = &[
     "object.rasterize",
     "object.repeat.options",
     "object.setOverprint",
-    "object.setProps",
     "object.slice.divide",
     "object.slice.options",
     "object.transformAgain",
@@ -877,7 +918,6 @@ pub const UNCHECKED: &[&str] = &[
     "transparency.disableOpacityMask",
     "transparency.enableOpacityMask",
     "transparency.linkOpacityMask",
-    "transparency.set",
     "transparency.setOpacityMask",
     "transparency.unlinkOpacityMask",
     "type.pathOptions",
@@ -954,12 +994,12 @@ const NO_FORMAT: &str = "no format takes it (see document.formats)";
 /// Why a save option that no save format reads is refused.
 const NO_SAVE_FORMAT: &str = "no save format takes it (see file.formatOptions)";
 
-/// The format ids Export for Screens writes: the writable formats, those exporter plug-ins add
-/// included, but those it doesn't write.
+/// The format ids Export for Screens writes in this build: the writable formats, those exporter
+/// plug-ins add included, but those it doesn't write.
 pub fn screen_formats() -> Vec<&'static str> {
-    use super::fileio::{FORMATS, SCREEN_UNWRITTEN_FORMATS, plugin_formats};
+    use super::fileio::{FORMATS, plugin_formats, writes_for_screens};
     let added = plugin_formats();
-    FORMATS.iter().chain(added.iter().copied()).filter(|f| f.write && !SCREEN_UNWRITTEN_FORMATS.contains(&f.id)).map(|f| f.id).collect()
+    FORMATS.iter().chain(added.iter().copied()).filter(|f| writes_for_screens(f)).map(|f| f.id).collect()
 }
 
 /// The keys a format row of Export for Screens, and the settings of a format, take: the row's own
@@ -974,9 +1014,10 @@ fn screen_option_keys() -> Vec<&'static str> {
     keys
 }
 
-/// A format row of Export for Screens, or the settings of a format, without the keys the export
-/// refuses in it ([`check_screen_rows`]), inside `marks`, `svg` and the other object options too:
-/// a saved row or preset that holds a key that is no longer read loads without it.
+/// A format row of Export for Screens without the keys the export refuses in it
+/// ([`check_screen_rows`]), inside `marks`, `svg` and the other object options too: a saved row
+/// that holds a key that is no longer read loads without it. The settings of a format go through
+/// [`drop_unread_format_settings`].
 pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
     fn retain_tree(o: &mut serde_json::Map<String, Value>, schema: &serde_json::Map<String, Value>) {
         o.retain(|k, _| schema.contains_key(k));
@@ -994,6 +1035,14 @@ pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
             retain_tree(v, schema);
         }
     }
+}
+
+/// The settings of format `format` in Export for Screens without the keys the export refuses in them
+/// ([`drop_unread_row_options`]) and without a row's own keys (`ppi`, `scale`, `suffix`…), which
+/// only a row of `formats` sets. DXF and DWG settings keep `scale`, an option of the drawing.
+pub fn drop_unread_format_settings(format: &str, settings: &mut serde_json::Map<String, Value>) {
+    settings.retain(|k, _| !super::fileio::is_screen_row_key(format, k));
+    drop_unread_row_options(settings);
 }
 
 /// [`option_trees`] of Export for Screens: its remembered settings mark PDF security whose
@@ -1136,30 +1185,75 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
     check_option_keys(id, "", given, &keys, why_not, &trees)
 }
 
-/// [`check_keys`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
+/// [`check_object`], [`check_keys`], [`check_file_values`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
 /// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds and
 /// [`check_export_options`] for an export. A command the engine doesn't have passes: running it reports that.
+/// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
 pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
-/// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
-fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
-    let Some(spec) = find_command(id) else { return Ok(()) };
-    if id == "addon.document.floodFillArtboards" && !params.is_null() && !params.is_object() {
-        return Err(bad(id, "params must be an object or null"));
+/// Whether the `effect.setParams` angle is clockwise. A missing or null word uses the default.
+pub(crate) fn scribble_angle_is_clockwise(id: &str, params: &Value) -> Result<bool> {
+    match params.get("scribbleAngle") {
+        None | Some(Value::Null) => Ok(false),
+        Some(way) => match way.as_str() {
+            Some("clockwise") => Ok(true),
+            Some("counterclockwise") => Ok(false),
+            _ => Err(bad(id, "`scribbleAngle` must be counterclockwise or clockwise")),
+        },
     }
-    if let ("effect.apply" | "appearance.addEffect", Some(effect), Some(given)) =
-        (id, super::effectcmd::requested_effect(params), params.get("params"))
+}
+
+/// Refuses an unknown `scribbleAngle` word in the saved step `(id, params)`, or in a step or the
+/// preview of a saved batch, before the first step runs: a batch that stops later leaves the files it
+/// wrote. Keys that a command no longer reads still pass, as in [`check_saved_file_values`].
+pub(crate) fn check_saved_scribble_angles(id: &str, params: &Value) -> Result<()> {
+    if id == "effect.setParams" {
+        return scribble_angle_is_clockwise(id, params).map(drop);
+    }
+    if !matches!(id, "command.batch" | "action.batch") {
+        return Ok(());
+    }
+    if let Some(preview) = params.get("preview") {
+        check_saved_scribble_angles(preview["command"].as_str().unwrap_or_default(), &preview["params"])?;
+    }
+    for (i, step) in params.get("commands").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let step_id = step["command"].as_str().unwrap_or_default();
+        check_saved_scribble_angles(step_id, &step["params"]).map_err(|e| match id {
+            "action.batch" => bad(id, super::fileio::action_step(i, step_id, &e.to_string())),
+            _ => e,
+        })?;
+    }
+    Ok(())
+}
+
+/// Check each step of a top-level batch, those of an `action.batch` in it included, and each basic shape in a
+/// bounded drawing trail.
+fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
+    let Some(spec) = find_command(id) else {
+        return if in_batch && super::plugin::is_command_id(id) { check_object(&shown_key(id), params) } else { Ok(()) };
+    };
+    // Before the checks below read a key, and for the commands in [`UNCHECKED`] too.
+    check_object(id, params)?;
+    if matches!(id, "effect.apply" | "appearance.addEffect") {
+        super::check_switches(params, &[super::effectcmd::DEFAULT_ON_ART], id)?;
+        if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
+            check_effect_params(id, effect, given)?;
+        }
+    } else if id == "effect.setParams" {
+        scribble_angle_is_clockwise(id, params)?;
+    }
+    // Which effect a step of a batch edits is known only when it runs, but no effect takes a file named by anything but text.
+    if id == "effect.setParams"
+        && let Some(texture) = params.get("params").and_then(|given| given.get(vectorcraft_render::effects::pixel::TEXTURE_IMAGE))
+        && texture.is_object()
     {
-        check_effect_params(id, effect, given)?;
+        super::effectcmd::check_texture_type(id, texture)?;
     }
     check_export_options(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
     if id == "object.ungroup" {
-        if !matches!(params, Value::Null | Value::Object(_)) {
-            return Err(bad(id, "params must be an object"));
-        }
         super::switch_or(params, "includeClipGroups", false, id)?;
     }
     // Expand as Wireframes's switch is checked before a batch's first step.
@@ -1171,9 +1265,10 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         super::switch_or(params, "selectShapesOnly", false, id)?;
     }
     if UNCHECKED.contains(&id) {
-        return Ok(());
+        return check_file_values(id, spec.params, params);
     }
     check_keys(id, spec.params, params)?;
+    check_file_values(id, spec.params, params)?;
     check_exclusive_keys(id, params)?;
     check_member_keys(id, params)?;
     if in_batch {
@@ -1182,6 +1277,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
             crate::font_specimen::COMMAND => crate::font_specimen::check_explicit_options(params)?,
             "document.exportFont" => crate::font_export::check_explicit_options(params)?,
             "document.exportFontFeatures" => crate::font_export::check_feature_file_options(params)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::font_install::INSTALL => crate::font_install::check_explicit_options(params)?,
             "document.exportFontCollection" => crate::font_collection::check_explicit_options(params)?,
             _ => {}
         }
@@ -1197,13 +1294,17 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     }
     let steps = match id {
         "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
-        "command.batch" | "action.batch" if !in_batch => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
+        // A nested `action.batch` checks its steps only as it runs, after the steps before it wrote their files.
+        "command.batch" | "action.batch" if !in_batch || id == "action.batch" => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
         _ => None,
     };
     let empty = Value::Object(Default::default());
     for (i, step) in steps.into_iter().flatten().enumerate() {
         if let Some(step_id) = step.get("command").and_then(Value::as_str) {
             let step_params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
+            // The batch reads an action's references to art itself.
+            let without_references = crate::action_art::without_references(step_params);
+            let step_params = without_references.as_ref().unwrap_or(step_params);
             let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
                 "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND
                     if id == "action.batch" =>

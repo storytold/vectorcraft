@@ -1,13 +1,15 @@
-use super::entries::{Drawn, Inputs, Made, raster_bytes};
+use super::entries::{Drawn, Inputs, LettersGrid, Made, raster_bytes};
 use super::work::RasterCharge;
 use super::{
-    Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
+    Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, Node, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
     peniko,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(super) use vectorcraft_doc::appearance::MAX_RASTERIZE;
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
@@ -43,9 +45,15 @@ pub(super) fn effect_paint(f: &Frame, color: vectorcraft_doc::color::Color) -> p
 /// cropped to the view when its effects only look nearby, else rendered at a lower resolution.
 pub(crate) const PIXEL_BUDGET: f64 = 8.4e6;
 
-/// Most Rasterize effects of one stack that [`Renderer::raster_fx`] draws (the last ones): each
-/// draws the content again inside the one after it.
-pub(super) const MAX_RASTERIZE: usize = 16;
+/// The largest pixels (document units) that effects on art over `rect` run on when it is drawn in
+/// pixels `px` across: larger ones where theirs would be too many ([`PIXEL_BUDGET`],
+/// [`crate::MAX_RASTER_SIDE`]).
+pub fn effect_pixel(rect: Rect, px: f64) -> f64 {
+    // The raster ([`Renderer::pixel_content`]) goes two pixels past the art on each side, and its
+    // origin lies on a whole pixel, up to one farther.
+    let (w, h) = (rect.width() + 5.0 * px, rect.height() + 5.0 * px);
+    px.max((w * h / super::pixels::pixel_content_budget()).sqrt()).max(w.max(h) / f64::from(crate::MAX_RASTER_SIDE))
+}
 
 /// The columns and rows of the image Rasterize `r` makes over `rect` (whole pixels of the image,
 /// `line` points wide at the document's raster effects resolution). `None` when the image would
@@ -55,6 +63,18 @@ pub(super) fn image_size(r: &effects::Rasterize, rect: Rect, line: f64) -> Optio
     let (cols, rows) = ((rect.width() / cell).round(), (rect.height() / cell).round());
     let side = f64::from(crate::MAX_RASTER_SIDE);
     (cols >= 1.0 && rows >= 1.0 && cols <= side && rows <= side && cols * rows <= rasterize_budget()).then_some((cols as u16, rows as u16))
+}
+
+/// The view and the edge smoothing that the image Rasterize `r` makes over `rect` draws its art with
+/// (`line` points a row at the document's raster effects resolution): the effect's own
+/// anti-aliasing, whatever the view or the export draws with.
+pub(super) fn image_grid(r: &effects::Rasterize, rect: Rect, line: f64) -> LettersGrid {
+    let anti_alias = match (r.anti_alias, r.hinted) {
+        (false, _) => crate::AntiAlias::None,
+        (true, true) => crate::AntiAlias::Type,
+        (true, false) => crate::AntiAlias::Art,
+    };
+    (r.to_pixels(rect, line), anti_alias)
 }
 
 #[cfg(test)]
@@ -265,6 +285,32 @@ pub(super) enum BitmapPasses {
     Coverage = 2,
 }
 
+/// The id that tells the Rasterize image of `n` apart from those of other objects ([`TileId::image`]).
+/// An [`effects::placed_image_group`] has the id of the path in it, whose own image its image holds.
+/// Each such group is told apart by the number of effects on that path, which falls from each group
+/// to the one nested in it.
+pub(super) fn image_owner(n: &Node) -> u64 {
+    match n.children().and_then(|c| c.first()).filter(|c| c.id == n.id) {
+        Some(inside) => {
+            let mut h = DefaultHasher::new();
+            (n.id.0, inside.appearance.effects.len()).hash(&mut h);
+            h.finish()
+        }
+        None => n.id.0,
+    }
+}
+
+/// [`image_owner`] of the image that holds the first `effects` effects of `n` for a later drawing pass
+/// ([`super::entries::Kept::effects`]), or of its Rasterize image when that is 0.
+pub(super) fn kept_image_owner(n: &Node, effects: usize) -> u64 {
+    if effects == 0 {
+        return image_owner(n);
+    }
+    let mut h = DefaultHasher::new();
+    (image_owner(n), effects).hash(&mut h);
+    h.finish()
+}
+
 /// What a pattern tile or a Rasterize image shows, and whether its bands are planned as for a coverage
 /// draw ([`crate::RenderOptions::plans_coverage`]). The live and coverage tiles of one pattern have
 /// the same `art`, as do the live and coverage images of one object in the same colors.
@@ -275,8 +321,8 @@ pub(crate) struct TileId {
 }
 
 impl TileId {
-    /// The Rasterize image of the object with id `node`, drawn in `colors`: the frame's ink, whether
-    /// it shows the visible plates, and whether an effect that reads whole colors paints its ink
+    /// The Rasterize image of the object with [`image_owner`] `node`, drawn in `colors`: the frame's
+    /// ink, whether it shows the visible plates, and whether an effect that reads whole colors paints its ink
     /// passes. An object under a shadow with Darkness, or drawn in both ink planes, has an image in
     /// each of its colors.
     pub(super) fn image(node: u64, colors: (super::Ink, bool, bool), coverage: bool) -> Self {
@@ -339,12 +385,53 @@ fn same_live_draw((a, x): (u64, &SharedCharge), (b, y): (u64, &SharedCharge)) ->
 }
 
 /// The charges of shared draws (pattern tiles and Rasterize images), keyed by unique draw number.
-pub(crate) type SharedCharges = BTreeMap<u64, SharedCharge>;
+/// A clone shares the charges until one of the two changes them.
+#[derive(Clone, Default)]
+pub(crate) struct SharedCharges(Arc<BTreeMap<u64, SharedCharge>>);
+
+impl std::ops::Deref for SharedCharges {
+    type Target = BTreeMap<u64, SharedCharge>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedCharges {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a> IntoIterator for &'a SharedCharges {
+    type Item = (&'a u64, &'a SharedCharge);
+    type IntoIter = btree_map::Iter<'a, u64, SharedCharge>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SharedCharges {
+    type Item = (&'a u64, &'a mut SharedCharge);
+    type IntoIter = btree_map::IterMut<'a, u64, SharedCharge>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
 
 /// Add `charges` to `to`, counting each shared draw once.
 fn add_shared(to: &mut SharedCharges, charges: &SharedCharges) {
     for (draw, charge) in charges {
-        to.entry(*draw).or_insert(*charge).paired |= charge.paired;
+        if let Some(&held) = to.get(draw) {
+            let paired = held.paired | charge.paired;
+            if paired != held.paired {
+                to.insert(*draw, SharedCharge { paired, ..held });
+            }
+        } else {
+            to.insert(*draw, *charge);
+        }
     }
 }
 
@@ -417,6 +504,11 @@ impl BandPixels {
             new.fold(charge.own.saturating_add(charge.repeated), |sum, (_, draw)| sum.saturating_add(self.cost(draw)))
         };
         pixels == 0 || pixels <= self.left()
+    }
+
+    /// Whether these are no charges.
+    pub(super) fn is_empty(&self) -> bool {
+        self.own == 0 && self.repeated == 0 && self.shared.is_empty()
     }
 
     /// Whether this pass can reuse every shared draw in `charge` free.
@@ -530,16 +622,20 @@ impl BandPixels {
         // The live draws that a draw of this charge is or stands for already.
         let mut used: BTreeSet<u64> = self.shared.iter().map(|(draw, c)| c.live.unwrap_or(*draw)).filter(|live| live_draws.contains(live)).collect();
         for same_art in [SharedCharge::mirrors, SharedCharge::redraws] {
-            for (draw, c) in &mut charge.shared {
-                if live_draws.contains(&c.live.unwrap_or(*draw)) {
+            let mut matches = Vec::new();
+            for (&draw, c) in &charge.shared {
+                if live_draws.contains(&c.live.unwrap_or(draw)) {
                     continue;
                 }
-                let free = other.shared.iter().filter(|(n, o)| same_art(&*c, o) && !used.contains(&o.live.unwrap_or(**n)));
-                let matching = free.filter(|(n, o)| allows((*draw, &*c), (**n, *o))).min_by_key(|(_, o)| o.pixels != c.pixels);
+                let free = other.shared.iter().filter(|(n, o)| same_art(c, o) && !used.contains(&o.live.unwrap_or(**n)));
+                let matching = free.filter(|(n, o)| allows((draw, c), (**n, *o))).min_by_key(|(_, o)| o.pixels != c.pixels);
                 if let Some(live) = matching.map(|(n, o)| o.live.unwrap_or(*n)) {
                     used.insert(live);
-                    c.live = Some(live);
+                    matches.push((draw, SharedCharge { live: Some(live), ..*c }));
                 }
+            }
+            for (draw, matched) in matches {
+                charge.shared.insert(draw, matched);
             }
         }
         charge
@@ -575,8 +671,11 @@ impl BandPixels {
             let c = &self.in_pass(*draw, c);
             let same = self.holds_draw(*draw, c);
             let repeats = !same && (c.repeats || repeats.contains(draw) || self.counts_live_draw(*draw, c));
-            if let Some(held) = self.shared.get_mut(draw) {
-                held.paired |= c.paired;
+            if let Some(&held) = self.shared.get(draw) {
+                let paired = held.paired | c.paired;
+                if paired != held.paired {
+                    self.shared.insert(*draw, SharedCharge { paired, ..held });
+                }
                 if !same && !repeats {
                     self.shared.insert(next_draw(), SharedCharge { live: Some(c.live.unwrap_or(*draw)), ..*c });
                 }
@@ -629,7 +728,10 @@ impl BandPixels {
 
     /// Move the charge of shared draw `from` to number `to`.
     pub(super) fn renumber(&mut self, from: u64, to: u64) {
-        if let Some(charge) = self.shared.remove(&from) {
+        if from != to
+            && let Some(&charge) = self.shared.get(&from)
+        {
+            self.shared.remove(&from);
             self.shared.entry(to).or_insert(charge);
         }
     }
@@ -645,7 +747,7 @@ impl BandPixels {
         let mut start = Self {
             own: self.own,
             repeated: self.repeated,
-            shared: SharedCharges::new(),
+            shared: SharedCharges::default(),
             bitmap_depth: self.bitmap_depth.saturating_add(1),
             coverage_pass: self.coverage_pass,
             coverage_bands: self.coverage_bands,
@@ -832,6 +934,28 @@ impl Renderer {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn replay_keeps_shared_charges_until_they_change() {
+    let mut renderer = Renderer::new();
+    let mut charge = BandPixels::default();
+    charge.shared.insert(1, SharedCharge { pixels: 10, ..Default::default() });
+    renderer.replay_band_pixels(&charge);
+    let pixels = renderer.band_pixels.clone();
+    let shared = renderer.band_shared.clone();
+
+    let ((), _) = renderer.record_band_pixels(|renderer| renderer.replay_band_pixels(&charge));
+    assert!(Arc::ptr_eq(&renderer.band_pixels.shared.0, &pixels.shared.0));
+    assert!(Arc::ptr_eq(&renderer.band_shared.0, &shared.0));
+
+    charge.shared.insert(1, SharedCharge { pixels: 10, paired: BitmapPasses::Inks as u8, ..Default::default() });
+    renderer.replay_band_pixels(&charge);
+    assert_eq!(renderer.band_pixels.shared[&1].paired, BitmapPasses::Inks as u8);
+    assert_eq!(renderer.band_shared[&1].paired, BitmapPasses::Inks as u8);
+    assert_eq!(pixels.shared[&1].paired, 0);
+    assert_eq!(shared[&1].paired, 0);
+}
+
 /// Maximum number of bands drawn for one Rasterize image.
 const MAX_BANDS: usize = 32;
 
@@ -924,6 +1048,8 @@ thread_local! {
     pub(crate) static RASTERIZED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many of those draws used the frame's resolution.
     pub(super) static RASTERIZED_FROM_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many effects [`last_from_whole_color`] has read on this thread.
+    pub(crate) static WHOLE_COLOR_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Document Raster Effects Settings › Resolution of `doc`, in ppi (1 to 2400; 72 when it isn't a
@@ -964,39 +1090,81 @@ pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
 }
 
 /// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
-/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, and Glowing
-/// Edges and Smart Blur's Edge Only mode, which draw bright lines on black. On each ink plane
-/// alone they would take the ink the plane lacks for white and paint the finished picture once
-/// per plane.
+/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, Colored Pencil,
+/// which draws on gray paper, Glowing Edges and Smart Blur's Edge Only mode, which draw bright
+/// lines on black, and Cutout, which cuts one set of shapes by tone. On each ink plane alone they
+/// would take the ink the plane lacks for white and paint the finished picture once per plane, and
+/// Cutout would cut other shapes on each.
 pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
-    match fx {
-        // Without pressure or without either area, the art stays as it is.
-        PixelFx::ChalkCharcoal { chalk, charcoal, pressure } => *pressure > 0.0 && (*chalk > 0.0 || *charcoal > 0.0),
+    matches!(
+        fx,
         PixelFx::BasRelief { .. }
-        | PixelFx::Charcoal { .. }
-        | PixelFx::Chrome { .. }
-        | PixelFx::ConteCrayon { .. }
-        | PixelFx::GraphicPen { .. }
-        | PixelFx::HalftonePattern { .. }
-        | PixelFx::NotePaper { .. }
-        | PixelFx::Photocopy { .. }
-        | PixelFx::Reticulation { .. }
-        | PixelFx::Stamp { .. }
-        | PixelFx::TornEdges { .. }
-        | PixelFx::NeonGlow { .. }
-        | PixelFx::GlowingEdges { .. }
-        | PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. } => true,
-        _ => false,
-    }
+            | PixelFx::ChalkCharcoal { .. }
+            | PixelFx::Charcoal { .. }
+            | PixelFx::Chrome { .. }
+            | PixelFx::ColoredPencil { .. }
+            | PixelFx::ConteCrayon { .. }
+            | PixelFx::Cutout { .. }
+            | PixelFx::GraphicPen { .. }
+            | PixelFx::HalftonePattern { .. }
+            | PixelFx::NotePaper { .. }
+            | PixelFx::Photocopy { .. }
+            | PixelFx::Reticulation { .. }
+            | PixelFx::Stamp { .. }
+            | PixelFx::TornEdges { .. }
+            | PixelFx::NeonGlow { .. }
+            | PixelFx::GlowingEdges { .. }
+            | PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. }
+    )
 }
 
 /// Whether a visible effect among those of `effects` that [`Renderer::raster_fx`] draws reads the
 /// art's whole color ([`reads_whole_color`]), so that Separations Preview gives it the art in its
 /// own colors and shows the finished pixels on the visible plates.
 pub(crate) fn draws_from_whole_color(effects: &[vectorcraft_doc::Effect]) -> bool {
-    draws_transparent_bitmap(effects)
-        || (effects.iter().any(|e| e.visible && crate::effects::PIXEL_EFFECTS.contains(&e.id.as_str()))
-            && crate::effects::raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Pixel(p) if redraws_tones(p))))
+    last_from_whole_color(effects).is_some()
+}
+
+/// The place in `effects` of the last visible effect that reads the art's whole color, of those
+/// [`Renderer::raster_fx`] draws (of the Rasterize effects, the last [`MAX_RASTERIZE`]). Reads each
+/// effect at most once.
+fn last_from_whole_color(effects: &[vectorcraft_doc::Effect]) -> Option<usize> {
+    let mut rasterized = 0;
+    effects.iter().enumerate().rev().filter(|(_, e)| e.visible).find_map(|(at, e)| {
+        let rasterize = e.id == crate::effects::RASTERIZE;
+        let drawn = if rasterize { rasterized < MAX_RASTERIZE } else { crate::effects::PIXEL_EFFECTS.contains(&e.id.as_str()) };
+        if !drawn {
+            return None;
+        }
+        #[cfg(test)]
+        WHOLE_COLOR_READS.with(|n| n.set(n.get() + 1));
+        // The effects around this one can move and scale it, never change what it reads.
+        crate::effects::raster_effects(std::slice::from_ref(e))
+            .iter()
+            .any(|fx| match fx {
+                RasterFx::Rasterize(r) => {
+                    rasterized += 1;
+                    transparent_bitmap(r)
+                }
+                RasterFx::Pixel(p) => redraws_tones(p),
+                _ => false,
+            })
+            .then_some(at)
+    })
+}
+
+/// Where `effects` draw from the art's own colors ([`draws_from_whole_color`]), how many of them at
+/// the start of the list are drawn in those colors too, with the art: those up to the last visible
+/// Rasterize that reads whole colors or has an effect after it that does, as its image holds the
+/// shadows and glows before it. A Rasterize before the last [`MAX_RASTERIZE`] makes no image. The
+/// other shadows and glows blend with the plates. `None` where the effects draw from the art as the
+/// plates show it.
+pub(crate) fn effects_in_source_colors(effects: &[vectorcraft_doc::Effect]) -> Option<usize> {
+    let reads = last_from_whole_color(effects)?;
+    let rasterizes = |e: &&vectorcraft_doc::Effect| e.visible && e.id == crate::effects::RASTERIZE;
+    let last = effects[..=reads].iter().rposition(|e| rasterizes(&e));
+    let drawn = last.filter(|at| effects[at + 1..].iter().filter(rasterizes).count() < MAX_RASTERIZE);
+    Some(drawn.map_or(0, |at| at + 1))
 }
 
 /// Whether a Rasterize to a Bitmap on a transparent background is among the visible Rasterize
@@ -1031,12 +1199,134 @@ pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
 
 /// How far (document units) from a pixel the content deciding it after `fx` lies, with the
 /// document's raster grid lines `line` apart; `None` when anywhere in the object.
+/// The distance excludes pixel-size adjustments such as [`RasterFx::narrow_step_extra`]. A Drop
+/// Shadow's is around the place its offset takes the content from; [`RasterFx::carries`] counts both.
 pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
     match fx {
-        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => Some(1.5 * radius),
+        // A blur's three boxes reach three σ together.
+        RasterFx::Feather { radius, wide: true } => Some(3.0 * crate::effects::pixel::WIDE_FEATHER_BLUR * radius),
+        RasterFx::Feather { radius: blur, .. }
+        | RasterFx::GaussianBlur { radius: blur, .. }
+        | RasterFx::DropShadow { blur, .. }
+        | RasterFx::OuterGlow { blur, .. }
+        | RasterFx::InnerGlow { blur, .. } => Some(1.5 * blur + fx.silhouette_growth(line)),
         RasterFx::Pixel(p) => p.reach(line),
         RasterFx::Rasterize(r) => Some(r.reach()),
-        _ => Some(0.0),
+    }
+}
+
+/// Does what `fx` draws depend on the pixels of the content before it? Not for a shadow or glow at
+/// zero opacity, nor for an Inner Glow cast by the outline of paths (`from_outline`).
+pub(super) fn shows_pixels(fx: &RasterFx, from_outline: bool) -> bool {
+    match fx {
+        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } => *opacity > 0.0,
+        RasterFx::InnerGlow { opacity, .. } => *opacity > 0.0 && !from_outline,
+        _ => true,
+    }
+}
+
+/// How far (device pixels, `px` document units wide) around a view of `size` device pixels the
+/// raster [`Renderer::pixel_content`] crops to it holds what `effects` look at, with raster grid
+/// lines `line` apart. The margin includes two spare device pixels, and a whole pixel of the raster
+/// for each step of an effect ([`RasterFx::neighbor_steps`]) narrower than that pixel. Also returns the
+/// raster's maximum pixel width in device pixels (1 when no effect looks across pixels whatever
+/// their size and no step is narrower than them). `None` when an effect looks anywhere in the object,
+/// or when no raster within `budget` holds the pixels the effects look across.
+pub(super) fn view_margin<'a>(
+    effects: impl IntoIterator<Item = &'a RasterFx>,
+    line: f64,
+    px: f64,
+    size: (f64, f64),
+    budget: f64,
+) -> Option<(f64, f64)> {
+    let (mut margin, mut pixels) = (2.0, 0.0);
+    // How far each step of each effect looks, and how much of that the margin holds, in device pixels.
+    let mut steps = Vec::new();
+    for fx in effects {
+        let looks = looks_around(fx, line)? / px;
+        margin += looks;
+        pixels += fx.pixels_around();
+        steps.extend(fx.neighbor_steps(line).into_iter().map(|step| (step / px, looks.min(step / px))));
+    }
+    let widest = |margin: f64, pixels: f64| widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget);
+    let Some(mut wide) = widest(margin, pixels) else { return (pixels <= 0.0).then_some((margin, 1.0)) };
+    // A step narrower than a pixel reads one pixel instead of its reach. Holding that pixel can make
+    // the pixels wider than the next step's reach too, so the narrowest steps come first.
+    steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (reach, held) in steps {
+        if wide <= reach {
+            break;
+        }
+        margin -= held;
+        pixels += 1.0;
+        wide = widest(margin, pixels)?;
+    }
+    if pixels <= 0.0 {
+        return Some((margin, 1.0));
+    }
+    Some((margin + pixels * wide, wide))
+}
+
+/// The view size and the pixels that [`view_margin`] and [`split_window`] take for a raster cropped
+/// to a view of `size` device pixels, within `budget` pixels. In a picture drawn in tiles of `tile`
+/// pixels a side they are those of a whole tile on the grid of [`tile_scale`], so that a smaller tile
+/// at the picture's edge looks as far around as the others.
+pub(super) fn margin_view(tile: Option<u32>, size: (f64, f64), budget: f64) -> ((f64, f64), f64) {
+    let Some(tile) = tile else { return (size, budget) };
+    let side = f64::from(tile) + 2.0;
+    // The coarser grid takes a pixel at each end.
+    let free = (budget.sqrt() - 2.0).max(0.0);
+    ((side, side), free * free)
+}
+
+/// How many device pixels wide the pixels of a raster get that covers `w` × `h` device pixels and
+/// `pixels` of its own pixels around them, within `budget` pixels and [`crate::MAX_RASTER_SIDE`] a
+/// side: 1 or more. `None` when the pixels around alone take up the budget or a side.
+pub(super) fn widest_pixel((w, h): (f64, f64), pixels: f64, budget: f64) -> Option<f64> {
+    // Two pixels to spare for the rounding of the raster's edges to whole pixels.
+    let (w, h, around) = (w + 2.0, h + 2.0, 2.0 * pixels);
+    let (free, free_side) = (budget - around * around, f64::from(crate::MAX_RASTER_SIDE) - around);
+    if !(free > 0.0 && free_side > 0.0) {
+        return None;
+    }
+    // The width `p` with (w + around × p) × (h + around × p) = budget × p².
+    let half = 0.5 * around * (w + h);
+    let p = (half + (half * half + free * w * h).sqrt()) / free;
+    Some(p.max(w.max(h) / free_side).max(1.0)).filter(|p| p.is_finite())
+}
+
+/// The part of the content (document units) that the effects `after` it need to draw `visible`, with
+/// raster grid lines `line` apart and pixels `px` document units wide: what they paint into it and
+/// what they look at around that, or all of the content, which lies in `whole`, when one of them
+/// looks anywhere in the object.
+pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64) -> Rect {
+    let grid = effects::PixelGrid { px, line };
+    let window = after.iter().try_fold(visible, |w, fx| {
+        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.narrow_step_extra(grid) + fx.pixels_around() * px;
+        Some(w.inflate(o, o))
+    });
+    window.unwrap_or(whole)
+}
+
+/// How far (document units) around what shows the Inner Glows of `fx` read the content's alpha, with
+/// device pixels `px` document units wide. 0 when they follow its outline and not what earlier effects
+/// `painted`.
+pub(super) fn inner_glows_look_around(painted: bool, fx: &[RasterFx], px: f64) -> f64 {
+    let looks = |fx: &RasterFx| match fx {
+        RasterFx::InnerGlow { opacity, blur, .. } if painted && *opacity > 0.0 => 2.0 * blur + 4.0 * px,
+        _ => 0.0,
+    };
+    fx.iter().map(looks).fold(0.0, f64::max)
+}
+
+/// The part of the content that the effects `after` it need ([`carried_window`]) in a view of
+/// `size` device pixels, `px` document units wide, which shows `visible`. Their raster goes past
+/// the view and holds `budget` pixels, so its pixels can be wider than the view's alone would be.
+/// All of the content when no such raster holds what they look at ([`view_margin`]).
+pub(super) fn split_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64, size: (f64, f64), budget: f64) -> Rect {
+    match view_margin(after, line, px, size, budget) {
+        Some((_, widest)) => carried_window(visible, whole, after, line, px * widest),
+        None => whole,
     }
 }
 
@@ -1078,8 +1368,15 @@ pub(crate) struct PixelEntry {
     /// Whether the frame that made this raster was exact ([`Frame::exact_pans`]). Such a raster is
     /// drawn again after whole-pixel pans only, never resampled at a fractional offset.
     pub(super) exact_pans: bool,
-    /// For such a raster, its pixels resampled to the device pixels of the last frame that drew it,
-    /// the view, sampling phase and rect they were made for, and their top-left against the
+    /// The part of a pixel that its type was put on whole pixels for ([`Frame::type_phase`]): the
+    /// raster is made again at another one. A raster with [`Self::pan`] draws resampled there
+    /// instead, and holds the part of the last frame that drew it, as its view copy does.
+    pub(super) phase: Option<[i64; 2]>,
+    /// The grid that its type was drawn on, when effects clip to that type
+    /// ([`super::entries::Letters::seen`]). It lies in the document, so a pan leaves it as it is.
+    pub(super) drawn: Option<LettersGrid>,
+    /// For a raster with [`Self::pan`], its pixels resampled to the device pixels of the last frame
+    /// that drew it, the view, sampling phase and rect they were made for, and their top-left against the
     /// anchor's view position: a frame they serve copies them ([`Renderer::draw_kept`]). Copies
     /// that alone exceed the cache budget are not made. When the cache exceeds its budget,
     /// [`Renderer::trim_fx_rasters`] goes through the frames least recently drawn first, and
@@ -1094,14 +1391,12 @@ pub(crate) struct PixelEntry {
     /// rasters made before their objects moved: only a frame rendered while interacting draws
     /// it.
     pub(super) moved: bool,
-    /// The images in the content that failed to decode while the raster was made: each frame that
-    /// draws the raster counts them again ([`crate::paint::DecodeFailures::count_again`]). The raster
-    /// is made again when there is more room for them ([`crate::paint::DecodeFailures::has_more_room`]).
-    pub(super) failed: crate::paint::DecodeFailures,
+    /// Export warnings from making the raster, replayed whenever it is drawn.
+    pub(super) warnings: crate::paint::DrawWarnings,
     /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
     pub(super) lobe_fallback: bool,
-    /// How many Rasterize band fallbacks each draw of this raster reports.
-    pub(super) rasterize_band_fallbacks: u64,
+    /// The pattern tiles in the raster.
+    pub(super) nesting: crate::pattern::Nesting,
     /// The banded request the raster was made for: a hit needs the same one.
     pub(super) band_request: Option<BandRasterRequest>,
     /// What drawing the content charged the frame's allowances: each frame that reuses the raster
@@ -1110,7 +1405,8 @@ pub(crate) struct PixelEntry {
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,
-    pub(super) contour_fallbacks: usize,
+    /// The contour gradients in the content, which each draw of this raster counts again.
+    pub(super) contours: crate::contour::ContourCounts,
     pub(crate) stamp: u64,
 }
 
@@ -1290,37 +1586,125 @@ pub(super) fn drag_scale(dragging: bool, (rw, rh): (f64, f64), k: f64) -> Option
 /// included, at `scale` raster pixels a device pixel: 1, or less to stay within
 /// [`PIXEL_BUDGET`] and [`crate::options::MAX_CONTEXT_SIDE`] pixels a side. At a high zoom the
 /// spread of a wide blur is tens of thousands of pixels a side, whatever the size of the view
-/// (#1706). `None`: nothing to draw.
-pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64) -> Option<(f64, f64, u16, u16, f64)> {
+/// (#1706). In a picture drawn in tiles of `tile` pixels a side, the scale is that of all its tiles
+/// ([`tile_scale`]), and the pixels lie on one grid through `origin`, the view's translation
+/// ([`grid_start`]). `None`: nothing to draw.
+pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64, tile: Option<u32>, origin: Vec2) -> Option<(f64, f64, u16, u16, f64)> {
     #[cfg(test)]
     let budget = FILTER_PIXEL_BUDGET.get();
     #[cfg(not(test))]
     let budget = PIXEL_BUDGET;
-    filter_region_within(reach, screen, blur, budget)
+    let spread = filter_spread(blur);
+    filter_region_up_to(reach, screen, blur, budget, tile_scale(tile, spread, reach.inflate(spread, spread), budget), origin)
 }
 
 /// The region [`filter_region`] returns, within `budget` pixels instead of [`PIXEL_BUDGET`].
 pub(super) fn filter_region_within(reach: Rect, screen: (u16, u16), blur: f64, budget: f64) -> Option<(f64, f64, u16, u16, f64)> {
-    // 3σ of the Gaussian (σ = blur / 2) in pixels, plus a pixel of antialiasing.
-    let spread = blur.max(0.0) * 1.5 + 2.0;
+    filter_region_up_to(reach, screen, blur, budget, 1.0, Vec2::ZERO)
+}
+
+/// The scale all the tiles of a picture draw an effect at, for one that looks `margin` pixels
+/// around, reaches `whole` and is drawn within `budget` pixels: what the largest tile and its
+/// margins fit at, or all of `whole` when that is more. A tile at the edge of the effect fits at
+/// more, and would be sharper than the ones beside it. 1 when the picture isn't drawn in tiles
+/// (`side`: the pixels of a tile's longer side).
+pub(super) fn tile_scale(side: Option<u32>, margin: f64, whole: Rect, budget: f64) -> f64 {
+    let Some(side) = side else { return 1.0 };
+    let most = f64::from(crate::MAX_RASTER_SIDE);
+    let fit = |w: f64, h: f64| {
+        if w * h <= budget && w <= most && h <= most {
+            return 1.0;
+        }
+        // On a coarser grid a region starts on the pixel before it ([`grid_start`]) and ends on the
+        // one after it: `k` solves (w × k + 2) × (h × k + 2) = `budget`.
+        let (sum, area) = (w + h, w * h);
+        let k = ((sum * sum + area * (budget - 4.0)).sqrt() - sum) / area;
+        k.min((most - 2.0) / w).min((most - 2.0) / h)
+    };
+    // The regions start and end on whole pixels.
+    let tile = f64::from(side) + 2.0 * margin + 4.0;
+    fit(tile, tile).max(fit(whole.width() + 2.0, whole.height() + 2.0))
+}
+
+/// Where a raster whose pixels are `step` device pixels wide starts to hold `v`: on a grid through
+/// `origin`, a point fixed in the picture. The tiles of a picture draw an effect on one grid this
+/// way, so that the pixels two tiles draw of it are the same ones.
+pub(super) fn grid_start(v: f64, origin: f64, step: f64) -> f64 {
+    origin + ((v - origin) / step).floor() * step
+}
+
+/// The longer side, at most, of the rasters that all the tiles of a picture draw an effect in at
+/// scale `k` ([`tile_scale`]): of a tile with `margin` pixels around it, or of all of `whole` when
+/// that is less or `margin` is `None`. What the raster's own art draws effects in is sized by it.
+/// `None` when the picture isn't drawn in tiles.
+pub(super) fn tile_raster_side(side: Option<u32>, margin: Option<f64>, whole: Rect, k: f64) -> Option<u32> {
+    let side = f64::from(side?);
+    let all = whole.width().max(whole.height()) + 2.0;
+    let longest = margin.map_or(all, |m| all.min(side + 2.0 * m + 4.0));
+    // A coarser grid adds a pixel at each end ([`tile_scale`]).
+    let ends = if k < 1.0 { 2.0 } else { 0.0 };
+    Some((longest * k + ends).ceil().max(1.0) as u32)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The grids the effects of the tiles of a picture were drawn on: the scale, and how far into a
+    /// grid pixel the view's origin lies, in millionths across and down.
+    pub(super) static TILE_GRIDS: std::cell::RefCell<Vec<(f64, [i64; 2])>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// Adds the grid of a raster at `scale` that starts at `start` to [`TILE_GRIDS`] when the picture is
+/// drawn in tiles. `origin` is the view's translation.
+#[cfg(test)]
+pub(super) fn note_tile_grid(tile: Option<u32>, scale: f64, start: (f64, f64), origin: Vec2) {
+    if tile.is_some() {
+        let into = |start: f64, origin: f64| (((origin - start) * scale).rem_euclid(1.0) * 1e6).round() as i64 % 1_000_000;
+        TILE_GRIDS.with_borrow_mut(|grids| grids.push((scale, [into(start.0, origin.x), into(start.1, origin.y)])));
+    }
+}
+
+/// How far a blur of `blur` pixels spreads: 3σ of the Gaussian (σ = blur / 2), plus a pixel of
+/// antialiasing.
+pub(super) fn filter_spread(blur: f64) -> f64 {
+    blur.max(0.0) * 1.5 + 2.0
+}
+
+/// [`filter_region_within`] at a scale of at most `most`: when that is below 1, on a grid through
+/// `origin` ([`grid_start`]).
+fn filter_region_up_to(reach: Rect, screen: (u16, u16), blur: f64, budget: f64, most: f64, origin: Vec2) -> Option<(f64, f64, u16, u16, f64)> {
+    let spread = filter_spread(blur);
     let screen = Rect::new(0.0, 0.0, f64::from(screen.0), f64::from(screen.1)).inflate(spread, spread);
     let r = reach.inflate(spread, spread).intersect(screen);
-    let (x0, y0) = (r.x0.floor(), r.y0.floor());
+    let (x0, y0) =
+        if most < 1.0 { (grid_start(r.x0, origin.x, 1.0 / most), grid_start(r.y0, origin.y, 1.0 / most)) } else { (r.x0.floor(), r.y0.floor()) };
     let (rw, rh) = (r.x1.ceil() - x0, r.y1.ceil() - y0);
     // (Also false for a reach or a blur that isn't a number.)
     if !(rw >= 1.0 && rh >= 1.0 && rw.is_finite() && rh.is_finite()) {
         return None;
     }
     let side = f64::from(crate::options::MAX_CONTEXT_SIDE);
-    let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);
+    let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(most);
     let (w, h) = ((rw * k).floor().clamp(1.0, side), (rh * k).floor().clamp(1.0, side));
     Some((x0, y0, w as u16, h as u16, k))
 }
 
-/// Draw `image` with its top-left at (`x`, `y`) device pixels, `1 / k` device pixels a pixel.
-pub(super) fn draw_scaled(ctx: &mut RenderContext, image: std::sync::Arc<vello_cpu::Pixmap>, (x, y): (f64, f64), k: f64) {
+/// Draw `image` in the context of `r` as [`paint_scaled`] does, and count it.
+pub(super) fn draw_scaled(r: &mut Renderer, ctx: &mut RenderContext, image: std::sync::Arc<vello_cpu::Pixmap>, at: (f64, f64), k: f64) {
+    let rect = Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height()));
+    paint_scaled(ctx, image, at, k);
+    r.count_image(ctx, scaled_place(at, k), &rect);
+}
+
+/// Where an image drawn with its top-left at `at` device pixels, `1 / k` device pixels a pixel, has its
+/// pixels.
+fn scaled_place(at: (f64, f64), k: f64) -> Affine {
+    Affine::translate(at) * Affine::scale(1.0 / k)
+}
+
+/// Draw `image` with its top-left at `at` device pixels, `1 / k` device pixels a pixel.
+pub(super) fn paint_scaled(ctx: &mut RenderContext, image: std::sync::Arc<vello_cpu::Pixmap>, at: (f64, f64), k: f64) {
     let (w, h) = (image.width() as f64, image.height() as f64);
-    ctx.set_transform(Affine::translate((x, y)) * Affine::scale(1.0 / k));
+    ctx.set_transform(scaled_place(at, k));
     // On whole pixels at full size the cheapest sampler is exact.
     let quality = if k < 1.0 { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
     let sampler = peniko::ImageSampler { quality, ..Default::default() };
@@ -1333,18 +1717,19 @@ pub(super) fn draw_scaled(ctx: &mut RenderContext, image: std::sync::Arc<vello_c
 }
 
 /// Draw `image` with its pixels placed by `xf` (pixels to device pixels). On whole pixels at full
-/// size it is drawn as [`draw_scaled`] draws it.
-pub(super) fn draw_placed(ctx: &mut RenderContext, image: std::sync::Arc<vello_cpu::Pixmap>, xf: Affine) {
+/// size it is drawn as [`draw_scaled`] draws it. Both count it in the context of `r`.
+pub(super) fn draw_placed(r: &mut Renderer, ctx: &mut RenderContext, image: std::sync::Arc<vello_cpu::Pixmap>, xf: Affine) {
     let [a, b, c, d, e, f] = xf.as_coeffs();
     let near = |v: f64, to: f64| (v - to).abs() < 1e-6;
     if near(a, 1.0) && near(b, 0.0) && near(c, 0.0) && near(d, 1.0) && near(e, e.round()) && near(f, f.round()) {
-        return draw_scaled(ctx, image, (e.round(), f.round()), 1.0);
+        return draw_scaled(r, ctx, image, (e.round(), f.round()), 1.0);
     }
-    let (w, h) = (image.width() as f64, image.height() as f64);
+    let rect = Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height()));
     ctx.set_transform(xf);
     let sampler = peniko::ImageSampler { quality: peniko::ImageQuality::Medium, ..Default::default() };
     ctx.reset_paint_transform();
     ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(image), sampler });
-    ctx.fill_rect(&Rect::new(0.0, 0.0, w, h));
+    ctx.fill_rect(&rect);
     ctx.set_transform(Affine::IDENTITY);
+    r.count_image(ctx, xf, &rect);
 }

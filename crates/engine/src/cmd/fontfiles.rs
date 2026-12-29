@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_text::{FontDb, FontMatch, WantedFont, WantedFonts};
+use vectorcraft_text::{FontDb, FontFace, FontMatch, OpenedFont, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Visitor};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, openfont};
@@ -17,7 +17,7 @@ use crate::DocState;
 use crate::file_access::ScopeHandle;
 
 /// The most fonts listed, or looked for at once.
-const MAX_FONTS: usize = 1_000;
+pub(crate) const MAX_FONTS: usize = 1_000;
 /// The longest family or style name listed or given (bytes).
 const MAX_NAME: usize = 256;
 /// The longest folder path given (bytes).
@@ -37,8 +37,7 @@ const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc", "otc", "woff", "woff2"];
 pub(crate) const NOT_A_FILE: &str = "not a file";
 #[cfg(not(target_arch = "wasm32"))]
 const NOT_A_FONT: &str = "not a font file";
-#[cfg(not(target_arch = "wasm32"))]
-const TOO_LARGE: &str = "larger than 256 MB";
+pub(crate) const TOO_LARGE: &str = "larger than 256 MB";
 #[cfg(not(target_arch = "wasm32"))]
 const TOO_MUCH: &str = "the files come to more than 1 GB: add fewer at a time";
 #[cfg(not(target_arch = "wasm32"))]
@@ -51,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Missing Fonts",
             [],
             None,
-            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols and its patterns, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
+            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols, its patterns and its graph designs, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
             has_doc,
             missing
         ),
@@ -87,19 +86,47 @@ pub struct MissingFont {
     pub resolved: Option<(String, String)>,
 }
 
-/// The fonts the type of `d` uses, in its layers, symbols and patterns, opacity masks included (a composite font's parts, those
+/// Whether a font a document names is one to list or look for: not a CSS generic family, a name
+/// longer than [`MAX_NAME`] or a blank one.
+pub(crate) fn is_listed(family: &str, style: &str) -> bool {
+    !family.trim().is_empty() && !vectorcraft_text::is_generic_family(family) && family.len() <= MAX_NAME && style.len() <= MAX_NAME
+}
+
+/// `path` as a caller is shown it: with automation read roots, a path outside them is given as its
+/// file name.
+pub(crate) fn shown(path: &Path) -> String {
+    let readable = crate::file_access::current().is_none() || path.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
+    let shown = if readable { Some(path.as_os_str()) } else { path.file_name() };
+    shown.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Whether the caller may be given the whole font file `face` is from: an installed or bundled font's
+/// always, a document's own font's only when a copy of it that a document uses may be read, by the
+/// real path it was read from ([`super::openfont::may_give`]). A face released since it was found
+/// counts as a document's own.
+pub(crate) fn may_copy(face: &FontFace) -> bool {
+    use super::openfont::may_give;
+
+    let db = FontDb::global();
+    match db.document_face_files(face.id()) {
+        // Not the file the face was first read from: the document that used it may have closed.
+        Some(copies) => copies.iter().any(|file| may_give(&file.path, file.real.as_deref())),
+        None => db.face_by_id(face.id()).is_some() || face.path().is_some_and(|path| may_give(path, face.real_path())),
+    }
+}
+
+/// The fonts the type of `d` uses, in its layers, symbols, patterns and graph designs, opacity masks included (a composite font's parts, those
 /// its characters are drawn in, in place of its name), that aren't available as named (sorted by family and style, each once whatever version its type names; at most 1000). CSS generic families such as `sans-serif`
 /// ([`vectorcraft_text::GENERIC_FAMILIES`]) and names longer than 256 bytes are left out. The composite fonts are those of `d`,
 /// also when another document is in front.
 pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
     let db = FontDb::global();
     let _fonts = db.lend_document_composite_fonts(&d.composite_fonts);
-    let generic = vectorcraft_text::is_generic_family;
     let mut used: Vec<(String, String)> = super::fonts::used_fonts(d).into_iter().map(|(family, style, _)| (family, style)).collect();
     // Sorted by family and style: the versions type names of one face are neighbors.
     used.dedup();
     used.into_iter()
-        .filter(|(family, style)| !family.trim().is_empty() && !generic(family) && family.len() <= MAX_NAME && style.len() <= MAX_NAME)
+        .filter(|(family, style)| is_listed(family, style))
         .filter_map(|(family, style)| {
             let resolved = db.resolve(&family, &style);
             let status = resolved.as_ref().map_or(FontMatch::Missing, |(_, m)| *m);
@@ -112,6 +139,19 @@ pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
         })
         .take(MAX_FONTS)
         .collect()
+}
+
+/// Whether type of `d` is set in one of the `styles` of `family`, in its layers, symbols, patterns and graph designs, opacity masks and
+/// the parts of composite fonts included. Letter case makes no difference. Type can name the font by any name that gives
+/// exactly that font, such as its PostScript name. Type of another style that the font stands in for is not counted.
+pub fn uses_font(d: &Document, family: &str, styles: &[impl AsRef<str>]) -> bool {
+    let db = FontDb::global();
+    let _fonts = db.lend_document_composite_fonts(&d.composite_fonts);
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    let is_font = |used: &str, style: &str| same(used, family) && styles.iter().any(|listed| same(style, listed.as_ref()));
+    let resolves =
+        |used: &str, style: &str| db.resolve(used, style).is_some_and(|(face, m)| m == FontMatch::Exact && is_font(&face.family, &face.style));
+    super::fonts::used_fonts(d).iter().any(|(used, style, _)| is_font(used, style) || resolves(used, style))
 }
 
 /// `text.missingFonts`'s answer for the open document `st`, where searches go by `rules` (this
@@ -146,8 +186,12 @@ pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -
     // absolute against the working folder when the path is relative. It is
     // offered when a search may start there, as far as the rules tell without listing a folder.
     let beside = st.path.as_deref().or(st.links_from.as_deref());
-    let dir = beside.and_then(|p| Path::new(p).parent()).map(|d| d.join("Fonts")).filter(|d| d.is_dir())?;
+    let dir = Path::new(beside?).parent()?.join("Fonts");
     let dir = super::fileio::absolute_path(&dir.to_string_lossy());
+    // A confined caller is offered only a folder it may read.
+    if crate::file_access::check_read(&dir).is_err() || !Path::new(&dir).is_dir() {
+        return None;
+    }
     let system;
     let rules = match rules {
         Some(rules) => rules,
@@ -156,8 +200,7 @@ pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -
             &system
         }
     };
-    // A confined caller is offered only a folder it may read.
-    (std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()) && crate::file_access::check_read(&dir).is_ok()).then_some(dir)
+    std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()).then_some(dir)
 }
 
 fn missing(s: &mut Session, _: &Value) -> Result<Value> {
@@ -185,7 +228,7 @@ pub(crate) struct FontSearch {
 /// The files a search for fonts reads: font files, by their names ([`WantedFonts`]), each opened
 /// once in the scope of the caller that started the search ([`openfont::open`]).
 pub(crate) struct FontFiles {
-    wanted: WantedFonts,
+    pub(crate) wanted: WantedFonts,
     scope: ScopeHandle,
 }
 
@@ -193,6 +236,13 @@ impl FontFiles {
     /// For the fonts `wanted`, in the calling thread's scope.
     pub(crate) fn new(wanted: &[WantedFont]) -> Self {
         Self { wanted: WantedFonts::new(wanted), scope: ScopeHandle::capture_now() }
+    }
+
+    /// The font file at the walker's `path`, open in the captured scope.
+    pub(crate) fn open(&self, path: &Path) -> std::result::Result<OpenedFont, &'static str> {
+        // The walker's paths carry Windows' `\\?\` prefix, which a script's scope refuses by name.
+        let path = findfiles::plain(path.to_path_buf());
+        self.scope.clone().run(|| openfont::open(&path))
     }
 }
 
@@ -209,11 +259,9 @@ impl Visitor for FontFiles {
             && std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_FONT_FILE)
     }
     fn items(&self, path: &Path) -> Vec<usize> {
-        // The walker's paths carry Windows' `\\?\` prefix, which a script's scope refuses by name.
-        let path = findfiles::plain(path.to_path_buf());
-        let Ok(font) = self.scope.clone().run(|| openfont::open(&path)) else { return vec![] };
+        let Ok(font) = self.open(path) else { return vec![] };
         let fits = |f: &std::fs::File| f.metadata().is_ok_and(|m| m.len() <= MAX_FONT_FILE);
-        if fits(&font.file) { self.wanted.provided_by_opened(&font) } else { vec![] }
+        if fits(&font.file) { self.wanted.look_at_opened(&font).fonts } else { vec![] }
     }
 }
 
@@ -247,7 +295,7 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(font_list(v).ok_or_else(|| bad(C, "each of `fonts` is {family, style?}; 1 to 1000 of them"))?),
     };
-    let seconds = p.get("maxSeconds").and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(60.0).clamp(1.0, 600.0);
+    let seconds = super::linkfiles::seconds_param(p, C)?;
     // Only checked here: the folder is read on a walker thread.
     let folder = folder
         .as_str()
@@ -358,9 +406,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     files.dedup();
     let dir = vectorcraft_text::app_font_dir()
         .ok_or_else(|| EngineError::Other("VectorCraft's Fonts folder isn't set here: the desktop app and vectorcraft-cli set it".into()))?;
-    let found: Vec<PathBuf> =
+    let found: std::collections::HashSet<PathBuf> =
         s.font_search.as_ref().map(|f| f.search.progress().hits.into_iter().map(|(path, _)| path).collect()).unwrap_or_default();
-    if let Some(f) = files.iter().find(|f| !found.contains(f)) {
+    if let Some(f) = files.iter().find(|f| !found.contains(*f)) {
         return Err(bad(C, format!("`{}` is not a font file the last text.findFontFiles search found", f.display())));
     }
     for f in &files {
@@ -371,10 +419,6 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let report = copy_into(&files, dir);
     // The caller sees the Fonts folder and the copies in it only where its read roots reach.
     let readable = |p: &Path| crate::file_access::current().is_none() || p.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
-    let shown = |p: &Path| -> String {
-        let shown = if readable(p) { Some(p.as_os_str()) } else { p.file_name() };
-        shown.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
-    };
     let pairs = |v: &[(PathBuf, PathBuf)]| v.iter().map(|(from, to)| json!({ "from": from.to_string_lossy(), "to": shown(to) })).collect::<Vec<_>>();
     let mut out = json!({
         "folder": readable(dir).then(|| dir.to_string_lossy()), "copied": pairs(&report.copied), "kept": pairs(&report.kept),
@@ -388,8 +432,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Include the font scan's counts and any selection warning in the copy report.
-fn include_rescan_result(out: &mut Value, r: &Value) {
+/// Include the font scan's counts and any selection warning in the report of a command that added or removed fonts.
+pub(crate) fn include_rescan_result(out: &mut Value, r: &Value) {
     out["families"] = r["families"].clone();
     out["faces"] = r["faces"].clone();
     if let Some(warning) = r["warning"].as_str().filter(|w| !w.is_empty()) {
@@ -405,7 +449,7 @@ fn add_font_files_includes_the_rescan_warning_in_the_copy_report() {
         "kept": [], "skipped": [{"file": "B.ttf", "reason": "not a file"}],
     });
     let mut out = report.clone();
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     include_rescan_result(&mut out, &json!({"families": 5, "faces": 8, "warning": warning}));
     assert_eq!(out["warning"], warning);
     assert_eq!(out["families"], 5);
@@ -471,7 +515,7 @@ fn copy_one(from: &Path, dir: &Path, total: &mut u64) -> std::result::Result<sup
         return Err(TOO_MUCH.into());
     }
     let create = |to: &Path| create_copy(&font.file, to, fork.as_deref());
-    match super::fileio::copy_new(from, dir, create, |to, m| same_file(&font.file, to, m.len(), len, fork.as_deref())) {
+    match super::fileio::copy_new(from, dir, |_| true, create, |to, m| same_file(&font.file, to, m.len(), len, fork.as_deref())) {
         Ok(Some(Placed::Copied(to))) => {
             *total += len;
             Ok(Placed::Copied(to))

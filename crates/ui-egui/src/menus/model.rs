@@ -8,7 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use craft::keymap::{Binding, CommandDef, CommandRef, Keymap, ModalRule, Mods, Scope, TypingRule};
+use craft::keymap::{Binding, CommandDef, CommandKind, CommandRef, Keymap, ModalRule, Mods, Scope, TypingRule};
 use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, layout};
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::labels::holds_plugin_commands;
 use super::state::why_off_with_graph_selection;
-use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
+use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, recorded, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
 use crate::icons::ToolIcons;
 use crate::{UiState, VectorcraftApp};
@@ -63,7 +63,7 @@ pub(crate) struct Menus {
     /// Whether this frame or the one before it draws states older than the app ([`Menus::behind`]).
     behind: bool,
     /// How many times [`refresh`] read the rows' states again, with the tree kept or built.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) rebuilds: u64,
     /// How many times [`rebuild`] built the tree, not only the rows' states.
     #[cfg(test)]
@@ -76,6 +76,11 @@ pub(crate) struct Menus {
     pub(crate) shortcut_refreshes: u64,
     /// The rows `bar` was built from, kept while what the tree lists stays the same.
     tree: Option<KeptTree>,
+    /// What the rows of Edit › Recorded Operations in `bar` were made from ([`recorded`]).
+    recorded: Option<recorded::Key>,
+    /// How many times [`place_recorded`] made the rows of Edit › Recorded Operations.
+    #[cfg(test)]
+    pub(crate) recorded_builds: u64,
     /// The menus as built, before a layout.
     pub(crate) bar: MenuBar,
     /// `bar` laid out for the shell's target: what the in-window bar shows.
@@ -99,6 +104,12 @@ impl Menus {
     pub(crate) fn behind(&self) -> bool {
         self.behind
     }
+
+    /// Makes [`Self::behind`] answer `behind` until the next frame.
+    #[cfg(test)]
+    pub(crate) fn set_behind(&mut self, behind: bool) {
+        self.behind = behind;
+    }
 }
 
 /// What the Home screen remembers when it opens (`app.home`): the active document and the
@@ -109,9 +120,12 @@ pub(crate) fn home_key(app: &VectorcraftApp) -> (Option<u64>, usize) {
 
 /// Whether the Home screen is up: chosen with the Home button (`app.home`), or no document is open
 /// and Preferences › General › Show The Home Screen When No Documents Are Open is on (#394). Off,
-/// an app with no document shows an empty window, and the Home button still opens the screen.
+/// an app with no document shows an empty window, and the Home button still opens the screen. With
+/// the Application Frame off ([`crate::application_frame`]) only the Home button opens it, so that
+/// it does not cover the desktop.
 pub(crate) fn home_showing(app: &VectorcraftApp) -> bool {
-    app.ui.home == Some(home_key(app)) || (app.session.active().is_none() && app.session.prefs.show_home_screen)
+    app.ui.home == Some(home_key(app))
+        || (app.session.active().is_none() && app.session.prefs.show_home_screen && !crate::application_frame::see_through(app))
 }
 
 /// A label the layout writes itself, in the UI language: `{app}` is filled in before the lookup
@@ -134,10 +148,11 @@ pub(crate) fn translate_label(english: &'static str) -> String {
 /// which each of its previews changes, and changes as it ends. The hash stays the same as a tool's drag begins. An
 /// interaction that a dialog, a panel or the font menu begins changes the hash as it begins, since commands that check
 /// for an open interaction change state then and the menus stay open while it previews. The window's keymap, which the
-/// shown shortcuts are read from, is in the hash too.
+/// shown shortcuts are read from, is in the hash too, and whether the Type tool types, when an item can lose its
+/// shortcut to one of the tool's own commands.
 pub(crate) fn state_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let mut h = DefaultHasher::new();
-    (rows_key(app, input), window_keymap(app).map(|k| Arc::as_ptr(&k).addr())).hash(&mut h);
+    (rows_key(app, input), window_keymap(app).map(|k| Arc::as_ptr(&k).addr()), crate::type_editing::keeps_own_keys(app)).hash(&mut h);
     h.finish()
 }
 
@@ -157,6 +172,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
         (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), d.transparency_grid, d.print_tiling).hash(&mut h);
     }
     (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts()).hash(&mut h);
+    crate::closed_docs::menu_key(app).for_each(|closed| closed.hash(&mut h));
     // Apply Last Filter and Last Filter… are named after the filter that ran last.
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);
@@ -179,14 +195,20 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
     prefs.repeat_options_on_make.hash(&mut h);
-    prefs.menu_toggle_checkmarks.hash(&mut h);
+    crate::application_frame::menu_key(app).hash(&mut h);
+    (prefs.menu_toggle_checkmarks, prefs.window_panels_in_one_list).hash(&mut h);
+    // View › Smart Guides and View › Snapping: their checks, and the tooltip of a row that needs Smart Guides on.
+    (super::smart_guides::states(prefs), super::smart_guides::angle_set(prefs), v.smart_guides).hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
-    (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
+    (v.live_paint_gaps, v.curvature_comb, v.font_metric_guides, v.artboards, v.rulers, v.video_rulers).hash(&mut h);
+    (v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
     // The Align To choice: Object › Align's checks and the Distribute buttons with the Artboard tool.
     app.ui.align_to.hash(&mut h);
     crate::panels::actions::menu::key(app).hash(&mut h);
     crate::panels::script_console::key(app).hash(&mut h);
+    // Edit › Replay and Recorded Operations follow Action Studio's list and its panel's selection.
+    crate::panels::action_studio::menu_key(app).hash(&mut h);
     h.finish()
 }
 
@@ -265,7 +287,7 @@ fn refresh_or_hold_back(app: &mut VectorcraftApp, ctx: &egui::Context, can_wait:
     app.menus.held_back = 0;
     if app.menus.key != Some(key) || app.menus.target != Some(target) {
         tree_built = rebuild(app, target);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         {
             app.menus.rebuilds += 1;
         }
@@ -354,12 +376,15 @@ fn patch_bar(app: &mut VectorcraftApp, patches: Vec<(usize, Item)>) -> bool {
     let mut patches = patches.into_iter().peekable();
     let mut replaced: Vec<(Item, Item)> = Vec::new();
     let mut at = 0;
+    // The places are those of the tree's rows, which Edit › Recorded Operations's list is not among.
+    let recorded = recorded::place_in_bar(&mut app.menus.bar, Vec::new());
     each_item_mut(&mut app.menus.bar, &mut |item| {
         if let Some((_, new)) = patches.next_if(|(place, _)| *place == at) {
             replaced.push((std::mem::replace(item, new.clone()), new));
         }
         at += 1;
     });
+    recorded::place_in_bar(&mut app.menus.bar, recorded);
     let laid = app.menus.laid.items();
     if !replaced.iter().all(|(old, _)| laid.contains(&old)) {
         return false;
@@ -372,6 +397,25 @@ fn patch_bar(app: &mut VectorcraftApp, patches: Vec<(usize, Item)>) -> bool {
         });
     });
     true
+}
+
+/// Puts the active document's list in Edit › Recorded Operations of `app.menus.bar` when the bar was built without it
+/// (`built`) or the list changed, and in `app.menus.laid` too when `laid` says that it is not laid out again after this.
+fn place_recorded(app: &mut VectorcraftApp, built: bool, laid: bool) {
+    let key = recorded::key(app);
+    if !built && app.menus.recorded == Some(key) {
+        return;
+    }
+    let rows = recorded::rows(app);
+    if laid {
+        app.menus.laid.edit(|bar| drop(recorded::place_in_bar(bar, rows.clone())));
+    }
+    recorded::place_in_bar(&mut app.menus.bar, rows);
+    app.menus.recorded = Some(key);
+    #[cfg(test)]
+    {
+        app.menus.recorded_builds += 1;
+    }
 }
 
 /// Identifies a pass across egui contexts and viewports: by the pass number [`MenuInputPass`] recorded and the input
@@ -615,9 +659,10 @@ fn each_text_style(
     empty
 }
 
-/// Whether Keyboard Shortcuts records a chord: menu commands wait meanwhile.
+/// Whether Keyboard Shortcuts records a chord: menu commands wait meanwhile. A window stopped after an error does not
+/// show the dialog, which takes no chord then.
 pub(crate) fn recording_shortcut(app: &VectorcraftApp) -> bool {
-    app.shortcuts_dialog.as_ref().is_some_and(|d| d.state.is_recording())
+    !app.window_stopped() && app.shortcuts_dialog.as_ref().is_some_and(|d| d.state.is_recording())
 }
 
 /// The command input of the frame: the catalog, the states, the user's shortcuts with the hold
@@ -636,16 +681,23 @@ pub(crate) fn command_input(app: &VectorcraftApp) -> CommandInput {
     input.gate(CommandGate::new(gate_state(app), gate_open))
 }
 
-/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, and whether the app
-/// presents.
-fn gate_state(app: &VectorcraftApp) -> (bool, bool) {
-    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3)
+/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, whether the app
+/// presents, and whether the window is stopped after an error.
+fn gate_state(app: &VectorcraftApp) -> (bool, bool, bool) {
+    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3, app.window_stopped())
 }
 
-/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, and only
-/// Presentation Mode's own toggle while presenting.
-fn gate_open(&(blocked, presenting): &(bool, bool), command: &CommandRef) -> bool {
-    !blocked && (!presenting || command.id == "view.presentation")
+/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, only
+/// Presentation Mode's own toggle while presenting, and only what saves or closes while the window is stopped, as it
+/// shows neither the document nor what another command opens.
+fn gate_open(&(blocked, presenting, stopped): &(bool, bool, bool), command: &CommandRef) -> bool {
+    if blocked {
+        false
+    } else if stopped {
+        matches!(command.id.as_ref(), "file.save" | "file.saveAs" | "file.close" | "app.quit")
+    } else {
+        !presenting || command.id == "view.presentation"
+    }
 }
 
 /// [`gate_open`] for `command` in the app's state now.
@@ -676,13 +728,14 @@ fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_ke
     h.finish()
 }
 
-/// The catalog's generation: `base` ([`generation`]) with each row's key, label and kind, so it moves when a row comes,
-/// goes or is renamed, and not when a menu shows or hides an item the rows already had.
+/// The catalog's generation: `base` ([`generation`]) with each row's key, label, kind, menu paths and the parts of them
+/// that are the user's own names, so it moves when a row comes, goes, is renamed or moves to another menu, and not when
+/// a menu shows or hides an item the rows already had.
 fn rows_generation(base: u64, defs: &[CommandDef]) -> u64 {
     let mut h = DefaultHasher::new();
     base.hash(&mut h);
     for def in defs {
-        (def.command.key(), &def.label, &def.kind).hash(&mut h);
+        (def.command.key(), &def.label, &def.kind, &def.paths, &def.own_names).hash(&mut h);
     }
     h.finish()
 }
@@ -730,6 +783,8 @@ struct TreeInputs {
     fonts_ready: bool,
     /// Font Preview, its samples on white, and font names in English.
     font_prefs: [bool; 3],
+    /// Construction Guides, which its submenu of angles is dimmed without ([`super::smart_guides::dims_submenu`]).
+    construction_guides: bool,
     overrides: Arc<craft::keymap::Overrides>,
 }
 
@@ -743,6 +798,7 @@ impl TreeInputs {
             revisions: [plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision(), fonts.generation()],
             fonts_ready: fonts.installed_fonts_ready(),
             font_prefs: [prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english],
+            construction_guides: prefs.construction_guides,
             overrides: app.shortcut_overrides.clone(),
         }
     }
@@ -792,10 +848,13 @@ fn row_refs(rows: &[TreeRow]) -> Arc<[RowRef]> {
 /// place ([`patch_bar`]), and the tree is built again when a row comes or goes. Returns whether the tree was built.
 fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
     // A plug-in effect installed or removed, or back with other options, keeps its shortcut under what its item runs now.
-    let moved = crate::keymap::effect_keys_in(&app.shortcut_overrides, &crate::shortcut_editor::snapshot().effects);
-    if moved.iter().any(|(k, _)| app.shortcut_overrides.get(k).is_none()) {
-        app.shortcut_overrides = std::sync::Arc::new(moved);
+    let in_use = crate::keymap::overrides_in_use(&app.shortcut_overrides, &crate::shortcut_editor::snapshot().effects);
+    if in_use != *app.shortcut_overrides {
+        app.shortcut_overrides = std::sync::Arc::new(in_use);
+        crate::shortcut_editor::clean_script_paths(&mut app.ui.shortcut_sets);
     }
+    // A script with a shortcut or a button has a row in the catalog before the first listing and while its file is away.
+    crate::scripts_menu::note_saved(app);
     // The Symbols panel menu's states read the selection's instances from the walk this keeps.
     crate::panels::symbols::cache_instances(app);
     // The Glyphs panel menu's East Asian glyph forms read the faces that draw the selected text from the layout this keeps.
@@ -860,7 +919,9 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
         }
         Bar::Kept(patches) => (false, patch_bar(app, patches)),
     };
-    if !laid || app.menus.target != Some(target) {
+    let laid = laid && app.menus.target == Some(target);
+    place_recorded(app, tree_built, laid);
+    if !laid {
         lay_out(app, target);
     }
     if *app.menus.states != states {
@@ -935,6 +996,13 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
             }
         }))
         .collect();
+    // A menu item with a row of its own in Keyboard Shortcuts is a toggle when the menu shows a check mark for it.
+    let checked: HashSet<String> = inputs.refs.iter().filter(|(c, _, on)| *on && c.key_text() != c.id.as_str()).map(|(c, ..)| c.key()).collect();
+    for def in &mut defs {
+        if checked.contains(def.command.key_text().as_ref()) {
+            def.kind = CommandKind::Toggle;
+        }
+    }
     let mut known: HashSet<String> = defs.iter().map(|d| d.command.key()).collect();
     for (command, label, checkable) in inputs.refs.iter() {
         if known.contains(&command.key()) || known.contains(&command.id) {
@@ -1225,8 +1293,13 @@ impl Build<'_> {
                 let named = holds_plugin_commands(&children) || crate::scripts_menu::is_folder(&children);
                 let shown = self.title(&label, !named);
                 let translated = shown != label;
-                let mut submenu =
-                    Node::submenu(shown, self.nodes(children)).platforms(platforms).open_with_disabled_children(open_with_disabled_children);
+                // The bar's rows take their states from their commands, so the submenu of the angles is told that its rows
+                // are dimmed.
+                let enabled = !super::smart_guides::dims_submenu(&self.app.session.prefs, &children);
+                let mut submenu = Node::submenu(shown, self.nodes(children))
+                    .platforms(platforms)
+                    .enabled(enabled)
+                    .open_with_disabled_children(open_with_disabled_children);
                 if translated {
                     submenu = submenu.english(label);
                 }
@@ -1289,6 +1362,8 @@ impl Build<'_> {
             state = state.checked(on);
         }
         let mut tooltip = None;
+        // A Smart Guides choice that has no effect while Smart Guides is off says so.
+        let idle = super::smart_guides::idle_reason(id, self.app.ui.view.smart_guides);
         // Expand… dimmed for appearance attributes says so in its tooltip; `why` holds what its check found, kept from
         // the state above.
         let appearance_first = crate::dialogs::expand::appearance_first();
@@ -1296,7 +1371,7 @@ impl Build<'_> {
         let tip = if why.as_ref().is_some_and(|w| w.as_deref() == Some(appearance_first)) {
             Some(crate::i18n::tr(self.lang, appearance_first).to_string())
         } else if enabled {
-            None
+            idle.map(|reason| crate::i18n::tr(self.lang, reason).to_string())
         } else {
             // The reason reads the check of the command's state id, which is `id` but for the framework's own rows.
             let why = self.checks.why_off(self.app, crate::keymap::state_id(command));
@@ -1304,7 +1379,7 @@ impl Build<'_> {
         };
         if let Some(tip) = tip {
             state = state.hint(tip.clone());
-            if id == "ui.expandDialog" {
+            if id == "ui.expandDialog" || idle.is_some() {
                 tooltip = Some(tip);
             }
         }
@@ -1359,6 +1434,19 @@ mod tests {
         (app, ctx)
     }
 
+    /// The catalog's generation moves when a part of a row's menu path becomes a name of the user's own, or when the row
+    /// goes to another menu, with the same key and label.
+    #[test]
+    fn a_rows_menu_path_and_its_own_names_move_the_generation() {
+        let row = |menu: &str, own: std::ops::Range<usize>| {
+            [CommandDef::new(CommandRef::new("test.row"), "Open", Scope::app()).with_named_path(vec![menu.to_string(), "Open".to_string()], own)]
+        };
+        let before = rows_generation(0, &row("File", 0..0));
+        assert_eq!(rows_generation(0, &row("File", 0..0)), before);
+        assert_ne!(rows_generation(0, &row("File", 1..2)), before, "the label is marked as the user's own");
+        assert_ne!(rows_generation(0, &row("Object", 0..0)), before, "another menu");
+    }
+
     #[test]
     fn repeat_options_on_make_changes_the_menu_rows_key() {
         let (mut app, _) = app_with_document();
@@ -1390,6 +1478,55 @@ mod tests {
     /// The labels of `id`'s row in the bar and in the laid-out bar.
     fn labels(app: &VectorcraftApp, id: &str) -> [Option<String>; 2] {
         [&app.menus.bar, &*app.menus.laid].map(|bar| bar.items().into_iter().find(|it| it.command.id == id).map(|it| it.label.clone()))
+    }
+
+    /// Whether the submenu among `nodes`, at any depth, whose first row runs `command` can be opened.
+    fn submenu_opens(nodes: &[Node], command: &str) -> Option<bool> {
+        nodes.iter().find_map(|node| match node {
+            Node::Submenu { children, enabled, .. } => match children.first() {
+                Some(Node::Item(it)) if it.command.id == command => Some(*enabled),
+                _ => submenu_opens(children, command),
+            },
+            _ => None,
+        })
+    }
+
+    /// While Construction Guides is off, the in-window bar dims the submenu of its angles, and the key of a set of
+    /// angles says why and leaves the set in use as it is. With Construction Guides on, the submenu opens and the key
+    /// sets the angles.
+    #[test]
+    fn construction_guides_off_dims_the_angles_submenu_and_their_keys() {
+        const ANGLES: &str = "view.smartGuides.constructionAngles";
+        if !crate::testing::in_own_process("menus::model::tests::construction_guides_off_dims_the_angles_submenu_and_their_keys") {
+            return;
+        }
+        let (mut app, ctx) = settled_app();
+        let id = CommandRef::with_params(ANGLES, json!({"angles": "30° Angles"})).key();
+        app.run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+        app.run("prefs.set", json!({"key": "constructionAngles", "value": "60° Angles"})).unwrap();
+        for (on, set) in [(false, "60° Angles"), (true, "30° Angles")] {
+            app.run("prefs.set", json!({"key": "constructionGuides", "value": on})).unwrap();
+            for _ in 0..2 {
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+            }
+            let opens = app.menus.laid.menus.iter().find_map(|menu| submenu_opens(&menu.children, ANGLES));
+            assert_eq!(opens, Some(on), "the submenu with Construction Guides {on}");
+
+            app.ui.status.clear();
+            // The key goes down in one frame and up in the next, so the next press is a new one.
+            for pressed in [true, false] {
+                let key = egui::Event::Key {
+                    key: egui::Key::F11,
+                    physical_key: Some(egui::Key::F11),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                };
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![key], ..Default::default() });
+            }
+            assert_eq!(app.session.prefs.construction_angles, set, "the key with Construction Guides {on}");
+            assert_eq!(app.ui.status.contains("turn on Construction Guides first"), !on, "{}", app.ui.status);
+        }
     }
 
     /// A selection change and an ordinary command read the rows' states again and leave the tree and its layout as
@@ -1469,10 +1606,10 @@ mod tests {
             }),
             ("a recent font", |app| app.ui.recent_fonts.insert(0, "Menutree Sans".into())),
             ("a shortcut", |app| drop(app.run("shortcuts.set", json!({"id": "panel:layers", "shortcut": "Cmd+Alt+Shift+F9"})).unwrap())),
-            ("Show Centerline Command", |app| pref(app, "showCenterlineCommand")),
             ("font previews", |app| pref(app, "fontPreview")),
             ("samples on white", |app| pref(app, "fontSamplesOnWhite")),
             ("English font names", |app| pref(app, "fontNamesInEnglish")),
+            ("Construction Guides", |app| pref(app, "constructionGuides")),
             ("the language", |_| crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap())),
             ("a row that comes", |app| app.ui.recent_files.insert(0, "/tmp/Drawing.svg".into())),
         ];
@@ -1569,8 +1706,18 @@ mod tests {
             ("prefs.set", json!({"key": "showEastAsianOptions", "value": true})),
             ("prefs.set", json!({"key": "showEastAsianOptions", "value": false})),
             ("select.none", json!({})),
+            // The rows of Edit › Recorded Operations and the name in Edit › Replay.
+            ("actionStudio.setRecording", json!({"paused": false})),
+            ("ui.actionStudio.replay", json!({})),
+            ("actionStudio.clear", json!({})),
         ];
         runs.extend(commands.map(|command| vec![command]));
+        runs.push(vec![
+            ("actionStudio.setRecording", json!({"paused": false})),
+            new,
+            ("ui.actionStudio.toggleRecording", json!({})),
+            runs[0][1].clone(),
+        ]);
         let (states, trees) = (app.menus.rebuilds, app.menus.tree_builds);
         let mut ran: std::collections::BTreeMap<&str, u32> = runs.iter().flatten().map(|(id, _)| (*id, 0)).collect();
         let mut seed = 0x2545_f491_u64;
@@ -1590,6 +1737,33 @@ mod tests {
         assert!(never.is_empty(), "these commands never ran: {never:?}");
         let (states, trees) = (app.menus.rebuilds - states, app.menus.tree_builds - trees);
         assert!(trees > 0 && trees < states / 2, "{trees} tree builds in {states} state runs");
+    }
+
+    /// A recorded command puts its row in Edit › Recorded Operations without building or laying out the tree again, and
+    /// frames and commands that leave the list as it is do not make the rows again.
+    #[test]
+    fn a_recorded_command_changes_its_submenu_alone() {
+        if !crate::testing::in_own_process("menus::model::tests::a_recorded_command_changes_its_submenu_alone") {
+            return;
+        }
+        let (mut app, ctx) = settled_app();
+        app.run("actionStudio.setRecording", json!({"paused": false})).unwrap();
+        refresh(&mut app, &ctx);
+        let counts = |app: &VectorcraftApp| (app.menus.tree_builds, app.menus.layouts, app.menus.recorded_builds);
+        let (trees, layouts, lists) = counts(&app);
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(counts(&app), (trees, layouts, lists + 1));
+        let row = crate::panels::action_studio::PLAY_ENTRY;
+        assert_eq!(labels(&app, row), [Some("Rectangle".to_string()), Some("Rectangle".to_string())]);
+
+        refresh(&mut app, &ctx);
+        app.run("select.none", json!({})).unwrap();
+        refresh(&mut app, &ctx);
+        app.run("edit.undo", json!({})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(counts(&app).2, lists + 1, "the list is the same");
+        assert_as_built_anew(&mut app, "a recorded command");
     }
 
     /// The items of the panel rows that show a chord from the window's keymap.

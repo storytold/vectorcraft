@@ -170,7 +170,12 @@ pub(super) fn matching_face(
     let versions = db.versions(face).into_iter().skip(1).take(16);
     let styles =
         db.styles(&face.family).into_iter().filter(|s| !s.eq_ignore_ascii_case(&face.style)).take(64).filter_map(|s| db.face(&face.family, &s));
-    let measured = |f: Arc<vectorcraft_text::FontFace>| glyph_deviation(&f, text, o, vertical).map(|d| (d, f));
+    let measured = |f: Arc<vectorcraft_text::FontFace>| {
+        if db.is_document_face(f.id()) {
+            return None;
+        }
+        glyph_deviation(&f, text, o, vertical).map(|d| (d, f))
+    };
     closest_face(own.map(|d| (d, face.clone())), versions.filter_map(measured), styles.filter_map(measured))
 }
 
@@ -195,16 +200,17 @@ pub(crate) fn identify_glyph(face: &vectorcraft_text::FontFace, embedded: &BezPa
     let db = vectorcraft_text::FontDb::global();
     IDENTIFIABLE.iter().cloned().flatten().filter_map(char::from_u32).find(|c| {
         let gid = face.glyph_for(*c);
-        gid != 0 && same_shape(embedded, &(to_pdf * db.outline(face, gid).as_ref().clone()))
+        // Within 2/1000 em.
+        gid != 0 && same_shape(embedded, &(to_pdf * db.outline(face, gid).as_ref().clone()), 2.0)
     })
 }
 
-/// Do outlines `a` and `b` draw the same segments, every point within 2/1000 em (closing
-/// commands aside)?
-fn same_shape(a: &BezPath, b: &BezPath) -> bool {
+/// Do outlines `a` and `b` draw the same segments, every point within `reach` (closing commands
+/// aside)?
+pub(super) fn same_shape(a: &BezPath, b: &BezPath, reach: f64) -> bool {
     let drawn = |p: &BezPath| p.elements().iter().filter(|e| !matches!(e, PathEl::ClosePath)).copied().collect::<Vec<_>>();
     let (a, b) = (drawn(a), drawn(b));
-    let near = |p: kurbo::Point, q: kurbo::Point| (p - q).hypot() <= 2.0;
+    let near = |p: kurbo::Point, q: kurbo::Point| (p - q).hypot() <= reach;
     a.len() == b.len()
         && a.iter().zip(&b).all(|(x, y)| match (x, y) {
             (PathEl::MoveTo(p), PathEl::MoveTo(q)) | (PathEl::LineTo(p), PathEl::LineTo(q)) => near(*p, *q),
@@ -235,7 +241,7 @@ pub(crate) fn unify_radical(c: char) -> char {
 pub(super) struct FontInfo {
     pub(super) family: String,
     pub(super) style: String,
-    /// The installed face of its PostScript name.
+    /// The face of its name. Fonts that the PDF carries use only installed faces here.
     pub(super) face: Option<Arc<vectorcraft_text::FontFace>>,
 }
 

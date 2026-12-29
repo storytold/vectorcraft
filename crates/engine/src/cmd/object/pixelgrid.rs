@@ -3,10 +3,10 @@
 //! (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/pixel-preview-mode-for-web-graphics.html>),
 //! and Symbol Options › Align to Pixel Grid, which keeps a symbol's instances on the pixel grid.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::pattern::place_art;
-use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
+use vectorcraft_doc::{AppearanceItem, LiveShape, RepeaterExtent, StrokeAlign, changed_nodes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::{
@@ -49,6 +49,7 @@ pub(super) fn set_pixel_aligned(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let d = &s.doc()?.doc;
     let mut changed: Vec<NodeId> = vec![];
+    let mut seen = HashSet::new();
     for id in &ids {
         let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
         // A path inside a compound path snaps with the compound path, whose property it takes.
@@ -56,7 +57,7 @@ pub(super) fn set_pixel_aligned(s: &mut Session, p: &Value) -> Result<Value> {
         if !can_align(n) || in_compound {
             return Err(bad(C, "only paths and compound paths can be aligned to the pixel grid"));
         }
-        if n.extras().pixel_aligned != on && !changed.contains(id) {
+        if n.extras().pixel_aligned != on && seen.insert(*id) {
             changed.push(*id);
         }
     }
@@ -93,9 +94,9 @@ pub(crate) fn keep_pixel_aligned_drawn(n: &mut Node, sc: Scaling, frame: Affine)
     let mut snapped = false;
     for at in found {
         // The source art of a Repeat and the art of a graph scale whole, so a snap in them does too.
-        let repeater_extent = sc.repeater_extent && !in_art_scaled_whole(n, &at);
+        let sc = if in_art_scaled_whole(n, &at) { sc.with_repeaters_whole() } else { sc };
         if let Some(a) = node_at(n, &at) {
-            snapped |= snap_object_in(a, Scaling { repeater_extent, ..sc }, frame);
+            snapped |= snap_object_in(a, sc, frame);
         }
     }
     snapped
@@ -128,7 +129,7 @@ fn framed(frame: Affine, m: Affine) -> Affine {
 fn transform_framed(n: &mut Node, m: Affine, sc: Scaling, frame: Affine) {
     if frame == Affine::IDENTITY || !sc.patterns {
         n.transform(m, sc);
-    } else if sc.repeater_extent {
+    } else if sc.repeater_extent != RepeaterExtent::Whole {
         n.transform(m, Scaling { pattern_frame: Some(frame), ..sc });
     } else {
         n.transform(m, Scaling { patterns: false, ..sc });
@@ -704,7 +705,13 @@ fn snap_path_node(n: &mut Node, half: bool, sc: Scaling, frame: Affine) -> bool 
     if xf == Affine::IDENTITY {
         return false;
     }
-    let snap = Scaling { keep_corners: true, patterns: sc.patterns, repeater_extent: sc.repeater_extent, ..Scaling::default() };
+    let snap = Scaling {
+        keep_corners: true,
+        patterns: sc.patterns,
+        repeater_extent: sc.repeater_extent,
+        repeater_choice: sc.repeater_choice,
+        ..Scaling::default()
+    };
     transform_framed(n, xf, snap, frame);
     true
 }

@@ -925,7 +925,7 @@ arrowhead	Feather	இறகு
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK நிறம்
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK நிறங்கள் அவற்றின் சொந்த மதிப்புகளுடன் அச்சிடப்படும்; முடக்கினால், அவையும் வண்ண அமைப்புகள் வழியாகச் செல்லும்.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK நிறங்கள் அவற்றின் சொந்த மதிப்புகளுடன் அச்சிடப்படும்; முடக்கினால், அவையும் வண்ண அமைப்புகள் வழியாகச் செல்லும்.
 	CMYK Equivalents	CMYK இணையானவை
 	CMYK Images	CMYK படங்கள்
 	CMYK profile in effect	செயலில் உள்ள CMYK சுயவிவரம்
@@ -1081,7 +1081,7 @@ arrowhead	Feather	இறகு
 	Complete	முழுமை
 	Complexity:	சிக்கலின் அளவு:
 	Composite	கூட்டு
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	கூட்டு நிறங்கள் இதற்கு மாற்றப்படும்; இது ஒரு CMYK சுயவிவரமாக இருக்கும்போது பிரிப்புகள் இதனுடன் பிரியும்.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	கூட்டு நிறங்கள் இதற்கு மாற்றப்படும்; இது ஒரு CMYK சுயவிவரமாக இருக்கும்போது பிரிப்புகள் இதனுடன் பிரியும்.
 	Compound	கூட்டு
 	Compound 2	கூட்டு 2
 	Compound Path	கூட்டுப் பாதை
@@ -2184,6 +2184,186 @@ arrowhead	Feather	இறகு
 	Font Technology	எழுத்துருத் தொழில்நுட்பம்
 	Font:	எழுத்துரு:
 	Fonts	எழுத்துருக்கள்
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} பாணியைப் பயன்படுத்து
+	Available to all apps	எல்லாச் செயலிகளுக்கும் கிடைக்கும்
+	Cancel the download	பதிவிறக்கத்தை ரத்துசெய்
+	Cancel the download of {style}	{style} பாணியின் பதிவிறக்கத்தை ரத்துசெய்
+	Couldn't save where this family should be available: {error}	இந்தக் குடும்பம் எங்கு கிடைக்க வேண்டும் என்பதைச் சேமிக்க இயலவில்லை: {error}
+	Left in your system's fonts folder because the copies changed: {files}	நகல்கள் மாறியிருப்பதால் உங்கள் கணினியின் எழுத்துருக் கோப்புறையிலேயே விடப்பட்டவை: {files}
+	Couldn't copy to your system's fonts folder: {error}	உங்கள் கணினியின் எழுத்துருக் கோப்புறைக்கு நகலெடுக்க இயலவில்லை: {error}
+	Not copied to your system's fonts folder: {file} is in the way	உங்கள் கணினியின் எழுத்துருக் கோப்புறைக்கு நகலெடுக்கப்படவில்லை: {file} என்ற கோப்பு ஏற்கனவே அங்கு உள்ளது
+	Not copied to your system's fonts folder: {file} already has the font name {name}	உங்கள் கணினியின் எழுத்துருக் கோப்புறைக்கு நகலெடுக்கப்படவில்லை: {file} கோப்பில் {name} என்ற எழுத்துருப் பெயர் ஏற்கனவே உள்ளது
+	Couldn't download	பதிவிறக்க இயலவில்லை
+	Couldn't install	நிறுவ இயலவில்லை
+	Couldn't remove	அகற்ற இயலவில்லை
+	Couldn't update system fonts	கணினி எழுத்துருக்களைப் புதுப்பிக்க இயலவில்லை
+	Designed by {designer}	வடிவமைப்பு: {designer}
+	Downloading	பதிவிறக்குகிறது
+	Install All	அனைத்தையும் நிறுவு
+	Install for All Apps	எல்லாச் செயலிகளுக்கும் நிறுவு
+	More Install All options	“அனைத்தையும் நிறுவு” என்பதன் மேலும் விருப்பங்கள்
+	Install for Craft Apps Only	Craft செயலிகளுக்கு மட்டும் நிறுவு
+	Install {style}	{style} பாணியை நிறுவு
+	Installed on this system	இந்தக் கணினியில் நிறுவப்பட்டுள்ளது
+	Installing	நிறுவுகிறது
+	Keep in Craft apps only	Craft செயலிகளில் மட்டும் வைத்திரு
+	Kept in Craft apps only	Craft செயலிகளில் மட்டும் வைக்கப்பட்டுள்ளது
+	Languages · {n}	மொழிகள் · {n}
+	{list} and {n} more	{list} மற்றும் மேலும் {n}
+	License	உரிமம்
+	License text	உரிம உரை
+	Loading…	ஏற்றுகிறது…
+	Make available to all apps	எல்லாச் செயலிகளுக்கும் கிடைக்கச் செய்
+	No styles	பாணிகள் இல்லை
+	Not curated	மதிப்பாய்வு செய்யப்படாதது
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	இந்தக் குடும்பம் நீங்கள் சேர்த்த மூலத்திலிருந்து ({url}) வருகிறது. அதன் எழுத்துருக்களையோ அவற்றின் உரிமங்களையோ Craft மதிப்பாய்வு செய்வதில்லை.
+	Select a font to see its styles.	பாணிகளைப் பார்க்க ஓர் எழுத்துருவைத் தேர்ந்தெடுக்கவும்.
+	Notice	சட்ட அறிவிப்பு
+	Only in Craft apps: {reason}	Craft செயலிகளில் மட்டும்: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	முன்காட்சி இந்த எழுத்துருவை ({size}) நிறுவாமல் இந்த அமர்வுக்காகப் பதிவிறக்கும்.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	அனைத்தையும் அகற்று
+	Remove {style}	{style} பாணியை அகற்று
+	Removing	அகற்றுகிறது
+	Retry	மீண்டும் முயல்
+	Show License Text	உரிம உரையைக் காட்டு
+	Show Notice	சட்ட அறிவிப்பைக் காட்டு
+@plural	{n} style|{n} styles	{n} பாணி|{n} பாணிகள்
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} பாணி நிறுவப்பட்டுள்ளது|{n} பாணிகள் நிறுவப்பட்டுள்ளன
+	Some styles haven't been copied to your system's fonts folder yet	சில பாணிகள் உங்கள் கணினியின் எழுத்துருக் கோப்புறைக்கு இன்னும் நகலெடுக்கப்படவில்லை
+	System fonts are removed with your system's own font tools.	கணினி எழுத்துருக்கள் உங்கள் கணினியின் சொந்த எழுத்துருக் கருவிகளால் அகற்றப்படும்.
+	Remove it with your system's font tools	உங்கள் கணினியின் எழுத்துருக் கருவிகளால் இதை அகற்றவும்
+	Updating system fonts	கணினி எழுத்துருக்களைப் புதுப்பிக்கிறது
+	Upstream: {url}	மூலத் திட்டம்: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	உங்கள் கணினியின் எழுத்துருக் கோப்புறையிலிருந்து நகல்களை அகற்ற இயலவில்லை: {error}
+	Preview of {family} unavailable	{family} முன்காட்சி கிடைக்கவில்லை
+	Unavailable	கிடைக்கவில்லை
+	Add a source	மூலத்தைச் சேர்
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	நீங்கள் சேர்க்கும் மூலம் மதிப்பாய்வு செய்யப்படுவதில்லை: நீங்கள் நம்பும் அட்டவணைகளை மட்டும் சேர்க்கவும். எனினும் ஒவ்வொரு எழுத்துருவும் பயன்படுத்தப்படும் முன் அதன் அட்டவணையுடன் சரிபார்க்கப்படும்.
+	Added. It downloads once downloads are allowed.	மூலம் சேர்க்கப்பட்டது. பதிவிறக்கங்கள் அனுமதிக்கப்பட்டதும் அது பதிவிறக்கப்படும்.
+	Allow downloads to update	புதுப்பிக்க, பதிவிறக்கங்களை அனுமதிக்கவும்
+	Changed since added	சேர்த்த பிறகு மாறியுள்ளது
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	இந்த முகவரியில் உள்ள அட்டவணை, இங்கிருந்து முதலில் பதிவிறக்கப்பட்ட அட்டவணை அல்ல. இந்த மூலத்திலிருந்து நிறுவும் முன் அதைச் சரிபார்க்கவும்.
+	The source couldn't be added: {error}	மூலத்தைச் சேர்க்க இயலவில்லை: {error}
+	The source couldn't be removed: {error}	மூலத்தை அகற்ற இயலவில்லை: {error}
+	Downloading the sources…	மூலங்களைப் பதிவிறக்குகிறது…
+@plural	{n} family|{n} families	{n} குடும்பம்|{n} குடும்பங்கள்
+	Index address	அட்டவணை முகவரி
+	Font list from {date}	{date} தேதியிட்ட எழுத்துருப் பட்டியல்
+	Remove {source}	{source} மூலத்தை அகற்று
+	Font sources	எழுத்துரு மூலங்கள்
+	Update sources	மூலங்களைப் புதுப்பி
+	All categories	எல்லா வகைகளும்
+	All sources	எல்லா மூலங்களும்
+	Allow Downloads	பதிவிறக்கங்களை அனுமதி
+	Allow font downloads	எழுத்துருப் பதிவிறக்கங்களை அனுமதி
+	Alphabet	அகரவரிசை எழுத்துகள்
+	Answer the question about downloads first.	முதலில் பதிவிறக்கங்கள் பற்றிய கேள்விக்குப் பதிலளிக்கவும்.
+	Any language	எந்த மொழியும்
+	Any script	எந்த எழுத்துமுறையும்
+	Apply {family}	{family} எழுத்துருவைப் பயன்படுத்து
+	Cancel the download of {family}	{family} பதிவிறக்கத்தை ரத்துசெய்
+	Families	குடும்பங்கள்
+	Clear Filters	வடிகட்டிகளை அழி
+	Clear Search	தேடலை அழி
+	Keep fonts in Craft apps only	எழுத்துருக்களை Craft செயலிகளில் மட்டும் வைத்திரு
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	முடக்கப்பட்டிருந்தால்: “நிறுவு” எல்லாச் செயலிகளுக்காகவும் எழுத்துருக்களை உங்கள் கணினியின் எழுத்துருக் கோப்புறைக்கும் நகலெடுக்கும். ஏற்கனவே நிறுவப்பட்ட எழுத்துருக்கள் தங்கள் அமைப்பையே வைத்திருக்கும்.
+	From each font's source, only when you install or preview a font.	ஒவ்வொரு எழுத்துருவின் மூலத்திலிருந்து, நீங்கள் ஓர் எழுத்துருவை நிறுவும்போது அல்லது முன்காட்சி பார்க்கும்போது மட்டும்.
+	Downloads are off	பதிவிறக்கங்கள் முடக்கப்பட்டுள்ளன
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	நிறுவப்படாத எழுத்துருக்களின் மாதிரி, நீங்கள் அவற்றை முன்காட்சி பார்த்த பிறகு காட்டப்படும். நீங்கள் அனுமதிக்கும் வரை எதுவும் பதிவிறக்கப்படாது.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	வடிகட்டிகளால் பட்டியல் சுருங்கியுள்ளது. எல்லா எழுத்துருக்களிலும் தேட அவற்றை அழிக்கவும்.
+@plural	Filters: {n} on|Filters: {n} on	வடிகட்டிகள்: {n} இயக்கத்தில்|வடிகட்டிகள்: {n} இயக்கத்தில்
+	Hide installed fonts	நிறுவப்பட்ட எழுத்துருக்களை மறை
+	The font indexes can't be read: {error}	எழுத்துரு அட்டவணைகளைப் படிக்க இயலவில்லை: {error}
+	Install {family}	{family} எழுத்துருவை நிறுவு
+	Fonts you install from Browse go here, for every Craft app.	“உலாவு” தாவலிலிருந்து நீங்கள் நிறுவும் எழுத்துருக்கள், எல்லா Craft செயலிகளுக்காகவும் இங்கே இடம்பெறும்.
+	Installed from {source}	{source} மூலத்திலிருந்து நிறுவப்பட்டது
+	The {source} family of this name is installed. Install offers to replace it.	இந்தப் பெயர் கொண்ட {source} குடும்பம் நிறுவப்பட்டுள்ளது. “நிறுவு” அதை மாற்ற வாய்ப்பளிக்கும்.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	எல்லா Craft செயலிகளும் எழுத்துருச் சேமிப்பகத்தில் உள்ள எழுத்துருக்களைப் பயன்படுத்துகின்றன. கணினி எழுத்துருக்கள் உங்கள் கணினியின் சொந்த எழுத்துருக் கருவிகளால் சேர்க்கப்பட்டு அகற்றப்படும்.
+	Nothing is installed until you allow downloads.	நீங்கள் பதிவிறக்கங்களை அனுமதிக்கும் வரை எதுவும் நிறுவப்படாது.
+	Can't open the font list	எழுத்துருப் பட்டியலைத் திறக்க இயலவில்லை
+	The list on this computer is damaged. Your installed fonts still work.	இந்தக் கணினியில் உள்ள பட்டியல் சேதமடைந்துள்ளது. நீங்கள் நிறுவிய எழுத்துருக்கள் தொடர்ந்து இயங்கும்.
+	A newer font list couldn't be used in full, so the list in use stays.	புதிய எழுத்துருப் பட்டியலை முழுமையாகப் பயன்படுத்த இயலவில்லை, எனவே தற்போதைய பட்டியலே தொடரும்.
+	A newer font list needs an app update.	புதிய எழுத்துருப் பட்டியலுக்குச் செயலியைப் புதுப்பிக்க வேண்டும்.
+	A newer font list failed its check, so it wasn't used.	புதிய எழுத்துருப் பட்டியல் சரிபார்ப்பில் தோல்வியடைந்தது, எனவே அது பயன்படுத்தப்படவில்லை.
+	The font list offered is older than the one in use, so it wasn't used.	வழங்கப்பட்ட எழுத்துருப் பட்டியல் தற்போதைய பட்டியலைவிடப் பழையது, எனவே அது பயன்படுத்தப்படவில்லை.
+	Couldn't check for a newer font list. Showing the built-in list.	புதிய எழுத்துருப் பட்டியல் உள்ளதா எனப் பார்க்க இயலவில்லை. செயலியுடன் வந்த பட்டியல் காட்டப்படுகிறது.
+	Couldn't check for a newer font list. Showing the list from {date}.	புதிய எழுத்துருப் பட்டியல் உள்ளதா எனப் பார்க்க இயலவில்லை. {date} தேதியிட்ட பட்டியல் காட்டப்படுகிறது.
+	Loading fonts…	எழுத்துருக்களை ஏற்றுகிறது…
+	Looking for installed fonts…	நிறுவப்பட்ட எழுத்துருக்களைத் தேடுகிறது…
+	More options for {family}	{family} எழுத்துருவுக்கான மேலும் விருப்பங்கள்
+	{shown} of {total} families	குடும்பங்கள்: {total} இல் {shown}
+	No installed fonts match	நிறுவப்பட்ட எழுத்துருக்கள் எதுவும் பொருந்தவில்லை
+	No fonts match	எழுத்துருக்கள் எதுவும் பொருந்தவில்லை
+	No fonts match “{text}”	“{text}” உடன் எந்த எழுத்துருவும் பொருந்தவில்லை
+	This family comes from a source you added. Craft doesn't review it.	இந்தக் குடும்பம் நீங்கள் சேர்த்த மூலத்திலிருந்து வருகிறது. Craft இதை மதிப்பாய்வு செய்வதில்லை.
+	You're offline	இணைய இணைப்பு இல்லை
+	Samples load when you reconnect.	மீண்டும் இணைந்ததும் மாதிரிகள் ஏற்றப்படும்.
+	Font previews are unavailable	எழுத்துரு முன்காட்சிகள் கிடைக்கவில்லை
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	{server} முன்காட்சிச் சேவையகத்தை அணுக இயலவில்லை: {error}. அமைப்புகள் → மேம்பட்டவை பகுதியில் முகவரியைச் சரிபார்க்கவும்.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {size} இல் {percent}%
+	Remove…	அகற்று…
+	Try {family} again	{family} எழுத்துருவுக்கு மீண்டும் முயல்
+	Same name installed	இதே பெயரில் எழுத்துரு நிறுவப்பட்டுள்ளது
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	எழுத்துருச் சேமிப்பகத்திற்கு வெளியே நிறுவப்பட்ட ஓர் எழுத்துருவுக்கு இதே பெயர் உள்ளது. இந்த எழுத்துருவை நிறுவ, அதை உங்கள் கணினியின் எழுத்துருக் கருவிகளால் அகற்றவும்.
+	Sample Text	மாதிரி உரை
+@id	fontsBrowse.script	எழுத்துமுறை
+	Browse	உலாவு
+	Category	வகை
+@id	fontsBrowse.tabInstalled	நிறுவப்பட்டவை
+	Source	மூலம்
+	Sample	மாதிரி
+@id	fontsPanel.display	தலைப்பு எழுத்து
+@id	fontPicker.scriptFilter	எழுத்துமுறை
+@id	fontPicker.classScript	தொடரெழுத்து
+@id	fontsBrowse.variable	மாறி எழுத்துரு
+@id	fontPicker.formatVariable	மாறி எழுத்துரு
+	Search fonts	எழுத்துருக்களைத் தேடு
+	Search installed fonts	நிறுவப்பட்ட எழுத்துருக்களைத் தேடு
+	Selected text	தேர்ந்தெடுத்த உரை
+	Sentence	வாக்கியம்
+	Show Details	விவரங்களைக் காட்டு
+	Show Installed	நிறுவப்பட்டவற்றைக் காட்டு
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} எழுத்துரு மூலத்தை ஏற்ற இயலவில்லை|{n} எழுத்துரு மூலங்களை ஏற்ற இயலவில்லை
+	Try Again	மீண்டும் முயல்
+	Try another name.	வேறு பெயரை முயன்று பார்க்கவும்.
+	Your text	உங்கள் உரை
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{source} மூலத்திலிருந்து வரும் {family} எழுத்துருவின் அளவு {size}. உங்கள் பதில் எல்லா ArtCraft செயலிகளுக்கும் பொருந்தும்.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	நீங்கள் சேர்த்த மூலமான {source} இன் சேவையகம் {host} இலிருந்து வரும் {family} எழுத்துருவின் அளவு {size}. உங்கள் பதில் எல்லா ArtCraft செயலிகளுக்கும் பொருந்தும்.
+	Allow font downloads?	எழுத்துருப் பதிவிறக்கங்களை அனுமதிக்கவா?
+	Downloads stay allowed until you turn them off.	நீங்கள் முடக்கும் வரை பதிவிறக்கங்கள் அனுமதிக்கப்பட்டிருக்கும்.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager {source} மூலத்திலிருந்து {family} ({size}) எழுத்துருவைப் பதிவிறக்கி, பயன்படுத்தும் முன் ஒவ்வொரு கோப்பையும் சரிபார்க்கும்.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager, நீங்கள் சேர்த்த மூலமான {source} இன் சேவையகம் {host} இலிருந்து {family} ({size}) எழுத்துருவைப் பதிவிறக்கி, பயன்படுத்தும் முன் ஒவ்வொரு கோப்பையும் சரிபார்க்கும்.
+	Download from {source}?	{source} மூலத்திலிருந்து பதிவிறக்கவா?
+	The Craft apps only setting couldn't be applied: {error}	“Craft செயலிகள் மட்டும்” அமைப்பைப் பயன்படுத்த இயலவில்லை: {error}
+	Download canceled.	பதிவிறக்கம் ரத்துசெய்யப்பட்டது.
+	{family} is installed.	{family} நிறுவப்பட்டது.
+	Font store	எழுத்துருச் சேமிப்பகம்
+	Handwriting	கையெழுத்து
+	Monospace	சம அகல எழுத்துகள்
+	There are no font files to remove.	அகற்றுவதற்கு எழுத்துருக் கோப்புகள் எதுவும் இல்லை.
+	Not Now	இப்போது வேண்டாம்
+	Only you can make this change, with your own click or key press. An automation client can't.	இந்த மாற்றத்தை நீங்கள் மட்டுமே, உங்கள் சொந்தச் சொடுக்கு அல்லது விசை அழுத்தத்தால் செய்ய முடியும். தானியக்க நிரலால் செய்ய முடியாது.
+	{family} couldn't be removed: {error}	{family} எழுத்துருவை அகற்ற இயலவில்லை: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft செயலிகள் இந்த எழுத்துருவைப் பயன்படுத்துவதை நிறுத்தும். இதைப் பயன்படுத்தும் ஆவணங்களில் இதற்குப் பதிலாக வேறு எழுத்துரு காட்டப்படும்.
+	Remove {family}?	{family} எழுத்துருவை அகற்றவா?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} ஏற்கனவே {installed} மூலத்திலிருந்து நிறுவப்பட்டுள்ளது. அதை {source} பதிப்பால் மாற்றவா?
+	Replace {family}?	{family} எழுத்துருவை மாற்றவா?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{installed} மூலத்திலிருந்து {family} நிறுவப்படுகிறது. அது முடிந்ததும், அதை {source} பதிப்பால் மாற்றலாம்.
+	A font from {installed} is being removed. Try again when that finishes.	{installed} மூலத்தின் ஓர் எழுத்துரு அகற்றப்படுகிறது. அது முடிந்ததும் மீண்டும் முயலவும்.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	எழுத்துருச் சேமிப்பகத்திற்கு வெளியே நிறுவப்பட்ட ஓர் எழுத்துருவுக்கு ஏற்கனவே {family} அல்லது அதன் பாணிகளில் ஒன்றின் பெயர் உள்ளது, அதை எழுத்துருச் சேமிப்பகத்தால் மாற்ற முடியாது. {source} பதிப்பை நிறுவ, முதலில் அந்த எழுத்துருவை உங்கள் கணினியின் எழுத்துருக் கருவிகளால் அகற்றவும்.
+	{family} can't be installed	{family} எழுத்துருவை நிறுவ முடியாது
+	Sans serif	சான்ஸ் செரிஃப்
+	Serif	செரிஃப்
+	The download setting couldn't be saved: {error}	பதிவிறக்க அமைப்பைச் சேமிக்க இயலவில்லை: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	உங்கள் கணினியின் எழுத்துருக் கோப்புறையில் {families} எழுத்துருக்களைப் புதுப்பிக்க இயலவில்லை. காரணத்தை அறிய ஒரு குடும்பத்தைத் திறக்கவும்.
+	Your system's fonts folder couldn't be updated: {error}	உங்கள் கணினியின் எழுத்துருக் கோப்புறையைப் புதுப்பிக்க இயலவில்லை: {error}
 	Fonts in Document	ஆவணத்தில் உள்ள எழுத்துருக்கள்
 	Fonts in Document: {count}	ஆவணத்தில் உள்ள எழுத்துருக்கள்: {count}
 	fonts not copied: {fonts}	நகலெடுக்கப்படாத எழுத்துருக்கள்: {fonts}
@@ -2539,7 +2719,7 @@ arrowhead	Feather	இறகு
 	Horizontal Scale	கிடைமட்ட அளவீடு
 	Horizontal Scale %	கிடைமட்ட அளவு %
 	Horizontal:	கிடைமட்டம்:
-	How colours outside the press's gamut are separated.	அச்சகத்தின் வரம்புக்கு வெளியே உள்ள நிறங்கள் எவ்வாறு பிரிக்கப்படுகின்றன.
+	How colors outside the press's gamut are separated.	அச்சகத்தின் வரம்புக்கு வெளியே உள்ள நிறங்கள் எவ்வாறு பிரிக்கப்படுகின்றன.
 	HTML and Images	HTML மற்றும் படங்கள்
 	Hue	சாயல்
 	Hue Shift	சாயல் மாற்றம்

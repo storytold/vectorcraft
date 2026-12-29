@@ -27,10 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{} select the instances of the symbol of the first selected object that can be selected, including a group member selected on its own; when that object is not a symbol instance, such as a group, nothing is selected; objects that are hidden or locked, inside a hidden or locked object or layer, on a template layer, on a locked artboard while nothing is isolated (new art while it stays selected excepted), or outside the isolated group or layer are passed over → {count}",
             has_selection,
-            |s, _| same(s, "select.same.symbolInstance", |a, b| match (&a.kind, &b.kind) {
-                (NodeKind::SymbolInstance { symbol: x, .. }, NodeKind::SymbolInstance { symbol: y, .. }) => x == y,
-                _ => false,
-            })
+            same_symbol_instance
         ),
         cmd!(
             "select.same.linkBlockSeries",
@@ -266,7 +263,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File Info…",
             ["File"],
             Some("Cmd+Alt+Shift+I"),
-            "{title?, author?, authorTitle?, description?, keywords?: [string…]|\"a, b\" (each once), rating?: 0–5, copyrightStatus?: \"unknown\"|\"copyrighted\"|\"publicDomain\", copyrightNotice?, copyrightUrl?, created?, modified?, colorMode?, units?, artboards?, objects? (the last six only as read back; ignored)} set the File Info in one undo step (SVG with metadata, PDF and PNG exports carry it); no params → {title, author, authorTitle, description, keywords, rating, copyrightStatus, copyrightNotice, copyrightUrl, created, modified (ISO 8601 UTC or null; read-only), colorMode, units, artboards, objects}",
+            "{title?, author?, authorTitle?, description?, keywords?: [string…]|\"a, b\" (each once), rating?: 0–5, copyrightStatus?: \"unknown\"|\"copyrighted\"|\"publicDomain\", copyrightNotice?, copyrightUrl?, created?, modified?, colorMode?, units?, artboards?, objects? (the last six only as read back; ignored)} set the File Info in one undo step (SVG with metadata, PDF, PNG, JPEG, TIFF, WebP and PSD exports carry it); no params → {title, author, authorTitle, description, keywords, rating, copyrightStatus, copyrightNotice, copyrightUrl, created, modified (ISO 8601 UTC or null; read-only), colorMode, units, artboards, objects}",
             has_doc,
             super::fileinfo::file_info
         ),
@@ -347,11 +344,23 @@ fn finish_same(s: &mut Session, cmd: &str, ids: Vec<NodeId>) -> Result<Value> {
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
 
-/// The objects `eq` matches with the [`first_selectable`] selected object.
-fn same(s: &mut Session, cmd: &str, eq: fn(&Node, &Node) -> bool) -> Result<Value> {
-    let r = first_selectable(s.doc()?).cloned().ok_or_else(|| bad(cmd, "nothing selected"))?;
-    let ids = candidates(s, |n| eq(n, &r))?;
-    finish_same(s, cmd, ids)
+/// The instances of the symbol that the [`first_selectable`] selected object places, those with a
+/// nested symbol replaced among them.
+fn same_symbol_instance(s: &mut Session, _: &Value) -> Result<Value> {
+    const C: &str = "select.same.symbolInstance";
+    fn symbol_of<'a>(d: &'a vectorcraft_doc::Document, n: &'a Node) -> Option<&'a str> {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some(d.base_symbol(symbol)),
+            _ => None,
+        }
+    }
+    let st = s.doc()?;
+    let picked = first_selectable(st).ok_or_else(|| bad(C, "nothing selected"))?;
+    let ids = match symbol_of(&st.doc, picked) {
+        Some(symbol) => candidates(s, |n| symbol_of(&st.doc, n) == Some(symbol))?,
+        None => vec![],
+    };
+    finish_same(s, C, ids)
 }
 
 /// The first character style of the first type object [`each_selected_text`] gives.
@@ -493,6 +502,9 @@ fn direction_handles(s: &mut Session, _: &Value) -> Result<Value> {
     }
     let total: usize = items.iter().map(|x| x.1.len()).sum();
     s.select(|_, sel| select_anchors(sel, items))?;
+    // `select` takes out locked guides and art on a locked artboard, which clears the mark.
+    let sel = &mut s.doc_mut()?.selection;
+    sel.direction_handles = !sel.anchors.is_empty();
     Ok(json!({ "anchors": total }))
 }
 
@@ -588,10 +600,7 @@ fn update_selection(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn edit_saved(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.editSaved";
-    let edits = match p.get("edits").and_then(Value::as_array) {
-        Some(list) => list.as_slice(),
-        None => std::slice::from_ref(p),
-    };
+    let edits = super::list_param(p, "edits", C)?.unwrap_or(std::slice::from_ref(p));
     let before = s.doc()?.doc.saved_selections.clone();
     // Edits name the selections as they are now, so they don't depend on each other's order.
     let mut after: Vec<Option<SavedSelection>> = before.iter().cloned().map(Some).collect();
@@ -702,11 +711,12 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         let roots = if ids.is_some() { checked_ids_param(s, p, "ids", C)? } else { vec![] };
         let d = &s.doc()?.doc;
         let mut paths = vec![];
+        let mut seen = HashSet::new();
         let editable = d.editable();
         for r in roots {
             if let Some(n) = d.node(r) {
                 n.walk(&mut |c| {
-                    if matches!(c.kind, NodeKind::Path { guide: true, .. }) && editable(c.id) && !paths.contains(&c.id) {
+                    if matches!(c.kind, NodeKind::Path { guide: true, .. }) && editable(c.id) && seen.insert(c.id) {
                         paths.push(c.id);
                     }
                 });
@@ -771,6 +781,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
 fn lock_guides(s: &mut Session, p: &Value) -> Result<Value> {
     let v = switch_or(p, "locked", !s.menu.guides_locked, "view.guides.lock")?;
     s.set_guides_locked(v);
+    s.menu.guides_locked_by_view = (s.menu.guides_locked_by_view.0 + 1, v);
     Ok(json!({ "locked": v }))
 }
 

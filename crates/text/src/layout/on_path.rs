@@ -450,8 +450,9 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     cx.out.on_path = true;
     // Type on a path is one line: the first paragraph's attributes align it.
     let para = t.para_at(0);
-    // The first paragraph's direction aligns the line (Auto) and sets the caret's.
-    let mut rtl = None;
+    // The first paragraph's direction. In horizontal type it aligns the line (Auto) and sets the
+    // caret's.
+    let mut para_rtl = None;
     let mut shaped = Vec::new();
     let markers = list_markers(t, paras);
     // The Desired Glyph Scaling each scaled glyph is drawn at, by its byte offset.
@@ -459,7 +460,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     for (pi, pr) in paras.iter().enumerate() {
         let text = cx.text;
         let bidi = para_bidi_with(text.get(pr.clone()).unwrap_or_default(), para.direction, &cx.char_directions(pr));
-        rtl.get_or_insert(is_rtl(bidi.as_ref()) && !cx.vertical);
+        para_rtl.get_or_insert(is_rtl(bidi.as_ref(), para.direction));
         let mut glyphs = cx.shape_para(pr.clone(), bidi.as_ref(), t.para_at(pi));
         // Justification…, before anything measures the glyphs along the path.
         set_desired(cx, t, pi, &mut glyphs, &mut scales);
@@ -467,13 +468,14 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         // the paragraph continues from the frame before in its thread.
         if pi > 0 || !t.first_para_continues {
             let marker_text = markers.get(pi).and_then(Option::as_deref);
-            cx.prepend_marker(pr, t.para_at(pi), marker_text, is_rtl(bidi.as_ref()) && !cx.vertical, &mut glyphs);
+            cx.prepend_marker(pr, t.para_at(pi), marker_text, is_rtl(bidi.as_ref(), para.direction) && !cx.vertical, &mut glyphs);
         }
         shaped.push((pr.clone(), bidi.filter(|b| b.has_rtl() && !cx.vertical), glyphs));
     }
     // Kurikaeshi Moji Shori: the repeat mark that starts the line, recorded when its glyph is drawn.
     let mut repeat = shaped.first_mut().and_then(|(pr, _, glyphs)| line_start_repeat(cx, t, pr, glyphs));
-    let rtl = rtl.unwrap_or(false);
+    let para_rtl = para_rtl.unwrap_or(false);
+    let rtl = para_rtl && !cx.vertical;
     // The text before byte `cut` in visual order, as area type reorders each line it breaks.
     let visual = |cut: usize| {
         let mut sg = Vec::new();
@@ -506,6 +508,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         cx.out.overflow = !sg.is_empty();
         cx.out.lines.push(LineInfo {
             rtl,
+            para_rtl,
             baseline: 0.0,
             x0: 0.0,
             x1: 0.0,
@@ -765,13 +768,10 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
             PathAlign::Center => h.center * em,
         }
     };
-    let mut x = 0.0;
-    for (g, &step) in sg.iter().zip(&steps).take(fit) {
-        let rise = rise_of(g);
-        let s = s0 + x;
+    let frame = |s: f64, step: f64, advance: f64, rise: f64| {
         let (p, dir) = ap.at(s + step * 0.5);
         let angle = dir.y.atan2(dir.x);
-        let half = Affine::translate((-g.adv * 0.5, rise));
+        let half = Affine::translate((-advance * 0.5, rise));
         // Glyph space: x along the advance, y down from the baseline; `pre` maps it onto the path.
         let pre = match t.path_effect {
             PathEffect::Rainbow => Affine::translate(p.to_vec2()) * Affine::rotate(angle) * half,
@@ -799,8 +799,35 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
                 Affine::translate(p.to_vec2()) * Affine::new([dir.x, dir.y, -up.x, -up.y, 0.0, 0.0]) * half
             }
         };
-        // The caret's baseline moves with the type.
-        let origin = p - dir * (g.adv * 0.5) + Vec2::new(-dir.y, dir.x) * rise;
+        let origin = p - dir * (advance * 0.5) + Vec2::new(-dir.y, dir.x) * rise;
+        (pre, origin, dir, angle)
+    };
+    let mut x = 0.0;
+    // A turned cluster shares one path frame.
+    let mut shared = None;
+    for (i, (g, &step)) in sg.iter().zip(&steps).take(fit).enumerate() {
+        let rise = rise_of(g);
+        let s = s0 + x;
+        let (pre, origin, angle, middle) = match shared {
+            Some((end, pre, origin, dir, angle, middle, pen)) if i < end => {
+                shared = Some((end, pre, origin, dir, angle, middle, pen + g.adv));
+                (pre * Affine::translate((pen, 0.0)), origin + dir * pen, angle, middle)
+            }
+            _ => {
+                let count = if g.turn.is_some() {
+                    1 + sg.iter().take(fit).skip(i + 1).take_while(|h| h.byte == g.byte && h.turn.is_some()).count()
+                } else {
+                    1
+                };
+                let end = (i + count).min(steps.len());
+                let advance = sg[i..end].iter().map(|h| h.adv).sum();
+                let step = steps[i..end].iter().sum();
+                let (pre, origin, dir, angle) = frame(s, step, advance, rise);
+                let middle = s + step * 0.5;
+                shared = (count > 1).then_some((end, pre, origin, dir, angle, middle, g.adv));
+                (pre, origin, angle, middle)
+            }
+        };
         // A list marker's glyphs (the only glyphs here with no length) are in a row at the byte of
         // their paragraph's start.
         if g.len == 0 {
@@ -821,13 +848,13 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         let at = cx.out.glyphs.len();
         cx.emit(g, pre, origin, angle, g.adv, 0);
         record_scale(cx, g, &scales);
-        let hidden = hide_before_open_path(cx, &ap, lead, at, s + step * 0.5, rise);
+        let hidden = hide_before_open_path(cx, &ap, lead, at, middle, rise);
         if !hidden && let Some(mark) = repeat.take_if(|&mut (byte, _)| g.len > 0 && g.byte == byte) {
             cx.out.repeat_marks.push(mark);
         }
         // A glyph of a script whose letters join is bent along a curved path (Rainbow), so its
         // joining strokes meet its neighbours' instead of standing off the curve.
-        if !hidden && t.path_effect == PathEffect::Rainbow && g.cursive && !cx.vertical && g.inline.is_none() {
+        if !hidden && t.path_effect == PathEffect::Rainbow && g.cursive && !cx.vertical && g.inline.is_none() && g.turn.is_none() {
             let bend = GlyphBend { s, step, advance: g.adv, rise };
             if let Some(last) = cx.out.glyphs.last_mut()
                 && last.image.is_none()
@@ -844,6 +871,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     let (pe, _) = ap.at(s0 + x);
     cx.out.lines.push(LineInfo {
         rtl,
+        para_rtl,
         baseline: ps.y,
         x0: ps.x,
         x1: pe.x,

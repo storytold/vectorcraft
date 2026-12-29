@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Deserialize, NodeId, PathData, Serialize};
 use crate::Node;
@@ -17,7 +18,10 @@ pub enum BlendSpacing {
     SmoothColor,
     /// Specified number of steps between each pair of key objects (1–1000).
     Steps(u32),
-    /// Specified distance (pt) between the steps.
+    /// Specified distance in points between steps, with values below 0.01 pt counted as 0.01 pt.
+    /// Measures along an edited or replaced spine where it has length between the keys.
+    /// Otherwise, measures between corresponding edges, or between centers if either key has no
+    /// bounds, is a symbol instance, or contains one.
     Distance(f64),
 }
 
@@ -107,6 +111,12 @@ pub struct BlendSpec {
     /// evenly along the spine by arc length (Replace Spine).
     #[serde(default, rename = "keyAnchors", skip_serializing_if = "Vec::is_empty")]
     pub key_anchors: Vec<u32>,
+    /// The steps between two keys pinned to the spine's anchors (`key_anchors`) go evenly by the
+    /// curve parameter of the spine's segments, so they sit closer together where a curve's
+    /// handles are short. Off: evenly by arc length. The `.ai` reader sets it for a blend whose
+    /// file draws its steps so.
+    #[serde(default, rename = "evenAlongCurves", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub even_along_curves: bool,
     /// Per key object, the anchor the blend starts from (Blend tool clicks on anchor points),
     /// counted through the key's paths and their subpaths in order
     /// ([`crate::blend::start_paths`]); `None`: chosen so closed shapes don't twist.
@@ -141,9 +151,38 @@ pub struct BlendSpec {
     /// Composite keys for measuring Smooth Color after separation changes strokes and fills.
     #[serde(skip)]
     pub plate_source_keys: Vec<Arc<Node>>,
+    /// Which numbering of its points the spine has ([`Self::renumber_spine`]).
+    #[serde(skip)]
+    pub spine_numbering: SpineNumbering,
+}
+
+/// Which numbering of its points a blend's spine has. An edit that gives numbers to other points, some
+/// or all of them, gives the spine a new one, and Undo brings back the one before. Editing state, not document
+/// content: two blends are equal whatever numbering they have ([`Self::is`] compares them).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpineNumbering(u64);
+
+impl SpineNumbering {
+    /// Whether the two are the same numbering.
+    pub fn is(self, other: Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl PartialEq for SpineNumbering {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl BlendSpec {
+    /// Note that an edit gave the numbers of the spine's points to other points, so that a tool which
+    /// holds points by number can tell ([`Self::spine_numbering`]).
+    pub fn renumber_spine(&mut self) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        self.spine_numbering = SpineNumbering(LAST.fetch_add(1, Ordering::Relaxed) + 1);
+    }
+
     /// Retarget stored matches after a copy assigns fresh IDs to the keys and their descendants.
     /// For ambiguous old key IDs, use a complete match list by position when the key counts
     /// agree; otherwise discard the matches. A pair with a member ID that several descendants
@@ -339,6 +378,11 @@ pub enum BlendFold {
 }
 
 impl BlendSpec {
+    /// Whether the steps turn with the spine they sit on.
+    pub(crate) fn turns_steps(&self) -> bool {
+        self.spine.is_some() && self.orientation == BlendOrientation::AlignToPath
+    }
+
     /// The start anchor of key `i` (see [`Self::starts`]).
     pub fn start(&self, i: usize) -> Option<usize> {
         self.starts.get(i).copied().flatten().map(|a| a as usize)
@@ -427,11 +471,18 @@ fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error
 }
 
 /// Reading a native file keeps each valid pair of matches. Invalid pairs are skipped, and a
-/// value that is not a list gives no matches. Missing matches are worked out when drawn.
+/// value that is not a list gives no matches; [`crate::lost::counting`] counts a blend that loses
+/// some. Missing matches are worked out when drawn.
 fn lenient_matches<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BlendPairMatches>, D::Error> {
-    let value = serde_json::Value::deserialize(d)?;
-    let serde_json::Value::Array(pairs) = value else { return Ok(vec![]) };
-    Ok(pairs.into_iter().filter_map(|pair| serde_json::from_value(pair).ok()).collect())
+    let (saved, kept): (usize, Vec<BlendPairMatches>) = match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => return Ok(vec![]),
+        serde_json::Value::Array(pairs) => (pairs.len(), pairs.into_iter().filter_map(|pair| serde_json::from_value(pair).ok()).collect()),
+        _ => (1, vec![]),
+    };
+    if kept.len() < saved {
+        crate::lost::count(|lost| lost.blends += 1);
+    }
+    Ok(kept)
 }
 
 /// Reading the preferences never fails over an unknown Create Spine value: it becomes Auto.

@@ -1,0 +1,1 @@
+`.ai` import applies its limit of 1,048,576 tab stops in a story to each paragraph as it reads it, and frees the stops past the limit, so a file whose many paragraphs take a style with many stops doesn't hold a copy of them for every paragraph. Tests: `a_story_holds_no_memory_for_the_tab_stops_past_its_limit` in `crates/eps/src/import/ate.rs`. Headline numbers unchanged.

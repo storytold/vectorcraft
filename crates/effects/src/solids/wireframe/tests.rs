@@ -5,6 +5,7 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId};
 
 use super::*;
+use crate::solids::members;
 
 fn square(x: f64, y: f64, size: f64) -> PathData {
     let mut b = BezPath::new();
@@ -298,6 +299,18 @@ fn drawn(n: &Node) -> Node {
     crate::revolve_art(n).or_else(|| super::super::solid_art(n)).unwrap_or_else(|| panic!("no art for {n:?}"))
 }
 
+/// The filled paths drawn for `n` are the faces of its 3D effect: they have the edges that Expand as
+/// Wireframes gives, and no others.
+fn fills_its_faces(n: &Node) {
+    let id = &n.appearance.effects[0].id;
+    // Each edge once, whichever way it runs.
+    let ends = |wire: &[PathData]| segments(wire).into_iter().map(|(a, b)| (a.min(b), a.max(b))).collect::<HashSet<_>>();
+    let filled: Vec<PathData> = leaves(&drawn(n)).into_iter().filter(|(_, filled, _)| *filled).map(|(path, ..)| path).collect();
+    assert!(!filled.is_empty(), "{id}: shaded faces are filled");
+    let wire = three_d_wireframe_in(None, n).unwrap_or_else(|e| panic!("{id}: {e}"));
+    assert_eq!(ends(&edges(&filled).unwrap()), ends(&wire), "{id}: the filled paths are the faces");
+}
+
 const WIRE: [&str; 4] = [super::super::EXTRUDE, crate::REVOLVE, super::super::INFLATE, ROTATE];
 
 /// Render Settings › Wireframe: each of the panel's four effects draws the edges Expand as
@@ -316,8 +329,7 @@ fn wireframe_mode_draws_the_expanded_edges_as_strokes() {
             assert_eq!((stroke.width, stroke.join, &stroke.paint), (WIRE_WEIGHT, LineJoin::Round, &Paint::solid(Color::BLACK)), "{id}");
             assert_eq!(segments(std::slice::from_ref(path)), segments(std::slice::from_ref(edge)), "{id}");
         }
-        let shaded = leaves(&drawn(&solid_square(id, json!({"render": {"mode": "shaded"}}))));
-        assert!(shaded.iter().any(|(_, filled, _)| *filled), "{id}: shaded faces are filled");
+        fills_its_faces(&solid_square(id, json!({"render": {"mode": "shaded"}})));
     }
     // The box turned off axis shows the nine edges of its three faces.
     let n = solid_square(super::super::EXTRUDE, json!({"render": {"mode": "wireframe"}}));
@@ -514,7 +526,7 @@ fn a_classic_effect_is_not_drawn_as_a_render_wireframe() {
     let mut n = solid_square(super::super::CLASSIC_EXTRUDE, json!({}));
     n.appearance.effects[0].params["render"] = json!({"mode": "wireframe"});
     assert!(!renders_wireframe(&n.appearance.effects[0]));
-    assert!(leaves(&drawn(&n)).iter().any(|(_, filled, _)| *filled));
+    fills_its_faces(&n);
 }
 
 #[test]
@@ -794,6 +806,15 @@ fn lost_edges_are_found_at_any_size() {
     assert!(keeps_edges(&touching), "a sliver too thin for the area is not an edge");
 }
 
+/// The check for lost edges counts its boolean first, and takes a path as it is when no steps are
+/// left for it.
+#[test]
+fn the_check_for_lost_edges_stops_at_the_steps_left() {
+    let twice = PathData::new([square(100.0, 100.0, 10.0), square(100.0, 100.0, 10.0)].into_iter().flat_map(|p| p.subpaths).collect());
+    assert!(!keeps_edges(&twice));
+    assert!(vectorcraft_three_d::within_geometry_work(1, || keeps_edges(&twice)));
+}
+
 /// A subpath of one anchor draws nothing, so it does not stand in the way of the solid.
 #[test]
 fn a_stray_anchor_does_not_keep_the_stroke_s_band() {
@@ -833,6 +854,25 @@ fn a_later_transform_measures_the_strokes_that_single_lines_leave_out() {
     }
 }
 
+/// In art that a placement turned, a Transform effect after the 3D effect scales the lines about a
+/// corner of the box that the drawn art had before the turn.
+#[test]
+fn a_later_transform_of_turned_art_keeps_its_corner_of_the_drawn_strokes() {
+    let member = |key, x, width| Arc::new(Node::path(NodeId(key), square(x, 100.0, 100.0), Appearance::basic(Paint::None, black(), width)));
+    let mut g = Node::group(NodeId(1), vec![member(2, 100.0, 40.0), member(3, 300.0, 1.0)]);
+    let flat = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    g.appearance.effects.push(crate::new_effect(ROTATE, &flat).unwrap());
+    let eighth = std::f64::consts::FRAC_1_SQRT_2;
+    let half = json!({"scaleH": 50.0, "scaleV": 50.0, "reference": 0, "referenceMap": [eighth, eighth, -eighth, eighth]});
+    g.appearance.effects.push(crate::new_effect("distort.transform", &half).unwrap());
+    let wire = bounds(&single(&g));
+    // Turned back, the strokes start at (80, 80) along one axis and at (400.5, 99.5) along the other.
+    let corner = Point::new(230.5, -70.5);
+    for (got, from, about) in [(wire.x0, 100.0, corner.x), (wire.x1, 400.0, corner.x), (wire.y0, 100.0, corner.y), (wire.y1, 200.0, corner.y)] {
+        assert!((got - (about + (from - about) / 2.0)).abs() < 0.01, "{wire:?}");
+    }
+}
+
 /// The puff of the area inside a stroked path reaches past the drawn band once it is turned: two
 /// Transform effects still scale the edges about the centers of the drawn art, before and after the
 /// first one.
@@ -849,6 +889,33 @@ fn later_transforms_measure_the_drawn_band_and_not_the_puff() {
     for (x, from) in [(wire.x0, plain.x0), (wire.x1, plain.x1)] {
         assert!((x - (c.x + (from - c.x) / 4.0)).abs() < 0.01, "{wire:?}");
     }
+}
+
+/// A Transform effect in art that a placement turned scales the lines about the corner of the art
+/// turned back: the drawn band's corner, or that of the lines once an effect took the whole band away.
+#[test]
+fn a_later_transform_of_turned_art_finds_its_corner_on_the_drawn_band() {
+    let turn = craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let check = |mut n: Node, measured: &[PathData], what: &str| {
+        let turned_back: Vec<PathData> = measured.iter().map(|p| p.transformed(turn.inverse())).collect();
+        let corner = turn * bounds(&turned_back).origin();
+        let plain = bounds(&single(&n));
+        let [a, b, c, d, ..] = turn.as_coeffs();
+        let half = json!({"scaleH": 50.0, "scaleV": 50.0, "reference": 0, "referenceMap": [a, b, c, d]});
+        n.appearance.effects.push(crate::new_effect("distort.transform", &half).unwrap());
+        let wire = bounds(&single(&n));
+        for (got, from, at) in
+            [(wire.x0, plain.x0, corner.x), (wire.x1, plain.x1, corner.x), (wire.y0, plain.y0, corner.y), (wire.y1, plain.y1, corner.y)]
+        {
+            assert!((got - (at + (from - at) / 2.0)).abs() < 0.01, "{what}: {plain:?} about {corner:?} gives {wire:?}");
+        }
+    };
+    let flat = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    let mut n = stroked(ROTATE, square(100.0, 100.0, 100.0), Paint::None, &flat);
+    check(n.clone(), &three_d_wireframe_in(None, &n).unwrap(), "the drawn band");
+    n.appearance.effects.push(crate::new_effect("path.offsetPath", &json!({"offset": -6.0})).unwrap());
+    let lines = single(&n);
+    check(n, &lines, "the lines");
 }
 
 /// An inner contour that runs the same way as the outer one is a stroke of its own.

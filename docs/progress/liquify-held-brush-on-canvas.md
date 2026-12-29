@@ -1,0 +1,1 @@
+On the canvas, holding the mouse button with the pointer still keeps Twirl, Pucker and Bloat working: every tenth of a second held adds another application of the brush at the pointer. The whole press is one undo step. With Use Pressure Pen on, a pen held still works at the pressure it has now.

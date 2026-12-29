@@ -1,0 +1,1 @@
+PDF export warns when the 64 million pixel cap, or the 32,768 pixel limit on each side of an image, makes the image of a Rasterize effect coarser than that effect asks for, also when the image is still finer than the document's raster effects resolution. The warning of an object names the limit and gives the requested and the achieved ppi of its image that was reduced the most.

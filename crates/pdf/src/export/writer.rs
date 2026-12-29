@@ -19,7 +19,10 @@ pub(crate) struct Writer {
     /// `cmyk_blending`).
     cmyk: bool,
     /// Spot colours written with a Lab alternate, gathered from the exporters ([`Self::absorb`]).
-    lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    lab_spots: Vec<crate::lab_spot::LabSpot>,
+    /// The document is CMYK, so its canvas mixes two spot inks of a gradient in CMYK
+    /// ([`vectorcraft_doc::inks::shown_gradient`]).
+    mixes_in_cmyk: bool,
     /// Spot colors written with an RGB alternate, gathered from the exporters ([`Self::absorb`]).
     rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     warnings: Vec<String>,
@@ -37,6 +40,8 @@ pub(crate) struct Writer {
     /// [`Self::page`] adds each page it finds out about, and groups the ones already here
     /// ([`super::entry::grouping_masked_pages`]).
     pub masked_pages: HashSet<usize>,
+    /// The links with a place in the structure tree ([`Self::tag_links`]).
+    links: Vec<super::links::TaggedLink>,
 }
 
 /// What [`Writer::finish`] gives: the file, the warnings of its drawing, and the notes on the
@@ -73,6 +78,29 @@ pub(crate) struct Sheet<'a> {
     pub negative: bool,
     /// The objects' URLs are written as links over them ([`super::links`]).
     pub links: bool,
+}
+
+impl Sheet<'_> {
+    /// A box, in document space, around the parts of [`Self::area`] that the copies show on the page
+    /// and in the window. `None`: no copy shows any of it, or a copy that shows none of it can still
+    /// show art that reaches past it.
+    fn shown(&self) -> Option<Rect> {
+        let (w, h) = self.size;
+        let least = 1.0 / self.unit;
+        let paper = self.view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, w.max(least), h.max(least)));
+        let paper = self.window.map_or(paper, |r| r.intersect(paper));
+        let moves = if self.copies.is_empty() { &[Vec2::ZERO][..] } else { self.copies };
+        let mut shown: Option<Rect> = None;
+        for m in moves {
+            let part = self.place.inverse().transform_rect_bbox(paper - *m).intersect(self.area);
+            if part.x0 < part.x1 && part.y0 < part.y1 {
+                shown = Some(shown.map_or(part, |all| all.union(part)));
+            } else if !self.clip {
+                return None;
+            }
+        }
+        shown
+    }
 }
 
 impl Writer {
@@ -135,6 +163,7 @@ impl Writer {
             cmyk: out.blends_cmyk(cmyk),
             out: Arc::new(out),
             lab_spots: vec![],
+            mixes_in_cmyk: doc.color_mode == vectorcraft_doc::ColorMode::Cmyk,
             rgb_spots: vec![],
             warnings,
             rgb_in_cmyk: RgbInCmyk::default(),
@@ -142,6 +171,7 @@ impl Writer {
             images: vec![],
             pages: 0,
             masked_pages: HashSet::new(),
+            links: vec![],
         })
     }
 
@@ -153,6 +183,7 @@ impl Writer {
         let at = |b: Rect| krilla::geom::Rect::from_ltrb(b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32);
         let mut page = self.pdf.document_mut().start_page_with(PageSettings::new(size).with_trim_box(at(sheet.trim)).with_bleed_box(at(sheet.bleed)));
         let mut s = Surface::page(page.surface(), size.height());
+        s.split_resources(ex.split_resources);
         let paper = Rect::new(0.0, 0.0, w, h);
         if sheet.negative {
             cover(&mut s, paper, 255, 1.0);
@@ -169,7 +200,9 @@ impl Writer {
         }
         ex.page_unit = sheet.unit;
         ex.page_height = h;
+        ex.shown = sheet.shown();
         let r = sheet.area;
+        let links = if fits && sheet.links { ex.start_links(r, sheet.view * sheet.place) } else { Default::default() };
         // Page Isolated Blending / Page Knockout Group: the page content is one group (the PDF
         // writer has no page group attributes; a flat PDF 1.3 file has none). In CMYK, transparency
         // at the top of a page is put in a group of its own, whose blending space `cmyk_blending`
@@ -192,8 +225,14 @@ impl Writer {
         // live, so a page with some may hold masks too.
         ex.flattened = flattened && !shows_transparency;
         ex.masked = false;
+        // The tiles of pattern fills are shared out in the same way, and each page has as much for them,
+        // so that the sheets of a tiled artboard match.
+        let (tile_work, mask_tile_work) = (ex.tile_work.left(), ex.mask_tile_work.left());
+        let (tile_share, mask_tile_share) = (tile_work / moves.len(), mask_tile_work / moves.len());
         for m in moves {
             ex.symbol_limit = ex.symbol_nodes.saturating_add(share);
+            ex.tile_work.give_back(tile_share);
+            ex.mask_tile_work.give_back(mask_tile_share);
             let place = place_at(*m);
             let placed = place != Affine::IDENTITY;
             if placed {
@@ -211,7 +250,9 @@ impl Writer {
             }
             if fits {
                 let shown = (sheet.view * place).inverse().transform_rect_bbox(paper);
-                ex.paper = if [shown.x0, shown.y0, shown.x1, shown.y1].iter().all(|v| v.is_finite()) { shown.union(r) } else { r };
+                let finite = [shown.x0, shown.y0, shown.x1, shown.y1].iter().all(|v| v.is_finite());
+                ex.paper = if finite && !sheet.clip { shown.union(r) } else { r };
+                ex.page_xf = Affine::scale(sheet.unit) * sheet.view * place;
                 ex.children(&mut s, &doc.layers, r);
             }
             if page_group || cmyk_page_group {
@@ -224,6 +265,8 @@ impl Writer {
                 s.pop();
             }
         }
+        ex.tile_work.give_back(tile_work);
+        ex.mask_tile_work.give_back(mask_tile_work);
         ex.symbol_limit = limit;
         ex.flattened = flattened;
         if groups_cmyk && !cmyk_page_group && ex.masked {
@@ -234,12 +277,13 @@ impl Writer {
             let shown = sheet.view.inverse().transform_rect_bbox(paper);
             let shown = sheet.window.map_or(shown, |r| r.intersect(shown));
             let knockout = std::mem::replace(&mut ex.knockout, false);
-            // Marks keep their inks: they aren't converted to the destination. The page
-            // information is drawn as glyph shapes, like the other marks, not as text.
-            let convert = std::mem::replace(&mut ex.convert, false);
+            // Marks keep their inks: they aren't converted to the destination, except in a plain RGB
+            // file. The page information is drawn as glyph shapes, like the other marks, not as text.
+            let convert = std::mem::replace(&mut ex.convert, ex.plain_rgb);
             let outline = std::mem::replace(&mut ex.outline_text, true);
             // Nor is it in the structure tree: printer's marks are artifacts.
             let tagging = std::mem::take(&mut ex.tagging);
+            ex.page_xf = Affine::scale(sheet.unit) * sheet.view;
             for m in moves {
                 let moved = *m != Vec2::ZERO;
                 if moved {
@@ -263,13 +307,7 @@ impl Writer {
         }
         s.finish();
         if fits && sheet.links {
-            let (links, more) = ex.links(r, sheet.view * sheet.place);
-            for annotation in links.into_iter().filter_map(super::links::annotation) {
-                page.add_annotation(annotation);
-            }
-            if more {
-                ex.warn(super::links::TOO_MANY_LINKS);
-            }
+            ex.write_links(&mut page, links, self.version, &mut self.links);
         }
         page.finish();
         Ok(())
@@ -277,12 +315,16 @@ impl Writer {
 
     /// Take an exporter's warnings, Lab and RGB spot colors and images once its pages are drawn.
     pub(crate) fn absorb(&mut self, ex: Exporter) {
-        for w in ex.warnings {
+        let shortened = ex.shortened_inks.warnings(ex.long_inks.iter().map(String::as_str), "PDF");
+        for w in ex.warnings.into_iter().chain(shortened) {
             if !self.warnings.contains(&w) {
                 self.warnings.push(w);
             }
         }
-        self.rgb_in_cmyk.merge(ex.rgb_in_cmyk);
+        // A plain RGB file writes no CMYK for the warning to name.
+        if !ex.plain_rgb {
+            self.rgb_in_cmyk.merge(ex.rgb_in_cmyk);
+        }
         for spot in ex.lab_spots {
             if !self.lab_spots.iter().any(|(n, _)| *n == spot.0) {
                 self.lab_spots.push(spot);
@@ -293,12 +335,22 @@ impl Writer {
                 self.rgb_spots.push(spot);
             }
         }
-        // The exporter caches images by their key, followed by their size and mask after a NUL.
         for (cache, image) in ex.images {
-            if let (Some(key), Some(image)) = (cache.split('\0').next(), image) {
+            if let (Some(key), Some(image)) = (cache.document_key(), image) {
                 self.images.push((key.to_string(), image));
             }
         }
+    }
+
+    /// Give the file the structure tree of its links, when it is tagged and has some. Returns where
+    /// they stand, in the tree's order, for [`crate::tags::finish`].
+    pub(super) fn tag_links(&mut self) -> Vec<crate::tags::LinkTag> {
+        if self.links.is_empty() {
+            return vec![];
+        }
+        let (tree, tags) = super::links::tree(std::mem::take(&mut self.links));
+        self.pdf.document_mut().set_tag_tree(tree);
+        tags
     }
 
     /// The finished file (with the output intent and Trapped entries, and checked against its
@@ -328,9 +380,10 @@ impl Writer {
             cmyk_blending(&mut bytes, self.out.tagged, profile.as_deref(), without);
         }
         let lab = !self.lab_spots.is_empty() && !self.out.standard.cmyk_only();
-        let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots) } else { bytes };
+        let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots, self.mixes_in_cmyk)? } else { bytes };
         let bytes =
             if self.rgb_spots.is_empty() { bytes } else { crate::rgb_spot::rgb_alternates(bytes, &self.rgb_spots, self.out.tagged, self.version)? };
+        let bytes = if self.out.device_cmyk() { crate::gray_images::untagged(bytes, self.version)? } else { bytes };
         let (bytes, settings) = self.out.write_catalog(bytes, display_doc_title)?;
         self.warnings.extend(self.rgb_in_cmyk.warning());
         Ok((crate::pdfx::finish(bytes, self.out.standard, self.pdf13)?, self.warnings, settings))
@@ -427,11 +480,20 @@ fn cmyk_group(dict: &mut [u8], spaces: &[(String, String)]) {
     dict.copy_from_slice(new.as_bytes());
 }
 
-/// Object numbers of the groups luminosity soft masks draw, and of the forms and patterns that only
-/// they draw, at any depth. The writer writes identical forms once: one that a page or an alpha
+/// Object numbers of the groups luminosity soft masks draw, and of the forms, images and patterns that
+/// only they draw, at any depth. The writer writes identical forms once: one that a page or an alpha
 /// mask draws too is left out.
-fn mask_groups(pdf: &[u8]) -> HashSet<u32> {
-    let masks = luminosity_mask_groups(pdf);
+pub(crate) fn mask_groups(pdf: &[u8]) -> HashSet<u32> {
+    let (mut inside, elsewhere) = mask_art(pdf);
+    inside.retain(|n| !elsewhere.contains(n));
+    inside.extend(luminosity_mask_groups(pdf).into_iter().map(|(_, n)| n));
+    inside
+}
+
+/// Object numbers of what luminosity soft masks draw, their groups included, at any depth, and of what
+/// is drawn elsewhere: identical art of a mask and of a page is in both.
+pub(crate) fn mask_art(pdf: &[u8]) -> (HashSet<u32>, HashSet<u32>) {
+    let masks: Vec<u32> = luminosity_mask_groups(pdf).into_iter().map(|(_, n)| n).collect();
     let draws = if masks.is_empty() { HashMap::new() } else { drawn_objects(pdf) };
     let reached = |mut next: Vec<u32>| {
         let mut seen = HashSet::new();
@@ -442,11 +504,9 @@ fn mask_groups(pdf: &[u8]) -> HashSet<u32> {
         }
         seen
     };
-    let mut inside = reached(masks.clone());
+    let inside = reached(masks);
     let elsewhere = reached(draws.iter().filter(|(n, _)| !inside.contains(n)).flat_map(|(_, drawn)| drawn).copied().collect());
-    inside.retain(|n| !elsewhere.contains(n));
-    inside.extend(masks);
-    inside
+    (inside, elsewhere)
 }
 
 /// The forms, images and patterns that each page, form and pattern of `pdf` names in its resources,
@@ -480,18 +540,47 @@ fn drawn_objects(pdf: &[u8]) -> HashMap<u32, Vec<u32>> {
     objects.iter().filter_map(|(n, object)| Some((*n, drawn(object)?))).collect()
 }
 
-/// Object numbers of the groups luminosity soft masks draw (`/G n 0 R` in their dictionaries).
-fn luminosity_mask_groups(pdf: &[u8]) -> Vec<u32> {
+/// Object numbers of the groups luminosity soft masks draw (`/G n 0 R` in their dictionaries), each with
+/// where its digits start. The dictionaries are looked for in the values of the objects of the
+/// cross-reference table: text like them in a string or in the data of a stream, such as the comment of a
+/// JPEG image, is no mask.
+pub(crate) fn luminosity_mask_groups(pdf: &[u8]) -> Vec<(usize, u32)> {
+    let mut from = find(pdf, MASK_TYPE, 0);
+    if from.is_none() {
+        return vec![];
+    }
+    let Some(xref) = Xref::read(pdf) else { return written_mask_groups(pdf, 0, pdf.len()) };
+    let mut starts: Vec<usize> = xref.objects(pdf).into_iter().map(|(_, at)| at).collect();
+    starts.sort_unstable();
     let mut out = vec![];
-    let mut from = 0;
-    while let Some(at) = find(pdf, b"/Type/Mask", from) {
+    // Only objects that hold the text are read.
+    while let Some(at) = from {
+        let next = starts.partition_point(|start| *start <= at);
+        if let Some(object) = next.checked_sub(1).and_then(|i| starts.get(i)).and_then(|start| crate::syntax::indirect(pdf, *start)) {
+            let (start, end) = object.value_span;
+            let refs = crate::syntax::ref_spans(pdf, start, end);
+            out.extend(written_mask_groups(pdf, start, end).into_iter().filter(|(at, _)| refs.iter().any(|(from, ..)| from == at)));
+        }
+        from = starts.get(next).and_then(|start| find(pdf, MASK_TYPE, *start));
+    }
+    out
+}
+
+const MASK_TYPE: &[u8] = b"/Type/Mask";
+
+/// What looks like a luminosity soft mask in `pdf[start..end]`, as [`luminosity_mask_groups`] gives it.
+fn written_mask_groups(pdf: &[u8], start: usize, end: usize) -> Vec<(usize, u32)> {
+    let pdf = pdf.get(..end).unwrap_or(pdf);
+    let mut out = vec![];
+    let mut from = start;
+    while let Some(at) = find(pdf, MASK_TYPE, from) {
         let end = find(pdf, b">>", at).unwrap_or(pdf.len());
         let dict = &pdf[at..end];
         if find(dict, b"/S/Luminosity", 0).is_some()
             && let Some(g) = find(dict, b"/G ", 0)
         {
             let rest = &dict[g + 3..];
-            out.extend(number(&rest[..rest.iter().take_while(|b| b.is_ascii_digit()).count()]));
+            out.extend(number(&rest[..rest.iter().take_while(|b| b.is_ascii_digit()).count()]).map(|n| (at + g + 3, n)));
         }
         from = end;
     }

@@ -1,6 +1,7 @@
 //! Typography tests: rich-text editing, caret navigation, selection, area flow, composer,
 //! hyphenation, OpenType features, area type options.
 
+use super::{LOREM, point};
 use crate::*;
 use craft_geom::PathData;
 use kurbo::{Affine, Circle, Shape};
@@ -759,6 +760,7 @@ fn text_flow_fills_the_cells_by_columns_or_by_rows() {
         assert_eq!((frame.x0, frame.y0), second, "{flow:?}");
         let line = l.lines.iter().find(|li| li.region == 1).expect("text reaches the second cell");
         assert!(line.x0 >= second.0 - 1e-6 && line.baseline >= second.1, "{flow:?}: {line:?}");
+        // test-lint: allow all-unguarded the line of the second cell found above is one of them
         assert!(l.lines.iter().all(|li| l.lines.iter().all(|m| m.region >= li.region || m.start <= li.start)), "{flow:?}: text runs in cell order");
     }
     // The object's own option lays out the same way.
@@ -1084,6 +1086,12 @@ fn indic_language_runs_hyphenate_with_both_composers() {
         ("ml", "കി"),
         ("or", "କି"),
         ("as", "কি"),
+        ("sa", "कि"),
+        ("ne", "कि"),
+        ("kok", "कि"),
+        ("mai", "कि"),
+        ("bho", "कि"),
+        ("ks-Deva", "कि"),
     ] {
         let Some(face) = syllable.chars().next().and_then(|ch| db.face_covering(ch)).filter(|f| syllable.chars().all(|ch| f.covers(ch))) else {
             eprintln!("SKIPPED: indic hyphenation layout {tag}; no installed font covers {syllable}");
@@ -1155,6 +1163,7 @@ fn every_line_composer_balances_ragged_lines() {
         assert_eq!(line_texts(&t, &layout(db(), &t)), every, "{justify:?} {direction:?} with burasagari");
         if (justify, direction) == (Justify::Auto, Some(ParaDirection::RightToLeft)) {
             let l = layout(db(), &t);
+            assert_eq!(l.lines.len(), 2);
             assert!(l.lines.iter().all(|li| li.rtl && (li.x1 - w).abs() < 1e-6), "right to left Auto is flush right: {:?}", l.lines);
         }
         // The options override wins over the object's setting.
@@ -1272,14 +1281,14 @@ fn each_run_hyphenates_in_its_own_language() {
     let saved_without_one = hyphens(None);
     assert!(saved_without_one > 0, "some words hyphenated");
     assert_eq!(hyphens(Some("en-GB")), saved_without_one);
-    assert_eq!(hyphens(Some("fr")), 0, "French has no break points yet");
+    assert_eq!(hyphens(Some("sv")), 0, "Swedish has no break points");
     assert_eq!(hyphens(Some("ru")), 0, "English words in a Russian run are not hyphenated as English");
     assert_eq!(hyphens(Some("x-from-a-file")), 0, "a tag that isn't known has no hyphenation");
 
-    // both in one paragraph: the English run breaks and the French one doesn't
+    // both in one paragraph: the English run breaks and the Swedish one doesn't
     let mut t = area(&format!("{text} {text}"), style(14.0), frame, Justify::Left);
     t.para.hyphenate = true;
-    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("fr".into()));
+    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("sv".into()));
     let l = layout(db(), &t);
     let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
     assert!(!at.is_empty() && at.iter().all(|b| *b < text.len()), "hyphens only in the English run: {at:?}");
@@ -1289,16 +1298,40 @@ fn each_run_hyphenates_in_its_own_language() {
 /// points with either composer, and not at all with Hyphenate off.
 #[test]
 fn a_russian_run_hyphenates_at_russian_break_points() {
-    let text = "Государственное законодательство регулирует достопримечательности.";
+    breaks_at_the_languages_points("ru-RU", "Государственное законодательство регулирует достопримечательности.");
+}
+
+/// So does a paragraph in each language with bundled patterns, whose long word is wider than the
+/// frame.
+#[test]
+fn bundled_language_runs_hyphenate_with_both_composers() {
+    for (language, text) in [
+        ("fr", "Les mots anticonstitutionnellement longs."),
+        ("es", "Una electroencefalografista internacional."),
+        ("nl", "De arbeidsongeschiktheidsverzekering betaalt."),
+        ("da", "En speciallægepraksisplanlægning begynder."),
+        ("fi", "Se kansainvälistymissuunnitelma alkaa."),
+        ("et", "Uus raamatukoguhoidjatele mõeldud."),
+        ("lt", "Tai nebeprisikiškiakopūsteliaujantiesiems skirta."),
+        ("sk", "Pri najneobhospodarovávateľnejšieho poli."),
+        ("sl", "Iz najneprilagodljivejšega kraja."),
+        ("el", "Το ηλεκτροεγκεφαλογράφημα τελείωσε."),
+        ("uk", "Ця електроенцефалографія почалася."),
+    ] {
+        breaks_at_the_languages_points(language, text);
+    }
+}
+
+fn breaks_at_the_languages_points(language: &str, text: &str) {
     let frame = Rect::new(0.0, 0.0, 120.0, 600.0);
-    let st = CharStyle { language: Some("ru-RU".into()), ..style(14.0) };
+    let st = CharStyle { language: Some(language.into()), ..style(14.0) };
     for composer in [Composer::EveryLine, Composer::SingleLine] {
         let mut t = area(text, st.clone(), frame, Justify::JustifyLeft);
         t.para.composer = composer;
         t.para.hyphenate = true;
         let l = layout(db(), &t);
         let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
-        assert!(!at.is_empty(), "{composer:?}: some words hyphenated");
+        assert!(!at.is_empty(), "{language} {composer:?}: some words hyphenated");
         for b in at {
             // The word the hyphen splits, and where in it the line ends.
             let start = text[..b].rfind(' ').map_or(0, |i| i + 1);
@@ -1306,13 +1339,93 @@ fn a_russian_run_hyphenates_at_russian_break_points() {
             let word = &text[start..end];
             let point = text[start..b].chars().count();
             assert!(
-                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some("ru")).contains(&point),
-                "{composer:?}: {word} broken after {point} letters"
+                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some(language)).contains(&point),
+                "{language} {composer:?}: {word} broken after {point} letters"
             );
         }
         t.para.hyphenate = false;
-        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{composer:?}: Hyphenate off");
+        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{language} {composer:?}: Hyphenate off");
     }
+}
+
+/// Justified, hyphenated Greek `text` in a frame as wide as `λέγον-`.
+fn narrow_greek(text: &str, composer: Composer) -> TextObject {
+    let st = CharStyle { language: Some("el".into()), ..style(14.0) };
+    let mut t = area(text, st, Rect::new(0.0, 0.0, natural_width("λέγον-", 14.0) + 1.0, 600.0), Justify::JustifyLeft);
+    t.para.composer = composer;
+    t.para.hyphenate = true;
+    t
+}
+
+/// How many characters of `t` come before its first hyphen.
+fn first_hyphen(t: &TextObject) -> Option<usize> {
+    let at = layout(db(), t).glyphs.iter().find(|g| g.len == 0)?.byte;
+    t.plain_text().get(..at).map(|before| before.chars().count())
+}
+
+/// `λέγοντες`, whose only mark is an acute, breaks as `λέγον-τες` in a paragraph with a polytonic
+/// letter anywhere in its Greek text and as `λέγο-ντες` in any other.
+#[test]
+fn a_greek_paragraph_breaks_its_words_by_one_spelling() {
+    for composer in [Composer::EveryLine, Composer::SingleLine] {
+        let polytonic = narrow_greek("λέγοντες ἔχοντες", composer);
+        assert_eq!(first_hyphen(&polytonic), Some(5), "{composer:?}: a breathing in the next word");
+        assert_eq!(first_hyphen(&narrow_greek("λέγοντες έχοντες", composer)), Some(4), "{composer:?}: monotonic");
+        assert_eq!(first_hyphen(&narrow_greek("λέγοντες\nἔχοντες", composer)), Some(4), "{composer:?}: a breathing in the next paragraph");
+
+        let word = "λέγοντες ".len();
+        let all = polytonic.plain_text().len();
+        // Another size starts another run, which does not change the paragraph's spelling.
+        let mut two_runs = polytonic.clone();
+        edit::style_range(&mut two_runs.runs, word, all, |s| s.size = 13.0);
+        assert_eq!((two_runs.runs.len(), first_hyphen(&two_runs)), (2, Some(5)), "{composer:?}: two runs");
+        // A quotation in another language is no Greek text.
+        let mut quoted = polytonic.clone();
+        edit::style_range(&mut quoted.runs, word, all, |s| s.language = Some("fr".into()));
+        assert_eq!(first_hyphen(&quoted), Some(4), "{composer:?}: tagged French");
+        // A letter and its breathing in two runs.
+        let mut marked = narrow_greek("λέγοντες ε\u{313}χοντες", composer);
+        let mark = word + "ε".len();
+        edit::style_range(&mut marked.runs, mark, mark + "\u{313}".len(), |s| s.tracking = 1.0);
+        assert_eq!((marked.runs.len(), first_hyphen(&marked)), (3, Some(5)), "{composer:?}: the breathing in a run of its own");
+        // Latin between two Greek stretches.
+        let mut mixed = narrow_greek("λέγοντες (vide) ἔχοντες", composer);
+        edit::style_range(&mut mixed.runs, word, word + "(vide) ".len(), |s| s.language = Some("la".into()));
+        assert_eq!((mixed.runs.len(), first_hyphen(&mixed)), (3, Some(5)), "{composer:?}: Greek after another language");
+    }
+}
+
+/// An edit of one word that adds or takes out a paragraph's only polytonic letter changes the breaks
+/// of its other words.
+#[test]
+fn an_edit_changes_the_spelling_of_a_greek_paragraph() {
+    let mut t = narrow_greek("λέγοντες έχοντες", Composer::EveryLine);
+    assert_eq!(first_hyphen(&t), Some(4));
+    let at = "λέγοντες ".len();
+    edit::replace_range(&mut t.runs, at, at + "έ".len(), "ἔ");
+    assert_eq!((t.plain_text().as_str(), first_hyphen(&t)), ("λέγοντες ἔχοντες", Some(5)));
+    edit::replace_range(&mut t.runs, at, at + "ἔ".len(), "έ");
+    assert_eq!((t.plain_text().as_str(), first_hyphen(&t)), ("λέγοντες έχοντες", Some(4)));
+}
+
+/// A frame of threaded text breaks its first and last paragraphs by the spelling of their parts in
+/// other frames, and the paragraphs between by their own.
+#[test]
+fn a_threaded_frame_takes_the_spelling_of_its_end_paragraphs() {
+    let ends = |text: &str, first: bool, last: bool| {
+        let mut t = narrow_greek(text, Composer::EveryLine);
+        t.polytonic_ends = vectorcraft_doc::PolytonicEnds { first, last };
+        first_hyphen(&t)
+    };
+    assert_eq!(ends("λέγοντες", false, false), Some(4));
+    assert_eq!(ends("λέγοντες", true, false), Some(5));
+    assert_eq!(ends("λέγοντες", false, true), Some(5));
+    // Only the first or the last of two paragraphs has a word that breaks.
+    assert_eq!(ends("λέγοντες\nκαι", false, true), Some(4));
+    assert_eq!(ends("λέγοντες\nκαι", true, false), Some(5));
+    assert_eq!(ends("και\nλέγοντες", true, false), Some(4 + "και\n".chars().count()));
+    assert_eq!(ends("και\nλέγοντες", false, true), Some(5 + "και\n".chars().count()));
+    assert_eq!(ends("και\nλέγοντες\nκαι", true, true), Some(4 + "και\n".chars().count()));
 }
 
 #[test]
@@ -1906,7 +2019,7 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
     let unkerned = pens(&TextObject::point(Point::ZERO, "AVAV", CharStyle { kerning: Some(0.0), ..style(40.0) }));
     assert!((plain[0].2 - unkerned[0].2).abs() > 0.1, "the font kerns A and V: {plain:?} {unkerned:?}");
     type Restyle = fn(&mut CharStyle);
-    let restyles: [(&str, Restyle); 10] = [
+    let restyles: [(&str, Restyle); _] = [
         ("fill", |s| s.fill = Default::default()),
         ("stroke", |s| {
             s.stroke = s.fill.clone();
@@ -1918,7 +2031,6 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
         ("character style", |s| s.style_name = Some("Accent".into())),
         ("leading", |s| s.leading = Some(60.0)),
         ("baseline shift", |s| s.baseline_shift = 5.0),
-        ("rotation", |s| s.rotation = 15.0),
         ("character alignment", |s| s.char_align = vectorcraft_doc::CharAlign::EmBoxCenter),
     ];
     for byte in 0..4 {
@@ -1934,13 +2046,10 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
             }
         }
     }
-    // The V keeps its own baseline shift and rotation.
+    // The V keeps its own baseline shift.
     let l = layout(db(), &avav(1, |s| s.baseline_shift = 5.0));
     let y: Vec<f64> = l.glyphs.iter().map(|g| g.xf.as_coeffs()[5]).collect();
     assert!((y[0] - y[1] - 5.0).abs() < 1e-9 && y[0] == y[2] && y[0] == y[3], "{y:?}");
-    let l = layout(db(), &avav(1, |s| s.rotation = 90.0));
-    assert!(l.glyphs[1].xf.as_coeffs()[1].abs() > l.glyphs[1].xf.as_coeffs()[0].abs(), "the V stands rotated: {:?}", l.glyphs[1].xf);
-    assert_eq!(l.glyphs[0].xf.as_coeffs()[1], 0.0, "the A does not");
     // A V with 60 pt leading on the second line sets that line 60 pt below the first.
     let mut t = TextObject::point(Point::ZERO, "AVAV\nAVAV", style(40.0));
     edit::style_range(&mut t.runs, 6, 7, |s| s.leading = Some(60.0));
@@ -1948,10 +2057,206 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
     assert!((l.lines[1].baseline - l.lines[0].baseline - 60.0).abs() < 1e-9, "{:?}", l.lines);
 }
 
-/// Baseline shift moves a rotated character up from its line by the shift, at any rotation, in
-/// point type and on a slanted path, and leaves its neighbors where they are. It turns about its
-/// pen position moved by the shift (`xf * pivot`), and `xf * unturned` still places the shifted
-/// glyph without its rotation.
+#[test]
+fn turned_letters_and_spaces_take_the_projected_cell() {
+    use vectorcraft_doc::{CharPosition, ScriptMetrics};
+    for (src, position) in [
+        ("V", CharPosition::Normal),
+        (" ", CharPosition::Normal),
+        ("ב", CharPosition::Normal),
+        ("V", CharPosition::Superscript(ScriptMetrics { size: 50.0, position: 30.0 })),
+    ] {
+        let st = CharStyle { v_scale: 125.0, position, ..style(40.0) };
+        let (scale, _) = position.scale_shift(st.size);
+        let flat = layout(db(), &point(src, st.clone()));
+        let g = &flat.glyphs[0];
+        let face = db().face_by_id(g.font_id).unwrap();
+        let center = Point::new(face.advance(g.gid) * 0.5, -face.cap_height() * 0.5);
+        assert!((g.xf * g.turn_center).distance(g.xf * center) < 1e-6);
+        for angle in [30.0_f64, 90.0, -20.0] {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let width = (g.advance * cos).abs() + (st.size * scale * st.v_scale / 100.0 * sin).abs();
+            let t = point(src, CharStyle { rotation: angle, ..st.clone() });
+            let turned = layout(db(), &t);
+            let h = &turned.glyphs[0];
+            assert_eq!(h.rtl, src == "ב");
+            assert!((h.advance - width).abs() < 1e-6, "{src:?}, {angle}: {}", h.advance);
+            assert!((h.width - width).abs() < 1e-6, "{src:?}, {angle}: {}", h.width);
+            let expected = Point::new(h.origin.x + width * 0.5, (g.xf * center).y);
+            assert!((h.xf * h.turn_center).distance(expected) < 1e-6);
+            assert!((h.xf * center).distance(expected) < 1e-6, "{src:?}, {angle}: {:?}", h.xf * center);
+            assert!((h.xf * h.pivot).distance(h.xf * Point::ZERO) < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn rotated_clusters_use_their_own_advances() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), ..style(40.0) };
+    let flat = layout(db(), &point("AV", st.clone()));
+    let bare = layout(db(), &point("AV", CharStyle { kerning: Some(0.0), ..st.clone() }));
+    assert!((bare.glyphs[0].advance - flat.glyphs[0].advance).abs() > 0.1);
+    let angle = 30.0_f64;
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let projected = |width: f64| (width * cos).abs() + (st.size * sin).abs();
+    let turned = layout(db(), &point("AV", CharStyle { rotation: angle, ..st.clone() }));
+    for (g, u) in turned.glyphs.iter().zip(&bare.glyphs) {
+        assert!((g.advance - projected(u.advance)).abs() < 1e-6);
+    }
+    let one = layout(db(), &avav(1, |s| s.rotation = 90.0));
+    let flat = layout(db(), &avav(1, |_| {}));
+    assert_eq!(one.glyphs[0].advance, flat.glyphs[0].advance);
+    assert_eq!(one.glyphs[0].xf, flat.glyphs[0].xf);
+    assert!((one.glyphs[1].advance - st.size).abs() < 1e-6);
+    assert!(one.glyphs[1].xf.as_coeffs()[1].abs() > one.glyphs[1].xf.as_coeffs()[0].abs());
+    assert!((one.glyphs[2].origin.x - one.glyphs[1].origin.x - st.size).abs() < 1e-6);
+}
+
+/// The font's pair takes 6 pt off the A's advance and moves the V 10 pt left at 100 pt. Both halves
+/// stay before a turned character, and both are off after one.
+#[test]
+fn a_turned_character_keeps_or_drops_both_halves_of_a_pair() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let st = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..style(100.0) };
+    // The A's advance, and how far the V's turning center is from the middle of its advance.
+    let set = |turned: std::ops::Range<usize>| {
+        let mut t = point("AV", st.clone());
+        edit::style_range(&mut t.runs, turned.start, turned.end, |s| s.rotation = 90.0);
+        let l = layout(&db, &t);
+        assert_eq!(l.glyphs.len(), 2);
+        let v = &l.glyphs[1];
+        (l.glyphs[0].advance, (v.xf * v.turn_center).x - v.origin.x - v.advance * 0.5)
+    };
+    let own = layout(&db, &point("A", st.clone())).glyphs[0].advance;
+    for (turned, advance, shift) in [(0..0, own - 6.0, -10.0), (1..2, own - 6.0, -10.0), (0..1, 100.0, 0.0), (0..2, 100.0, 0.0)] {
+        let (a, v) = set(turned.clone());
+        assert!((a - advance).abs() < 1e-6 && (v - shift).abs() < 1e-6, "{turned:?} turned: {a} and {v}");
+    }
+    // Two pairs with the first V turned: the V and the A after it are no pair, and both pairs stay.
+    let mut t = point("AVAV", st.clone());
+    edit::style_range(&mut t.runs, 1, 2, |s| s.rotation = 90.0);
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 4);
+    let drawn = |i: usize| (l.glyphs[i].xf * l.glyphs[i].turn_center).x - l.glyphs[i].origin.x;
+    assert!((l.glyphs[0].advance - own + 6.0).abs() < 1e-6 && (l.glyphs[2].advance - own + 6.0).abs() < 1e-6);
+    assert!((l.glyphs[1].advance - 100.0).abs() < 1e-6 && (drawn(1) - 40.0).abs() < 1e-6, "{}", drawn(1));
+    assert!((drawn(2) - own * 0.5).abs() < 1e-6 && (drawn(3) - l.glyphs[3].advance * 0.5 + 10.0).abs() < 1e-6, "{} {}", drawn(2), drawn(3));
+}
+
+/// Pair kerning stays the same in text with more turned characters than are shaped at once, and a
+/// turned ß set as SS takes no kerning of its own.
+#[test]
+fn many_turned_characters_keep_the_pairs_before_them() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let st = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..style(100.0) };
+    let own = layout(&db, &point("A", st.clone())).glyphs[0].advance;
+    let mut t = point("", st.clone());
+    let turned = CharStyle { rotation: 90.0, ..st.clone() };
+    t.runs = (0..200).flat_map(|_| [("A", &st), ("V", &turned)]).map(|(c, s)| TextRun { text: c.into(), style: s.clone(), inline: None }).collect();
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 400);
+    let wrong: Vec<usize> = (0..400).filter(|&i| (l.glyphs[i].advance - if i % 2 == 0 { own - 6.0 } else { 100.0 }).abs() > 1e-6).collect();
+    assert_eq!(wrong, [0usize; 0]);
+    let caps = layout(&db, &point("ß", CharStyle { all_caps: true, ..turned }));
+    assert_eq!(caps.glyphs.len(), 2);
+    assert!((caps.glyphs.iter().map(|g| g.advance).sum::<f64>() - 100.0).abs() < 1e-6);
+}
+
+/// A pair that also lifts its second character by 5 pt at 100 pt lifts it when it turns too.
+#[test]
+fn a_turned_character_keeps_the_rise_of_the_pair_before_it() {
+    use crate::test_fonts::{RAISED_PAIR_FAMILY, raised_pair_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(raised_pair_font().unwrap());
+    let st = CharStyle { font_family: RAISED_PAIR_FAMILY.into(), ..style(100.0) };
+    let center = |text: &str, rotation: f64| {
+        let mut t = point(text, st.clone());
+        let v = text.len() - 1;
+        edit::style_range(&mut t.runs, v, v + 1, |s| s.rotation = rotation);
+        let l = layout(&db, &t);
+        let g = l.glyphs.iter().find(|g| g.byte == v).unwrap();
+        (g.xf * g.turn_center).y
+    };
+    let alone = center("V", 0.0);
+    for rotation in [0.0, 90.0] {
+        let y = center("AV", rotation);
+        assert!((y - alone + 5.0).abs() < 1e-6, "{rotation}: {y} against {alone}");
+    }
+}
+
+/// A character whose glyph depends on the next one (`calt`) keeps that glyph when it turns.
+#[test]
+fn a_turned_character_keeps_its_contextual_glyph() {
+    use crate::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(substitutions_in_text_font().unwrap());
+    let glyphs = |text: &str, rotation: f64| {
+        let mut t = point(text, CharStyle { font_family: SUBSTITUTIONS_IN_TEXT_FAMILY.into(), ..style(40.0) });
+        edit::style_range(&mut t.runs, 0, 1, |s| s.rotation = rotation);
+        layout(&db, &t).glyphs.iter().map(|g| g.gid).collect::<Vec<_>>()
+    };
+    let flat = glyphs("ab", 0.0);
+    assert_eq!(flat.len(), 2);
+    assert_ne!(flat[0], glyphs("a", 0.0)[0], "`calt` changes an a before b");
+    assert_eq!(glyphs("ab", 90.0), flat);
+}
+
+/// A width that a feature other than pair kerning sets counts in the turning center of an unturned
+/// character, which stays where it is as the character starts to turn.
+#[test]
+fn the_turning_center_keeps_the_widths_that_features_set() {
+    use crate::test_fonts::{PROPORTIONAL_PAIR_FAMILY, proportional_pair_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(proportional_pair_font().unwrap());
+    let lay = |proportional_metrics: bool, rotation: f64| {
+        let st = CharStyle { font_family: PROPORTIONAL_PAIR_FAMILY.into(), proportional_metrics, rotation, ..style(100.0) };
+        layout(&db, &point("AV", st))
+    };
+    let (plain, flat, turned) = (lay(false, 0.0), lay(true, 0.0), lay(true, 1e-6));
+    let (g, h) = (&flat.glyphs[0], &turned.glyphs[0]);
+    assert!((plain.glyphs[0].advance - g.advance - 6.0).abs() < 1e-6, "`palt` narrows the A");
+    let center = g.xf * g.turn_center;
+    assert!((center.x - g.origin.x - g.advance * 0.5).abs() < 1e-6, "{center:?}");
+    assert!(center.distance(h.xf * h.turn_center) < 1e-4, "{center:?}");
+    // Turning the A alone leaves out pair kerning, not the 10 pt that `palt` moves the V.
+    let mut t = point("AV", CharStyle { font_family: PROPORTIONAL_PAIR_FAMILY.into(), proportional_metrics: true, ..style(100.0) });
+    edit::style_range(&mut t.runs, 0, 1, |s| s.rotation = 90.0);
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 2);
+    assert!(((l.glyphs[1].xf * Point::ZERO).x - l.glyphs[1].origin.x + 10.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_base_and_its_mark_turn_together() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), kerning: Some(0.0), ..style(40.0) };
+    let mut t = point("x\u{301}", st);
+    let flat = layout(db(), &t);
+    assert_eq!(flat.glyphs.len(), 2);
+    assert!(flat.glyphs.iter().all(|g| g.byte == 0 && g.gid != 0));
+    t.runs[0].style.rotation = 30.0;
+    let turned = layout(db(), &t);
+    assert_eq!(turned.glyphs.len(), 2);
+    let rotation = Affine::rotate(-30.0_f64.to_radians());
+    let delta = |lay: &TextLayout| lay.glyphs[1].xf * Point::ZERO - lay.glyphs[0].xf * Point::ZERO;
+    assert!((delta(&turned) - (rotation * (Point::ZERO + delta(&flat)) - Point::ZERO)).hypot() < 1e-6);
+}
+
+#[test]
+fn vertical_characters_keep_their_advance_when_turned() {
+    let mut t = point("AVあ ", style(40.0));
+    t.vertical = true;
+    let flat = layout(db(), &t);
+    t.runs[0].style.rotation = 30.0;
+    let turned = layout(db(), &t);
+    let advances = |l: &TextLayout| l.glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
+    assert_eq!(advances(&flat), advances(&turned));
+}
+
+/// Baseline shift moves the turned cluster across its line.
 #[test]
 fn baseline_shift_moves_a_rotated_character_across_its_line() {
     let slanted = craft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
@@ -1977,8 +2282,16 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
                 assert!((pen(&shifted, byte) - pen(&plain, byte)).hypot() < 1e-6, "on a path {on_path}, {rotation}°: byte {byte} moved");
             }
             let g = shifted.glyphs.iter().find(|g| g.byte == 1).unwrap();
-            let turn_at = g.xf * g.pivot;
-            assert!((turn_at - (v.origin + up * 10.0)).hypot() < 1e-6, "on a path {on_path}, {rotation}°: turns about {turn_at:?}");
+            let face = db().face_by_id(g.font_id).unwrap();
+            let em = style(40.0).size / face.units_per_em();
+            let width = face.advance(g.gid) * em;
+            let cap = face.cap_height() * em * 0.5;
+            let axes = Affine::translate(v.origin.to_vec2()) * Affine::rotate(v.angle);
+            let cell = if rotation == 0.0 { width } else { g.advance };
+            let expected =
+                axes * Affine::translate((cell * 0.5, -10.0 - cap)) * Affine::rotate(-rotation.to_radians()) * Point::new(-width * 0.5, cap);
+            let drawn_pen = g.xf * g.pivot;
+            assert!(drawn_pen.distance(expected) < 1e-6, "on a path {on_path}, {rotation}: {drawn_pen:?} vs {expected:?}");
             let unrotated = layout(db(), &{
                 let mut t = avav(1, |s| s.baseline_shift = 10.0);
                 if on_path {
@@ -1987,7 +2300,10 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
                 t
             });
             let u = unrotated.glyphs.iter().find(|g| g.byte == 1).unwrap();
-            let (a, b) = ((g.xf * g.unturned).as_coeffs(), u.xf.as_coeffs());
+            let along = kurbo::Vec2::new(g.angle.cos(), g.angle.sin());
+            let shift = if rotation == 0.0 { 0.0 } else { (g.advance - width) * 0.5 };
+            let expected = Affine::translate(g.origin - u.origin + along * shift) * u.xf;
+            let (a, b) = ((g.xf * g.unturned).as_coeffs(), expected.as_coeffs());
             let diffs: Vec<f64> = a.iter().zip(b).map(|(a, b)| (a - b).abs()).collect();
             assert_eq!(diffs.len(), 6, "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
             assert!(diffs.iter().all(|&d| d < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
@@ -2243,10 +2559,12 @@ fn mojikumi_trim_keeps_a_rotated_opening_bracket_on_its_line() {
         t.para.mojikumi = mojikumi;
         layout(db(), &t)
     };
-    for rotation in [0.0, 45.0, 90.0, -90.0] {
+    for rotation in [0.0_f64, 45.0, 90.0, -90.0] {
         let (plain, trimmed) = (lay(rotation, Mojikumi::None), lay(rotation, Mojikumi::LineEndHalf));
         let (a, b) = (&plain.glyphs[0], &trimmed.glyphs[0]);
-        assert!((a.advance - 20.0).abs() < 0.01 && (b.advance - 10.0).abs() < 0.01, "full-width bracket fixture");
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let width = 20.0 * (cos.abs() + sin.abs());
+        assert!((a.advance - width).abs() < 0.01 && (b.advance - (width - 10.0)).abs() < 0.01, "full-width bracket fixture");
         let shift = b.xf * Point::ZERO - a.xf * Point::ZERO;
         assert!((shift.x + 10.0).abs() < 0.01 && shift.y.abs() < 0.01, "{rotation} degrees: {shift:?}");
     }
@@ -2259,6 +2577,7 @@ fn caret_moves_over_whole_clusters() {
     let s = "กน\u{0E49}\u{0E33}e\u{0301}x";
     let stops: Vec<usize> = std::iter::successors(Some(0), |&i| (i < s.len()).then(|| edit::next_cluster(s, i))).collect();
     assert_eq!(stops, [0, 3, 12, 15, 16]);
+    assert_eq!(edit::cluster_starts(s).collect::<Vec<_>>(), [0, 3, 12, 15]);
     let back: Vec<usize> = std::iter::successors(Some(s.len()), |&i| (i > 0).then(|| edit::prev_cluster(s, i))).collect();
     assert_eq!(back, [16, 15, 12, 3, 0]);
     // Inside a cluster (a caret left there by a click), the arrows go to its edges.
@@ -2450,4 +2769,64 @@ fn fragment_scaling_keeps_default_tab_positions() {
         t.xf = Affine::scale(0.0);
         assert_eq!(t.fragment_to_document(f.clone()), f);
     }
+}
+
+/// #14504: Scale Text Attributes keeps the shape and the place of characters that a Horizontal Scale
+/// would draw another way than the object's stretch does: the stretch stays on the object. Other
+/// characters take it.
+#[test]
+fn scale_text_attributes_keeps_the_shape_of_turned_characters() {
+    let turned = |rotation: f64| CharStyle { rotation, ..style(40.0) };
+    let mut one = point("Rotate AV", style(40.0));
+    edit::style_range(&mut one.runs, 2, 3, |s| s.rotation = 25.0);
+    let optical = CharStyle { optical_kerning: true, ..style(40.0) };
+    let cases = [
+        ("a quarter turn", point("Rotate AV", turned(90.0)), true),
+        ("a slight turn", point("Rotate AV", turned(-30.0)), true),
+        ("one turned letter", one, true),
+        ("in a frame", area(LOREM, CharStyle { size: 14.0, ..turned(30.0) }, Rect::new(0.0, 0.0, 200.0, 300.0), Justify::Left), true),
+        ("optical kerning", point("Office AVATAR To", optical), true),
+        ("upside down", point("Rotate AV", turned(180.0)), false),
+        ("not turned", point("Rotate AV", style(40.0)), false),
+    ];
+    // Two points of each glyph on the page.
+    let on_page = |t: &TextObject| -> Vec<Point> {
+        layout(db(), t).glyphs.iter().flat_map(|g| [Point::ZERO, Point::new(400.0, 700.0)].map(|p| t.xf * (g.xf * p))).collect()
+    };
+    let mut moved = vec![];
+    for (name, t, keeps) in cases {
+        for xf in [
+            Affine::scale_non_uniform(4.0, 2.0),
+            Affine::rotate(0.4) * Affine::skew(0.3, 0.0) * Affine::scale_non_uniform(-0.9, 1.5),
+            Affine::rotate(0.4) * Affine::scale(1.5),
+        ] {
+            let mut t = TextObject { xf, ..t.clone() };
+            let (before, was) = (on_page(&t), t.style_scale().unwrap());
+            assert_eq!(t.try_scale_text_attributes(), Ok(true), "{name}");
+            let after = on_page(&t);
+            assert_eq!(after.len(), before.len(), "{name}");
+            let apart = before.iter().zip(&after).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
+            if apart > 1e-6 {
+                moved.push(format!("{name}, stretched {:.2}: {apart:.3} pt", was.horizontal));
+            }
+            let left = t.style_scale().unwrap();
+            let stretch = if keeps { was.horizontal } else { 1.0 };
+            assert!((left.points - 1.0).abs() < 1e-9, "{name}: the even part goes into the size");
+            if (left.horizontal - stretch).abs() > 1e-9 {
+                moved.push(format!("{name}, stretched {:.2}: {:.2} is left on the object", was.horizontal, left.horizontal));
+            }
+        }
+    }
+    assert!(moved.is_empty(), "{}", moved.join("\n"));
+
+    // A run without characters draws nothing, so its rotation doesn't count.
+    let mut t = point("Rotate AV", style(40.0));
+    t.runs.push(TextRun::new("", turned(30.0)));
+    t.xf = Affine::scale_non_uniform(2.0, 1.0);
+    let before = on_page(&t);
+    assert_eq!(t.try_scale_text_attributes(), Ok(true));
+    assert_eq!(t.xf, Affine::IDENTITY, "nothing is left on the object");
+    let after = on_page(&t);
+    assert_eq!(after.len(), before.len());
+    assert!(before.iter().zip(&after).all(|(a, b)| a.distance(*b) < 1e-6), "{before:?} became {after:?}");
 }
