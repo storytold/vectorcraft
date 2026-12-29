@@ -259,10 +259,11 @@ fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
 pub fn selected_repeats(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in &st.selection.objects {
         for a in st.doc.ancestry(*id).unwrap_or_default().into_iter().rev() {
             if st.doc.node(a).is_some_and(pattern::is_repeat) {
-                if !out.contains(&a) {
+                if seen.insert(a) {
                     out.push(a);
                 }
                 break;

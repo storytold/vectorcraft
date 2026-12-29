@@ -415,6 +415,27 @@ fn glyphs_without_a_character_get_artboards_with_their_names_and_advances() -> R
     Ok(())
 }
 
+/// A drawing goes back to a UFO source with its glyphs that have no character, also when only case tells their names apart.
+#[test]
+fn glyphs_without_a_character_are_exported_to_a_source() -> Result<(), String> {
+    let overhang = BOX.replace("'250'", "'340'");
+    let glyphs = [("A", "0041", BOX), ("A.alt", "", BOX), ("a.alt", "", overhang.as_str())];
+    let doc = import(&read(&font(&glyphs, &[]))?, "A", &["a.alt".into(), "A.alt".into()])?;
+    let exported = from_archive(&export_saved(&doc, "ufoz")?).ok_or("The export was not recognized.")??.font;
+    assert_eq!(unencoded(&exported), ["A.alt", "a.alt"]);
+    let named = |name: &str| {
+        let glyph = exported.glyphs.get(name).ok_or("Missing glyph")?;
+        let mut path = BezPath::new();
+        append_outline(&exported, glyph, Affine::IDENTITY, &mut path)?;
+        Ok::<_, String>((path.bounding_box().round(), glyph.width))
+    };
+    assert_eq!(named("A.alt")?, (Rect::new(50., 0., 250., 350.), 300.));
+    assert_eq!(named("a.alt")?, (Rect::new(50., 0., 340., 350.), 300.));
+    let refused = export_saved(&doc, "svg").err().ok_or("An SVG font has no place for these glyphs")?;
+    assert!(refused.contains("named glyphs"), "{refused}");
+    Ok(())
+}
+
 #[test]
 fn unusable_names_for_glyphs_without_a_character_are_refused() -> Result<(), String> {
     let source = read(&font(&[("alt ", "", BOX), ("space", "", BOX)], &[]))?;

@@ -183,6 +183,7 @@ fn clipped_stroke_rest(d: &Document, leaf: &Node, i: usize, map: &BuilderMap, in
     if !leaf.appearance.has_drawn_stroke() || leaf.opacity <= 0.0 {
         return None;
     }
+    // test-lint: allow uncut-outline the regions and edges taken out of it are those that the masks show
     let (outline, rule) = b::node_outline(leaf)?;
     // The merge input keeps the original outline when its masks leave it whole.
     if input.outline.as_ref()? == &outline || outline.subpaths.iter().any(|sp| !sp.closed) {

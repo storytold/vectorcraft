@@ -35,6 +35,10 @@ use vectorcraft_doc::{ActionStudio, Document, LiveEntry, LiveNode, Lock};
 use crate::VectorcraftApp;
 use crate::panels::actions::PlaybackSpeed;
 
+mod amounts;
+pub(crate) use amounts::key as amounts_key;
+use amounts::{Amounts, Change};
+
 /// The panel's id in the dock and the Window menu.
 pub const ID: &str = "actionStudio";
 
@@ -105,6 +109,8 @@ struct Row {
     /// Whether recording of the entry's command is paused, by this entry or by another one of
     /// the same command. Always false for a group.
     paused: bool,
+    /// Whether `detail` starts with how much the entry changes, as the distances of a move.
+    measured: bool,
     /// A paint entry's recorded colour, for its swatch and editor.
     swatch: Option<Swatch>,
     /// An effect entry's effect id, when the catalog still holds it.
@@ -158,13 +164,14 @@ fn entry_display_name<'a>(name: &'a str, command: &str) -> &'a str {
     if vectorcraft_engine::cmd::find_command(command).is_some_and(|spec| spec.label == name) { crate::i18n::t(name) } else { name }
 }
 
-/// The rows the list shows for `live`: each group, then its children unless it is collapsed.
-fn flatten(live: &ActionStudio, doc: &Document) -> Vec<Row> {
+/// The rows the list shows for `live`: each group, then its children unless it is collapsed. Without `amounts` the rows
+/// of transforms leave out how much they change.
+fn flatten(live: &ActionStudio, doc: &Document, amounts: Option<&Amounts<'_>>) -> Vec<Row> {
     let paused = paused_commands(live);
     let mut rows = Vec::new();
     for node in &live.nodes {
         match node {
-            LiveNode::Entry(e) => rows.push(entry_row(e, 0, doc, &paused)),
+            LiveNode::Entry(e) => rows.push(entry_row(e, 0, doc, amounts, &paused)),
             LiveNode::Group(g) => {
                 // A collapsed group says what its hidden entries would.
                 let hides_paused = g.collapsed && g.children.iter().any(|e| paused.contains(e.command.as_str()));
@@ -177,11 +184,12 @@ fn flatten(live: &ActionStudio, doc: &Document) -> Vec<Row> {
                     detail: group_detail(g.children.len(), &g.hotkey, g.lock, hides_paused),
                     lock: g.lock,
                     paused: false,
+                    measured: false,
                     swatch: None,
                     effect: None,
                 });
                 if !g.collapsed {
-                    rows.extend(g.children.iter().map(|e| entry_row(e, 1, doc, &paused)));
+                    rows.extend(g.children.iter().map(|e| entry_row(e, 1, doc, amounts, &paused)));
                 }
             }
         }
@@ -190,9 +198,12 @@ fn flatten(live: &ActionStudio, doc: &Document) -> Vec<Row> {
 }
 
 /// The row of one entry, `depth` levels in. `paused` holds the commands [`paused_commands`] names.
-fn entry_row(e: &LiveEntry, depth: usize, doc: &Document, paused: &HashSet<&str>) -> Row {
+fn entry_row(e: &LiveEntry, depth: usize, doc: &Document, amounts: Option<&Amounts<'_>>, paused: &HashSet<&str>) -> Row {
     let paused = paused.contains(e.command.as_str());
     let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &e.hotkey, e.lock, paused);
+    let (name, amount) = with_amount(name, e, amounts);
+    let measured = amount.is_some();
+    let detail = amount.into_iter().chain(Some(detail).filter(|detail| !detail.is_empty())).collect::<Vec<_>>().join(" ");
     Row {
         key: e.id,
         depth,
@@ -202,9 +213,27 @@ fn entry_row(e: &LiveEntry, depth: usize, doc: &Document, paused: &HashSet<&str>
         detail,
         lock: e.lock,
         paused,
+        measured,
         swatch: entry_swatch(&e.command, &e.params, doc),
         effect: entry_effect(&e.command, &e.params),
     }
+}
+
+/// An entry's shown `name` and how much the entry changes, in `amounts`. The name of a command that opens a dialog
+/// loses its ellipsis before an amount.
+fn with_amount(name: String, e: &LiveEntry, amounts: Option<&Amounts<'_>>) -> (String, Option<String>) {
+    let amount = amounts.and_then(|amounts| amounts.text(&e.command, &e.params));
+    let own = amount.is_none() || is_renamed(&e.name, &e.command);
+    (if own { name } else { without_ellipsis(&name).to_string() }, amount)
+}
+
+fn without_ellipsis(name: &str) -> &str {
+    name.trim_end_matches('\u{2026}').trim_end()
+}
+
+/// Whether `name` is one that the user gave an entry of `command`, and not the command's label.
+fn is_renamed(name: &str, command: &str) -> bool {
+    vectorcraft_engine::cmd::find_command(command).is_none_or(|spec| name != spec.label && name != crate::i18n::t(spec.label))
 }
 
 /// Every entry of the list, those inside groups included.
@@ -275,12 +304,21 @@ fn lock_detail(lock: Lock) -> Option<&'static str> {
 const TRANSFORM_COMMANDS: [&str; 8] =
     ["object.transform", "object.move", "object.nudge", "object.rotate", "object.scale", "object.reflect", "object.shear", "object.transformAgain"];
 
+/// What an entry does more exactly than its command says: the kind of a matrix transform, the type of an effect, or
+/// `none` for a cleared fill or stroke.
+fn descriptor(command: &str, params: &serde_json::Value, doc: &Document) -> Option<String> {
+    transform_kind(command, params)
+        .or_else(|| effect_detail(command, params))
+        .or_else(|| color_detail(command, params, doc).filter(|color| parse_hex_color(color).is_none()))
+}
+
 /// A row's shown name and its bracketed extras on the same line. The most specific
 /// descriptor leads: a transform's kind, `none` for a cleared fill or stroke, or an
 /// effect's type. Solid fill and stroke colors keep their recorded command name (no
 /// six-character hex code) beside their color swatch. The recorded command's label moves
 /// into the brackets behind a leading descriptor (`Rotate [Transform]`), then whether a
 /// transform copies, the hotkey, the lock and whether recording of the command is paused.
+/// A name that the user gave the entry leads, with the descriptor in the brackets.
 /// Rows with none of those show the recorded name alone.
 fn entry_parts(
     name: &str,
@@ -293,23 +331,20 @@ fn entry_parts(
 ) -> (String, String) {
     let copies = TRANSFORM_COMMANDS.contains(&command) && params.get("copy").is_some_and(|copy| copy.as_bool().unwrap_or(false));
     let mut parts = Vec::new();
-    let display = if let Some(kind) = transform_kind(command, params).or_else(|| effect_detail(command, params)) {
-        parts.push(name.to_string());
-        if copies {
-            parts.push(tl!("copy").to_string());
+    let display = match descriptor(command, params, doc) {
+        Some(descriptor) if is_renamed(name, command) => {
+            parts.push(descriptor);
+            name.to_string()
         }
-        kind
-    } else if let Some(color) = color_detail(command, params, doc)
-        && parse_hex_color(&color).is_none()
-    {
-        parts.push(name.to_string());
-        color
-    } else {
-        if copies {
-            parts.push(tl!("copy").to_string());
+        Some(descriptor) => {
+            parts.push(name.to_string());
+            descriptor
         }
-        name.to_string()
+        None => name.to_string(),
     };
+    if copies {
+        parts.push(tl!("copy").to_string());
+    }
     push_state(&mut parts, hotkey, lock, paused);
     if parts.is_empty() { (display, String::new()) } else { (display, format!("[{}]", parts.join(" · "))) }
 }
@@ -416,40 +451,20 @@ fn transform_kind(command: &str, params: &serde_json::Value) -> Option<String> {
     if command != "object.transform" {
         return None;
     }
-    let matrix: Vec<f64> = params.get("matrix")?.as_array()?.iter().filter_map(serde_json::Value::as_f64).collect();
-    let [a, b, c, d, _, _] = matrix[..] else { return None };
-    let close = |x: f64, y: f64| (x - y).abs() < 1e-9;
-    if close(b, 0.0) && close(c, 0.0) {
-        if a * d < 0.0 {
-            return Some(tl!("Reflect").to_string());
-        }
-        return Some(if close(a, 1.0) && close(d, 1.0) { tl!("Move") } else { tl!("Scale") }.to_string());
-    }
-    if close(a, d) && close(b, -c) {
-        return Some(if close(a * a + b * b, 1.0) { tl!("Rotate") } else { tl!("Rotate & Scale") }.to_string());
-    }
-    if a * d - b * c < 0.0 {
-        return Some(tl!("Reflect").to_string());
-    }
-    if close(b, c) {
-        return Some(tl!("Scale").to_string());
-    }
-    if close(b, 0.0) || close(c, 0.0) {
-        return Some(tl!("Shear").to_string());
-    }
-    None
+    Change::of_matrix(params).map(|change| change.label().to_string())
 }
 
-/// An applied effect's type, from the effect catalog: `effect.apply` and
-/// `appearance.addEffect` rows name it.
+/// An applied effect's type, from the effect catalog, in the interface language:
+/// `effect.apply` and `appearance.addEffect` rows name it.
 fn effect_detail(command: &str, params: &serde_json::Value) -> Option<String> {
     if !matches!(command, "effect.apply" | "appearance.addEffect") {
         return None;
     }
     let id = params.get("effect")?.as_str()?;
-    let label = vectorcraft_effects::effect_info(id)?.label;
-    // Catalog labels end with an ellipsis, as the menus show them.
-    Some(label.trim_end_matches('\u{2026}').to_string())
+    crate::i18n::effect_name(crate::i18n::current(), id).or_else(|| {
+        // Catalog labels end with an ellipsis, as the menus show them.
+        Some(vectorcraft_effects::effect_info(id)?.label.trim_end_matches('\u{2026}').to_string())
+    })
 }
 
 /// Adds what an entry's and a group's bracketed detail end with: the function key, the lock and
@@ -650,7 +665,7 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
     let group_ids: std::collections::HashSet<u64> = group_links.iter().map(|(id, _)| *id).collect();
     // Swatch colours resolve against this document; the rows own their strings, so the
     // borrow ends after layout without cloning the recorded command list.
-    let rows = flatten(&active.action_studio, &active.doc);
+    let rows = flatten(&active.action_studio, &active.doc, Amounts::new(app).as_ref());
     let mut selection = std::mem::take(&mut app.ui.action_studio_ui.selection);
     let mut manual = app.ui.action_studio_ui.manual;
     let mut seen = app.ui.action_studio_ui.seen;
@@ -791,6 +806,10 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
                 if !row.detail.is_empty() {
                     item = item.detail(row.detail.clone()).detail_after();
+                }
+                // A long distance is cut where the row ends, so the tooltip has all of it.
+                if row.measured {
+                    item = item.tooltip(format!("{} {}", row.name, row.detail));
                 }
                 if !sizing {
                     row_rects.push((*key, icx.rect));
@@ -1272,15 +1291,21 @@ pub(crate) fn replayed_name(app: &VectorcraftApp) -> Option<String> {
     let (st, id) = (app.session.active()?, replay_target(app)?);
     match st.action_studio.find_group(id) {
         Some(group) => Some(group.name.clone()),
-        None => st.action_studio.find_entry(id).map(|e| entry_name(e, &st.doc)),
+        None => st.action_studio.find_entry(id).map(|e| entry_name(e, &st.doc, Amounts::new(app).as_ref())),
     }
 }
 
-/// The name of an entry's row, without the bracketed detail after it. A fill or stroke of none keeps its detail, which
-/// says which of the two it is.
-fn entry_name(e: &LiveEntry, doc: &Document) -> String {
+/// The name of an entry's row with how much a transform changes, and without the rest of the bracketed detail. A fill or
+/// stroke of none keeps its detail, which says which of the two it is, and a renamed entry keeps its [`descriptor`].
+fn entry_name(e: &LiveEntry, doc: &Document, amounts: Option<&Amounts<'_>>) -> String {
     let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &None, Lock::None, false);
-    if matches!(e.command.as_str(), "paint.setFill" | "paint.setStroke") && !detail.is_empty() { format!("{name} {detail}") } else { name }
+    let (name, amount) = with_amount(name, e, amounts);
+    let kept = if is_renamed(&e.name, &e.command) {
+        descriptor(&e.command, &e.params, doc).map(|kind| format!("[{kind}]"))
+    } else {
+        (matches!(e.command.as_str(), "paint.setFill" | "paint.setStroke") && !detail.is_empty()).then_some(detail)
+    };
+    std::iter::once(name).chain(amount).chain(kept).collect::<Vec<_>>().join(" ")
 }
 
 /// The rows of the active document's list, in the panel's order: each one's id, the name the panel shows for it, and
@@ -1288,14 +1313,16 @@ fn entry_name(e: &LiveEntry, doc: &Document) -> String {
 pub(crate) fn shown_rows(app: &VectorcraftApp) -> Vec<(u64, String, bool)> {
     let Some(st) = app.session.active() else { return Vec::new() };
     let live = &st.action_studio;
+    let amounts = Amounts::new(app);
+    let name = |e: &LiveEntry| entry_name(e, &st.doc, amounts.as_ref());
     let mut rows = Vec::with_capacity(live.nodes.len());
     for node in &live.nodes {
         match node {
-            LiveNode::Entry(e) => rows.push((e.id, entry_name(e, &st.doc), false)),
+            LiveNode::Entry(e) => rows.push((e.id, name(e), false)),
             LiveNode::Group(g) => {
                 rows.push((g.id, g.name.clone(), false));
                 if !g.collapsed {
-                    rows.extend(g.children.iter().map(|e| (e.id, entry_name(e, &st.doc), true)));
+                    rows.extend(g.children.iter().map(|e| (e.id, name(e), true)));
                 }
             }
         }
@@ -1318,7 +1345,7 @@ pub(crate) fn menu_key(app: &VectorcraftApp) -> impl std::hash::Hash {
     let panel = &app.ui.action_studio_ui;
     let list = app.session.active().map(|st| (st.action_studio.revision(), st.action_studio.recording_paused));
     let shown = crate::panel_docking::panel_body_shown(app, ID);
-    (list, panel.doc, panel.selection.lead, panel.seen, shown, still_playing(app))
+    (list, panel.doc, panel.selection.lead, panel.seen, shown, still_playing(app), amounts_key(app))
 }
 
 /// Delete every selected entry or group in list order; locked ones stay behind.
@@ -1692,7 +1719,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
                 if app.ui.action_studio_ui.doc != Some((active.uid, active.reverts)) {
                     return Some(Ok(Value::Null));
                 }
-                let rows = flatten(&active.action_studio, &active.doc);
+                let rows = flatten(&active.action_studio, &active.doc, None);
                 ordered_selection(&rows, &app.ui.action_studio_ui.selection)
             };
             play_all(app, &selected);
@@ -1839,7 +1866,7 @@ mod tests {
         let c = live.record("c".into(), "c".into(), json!({})).unwrap();
         let group = live.group_onto(b, a).unwrap();
         assert!(live.set_collapsed(group, true));
-        let rows = flatten(&live, &Document::new(200.0, 200.0));
+        let rows = flatten(&live, &Document::new(200.0, 200.0), None);
         let mv = craft::ui::contract::ReorderMove { key: c, keys: vec![c], parent: Some(group), to: 0, copy: false };
         assert_eq!(child_index_at(&live, &rows, &mv, group), 2);
     }
@@ -1887,13 +1914,19 @@ mod tests {
     }
 
     #[test]
-    fn transform_kinds_lead_and_the_command_follows_in_brackets() {
+    fn transform_kinds_lead_unless_the_entry_is_renamed() {
         let doc = Document::new(200.0, 200.0);
         let bare: Option<String> = None;
-        let row = |matrix: &[f64; 6]| entry_parts("Transform", "object.transform", &json!({ "matrix": matrix }), &doc, &bare, Lock::None, false);
-        let (name, detail) = row(&[1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
+        let parts =
+            |name: &str, matrix: &[f64; 6]| entry_parts(name, "object.transform", &json!({ "matrix": matrix }), &doc, &bare, Lock::None, false);
+        let row = |matrix: &[f64; 6]| parts("Transform", matrix);
+        let shear = [1.0, 0.0, 0.5, 1.0, 0.0, 0.0];
+        let (name, detail) = row(&shear);
         assert_eq!(name, "Shear", "an axis shear leads with its kind");
         assert!(detail.contains("Transform"), "the command follows in brackets: {detail}");
+        let (name, detail) = parts("Transform…", &shear);
+        assert_eq!(name, "Transform…");
+        assert_eq!(detail, "[Shear]");
         let (name, _) = row(&[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         assert_eq!(name, "Reflect", "a mirrored scale is a reflection, not a scale");
         let (name, _) = row(&[0.0, 2.0, -2.0, 0.0, 0.0, 0.0]);
@@ -1903,6 +1936,48 @@ mod tests {
         let (name, detail) = row(&[1.0, 0.5, -0.3, 1.0, 0.0, 0.0]);
         assert_eq!(name, "Transform", "a combined matrix no kind names stays a bare transform");
         assert!(detail.is_empty(), "and it shows no brackets: {detail}");
+    }
+
+    /// A move's distance follows its name on the row, in the unit the document has when it is drawn. A renamed entry
+    /// keeps its name. In a narrow panel the distance is cut inside the row, and the accessible name and the tooltip have
+    /// all of it.
+    #[test]
+    fn a_move_row_shows_its_distance_after_its_name() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let ctx = crate::testing::window_context();
+        let mut app = crate::testing::windowed_in(VectorcraftApp::new(Session::new(), Default::default()), &ctx);
+        crate::testing::set_number_region(&mut app, &ctx, "en-US");
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "object.move", json!({ "dx": -72, "dy": 1080.5 }));
+        run(&mut app, "object.transform", json!({ "matrix": [1, 0, 0, 1, 72, 0], "copy": true }));
+        let [moved, dragged] = ["object.move", "object.transform"].map(|command| entry_ids(&app, command)[0]);
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(420.0, 400.0));
+        panel.frame();
+        assert_eq!(panel.painted("Move").len(), 2, "both rows lead with the kind: {:?}", panel.texts());
+        assert_eq!(panel.painted("X -72 pt, Y +1080.5 pt").len(), 1);
+        assert_eq!(panel.painted("X +72 pt [Transform · copy]").len(), 1);
+
+        run(&mut panel.app(), "actionStudio.rename", json!({ "id": dragged, "name": "Second copy" }));
+        run(&mut panel.app(), "actionStudio.setLock", json!({ "id": moved, "lock": "history" }));
+        run(&mut panel.app(), "document.setUnits", json!({ "units": "mm" }));
+        panel.room(egui::vec2(180.0, 400.0));
+        panel.frame();
+        assert_eq!(panel.painted("Second copy").len(), 1, "a renamed entry keeps its name");
+        let distance = "X -25.4 mm, Y +381.1764 mm [history lock]";
+        let runs = panel.painted_runs(distance);
+        assert_eq!(runs.len(), 1, "{:?}", panel.texts());
+        let (text, clip, elided) = runs[0];
+        assert!(elided && text.right() <= clip.right(), "the distance ends in the row: {runs:?}");
+        let named = panel.read_out().iter().any(|node| node.contains("Move") && node.contains(distance));
+        assert!(named, "a screen reader reads all of it: {:?}", panel.read_out());
+        panel.frame_with(vec![egui::Event::PointerMoved(text.center())]);
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.painted(&format!("Move {distance}")).len(), 1, "the tooltip: {:?}", panel.texts());
     }
 
     #[test]
@@ -1944,8 +2019,11 @@ mod tests {
         assert!(!name.contains('#'), "a CMYK colour omits its hex code: {name}");
         let (name, _) = row("paint.setFill", json!({ "none": true }));
         assert_eq!(name, "none", "a cleared paint shows none, not nothing");
-        let (name, _) = row("paint.setStroke", json!({ "swatch": null }));
+        let null = json!({ "swatch": null });
+        let (name, _) = row("paint.setFill", null.clone());
         assert_eq!(name, "none", "a null swatch names none");
+        let renamed = entry_parts("No outline", "paint.setStroke", &null, &doc, &bare, Lock::None, false);
+        assert_eq!(renamed, ("No outline".to_string(), "[none]".to_string()), "a renamed entry keeps its name");
     }
 
     #[test]
@@ -1993,6 +2071,10 @@ mod tests {
         let (name, detail) = entry_parts("Apply Effect", "effect.apply", &json!({ "effect": "stylize.dropShadow" }), &doc, &bare, Lock::None, false);
         assert_eq!(name, "Drop Shadow", "the effect type leads");
         assert!(detail.contains("Apply Effect"), "the command follows in brackets: {detail}");
+        let spanish = <crate::i18n::Lang as crate::i18n::LangExt>::from_code("es").expect("Spanish");
+        let shown = crate::i18n::in_language(spanish, || effect_detail("effect.apply", &json!({ "effect": "stylize.dropShadow" })));
+        assert_eq!(shown, crate::i18n::effect_name(spanish, "stylize.dropShadow"), "in the interface language");
+        assert_ne!(shown.as_deref(), Some("Drop Shadow"));
         let (name, detail) = entry_parts("Apply Effect", "effect.apply", &json!({}), &doc, &bare, Lock::None, false);
         assert_eq!(name, "Apply Effect", "without a known effect the name stays");
         assert!(detail.is_empty(), "and it shows no brackets: {detail}");
@@ -2005,7 +2087,7 @@ mod tests {
         let b = live.record("b".into(), "b".into(), json!({})).unwrap();
         live.record("c".into(), "c".into(), json!({})).unwrap();
         let group = live.group_onto(b, a).unwrap();
-        let rows = flatten(&live, &Document::new(200.0, 200.0));
+        let rows = flatten(&live, &Document::new(200.0, 200.0), None);
         // The list drags the grabbed selection: the header with the selected child.
         let mv = craft::ui::contract::ReorderMove { key: group, keys: vec![group, b], to: 3, copy: false, parent: None };
         let commands = move_commands(&live, &rows, &mv);
@@ -2326,7 +2408,7 @@ mod tests {
         let name = {
             let app = panel.app();
             let st = app.session.active().unwrap();
-            flatten(&st.action_studio, &st.doc).into_iter().find(|r| r.effect.is_some()).map(|r| format!("{}, {}", r.name, r.detail)).unwrap()
+            flatten(&st.action_studio, &st.doc, None).into_iter().find(|r| r.effect.is_some()).map(|r| format!("{}, {}", r.name, r.detail)).unwrap()
         };
         panel.secondary_click(&name);
         assert!(panel.shows("Effect Settings…"), "a known effect offers its settings");
@@ -2867,7 +2949,7 @@ mod tests {
         run(&mut app, "actionStudio.setPauseType", json!({ "id": first }));
         let paused = |app: &VectorcraftApp| -> Vec<bool> {
             let st = app.session.active().unwrap();
-            flatten(&st.action_studio, &st.doc).iter().map(|row| row.detail.contains("recording paused")).collect()
+            flatten(&st.action_studio, &st.doc, None).iter().map(|row| row.detail.contains("recording paused")).collect()
         };
         assert_eq!(paused(&app), [false, true, true, false], "both rectangles say it; the open group and the ellipse do not");
         run(&mut app, "actionStudio.setCollapsed", json!({ "id": group, "collapsed": true }));
@@ -2881,7 +2963,7 @@ mod tests {
         let b = live.record("b".into(), "b".into(), json!({})).unwrap();
         let c = live.record("c".into(), "c".into(), json!({})).unwrap();
         let d = live.record("d".into(), "d".into(), json!({})).unwrap();
-        let rows = flatten(&live, &Document::new(200.0, 200.0));
+        let rows = flatten(&live, &Document::new(200.0, 200.0), None);
         // Drag [c, d] before a -> [c, d, a, b].
         let mv = craft::ui::contract::ReorderMove { key: c, keys: vec![c, d], to: 0, copy: false, parent: None };
         let mut sim = live.clone();
