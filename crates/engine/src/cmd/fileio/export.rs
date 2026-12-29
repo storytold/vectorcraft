@@ -1261,7 +1261,7 @@ fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<Node
 /// `doc` with only objects `ids`, each in the layers and groups that hold it ([`enclosed`], made
 /// visible), to measure them. A template layer that holds one of them shows it. It has all resources
 /// of `doc`: a file of the objects is a [`cut_out`].
-fn alone(doc: &Document, ids: &[NodeId]) -> Document {
+pub(super) fn alone(doc: &Document, ids: &[NodeId]) -> Document {
     let mut d = doc.clone();
     d.layers = enclosed(doc, &ids.iter().copied().collect(), true);
     d

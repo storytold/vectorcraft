@@ -612,8 +612,9 @@ pub(in crate::ai_editing) fn unbaked_blends(doc: &Document) -> HashSet<NodeId> {
 }
 
 /// How far (pt) the lengths that a blend of `spec` counts its steps from may move when written.
-/// Specified Distance counts from the spine's length, and every segment of the spine adds to how
-/// far that may move.
+/// Specified Distance counts from the length of a stored spine, and every segment of that spine
+/// adds to how far the length may move. Without a stored spine, or where it has no length between two
+/// keys, it counts from the keys' edges.
 fn settle_length(spec: &BlendSpec) -> f64 {
     let segments = spec.spine.as_ref().and_then(|s| s.subpaths.first()).map_or(0, |s| s.segment_count());
     match spec.spacing {

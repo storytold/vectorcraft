@@ -484,6 +484,22 @@ fn linked_spot_stop_plates_are_kept() {
     assert_eq!(plates(&pieces[0].strokes.as_ref().unwrap()[0].paint), [None, Some([0.1, 0.2, 0.3, 0.4])]);
 }
 
+/// A stop in the full ink of a swatch whose tints are mixed from an RGB color takes that source, also
+/// when every color the plug-in gave is the swatch's own already.
+#[test]
+fn stops_in_their_swatchs_color_take_the_source_of_its_tints() {
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    let mut doc = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+    assert!(doc.set_tint_source("Ink", rgb));
+    let stops = json!([{"offset": 0, "color": ink, "swatch": "Ink"}, {"offset": 1, "color": Color::cmyk(0.0, 0.0, 0.0, 0.0)}]);
+    let fill = json!({"type": "gradient", "gradient": {"kind": "Linear", "stops": stops}});
+    let pieces = decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero).unwrap();
+    let pieces = with_swatch_colors(std::sync::Arc::new(pieces), &doc);
+    let Paint::Gradient(g) = &pieces[0].fills.as_ref().unwrap()[0] else { panic!("a gradient") };
+    assert_eq!(g.gradient.stops.iter().map(GradientStop::tint_source).collect::<Vec<_>>(), [Some(rgb), None]);
+}
+
 /// A host check for these tests: Drop Shadow anywhere, Roughen on a piece only, nothing else.
 fn shadows_only(e: &Effect, row: bool) -> std::result::Result<(), String> {
     match e.id.as_str() {

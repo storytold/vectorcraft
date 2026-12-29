@@ -70,6 +70,13 @@ struct Wanted {
     shown: Option<Access>,
 }
 
+/// The download running.
+struct Started {
+    id: u64,
+    /// What the list said about its font. A row can have another offer once the list changed.
+    offer: Offer,
+}
+
 /// The similar fonts of the Retype panel's last search, and the download running.
 #[derive(Default)]
 pub(crate) struct Similar {
@@ -78,6 +85,8 @@ pub(crate) struct Similar {
     found: Vec<SimilarFont>,
     /// The fonts from the last lookup attempt, including those the font list did not contain.
     listed: Vec<SimilarFont>,
+    /// The font list couldn't be read for `listed`, so the next one that is read lists them again.
+    refresh_failed: bool,
     /// The font list they were looked up in ([`font_downloads::Runtime::list_version`]).
     list_version: u64,
     truncated: bool,
@@ -91,7 +100,7 @@ pub(crate) struct Similar {
     focused: bool,
     wanted: Option<Wanted>,
     /// The download running. It outlives the list it was asked from.
-    job: Option<u64>,
+    job: Option<Started>,
     /// The row and focused Download button that asked for the download.
     download_focus: Option<(Font, egui::Id)>,
     /// Why the search failed or the last download did not start.
@@ -120,8 +129,14 @@ impl Similar {
         }
     }
 
+    /// Takes the fonts to look up in a font list that was read: those found, or those listed when the last read failed.
+    fn take_found(&mut self) -> Vec<SimilarFont> {
+        let again = std::mem::take(&mut self.refresh_failed) && self.found.is_empty();
+        std::mem::take(if again { &mut self.listed } else { &mut self.found })
+    }
+
     /// Lists `found` with what the font list says about each, without those that no built-in source has: the fonts
-    /// compared are the built-in sources' ones. A row keeps its state when its offer is unchanged.
+    /// compared are the built-in sources' ones. A row keeps its state when the file offered is the same.
     fn list(&mut self, found: Vec<SimilarFont>, index: &font_downloads::FontList) {
         let before = std::mem::take(&mut self.rows);
         self.rows = found
@@ -129,7 +144,8 @@ impl Similar {
             .filter_map(|f| {
                 let font = Font { family: f.family.clone(), style: f.style.clone() };
                 let offer = font_downloads::offer(index, &font).filter(|offer| !offer.added)?;
-                let state = before.iter().find(|row| row.font == font && row.offer == offer).map_or(State::Offered, |row| row.state.clone());
+                let same = before.iter().find(|row| row.font == font && row.offer.file == offer.file);
+                let state = same.map_or(State::Offered, |row| row.state.clone());
                 Some(Row { font, offer, likeness: f.likeness, state })
             })
             .collect();
@@ -147,7 +163,7 @@ impl Similar {
 
     /// The id of the download started here.
     pub(crate) fn job(&self) -> Option<u64> {
-        self.job
+        self.job.as_ref().map(|job| job.id)
     }
 
     fn row(&mut self, font: &Font) -> Option<&mut Row> {
@@ -279,6 +295,7 @@ fn poll_pending(app: &mut VectorcraftApp) {
             let similar = &mut app.similar_fonts;
             if !similar.found.is_empty() {
                 similar.listed = std::mem::take(&mut similar.found);
+                similar.refresh_failed = true;
                 similar.searched = false;
             }
             similar.wanted = None;
@@ -289,16 +306,16 @@ fn poll_pending(app: &mut VectorcraftApp) {
     };
     let similar = &mut app.similar_fonts;
     similar.list_error = None;
-    let found = std::mem::take(&mut similar.found);
+    let found = similar.take_found();
     if !found.is_empty() {
         similar.list(found, &index);
         similar.searched = true;
     }
     if let Some(Wanted { font, offer, caller, shown }) = app.similar_fonts.wanted.take() {
-        let started = app.font_downloads.start(caller, shown, vec![(font, offer)]);
+        let started = app.font_downloads.start(caller, shown, vec![(font, offer.clone())]);
         app.font_downloads.access();
         match started {
-            Ok(id) => app.similar_fonts.job = Some(id),
+            Ok(id) => app.similar_fonts.job = Some(Started { id, offer }),
             Err(e) => {
                 app.similar_fonts.refusal = Some(e);
                 app.similar_fonts.download_focus = None;
@@ -345,17 +362,15 @@ fn download(app: &mut VectorcraftApp, caller: Caller, shown: Option<Access>, fon
 fn stop(app: &mut VectorcraftApp) {
     app.similar_fonts.wanted = None;
     app.similar_fonts.download_focus = None;
-    if app.font_downloads.progress().is_some_and(|p| app.similar_fonts.job == Some(p.id)) {
+    if app.font_downloads.progress().is_some_and(|p| app.similar_fonts.job() == Some(p.id)) {
         app.font_downloads.stop();
     }
 }
 
-/// Picks up this panel's completed download and reports whether a downloaded style is still missing.
+/// Picks up this panel's completed download and reports whether a downloaded style is still missing. A failure is
+/// shown only in a row that still offers the file that was tried.
 pub(crate) fn ended(app: &mut VectorcraftApp, id: u64, fonts: &[(Font, Result<(), String>)]) -> bool {
-    if app.similar_fonts.job != Some(id) {
-        return false;
-    }
-    app.similar_fonts.job = None;
+    let Some(Started { offer, .. }) = app.similar_fonts.job.take_if(|job| job.id == id) else { return false };
     let mut style_missing = false;
     let mut installed = false;
     for (font, result) in fonts {
@@ -370,7 +385,9 @@ pub(crate) fn ended(app: &mut VectorcraftApp, id: u64, fonts: &[(Font, Result<()
             }
             Err(e) => State::Failed(e.clone()),
         };
-        if let Some(row) = app.similar_fonts.row(font) {
+        if let Some(row) = app.similar_fonts.row(font)
+            && (state == State::Installed || row.offer.file == offer.file)
+        {
             row.state = state;
         }
     }
@@ -398,7 +415,7 @@ pub(super) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<(
 /// `retype.list`'s `similar`.
 pub(super) fn list(app: &VectorcraftApp) -> Value {
     let similar = &app.similar_fonts;
-    let progress = app.font_downloads.progress().filter(|p| similar.job == Some(p.id));
+    let progress = app.font_downloads.progress().filter(|p| similar.job() == Some(p.id));
     let row = |row: &Row| {
         let (state, error) = match &row.state {
             State::Offered => ("offered", None),
@@ -434,7 +451,7 @@ pub(super) fn shown(app: &VectorcraftApp) -> bool {
     !similar.rows.is_empty()
         || similar.error().is_some()
         || (similar.access(&app.font_downloads).is_some() && (similar.searching() || similar.searched))
-        || app.font_downloads.progress().is_some_and(|p| similar.job == Some(p.id))
+        || app.font_downloads.progress().is_some_and(|p| similar.job() == Some(p.id))
 }
 
 pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -444,7 +461,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let progress = app.font_downloads.progress();
     let similar = &app.similar_fonts;
     let access = similar.access(&app.font_downloads);
-    let own = progress.filter(|p| similar.job == Some(p.id));
+    let own = progress.filter(|p| similar.job() == Some(p.id));
     let status = if access.is_none() {
         None
     } else if similar.searching() {
