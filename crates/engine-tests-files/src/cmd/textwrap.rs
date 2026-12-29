@@ -2168,6 +2168,110 @@ mod tests {
         assert_eq!(wrap_of(&s, shape), Some(WRAP));
     }
 
+    /// Bars that stick out of both long sides of a rectangle add two corners to its outline where each
+    /// side crosses them. The united outline is over the limit for taken options and larger than the two
+    /// objects, so the result has no text wrap and the reply warns about it, also without any area type.
+    #[test]
+    fn a_result_past_the_outline_limit_has_no_text_wrap_and_a_warning() {
+        use craft_geom::{FillRule, PathData, Rect, shapes};
+        use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_outline_units};
+        use vectorcraft_doc::{Appearance, Node};
+
+        const BARS: usize = MAX_TAKEN_WRAP / 8 + 100;
+        for command in ["object.pathfinder.unite", "object.compoundShape.expand", "addon.cutting.bridges"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let sources = s
+                .edit("Add Shapes", |d, _| {
+                    // The rectangle has a hole to the left of the bars, which Stencil Bridges joins to the outside.
+                    let sheet = [Rect::new(-100.0, 0.0, 2.0 * BARS as f64 + 10.0, 100.0), Rect::new(-60.0, 40.0, -40.0, 60.0)];
+                    let bars = (0..BARS).map(|i| Rect::new(2.0 * i as f64, -10.0, 2.0 * i as f64 + 1.0, 110.0));
+                    let mut ids = [0; 2];
+                    for (id, rects) in ids.iter_mut().zip([sheet.to_vec(), bars.collect()]) {
+                        let path = PathData::new(rects.into_iter().flat_map(|r| shapes::rectangle(r).subpaths).collect());
+                        let mut n = Node::path(d.alloc_id(), path, Appearance::default_art());
+                        if let NodeKind::Path { rule, .. } = &mut n.kind {
+                            *rule = FillRule::EvenOdd;
+                        }
+                        n.extras_mut().wrap = Some(WRAP);
+                        *id = d.insert(d.default_layer(), usize::MAX, n)?.0;
+                    }
+                    Ok(ids)
+                })
+                .unwrap();
+            let mut selected = sources.to_vec();
+            if command == "object.compoundShape.expand" {
+                selected = vec![apply(&mut s, &sources, "object.compoundShape.make", &json!({"mode": "add"})).unwrap()];
+                assert_eq!(wrap_of(&s, selected[0]), Some(WRAP), "{command}: before");
+            }
+            run(&mut s, "select.set", json!({ "ids": selected }));
+            let steps = s.doc().unwrap().history.undo.len();
+
+            let reply = run(&mut s, command, json!({}));
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{command}: {reply}");
+            let made = reply["id"].as_u64().or_else(|| reply["ids"][0].as_u64()).unwrap();
+            assert_eq!(wrap_of(&s, made), None, "{command}");
+            assert!(wrap_outline_units(s.doc().unwrap().doc.node(NodeId(made)).unwrap()) > MAX_TAKEN_WRAP, "{command}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}: one undo step");
+
+            run(&mut s, "edit.undo", json!({}));
+            let undone: Vec<_> = selected.iter().map(|id| wrap_of(&s, *id)).collect();
+            assert_eq!(undone, vec![Some(WRAP); selected.len()], "{command}: undone");
+        }
+    }
+
+    /// One patch gives a clip group text wrap options, removes its clipping path and adds a small object
+    /// with options of its own. The group then counts the art it clipped, which is over the work limit, so
+    /// it loses the options and the small object keeps them.
+    #[test]
+    fn a_patch_that_wraps_a_clip_group_and_releases_it_drops_the_text_wrap_past_the_work_limit() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut s, t, _) = type_page();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let (group, mask) = s
+            .edit("Add Mask", |d, _| {
+                let mut mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+                mask.set_clipping_path(true);
+                let mask_id = mask.id.0;
+                let art = Node::path(d.alloc_id(), zigzag(COSTLY), Appearance::default_art());
+                let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
+                Ok((d.insert(Some(layer), usize::MAX, group)?.0, mask_id))
+            })
+            .unwrap();
+        crowd(&mut s, t);
+        let other = square(&mut s);
+        let mut small = run(&mut s, "document.node", json!({ "id": other }));
+        small["wrap"] = json!(OTHER);
+        // Sent without its children, the group keeps the ones it has.
+        let mut wrapped = run(&mut s, "document.node", json!({ "id": group }));
+        wrapped["wrap"] = json!(WRAP);
+        wrapped["kind"].as_object_mut().unwrap().remove("children");
+        let base = run(&mut s, "document.inspect", json!({}));
+        let steps = s.doc().unwrap().history.undo.len();
+
+        let patch = json!({
+            "uid": base["uid"], "revision": base["revision"], "identity": base["identity"],
+            "remove": [mask], "replace": [wrapped], "insert": [{"parent": layer.0, "node": small}],
+        });
+        let reply = run(&mut s, "document.patch", patch);
+        assert!(reply["previewWarning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{reply}");
+        assert_eq!(reply["warning"], reply["previewWarning"]);
+        let added = reply["ids"][0].as_u64().unwrap();
+        assert!(!s.doc().unwrap().doc.node(NodeId(group)).unwrap().clips());
+        assert_eq!([group, added].map(|id| wrap_of(&s, id)), [None, Some(OTHER)]);
+        assert!(too_large_to_wrap(&s, group));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+
+        run(&mut s, "edit.undo", json!({}));
+        let doc = &s.doc().unwrap().doc;
+        assert!(doc.node(NodeId(group)).unwrap().clips());
+        assert_eq!([mask, added].map(|id| doc.node(NodeId(id)).is_some()), [true, false]);
+    }
+
     /// An original shape of a Shaper Group that `object.transform` moves wholly outside the group, with
     /// `releaseOutside`, takes the group's text wrap options along when the document is just within the work
     /// limit. The shape in the group counted for the type below before it left.

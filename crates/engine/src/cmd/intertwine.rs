@@ -739,11 +739,8 @@ fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)]
         return Ok(());
     }
     let mut roots = roots.to_vec();
-    for released in freed_roots(&settled, released) {
-        if roots.iter().all(|(id, _)| *id != released.0) {
-            roots.push(released);
-        }
-    }
+    let mut seen: HashSet<NodeId> = roots.iter().map(|&(id, _)| id).collect();
+    roots.extend(freed_roots(&settled, released).into_iter().filter(|&(id, _)| seen.insert(id)));
     let mut order = plain_wrap_order(before, &settled, &roots)?;
     order.retain(|w| d.node(w.id).is_some());
     if order.is_empty() {
