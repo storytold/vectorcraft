@@ -7252,17 +7252,42 @@ mod tests {
     /// with a shadow alone takes the style, and so does a path with either.
     #[test]
     fn a_compound_path_with_an_effect_of_its_paths_keeps_its_drawn_look() {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        let red = || Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let st = ArtStyle { plain: true, simple: true, items: vec![StyleItem::Fill(red())], ..ArtStyle::default() };
+        let (gradients, patterns, names, v7_patterns) = (HashMap::new(), HashMap::new(), ShownNames::default(), HashSet::new());
+        let paints = StylePaints {
+            gradients: &gradients,
+            patterns: &patterns,
+            names: &names,
+            v7_patterns: &v7_patterns,
+            brushes: &[],
+            kept: &[],
+            taken: &[],
+            sections: &HashMap::new(),
+            art: &HashMap::new(),
+            arrowheads: &HashMap::new(),
+            copies: None,
+            space: Affine::IDENTITY,
+            turn: 0.0,
+        };
+        let look = Node::group(NodeId(4), vec![square(5, red())]);
+        // Whether `n` takes the style: with its drawn look, and where the file has none.
+        let takes = |n: &Node| {
+            let with_look = styled(n, &look, &st, &paints, &mut OutlineChecks::new());
+            [with_look, unmatched_appearance(n, &st, &paints)].map(|taken| taken.is_some())
+        };
         let compound = Node::new(NodeId(1), NodeKind::Compound { children: vec![square(2, Paint::None)], rule: Default::default() });
-        for (id, keeps) in [("distort.transform", true), ("stylize.dropShadow", false)] {
+        assert_eq!(takes(&compound), [true; 2]);
+        for (id, taken) in [("distort.transform", false), ("stylize.dropShadow", true)] {
             let params = vectorcraft_effects::default_params(id).unwrap();
             let effect = vectorcraft_doc::Effect { id: id.into(), params, visible: true };
             let found = [compound.clone(), Node::clone(&square(3, Paint::None))].map(|mut n| {
                 n.appearance.effects.push(effect.clone());
-                has_path_effects(&n)
+                takes(&n)
             });
-            assert_eq!(found, [keeps, false], "{id}");
+            assert_eq!(found, [[taken; 2], [true; 2]], "{id}");
         }
-        assert!(!has_path_effects(&compound));
     }
 
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.

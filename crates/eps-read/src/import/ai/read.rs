@@ -206,9 +206,9 @@ mod types;
 
 use art::{included_document, preview_png};
 pub(crate) use art::{join_and, linked_content_key};
-pub(crate) use containers::with_parts;
 #[cfg(test)]
 pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP};
+pub(crate) use containers::{PATH_EFFECTS_LEFT_OUT, with_parts};
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,

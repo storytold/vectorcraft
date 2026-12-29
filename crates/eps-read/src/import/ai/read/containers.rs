@@ -50,7 +50,7 @@ const NESTED_PATHS_RESHAPED_APART: &str =
     "some effects on compound paths in other compound paths reshape each path on its own instead of all of them together";
 
 /// The note for effects on some paths of a compound path that aren't applied ([`Reader::reshape_path`]).
-const PATH_EFFECTS_LEFT_OUT: &str =
+pub(crate) const PATH_EFFECTS_LEFT_OUT: &str =
     "some effects on single paths of compound paths were left out, because they make too many points or can't be applied in full";
 
 /// The note for a pattern or stroke that an effect on one path of a compound path changes too.
@@ -59,6 +59,10 @@ const PATH_PAINT_LEFT: &str =
 
 /// Most points that effects on single paths of compound paths take or make in one import ([`Reader::reshaped_points`]).
 pub(super) const MAX_RESHAPED_POINTS: usize = 1 << 22;
+
+/// Fewest of those points that an effect which can't be applied in full counts as: its result doesn't show how much work it
+/// took.
+const INCOMPLETE_EFFECT_POINTS: usize = MAX_RESHAPED_POINTS / 64;
 
 /// The transparency of an object that has none of its own.
 const NO_TRANSPARENCY: PartState = (1.0, BlendMode::Normal, false, false);
@@ -1709,8 +1713,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Apply the visible ones of `effects` that reshape paths to the geometry of path `n` → how its gradients follow each. The
-    /// points that each takes or makes count toward [`Reader::reshaped_points`]. The first one past their limit, or that can't
-    /// be applied in full, is left out with those after it, with a warning, and so are all later ones of the import.
+    /// points that each takes or makes count toward [`Reader::reshaped_points`], at least [`INCOMPLETE_EFFECT_POINTS`] for one
+    /// that can't be applied in full. That one, or the first one past the limit of points, is left out with those after it on
+    /// the path, with a warning. Past the limit all later ones of the import are left out too.
     fn reshape_path(&mut self, n: &mut Arc<Node>, effects: &[Effect]) -> Vec<vectorcraft_effects::Carry> {
         let NodeKind::Path { path, .. } = &n.kind else { return vec![] };
         if !vectorcraft_effects::has_geometry(effects) {
@@ -1728,10 +1733,13 @@ impl<'a> Reader<'a> {
             let Some(bounds) = shape.bounds() else { break };
             let before = shape.anchor_count();
             let apply = || vectorcraft_effects::apply_geometry_carrying(&step, &shape, bounds, &context);
-            let made = (before <= self.reshaped_points).then(|| vectorcraft_effects::try_whole_effects(apply).ok()).flatten();
-            let left = made.as_ref().and_then(|(made, _)| self.reshaped_points.checked_sub(made.anchor_count().max(before)));
+            let made = (before <= self.reshaped_points).then(|| vectorcraft_effects::noting_incomplete_effects(apply));
+            let left = made.as_ref().and_then(|((made, _), incomplete)| {
+                let least = if *incomplete { INCOMPLETE_EFFECT_POINTS.max(before) } else { before };
+                self.reshaped_points.checked_sub(made.anchor_count().max(least))
+            });
             self.reshaped_points = left.unwrap_or(0);
-            let Some((made, carry)) = made.filter(|_| left.is_some()) else {
+            let Some(((made, carry), false)) = made.filter(|_| left.is_some()) else {
                 self.warn(PATH_EFFECTS_LEFT_OUT);
                 break;
             };
@@ -6794,8 +6802,18 @@ mod tests {
         assert!(reader.warnings.is_empty(), "{:?}", reader.warnings);
 
         last.appearance.set_fill(Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY });
-        let _ = reader.end_compound(vec![plain, last], &GState::default(), false, false).unwrap();
+        let _ = reader.end_compound(vec![plain.clone(), last.clone()], &GState::default(), false, false).unwrap();
         assert_eq!(reader.warnings, [PATH_PAINT_LEFT]);
+
+        // A stroke that the effect would scale keeps its width, with the warning. One that only moves has none.
+        last.appearance.set_fill(Paint::None);
+        last.appearance.set_stroke(Paint::solid(vectorcraft_color::Color::BLACK));
+        for (scale, strokes, warnings) in [(50, true, &[PATH_PAINT_LEFT][..]), (50, false, &[][..]), (100, true, &[][..])] {
+            last.appearance.effects[0].params = serde_json::json!({"moveH": 50, "scaleH": scale, "strokes": strokes});
+            let mut reader = Reader::new(&[]);
+            let _ = reader.end_compound(vec![plain.clone(), last.clone()], &GState::default(), false, false).unwrap();
+            assert_eq!(reader.warnings.as_slice(), warnings, "{scale} {strokes}");
+        }
     }
 
     /// Effects on single paths stop where they would take or make more points than an import may. The paths then keep their
@@ -6821,6 +6839,24 @@ mod tests {
             let (outer, _) = reader.end_compound(vec![twice.clone(), direct.clone()], &GState::default(), false, false).unwrap();
             assert_eq!(effects_and_places(&outer.unwrap()), (0, vec![(0, place), (0, 0.0)]));
             assert_eq!(reader.warnings.len(), usize::from(warned), "{:?}", reader.warnings);
+        }
+    }
+
+    /// An effect that can't be applied in full, here one of a plug-in that isn't installed, is left out alone. It counts as
+    /// many points, so the effects of later paths stop once those run out.
+    #[test]
+    fn an_effect_on_a_single_path_that_cannot_be_applied_leaves_those_of_other_paths() {
+        let (inner, direct) = nested_compound_with_effect();
+        let mut missing = inner.clone();
+        missing.appearance.effects[0].id = "plugin.not-installed".into();
+        for (more, place) in [(4, 50.0), (3, 0.0)] {
+            let mut reader = Reader::new(&[]);
+            reader.reshaped_points = INCOMPLETE_EFFECT_POINTS + more;
+            for (first, place) in [(&missing, 0.0), (&inner, place)] {
+                let (outer, _) = reader.end_compound(vec![first.clone(), direct.clone()], &GState::default(), false, false).unwrap();
+                assert_eq!(effects_and_places(&outer.unwrap()), (0, vec![(0, place), (0, 0.0)]), "{more}");
+                assert_eq!(reader.warnings, [PATH_EFFECTS_LEFT_OUT], "{more}");
+            }
         }
     }
 
@@ -7115,6 +7151,27 @@ mod tests {
         let (kids, _) = reader.with_grouped_clips(vec![scaled], vec![]);
         assert!(matches!(kids.as_slice(), [n] if matches!(n.kind, NodeKind::Group { clip: true, .. })), "{kids:?}");
         assert_eq!(reader.warnings, [GROUP_NOT_CLIPPED]);
+    }
+
+    /// A clipping group of one path in a compound path, or a plain group that holds it, stays whole where a part of it wasn't
+    /// read. So does the group that stands for the type of a drawn look.
+    #[test]
+    fn a_group_in_a_compound_path_stays_whole_with_unread_parts_or_as_a_look_slot() {
+        let (_, mut path) = nested_compound_with_effect();
+        path.set_clipping_path(true);
+        let clip = Node::new(NodeId(920), NodeKind::Group { children: vec![Arc::new(path)], clip: true });
+        let plain = Node::group(NodeId(922), vec![Arc::new(clip.clone())]);
+        let mut slot = plain.clone();
+        slot.name = Some(super::super::document::LOOK_SLOT.into());
+        let cases = [(&clip, None, true), (&clip, Some(903), false), (&plain, None, true), (&plain, Some(922), false), (&slot, None, false)];
+        for (i, (group, unread, taken)) in cases.into_iter().enumerate() {
+            let mut reader = Reader::new(&[]);
+            if let Some(id) = unread {
+                reader.unread.push(NodeId(id), vec!["part".into()]);
+            }
+            let (kids, _) = reader.with_grouped_clips(vec![group.clone()], vec![]);
+            assert_eq!(kids.iter().map(is_path).collect::<Vec<_>>(), [taken], "case {i}");
+        }
     }
 
     /// The effects of a group count once for each member that gets them, so many of both stay within the limit of objects.

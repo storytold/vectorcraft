@@ -12190,7 +12190,7 @@ fn masks_lost_in_the_art_of_a_disabled_mask_are_not_noted() {
         });
         assert_eq!(unclipped, [true, false], "{art}");
     }
-    for note in [NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, read::TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD] {
+    for note in [NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, read::TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD, read::PATH_EFFECTS_LEFT_OUT] {
         assert!(crate::is_loss(note), "{note}");
         assert!(crate::is_loss(&format!("a placed EPS file: {note}")), "{note}, in an EPS file it places");
     }
