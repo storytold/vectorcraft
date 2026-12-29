@@ -378,11 +378,11 @@ mod tests {
         }
     }
 
-    /// A pull request's selection takes the crates that a changed crate reaches through dependencies of
-    /// any kind. A dev-dependency on the engine in a crate that vectorcraft-testkit-core uses would
-    /// bring `formats` back into it.
+    /// For engine source changes, selection follows reverse dependencies of any kind. A
+    /// dev-dependency on the engine in a crate that vectorcraft-testkit-core uses would select
+    /// `formats` again.
     #[test]
-    fn a_change_to_the_engine_does_not_reach_the_formats_group() {
+    fn a_change_to_engine_source_files_does_not_reach_the_formats_group() {
         let (meta, _) = real();
         let packages = meta["packages"].as_array().unwrap();
         let mut reached = BTreeSet::from(["vectorcraft-engine"]);

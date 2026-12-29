@@ -1,14 +1,15 @@
-//! `.vectorcraft` format: round trips, robustness against garbage, versioning, unknown fields. The
-//! round trips of documents that take the engine to build, a rich one and random ones, are in
-//! vectorcraft-engine-tests-files (`tests/native_*.rs`).
+//! Native format round trips and loader robustness for documents built directly. Round trips of
+//! documents built with engine commands are in vectorcraft-engine-tests-files.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use vectorcraft_doc::color::Color;
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, Symbol};
 use vectorcraft_format::{SaveOptions, base64_decode, base64_encode, load, load_file, pdf_content, preview, save, save_with, sniff};
 use vectorcraft_testkit::fixtures::{self, DocBuilder};
 use vectorcraft_testkit::invariants::{check_document, check_native_roundtrip_exact, doc_json, json_approx_eq};
@@ -192,7 +193,16 @@ fn unknown_fields_are_preserved() {
 
 #[test]
 fn load_repairs_next_id() {
-    let d = two_rects();
+    let mut b = DocBuilder::new(200.0, 100.0);
+    let outer = b.alloc();
+    let inner = b.alloc();
+    let path = b.rect_node(Rect::new(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+    b.add(Node::group(outer, vec![Arc::new(Node::group(inner, vec![Arc::new(path)]))]));
+    let art = b.rect_node(Rect::new(40.0, 20.0, 120.0, 80.0), Color::WHITE);
+    let symbol_id = art.id;
+    let mut d = b.build();
+    d.symbols.push(Symbol { name: "Stored rectangle".into(), art: Arc::new(art), dynamic: false });
+
     let mut v: Value = serde_json::from_slice(&save(&d, false)).unwrap();
     v["document"]["next_id"] = json!(1);
     let mut back = load(&serde_json::to_vec(&v).unwrap()).unwrap();
@@ -200,7 +210,8 @@ fn load_repairs_next_id() {
     let fresh = back.alloc_id();
     assert!(back.node(fresh).is_none(), "allocated id {fresh} collides");
     let max = fixtures::all_ids(&back).into_iter().map(|NodeId(i)| i).max().unwrap();
-    assert!(fresh.0 > max);
+    assert_eq!(back.symbols[0].art.id, symbol_id);
+    assert!(fresh.0 > max.max(symbol_id.0));
 }
 
 #[test]
