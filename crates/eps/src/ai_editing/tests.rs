@@ -26838,36 +26838,139 @@ fn hidden_members_stay_beside_the_pieces_of_a_pathfinder_effect() {
     }
 }
 
+/// A document whose layer has a Pathfinder Trim, and with `halftone` a Vector Halftone after it, over
+/// two shown squares, with the member that `hidden` makes, if any, at `at` among them. The halftone
+/// makes a group of dots of the layer.
+fn trimmed_layer(halftone: bool, at: usize, hidden: impl FnOnce(&mut Document) -> Option<Node>) -> Document {
+    use vectorcraft_effects::addons::halftone;
+    // The renderer makes the dots, as in the app, which registers the same function.
+    halftone::set_art(vectorcraft_render::addons::halftone::art);
+    let mut doc = Document::new(200.0, 100.0);
+    let mut members = vec![
+        Arc::new(square(&mut doc, Rect::new(10.0, 10.0, 65.0, 65.0), Color::BLACK)),
+        Arc::new(square(&mut doc, Rect::new(30.0, 20.0, 80.0, 70.0), Color::BLACK)),
+    ];
+    if let Some(hidden) = hidden(&mut doc) {
+        members.insert(at, Arc::new(hidden));
+    }
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    *layer.children_mut().unwrap() = members;
+    layer.appearance.effects.push(fx("pathfinder.trim", serde_json::json!({})));
+    layer.appearance.effects.extend(halftone.then(|| fx(halftone::HALFTONE, serde_json::json!({"frequency": 10.0}))));
+    doc
+}
+
+/// The layer `name` with `children`.
+fn layer_of(doc: &mut Document, name: &str, children: Vec<Node>) -> Node {
+    let mut layer = Node::layer(doc.alloc_id(), name, LayerColor::Preset(3));
+    *layer.children_mut().unwrap() = children.into_iter().map(Arc::new).collect();
+    layer
+}
+
+/// The hidden and locked sublayer `Hidden sublayer`, which holds the sublayer `Nested`, which holds the
+/// square `Hidden artwork`.
+fn hidden_sublayers(doc: &mut Document) -> Node {
+    let art = named(square(doc, Rect::new(110.0, 10.0, 150.0, 45.0), Color::rgb(1.0, 0.0, 0.0)), "Hidden artwork");
+    let nested = layer_of(doc, "Nested", vec![art]);
+    let mut hidden = layer_of(doc, "Hidden sublayer", vec![nested]);
+    (hidden.visible, hidden.locked) = (false, true);
+    hidden
+}
+
+/// The members of the baked art of [`trimmed_layer`] with [`hidden_sublayers`] at `at`, `members`, are
+/// `pieces` and these sublayers below or above them, one in the other with the square in its place,
+/// and are all layers or all groups (`layers`).
+fn check_hidden_sublayers(members: &[Arc<Node>], pieces: usize, at: usize, layers: bool) {
+    let what = format!("at {at}, layers {layers}");
+    assert_eq!(members.len(), pieces + 1, "{what}");
+    let hidden = &members[if at == 0 { 0 } else { pieces }];
+    let state = |n: &Node| (n.name.clone().unwrap_or_default(), n.is_layer(), matches!(n.kind, NodeKind::Group { .. }), n.visible, n.locked);
+    assert_eq!(state(hidden), ("Hidden sublayer".into(), layers, !layers, false, true), "{what}");
+    let [nested] = hidden.children().unwrap().as_slice() else { panic!("{what}: {hidden:?}") };
+    assert_eq!(state(nested), ("Nested".into(), layers, !layers, true, false), "{what}");
+    let [art] = nested.children().unwrap().as_slice() else { panic!("{what}: {nested:?}") };
+    assert_eq!(art.name.as_deref(), Some("Hidden artwork"), "{what}");
+    let b = art.geometric_bounds().unwrap();
+    let off = [b.x0 - 110.0, b.y0 - 10.0, b.x1 - 150.0, b.y1 - 45.0];
+    assert!(off.iter().all(|d| d.abs() < 0.01), "{what}: {b:?}");
+}
+
+/// The hidden sublayers of a layer that Vector Halftone makes a group of dots of, after a Pathfinder
+/// effect, are read back as hidden groups beside the dots, below or above them as they were.
 #[test]
 fn a_pathfinder_layer_baked_to_a_group_keeps_hidden_sublayers() {
-    use serde_json::json;
-    use vectorcraft_effects::addons::halftone::HALFTONE;
+    let members = |doc: &Document| {
+        let back = read_back(doc);
+        let [baked] = back.layers[0].children().unwrap().as_slice() else { panic!("{:?}", all_looks(&back)) };
+        assert!(matches!(baked.kind, NodeKind::Group { .. }), "{baked:?}");
+        baked.children().unwrap().clone()
+    };
+    let dots = members(&trimmed_layer(true, 0, |_| None)).len();
+    for at in [0, 1] {
+        let doc = trimmed_layer(true, at, |doc| Some(hidden_sublayers(doc)));
+        check_hidden_sublayers(&members(&doc), dots, at, false);
+    }
+}
 
-    let mut doc = Document::new(200.0, 100.0);
-    let visible = square(&mut doc, Rect::new(10.0, 10.0, 65.0, 65.0), Color::BLACK);
-    let other = square(&mut doc, Rect::new(30.0, 20.0, 80.0, 70.0), Color::BLACK);
-    let mut kept = square(&mut doc, Rect::new(110.0, 10.0, 150.0, 45.0), Color::rgb(1.0, 0.0, 0.0));
-    kept.name = Some("Hidden artwork".into());
-    let mut nested = Node::layer(doc.alloc_id(), "Nested", LayerColor::Preset(0));
-    nested.children_mut().unwrap().push(Arc::new(kept));
-    let mut hidden = Node::layer(doc.alloc_id(), "Hidden sublayer", LayerColor::Preset(0));
-    hidden.visible = false;
-    hidden.locked = true;
-    hidden.children_mut().unwrap().push(Arc::new(nested));
-    let layer = Arc::make_mut(&mut doc.layers[0]);
-    layer.children_mut().unwrap().extend([Arc::new(visible), Arc::new(hidden), Arc::new(other)]);
-    layer.appearance.effects.extend([fx("pathfinder.trim", json!({})), fx(HALFTONE, json!({"frequency": 10.0}))]);
+/// The hidden sublayers of a layer that stays a layer when its Pathfinder effect is applied are read
+/// back as hidden sublayers beside the pieces.
+#[test]
+fn a_pathfinder_layer_that_stays_a_layer_keeps_hidden_sublayers_as_layers() {
+    let members = |doc: &Document| read_back(doc).layers[0].children().unwrap().clone();
+    let pieces = members(&trimmed_layer(false, 0, |_| None)).len();
+    for at in [0, 1] {
+        let doc = trimmed_layer(false, at, |doc| Some(hidden_sublayers(doc)));
+        check_hidden_sublayers(&members(&doc), pieces, at, true);
+    }
+}
 
-    let back = read_back(&doc);
-    let mut groups = vec![];
-    let mut art = 0;
-    back.layers[0].walk(&mut |n| match n.name.as_deref() {
-        Some("Hidden sublayer" | "Nested") => groups.push((matches!(n.kind, NodeKind::Group { .. }), n.visible, n.locked)),
-        Some("Hidden artwork") => art += 1,
-        _ => {}
-    });
-    assert_eq!(groups, [(true, false, true), (true, true, false)]);
-    assert_eq!(art, 1);
+/// In a hidden sublayer that is read back as a group, a sublayer with Crop Marks is a group beside its
+/// marks, and a template sublayer stays one with its art, also when the hidden sublayer has a fill,
+/// which is baked without the template's art.
+#[test]
+fn a_hidden_sublayer_read_back_as_a_group_keeps_its_template_art() {
+    for filled in [false, true] {
+        let doc = trimmed_layer(true, 1, |doc| {
+            let art = named(square(doc, Rect::new(110.0, 10.0, 130.0, 30.0), Color::rgb(1.0, 0.0, 0.0)), "Marked artwork");
+            let mut marked = layer_of(doc, "Marked", vec![art]);
+            marked.appearance.effects.push(fx(vectorcraft_effects::CROP_MARKS, serde_json::json!({})));
+            let traced = named(square(doc, Rect::new(140.0, 50.0, 170.0, 80.0), Color::rgb(0.0, 0.0, 1.0)), "Traced artwork");
+            let mut notes = layer_of(doc, "Notes", vec![traced]);
+            if let NodeKind::Layer { template, .. } = &mut notes.kind {
+                *template = true;
+            }
+            let mut hidden = layer_of(doc, "Hidden sublayer", vec![marked, notes]);
+            hidden.visible = false;
+            if filled {
+                hidden.appearance.set_fill(solid(Color::rgb(0.0, 1.0, 0.0)));
+            }
+            Some(hidden)
+        });
+        let back = read_back(&doc);
+        let (mut hidden, mut marked, mut layers, mut traced) = (vec![], vec![], vec![], vec![]);
+        for n in back.layers[0].children().unwrap() {
+            n.walk(&mut |n| {
+                if n.name.as_deref() == Some("Hidden sublayer") {
+                    hidden.push((matches!(n.kind, NodeKind::Group { .. }), n.visible));
+                }
+                if n.name.as_deref() == Some("Marked") {
+                    // The sublayer, then its marks.
+                    let [object, marks] = n.children().unwrap().as_slice() else { panic!("filled {filled}: {n:?}") };
+                    let art = object.children().unwrap().iter().map(|c| c.name.clone().unwrap_or_default());
+                    marked.push((art.collect::<Vec<_>>(), marks.children().map_or(0, Vec::len) > 1));
+                }
+                if n.is_layer() {
+                    layers.push((n.name.clone().unwrap_or_default(), n.is_template()));
+                    let art = n.children().unwrap().iter();
+                    traced.extend(art.filter_map(|c| c.name.clone()));
+                }
+            });
+        }
+        assert_eq!(hidden, [(true, false)], "filled {filled}");
+        assert_eq!(marked, [(vec!["Marked artwork".to_string()], true)], "filled {filled}");
+        assert_eq!(layers, [("Notes".to_string(), true)], "filled {filled}");
+        assert_eq!(traced, ["Traced artwork"], "filled {filled}");
+    }
 }
 
 /// The group at the root of an opacity mask's art is written as its members, and the warnings are the
