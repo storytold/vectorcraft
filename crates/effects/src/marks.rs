@@ -569,10 +569,11 @@ pub fn remove_measured_groups(n: &mut Node) {
 /// draws; its outer effects start at `from` ([`outer_marks`]). The effects listed before the marks,
 /// those of the fills and strokes and those of the members count. Of the effects listed after them a
 /// Transform effect without copies does, as it moves the object, and so do those listed before such an
-/// effect, which places the object about what they draw. Type whose letters keep their shapes counts with
-/// its own box ([`type_box_bounds`]). `None` where no effect changes a shape, and for an
-/// object with a 3D effect: the marks then go around the object as it is stored. An evaluated result
-/// without bounds is `Some(None)`.
+/// effect, which places the object about what they draw. A Pathfinder effect combines the members before
+/// any Transform effect runs, so with such an effect after the marks it counts wherever it is listed. Type
+/// whose letters keep their shapes counts with its own box ([`type_box_bounds`]). `None` where no effect
+/// changes a shape, and for an object with a 3D effect: the marks then go around the object as it is
+/// stored. An evaluated result without bounds is `Some(None)`.
 fn drawn_bounds(d: &Document, n: &Node, (at, from): (usize, usize)) -> Option<Option<Rect>> {
     if crate::has_solid(n) || crate::has_revolve(n) {
         return None;
@@ -583,7 +584,10 @@ fn drawn_bounds(d: &Document, n: &Node, (at, from): (usize, usize)) -> Option<Op
     // The effects before `end` place the object. Without Transform Objects, an effect moves none.
     let moves = |e: &Effect| places(e) && !crate::reshape::makes_copies(e) && crate::distort::TransformOptions::of(&e.params).objects;
     let end = effects.iter().rposition(moves).map_or(at, |last| at.max(last + 1));
-    let counts = |i: usize, e: &Effect| (i < end || !(crate::is_geometry(&e.id) || crate::is_pathfinder(&e.id))) && (i < from || e.id != CROP_MARKS);
+    let counts = |i: usize, e: &Effect| {
+        let runs = if crate::is_pathfinder(&e.id) { i < end || at < end } else { i < end || !crate::is_geometry(&e.id) };
+        runs && (i < from || e.id != CROP_MARKS)
+    };
     if (at..end).any(|i| effects.get(i).is_some_and(crate::reshape::makes_copies)) {
         // Later transforms use the raster effects from the full list for their reference points.
         crate::raster::pin_list(&mut source.appearance.effects);
@@ -607,25 +611,44 @@ fn drawn_bounds(d: &Document, n: &Node, (at, from): (usize, usize)) -> Option<Op
     Some(art?.visual_bounds_with(&symbols))
 }
 
-/// Preview art with the clipping path reshaped before measuring its outline and paint, or the
-/// artwork of a type path whose own paint effects reshape it.
+/// Preview art of `n` with its clipping paths, and the type whose painted type path has effects that
+/// reshape it, as those effects draw them, at every depth of its groups and layers.
 fn drawn_marks_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
-    let reshaped_clip = || {
-        let at = n.clipping_path_index()?;
-        let clip = n.clipping_path().filter(|c| crate::clip::clip_takes_geometry(c, true))?;
-        let clip = crate::clip::with_clip_effects_applied(clip)?;
-        let mut art = n.clone();
-        *art.children_mut()?.get_mut(at)? = Arc::new(clip);
-        Some(art)
-    };
-    if let Some(art) = reshaped_clip() {
-        return Some(crate::preview::drawn_art(symbols, &art).unwrap_or(art));
+    match crate::group::with_clips_and_type_drawn(n, false, &|text, painted| reshaped_type_art(symbols, text, painted)) {
+        Some(art) => Some(crate::preview::drawn_art(symbols, &art).unwrap_or(art)),
+        None => crate::preview::drawn_art(symbols, n),
     }
-    crate::preview::drawn_art(symbols, n).or_else(|| crate::reshape::own_effects_art(Some(symbols.document()), &reshaped_type_path_source(n)?))
+}
+
+/// Type `n` as a group of its painted type path, as the effects of that path's fills and strokes draw it,
+/// and the outlines of its characters that paint, or of them all where a group around it paints them
+/// (`painted`). `None` where no effect reshapes the path, and for type with geometry effects of its own,
+/// whose art holds the path as they draw it.
+fn reshaped_type_art(symbols: &SymbolBoxes, n: &Node, painted: bool) -> Option<Node> {
+    if crate::preview::reshapes(n) {
+        return None;
+    }
+    let doc = symbols.document();
+    let path = crate::reshape::own_effects_art(Some(doc), &reshaped_type_path_source(n)?)?;
+    let mut text = n.clone();
+    if let NodeKind::Text(t) = &mut text.kind {
+        t.type_path_paint = None;
+    }
+    let mut pieces = vec![Arc::new(without_carried_marks(&path).into_owned())];
+    if let Some(mut letters) = crate::outline_text_with_graphics(doc, &text) {
+        if let Some(outlines) = letters.children_mut() {
+            outlines.retain(|c| painted || !crate::is_unpainted_path(c));
+        }
+        pieces.push(Arc::new(letters));
+    }
+    let mut art = Node::group(n.id, pieces);
+    art.visible = n.visible;
+    Some(art)
 }
 
 /// The original art and any copies made before the marks. Later effects place this art, with type
-/// boxes where only Transform effects reshape the type, about the bounds of the full art.
+/// boxes where only Transform effects reshape the type, about the bounds of the full art. Pathfinder
+/// effects combine the members before the copies are made, wherever they are listed.
 fn original_art(d: &Document, n: &Node, (at, from): (usize, usize), end: usize) -> Node {
     let symbols = d.symbol_boxes();
     let mut listed = n.appearance.effects.iter().take(end).enumerate();
@@ -634,6 +657,8 @@ fn original_art(d: &Document, n: &Node, (at, from): (usize, usize), end: usize) 
     let mut copying = None;
     for (i, e) in listed.by_ref() {
         if i >= at && crate::reshape::makes_copies(e) {
+            let combining = n.appearance.effects.iter().skip(i + 1).filter(|e| crate::is_pathfinder(&e.id));
+            source.appearance.effects.extend(combining.cloned());
             copying = Some(e);
             break;
         }
@@ -643,9 +668,8 @@ fn original_art(d: &Document, n: &Node, (at, from): (usize, usize), end: usize) 
     }
     let full = drawn_marks_art(&symbols, &source);
     let Some(copying) = copying else { return full.unwrap_or(source) };
-    let later: Vec<Effect> = listed.filter(|(_, e)| e.id != CROP_MARKS).map(|(_, e)| e.clone()).collect();
-    let boxes = if holds_type(&source) && later.iter().all(|e| !e.visible || places(e) || !(crate::is_geometry(&e.id) || crate::is_pathfinder(&e.id)))
-    {
+    let later: Vec<Effect> = listed.filter(|(_, e)| e.id != CROP_MARKS && !crate::is_pathfinder(&e.id)).map(|(_, e)| e.clone()).collect();
+    let boxes = if holds_type(&source) && later.iter().all(|e| !e.visible || places(e) || !crate::is_geometry(&e.id)) {
         box_type(Some(&symbols), &source).map(|boxes| without_carried_marks(&draw_type_boxes(Some(d), &boxes)).into_owned())
     } else {
         None
