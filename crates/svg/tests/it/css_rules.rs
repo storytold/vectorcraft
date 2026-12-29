@@ -670,8 +670,19 @@ fn effects_are_written_in_the_listed_order() {
     let r = rule(vec![shadow(), blur(), shadow(), blur()]);
     assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some(format!("blur(3px) {cast} blur(3px)").as_str())));
     assert!(r.unsupported.is_none(), "{r:?}");
-    let r = rule(vec![glow(), blur()]);
-    assert!(prop(&r, "box-shadow").is_some_and(|s| s.starts_with("inset ")) && r.unsupported.is_none(), "{r:?}");
+    // The glow starts at the path in the middle of the stroke, and an inset shadow inside the border.
+    for stroked in [true, false] {
+        let mut d = doc();
+        let mut n = rect(&mut d, (0.0, 0.0, 50.0, 50.0), 0.0);
+        n.appearance.effects = vec![glow(), blur()];
+        if !stroked {
+            n.appearance.stroke_mut().unwrap().paint = Paint::None;
+        }
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        assert!(prop(&r, "box-shadow").is_some_and(|s| s.starts_with("inset ")), "{r:?}");
+        assert_eq!((prop(&r, "border").is_some(), r.unsupported.is_some()), (stroked, stroked), "{r:?}");
+    }
     let r = rule(vec![blur(), glow()]);
     assert!(prop(&r, "box-shadow").is_none() && r.unsupported.is_some(), "{r:?}");
     let mut clear = glow();

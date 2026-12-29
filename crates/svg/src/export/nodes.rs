@@ -1504,7 +1504,7 @@ impl Writer<'_> {
             let mixes = item_mixes(it);
             let (filters, _) = self.open_filters(n, Some(it), &mut None, mixes);
             if clear_contour(it) {
-                self.close_filters(filters);
+                self.close_effects(filters);
                 continue;
             }
             let mut p = Props::new();
@@ -1552,7 +1552,7 @@ impl Writer<'_> {
                     if g.contour().is_some() =>
                 {
                     if g.has_only_transparent_stops() && !self.filter_context.check_clear_bounds() {
-                        self.close_filters(filters);
+                        self.close_effects(filters);
                         continue;
                     }
                     p.extend((s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3))));
@@ -1673,7 +1673,7 @@ impl Writer<'_> {
                 }
                 (AppearanceItem::Stroke(_), None) => {}
             }
-            self.close_filters(filters);
+            self.close_effects(filters);
         }
         self.depth -= 1;
         self.line("</g>");

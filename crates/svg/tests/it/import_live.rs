@@ -1276,6 +1276,8 @@ fn feather_uses_raw_alpha_over_a_shadow_or_outer_glow_in_the_art() {
                 shapes::rectangle(Rect::new(50.0, 30.0, 150.0, 90.0)),
                 Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0),
             );
+            // A stroke past the path has the Feather start at the path instead.
+            n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside;
             match where_ {
                 "fill" => n.appearance.fill_mut().unwrap().effects.push(halo.clone()),
                 "stroke" => n.appearance.stroke_mut().unwrap().effects.push(halo.clone()),
@@ -1872,7 +1874,8 @@ fn filters_follow_only_the_art_that_is_drawn() {
         ("a blurred pattern in a pattern", square(100, pattern("Soft outer"), 1.0), true, None),
         ("a blurred pattern that brush art leaves out", brushed(pattern("Soft"), 1.0), false, None),
         ("a translucent gradient that brush art leaves out", brushed(even_gradient(0.5), 1.0), false, None),
-        ("translucent brush art", brushed(even_gradient(1.0), 0.5), false, Some("255")),
+        // Its glow starts at the path of the stroke, so the opacity of the art doesn't count.
+        ("translucent brush art", brushed(even_gradient(1.0), 0.5), false, None),
         ("a blurred clipping path that paints nothing", clipped(Paint::None), false, None),
         ("a blurred clipping path with a fill", clipped(black()), true, None),
         ("a masked member", masked(None), false, Some("255")),
@@ -1943,7 +1946,8 @@ fn a_blur_that_draws_nothing_leaves_the_feather_and_the_glow_alone() {
         ("a blurred path without paint", on_path(Paint::None, blur()), false),
         ("a blurred fill", on_fill(black()), true),
         ("a blurred fill with a clear gradient", on_fill(even_gradient(0.0)), false),
-        ("blurred brush art of a stroke with a clear gradient", brushed(), true),
+        // It paints past its path, so the Feather starts at the outline of the group instead.
+        ("blurred brush art of a stroke with a clear gradient", brushed(), false),
         ("a filter that paints a clear path", on_path(even_gradient(0.0), filter(r#"<feFlood/><feGaussianBlur stdDeviation="4"/>"#)), true),
         ("a filter that only blurs a clear path", on_path(even_gradient(0.0), filter(r#"<feGaussianBlur stdDeviation="4 8"/>"#)), false),
         ("blurred art in a clipping path", clipped(area, 1.0), true),
@@ -2040,15 +2044,16 @@ fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
     let mut clear_stroke = square(0.5);
     let stroke = vectorcraft_doc::StrokeLayer::new(Paint::Gradient(Box::new(clear)), 2.0);
     clear_stroke.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+    // The gain of the glow, or `None` for one that starts at the path.
     for (what, n, gain) in [
-        ("a gradient drawn as an image", dithered, "255"),
-        ("a group", faint_group, "4"),
-        ("a fill and a stroke", stroked, "4"),
-        ("a stroke outside its path", outside, "4"),
-        ("a gradient", faded(0.5), "2"),
-        ("a gradient that fades out", faded(0.0), "255"),
-        ("a transparent gradient fill", clear_fill, "2"),
-        ("a transparent gradient stroke", clear_stroke, "2"),
+        ("a gradient drawn as an image", dithered, Some("255")),
+        ("a group", faint_group, Some("4")),
+        ("a fill and a stroke", stroked, None),
+        ("a stroke outside its path", outside, None),
+        ("a gradient", faded(0.5), Some("2")),
+        ("a gradient that fades out", faded(0.0), Some("255")),
+        ("a transparent gradient fill", clear_fill, Some("2")),
+        ("a transparent gradient stroke", clear_stroke, Some("2")),
     ] {
         for source in ["edge", "center"] {
             let glow = Effect {
@@ -2062,7 +2067,7 @@ fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
             n.appearance.effects = vec![glow.clone()];
             d.insert(Some(d.layers[0].id), 0, n).unwrap();
             let svg = export(&d, &ExportOptions::default());
-            assert_eq!(glow_gains(&svg), [gain], "{what}: {svg}");
+            assert_eq!(glow_gains(&svg), gain.into_iter().collect::<Vec<_>>(), "{what}: {svg}");
             let (canvas, exported) = (render_artboard(&d), resvg_render(&svg, 200, 120));
             for x in 60..140 {
                 let (c, e) = (canvas.over_white(x, 60), exported.over_white(x, 60));

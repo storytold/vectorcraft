@@ -1,8 +1,8 @@
 use super::convert::{MADE_UP_ID, href};
 use super::layers::{INKSCAPE, marked_layer};
 use super::{
-    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files, roxmltree,
-    server_transform, symbol_units, vector_effect,
+    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files, outlined,
+    roxmltree, server_transform, symbol_units, vector_effect,
 };
 use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
@@ -275,6 +275,8 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * so do `<circle>` and `<ellipse>` elements, recorded: usvg makes their arcs into a varying
 ///   number of curves, and they come back as the ellipse VectorCraft draws (not in a file whose
 ///   style sheet has an attribute selector);
+/// * the Inner Glows and Feathers our export wrote from the outline of their art get the filter that
+///   those of other art have ([`outlined`]);
 /// * linked files are read, and the data URLs of `<image>` and `<feImage>` elements are each
 ///   changed to a key that the resolver decodes once ([`files`]);
 /// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
@@ -341,6 +343,7 @@ pub(super) fn prepass<'s>(
     if markers.contains(crate::export::MIXES) {
         found.mixing = mixing(svg, xml, &mut edits);
     }
+    let _ = outlined::reopen(svg, xml, &mut edits, false);
     let room = room.saturating_sub(shown_links::mark(svg, xml, &mut edits, &mut found, room));
     if foreign_attrs {
         found.foreign = foreign_attributes(svg, xml, &mut edits, &mut found.warnings);

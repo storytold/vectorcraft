@@ -4,12 +4,26 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
 use super::nodes::{drawn_members, item_paints, node_appearances, paints_nothing, shapeless};
 use super::paint::{blurs, filters_paint_silhouette, has_halo, pixel_gradient, sd};
-use super::{AppearanceItem, Arc, CharStyle, GradientKind, Node, NodeKind, Paint, Writer, fmt_num};
+use super::{AppearanceItem, Arc, BlendMode, CharStyle, GradientKind, Node, NodeKind, Paint, Writer, blend_css, fmt_num};
 use vectorcraft_effects::RasterFx;
 
 /// The primitives of an Inner Glow whose color `flood` paints, blurred by `blur` points. `gain`
-/// multiplies the object's alpha into the silhouette that the glow follows ([`Writer::glow_gain`]).
-pub(super) fn inner_glow_filter(blur: f64, center: bool, flood: &str, gain: Option<&str>) -> String {
+/// multiplies the object's alpha into the silhouette that the glow follows ([`Writer::glow_gain`]). The
+/// glow blends with the object with `mode`, as on the canvas.
+pub(super) fn inner_glow_filter(blur: f64, center: bool, flood: &str, gain: Option<&str>, mode: BlendMode) -> String {
+    let paint = glow_paint(blur, center, flood, gain);
+    match mode {
+        BlendMode::Normal => format!("{paint}{GLOW_OVER_ART}"),
+        _ => format!("{paint}<feBlend in=\"paint\" in2=\"SourceGraphic\" mode=\"{}\"/>", blend_css(mode)),
+    }
+}
+
+/// The last primitive of an Inner Glow with the Normal blend mode, which puts what [`glow_paint`] made
+/// over the art.
+pub(crate) const GLOW_OVER_ART: &str = r#"<feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/></feMerge>"#;
+
+/// The primitives of [`inner_glow_filter`] that make the glow alone.
+pub(super) fn glow_paint(blur: f64, center: bool, flood: &str, gain: Option<&str>) -> String {
     let (silhouette, alpha) = match gain {
         Some(gain) => (
             format!(
@@ -28,9 +42,7 @@ pub(super) fn inner_glow_filter(blur: f64, center: bool, flood: &str, gain: Opti
             sd(blur)
         )
     };
-    format!(
-        "{silhouette}{source}{flood}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"{alpha}\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"paint\"/></feMerge>"
-    )
+    format!("{silhouette}{source}{flood}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"{alpha}\" operator=\"in\" result=\"paint\"/>")
 }
 
 /// `opacity` as the file has it.

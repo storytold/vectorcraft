@@ -1533,7 +1533,12 @@ impl Importer {
             std::mem::take(&mut self.mask_flags),
             std::mem::take(&mut self.knockouts),
         );
-        super::files::Groups { mixing: self.mixing, clip_paths: self.clip_paths, filters: self.filter_metadata } = self.files.groups(tree);
+        super::files::Groups {
+            mixing: self.mixing,
+            clip_paths: self.clip_paths,
+            filters: self.filter_metadata,
+            filter_sources: self.filter_sources,
+        } = self.files.groups(tree);
         let art = self.group_node(tree.root(), acc, true);
         (
             self.links,

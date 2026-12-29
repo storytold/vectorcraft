@@ -150,6 +150,8 @@ pub(in crate::import) struct Files {
     svg_text: AtomicU64,
     /// SVG images were left out for exceeding [`MAX_NESTED_SVG_READS`] or [`MAX_NESTED_SVG_TEXT`].
     too_much_svg_read: AtomicBool,
+    /// The SVG being read, or one that shows it, can scale its images unevenly ([`Files::note_stretching`]).
+    stretches: AtomicBool,
     /// Images are left out because the limits on reading linked files prevent reading or decoding them.
     too_much_linked: AtomicBool,
     /// The identity of each linked SVG file and the hrefs of its images left out for the linked-file
@@ -1410,6 +1412,12 @@ impl Files {
         }
     }
 
+    /// Notes whether `xml` can scale the SVG images in it unevenly ([`super::outlined::stretches_images`]).
+    /// An SVG that holds images is noted before they are read. Returns whether an SVG around `xml` can.
+    pub(in crate::import) fn note_stretching(&self, xml: &roxmltree::Document) -> bool {
+        self.stretches.fetch_or(super::outlined::stretches_images(xml), Ordering::Relaxed)
+    }
+
     /// What usvg makes of the SVG holding the images ([`budget::check`], [`circles::measure`]): its
     /// images make at most what is left of [`budget::Cost::limits()`]. `images` is what usvg does
     /// with them, by the `href`s it asks for them by.
@@ -1859,8 +1867,8 @@ impl Files {
             self.svg_text.store(total, Ordering::Relaxed);
             return leave_out(self.flag(past, &self.too_much_svg_read), true);
         };
-        let groups = Groups { mixing, clip_paths: clip_path_ids(&xml), filters: Arc::new(super::fx::filter_metadata(&xml, text)) };
         self.take_data_urls(&xml, &HashMap::new(), &mut edits);
+        let kept = super::outlined::reopen(text, &xml, &mut edits, self.stretches.load(Ordering::Relaxed));
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let (keyed, repeated) = edits.apply_counting(text);
         // What the edits add counts as text read, as above. What usvg makes of it is measured below.
@@ -1886,6 +1894,12 @@ impl Files {
             None => cost,
         };
         let read = edited.as_ref().unwrap_or(&xml);
+        let groups = Groups {
+            mixing,
+            clip_paths: clip_path_ids(&xml),
+            filters: Arc::new(super::fx::filter_metadata(read, text)),
+            filter_sources: super::fx::outlined_sources(read, &kept),
+        };
         let reuse = circles::measure(read);
         // As in the SVG holding it (`import`): found in the text usvg gets, whose rules decide what is drawn.
         let mut circles_opened = Edits::default();
@@ -1953,7 +1967,10 @@ impl Files {
             ..usvg::Options::default()
         };
         let around = self.set_images(inside);
+        let stretched = self.note_stretching(&xml);
         let tree = usvg::Tree::from_str(&opened, &nested);
+        // How this image stretches those in it says nothing about the images after it.
+        self.stretches.store(stretched, Ordering::Relaxed);
         self.set_images(around);
         if within && let Ok(mut w) = self.within.lock() {
             w.pop();
@@ -2010,6 +2027,8 @@ pub(in crate::import) struct Groups {
     pub(in crate::import) clip_paths: HashSet<String>,
     /// What export recorded on its filters.
     pub(in crate::import) filters: Arc<super::fx::RecordedFilters>,
+    /// The filters needed by outlined effects that stay as SVG artwork.
+    pub(in crate::import) filter_sources: HashMap<String, super::fx::Source>,
 }
 
 /// Where the children of the root of `tree` are.

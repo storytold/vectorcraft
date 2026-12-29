@@ -1098,7 +1098,8 @@ impl Rules<'_> {
     /// blurs the shadows listed before it too. A shadow or outer glow listed after a blur is a
     /// `drop-shadow()` in the filter, cast from the blurred art. The glow is fainter there than on the
     /// canvas, where it falls from the blurred art's whole shape. A drop shadow with Darkness or an
-    /// Inner Glow with positive opacity listed after a shadow, glow or blur marks the art unsupported.
+    /// Inner Glow with positive opacity listed after a shadow, glow or blur marks the art unsupported, and
+    /// so does an Inner Glow on a shape with a stroke, where the inset shadow starts inside the border.
     fn effects(&mut self, n: &Node, text: bool, art: &mut Art) {
         let fx = &n.appearance.effects;
         if fx.iter().any(|e| e.visible && !vectorcraft_effects::is_raster(&e.id)) {
@@ -1125,6 +1126,10 @@ impl Rules<'_> {
                     ("0 0".into(), blur, self.solid(&color, opacity))
                 }
                 RasterFx::InnerGlow { opacity, blur, color, center: false, .. } if !text && !follows_paint => {
+                    // An inset shadow starts inside the border, and the glow at the path of the stroke.
+                    if opacity > 0.0 && art.props.iter().any(|(name, _)| *name == "border") {
+                        art.unsupported("an inner glow on a shape with a stroke");
+                    }
                     shadows.push(format!("inset 0 0 {} {}", self.len(blur), self.solid(&color, opacity)));
                     continue;
                 }
