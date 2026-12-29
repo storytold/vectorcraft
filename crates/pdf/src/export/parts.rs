@@ -86,10 +86,15 @@ impl Parts {
 
 impl Exporter<'_> {
     /// The group that `n` needs at full opacity. `masked`: an opacity mask is opened for it, which makes
-    /// it a group that does not isolate. `knockout`: its members knock each other out.
+    /// it a group that does not isolate. `knockout`: its members knock each other out. A PDF 1.3 file has
+    /// no transparency groups: a group or layer that isolates blending is written without one where
+    /// nothing in it blends with or overprints what is below it.
     #[inline(never)]
     pub(super) fn object_group(&self, n: &Node, masked: bool, knockout: bool) -> Whole {
         if draws_members(n) {
+            if self.pdf13 && n.isolate && n.blend == BlendMode::Normal && !self.mixes_below(&Node { isolate: false, ..n.clone() }) {
+                return Whole::No;
+            }
             return if n.isolate || n.blend != BlendMode::Normal || knockout { Whole::Isolated } else { Whole::No };
         }
         if self.isolates_paints(n) {
