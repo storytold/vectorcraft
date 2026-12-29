@@ -216,7 +216,7 @@ fn reach_round_type(n: &Node, outer: f64, symbols: &SymbolBoxes) -> Option<f64> 
         NodeKind::Repeat(r) => farthest(r.repeated(), 0.0),
         // The strokes of the steps can reach past those of the keys, round what the keys hold.
         NodeKind::Blend { children, .. } => farthest(children, 0.0).map(|reach| {
-            let paint = |n: &Arc<Node>, group: f64| reach_round_type(n, group, symbols).unwrap_or(0.0);
+            let paint = |n: &Arc<Node>| reach_round_type(n, 0.0, symbols).unwrap_or(0.0);
             reach.max(crate::blend::steps_outset(children, reach, &paint))
         }),
         _ => n.children().and_then(|children| farthest(children, 0.0)),
@@ -6180,10 +6180,10 @@ mod tests {
         t.runs = vec![TextRun::inline(InlineArt { bounds: d.symbol_art_bounds("Square"), ..InlineArt::new("Square") }, style)];
         let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
         let boxes = d.symbol_boxes();
-        let outset = crate::live::max_outset(std::slice::from_ref(&text), Some(&boxes), 0.0);
+        let outset = crate::live::max_outset(std::slice::from_ref(&text), Some(&boxes));
         assert!((outset - 24.0).abs() < 1e-6, "{outset}");
         // The copies of a grid lie as their source does, and those of a Radial Repeat at every angle.
-        let repeat = |spec| crate::live::max_outset(&[Arc::new(Node::new(crate::NodeId(90), NodeKind::Repeat(spec)))], Some(&boxes), 0.0);
+        let repeat = |spec| crate::live::max_outset(&[Arc::new(Node::new(crate::NodeId(90), NodeKind::Repeat(spec)))], Some(&boxes));
         let grid = repeat(crate::pattern::RepeatSpec::grid(vec![text.clone()], 5.0, 5.0));
         assert!((grid - 24.0).abs() < 1e-6, "{grid}");
         let radial = repeat(crate::pattern::RepeatSpec::radial(vec![text.clone()], 8, Some(100.0)));
@@ -6947,7 +6947,7 @@ mod tests {
         n.extras_mut().symbol_overrides =
             vec![crate::SymbolOverride { path: vec![1, 0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
         let boxes = d.symbol_boxes();
-        let outset = |n: Node| crate::live::max_outset(&[Arc::new(n)], Some(&boxes), 0.0);
+        let outset = |n: Node| crate::live::max_outset(&[Arc::new(n)], Some(&boxes));
         assert_eq!(outset(plain), 0.0);
         assert!(outset(n) >= 0.5, "half the 1 pt stroke");
     }
@@ -7036,7 +7036,7 @@ mod tests {
                 for boxes in [d.symbol_boxes(), d.symbol_boxes().quick(), spent] {
                     let b = n.visual_bounds_with(&boxes).unwrap();
                     assert!(holds(b, expected), "{name}: {b:?} holds {expected:?}");
-                    let outset = crate::live::max_outset(&[Arc::new(n.clone())], Some(&boxes), 0.0);
+                    let outset = crate::live::max_outset(&[Arc::new(n.clone())], Some(&boxes));
                     assert!(holds(geometry.inflate(outset, outset), expected), "{name}: {outset} pt holds {expected:?}");
                 }
             }
@@ -7071,7 +7071,7 @@ mod tests {
             for boxes in [d.symbol_boxes(), d.symbol_boxes().quick(), spent] {
                 let b = n.visual_bounds_with(&boxes).unwrap();
                 assert!(holds(b, expected), "{xf:?}: {b:?} holds {expected:?}");
-                let outset = crate::live::max_outset(&[Arc::new(n.clone())], Some(&boxes), 0.0);
+                let outset = crate::live::max_outset(&[Arc::new(n.clone())], Some(&boxes));
                 assert!(holds(geometry.inflate(outset, outset), expected), "{xf:?}: {outset} pt holds {expected:?}");
             }
         }
@@ -7123,7 +7123,7 @@ mod tests {
             }
             if xf == Affine::IDENTITY {
                 let geometry = drawn.geometric_bounds().unwrap();
-                let outset = crate::live::max_outset(&[Arc::new(n)], Some(&d.symbol_boxes()), 0.0);
+                let outset = crate::live::max_outset(&[Arc::new(n)], Some(&d.symbol_boxes()));
                 assert!(holds(geometry.inflate(outset, outset), expected), "{outset} pt holds {expected:?}");
             }
         }
@@ -7241,7 +7241,7 @@ mod tests {
                 let b = n.visual_bounds_with(&boxes).unwrap();
                 assert!(if exact { near(b, stroked) } else { holds(b, stroked) }, "{b:?}");
             }
-            let outset = |n: &Node| crate::live::max_outset(&[Arc::new(n.clone())], Some(&boxes), 0.0);
+            let outset = |n: &Node| crate::live::max_outset(&[Arc::new(n.clone())], Some(&boxes));
             assert_eq!(outset(&plain), 0.0);
             assert!(outset(&n) >= 20.0 && outset(&holder) >= 20.0, "half the 40 pt stroke");
         }
