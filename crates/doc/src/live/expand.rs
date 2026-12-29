@@ -1663,6 +1663,7 @@ pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
     let mut patch = None;
     let mut sources = None;
     let mut corner_inks = None;
+    let mut has_linked_ink = false;
     pieces
         .into_iter()
         .map(|q| {
@@ -1670,15 +1671,12 @@ pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
             if patch != Some(q.patch) {
                 let (r, c) = q.patch;
                 let corners = [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)];
-                sources = crate::symbol_overrides::source_inks(|| {
-                    corners
-                        .into_iter()
-                        .map(|i| {
-                            let p = &m.points[i];
-                            (p.color, p.swatch.clone().filter(|_| p.tint > 0.0))
-                        })
-                        .collect()
-                });
+                sources = crate::symbol_overrides::source_inks(|| corners.into_iter().flat_map(|i| m.points[i].inks()).collect());
+                has_linked_ink = sources.is_some()
+                    && corners.into_iter().any(|i| {
+                        let point = &m.points[i];
+                        point.swatch.is_some() && point.tint > 0.0
+                    });
                 corner_inks = crate::appearance::kept_corners(|| {
                     corners.map(|i| {
                         let p = &m.points[i];
@@ -1687,10 +1685,7 @@ pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
                 });
                 patch = Some(q.patch);
             }
-            let lost = sources
-                .as_ref()
-                .filter(|s| matches!(q.paint, Paint::Solid { swatch: None, .. }) && s.iter().any(|(_, name)| name.is_some()))
-                .cloned();
+            let lost = sources.as_ref().filter(|_| has_linked_ink && matches!(q.paint, Paint::Solid { swatch: None, .. })).cloned();
             let mesh_inks = corner_inks.as_ref().and_then(|corners| crate::MeshInks::new(&q.paint, corners, q.uv)).map(Arc::new);
             let mut ap = Appearance::default();
             let mut fl = FillLayer::new(q.paint);

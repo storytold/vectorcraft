@@ -160,14 +160,14 @@ fn separations_warn_about_a_mesh_that_a_3d_effect_recolors() {
     }
 }
 
-/// An instance's fill stains the fills, strokes and type of its symbol and leaves a mesh as it is, so
-/// the pieces that an effect cuts the mesh into print their inks, without a warning.
+/// An instance's fill stains the meshes of its symbol as it stains solid fills, so the pieces that an
+/// effect cuts a mesh into print the stained color and not the spot ink of the mesh, without a warning.
 #[test]
-fn a_cut_mesh_in_a_stained_instance_keeps_its_inks_on_the_plates() {
+fn a_cut_mesh_in_a_stained_instance_prints_the_stained_color() {
     let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations", "overprintBlack": true}})).unwrap();
     let plain = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(offset()));
-    let want = grays(&plate_document(&plain, &set, "Gold"));
-    assert!(want[0] < 80, "{want:?}");
+    let unstained = grays(&plate_document(&plain, &set, "Gold"));
+    assert!(unstained[0] < 80, "{unstained:?}");
     for opacity in [0.5, 1.0] {
         let mut d = plain.clone();
         let art = d.remove(NodeId(900)).unwrap();
@@ -178,7 +178,11 @@ fn a_cut_mesh_in_a_stained_instance_keeps_its_inks_on_the_plates() {
         instance.appearance.items.push(AppearanceItem::Fill(stain));
         d.insert(d.default_layer(), 0, instance).unwrap();
         let got = grays(&plate_document(&d, &set, "Gold"));
-        assert!(near(got, want), "a stain at {opacity}: {got:?}, not {want:?}");
+        assert!(near(got, [255; 3]), "a stain at {opacity}: {got:?}");
+        if opacity == 1.0 {
+            let black = grays(&plate_document(&d, &set, "Black"));
+            assert!(black.into_iter().max() < Some(128), "{black:?}");
+        }
         assert_eq!(ink_warnings(&d, &set), 0, "a stain at {opacity}");
     }
 }
