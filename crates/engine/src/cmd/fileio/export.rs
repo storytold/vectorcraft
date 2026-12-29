@@ -1169,7 +1169,7 @@ fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Re
 /// Keep artwork that reaches any requested export region.
 fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut vectorcraft_render::Renderer, crop: ArtboardCrop) -> Document {
     fn reaches(
-        n: &Node,
+        n: &Arc<Node>,
         symbols: &SymbolBoxes,
         regions: &[craft_geom::Rect],
         renderer: &mut vectorcraft_render::Renderer,
