@@ -32,6 +32,7 @@ use craft_svg::tree::usvg::roxmltree;
 use super::css::{self, Styles, XNode, parse_decls, strip_comments, strip_comments_in_declarations};
 use super::variables::content;
 use super::{Edits, SVG_NS, budget, href};
+use crate::chunks;
 
 /// The properties that hold a color.
 const COLORS: [&str; 6] = ["fill", "stroke", "color", "stop-color", "flood-color", "lighting-color"];
@@ -709,10 +710,10 @@ impl Pass<'_> {
         *self.sizes_clash.get_or_init(|| {
             let (by_rule, unsupported) = self.cascade(n).of_rules(Sizes::of);
             let anywhere = unsupported.into_iter().flatten().reduce(Sizes::and);
-            let mut tests = 0;
+            let (mut tests, most) = (0, chunks::most(budget::MAX_SELECTOR_TESTS));
             n.document().descendants().filter(is_colored).any(|n| {
                 let has_size = |i: usize| by_rule.get(i).is_some_and(Option::is_some);
-                let Some(rules) = self.cascade(n).matching(n, has_size, &mut tests, budget::MAX_SELECTOR_TESTS) else { return true };
+                let Some(rules) = self.cascade(n).matching(n, has_size, &mut tests, most) else { return true };
                 let ruled = rules.into_iter().filter_map(|i| by_rule.get(i)?.clone()).chain(anywhere.clone()).reduce(Sizes::and);
                 let own = || css::style(n).and_then(|css| self.own_sizes(css));
                 ruled.is_some_and(|ruled| ruled.clash() || own().is_some_and(|own| ruled.and(own).clash()))
@@ -741,12 +742,13 @@ impl Pass<'_> {
         let others = usvg_sizes(styles, &unsupported);
         let has_size = |i: usize| by_rule.get(i).is_some_and(Option::is_some);
         let (mut tests, mut sizes) = (0, HashMap::new());
+        let most = chunks::most(budget::MAX_SELECTOR_TESTS);
         for n in xml.descendants().filter(is_colored) {
-            let rules = styles.matching(n, has_size, &mut tests, budget::MAX_SELECTOR_TESTS)?;
+            let rules = styles.matching(n, has_size, &mut tests, most)?;
             let mut found: Vec<(css::Place, &Sizes)> =
                 rules.into_iter().filter_map(|i| Some((styles.place(i)?, by_rule.get(i)?.as_ref()?))).collect();
             for (selector, place, sizes) in &others {
-                if budget::selector_matches(selector, n, &mut tests, budget::MAX_SELECTOR_TESTS)? {
+                if budget::selector_matches(selector, n, &mut tests, most)? {
                     found.push((*place, *sizes));
                 }
             }
@@ -1136,8 +1138,13 @@ impl Unread {
     /// The warning that names the colors; `None` when there are none.
     pub(super) fn warning(&self) -> Option<String> {
         let named = self.0.get(..NAMED).unwrap_or(&self.0).join(", ");
-        let more = if self.is_full() { " and others" } else { "" };
-        (!named.is_empty()).then(|| format!("colors that can't be read were left out: {named}{more}"))
+        if named.is_empty() {
+            None
+        } else if self.is_full() {
+            Some(format!("colors that can't be read were left out: {named} and others"))
+        } else {
+            Some(format!("colors that can't be read were left out: {named}"))
+        }
     }
 }
 

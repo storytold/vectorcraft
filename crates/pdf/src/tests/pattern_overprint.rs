@@ -219,6 +219,11 @@ fn objects_that_overlap_in_an_overprinting_tile_cover_each_other() {
     inked.appearance.fill_mut().unwrap().overprint = true;
     let mut glass = square(0.0, 5.0, CYAN);
     glass.appearance.fill_mut().unwrap().opacity = 0.5;
+    let held = |below: Node, above: Node| {
+        let mut group = Node::group(NodeId(0), vec![Arc::new(below), Arc::new(above)]);
+        group.knockout = vectorcraft_doc::Knockout::Off;
+        group
+    };
     let cases = [
         ("apart", vec![square(0.0, 5.0, CYAN), square(5.0, 10.0, MAGENTA)], false),
         ("a solid translucent fill", vec![glass], false),
@@ -226,6 +231,8 @@ fn objects_that_overlap_in_an_overprinting_tile_cover_each_other() {
         ("covered", vec![square(0.0, 10.0, CYAN), square(0.0, 5.0, MAGENTA)], true),
         ("a narrow overlap", vec![square(0.0, 5.0005, CYAN), square(5.0, 10.0, MAGENTA)], true),
         ("overprinting on its own", vec![square(0.0, 10.0, CYAN), inked], false),
+        ("apart in a group with Knockout Group Off", vec![held(square(0.0, 5.0, CYAN), square(5.0, 10.0, MAGENTA))], false),
+        ("covered in a group with Knockout Group Off", vec![held(square(0.0, 10.0, CYAN), square(0.0, 5.0, MAGENTA))], true),
     ];
     for (case, art, grouped) in cases {
         let r = export_with_report(&overprinting(art), &options()).unwrap();

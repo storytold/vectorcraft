@@ -28,7 +28,7 @@
 //! the exporters ([`Document::place_symbol_art`]).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
@@ -560,8 +560,9 @@ impl NineSliceMap {
     ///   cells cover its frame, so it is drawn in them as above. The same goes for what a group used
     ///   as a clipping path holds.
     /// - An object otherwise drawn in each cell that draws symbol art ([`draws_symbol_art_with`]: a
-    ///   symbol instance, type with an inline graphic, a placed document, a brushed stroke, or a
-    ///   pattern whose tile draws any of these, in it or in its opacity masks) is placed by the map
+    ///   symbol instance, type with an inline graphic, a placed document, a brushed stroke, a 3D
+    ///   effect that draws a symbol on a face the viewer sees, or a pattern whose tile draws any of
+    ///   these, in it or in its opacity masks) is placed by the map
     ///   of the cell its center is in, and is not copied into each cell. So is art nested more than
     ///   64 levels deep that draws symbol art; other such art is clipped to the cells as above. A
     ///   path with solid or no paint is cut at the guides whatever its strokes' brushes, and stays
@@ -939,6 +940,33 @@ pub(crate) fn type_path_draws_symbols(n: &Node, mut tile: impl FnMut(&str) -> bo
     t.type_path_appearance().is_some_and(|a| a.items.iter().any(draws))
 }
 
+/// Does a 3D effect of an object, or of its fills, strokes or type path, draw the art of a symbol of the
+/// document on a face the viewer sees? Effects are evaluated above this crate, so the engine registers
+/// one with [`set_draws_mapped_symbols`].
+pub type DrawsMappedSymbols = fn(&Document, &Node) -> bool;
+
+static DRAWS_MAPPED_SYMBOLS: OnceLock<DrawsMappedSymbols> = OnceLock::new();
+
+/// Register how 9-slice guides tell whether an object's 3D effects draw symbol art (the first
+/// registration stays).
+pub fn set_draws_mapped_symbols(f: DrawsMappedSymbols) {
+    // Already set: the same engine, registered by another session.
+    let _ = DRAWS_MAPPED_SYMBOLS.set(f);
+}
+
+/// Whether the 3D effects of `n` draw symbol art ([`DrawsMappedSymbols`]). `false` for an object
+/// without effects, and when nothing is registered.
+pub(crate) fn draws_mapped_symbols(doc: &Document, n: &Node) -> bool {
+    has_visible_effects(n) && DRAWS_MAPPED_SYMBOLS.get().is_some_and(|draws| draws(doc, n))
+}
+
+/// Whether an object, its paint layers, or its type path has any visible effect.
+pub(crate) fn has_visible_effects(n: &Node) -> bool {
+    let has_effects = |a: &Appearance| a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.visible);
+    let on_path = || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(has_effects));
+    has_effects(&n.appearance) || on_path()
+}
+
 /// Whether opacity mask `mask` draws its art. An enabled mask draws its root whatever the stored
 /// visibility of the root.
 pub(crate) fn mask_draws(mask: &crate::OpacityMask) -> bool {
@@ -950,9 +978,10 @@ pub(crate) fn mask_draws(mask: &crate::OpacityMask) -> bool {
 /// inline graphic, a placed document (whose art may hold instances), an object with a visible
 /// brushed stroke (whose brush art may hold instances), or is painted (by a visible fill or stroke,
 /// characters or a type path) with a pattern that `tile` says draws symbol art
-/// ([`SymbolBoxes::draws_symbol_art`]).
-pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool) -> bool {
-    // Only type-path paint uses the inherited visibility in this scan.
+/// ([`SymbolBoxes::draws_symbol_art`]), or has a 3D effect that `mapped` says draws a symbol
+/// ([`draws_mapped_symbols`]).
+pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool, mapped: impl Fn(&Node) -> bool) -> bool {
+    // Only type-path paint and 3D effects use the inherited visibility in this scan.
     let mut stack = vec![(n, !n.draws_nothing())];
     while let Some((n, draws_here)) = stack.pop() {
         let draws = match &n.kind {
@@ -961,7 +990,7 @@ pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool
             _ => false,
         };
         let brushed = n.appearance.items.iter().any(|i| matches!(i, crate::AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()));
-        if draws || brushed || (draws_here && type_path_draws_symbols(n, &mut tile)) {
+        if draws || brushed || (draws_here && (type_path_draws_symbols(n, &mut tile) || mapped(n))) {
             return true;
         }
         let runs = match &n.kind {
