@@ -6921,6 +6921,17 @@ pub fn framed_type_group(doc: Option<&Document>, n: &Node, frames: MarkedFrames)
 /// ([`crate::marks::with_frame_marks`]): it follows the Transform effects on the art, and is no part of
 /// its shapes or bounds.
 pub fn framed_group_art(doc: Option<&Document>, mut group: Node, frames: MarkedFrames) -> Node {
+    carry_frame_marks(&mut group, frames);
+    if let Some(art) = crate::evaluate_container(doc, &group) {
+        return art;
+    }
+    outline_nested_text(doc, &mut group, false);
+    group
+}
+
+/// For [`MarkedFrames::Carried`], gives the characters in `group` the marks of its frame, which is then no
+/// object of its own.
+fn carry_frame_marks(group: &mut Node, frames: MarkedFrames) {
     if frames == MarkedFrames::Carried
         && let Some(pieces) = group.children_mut()
         && let [frame, text] = pieces.as_slice()
@@ -6928,11 +6939,18 @@ pub fn framed_group_art(doc: Option<&Document>, mut group: Node, frames: MarkedF
         let carried = crate::marks::with_frame_marks(Node::clone(text), Arc::clone(frame));
         *pieces = vec![Arc::new(carried)];
     }
-    if let Some(art) = crate::evaluate_container(doc, &group) {
-        return art;
+}
+
+/// How many objects the Transform effects of `group` add when [`framed_group_art`] makes its art, before
+/// the limits on copies, found without making them.
+pub fn framed_group_copies(group: &Node, frames: MarkedFrames) -> usize {
+    if own_transform_copies(group) <= 1 {
+        return 0;
     }
-    outline_nested_text(doc, &mut group, false);
-    group
+    let mut art = group.clone();
+    carry_frame_marks(&mut art, frames);
+    let own = art.count_with_masks() as u64;
+    usize::try_from(copied_art_nodes(group, &art, own).saturating_sub(own)).unwrap_or(usize::MAX)
 }
 
 /// The frame and the characters of [`marked_frame_art`] in their group, before the effects of the
@@ -16654,6 +16672,32 @@ mod row_effect_transfer_tests {
             unmark_empty_type_clip(&mut clip, frames);
             let path = clip.clipping_path().expect("the group still clips");
             assert_eq!(holds_marked_type(path), marked, "type {label:?}, in a filled group: {}", frames == MarkedFrames::Carried);
+        }
+    }
+
+    /// The copies that a Transform effect makes of type with a marked frame are counted before they are made:
+    /// at least those made, and none without copies.
+    #[test]
+    fn the_copies_of_marked_type_are_counted_before_they_are_made() {
+        let square = |id| {
+            let path = shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 50.0));
+            let black = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+            Arc::new(Node::path(NodeId(id), path, Appearance::basic(black, vectorcraft_doc::color::Paint::None, 0.0)))
+        };
+        for (what, frames) in [("a frame", MarkedFrames::Members), ("carried marks", MarkedFrames::Carried)] {
+            // The objects counted for the copies, and all objects of the art.
+            let art = |copies: usize| {
+                let mut group = framed_type_group(None, &crop_marked_type("H"), frames).expect("only Crop Marks draw the frame");
+                // Outlined characters, as print has them here.
+                group.children_mut().unwrap()[1] = Arc::new(Node::group(NodeId(20), vec![square(21), square(22)]));
+                let params = serde_json::json!({"moveH": 5, "copies": copies});
+                group.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+                (framed_group_copies(&group, frames), framed_group_art(None, group, frames).count_with_masks())
+            };
+            let ((none, plain), (counted, copied)) = (art(0), art(5));
+            assert_eq!(none, 0, "{what}: no copies are asked for");
+            let added = copied - plain;
+            assert!((15..=counted).contains(&added), "{what}: each copy has at least three objects, {added} added, {counted} counted");
         }
     }
 
