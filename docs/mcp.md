@@ -241,7 +241,8 @@ filled area after rounding to font units.
    stay that way in the next run unless you turn off **Keep pairs set by hand**.
    If a run left pairs, its own or those set by hand, and you then clear the
    whole list, the next run starts over and can make the deleted pairs again.
-   One undo step takes the result back.
+   One undo step takes the result back. If the settings saved in the drawing cannot
+   be read, choose **Save Settings** before you start a run.
    You can also enter kerning pairs such as `AV -60, To -30`.
    Enter sample text to see the compiled outlines and pair adjustments. The
    preview follows each change of the settings and the drawing after a short
@@ -942,9 +943,10 @@ specification. The collection holds every open drawing with the active drawing's
 name, in the order Regular, Italic, Bold and Bold Italic, and exports each drawing
 with its saved settings. Each drawing needs a different style. Faces share tables
 that are identical, such as matching outlines, and keep their own names and
-character maps. The collection can be at most 128 MiB. A collection error names
-the drawing by its style. If its saved settings are missing or unreadable, the
-error names the drawing by its title.
+character maps. The collection can be at most 128 MiB. When a drawing cannot
+be exported, the error names it by its style. If its saved settings are missing or
+unreadable, the error names the drawing by its title. The errors about the number
+of drawings, different family names and repeated styles do not name a drawing.
 
 A successful desktop collection export to a file is recorded as an Actions step while recording is active (#13452). Browser collection saves and downloads do not record a collection-export step.
 
