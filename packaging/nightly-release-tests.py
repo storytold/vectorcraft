@@ -2,6 +2,7 @@
 """Local regression checks for VectorCraft nightly workflow and signing-policy contracts."""
 import copy
 from decimal import Decimal
+import http.client
 import io
 import json
 import os
@@ -1089,6 +1090,8 @@ class RerunGitHub(FakeGitHub):
         self.rerun_posts_check = rerun_posts_check
         self.rerun_answer = rerun_answer
         self.asked_at = None
+        self.late_check_minute = None
+        self.broken_reads = 0
 
     def rerun_minutes(self):
         """Minutes since GitHub accepted the rerun, or None without one."""
@@ -1100,12 +1103,17 @@ class RerunGitHub(FakeGitHub):
             self.requests.append((request.get_method(), request.full_url))
             if isinstance(self.rerun_answer, Exception):
                 raise self.rerun_answer
-            self.asked_at = self.now
+            if self.rerun_answer == 201:
+                self.asked_at = self.now
             response = io.BytesIO(b"{}")
             response.status = self.rerun_answer
             return response
+        if self.broken_reads:
+            self.broken_reads -= 1
+            raise http.client.IncompleteRead(b"")
         rerun_ended = minutes is not None and minutes >= self.RERUN_MINUTES
-        self.polls = [rerun_ended and self.rerun_posts_check]
+        late_check = self.late_check_minute is not None and self.now >= self.late_check_minute * 60
+        self.polls = [late_check or (rerun_ended and self.rerun_posts_check)]
         if minutes is None or minutes < self.STALE_MINUTES:
             self.run = self.first
         elif rerun_ended:
@@ -1125,6 +1133,7 @@ class NightlyDispatchRerunsAFailedAnalysis(unittest.TestCase):
         return [url for method, url in github.requests if method == "POST"]
 
     def assert_stops(self, github, posts):
+        """The wait ends for lack of a check, after exactly these POST requests."""
         with self.assertRaisesRegex(RuntimeError, "ended without an analysis check"):
             run_dispatch(github)
         self.assertEqual(self.posts(github), posts)
@@ -1160,12 +1169,27 @@ class NightlyDispatchRerunsAFailedAnalysis(unittest.TestCase):
     def test_a_refused_rerun_is_asked_for_once_and_stops_after_20_minutes(self):
         refused = urllib.error.HTTPError(self.RERUN, 403, "Forbidden", {}, None)
         self.addCleanup(refused.close)
-        github = RerunGitHub(rerun_answer=refused)
-        self.assert_stops(github, [self.RERUN])
-        self.assertLessEqual(github.now, 21 * 60)
+        for answer in (refused, 202, http.client.IncompleteRead(b"")):
+            with self.subTest(repr(answer)):
+                github = RerunGitHub(rerun_answer=answer)
+                self.assert_stops(github, [self.RERUN])
+                self.assertLessEqual(github.now, 21 * 60)
+
+    def test_a_check_that_completes_soon_after_the_run_ended_needs_no_rerun(self):
+        github = RerunGitHub()
+        github.late_check_minute = 5
+        run_dispatch(github)
+        self.assertEqual([url.rsplit("/", 1)[1] for url in self.posts(github)], ["dispatches"])
+
+    def test_a_read_cut_short_is_polled_again(self):
+        github = RerunGitHub()
+        github.broken_reads = 2
+        run_dispatch(github)
+        self.assertEqual(len(self.posts(github)), 2)
 
     def test_only_the_first_failed_attempt_of_the_commits_own_analysis_is_rerun(self):
-        others = [{"run_attempt": 2}, {"conclusion": "success"}, {"head_sha": "d" * 40},
+        others = [{"run_attempt": 2}, {"run_attempt": True}, {"id": 0}, {"id": "9"},
+                  {"conclusion": "success"}, {"head_sha": "d" * 40},
                   {"event": "workflow_dispatch"}, {"path": ".github/workflows/ci.yml"},
                   {"repository": {"full_name": "someone/vectorcraft"}}, {"repository": None}]
         for fields in others:

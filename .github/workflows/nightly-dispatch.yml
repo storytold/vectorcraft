@@ -88,8 +88,9 @@ jobs:
               {'event': 'workflow_run', 'head_sha': source, 'per_page': 1})
 
           def may_rerun(run):
+              """Whether an ended run is the failed first attempt of this commit's own analysis."""
               return (type(run.get('id')) is int and run['id'] > 0 and
-                      run.get('run_attempt') == 1 and
+                      type(run.get('run_attempt')) is int and run['run_attempt'] == 1 and
                       run.get('conclusion') in ('failure', 'timed_out', 'cancelled') and
                       run.get('head_sha') == source and
                       run.get('event') == 'workflow_run' and
@@ -97,6 +98,7 @@ jobs:
                       (run.get('repository') or {}).get('full_name') == 'storytold/vectorcraft')
 
           def rerun_failed_jobs(run):
+              """Sends one rerun request; returns whether GitHub accepted it."""
               request = urllib.request.Request(
                   'https://api.github.com/repos/storytold/vectorcraft/actions/runs/' + str(run['id']) +
                   '/rerun-failed-jobs', data=b'', method='POST', headers=headers)
