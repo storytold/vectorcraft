@@ -142,7 +142,7 @@ fn what_is_done_around_a_placed_document_is_saved_and_read_back() {
     };
     let mut n = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(placed)));
     assert!(serde_json::to_value(&n).unwrap().get("placed_around").is_none(), "not written unset");
-    let around = [Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), Affine::scale_non_uniform(4.0, 1.0)];
+    let around = [Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), Affine::scale_non_uniform(4.0, 1.0), Affine::scale_non_uniform(1.0, 4.0)];
     n.extras_mut().placed_around = Some(Box::new(around));
     let saved = serde_json::to_value(&n).unwrap();
     let back: Node = serde_json::from_value(saved.clone()).unwrap();

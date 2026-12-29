@@ -469,7 +469,7 @@ pub(super) fn read_doc(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Re
 /// frame 36 pt inside the artboard, as File › Place sets it.
 fn read_text_file(kind: TextFile, file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
     let name = fileio::file_name(reading.name);
-    let (story, warnings) = kind.story(file, reading.options.text, OPEN)?;
+    let (story, mut warnings) = kind.story(file, reading.options.text, OPEN)?;
     // The RTF reader places what it reads of a file cut short; File › Open refuses it as damaged.
     if matches!(kind, TextFile::Rtf) && !rtf::is_complete(rtf::bytes(file, OPEN)?) {
         return Err(bad(OPEN, format!("`{name}` is damaged: it ends inside an RTF group")));
@@ -479,7 +479,8 @@ fn read_text_file(kind: TextFile, file: FileSource<'_>, reading: &Reading<'_>) -
     }
     let mut doc = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
     let frame = text_frame(doc.artboards.first().map(|a| a.rect));
-    let node = story_node(&mut doc, story, frame)?;
+    let (node, random_blend_refused) = story_node(&mut doc, story, frame)?;
+    vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused);
     let node = placed(node, Affine::translate(frame.origin().to_vec2()));
     let layer = doc.layers.first().map(|l| l.id);
     doc.insert(layer, usize::MAX, node)?;
@@ -1729,9 +1730,10 @@ fn without_left_out(n: &Node, keep_guides: bool) -> Option<Node> {
 }
 
 /// The art as one object of `d` (its resources added), at its natural size and position, and whether a
-/// blend's random keys stayed live in a copied definition. The caller settles the vector nodes'
-/// random effects before building. Fits vector symbols to the placement when given.
+/// blend's random keys stayed live in a copied definition or in a picture of a story. The caller settles
+/// the vector nodes' random effects before building. Fits vector symbols to the placement when given.
 fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>, placement: Option<Affine>) -> Result<(Node, bool)> {
+    let mut picture_blend_refused = false;
     let mut node = match l.art {
         Art::Image(img, clip) => {
             let (sx, sy) = pt_per_px(img.ppi);
@@ -1768,7 +1770,11 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>, placement: Option<
                 None => image,
             }
         }
-        Art::Text(t) => story_node(d, t, l.natural)?,
+        Art::Text(t) => {
+            let (story, refused) = story_node(d, t, l.natural)?;
+            picture_blend_refused = refused;
+            story
+        }
         Art::Document(s, link, bounding) => document::node(d, &s, link, bounding),
         Art::Vector { mut src, mut nodes, clip } => {
             if let Some(m) = placement {
@@ -1783,7 +1789,7 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>, placement: Option<
     // Clipping paths go on top of the art they clip, as in an opened document.
     node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(l.name);
-    Ok((node, false))
+    Ok((node, picture_blend_refused))
 }
 
 /// Whether `node` or an object in it has a blending mode other than Normal.
@@ -1811,12 +1817,14 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
     Ok((node, definition_blend_refused))
 }
 
-/// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`. An error, with `d` as
-/// it was, when a long story needs more memory than is free.
-fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<Node> {
+/// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`, and whether a blend's
+/// random keys stayed live in a picture. An error, with `d` as it was, when a long story needs more memory
+/// than is free.
+fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<(Node, bool)> {
     story.check_memory()?;
-    pictures::place(std::mem::take(&mut story.pictures), d, &mut story.runs, &story.paras, frame)?;
-    Ok(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup)))))
+    let random_blend_refused = pictures::place(std::mem::take(&mut story.pictures), d, &mut story.runs, &story.paras, frame)?;
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
+    Ok((node, random_blend_refused))
 }
 
 // ---------- file.place ----------
@@ -2597,6 +2605,25 @@ impl ParentState {
     }
 }
 
+/// `node`, the art of a file, placed by `m` for `parent` of `d`, where it becomes the clipping path when
+/// `clips`. `vector` is the format of a file whose objects it has. Those of a document that Link can place
+/// look as the placed document would, with a warning for strokes that can't.
+fn placed_in(
+    d: &mut Document,
+    node: Node,
+    m: Affine,
+    (parent, clips): (Option<NodeId>, bool),
+    vector: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<Node> {
+    if !matches!(vector, Some("vectorcraft" | "template" | "pdf" | "ai" | "ait" | "eps")) {
+        return Ok(placed(node, m));
+    }
+    let (node, strokes_kept) = vectorcraft_flatten::placed::place_new_art(d, (parent, clips), node, m)?;
+    vectorcraft_flatten::placed::note_strokes_kept(warnings, strokes_kept);
+    Ok(node)
+}
+
 /// Place the file `read` holds in the active document.
 fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     let PlaceRead { job, mut loaded, slices: read_slices, .. } = read;
@@ -2741,15 +2768,15 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         };
         let (node, definition_blend_refused) = build(d, loaded, link, Some(m))?;
         vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused || definition_blend_refused);
-        let mut node = placed(node, m);
-        if let Some((old_image, (_, q, _))) = distorted {
-            node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
-        }
         let (into, index) = match replaced {
             Some(at) => at,
             None if template => (Some(template_layer(d, below, &name)?), usize::MAX),
             None => (parent, usize::MAX),
         };
+        let mut node = placed_in(d, node, m, (into, clipped_by.is_some()), vector.then_some(format), &mut warnings)?;
+        if let Some((old_image, (_, q, _))) = distorted {
+            node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
+        }
         if let Some(what) = super::intertwine::refused_in(d, into, &node) {
             return Err(bad(PLACE, format!("{what} can't be intertwined")));
         }

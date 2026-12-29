@@ -166,7 +166,8 @@ fn to_objects(s: &mut Session, id: NodeId, command: &str) {
 }
 
 /// The objects made of a placed document have the values that a random Transform effect gives the objects
-/// of the file: an object of the page, one in an opacity mask, one in a symbol and the keys of a blend.
+/// of the file: an object of the page, one in an opacity mask, one in a symbol and the keys of a blend. So
+/// have those of the file placed without a link.
 #[test]
 fn random_transforms_of_a_placed_document_keep_their_values_as_objects() {
     use vectorcraft_doc::random_transform::{flag, num, share};
@@ -195,13 +196,18 @@ fn random_transforms_of_a_placed_document_keep_their_values_as_objects() {
         vec![plain, masked, symbol, blend]
     });
     assert_eq!(in_file.len(), 5);
-    for command in TO_OBJECTS {
+    for command in TO_OBJECTS.into_iter().chain(["file.place"]) {
         let mut s = session();
         let id = place(&mut s, &src);
         let before = picture(&s);
-        to_objects(&mut s, id, command);
+        if command == "file.place" {
+            s = session();
+            s.execute(command, &json!({"path": src, "at": [200, 150], "link": false})).unwrap();
+        } else {
+            to_objects(&mut s, id, command);
+        }
         assert_looks_like(&s, &before, command);
-        if command != EMBED {
+        if command == "object.expand" {
             continue;
         }
         let mut moves = vec![];
@@ -267,6 +273,40 @@ fn a_stretched_placed_document_keeps_its_stretched_strokes_as_objects() {
                     assert_eq!(strokes, usize::from(sx == sy), "{case}");
                 }
             }
+        }
+    }
+}
+
+/// A file placed without a link where a stretched placed document was looks as that document did. A stroke
+/// whose outline would pass the object limit stays a stroke, with a warning.
+#[test]
+fn a_file_that_replaces_a_stretched_placed_document_keeps_its_stretched_strokes() {
+    let _g = settings_lock();
+    let dir = Folder::new("replaced-stretched-strokes");
+    let src = dir.file("frame.vectorcraft");
+    source(&src, "replaced-stretched-stroke", |d| {
+        let mut n = frame(d);
+        n.appearance = Appearance::basic(solid(BLUE), solid(RED), 8.0).into();
+        vec![n]
+    });
+    let replace = json!({"path": src, "link": false, "replace": true});
+    for limited in [false, true] {
+        let mut s = session();
+        place(&mut s, &src);
+        s.execute("object.scale", &json!({"sx": 50, "sy": 200})).unwrap();
+        let before = picture(&s);
+        let r = if limited {
+            vectorcraft_doc::live::with_max_generated(0, || s.execute("file.place", &replace))
+        } else {
+            s.execute("file.place", &replace)
+        };
+        let r = r.unwrap();
+        let found = tally(doc(&s));
+        let left = usize::from(limited);
+        assert_eq!((found.placed, found.strokes), (0, left), "limited: {limited}");
+        assert_eq!(r["warnings"].as_array().unwrap().len(), left, "{r}");
+        if !limited {
+            assert_looks_like(&s, &before, "replaced");
         }
     }
 }

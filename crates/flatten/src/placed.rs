@@ -15,7 +15,7 @@ mod strokes;
 pub mod symbols;
 
 pub use art::{box_nodes, expand_read, group};
-pub use strokes::{note_strokes_kept, place_art};
+pub use strokes::{note_strokes_kept, place_art, place_new_art};
 
 /// A clipping path of rectangle `r`, with id `id`.
 pub fn clip_path(id: NodeId, r: Rect) -> Node {

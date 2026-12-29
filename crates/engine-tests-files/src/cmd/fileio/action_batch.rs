@@ -231,6 +231,31 @@ mod tests {
         assert_eq!(files.each_ref().map(|f| std::fs::read(f).unwrap()), before, "the files on disk are unchanged");
     }
 
+    /// An object that a random Transform effect moves in its file is moved as far where the batch places it.
+    #[test]
+    fn batch_placing_keeps_the_values_of_random_transforms() {
+        use vectorcraft_doc::random_transform::{flag, num, share};
+
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-random");
+        let mut in_file = 0.0;
+        write_document(&dir.join("a.vectorcraft"), |doc| {
+            let mut art = square_at(doc, 10.0);
+            let params = json!({"moveH": 40, "random": true});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            in_file = 40.0 * share(art.id.0, 2);
+            art
+        });
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        let mut placed = vec![];
+        s.active().unwrap().doc.walk(|n| {
+            placed.extend(n.appearance.effects.iter().map(|e| (flag(&e.params, "random", false), num(&e.params, "moveH", 0.0))));
+        });
+        let [(random, moved)] = placed.as_slice() else { panic!("one effect: {placed:?}") };
+        assert!(!random && (moved - in_file).abs() < 1e-6, "{placed:?}, expected {in_file}");
+    }
+
     #[test]
     fn batch_placing_is_one_undo_step() {
         let dir = vectorcraft_testkit::TempDir::new("batch-place-undo");

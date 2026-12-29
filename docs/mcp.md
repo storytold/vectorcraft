@@ -22282,10 +22282,12 @@ When the placement scales width and height by different amounts, the strokes of 
 shapes in that art become filled outlines, stretched as the placed file shows them. The own fills and strokes of a group
 that holds such a stroke, or that strokes its members, become paths among its members first. These strokes stay strokes
 and take the mean scale: those of type, clipping paths, connectors, dimensions, graphs, Shaper groups, objects on a path
-and live objects such as blends and repeats, those of paths, compound paths and compound shapes with their own 3D effect,
-those under a geometry, 3D or Pathfinder effect of a group, and, with a warning, a stroke that is too complex to outline.
-So do all strokes when a geometry or 3D effect of the placed document, or an effect, an envelope, a blend or the own paint
-of what holds it, makes other art of the document.
+and live objects such as blends and repeats, those of hidden objects and of objects in hidden groups, those of paths,
+compound paths and compound shapes with their own 3D effect, those under a geometry, 3D or Pathfinder effect of a group,
+and, with a warning, a stroke that is too complex to outline. So do all strokes when a geometry or 3D effect of the
+placed document, or an effect, an envelope, a blend or the own paint of what holds it, makes other art of the document.
+`file.place` without `link` treats the strokes the same way when `replace` gives a document the uneven scale of the
+placed document or image that it replaces.
 
 A `distort.transform` with `random` on in the file, in the art of its symbols, patterns and graph designs too, becomes
 one with the values that it takes in the file and `random` off. A blend whose key objects have such an effect becomes a

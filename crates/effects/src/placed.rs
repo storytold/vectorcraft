@@ -605,8 +605,8 @@ impl Later {
 
     /// What `around`, the [`vectorcraft_doc::NodeExtras::placed_around`] of placed document `p`, does to
     /// its art, in the coordinates of the file, whose art `xf` places.
-    fn on_art(around: Option<[Affine; 2]>, p: &PlacedDocument, xf: Affine) -> Self {
-        let Some([map, placed]) = around else { return Self::NONE };
+    fn on_art(around: Option<[Affine; 3]>, p: &PlacedDocument, xf: Affine) -> Self {
+        let Some([map, placed, _]) = around else { return Self::NONE };
         let to_document = p.xf.inverse();
         let around = Self::new(seen_from(map, to_document * xf), seen_from(placed, to_document));
         if around.file.is_finite() && around.placed.is_finite() { around } else { Self::NONE }
@@ -616,17 +616,17 @@ impl Later {
     /// document shows, for [`vectorcraft_doc::NodeExtras::placed_around`]. `a` is the linear part
     /// of that document's placement, which `p` has taken already. `own` is what `p` has there in its
     /// file: the art then follows both, that one first.
-    fn stored(self, p: &PlacedDocument, a: Affine, own: Option<[Affine; 2]>) -> Option<Box<[Affine; 2]>> {
+    fn stored(self, p: &PlacedDocument, a: Affine, own: Option<[Affine; 3]>) -> Option<Box<[Affine; 3]>> {
         if self == Self::NONE {
             return own.map(Box::new);
         }
         let [mut file, placed] = [seen_from(self.file, a.inverse() * p.xf), seen_from(self.placed, p.xf)];
-        if let Some([own_file, own_placed]) = own
+        if let Some([own_file, own_placed, _]) = own
             && own_placed.inverse().is_finite()
         {
             file = file * own_placed.inverse() * own_file;
         }
-        (file.is_finite() && placed.is_finite()).then(|| Box::new([file, placed]))
+        (file.is_finite() && placed.is_finite()).then(|| Box::new([file, placed, self.placed]))
     }
 
     /// These effects, whose `file` is in the coordinates of a file that `xf` places, for art that
@@ -893,6 +893,96 @@ pub(crate) fn follow_placement(n: &mut Node, a: Affine, up: Later) {
     for c in n.children_mut().into_iter().flatten() {
         follow_placement(Arc::make_mut(c), a, below);
     }
+}
+
+/// Drops [`vectorcraft_doc::NodeExtras::placed_around`] from the placed documents in `doc` that no longer
+/// have the Transform effects around them that it was made for: their art is then drawn as that of any
+/// other placed document. `before` is `doc` before the edit: only what the edit changed is searched for
+/// them.
+pub fn drop_stale_around(before: &Document, doc: &mut Document) {
+    use std::slice::from_ref;
+    let mut around = vec![];
+    let was_symbols = before.symbols.iter().map(|s| from_ref(&s.art)).chain(std::iter::repeat(&[][..]));
+    let was_designs = before.graph_designs.iter().map(|g| from_ref(&g.art)).chain(std::iter::repeat(&[][..]));
+    let was_patterns = before.patterns.iter().map(|p| p.art.as_slice()).chain(std::iter::repeat(&[][..]));
+    let found = change_holds_stale(&before.layers, &doc.layers, &mut around)
+        || doc.symbols.iter().zip(was_symbols).any(|(s, was)| change_holds_stale(was, from_ref(&s.art), &mut around))
+        || doc.graph_designs.iter().zip(was_designs).any(|(g, was)| change_holds_stale(was, from_ref(&g.art), &mut around))
+        || doc.patterns.iter().zip(was_patterns).any(|(p, was)| change_holds_stale(was, &p.art, &mut around));
+    if !found {
+        return;
+    }
+    let definitions = doc.symbols.iter_mut().map(|s| &mut s.art).chain(doc.graph_designs.iter_mut().map(|g| &mut g.art));
+    for root in doc.layers.iter_mut().chain(definitions).chain(doc.patterns.iter_mut().flat_map(|p| &mut p.art)) {
+        drop_stale(root, &mut around);
+    }
+}
+
+/// The linear part of what the Transform effects of `n` do to its art.
+fn own_step(n: &Node) -> Affine {
+    crate::raster::contents_step(&n.appearance.effects, n.id.0).unwrap_or(Affine::IDENTITY)
+}
+
+/// Whether placed document `n` keeps what Transform effects around it did to its art, and those are gone
+/// or changed. `steps` has the [`own_step`] of the objects around `n`, outermost first, and its own: some
+/// of them in a row make the map that was kept, also with other Transform effects around those.
+fn is_stale(n: &Node, steps: &[Affine]) -> bool {
+    let around = n.extras().placed_around.as_deref().filter(|_| matches!(n.kind, NodeKind::PlacedDocument(_)));
+    let Some(&[_, _, made]) = around else { return false };
+    let makes = |first: usize| {
+        let mut map = Affine::IDENTITY;
+        steps.iter().skip(first).any(|step| {
+            map *= *step;
+            same_linear(map, made)
+        })
+    };
+    !(0..steps.len()).any(makes)
+}
+
+/// Whether an object in `n`, itself and opacity masks included, [`is_stale`]. `steps` has those of the
+/// objects around `n`.
+fn holds_stale(n: &Node, steps: &mut Vec<Affine>) -> bool {
+    steps.push(own_step(n));
+    let found = is_stale(n, steps)
+        || n.extras().mask.as_deref().is_some_and(|m| holds_stale(&m.art, &mut vec![]))
+        || n.children().into_iter().flatten().any(|c| holds_stale(c, steps));
+    steps.pop();
+    found
+}
+
+/// [`holds_stale`] for the objects of `after` that differ from `before`, the same list before an edit.
+fn change_holds_stale(before: &[Arc<Node>], after: &[Arc<Node>], steps: &mut Vec<Affine>) -> bool {
+    use std::slice::from_ref;
+    vectorcraft_doc::changed_nodes(before, after).any(|(_, n, was)| {
+        let step = own_step(n);
+        let Some(was) = was.filter(|was| own_step(was) == step) else { return holds_stale(n, steps) };
+        steps.push(step);
+        let mask_was = was.extras().mask.as_deref().map_or(&[][..], |m| from_ref(&m.art));
+        let found = is_stale(n, steps)
+            || n.extras().mask.as_deref().is_some_and(|m| change_holds_stale(mask_was, from_ref(&m.art), &mut vec![]))
+            || n.children().is_some_and(|now| change_holds_stale(was.children().map_or(&[][..], Vec::as_slice), now, steps));
+        steps.pop();
+        found
+    })
+}
+
+/// Drops what [`holds_stale`] finds in `n`. Only the objects around it are copied.
+fn drop_stale(n: &mut Arc<Node>, steps: &mut Vec<Affine>) {
+    if !holds_stale(n, steps) {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    steps.push(own_step(n));
+    if is_stale(n, steps) {
+        n.extras_mut().placed_around = None;
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        drop_stale(&mut mask.art, &mut vec![]);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        drop_stale(c, steps);
+    }
+    steps.pop();
 }
 
 /// Makes the effects of `look` and of its fills and strokes follow `a` ([`follow_effects`]), and

@@ -68,17 +68,20 @@ fn placeable(file: pictures::Loaded) -> Result<Loaded> {
 }
 
 /// Adds `pictures` to `d` as symbols, and shows them in the inline graphics of `runs`, whose
-/// paragraphs have the attributes `paras` and which fill `frame`.
-pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], paras: &[ParaStyle], frame: Rect) -> Result<()> {
+/// paragraphs have the attributes `paras` and which fill `frame`. Returns whether a blend's random keys
+/// stayed live in a picture.
+pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], paras: &[ParaStyle], frame: Rect) -> Result<bool> {
     if pictures.shown.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut random_blend_refused = false;
     let mut art = vec![];
     for Source { loaded, stored, .. } in pictures.art {
         let natural = stored.transform_rect_bbox(loaded.natural);
         let mut loaded = placeable(loaded)?;
-        loaded.art.settle_random();
-        let (node, _) = build(d, loaded, None, None)?;
+        random_blend_refused |= loaded.art.settle_random();
+        let (node, definition_blend_refused) = build(d, loaded, None, None)?;
+        random_blend_refused |= definition_blend_refused;
         let node = placed(node, stored);
         let (boxes, mut extent) = (d.symbol_boxes(), natural);
         node.walk(&mut |n| {
@@ -122,7 +125,7 @@ pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], 
             stand_on_baseline(inline, size, &mut run.style, (frame.width() - indents, frame.height()), (own, own.max(before)));
         }
     }
-    Ok(())
+    Ok(random_blend_refused)
 }
 
 /// How far the characters and pictures of each paragraph of `runs` reach below the baseline at most,

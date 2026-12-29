@@ -27,17 +27,36 @@ pub fn place_art(d: &mut Document, id: NodeId, mut art: Node, m: Affine) -> Resu
     if is_reshaped(d, &shown) {
         return Ok((vectorcraft_engine_art::placed_as_objects(d, art, m, Some(&shown)), false));
     }
-    let mut kept = false;
-    if !effects::is_similarity(m) && !d.stored_in_clipping_path(id) && holds_stroke(&art) {
-        // The outlines stand for objects of the art, which is not in the document.
-        let replacements = d.clipping_replacements.len();
-        let mut outliner = Outliner { brushes: None, left: vectorcraft_doc::live::max_generated(), in_brush: false, kept: false };
-        let outlined = effects::with_outlines_placed(m, || outliner.outline_art(d, &mut art));
-        d.clipping_replacements.truncate(replacements);
-        outlined?;
-        kept = outliner.kept;
-    }
+    let kept = !d.stored_in_clipping_path(id) && outline_stretched(d, &mut art, m)?;
     Ok((vectorcraft_engine_art::placed_as_objects(d, art, m, None), kept))
+}
+
+/// [`place_art`] for the art of a file that goes into `parent`, a layer or group of `d`, without a placed
+/// document that shows it first: the art looks as that of one placed there would. `clips`: it becomes the
+/// clipping path of `parent`.
+pub fn place_new_art(d: &mut Document, (parent, clips): (Option<NodeId>, bool), mut art: Node, m: Affine) -> Result<(Node, bool)> {
+    let reshaped = parent.is_some_and(|id| {
+        let own = d.stored_node(id).is_some_and(|(n, _)| makes_art(n));
+        own || d.stored_ancestors(id).iter().any(|n| makes_art(n))
+    });
+    let stays = reshaped || clips || parent.is_some_and(|id| d.stored_in_clipping_path(id));
+    let kept = !stays && outline_stretched(d, &mut art, m)?;
+    Ok((vectorcraft_engine_art::placed_as_objects(d, art, m, None), kept))
+}
+
+/// Makes outlines of the strokes in `art`, whose ids are those of `d`, that an uneven `m` stretches.
+/// Returns whether a stroke stays one since its outline can't be made.
+fn outline_stretched(d: &mut Document, art: &mut Node, m: Affine) -> Result<bool> {
+    if effects::is_similarity(m) || !holds_stroke(art) {
+        return Ok(false);
+    }
+    // The outlines stand for objects of the art, which is not in the document.
+    let replacements = d.clipping_replacements.len();
+    let mut outliner = Outliner { brushes: None, left: vectorcraft_doc::live::max_generated(), in_brush: false, kept: false };
+    let outlined = effects::with_outlines_placed(m, || outliner.outline_art(d, art));
+    d.clipping_replacements.truncate(replacements);
+    outlined?;
+    Ok(outliner.kept)
 }
 
 /// The warning for strokes that [`place_art`] could not make outlines of.
@@ -54,11 +73,13 @@ pub fn note_strokes_kept(notes: &mut Vec<String>, kept: bool) {
 /// Do the effects of placed document `shown` of `d`, or the objects around it, make other art of what it
 /// shows?
 fn is_reshaped(d: &Document, shown: &Node) -> bool {
-    let makes_art = |n: &&Node| {
-        let live = matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::Blend { .. });
-        live || reshapes(n) || paints_members(n) || n.is_compound_shape()
-    };
-    effects::has_geometry(&shown.appearance.effects) || three_d(shown) || d.stored_ancestors(shown.id).iter().any(makes_art)
+    effects::has_geometry(&shown.appearance.effects) || three_d(shown) || d.stored_ancestors(shown.id).iter().any(|n| makes_art(n))
+}
+
+/// Does `n` make other art of what a placed document in it shows?
+fn makes_art(n: &Node) -> bool {
+    let live = matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::Blend { .. });
+    live || reshapes(n) || paints_members(n) || n.is_compound_shape()
 }
 
 /// Has `n` a stroke of its own that can become an outline?

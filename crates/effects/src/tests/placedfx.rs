@@ -723,6 +723,48 @@ fn a_placed_document_keeps_what_the_effects_around_it_do_when_it_is_placed_again
     }
 }
 
+/// A placed document forgets what the Transform effects around it did to its art once they are gone or
+/// changed. It keeps that when it is turned itself, or when another group with such an effect holds the rest.
+#[test]
+fn a_placed_document_forgets_the_effects_that_are_gone_from_around_it() {
+    use vectorcraft_doc::Document;
+
+    let with = |root: Node| {
+        let mut d = Document::new(120.0, 100.0);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(root));
+        d
+    };
+    let made = placed_group(&placed_in_a_turned_group(), Affine::scale_non_uniform(4.0, 1.0));
+    let before = with(made.clone());
+    let edited = |edit: &dyn Fn(&mut Node)| {
+        let mut n = made.clone();
+        edit(&mut n);
+        n
+    };
+    let turn_badge = |n: &mut Node| {
+        let badge = Arc::make_mut(&mut n.children_mut().unwrap()[0]);
+        let vectorcraft_doc::NodeKind::PlacedDocument(p) = &mut badge.kind else { panic!("a placed document") };
+        p.xf = Affine::rotate(0.3) * p.xf;
+    };
+    let mut wrapped = Node::group(NodeId(5), vec![Arc::new(made.clone())]);
+    wrapped.appearance.effects.push(transform(json!({"rotate": 20})));
+    let cases = [
+        ("turned", edited(&turn_badge), true),
+        ("in another turned group", wrapped, true),
+        ("effect removed", edited(&|n| n.appearance.effects.clear()), false),
+        ("effect hidden", edited(&|n| n.appearance.effects[0].visible = false), false),
+        ("effect changed", edited(&|n| n.appearance.effects[0].params = json!({"rotate": 30})), false),
+        ("moved out", badge(&made).clone(), false),
+    ];
+    for (case, root, want) in cases {
+        let mut d = with(root);
+        crate::drop_stale_around(&before, &mut d);
+        let mut kept = vec![];
+        d.walk(|n| kept.extend(matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_)).then(|| n.extras().placed_around.is_some())));
+        assert_eq!(kept, [want], "{case}");
+    }
+}
+
 /// The art of a placed document that becomes objects follows the effects around the document, when it is
 /// told which document shows it.
 #[test]

@@ -276,7 +276,7 @@ pub struct FileArt<'a> {
     pub xf: Affine,
     /// What the Transform effects around the placed document do to its art, when another placed
     /// document shows it ([`crate::NodeExtras::placed_around`]).
-    pub around: Option<[Affine; 2]>,
+    pub around: Option<[Affine; 3]>,
     /// What baking made of the art ([`Document::bake_placed_art`]).
     pub baked: Option<&'a Node>,
     brushes: BrushNames<'a>,

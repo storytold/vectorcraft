@@ -4260,6 +4260,43 @@ fn replacing_a_placed_graph_frees_the_name_of_the_design_it_lacks() {
     assert_eq!(designs, ["Coin"]);
 }
 
+/// The art of a pattern and of a graph design keeps the values that random Transform effects take in the
+/// file when the file is placed without a link.
+#[test]
+fn random_transforms_in_patterns_and_graph_designs_keep_their_values_as_objects() {
+    use vectorcraft_doc::random_transform::{flag, num, share};
+
+    let dir = Folder::new("placed-random-definitions");
+    let [_, complete] = coin_graphs(&dir);
+    let mut d = vectorcraft_format::load(&std::fs::read(&complete).unwrap()).unwrap();
+    d.title = "placed-random-definitions".into();
+    let random = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 40, "random": true}), visible: true };
+    let mut tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), look(BLUE));
+    tile.appearance.effects.push(random.clone());
+    let design = Arc::make_mut(&mut d.graph_designs[0].art);
+    design.appearance.effects.push(random);
+    let in_file = [design.id, tile.id].map(|id| 40.0 * share(id.0, 2));
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Random tile", vec![Arc::new(tile)]));
+    let paint = Appearance::basic(Paint::Pattern { pattern: "Random tile".into(), xf: Default::default() }, Paint::None, 0.0);
+    let tiled = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0)), paint);
+    d.insert(Some(d.layers[0].id), 0, tiled).unwrap();
+    let path = dir.file("random.vectorcraft");
+    write(&path, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path, "link": false})).unwrap();
+    let mut moves = vec![];
+    s.doc().unwrap().doc.visit_stored(|n, _| {
+        for e in n.appearance.effects.iter().filter(|e| e.id == "distort.transform") {
+            assert!(!flag(&e.params, "random", false), "{} is still random", e.params);
+            moves.push(num(&e.params, "moveH", 0.0));
+        }
+    });
+    for want in in_file {
+        assert!(moves.iter().any(|got| (got - want).abs() < 1e-6), "{want} is not in {moves:?}");
+    }
+}
+
 /// A graph in the art of a brush names a design that the document lacks. A save for an older
 /// version gives the placed file's design another name, so that graph does not draw with it.
 #[test]
@@ -4969,6 +5006,24 @@ fn a_nested_placed_document_follows_the_transforms_around_it_after_the_outer_one
         // The turn that stays on the group takes this move to where the file has it, stretched.
         assert!((h - 12.5).abs() < 1e-6 && (v - 7.5).abs() < 1e-6, "{case}: {moves:?}");
     }
+
+    // Without the turn around it, the badge is drawn as any placed document that is stretched.
+    let mut turned = None;
+    objects.walk(|n| {
+        let holds_badge = n.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::PlacedDocument(_)));
+        if holds_badge && !n.appearance.effects.is_empty() {
+            turned = Some(n.id);
+        }
+    });
+    s.edit("Remove the turn", |d, _| {
+        d.node_mut(turned.unwrap()).unwrap().appearance.effects.clear();
+        Ok(())
+    })
+    .unwrap();
+    let (around, moves) = shown(&s.doc().unwrap().doc);
+    assert!(matches!(around.as_slice(), [None]), "{around:?}");
+    let [[h, v]] = moves.as_slice() else { panic!("one move: {moves:?}") };
+    assert!((h - 20.0).abs() < 1e-6 && v.abs() < 1e-6, "{moves:?}");
 }
 
 /// Live evaluation gives a symbol of a placed document as its art when the art has a pattern fill

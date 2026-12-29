@@ -420,7 +420,7 @@ pub(super) struct NodeWire {
     instance_art: bool,
     /// Kept for placed documents only.
     #[serde(default)]
-    placed_around: Option<Box<[craft_geom::Affine; 2]>>,
+    placed_around: Option<Box<[craft_geom::Affine; 3]>>,
     /// Read as it is and checked against the node's kind and art ([`crate::generated`]).
     #[serde(default, deserialize_with = "present_value")]
     generated: Option<serde_json::Value>,
