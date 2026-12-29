@@ -27177,6 +27177,7 @@ fn brushes_without_art_slots_are_noted_when_settings_are_replaced() {
             "2 /Dot art/ 5 1 0 0 / 0 1 200 1 1 1 0 0 0 0 0 0 0 0 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 -200 200 1 0 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 1000080 1000080 1 0 0",
+            "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 999990 1000010 1 0 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 2 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 0 13",
             "2 /Dot art/ 0 0/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 0 0",
@@ -28820,16 +28821,24 @@ fn a_path_with_its_own_calligraphic_settings_opens_with_them_where_they_draw_its
     let (n, checks) = brushed_as(&large, &style, &drawn_with(&large, "Six D", &serde_json::json!({}), None));
     assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
     assert_eq!(checks, 0);
+
+    let wide = plugin_object(CALLIGRAPHIC, "Six D", "1 6 6 200 200 30 30 0 0 0 0");
+    let style = brushed_style("Six D", 1.0, [(6.0, 0.0), (200.0, 0.0), (30.0, 0.0)], [0, 0, 0], 0);
+    let (n, checks) = brushed_as(&wide, &style, &drawn_with(&wide, "Six D", &serde_json::json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 0);
 }
 
 /// An unknown variation code keeps the drawn look of a Calligraphic stroke.
 #[test]
 fn an_unknown_calligraphic_variation_code_keeps_the_drawn_look() {
-    let def = plugin_object(CALLIGRAPHIC, "Nib", "1 2 6 40 40 30 30 1 0 0 0");
-    let style = brushed_style("Nib", 1.0, [(4.0, 2.0), (40.0, 0.0), (30.0, 0.0)], [7, 0, 0], 0);
-    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Nib", &serde_json::json!({}), None));
-    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
-    assert_eq!(checks, 0);
+    for (params, variation) in [("1 2 6 40 40 30 30 1 0 0 0", 2.0), ("1 4 4 40 40 30 30 0 0 0 0", 0.0)] {
+        let def = plugin_object(CALLIGRAPHIC, "Nib", params);
+        let style = brushed_style("Nib", 1.0, [(4.0, variation), (40.0, 0.0), (30.0, 0.0)], [7, 0, 0], 0);
+        let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Nib", &serde_json::json!({}), None));
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{params}: {n:#?}");
+        assert_eq!(checks, 0, "{params}");
+    }
 }
 
 /// A brushed stroke with an opacity or a blend mode of its own keeps the drawn look, without a check,

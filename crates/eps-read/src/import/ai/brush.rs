@@ -378,11 +378,10 @@ fn in_range(kind: BrushKind) -> bool {
 fn calligraphic_object(params: &str) -> Result<(DraftKind, bool), BrushError> {
     let n = numbers(params).ok_or(BrushError::Values)?;
     let [first, d0, d1, r0, r1, a0, a1, dm, rm, am, rest @ ..] = n.as_slice() else { return Err(BrushError::Values) };
-    let mid = |a: f64, b: f64| (a + b) / 2.0;
     let half = |a: f64, b: f64| (b - a).abs() / 2.0;
     let codes = [*am, *rm, *dm];
     let angle = angle_in_range(a0.midpoint(*a1), Calligraphic::RANGES[0]);
-    let brush = calligraphic([angle, mid(*r0, *r1), mid(*d0, *d1)], [half(*a0, *a1), half(*r0, *r1), half(*d0, *d1)], codes);
+    let brush = calligraphic([angle, r0.midpoint(*r1), d0.midpoint(*d1)], [half(*a0, *a1), half(*r0, *r1), half(*d0, *d1)], codes);
     let plain = *first == 1.0 && (rest.is_empty() || *rest == [0.0]);
     let ordered = d0 <= d1 && r0 <= r1 && a0 <= a1;
     let all_read = plain && ordered && codes.iter().all(|c| variation(*c).is_some()) && in_range(BrushKind::Calligraphic(brush.clone()));
@@ -783,7 +782,8 @@ pub(super) fn note_art(drafts: &[BrushDraft], sections: &HashMap<String, Node>, 
 /// draws the brush so: its drawn look stays.
 ///
 /// A Calligraphic stroke's angle must be within one turn and is compared modulo a turn. Its
-/// roundness, size and variation must fit the brush's ranges where they differ from the brush's.
+/// roundness, size and variation must fit the brush's ranges within rounding tolerance, even
+/// when they match the brush's settings.
 /// An Art stroke has a width, flips, a colorization and a scale with its guides of its own
 /// ([`own_scale`]). Its settings must be ones the brush would open with ([`art_options`],
 /// [`guides_fit`]), and its `FoldAdjustment` the brush's. The
@@ -804,16 +804,19 @@ pub(super) fn own_settings(draft: &BrushDraft, settings: &PathBrush, art: &HashM
                 own.insert("angle".into(), json!(angle));
             }
             let [_, roundness, size] = Calligraphic::RANGES;
+            let within_range = |value: f64, low: f64, high: f64| ((low - 1e-6)..=(high + 1e-6)).contains(&value);
             for (key, was, is, (low, high)) in [("roundness", d.roundness, c.roundness, roundness), ("size", d.size, c.size, size)] {
+                if !within_range(is, low, high) {
+                    return None;
+                }
                 if !close(was, is) {
-                    let is = Some(is).filter(|v| (low..=high).contains(v))?;
                     own.insert(key.into(), json!(is));
                 }
             }
+            if !c.variation.iter().zip(Calligraphic::MAX_VARIATION).all(|(v, most)| within_range(*v, 0.0, most)) {
+                return None;
+            }
             if !d.variation.iter().zip(c.variation).all(|(a, b)| close(*a, b)) {
-                if !c.variation.iter().zip(Calligraphic::MAX_VARIATION).all(|(v, most)| (0.0..=most).contains(v)) {
-                    return None;
-                }
                 own.insert("variation".into(), json!(c.variation));
             }
             if d.modes() != c.modes() {
