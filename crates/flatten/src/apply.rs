@@ -26,7 +26,7 @@ use super::analysis::{
     members_beside_clip, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece,
     painted_clips, reach, region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
 };
-use super::clear_art::{drawn_root, draws_nothing, without_clear_art};
+use super::clear_art::{DrawnDefinitions, drawn_root, draws_nothing, without_clear_art};
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE,
     clip_by_contours, grown_clip, painted_outline, smooth_region,
@@ -723,7 +723,8 @@ fn plan_keeping(
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let _source_fonts = vectorcraft_doc::placed_document::PlacedCompositeFonts::enter(!src.composite_fonts.is_empty());
     // Art that draws nothing is no transparency, so an object that holds no other stays as it is.
-    let tmp = isolated_doc(src, roots.iter().filter_map(|id| drawn_root(src, *id, o.in_layers)).collect());
+    let mut tmp = isolated_doc(src, roots.iter().filter_map(|id| drawn_root(src, *id, o.in_layers)).collect());
+    DrawnDefinitions::of(src).put(&mut tmp);
     let tmp = tmp.with_open_fills_hidden();
     let mut tmp = crate::plates::with_brush_art(&tmp).into_owned();
     // Effects and envelopes replace the placed documents in them with their files' art, whose
@@ -877,6 +878,7 @@ fn plan_keeping(
     // The outlines of the clipping paths around those images, and how many lines the others can have.
     let image_clips = std::cell::RefCell::new((HashMap::new(), MAX_LINES));
     let fading_art = Fades::new(o.ink_images || o.plate);
+    let pixels = SeeThroughPixels::default();
     while let Some(Part { g, keep_layer_alpha, carried }) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
         let layer_options;
@@ -934,7 +936,7 @@ fn plan_keeping(
         let in_knockout = |i: usize| own_layers(src, roots[i], None).into_iter().fold(src.page_knockout, |knockout, a| a.knocks_out(knockout));
         let composites_plainly = || !g.iter().any(|&i| reads[i] || in_knockout(i));
         // Whether the art below the objects shows through them, in a knockout group too.
-        let shows_below = || g.iter().all(|&i| !reads[i] && (!in_knockout(i) || knocks_out_by_alpha(&plain[i]).1));
+        let shows_below = || g.iter().all(|&i| !reads[i] && (!in_knockout(i) || knocked_out_art_shows(&sc.doc, &plain[i], o, &pixels)));
         // The backdrop does not have all that is between the objects, nor every look around them. Flat
         // art that keeps its opacity shows those.
         let hides_look = || match &places {
@@ -995,8 +997,10 @@ fn plan_keeping(
         let stays = (o.keeps_images && below.is_empty() && !preserve_source_order).then(images).unwrap_or_default();
         let (stays, place) = place_after_images(&g, stays, place, &fit)?;
         out.kept.extend(g.iter().take(stays).map(|&i| roots[i]));
-        let by_alpha = g.iter().any(|&i| knocks_out_by_alpha(&plain[i]).0);
-        let composites = |i: usize| drawn_under(i) && !(o.in_layers && removes(src, roots[i], top, by_alpha));
+        let over = g.iter().filter(|&&i| knocks_out_around(src, roots[i])).map(|&i| (roots[i], &plain[i]));
+        let over = hiding_below(&sc.doc, over, o, &pixels);
+        let known = std::cell::RefCell::new(HashMap::new());
+        let composites = |i: usize| drawn_under(i) && !(o.in_layers && removes(src, roots[i], top, &over, &known));
         let mut behind = in_document.zip(area).zip(g.last()).map_or_else(
             || Ok(near.clone()),
             |((places, area), &top)| places.backdrop((below, &near), &clear.staying, (top, place, area), backdrop.then_some(&composites)),
@@ -2444,25 +2448,125 @@ fn knocks_out_around(src: &Document, id: NodeId) -> bool {
     src.page_knockout || own_layers(src, id, None).iter().any(|a| matches!(a.knockout, Knockout::On))
 }
 
-/// Whether any of the elements that `n` is in a knockout group, and whether all of them, hide the art
-/// below them only as far as they paint ([`Node::knockout_shape`]).
-fn knocks_out_by_alpha(n: &Node) -> (bool, bool) {
-    let Some(children) = n.children().filter(|_| n.passes_knockout_through()) else {
-        return (n.knockout_shape, n.knockout_shape);
-    };
-    let elements = Node::knockout_elements(children);
-    let by_alpha = elements.iter().filter(|e| e.knockout_shape).count();
-    (by_alpha > 0, by_alpha > 0 && by_alpha == elements.len())
+/// The elements that `n` is in a knockout group.
+fn elements_of(n: &Node) -> Vec<&Node> {
+    match n.children().filter(|_| n.passes_knockout_through()) {
+        Some(children) => Node::knockout_elements(children).into_iter().map(|e| &**e).collect(),
+        None => vec![n],
+    }
 }
 
-/// Whether the art of objects over object `id` of `src`, the topmost of which is `top`, removes it from
-/// under them: a knockout page or group is around them all, and with `by_alpha` none of those objects
-/// hides it only as far as it paints ([`knocks_out_by_alpha`]).
-fn removes(src: &Document, id: NodeId, top: Option<NodeId>, by_alpha: bool) -> bool {
+/// Whether element `e` of a knockout group hides the art below it only as far as it paints: its opacity
+/// and mask define its knockout shape ([`Node::knockout_shape`]), or it has none.
+/// A piece of a mesh-warped image hides all inside its outline ([`Node::knocked_out_outline`]).
+fn hides_as_it_paints(e: &Node) -> bool {
+    e.knockout_shape || (e.opacity >= 1.0 && !masked(e) && e.knocked_out_outline().is_none())
+}
+
+/// The images looked at in one plan, by key, each with whether it has see-through pixels.
+#[derive(Default)]
+struct SeeThroughPixels(std::cell::RefCell<HashMap<String, bool>>);
+
+impl SeeThroughPixels {
+    /// Whether `im`, an image of `d` or one with pixels of its own, has see-through pixels.
+    fn shown_by(&self, d: &Document, im: &ImageObject) -> bool {
+        if let Some(&known) = self.0.borrow().get(&im.key) {
+            return known;
+        }
+        let shows = im.pixels.as_deref().or_else(|| d.images.get(&im.key)).is_some_and(super::analysis::see_through);
+        self.0.borrow_mut().insert(im.key.clone(), shows);
+        shows
+    }
+}
+
+/// Whether `n`, plain art of `d`, has see-through paint, blending, effects, masks or images with
+/// see-through pixels.
+fn shows_through(d: &Document, n: &Node, o: &FlattenOptions, pixels: &SeeThroughPixels) -> bool {
+    if o.shows_transparency(d, n) || o.draws_see_through_image(n) || shows_transparent_tiles(d, n, o) {
+        return true;
+    }
+    let mut image = false;
+    n.walk(&mut |c| {
+        if let NodeKind::Image(im) = &c.kind {
+            image = image || (c.visible && (Document::color_mask_of(c).is_some() || pixels.shown_by(d, im)));
+        }
+    });
+    image
+}
+
+/// Whether element `e` of a knockout group shows some of the art below it. The other elements hide it
+/// whole, however see-through their object opacity and mask make them.
+fn element_shows_below(d: &Document, e: &Node, o: &FlattenOptions, pixels: &SeeThroughPixels) -> bool {
+    if e.knockout_shape || e.knocked_out_outline().is_some() {
+        return e.knockout_shape;
+    }
+    let mut shape = Node { opacity: 1.0, blend: BlendMode::Normal, ..e.clone() };
+    if masked(e) {
+        shape.extras_mut().mask = None;
+    }
+    shows_through(d, &shape, o, pixels)
+}
+
+/// Whether the art below `n`, plain art of `d` in a knockout group, shows through all of its elements as
+/// far as they are see-through.
+fn knocked_out_art_shows(d: &Document, n: &Node, o: &FlattenOptions, pixels: &SeeThroughPixels) -> bool {
+    let elements = elements_of(n);
+    !elements.is_empty() && elements.iter().all(|e| hides_as_it_paints(e) && element_shows_below(d, e, o, pixels))
+}
+
+/// How much of the art below it an object hides in a knockout group.
+struct Hiding {
+    id: NodeId,
+    /// Some art shows through it where it is an element of the group, or its members are.
+    as_element: bool,
+    /// Some art shows through it where a group or layer around it is the element.
+    in_element: bool,
+}
+
+/// How much of the art below them `objects` hide, each with its plain art of `d`, for [`removes`]. Only a
+/// flattening in the document over a backdrop needs it.
+fn hiding_below<'a>(d: &Document, objects: impl Iterator<Item = (NodeId, &'a Node)>, o: &FlattenOptions, pixels: &SeeThroughPixels) -> Vec<Hiding> {
+    if !o.in_layers || o.preserve_alpha {
+        return vec![];
+    }
+    let hiding = |(id, n): (NodeId, &Node)| Hiding {
+        id,
+        as_element: elements_of(n).into_iter().any(|e| element_shows_below(d, e, o, pixels)),
+        in_element: shows_through(d, n, o, pixels),
+    };
+    objects.map(hiding).collect()
+}
+
+/// Whether the art of the objects `over` object `id` of `src`, the topmost of which is `top`, removes it
+/// from under them: a knockout page or group is around them all, and they hide it whole. `known` keeps the
+/// answer for each innermost layer or group around both.
+fn removes(src: &Document, id: NodeId, top: Option<NodeId>, over: &[Hiding], known: &std::cell::RefCell<HashMap<Option<NodeId>, bool>>) -> bool {
     let own = own_layers(src, id, top).len();
-    let all = own_layers(src, id, None);
-    let shared = all.iter().take(all.len().saturating_sub(own));
-    !by_alpha && shared.fold(src.page_knockout, |knockout, a| a.knocks_out(knockout))
+    let mut shared = own_layers(src, id, None);
+    shared.truncate(shared.len().saturating_sub(own));
+    let holder = shared.last().map(|a| a.id);
+    if let Some(&removes) = known.borrow().get(&holder) {
+        return removes;
+    }
+    let knocks_out = shared.iter().fold(src.page_knockout, |knockout, a| a.knocks_out(knockout));
+    let removes = knocks_out && !over.iter().any(|h| shows_below_in(src, h, &shared));
+    known.borrow_mut().insert(holder, removes);
+    removes
+}
+
+/// Whether some art in the knockout group that the innermost of `shared` is or is in, layers and groups of
+/// `src` from the outermost on, shows through the object of `h` above it.
+fn shows_below_in(src: &Document, h: &Hiding, shared: &[&Node]) -> bool {
+    let around = own_layers(src, h.id, None);
+    if !shared.iter().enumerate().all(|(depth, a)| around.get(depth).is_some_and(|b| b.id == a.id)) {
+        return true;
+    }
+    let mut own = around.into_iter().skip(shared.len()).skip_while(|a| a.passes_knockout_through());
+    // The element hides at full object opacity, but what is in it hides only as far as it paints.
+    match own.next() {
+        Some(element) => h.in_element || element.knockout_shape || has_effects(element) || own.any(Node::shows_own_transparency),
+        None => h.as_element,
+    }
 }
 
 /// Whether the flat art of `objects` of `src`, in paint order, needs the groups and layers around them
@@ -6433,8 +6537,62 @@ pub fn see_through_clip_layers(d: &Document, layers: &[NodeId], o: &FlattenOptio
     Ok(out)
 }
 
+/// Whether an enabled mask is a solid white rectangle covering the element's reach.
+fn mask_leaves_full_coverage(mask: &vectorcraft_doc::OpacityMask, reach: Rect) -> bool {
+    let art = &mask.art;
+    if mask.disabled || mask.invert || !art.visible || !art.has_default_transparency() || !art.appearance.effects.is_empty() {
+        return false;
+    }
+    let mut items =
+        art.appearance.items.iter().filter(|i| {
+            i.visible() && (!i.paint().is_none() || !i.effects().is_empty() || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+        });
+    let Some(AppearanceItem::Fill(fill)) = items.next() else { return false };
+    if items.next().is_some()
+        || !(fill.opacity >= 1.0
+            && fill.blend == BlendMode::Normal
+            && fill.effects.is_empty()
+            && matches!(&fill.paint, Paint::Solid { color, swatch: None, tint } if *color == Color::WHITE && *tint >= 1.0))
+    {
+        return false;
+    }
+    let NodeKind::Path { path, live: None, guide: false, .. } = &art.kind else { return false };
+    let [outline] = path.subpaths.as_slice() else { return false };
+    let [a, b, c, d] = outline.anchors.as_slice() else { return false };
+    let bounds = Rect::from_points(a.p, c.p);
+    outline.closed
+        && finite(&bounds)
+        && bounds.area() > 0.0
+        && (0..4).all(|i| outline.segment_is_line(i))
+        && ((b.p == Point::new(a.p.x, c.p.y) && d.p == Point::new(c.p.x, a.p.y))
+            || (d.p == Point::new(a.p.x, c.p.y) && b.p == Point::new(c.p.x, a.p.y)))
+        && finite(&reach)
+        && bounds.union(reach) == bounds
+}
+
+/// Whether art at 0% opacity or with a mask that can hide it in clipping layer `id` of `d` knocks out the fill
+/// that the clipping path of the layer paints behind it. Nothing flat takes the place of such art where it
+/// is clear, so that fill would show there. The frame of clipping type is not knocked out.
+fn clear_art_erases_clip_paint(d: &Document, id: NodeId) -> bool {
+    let Some((layer, clip)) = d.node(id).and_then(|layer| Some((layer, layer.clipping_path()?))) else { return false };
+    let around = own_layers(d, id, None).into_iter().fold(d.page_knockout, |knockout, a| a.knocks_out(knockout));
+    if !layer.knocks_out(around) || clip.clip_paint().fill.is_none() {
+        return false;
+    }
+    let shows = |r: Rect| bounds_in_clip(layer, r).is_some_and(|r| r.area() > 0.0);
+    let members = layer.children().into_iter().flatten().filter(|c| c.visible && c.id != clip.id && !c.is_guide());
+    let erases = |e: &Node| {
+        let bounds = reach(e);
+        let hides = |m: &vectorcraft_doc::OpacityMask| !m.disabled && !bounds.is_some_and(|r| mask_leaves_full_coverage(m, r));
+        let clear = e.opacity <= 0.0 || e.extras().mask.as_deref().is_some_and(hides);
+        e.visible && !e.knockout_shape && clear && bounds.is_none_or(shows)
+    };
+    members.flat_map(|c| elements_of(c)).any(erases)
+}
+
 /// Those of `layers`, clipping layers of `d`, that flatten with the paint of their clipping path when
-/// `roots` flatten: the ones [`see_through_clip_layers`] finds, and those whose paint the flat art of
+/// `roots` flatten: the ones [`see_through_clip_layers`] finds, those with clear art that knocks out that
+/// paint in a file ([`clear_art_erases_clip_paint`]), and those whose paint the flat art of
 /// see-through objects above them would cover, or would cover flat art of objects drawn over it
 /// ([`CoveredClips::changed_by_flat_art`]), less those inside another one. `layers` and `roots` are in
 /// paint order. Copies of a Repeat whose selected sources are placed before they flatten
@@ -6445,6 +6603,8 @@ pub fn flattened_clip_layers(d: &Document, layers: &[NodeId], roots: &[NodeId], 
     }
     let painted: Vec<_> = layers.iter().copied().filter(|id| d.node(*id).is_some_and(clip_paints)).collect();
     let mut found: HashSet<NodeId> = see_through_clip_layers(d, layers, o, regions)?.into_iter().collect();
+    // In the document the clear art stays as it is instead ([`ClearObjects`]).
+    found.extend(painted.iter().copied().filter(|id| !o.in_layers && clear_art_erases_clip_paint(d, *id)));
     let inside = |d: &Document, id: NodeId, found: &HashSet<NodeId>| d.ancestry(id).is_some_and(|a| a.iter().any(|a| *a != id && found.contains(a)));
     let mut placed = None;
     const MAX_ROUNDS: usize = 4;
@@ -7155,8 +7315,11 @@ pub fn apply_with_repeat_placement(
             pieces[usize::from(wraps)].nodes.push(Arc::new(raster_node(d, r)));
             rasterized += 1;
         }
-        // Such objects knock out the art below them only as far as their opacity goes.
-        let shaped = f.roots.iter().all(|r| d.node(*r).is_some_and(|n| knocks_out_by_alpha(n).1));
+        // Such objects knock out the art below them only as far as their opacity goes, and so do those in a
+        // knockout group that hide it as they paint.
+        let in_knockout = own_layers(d, f.place, None).into_iter().fold(d.page_knockout, |knockout, a| a.knocks_out(knockout));
+        let shapes_by_alpha = |e: &&Node| e.knockout_shape || (in_knockout && hides_as_it_paints(e));
+        let shaped = f.roots.iter().all(|r| d.node(*r).is_some_and(|n| elements_of(n).iter().all(shapes_by_alpha)));
         for (path, fill) in f.regions {
             let (line, wraps) = (fill.line, fill.wraps);
             let mut n = shape_node(d, path, None);
@@ -7881,6 +8044,34 @@ mod tests {
     use vectorcraft_doc::{PatternDef, Symbol};
 
     use super::*;
+
+    #[test]
+    fn clear_art_erases_clip_paint_only_if_it_makes_a_hole() {
+        let element = Rect::new(20.0, 20.0, 40.0, 40.0);
+        let partial = Rect::new(25.0, 25.0, 35.0, 35.0);
+        let full = element.inflate(2.0, 2.0);
+        for (knockout, opacity, mask, erases) in
+            [(true, 0.0, None, true), (true, 1.0, Some(partial), true), (true, 1.0, Some(full), false), (false, 0.0, None, false)]
+        {
+            let mut d = Document::new(100.0, 100.0);
+            d.page_knockout = knockout;
+            let mut square =
+                |bounds, color| Node::path(d.alloc_id(), shapes::rectangle(bounds), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+            let mut clip = square(Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+            clip.set_clipping_path(true);
+            let mut art = square(element, Color::BLACK);
+            art.opacity = opacity;
+            if let Some(bounds) = mask {
+                art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(bounds, Color::WHITE), true)));
+            }
+            let layer = Arc::make_mut(&mut d.layers[0]);
+            let id = layer.id;
+            *layer.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+            layer.set_clips(true);
+
+            assert_eq!(clear_art_erases_clip_paint(&d, id), erases, "{knockout}, {opacity}, {mask:?}");
+        }
+    }
 
     /// The flat art does not take the place of an image that stays. When the other objects have no place
     /// in common, the image flattens with them.

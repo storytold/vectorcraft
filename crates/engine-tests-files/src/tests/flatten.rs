@@ -1765,6 +1765,44 @@ fn files_show_the_paint_of_a_clipping_path_under_see_through_art_above() {
     }
 }
 
+/// On a knockout page, art in a clipping layer that is clear removes the fill of the clipping path below it.
+/// Files without transparency leave the same hole, for an object at 0% opacity and for the parts of an
+/// object that its opacity mask hides.
+#[test]
+fn files_keep_the_hole_that_clear_art_makes_in_the_fill_of_a_clipping_layer() {
+    use vectorcraft_doc::{LayerColor, OpacityMask};
+
+    let _settings = settings_lock();
+    for masked in [false, true] {
+        let mut s = session();
+        s.edit("Fixture", |d, _| {
+            d.page_knockout = true;
+            let mut path = solid_art(d, Rect::new(40.0, 40.0, 160.0, 160.0), "#ffe000", 1.0);
+            path.set_clipping_path(true);
+            let mut red = solid_art(d, Rect::new(80.0, 80.0, 120.0, 120.0), "#ff0000", if masked { 1.0 } else { 0.0 });
+            if masked {
+                let window = solid_art(d, Rect::new(95.0, 95.0, 105.0, 105.0), "#ffffff", 1.0);
+                red.extras_mut().mask = Some(Box::new(OpacityMask::new(window, true)));
+            }
+            let mut holder = Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(1));
+            *holder.children_mut().unwrap() = vec![Arc::new(path), Arc::new(red)];
+            holder.set_clips(true);
+            d.layers.push(Arc::new(holder));
+            Ok(())
+        })
+        .unwrap();
+        let before = picture(&s);
+        let (fill, hole) = (Point::new(60.0, 60.0), Point::new(87.0, 87.0));
+        assert_eq!([fill, hole].map(|at| pixel(&before, at)), [[255, 224, 0], [255, 255, 255]], "masked {masked}: the canvas");
+        for (format, file) in files_without_transparency(&mut s) {
+            let after = Renderer::new().render_region(&file, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+            // The fill, the hole, the middle of the red art and the paper.
+            let points = [(60.0, 60.0), (87.0, 87.0), (100.0, 100.0), (20.0, 20.0)];
+            assert_same_colors(&before, &after, &points, &format!("masked {masked}, {format}"));
+        }
+    }
+}
+
 /// Flatten Transparency of all the art keeps the opaque paint of a clipping path under the flat art of
 /// a layer above: a clipping layer then flattens with its clipping path. The clip group whose path
 /// paints becomes part of the image.
@@ -3034,6 +3072,63 @@ fn flat_art_keeps_a_knockout_shape_that_follows_its_opacity() {
             }
         }
     }
+}
+
+/// On a knockout page, art with a see-through fill shows the art below it through the fill, and so does its
+/// flat art, over selected art in a group with Knockout Group off or on, and when a plain group holds it.
+#[test]
+fn flat_art_of_a_see_through_fill_shows_the_art_below_it_on_a_knockout_page() {
+    use vectorcraft_doc::Knockout;
+
+    let _settings = settings_lock();
+    for knockout in [Knockout::Off, Knockout::On] {
+        for grouped in [false, true] {
+            for preserve_alpha in [false, true] {
+                let case = format!("Knockout Group {knockout:?}, in a group {grouped}, preserveAlpha {preserve_alpha}");
+                let mut ids = vec![];
+                let mut s = session_with(|d| {
+                    d.page_knockout = true;
+                    let blue = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#0000ff", 1.0);
+                    let blue_id = blue.id;
+                    let mut red = solid_art(d, Rect::new(60.0, 60.0, 160.0, 90.0), "#ff0000", 1.0);
+                    red.appearance.fill_mut().unwrap().opacity = 0.5;
+                    let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue)]);
+                    group.knockout = knockout;
+                    let red = if grouped { Node::group(d.alloc_id(), vec![Arc::new(red)]) } else { red };
+                    ids = vec![blue_id, red.id];
+                    vec![Arc::new(group), Arc::new(red)]
+                });
+                let [over_blue, alone] = [(80.0, 75.0), (140.0, 75.0)].map(|(x, y)| pixel(&picture(&s), Point::new(x, y)));
+                assert_ne!(over_blue, alone, "{case}: the blue art shows through the fill");
+                // On the blue art, the red art over it, and the red art alone.
+                let points = [(30.0, 50.0), (80.0, 75.0), (140.0, 75.0)];
+                assert_flattens(&mut s, &ids, &ids[1..], preserve_alpha, &points, &case);
+            }
+        }
+    }
+}
+
+/// On a knockout page, art at 50% opacity in an isolated group is one element with that group, so the art
+/// below shows through it. Without `preserveAlpha` its flat art has the colors of both.
+#[test]
+fn flat_art_in_an_isolated_group_shows_the_art_below_it_on_a_knockout_page() {
+    let _settings = settings_lock();
+    let mut ids = vec![];
+    let mut s = session_with(|d| {
+        d.page_knockout = true;
+        let blue = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#0000ff", 1.0);
+        let red = solid_art(d, Rect::new(60.0, 60.0, 160.0, 90.0), "#ff0000", 0.5);
+        ids = vec![blue.id.0, red.id.0];
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(red)]);
+        group.isolate = true;
+        vec![Arc::new(blue), Arc::new(group)]
+    });
+    let before = picture(&s);
+    let [over_blue, alone] = [(80.0, 75.0), (140.0, 75.0)].map(|(x, y)| pixel(&before, Point::new(x, y)));
+    assert_ne!(over_blue, alone, "the blue art shows through the group");
+    flatten(&mut s, json!({"ids": ids, "preserveAlpha": false}));
+    assert!(!exists(&s, ids[1]), "the see-through art is flattened");
+    assert_same_colors(&before, &picture(&s), &[(30.0, 50.0), (80.0, 75.0), (140.0, 75.0)], "isolated group");
 }
 
 /// In a knockout group, see-through art whose opacity defines its knockout shape shows the selected art

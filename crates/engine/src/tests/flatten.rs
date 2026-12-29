@@ -1017,6 +1017,59 @@ fn art_that_draws_nothing_is_not_counted_or_flattened() {
     }
 }
 
+/// Type, and in the layer above it an object whose symbol or pattern tile holds a blue square beside the type
+/// and a red rectangle at 0% opacity over it. → the type and that object.
+fn clear_art_in_a_definition(kind: &str) -> (Session, [u64; 2]) {
+    let mut s = session();
+    let text = run(&mut s, "text.create", json!({"x": 20, "y": 80, "text": "Hi", "size": 48}))["id"].as_u64().unwrap();
+    let ids = [rect(&mut s, 140.0, 140.0, 40.0, 40.0, "#0080ff"), rect(&mut s, 10.0, 30.0, 100.0, 80.0, "#ff0000")];
+    let top = rect(&mut s, 10.0, 30.0, 170.0, 150.0, "#0080ff");
+    move_to_layer_above(&mut s, &[top]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(ids[1])).unwrap().opacity = 0.0;
+    let art = ids.map(|id| doc.remove(NodeId(id)).unwrap()).to_vec();
+    if kind == "symbol" {
+        let art = std::sync::Arc::new(Node::group(doc.alloc_id(), art));
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Pair".into(), art, dynamic: false });
+        *doc.node_mut(NodeId(top)).unwrap() = Node::new(NodeId(top), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Default::default() });
+    } else {
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Pair", art));
+        let look = vectorcraft_doc::Appearance::basic(Paint::Pattern { pattern: "Pair".into(), xf: Default::default() }, Paint::None, 0.0);
+        doc.node_mut(NodeId(top)).unwrap().appearance = look.into();
+    }
+    (s, [text, top])
+}
+
+/// Art at 0% opacity in a symbol or in a pattern tile does not count as transparency: the type under an
+/// instance or under a pattern fill stays type in a flattened document, the Flattener Preview counts neither,
+/// and Flatten Transparency keeps both.
+#[test]
+fn clear_art_in_a_symbol_or_a_pattern_tile_leaves_the_type_below_it() {
+    let _settings = settings_lock();
+    for kind in ["symbol", "pattern"] {
+        let (mut s, [text, top]) = clear_art_in_a_definition(kind);
+        for no_transparency in [None, Some(Default::default())] {
+            let what = format!("{kind}, file without transparency {}", no_transparency.is_some());
+            let options = crate::cmd::FlattenOptions { no_transparency, ..Default::default() };
+            let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().expect("a document without that art");
+            assert!(flat.node(NodeId(text)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))), "{what}: the type stays");
+            assert_eq!(flat.node(NodeId(top)), Some(&node(&s, top)), "{what}: the object over it stays");
+        }
+        let ids = json!({"ids": [text, top]});
+        for options in [json!({}), ids.clone()] {
+            for highlight in ["transparentObjects", "allAffected"] {
+                assert_eq!(previewed(&mut s, highlight, options.clone()), [0u64; 0], "{kind}, {highlight}, {options}");
+            }
+        }
+        let before = (node(&s, text), node(&s, top));
+        assert_eq!(flatten(&mut s, ids), (vec![text, top], 0, 0), "{kind}");
+        assert_eq!((node(&s, text), node(&s, top)), before, "{kind}");
+        let doc = &s.doc().unwrap().doc;
+        let members = if kind == "symbol" { doc.symbols.last().unwrap().art.children().unwrap() } else { &doc.patterns.last().unwrap().art };
+        assert_eq!(members.len(), 2, "{kind}: the document keeps the clear art");
+    }
+}
+
 /// The Flattener Preview of a group by its id highlights the type in it that shows, and not the type at 0%
 /// opacity beside it. With text wrap options on the group, whose outline takes in that type, both count.
 #[test]

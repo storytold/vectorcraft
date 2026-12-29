@@ -4847,12 +4847,12 @@ impl Document {
 
     /// Whether [`Self::with_placed_art`] added the symbol `name` to this prepared document. One of
     /// the document's own can have such a name too.
-    pub(crate) fn mounted_symbol(&self, name: &str) -> bool {
+    pub fn mounted_symbol(&self, name: &str) -> bool {
         self.placed_reads.mounted.symbols.contains(name)
     }
 
     /// [`Self::mounted_symbol`] for the pattern swatch `name`.
-    pub(crate) fn mounted_pattern(&self, name: &str) -> bool {
+    pub fn mounted_pattern(&self, name: &str) -> bool {
         self.placed_reads.mounted.patterns.contains(name)
     }
 
