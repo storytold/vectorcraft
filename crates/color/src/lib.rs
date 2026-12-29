@@ -368,15 +368,18 @@ impl Color {
             gray.lerp_keep_model(&colored(), tinted)
         }
     }
-    /// Two colors of black ink alone ([`Color::black_ink`]) mixed at `t` in that ink: a gray
-    /// between two grays, else a CMYK color. `None` when either color has another ink.
-    pub(crate) fn lerp_black(&self, other: &Color, t: f32) -> Option<Color> {
-        let (from, to) = (self.black_ink()?, other.black_ink()?);
-        let k = from + (to - from) * t;
-        Some(match (self, other) {
-            (Color::Gray { .. }, Color::Gray { .. }) => Color::gray(k),
-            _ => Color::cmyk(0.0, 0.0, 0.0, k),
-        })
+    /// Two colors given in inks, CMYK or gray, mixed at `t` in their inks: a gray between two grays, else a
+    /// CMYK color, a gray as black ink alone. `None` when either is in another model.
+    pub(crate) fn lerp_inks(&self, other: &Color, t: f32) -> Option<Color> {
+        let inks = |color: &Color| match *color {
+            Color::Gray { k } => Some(Color::cmyk(0.0, 0.0, 0.0, k)),
+            Color::Cmyk { .. } => Some(*color),
+            Color::Rgb { .. } | Color::Lab { .. } => None,
+        };
+        match (self, other) {
+            (Color::Gray { .. }, Color::Gray { .. }) => Some(self.lerp_keep_model(other, t)),
+            _ => Some(inks(self)?.lerp_keep_model(&inks(other)?, t)),
+        }
     }
     /// The colour model this colour is authored in.
     pub fn model(&self) -> cms::Model {
