@@ -744,6 +744,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("overrideCharColor", "Type", "Graphic Styles", "Graphic Styles Override Character Color", bool),
     // Object → Pattern → Tile Edge Color
     p!("patternTileEdgeColor", "Guides & Grid", "Pattern Editing", "Tile Edge Color", color),
+    p!("transparencyGridByDefault", "Guides & Grid", "Transparency Grid", "Show Transparency Grid by Default", bool),
     p!("transparencyGridOverride", "Guides & Grid", "Transparency Grid", "Override Per-Document Transparency Grid Settings", bool),
     p!(
         "transparencyGridSize",
