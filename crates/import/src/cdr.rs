@@ -15,8 +15,7 @@ use std::sync::Arc;
 use craft_cdr::model::{self as cd, LayerKind};
 use craft_cdr::{Limits, ReadAt, ReadError, Warning};
 use kurbo::{Affine, Rect};
-use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
-use vectorcraft_doc::node::MAX_READ_NODES;
+use vectorcraft_doc::node::SAVE_LIMITS;
 use vectorcraft_doc::source::{Chunks, OpenFile, Source, SourceError};
 use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, NodeKind};
 
@@ -482,7 +481,7 @@ fn build(
         warnings.push(warning.to_string());
     }
     doc.limit_depth_noting(&mut warnings);
-    if b.is_too_large_to_save(&doc, (MAX_READ_NODES, MAX_READ_ANCHORS)) {
+    if b.is_too_large_to_save(&doc, SAVE_LIMITS) {
         warnings.push(TOO_LARGE_TO_SAVE.to_string());
     }
     Ok((doc, warnings, b.frames_emptied))
