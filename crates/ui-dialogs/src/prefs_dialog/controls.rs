@@ -15,6 +15,8 @@ const NUMBERS: &[(&str, u8, Option<f64>)] = &[
     ("snapToPointTolerance", 1, None),
     ("hideCornerWidgetAbove", 0, None),
     ("trackingIncrement", 0, None),
+    ("rotationTickStep", 3, None),
+    ("rotationShiftStep", 3, None),
     ("snappingTolerance", 1, None),
 ];
 

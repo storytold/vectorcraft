@@ -18,8 +18,9 @@ use vectorcraft_doc::placed_document::{FileArt, SourceArt, largest_baked_use, re
 use vectorcraft_doc::{Document, Node, NodeKind, Scaling};
 
 use crate::bake::bake_appearance_for_effects;
+use crate::reshape::separate_type_paint;
 use crate::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
-use crate::{bake_appearance, bake_container_appearance, bake_type_appearance, outline_text, paint_groups, separate_clipping_text_paint};
+use crate::{bake_appearance, bake_container_appearance, bake_type_appearance, outline_text, paint_groups};
 
 /// Most objects that baking the appearance of one group may generate, the art of the live objects in
 /// it included, before that art is charged to the limit of the caller, such as print's.
@@ -151,13 +152,6 @@ pub fn clip_region_hooks(symbols: Option<&Document>) -> Hooks<'_> {
         takes_shapes: Some(crate::holds_pathfinder),
         ..Default::default()
     }
-}
-
-/// Clip group or clipping layer `n` with what its clipping type paints as art of its own, before an
-/// envelope bends it ([`Hooks::separate_clip`]). The type stays type, so its effects reshape the
-/// region and the paint alike.
-pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
-    separate_clipping_text_paint(n, true)
 }
 
 /// The tiles that pattern swatch `name` of `doc`, placed by `xf`, lays over `region` for an envelope

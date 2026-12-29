@@ -248,6 +248,166 @@ fn commands_that_change_a_named_object_refuse_one_that_cannot_be_edited() {
     }
 }
 
+/// A document with an object on its second artboard that `command` changes → (the session, the object).
+/// Nothing is selected.
+fn art_for(command: &str) -> (Session, NodeId) {
+    let (mut s, _, second) = two_rectangles();
+    let ids = json!([second.0]);
+    let id = |made: Value| NodeId(made["id"].as_u64().unwrap());
+    let target = match command {
+        "object.objectsOnPath.expand" => {
+            let object = rect(&mut s, 340.0);
+            id(run(&mut s, "object.objectsOnPath.attach", json!({"path": second.0, "ids": [object.0]})))
+        }
+        "effect.expandAppearance" => {
+            run(&mut s, "effect.apply", json!({"ids": ids, "effect": "path.offsetPath", "params": {"offset": 2}, "item": null}));
+            second
+        }
+        "effect.expandAsWireframes" => {
+            run(&mut s, "effect.apply", json!({"ids": ids, "effect": "threeD.extrude", "params": {}, "item": null}));
+            second
+        }
+        "object.expandBrush" => {
+            run(&mut s, "brush.apply", json!({"ids": ids, "name": "3 pt. Round"}));
+            second
+        }
+        "type.convertToAreaType" => id(run(&mut s, "text.create", json!({"x": 310, "y": 50, "text": "Hi"}))),
+        "type.convertToPointType" => id(run(&mut s, "text.create", json!({"x": 310, "y": 20, "area": {"width": 60, "height": 40}, "text": "Hi"}))),
+        "transparency.releaseOpacityMask" => {
+            let mask = rect(&mut s, 320.0);
+            id(run(&mut s, "transparency.makeOpacityMask", json!({"ids": [second.0, mask.0]})))
+        }
+        "shaper.release" | "shaper.expand" => id(run(&mut s, "shaper.scribble", json!({"points": [[310, 10], [325, 25]], "ids": ids}))),
+        "livePaint.gapOptions" => made_from(&mut s, second, "livePaint.make", json!({})),
+        "imageTrace.setView" => {
+            run(&mut s, "paint.setFill", json!({"ids": ids, "color": "#000000"}));
+            let image = made_from(&mut s, second, "object.rasterize", json!({"ppi": 72}));
+            made_from(&mut s, image, "imageTrace.make", json!({}))
+        }
+        _ => panic!("no art for {command}"),
+    };
+    run(&mut s, "select.none", json!({}));
+    (s, target)
+}
+
+/// The commands that expand, convert or release a named object, Gap Options and Image Trace View refuse
+/// one that cannot be edited.
+#[test]
+fn expand_convert_and_release_commands_refuse_an_object_that_cannot_be_edited() {
+    for (command, key, params) in [
+        ("object.objectsOnPath.expand", "ids", json!({})),
+        ("effect.expandAppearance", "ids", json!({})),
+        ("effect.expandAppearance", "id", json!({})),
+        ("effect.expandAsWireframes", "ids", json!({})),
+        ("object.expandBrush", "ids", json!({})),
+        ("type.convertToAreaType", "ids", json!({})),
+        ("type.convertToPointType", "id", json!({})),
+        ("transparency.releaseOpacityMask", "id", json!({})),
+        ("shaper.release", "id", json!({})),
+        ("shaper.expand", "id", json!({})),
+        ("livePaint.gapOptions", "ids", json!({"detect": true, "size": 7})),
+        ("imageTrace.setView", "id", json!({"view": "outlines"})),
+    ] {
+        let naming = |target: NodeId| {
+            let mut given = params.clone();
+            given[key] = if key == "ids" { json!([target.0]) } else { json!(target.0) };
+            given
+        };
+        for state in STATES {
+            let (mut s, target) = art_for(command);
+            protect(&mut s, target, state);
+            refused(&mut s, command, &naming(target), &refusal(target));
+        }
+        // With the object editable, the same call is one undo step.
+        let (mut s, target) = art_for(command);
+        let steps = s.doc().unwrap().history.undo.len();
+        run(&mut s, command, naming(target));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}");
+    }
+}
+
+/// Convert To Area Type checks the point type inside a named group. The selected group converts whole.
+#[test]
+fn converting_type_checks_the_type_inside_a_named_group() {
+    let (mut s, _, second) = two_rectangles();
+    let texts = [10, 30].map(|y| run(&mut s, "text.create", json!({"x": 310, "y": y, "text": "Hi"}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [second.0, texts[0], texts[1]]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.none", json!({}));
+    change(&mut s, NodeId(texts[1]), |n| n.locked = true);
+    refused(&mut s, "type.convertToAreaType", &json!({"ids": [group]}), &refusal(NodeId(texts[1])));
+    run(&mut s, "select.set", json!({"ids": [group]}));
+    assert_eq!(run(&mut s, "type.convertToAreaType", json!({}))["ids"], json!(texts));
+}
+
+/// The commands that expand a compound path refuse a locked or hidden path of it that is named on its own.
+/// They skip the check for a path named with its compound path.
+#[test]
+fn expanding_a_compound_path_checks_a_path_of_it_named_on_its_own() {
+    for command in ["object.expandBrush", "effect.expandAsWireframes", "effect.expandAppearance"] {
+        for locked in [true, false] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+            let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 60.0));
+            run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+            run(&mut s, "object.compoundPath.make", json!({}));
+            let compound = s.doc().unwrap().selection.objects[0];
+            if command == "object.expandBrush" {
+                run(&mut s, "brush.apply", json!({"ids": [compound.0], "name": "3 pt. Round"}));
+            } else {
+                let effect = if command == "effect.expandAppearance" { "path.offsetPath" } else { "threeD.extrude" };
+                run(&mut s, "effect.apply", json!({"ids": [compound.0], "effect": effect, "params": {}, "item": null}));
+            }
+            run(&mut s, "select.none", json!({}));
+            change(&mut s, b, |n| (n.locked, n.visible) = (locked, locked));
+            refused(&mut s, command, &json!({"ids": [b.0]}), &refusal(b));
+            let steps = s.doc().unwrap().history.undo.len();
+            run(&mut s, command, json!({"ids": [compound.0, b.0]}));
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}, locked: {locked}");
+        }
+    }
+}
+
+/// Expand Appearance takes a named group that holds a locked object, which stays locked. With
+/// `target: "contents"` it expands each object in the group on its own and refuses the locked one.
+#[test]
+fn expanding_a_named_group_keeps_a_locked_object_in_it_locked() {
+    let (mut s, second) = art_for("effect.expandAppearance");
+    let other = rect(&mut s, 350.0);
+    run(&mut s, "select.set", json!({"ids": [second.0, other.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.none", json!({}));
+    change(&mut s, second, |n| n.locked = true);
+    refused(&mut s, "effect.expandAppearance", &json!({"ids": [group.0], "target": "contents"}), &refusal(second));
+    run(&mut s, "effect.expandAppearance", json!({"ids": [group.0]}));
+    let members = s.doc().unwrap().doc.node(group).unwrap().children().unwrap().clone();
+    assert_eq!(members.iter().map(|m| m.locked).collect::<Vec<_>>(), [true, false]);
+    assert!(members[0].appearance.effects.is_empty(), "the locked object expands with the group");
+
+    // A locked object with nothing to expand does not stop the others.
+    let (mut s, second) = art_for("effect.expandAppearance");
+    let plain = rect(&mut s, 350.0);
+    run(&mut s, "select.none", json!({}));
+    change(&mut s, plain, |n| n.locked = true);
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "effect.expandAppearance", json!({"ids": [second.0, plain.0]}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+
+    // With plain contents, a locked group's own effect stays in place while the other object expands.
+    let (mut s, second) = art_for("effect.expandAppearance");
+    let (plain, other) = (rect(&mut s, 345.0), rect(&mut s, 350.0));
+    run(&mut s, "select.set", json!({"ids": [plain.0, other.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "effect.apply", json!({"ids": [group.0], "effect": "path.offsetPath", "params": {"offset": 2}, "item": null}));
+    run(&mut s, "select.none", json!({}));
+    change(&mut s, group, |n| n.locked = true);
+    let before = s.doc().unwrap().doc.node(group).unwrap().clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "effect.expandAppearance", json!({"ids": [group.0, second.0], "target": "contents"}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    assert_eq!(s.doc().unwrap().doc.node(group), Some(&before));
+}
+
 /// With `keepArt` the objects stay where they are, so New Symbol and Redefine Symbol take one that
 /// cannot be edited.
 #[test]
