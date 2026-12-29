@@ -7,8 +7,8 @@ use serde_json::json;
 use std::sync::Arc;
 use vectorcraft_color::{BlendMode, Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, RubySpan, StrokeAlign, StrokeLayer, Symbol,
-    TextKind, TextObject, TextRun, WidthProfile,
+    Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, PatternDef, RubySpan, StrokeAlign,
+    StrokeLayer, Symbol, TextKind, TextObject, TextRun, WidthProfile,
 };
 use vectorcraft_effects::{PixelFx, RasterFx};
 use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, base64_encode, export, export_full, import_with_report};
@@ -410,6 +410,35 @@ fn an_inner_glow_keeps_unpainted_geometry_that_does_not_reopen() {
         assert_eq!(svg.contains(KEPT), kept, "{svg}");
     }
 
+    let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    let tile = Arc::new(Node::path(NodeId(102), shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)), Appearance::default_art()));
+    for (art, kept) in [(vec![], true), (vec![tile], false)] {
+        let path = Node::path(NodeId(101), shapes::rectangle(rect), Appearance::basic(pattern.clone(), Paint::None, 0.0));
+        let mut d = grouped(path, false);
+        d.patterns.push(PatternDef::new("Tile", art));
+        let svg = export(&d, &opts);
+        assert!(svg.contains(OUTLINED), "{svg}");
+        assert_eq!(svg.contains(KEPT), kept, "{svg}");
+    }
+
+    let mut thin = Node::path(NodeId(101), shapes::rectangle(rect), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.1));
+    thin.appearance.stroke_mut().unwrap().opacity = 0.0;
+    let d = grouped(thin, false);
+    for (decimals, kept) in [(0, true), (1, false)] {
+        let svg = export(&d, &ExportOptions { decimals, ..Default::default() });
+        assert!(svg.contains(OUTLINED), "{svg}");
+        assert_eq!(svg.contains(KEPT), kept, "{svg}");
+    }
+
+    let xf = Affine::translate(rect.origin().to_vec2()) * Affine::scale_non_uniform(rect.width(), rect.height());
+    let frame = ImageObject { key: "green".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+    let mut d = grouped(Node::new(NodeId(101), NodeKind::Image(Box::new(frame))), false);
+    let svg = export(&d, &opts);
+    assert!(svg.contains(KEPT), "{svg}");
+    d.images.insert("green".into(), ImageBlob::new("image/png", green_pixel()));
+    let svg = export(&d, &opts);
+    assert!(svg.contains(OUTLINED) && !svg.contains(KEPT), "{svg}");
+
     let triangle = PathData::single(SubPath::polyline(&[Point::new(30.0, 44.0), Point::new(30.0, 76.0), Point::new(52.0, 60.0)], false));
     let path = Node::path(NodeId(101), triangle, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     let mut d = grouped(path, false);
@@ -630,13 +659,19 @@ fn effects_on_a_contour_fill_keep_the_outline_of_the_path() {
     }
 }
 
+/// An opaque green pixel encoded as PNG.
+fn green_pixel() -> Vec<u8> {
+    let mut png = Vec::new();
+    let green = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 128, 0, 255])));
+    green.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    png
+}
+
 /// The glow of an image comes from its pixels, which a silhouette of the frame is not: the file keeps the
 /// filter of the image with its stroke, and a warning says where that differs from the canvas.
 #[test]
 fn an_inner_glow_on_a_stroked_image_is_reported() {
-    let mut png = Vec::new();
-    let green = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 128, 0, 255])));
-    green.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let png = green_pixel();
     for stroked in [false, true] {
         let mut d = Document::new(200.0, 120.0);
         d.images.insert("green".into(), ImageBlob::new("image/png", png.clone()));

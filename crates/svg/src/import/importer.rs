@@ -1754,6 +1754,28 @@ mod tests {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="200">{body}</svg>"#)
     }
 
+    /// A marked custom filter folds onto a shadowed path after its shadow.
+    #[test]
+    fn a_marked_custom_filter_folds_onto_shadowed_art() {
+        let svg = svg_of(
+            r##"<defs>
+              <filter id="shadow" color-interpolation-filters="sRGB"><feDropShadow dx="4" dy="5" stdDeviation="2"/></filter>
+              <filter id="blur" data-vc-from-outline="true" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="2 3"/></filter>
+            </defs>
+            <g filter="url(#blur)"><rect x="50" y="50" width="60" height="40" filter="url(#shadow)"/></g>"##,
+        );
+        let (doc, warnings) = crate::import_with_report(&svg).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut filtered = vec![];
+        doc.walk(|n| {
+            if !n.appearance.effects.is_empty() {
+                let ids = n.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>();
+                filtered.push((matches!(n.kind, NodeKind::Path { .. }), ids));
+            }
+        });
+        assert_eq!(filtered, [(true, vec!["stylize.dropShadow", "svg.filter"])]);
+    }
+
     /// A `w` × `h` PNG of pixels made from `seed`.
     fn png(w: u32, h: u32, seed: u32) -> Vec<u8> {
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
