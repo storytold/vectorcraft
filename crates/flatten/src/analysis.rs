@@ -4070,40 +4070,45 @@ mod tests {
     }
 
     /// The frame that clipping type paints is an object with an id of its own once the type is
-    /// outlined. Its random Transform effect keeps the move that the id of the type gives it.
+    /// outlined. Its random Transform effect keeps the move that the id of the type gives it, and the
+    /// art of its opacity mask keeps its own, also while the mask is disabled.
     #[test]
     fn the_frame_of_outlined_clipping_type_keeps_its_random_move() {
         use vectorcraft_doc::random_transform::share;
         use vectorcraft_doc::{TextKind, TextObject};
 
-        let mut d = Document::new(100.0, 100.0);
-        let mut text = TextObject::point(craft_geom::Point::ZERO, "", Default::default());
-        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)) };
-        let mut look = Appearance::default_art();
-        look.effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30, "random": true}), visible: true }];
-        text.type_path_paint = Some(Box::new(look.clone()));
-        let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
-        text.set_clipping_path(true);
-        let id = text.id;
-        let mut mask = black_square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
-        mask.appearance.effects = look.effects;
-        let mask_id = mask.id;
-        text.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
-        let art = black_square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
-        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(text), Arc::new(art)]);
-        holder.set_clips(true);
-        let layer = d.layers[0].id;
-        d.insert(Some(layer), 0, holder).unwrap();
+        for disabled in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+            text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)) };
+            let mut look = Appearance::default_art();
+            look.effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30, "random": true}), visible: true }];
+            text.type_path_paint = Some(Box::new(look.clone()));
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.set_clipping_path(true);
+            let id = text.id;
+            let mut mask = black_square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
+            mask.appearance.effects = look.effects;
+            let mask_id = mask.id;
+            let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+            mask.disabled = disabled;
+            text.extras_mut().mask = Some(Box::new(mask));
+            let art = black_square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
+            let mut holder = Node::group(d.alloc_id(), vec![Arc::new(text), Arc::new(art)]);
+            holder.set_clips(true);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, holder).unwrap();
 
-        let out = outline_text_in_place(&mut d, id, &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap().unwrap();
-        let [frame] = out.painted.as_slice() else { panic!("the frame is all that the type paints: {:?}", out.painted) };
-        assert_ne!(frame.id, id);
-        let frame = d.node(frame.id).unwrap();
-        for (drawn, seed) in [(frame, id), (&*frame.extras().mask.as_ref().unwrap().art, mask_id)] {
-            let [effect] = drawn.appearance.effects.as_slice() else { panic!("the frame and its mask keep their effect") };
-            let moved = effect.params["moveH"].as_f64().unwrap();
-            assert!((moved - 30.0 * share(seed.0, 2)).abs() < 1e-9, "{}", effect.params);
-            assert_eq!(effect.params["random"], serde_json::json!(false));
+            let out = outline_text_in_place(&mut d, id, &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap().unwrap();
+            let [frame] = out.painted.as_slice() else { panic!("the frame is all that the type paints: {:?}", out.painted) };
+            assert_ne!(frame.id, id);
+            let frame = d.node(frame.id).unwrap();
+            for (drawn, seed) in [(frame, id), (&*frame.extras().mask.as_ref().unwrap().art, mask_id)] {
+                let [effect] = drawn.appearance.effects.as_slice() else { panic!("the frame and its mask keep their effect") };
+                let moved = effect.params["moveH"].as_f64().unwrap();
+                assert!((moved - 30.0 * share(seed.0, 2)).abs() < 1e-9, "disabled mask: {disabled}, {}", effect.params);
+                assert_eq!(effect.params["random"], serde_json::json!(false), "disabled mask: {disabled}");
+            }
         }
     }
 

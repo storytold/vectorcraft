@@ -103,7 +103,7 @@ pub(super) fn encode_flattening(
     if kind == Kind::Emf {
         enc.warnings.extend(crate::cmd::fonts::export_type_warnings(doc, &doc.layers, Some(&regions)));
     } else {
-        enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+        enc.warnings.extend(crate::cmd::fonts::whole_art_warnings(doc, &doc.layers, Some(&regions)));
     }
     enc.add_warnings(prepared);
     enc.areas = Some(regions);

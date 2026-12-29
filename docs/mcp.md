@@ -9484,7 +9484,9 @@ video rulers show.
 path, a text object or a plain group of paths, compound paths and text objects. A path, compound path or text
 object loses its paint. The clipping path stays on top. A group's members lose their paint, while the group keeps its own appearance. A group made a clipping mask this way clips to
 where all of its visible members overlap: two members that do not overlap clip everything away. When the members cross
-each other too often to combine, the mask clips by the members that it can combine, and an export says so in its `warnings`. Pathfinder refuses such art. Compound
+each other too often to combine, the mask clips by the members that it can combine, and an export to a format that clips says so in its `warnings`. Pathfinder
+commands stop with an error when such a mask, or a compound shape whose members cross too often, gives them shapes. Trap still works between the objects
+inside one clip group. Compound
 holes, even-odd fills, glyph outlines, that overlap and the union of the members of a group in a clip group
 made another way (an imported SVG clip path, for example) clip alike on screen, in raster export and in SVG
 and PDF. A text clipping path on a perspective plane follows its projected glyphs, including its geometry effects.

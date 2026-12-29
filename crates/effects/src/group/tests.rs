@@ -10841,6 +10841,7 @@ fn a_compound_shape_of_members_too_complex_to_combine_draws_them() {
         }
         assert!(within_budget(shape.children().unwrap().iter().map(|c| &**c)), "{mode:?}: the budget of the operation takes them");
         assert!(compound_shape_area(None, &shape, None).is_none(), "{mode:?}");
+        assert!(compound_shape_too_complex(None, &shape, None), "{mode:?}");
         assert_eq!(member_leaves(None, &shape, None).len(), 2, "{mode:?}");
         assert_eq!(crate::try_whole_effects(|| member_leaves(None, &shape, None).len()), Err(crate::IncompleteEffect), "{mode:?}");
         let drawn = evaluate_container(None, &shape).unwrap().geometric_bounds();
@@ -11197,6 +11198,7 @@ fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     many.extras_mut().compound_shape = true;
     many.appearance = black().into();
     assert!(compound_shape_area(None, &many, None).is_none());
+    assert!(!compound_shape_too_complex(None, &many, None), "the path operations are not asked");
     let divided = with_effect(many.clone(), effect("pathfinder.divide", serde_json::json!({})));
     for many in [many, divided] {
         let own = many.appearance.effects.clone();

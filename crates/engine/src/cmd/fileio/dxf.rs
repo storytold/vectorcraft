@@ -350,6 +350,8 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     if enc.files.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
+    // Hidden layers are written, switched off.
+    enc.warnings.extend(crate::cmd::fonts::members_apart_warning(doc, enc.areas.as_deref(), super::HiddenArtwork::PdfLayers));
     enc.warnings.extend(vectorcraft_cad::dwg::left_out_warning(&left_out, enc.files.len()));
     Ok(enc)
 }

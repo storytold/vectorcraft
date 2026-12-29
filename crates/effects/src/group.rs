@@ -1831,6 +1831,21 @@ pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<Outlin
     compound_shape_area_in(doc, n, hook, &SymbolNodes::default()).inspect_err(|_| charges.take_back()).ok()
 }
 
+thread_local! {
+    /// Whether the path operations found the members too complex to combine in the last compound shape
+    /// whose gathered members gave no area ([`combined_members`]).
+    static AREA_TOO_COMPLEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Is `n` a compound shape without an area ([`compound_shape_area`]) because its members' edges cross
+/// too often for the path operations? `false` for one past a live Pathfinder's budget, whose members
+/// an operation can still take one by one.
+pub fn compound_shape_too_complex(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> bool {
+    AREA_TOO_COMPLEX.set(false);
+    // The compound shapes in `n` are combined before `n`, so the answer for `n` is the last one.
+    compound_shape_area(doc, n, hook).is_none() && AREA_TOO_COMPLEX.get()
+}
+
 /// [`compound_shape_area`], with the symbol art given so far counted in `nodes`. Where that gives
 /// `None`, this gives what [`leaves`] gives for the members one after another, without the paths of a
 /// member that takes no part because they have no points, which the caller then uses or takes the
@@ -1904,7 +1919,8 @@ fn combined_members(
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
         }
     }
-    let refused = |all: Vec<Node>| {
+    let refused = |all: Vec<Node>, too_complex: bool| {
+        AREA_TOO_COMPLEX.set(too_complex);
         note_refused(n, PastBudget::Area, hook.is_some(), nodes, counted);
         if nodes.spent() || n.extras().shaper.is_some() {
             charges.take_back();
@@ -1913,7 +1929,7 @@ fn combined_members(
         Err(Some(all))
     };
     if nodes.spent() || !within_budget(&all) || !spend_leaves(&all, &[]) {
-        return refused(all);
+        return refused(all, false);
     }
     if all.is_empty() {
         return Ok((PathData::default(), 0));
@@ -1932,9 +1948,9 @@ fn combined_members(
     };
     match po::try_boolean_n(&refs, covers) {
         Ok(area) => Ok((area, all.len())),
-        Err(_) => {
+        Err(e) => {
             crate::note_incomplete_effect();
-            refused(all)
+            refused(all, matches!(e, po::PathOpsError::TooComplex))
         }
     }
 }
