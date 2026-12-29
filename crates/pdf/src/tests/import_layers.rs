@@ -934,30 +934,36 @@ fn layer_reopen_requires_complete_mask_and_type3_visibility_reads() {
     use crate::import_scan::TEST_MAX_NESTED_CONTENT;
 
     let group = first_extra(1);
-    let (nested, font, image) = (group + 1, group + 2, group + 3);
+    let (nested, font, image, in_data, masked, own_mask) = (group + 1, group + 2, group + 3, group + 4, group + 5, group + 6);
     let (ocg, catalog) = view_off_group(group);
     let font_dict = format!(
         "<< /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] /CharProcs << /A {nested} 0 R >> /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [10] >>"
     );
     let mut results = Vec::new();
     let mask_attrs = "/Subtype /Form /BBox [0 0 20 20] /Group << /S /Transparency >>";
-    let picture = stream("/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask [0 0 0 0 0 0]", "rgb");
+    let rgb = |entries: &str| stream(&format!("/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 {entries}"), "rgb");
+    let pictures = [rgb("/Mask [0 0 0 0 0 0]"), rgb("/SMaskInData 1"), rgb(&format!("/SMask {own_mask} 0 R"))];
+    let own = stream("/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "g");
     for (attrs, prefix, draw, paints) in [
         ("", "1000 0 d0 ", "BT /F 10 Tf (A) Tj ET", true),
         (mask_attrs, "", "q /GS gs 1 0 0 rg 0 0 20 20 re f Q", true),
         (mask_attrs, "", "q /GS gs f Q", false),
-        (mask_attrs, "", "q /GS gs /Im Do Q", false),
+        // Only a mask of the image itself replaces the mask of the graphics state.
+        (mask_attrs, "", "q /GS gs /Im Do Q", true),
+        (mask_attrs, "", "q /GS gs /InData Do Q", true),
+        (mask_attrs, "", "q /GS gs /Masked Do Q", false),
     ] {
         let page = PdfPage {
             resources: format!(
-                "/Properties << /G {group} 0 R >> /Font << /F {font} 0 R >> /XObject << /Im {image} 0 R >> /ExtGState << /GS << /SMask << /S /Alpha /G {nested} 0 R >> >> >>"
+                "/Properties << /G {group} 0 R >> /Font << /F {font} 0 R >> /XObject << /Im {image} 0 R /InData {in_data} 0 R /Masked {masked} 0 R >> /ExtGState << /GS << /SMask << /S /Alpha /G {nested} 0 R >> >> >>"
             ),
             ..PdfPage::new(20.0, 20.0, &format!("{draw} /OC /G BDC 0 0 1 rg 10 10 4 4 re f EMC"))
         };
         for (tail, changes) in [("5 5 10 10 re f", false), ("/OC /G BDC 5 5 10 10 re f EMC", true)] {
             let artwork = format!("{prefix}1 g 0 0 5 5 re f {tail}");
             let nested_stream = stream(attrs, &artwork);
-            let bytes = pdf_with_catalog(std::slice::from_ref(&page), &[&ocg, &nested_stream, &font_dict, &picture], &catalog, None);
+            let [key, data, soft] = &pictures;
+            let bytes = pdf_with_catalog(std::slice::from_ref(&page), &[&ocg, &nested_stream, &font_dict, key, data, soft, &own], &catalog, None);
             for (budget, blocked) in [(0, true), (artwork.len() - 1, true), (artwork.len(), changes)] {
                 let blocked = paints && blocked;
                 let old = TEST_MAX_NESTED_CONTENT.replace(budget);
@@ -969,7 +975,7 @@ fn layer_reopen_requires_complete_mask_and_type3_visibility_reads() {
             }
         }
     }
-    assert_eq!(results.len(), 24, "{results:?}");
+    assert_eq!(results.len(), 36, "{results:?}");
     assert!(results.iter().all(|(_, _, _, blocked, recovered, warned)| recovered != blocked && warned == blocked), "{results:?}");
 }
 

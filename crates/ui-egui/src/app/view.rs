@@ -46,9 +46,10 @@ pub(crate) fn fits_window(command: ViewCommands) -> Option<bool> {
 /// - Uses the full document bounds (`art_bounds` union artboards) whenever they fit inside the
 ///   viewport at `scheme`'s minimum zoom (so off-area art that can fit in the window, e.g. at
 ///   `x = 9,000`, is included).
-/// - Otherwise falls back to [`VectorcraftApp::content_bounds_of`] (artboards + art intersecting
-///   the drawing area, in full), preventing far-away art (e.g. `x = 1,400,000`) from stranding the
-///   view in blank pasteboard.
+/// - Otherwise uses the artboards and the art ([`vectorcraft_doc::Document::on_canvas_art_bounds`])
+///   that meet the drawing area, each in full, so that an artboard or art far away (e.g.
+///   `x = 1,400,000`) does not leave the view on blank pasteboard. With nothing on the drawing area,
+///   the first artboard is shown.
 pub(crate) fn fit_all_in_window(app: &mut VectorcraftApp, win: crate::doc_windows::Win, cv: &mut CanvasView, ppp: f32, scheme: &ZoomScheme) -> bool {
     let margin = craft_geom::Vec2::new(30.0, 30.0);
     let full_rect = app.session.documents().get(win.0).and_then(|st| {
@@ -76,8 +77,7 @@ pub(crate) fn fit_all_in_window(app: &mut VectorcraftApp, win: crate::doc_window
         }
     }
     let bounded = app.session.documents().get(win.0).and_then(|st| {
-        let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
-        craft_geom::union_opt(st.doc.on_canvas_art_bounds(), boards).or_else(|| st.doc.artboards.first().map(|a| a.rect))
+        craft_geom::union_opt(st.doc.on_canvas_art_bounds(), st.doc.on_canvas_artboard_bounds()).or_else(|| st.doc.artboards.first().map(|a| a.rect))
     });
     if let Some(rect) = bounded {
         craft::behavior::canvas::zoom::fit_rect(cv, rect, rect.size(), ppp, margin, scheme);

@@ -30,6 +30,7 @@
 //! the answer it finishes with; [`open_next`] runs it, and opens the dialog again when it stays open.
 // PLAN: assumed `crate::file_asks::Picked::first_path(&self) -> Option<PathBuf>` and `Owner::Document` (files-w5).
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use craft::host::{PickKind, PickRequest, Picked};
@@ -341,23 +342,23 @@ impl StackDialog for MissingFontsDialog {
                     if let Some(ask) = download::consent(ui, download) {
                         act = Some(Act::Download(ask));
                     }
+                    let (found, before, downloads) = (FoundFiles::new(found), chosen.clone(), download.rows());
+                    let mut checked: HashSet<&Value> = before.iter().collect();
+                    let mut wanted = None;
                     for f in fonts.iter() {
                         let (note, tone) = crate::find_font::font_note(f);
-                        let name = format!("{} {}{note}", f["family"].as_str().unwrap_or_default(), f["style"].as_str().unwrap_or_default());
-                        Text::new(name).tone(tone).show(ui);
-                        let files = files_for(found, f);
+                        let (family, style) = (f["family"].as_str().unwrap_or_default(), f["style"].as_str().unwrap_or_default());
+                        Text::new(format!("{family} {style}{note}")).tone(tone).show(ui);
+                        let files = found.of(f);
                         for file in files {
                             let path = file.as_str().unwrap_or_default();
                             let label = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
-                            let was = chosen.contains(file);
+                            let was = checked.contains(file);
                             let mut on = was;
-                            Checkbox::new(Bind::bound(&mut on)).label(label).id_salt(path.to_string()).show(ui);
+                            // One file can hold several of the fonts, and is then listed under each.
+                            Checkbox::new(Bind::bound(&mut on)).label(label).id_salt((family, style, path)).show(ui);
                             if on != was {
-                                if on {
-                                    chosen.push(file.clone());
-                                } else {
-                                    chosen.retain(|c| c != file);
-                                }
+                                choose(chosen, &mut checked, file, on);
                             }
                             Text::new(path.to_string()).shade(Shade::Muted).show(ui);
                         }
@@ -366,9 +367,12 @@ impl StackDialog for MissingFontsDialog {
                             let note = if searching { tl!("Searching…") } else { tl!("Not found") };
                             Text::new(note).shade(Shade::Muted).show(ui);
                         }
-                        if let Some(ask) = download::row(ui, download, f) {
-                            act = Some(Act::Download(ask));
+                        if let Some(font) = download::row(ui, &downloads, f) {
+                            wanted = Some(font);
                         }
+                    }
+                    if let Some(ask) = download.want(ui, wanted) {
+                        act = Some(Act::Download(ask));
                     }
                     if let Some(ask) = download::foot(ui, download) {
                         act = Some(Act::Download(ask));
@@ -716,23 +720,65 @@ fn start_search(app: &mut VectorcraftApp, state: &mut State, folder: &str) -> Re
     Ok(())
 }
 
-/// The files a search found for the font `f` (`{family, style}`): the answer's `fonts` row with
-/// the same family and style.
-fn files_for<'a>(found: &'a [Value], f: &Value) -> &'a [Value] {
-    found.iter().find(|r| r["family"] == f["family"] && r["style"] == f["style"]).and_then(|r| r["files"].as_array()).map_or(&[], Vec::as_slice)
+/// The family and style of the font row `row` (`{family, style}`).
+fn font_key(row: &Value) -> (&Value, &Value) {
+    (&row["family"], &row["style"])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many rows of a search's answer [`FoundFiles::new`] read.
+    static FOUND_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The files a search found (its answer's `fonts`), by the font they were found for ([`font_key`]).
+struct FoundFiles<'a>(HashMap<(&'a Value, &'a Value), &'a [Value]>);
+
+impl<'a> FoundFiles<'a> {
+    fn new(found: &'a [Value]) -> Self {
+        #[cfg(test)]
+        FOUND_ROWS_READ.set(FOUND_ROWS_READ.get() + found.len());
+        let mut by_font = HashMap::with_capacity(found.len());
+        for r in found {
+            by_font.entry(font_key(r)).or_insert_with(|| r["files"].as_array().map_or(&[][..], Vec::as_slice));
+        }
+        Self(by_font)
+    }
+
+    /// The files found for the font `f` (`{family, style}`): those of the first answer row with the
+    /// same family and style.
+    fn of(&self, f: &Value) -> &'a [Value] {
+        self.0.get(&font_key(f)).copied().unwrap_or_default()
+    }
+}
+
+/// Checks or unchecks `file` in `chosen`, the files to add, and in `checked`, the same files as a
+/// set: a file listed under several fonts shows the same state under each.
+fn choose<'a>(chosen: &mut Vec<Value>, checked: &mut HashSet<&'a Value>, file: &'a Value, on: bool) {
+    if !on {
+        checked.remove(file);
+        chosen.retain(|c| c != file);
+    } else if checked.insert(file) {
+        chosen.push(file.clone());
+    }
 }
 
 /// A search's answer `r` into the dialog. A font that gets its first file has that file chosen; a
 /// file the user unchecked stays unchecked. A font that was downloaded since the search started is left out.
 fn update(state: &mut State, r: &Value) {
-    let listed = |row: &&Value| state.fonts.iter().any(|f| f["family"] == row["family"] && f["style"] == row["style"]);
-    let found: Vec<Value> = r["fonts"].as_array().into_iter().flatten().filter(listed).cloned().collect();
-    for font in &found {
-        let had = !files_for(&state.found, font).is_empty();
-        if let Some(first) = font["files"].as_array().and_then(|f| f.first()).filter(|f| !had && !state.chosen.contains(f)) {
-            state.chosen.push(first.clone());
+    let listed: HashSet<_> = state.fonts.iter().map(font_key).collect();
+    let found: Vec<Value> = r["fonts"].as_array().into_iter().flatten().filter(|row| listed.contains(&font_key(row))).cloned().collect();
+    let before = FoundFiles::new(&state.found);
+    let mut known: HashSet<&Value> = state.chosen.iter().collect();
+    let mut added = Vec::new();
+    for font in found.iter().filter(|font| before.of(font).is_empty()) {
+        if let Some(first) = font["files"].as_array().and_then(|f| f.first())
+            && known.insert(first)
+        {
+            added.push(first.clone());
         }
     }
+    state.chosen.extend(added);
     state.found = found;
     for k in PROGRESS_KEYS {
         match r.get(k) {

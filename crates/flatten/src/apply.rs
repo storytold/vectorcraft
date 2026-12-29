@@ -876,10 +876,11 @@ fn plan_keeping(
         };
         // A plate of PostScript separations holds the amounts of one ink, as an ink image does of four.
         let inks = o.ink_images || o.plate;
-        let tiles = o.over_white.is_some() && g.iter().any(|&i| shows_transparent_tiles(&sc.doc, &plain[i], o));
-        let fading = tiles
-            || (o.over_white.is_some() && g.iter().any(|&i| o.draws_see_through_image(&plain[i])))
-            || (inks && g.iter().any(|&i| fades_by_image(&plain[i])));
+        let tiled = |i: usize| o.over_white.is_some() && shows_transparent_tiles(&sc.doc, &plain[i], o);
+        let fades_out =
+            |i: usize| (o.over_white.is_some() && o.draws_see_through_image(&plain[i])) || (inks && fades_by_image(&plain[i])) || tiled(i);
+        let tiles = g.iter().any(|&i| tiled(i));
+        let fading = tiles || g.iter().any(|&i| fades_out(i));
         // Over bare paper the file writes the images as they look.
         let mut painted_under = vec![];
         if fading
@@ -898,15 +899,6 @@ fn plan_keeping(
             out.kept.extend(g.iter().map(|&i| roots[i]));
             continue;
         }
-        // An image that fades out past the art under it keeps its fade with Anti-alias off too, and
-        // so does the raster effect that print makes such an image of.
-        let fading_options;
-        let o = if !o.anti_alias && (fading || (inks && g.iter().any(|&i| fades_by_effect(&plain[i])))) {
-            fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
-            &fading_options
-        } else {
-            o
-        };
         // Where the file writes clear pixels white, the raster is clipped to its art, so that it
         // hides nothing beside that art.
         let clip_art = fading && o.whitens_clear_pixels();
@@ -959,7 +951,7 @@ fn plan_keeping(
                         return false;
                     }
                     let mut found = file_colors.borrow_mut();
-                    let cells = found.entry(Arc::as_ptr(&blob.bytes)).or_insert_with(|| colored_cells(blob, cmyk, o.separates_images));
+                    let cells = found.entry(Arc::as_ptr(&blob.bytes)).or_insert_with(|| colored_cells(blob, cmyk, o));
                     cells.as_ref().is_some_and(|cells| mostly_colored(cells, area))
                 };
                 // The image made of the flat art reaches a pixel further, in the largest it can have.
@@ -981,9 +973,22 @@ fn plan_keeping(
         let under_shown = under.iter().copied().filter(|&i| drawn_under(i));
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
+        // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
+        // it keeps its fade, and so does a raster effect, live or as the image it was expanded to. The
+        // option is for the whole image, so only the objects drawn into it count. A group without
+        // transparency stays as it is, so its images aren't read.
+        let fading_options;
+        let fades =
+            |i: usize| fades_out(i) || fades_by_effect(&plain[i]) || (!inks && (fades_by_image(&plain[i]) || shows_faded_image(&sc.doc, &plain[i])));
+        let o = if !o.anti_alias && g.iter().any(|&i| see_through[i]) && composited.iter().any(|&i| fades(i)) {
+            fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
+            &fading_options
+        } else {
+            o
+        };
         let extent = composited.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).unwrap_or_default();
         let mut shown = |nodes: &[Node]| -> Vec<Node> {
-            let mut seen = vec![];
+            let mut seen = HashSet::new();
             let (mut under, mut out) = (vec![], vec![]);
             for (k, &i) in composited.iter().enumerate() {
                 let own = if k < below { own_layers(src, roots[i], top) } else { vec![] };
@@ -1034,7 +1039,9 @@ fn plan_keeping(
                 names: vec![],
             });
             let stays = usize::from(stays > 0) * (plain.len() - g.len());
-            flatten_group((&plain.iter().collect::<Vec<_>>(), stays), wraps_from, spots, o, cmyk, grid, (clip_art, &spot_swatches))
+            let overprints = o.composited_overprints(&baked);
+            let (plain, named) = (plain.iter().collect::<Vec<_>>(), (clip_art, &spot_swatches, overprints));
+            flatten_group((&plain, stays), wraps_from, spots, o, cmyk, grid, named)
         });
         vectorcraft_doc::cancel::check()?;
         let Some((flat_regions, mut area, under_opaque, mixed_spots, erased)) = group.flatten() else {
@@ -1889,7 +1896,7 @@ fn clipped_by_ancestors(
     src: &Document,
     id: NodeId,
     plain: &Node,
-    mut fills: Option<(&mut Vec<NodeId>, Rect)>,
+    mut fills: Option<(&mut HashSet<NodeId>, Rect)>,
     outlines: &mut ClipOutlines,
     left: &mut u64,
 ) -> (Node, bool) {
@@ -1930,7 +1937,7 @@ fn clipped_by_ancestors(
             && let Some(fill) = clip.clip_paint().fill
         {
             let r = *r;
-            seen.push(clip.id);
+            seen.insert(clip.id);
             let mut area = Node::path(clip.id, shapes::rectangle(r), Appearance::default());
             area.set_clipping_path(true);
             let mut at = Node::group(above.id, vec![Arc::new(area), Arc::new(fill)]);
@@ -2044,14 +2051,29 @@ fn fades_by_image(n: &Node) -> bool {
     n.visible && ((masked() && shows_image(n)) || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
 }
 
-/// Whether `n` shows art, itself or inside, with a raster effect that is still live, as EPS export
-/// flattens it. Print turns those effects into images first, which fade ([`fades_by_image`]).
+/// Whether `n` shows art, itself or inside, with a raster effect that is still live, as Flatten
+/// Transparency and EPS export flatten it. Print turns those effects into images first, which fade
+/// ([`fades_by_image`]).
 fn fades_by_effect(n: &Node) -> bool {
     let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && effects::is_raster(&e.id));
     n.visible
         && (raster(&n.appearance.effects)
             || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && raster(i.effects()))
             || n.children().is_some_and(|children| children.iter().any(|c| fades_by_effect(c))))
+}
+
+/// Whether `n` shows an image of `d`, itself or inside, with partly transparent pixels. Clear pixels
+/// beside opaque ones, as around a cut-out, have a hard edge of their own.
+fn shows_faded_image(d: &Document, n: &Node) -> bool {
+    n.visible
+        && match &n.kind {
+            NodeKind::Image(im) => {
+                // With a Color Mask, the pixels that it leaves.
+                let shown = d.shown_image(n, im);
+                d.image_blob(&shown).is_some_and(|b| b.mime != "image/jpeg" && b.has_partial_transparency())
+            }
+            _ => n.children().is_some_and(|children| children.iter().any(|c| shows_faded_image(d, c))),
+        }
 }
 
 /// Whether `n` shows an image, itself or inside.
@@ -2370,10 +2392,11 @@ fn mostly_colored(cells: &[bool], area: [Point; 4]) -> bool {
 
 /// Whether the file writes `blob` in the same colors as an image made of flat art that shows it, in a
 /// document in CMYK with `cmyk`. The image has no spot plates and no profile of its own but the
-/// document's CMYK profile, or sRGB where the file has no RGB images
+/// document's CMYK profile, unless the file converts the images that carry it
+/// ([`FlattenOptions::converts_profiled_images`]), or sRGB where the file has no RGB images
 /// ([`FlattenOptions::separates_images`]). Returns row-major color flags at the grid crossings for
 /// compatible images. The PDF writer can write gray RGB images with black ink alone.
-fn colored_cells(blob: &ImageBlob, cmyk: bool, separates: bool) -> Option<Vec<bool>> {
+fn colored_cells(blob: &ImageBlob, cmyk: bool, o: &FlattenOptions) -> Option<Vec<bool>> {
     /// How far apart the channels of a cell with a color are.
     const COLORED: u8 = 4;
     if blob.is_separated() || blob.is_psd_separated() {
@@ -2381,18 +2404,20 @@ fn colored_cells(blob: &ImageBlob, cmyk: bool, separates: bool) -> Option<Vec<bo
     }
     let space = vectorcraft_color::cms::active();
     if blob.is_cmyk() {
-        let own = |icc: Vec<u8>| space.cmyk_icc_bytes().is_ok_and(|working| vectorcraft_color::cms::same_cmyk_profile(&icc, &working));
+        let own = |icc: Vec<u8>| {
+            !o.converts_profiled_images && space.cmyk_icc_bytes().is_ok_and(|working| vectorcraft_color::cms::same_cmyk_profile(&icc, &working))
+        };
         // Ink amounts are written as they are, in gray too.
         let inks = || vec![true; COLOR_STRIDE * COLOR_STRIDE];
         return (cmyk && blob.icc_of_cmyk_image().is_none_or(own)).then(inks);
     }
-    if cmyk && !separates {
+    if cmyk && !o.separates_images {
         return None;
     }
     let (cells, icc, _) = blob.grid_samples_rgb8_with_profile(COLOR_CELLS, COLOR_CELLS)?;
     let srgb = |icc: &[u8]| space.rgb_is_srgb() && !vectorcraft_doc::source_icc::SampleProfile::resolve(Some(icc), true).needs_conversion();
     let colored = |&[r, g, b, _]: &[u8; 4]| r.max(g).max(b) - r.min(g).min(b) >= COLORED;
-    icc.is_none_or(|icc| separates && srgb(&icc)).then(|| cells.iter().map(colored).collect())
+    icc.is_none_or(|icc| o.separates_images && srgb(&icc)).then(|| cells.iter().map(colored).collect())
 }
 
 /// How many objects of group `g` (indices of `reaches`, in paint order) can stay as they are under the
@@ -2433,10 +2458,10 @@ fn flatten_group(
     o: &FlattenOptions,
     cmyk: bool,
     grid: effects::PixelGrid,
-    (clip_art, spot_swatches): (bool, &HashSet<String>),
+    (clip_art, spot_swatches, overprints): (bool, &HashSet<String>, Option<vectorcraft_doc::overprint::DiscardWhite>),
 ) -> Option<FlatGroup> {
     let see_through_images = o.no_transparency.as_ref();
-    let mut b = Builder { cmyk, grid, see_through_images, spots, spot_swatches: Some(spot_swatches), ..Default::default() };
+    let mut b = Builder { cmyk, grid, see_through_images, spots, spot_swatches: Some(spot_swatches), overprints, ..Default::default() };
     // The shapes of the art that stays come first.
     let mut staying = 0;
     let elems = plain.iter().enumerate().filter_map(|(k, n)| {
@@ -2829,11 +2854,21 @@ fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spot
     let process = fill(Paint::solid(color), false);
     let Some((spots, _)) = used else { return Filled::Paint(process) };
     let Some(Printed { process: under, spots: amounts }) = printed else { return Filled::Mixed(process) };
-    let mut inked = amounts.into_iter().filter(|(_, amount)| *amount >= NO_INK);
+    let mut inked = amounts.iter().copied().filter(|(_, amount)| *amount >= NO_INK);
     let Some((ink, amount)) = inked.next() else { return Filled::Paint(process) };
     if inked.next().is_some() {
-        // Only an image can hold more than one spot ink.
-        return if spots.images { Filled::Complex } else { Filled::Mixed(process) };
+        // Whether `f` prints a spot ink and the region shows all of it: a see-through object prints less.
+        let whole = |f: &Fill| {
+            let mut own = amounts.iter().map(|&(ink, amount)| (f.solid_tint(ink), amount)).filter(|(tint, _)| *tint >= NO_INK).peekable();
+            own.peek().is_some() && own.all(|(tint, amount)| near(&[tint], &[amount]))
+        };
+        return match c.top {
+            // Only an image can hold more than one spot ink.
+            _ if spots.images => Filled::Complex,
+            // An overprinting spot paint stays in its own ink where the inks can't print together.
+            Some(f) if f.keeps_its_ink() && whole(f) => Filled::Paint(fill(f.paint.clone(), f.overprint)),
+            _ => Filled::Mixed(process),
+        };
     }
     let name = &spots.names[ink];
     let Some(solid) = spots.color(name) else { return Filled::Mixed(process) };
@@ -3162,10 +3197,13 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let mut r = vectorcraft_render::Renderer::new();
     let no_alpha = o.no_transparency.is_some() && clip.is_some() && !o.preserve_alpha;
     let ink_amounts = o.makes_ink_images(doc);
+    let overprints = o.composited_overprints(doc);
     let opts = vectorcraft_render::RenderOptions {
         background: (!o.preserve_alpha).then_some([255; 4]),
         skip_templates: true,
         rasterize_bands: true,
+        // An image that leaves the inks below its art holds them.
+        overprint_preview: overprints.is_some(),
         made_art: Some(raster_art()),
         ..Default::default()
     };
@@ -3193,7 +3231,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     // The spot inks the art keeps, and the art with its process inks alone, for an ink image that
     // can hold their plates.
     let whole = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
-    let spots = if o.keeps_spots() { FlattenedSpots::of(doc, &whole, &o.converted_spots) } else { FlattenedSpots::None };
+    let spots = if o.keeps_spots() { FlattenedSpots::of(doc, &whole, &o.converted_spots).overprinting(overprints) } else { FlattenedSpots::None };
     // A canceled job leaves plates of images unread.
     vectorcraft_doc::cancel::check()?;
     let kept = match &spots {
@@ -3406,6 +3444,8 @@ fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect
             background: Some([255; 4]),
             skip_templates: true,
             anti_alias,
+            // As the image is drawn, where an ink under an overprint stays.
+            overprint_preview: spots.overprints(),
             made_art: Some(raster_art()),
             ..Default::default()
         };
@@ -10314,7 +10354,7 @@ mod tests {
             image::RgbaImage::from_fn(128, 128, |x, y| image::Rgba(if x >= 112 && y >= 96 { [200, 40, 90, 255] } else { [90, 90, 90, 255] }));
         let mut png = std::io::Cursor::new(vec![]);
         pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let cells = colored_cells(&ImageBlob::png(png.into_inner()), false, false).unwrap();
+        let cells = colored_cells(&ImageBlob::png(png.into_inner()), false, &FlattenOptions::default()).unwrap();
 
         assert!(mostly_colored(&cells, rect_quad(Rect::new(0.95, 0.95, 1.0, 1.0))));
         assert!(!mostly_colored(&cells, rect_quad(Rect::new(0.80, 0.95, 0.85, 1.0))));
@@ -10343,19 +10383,22 @@ mod tests {
         let cmyk = |icc: Option<&[u8]>| ImageBlob::cmyk_tiff_with_icc(&inks, icc).unwrap();
         let color = [200, 40, 90];
         // Whether each stays in an RGB file, in a file in CMYK of an RGB document, in a CMYK document
-        // whose file has RGB images and in one whose file has none.
+        // whose file has RGB images, in one whose file has none and in one whose file converts the
+        // images with the document's CMYK profile.
         for (what, blob, stays) in [
-            ("RGB", rgb(color, None), [true, true, false, true]),
-            ("tagged sRGB", rgb(color, Some(SRGB)), [false, true, false, true]),
-            ("another RGB profile", rgb(color, Some(DISPLAY_P3)), [false; 4]),
-            ("gray in RGB", rgb([90; 3], None), [false; 4]),
-            ("nearly gray in RGB", rgb([90, 91, 90], None), [false; 4]),
-            ("CMYK", cmyk(None), [false, false, true, true]),
-            ("the document's CMYK profile", cmyk(Some(&own)), [false, false, true, true]),
-            ("another CMYK profile", cmyk(Some(&other)), [false; 4]),
+            ("RGB", rgb(color, None), [true, true, false, true, false]),
+            ("tagged sRGB", rgb(color, Some(SRGB)), [false, true, false, true, false]),
+            ("another RGB profile", rgb(color, Some(DISPLAY_P3)), [false; 5]),
+            ("gray in RGB", rgb([90; 3], None), [false; 5]),
+            ("nearly gray in RGB", rgb([90, 91, 90], None), [false; 5]),
+            ("CMYK", cmyk(None), [false, false, true, true, true]),
+            ("the document's CMYK profile", cmyk(Some(&own)), [false, false, true, true, false]),
+            ("another CMYK profile", cmyk(Some(&other)), [false; 5]),
         ] {
-            let found = [(false, false), (false, true), (true, false), (true, true)].map(|(cmyk, separates)| {
-                let cells = colored_cells(&blob, cmyk, separates);
+            let files = [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true)];
+            let found = files.map(|(cmyk, separates_images, converts_profiled_images)| {
+                let o = FlattenOptions { separates_images, converts_profiled_images, ..Default::default() };
+                let cells = colored_cells(&blob, cmyk, &o);
                 cells.is_some_and(|cells| mostly_colored(&cells, rect_quad(Rect::new(0.2, 0.2, 0.3, 0.3))))
             });
             assert_eq!(found, stays, "{what}");
@@ -10366,7 +10409,8 @@ mod tests {
     /// with its own alpha does. A path with such a mask gets hard edges.
     #[test]
     fn only_an_image_fades_by_an_image_mask_without_anti_aliasing() {
-        for (mode, fades) in [(ColorMode::Cmyk, true), (ColorMode::Cmyk, false), (ColorMode::Rgb, true), (ColorMode::Rgb, false)] {
+        let modes = [(ColorMode::Cmyk, true), (ColorMode::Rgb, true), (ColorMode::Cmyk, false), (ColorMode::Rgb, false)];
+        for ((mode, ink_images), fades) in modes.into_iter().flat_map(|m| [(m, true), (m, false)]) {
             let mut d = Document::new(100.0, 20.0);
             d.color_mode = mode;
             // An image over the whole page.
@@ -10390,26 +10434,57 @@ mod tests {
             art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
             let layer = d.layers[0].id;
             let id = d.insert(Some(layer), 0, art).unwrap();
-            let o = FlattenOptions { ink_images: true, anti_alias: false, ..Default::default() };
+            let o = FlattenOptions { ink_images, anti_alias: false, ..Default::default() };
             let p = plan(&d, &[id], &o, true, None).unwrap();
             let blob = &p.flat[0].raster.as_ref().unwrap().blob;
+            let what = format!("{mode:?}, print {ink_images}, image {fades}");
             // How much of each pixel the art covers.
             let pixels = match blob.cmyk() {
                 Some(inks) => inks.data,
                 None => image::load_from_memory_with_format(&blob.bytes, image::ImageFormat::Png).unwrap().to_rgba8().into_raw(),
             };
             let covers: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
-            assert_eq!(blob.is_cmyk(), mode == ColorMode::Cmyk, "{mode:?}, image {fades}");
-            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{mode:?}, image {fades}: art and paper");
-            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{mode:?}, image {fades}");
+            assert_eq!(blob.is_cmyk(), ink_images && mode == ColorMode::Cmyk, "{what}");
+            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{what}: art and paper");
+            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{what}");
         }
     }
 
-    /// EPS flattens raster effects while they are live. A feathered edge fades there with Anti-alias
-    /// off too, on an object, on its fill and in a group. A hidden Feather and a color adjustment
-    /// leave the hard edges that the setting asks for, and so does flattening for other output.
+    /// With Anti-alias off, an opaque image whose Color Mask fades some of its pixels keeps that fade
+    /// where Flatten Transparency makes an image of it.
     #[test]
-    fn a_live_raster_effect_fades_without_anti_aliasing_for_eps() {
+    fn a_soft_color_mask_fades_without_anti_aliasing() {
+        for masked in [true, false] {
+            let mut d = Document::new(100.0, 20.0);
+            for (key, alpha) in [("art", [255; 4]), ("masked", [255, 170, 85, 0])] {
+                let mut png = std::io::Cursor::new(vec![]);
+                let pixels = alpha.into_iter().flat_map(|a| [40, 40, 40, a]).collect();
+                image::RgbaImage::from_raw(4, 1, pixels).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
+                d.images.insert(key.into(), ImageBlob::png(png.into_inner()));
+            }
+            let xf = Affine::scale_non_uniform(20.0, 10.0);
+            let object = ImageObject { key: "art".into(), width: 4, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+            let mut art = Node::new(d.alloc_id(), NodeKind::Image(Box::new(object)));
+            if masked {
+                let mask = json!({"key": "masked", "from": "art", "softness": 50});
+                art.extras_mut().color_mask = Some(Box::new(serde_json::from_value(mask).unwrap()));
+            }
+            art.opacity = 0.5;
+            let layer = d.layers[0].id;
+            let id = d.insert(Some(layer), 0, art).unwrap();
+            let o = FlattenOptions { anti_alias: false, ..Default::default() };
+            let p = plan(&d, &[id], &o, true, None).unwrap();
+            let (.., pixels) = p.flat[0].raster.as_ref().unwrap().blob.rgba().unwrap();
+            let fades = pixels.as_chunks::<4>().0.iter().any(|p| (30..=225).contains(&p[3]));
+            assert_eq!(fades, masked);
+        }
+    }
+
+    /// EPS export and Flatten Transparency flatten raster effects while they are live. A feathered edge
+    /// fades there with Anti-alias off too, on an object, on its fill and in a group. A hidden Feather
+    /// and a color adjustment leave the hard edges that the setting asks for.
+    #[test]
+    fn a_live_raster_effect_fades_without_anti_aliasing() {
         let (feather, adjust) = ("stylize.feather", "adjust.brightnessContrast");
         for (at, effect, visible, ink_images, fades) in [
             ("object", feather, true, true, true),
@@ -10417,7 +10492,9 @@ mod tests {
             ("group", feather, true, true, true),
             ("object", feather, false, true, false),
             ("object", adjust, true, true, false),
-            ("object", feather, true, false, false),
+            ("object", feather, true, false, true),
+            ("object", feather, false, false, false),
+            ("object", adjust, true, false, false),
         ] {
             let what = format!("{effect} on {at}, visible {visible}, print {ink_images}");
             let mut d = Document::new(60.0, 50.0);

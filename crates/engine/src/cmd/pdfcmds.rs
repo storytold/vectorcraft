@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_pdf::{APP, ActiveProfiles, PdfPreset, builtin_preset, builtin_presets};
 
 use super::fileio::pdf::{find_preset, resolve};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, str_param, switch_or};
 use crate::store::preset_file;
 
 /// The `format` of a PDF presets file, also its extension.
@@ -129,7 +129,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pdf.preset.save";
-    let name = match str_param(p, "name").map(str::trim) {
+    let name = match super::text_param(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`name` is empty")),
         Some(n) => n.to_string(),
         None => s.new_pdf_preset_name(),
@@ -142,18 +142,18 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let old_name = saved.as_ref().map(|old| old.name.clone());
     // A saved preset changes from its own settings unless `preset` says where to start.
     let mut q = if p.is_object() { p.clone() } else { json!({}) };
-    if let (Some(old), None) = (&saved, str_param(p, "preset")) {
+    if let (Some(old), None) = (&saved, super::text_param(p, "preset", C)?) {
         q["preset"] = json!(old.name);
     }
     let mut settings = resolve(C, &q, &s.prefs.pdf_presets)?;
     settings.clear_passwords();
-    let name = match str_param(p, "newName").map(str::trim) {
+    let name = match super::text_param(p, "newName", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`newName` is empty")),
         Some(n) if s.pdf_preset_taken(n, at) => return Err(bad(C, format!("a preset named `{n}` exists"))),
         Some(n) => n.to_string(),
         None => saved.as_ref().map_or(name, |old| old.name.clone()),
     };
-    let description = str_param(p, "description").map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
+    let description = super::text_param(p, "description", C)?.map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
     let preset = PdfPreset { name: name.clone(), description, settings: settings.clone() };
     preset_file(&preset).map_err(|e| bad(C, format!("`{name}` can't be kept: {e}")))?;
     s.store_pdf_preset(old_name.as_deref(), &preset);
@@ -189,13 +189,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pdf.preset.export";
-    let presets = match p.get("names").and_then(Value::as_array) {
+    let presets = match super::texts_param(p, "names", C)? {
         Some(names) => {
-            let find = |n: &Value| {
-                let n = n.as_str().unwrap_or_default();
-                find_preset(n, &s.prefs.pdf_presets).ok_or_else(|| bad(C, format!("no PDF preset named `{n}`")))
-            };
-            names.iter().map(find).collect::<Result<Vec<_>>>()?
+            let find = |n: &str| find_preset(n, &s.prefs.pdf_presets).ok_or_else(|| bad(C, format!("no PDF preset named `{n}`")));
+            names.into_iter().map(find).collect::<Result<Vec<_>>>()?
         }
         None => s.prefs.pdf_presets.clone(),
     };
@@ -232,7 +229,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     if file.presets.len() > super::MAX_IMPORTED_PRESETS {
         return Err(bad(C, format!("a PDF presets file with over {} presets", super::MAX_IMPORTED_PRESETS)));
     }
-    let replace = bool_or(p, "replace", false);
+    let replace = switch_or(p, "replace", false, C)?;
     let mut imported = vec![];
     let mut next = std::collections::HashMap::new();
     // Compared one preset at a time: a file can name a preset twice and leave it as it was.
@@ -245,7 +242,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         let at = s.pdf_saved_index(&base).filter(|_| replace);
         preset.name = match at.and_then(|i| s.prefs.pdf_presets.get(i)) {
             Some(slot) => slot.name.clone(),
-            None => super::unique_name_from(&base, &mut next, |n| s.pdf_preset_taken(n, None)),
+            None => super::unique_name_from(&base, &mut next, str::to_ascii_lowercase, |n| s.pdf_preset_taken(n, None)),
         };
         // The name it gets counts too, so the size is checked here, before any file is written.
         if let Err(e) = preset_file(&preset) {

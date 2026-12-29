@@ -743,7 +743,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** the pixel-filter pipeline and all 57 Photoshop-style filters (Artistic, Blur, Brush Strokes, Distort, Pixelate,
   Sharpen, Sketch, Stylize, Texture, Video), with live preview and editable native settings. Smart Blur supports Edge Only and Overlay Edge
   modes. Per-filter detail: [effects-parity.md](effects-parity.md).
-- **Done:** the look of 42 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720). A second pass is on the main branch for Ink Outlines, Crosshatch, Sumi-e, six Sketch filters, Stained Glass, Crystallize, Smart Blur and Cutout (#15783, #15790, #15798, #15888). It is in open pull requests for Plastic Wrap, Rough Pastels, Colored Pencil and Underpainting (#15795), and for Film Grain, Smudge Stick, Fresco, Watercolor and Sponge (#15792).
+- **Done:** the look of 42 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720). A second pass is on the main branch for Ink Outlines, Crosshatch, Sumi-e, six Sketch filters, Stained Glass, Crystallize, Smart Blur, Cutout, Film Grain, Smudge Stick, Fresco, Watercolor and Sponge (#15783, #15790, #15792, #15798, #15888). It is in an open pull request for Plastic Wrap, Rough Pastels, Colored Pencil and Underpainting (#15795).
 - **Missing:** a closer look for Colored Pencil, Charcoal and Radial Blur. All filters are original approximations.
 - **Estimate:** 4–10 h.
 

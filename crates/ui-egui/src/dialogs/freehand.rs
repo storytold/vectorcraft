@@ -456,7 +456,7 @@ pub(crate) fn rows(app: &VectorcraftApp, tool: &str) -> ToolRows {
     let (present, values) = saved(app, tool);
     let params = params(tool, &present);
     let fields = form::fields_of(&params, &values);
-    ToolRows { params, fields, save: tool_options::set_options_and_kept }
+    ToolRows::new(params, fields, tool_options::set_options_and_kept)
 }
 
 /// Once a frame: runs the Reset button of an open freehand Tool Options dialog.

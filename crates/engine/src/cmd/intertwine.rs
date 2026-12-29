@@ -36,7 +36,7 @@ use vectorcraft_tools::intertwine::{
 
 use super::edit::{editable_roots, selected_roots};
 use super::pathops::Beside;
-use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_param, cmd, has_doc, has_selection, point_param, str_param};
+use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_param, cmd, has_doc, has_selection, point_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -86,10 +86,11 @@ pub fn specs() -> Vec<CommandSpec> {
 fn selected_groups(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in &st.selection.objects {
         let group = st.doc.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| st.doc.node(*a).is_some_and(is_intertwine));
         if let Some(g) = group
-            && !out.contains(&g)
+            && seen.insert(g)
         {
             out.push(g);
         }
@@ -943,7 +944,7 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
     if at.is_some() == lasso.is_some() {
         return Err(bad(C, "give either at (a click) or area (a path drawn around the overlaps)"));
     }
-    let order = match str_param(p, "order").unwrap_or("toggle") {
+    let order = match super::text_param(p, "order", C)?.unwrap_or("toggle") {
         "toggle" => Order::Toggle,
         "front" => Order::Front,
         "forward" => Order::Forward,

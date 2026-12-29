@@ -7,6 +7,7 @@ artwork if it is on a layer of artwork that prints; the print PDF hides all of t
 placed files are not recognized. A layer has something on an artboard when its art, strokes included, reaches the artboard
 inside the clipping paths around it, once the live effects of the groups and layers around it have moved it; a group's or
 layer's own fill or stroke counts as artwork. The check compares bounding boxes, so a line in a hole of a clipping path
-still counts, and clipping paths do not count where the effects around them make more objects than an export may.
+still counts, and clipping paths do not count where the effects around them make more than four times
+the objects that an export may.
 The command also runs without a window. On the web it is turned off, because it needs a folder to write into.
 See [the command reference](../mcp.md#paired-print-and-cut-pdfs).

@@ -525,6 +525,9 @@ pub struct Prefs {
     /// User Interface › Panels and Tools › Hide Snapping Controls in the Status Bar (off by default): the status bar
     /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus.
     pub hide_status_bar_snapping: bool,
+    /// User Interface › Panels and Tools › Show Render Times in the Status Bar (off by default): the status bar shows the
+    /// time of the last canvas render, the time of the last interface frame and the frame rate.
+    pub show_status_bar_timings: bool,
     /// User Interface › Panels and Tools › Hide Snap Options in the Properties Panel (off by default): the Properties
     /// panel leaves out the Snap Options section it shows with nothing selected.
     pub hide_properties_snap_options: bool,
@@ -563,6 +566,8 @@ pub struct Prefs {
     pub window_panels_in_one_list: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
+    /// Opacity percentage (`0.0..=100.0`) for non-isolated artwork in isolation mode (default `50.0`).
+    pub isolation_dim_opacity: f64,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
     /// The list of languages belongs to the shell (`ui-egui` i18n); an unknown code reads as `auto`.
     pub interface_language: String,
@@ -1403,6 +1408,7 @@ impl Default for Prefs {
             auto_collapse_icon_panels: false,
             task_bar_paint_popover: false,
             hide_status_bar_snapping: false,
+            show_status_bar_timings: false,
             hide_properties_snap_options: false,
             swatch_group_folders: false,
             tool_group_labels: false,
@@ -1418,6 +1424,7 @@ impl Default for Prefs {
             window_panels_in_one_list: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
+            isolation_dim_opacity: 50.0,
             interface_language: s("auto"),
             ui_direction: s("language"),
             system_title_bar: false,

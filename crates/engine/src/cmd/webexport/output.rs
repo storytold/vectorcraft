@@ -626,7 +626,7 @@ impl<'a> Names<'a> {
         // A name of a Windows device (`aux`, `NUL`…) gets a `-` after the device name.
         let file = |base: &str| safe_file_name(&format!("{base}.{ext}"));
         let taken = &self.taken;
-        let base = unique_name_from(base, &mut self.next, |n| taken.contains(&fold(&file(n))));
+        let base = unique_name_from(base, &mut self.next, fold, |n| taken.contains(&fold(&file(n))));
         let name = file(&base);
         self.taken.insert(fold(&name));
         self.placed(&name)

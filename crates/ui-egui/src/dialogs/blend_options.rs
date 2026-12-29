@@ -15,18 +15,21 @@
 
 use craft::behavior::IconId;
 use craft::ui::choice::Segmented;
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use craft::ui::contract::{Bind, Entry, Show as _};
 use craft::ui::dialog::dialog_id;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::LengthUnits;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing};
 use vectorcraft_doc::{NodeId, Selection};
 
+use super::form;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
+use super::tool_options::ToolRows;
 use crate::VectorcraftApp;
 use crate::canvas::general_lengths;
 
@@ -129,13 +132,10 @@ impl Making {
                 && let Some(interaction) = &st.interaction
             {
                 let mut objects: Vec<NodeId> = vec![];
+                let mut listed = HashSet::new();
                 for id in &current.objects {
-                    let keys: Vec<NodeId> = if shown.objects.contains(id) { interaction.selection.objects.clone() } else { vec![*id] };
-                    for key in keys {
-                        if !objects.contains(&key) {
-                            objects.push(key);
-                        }
-                    }
+                    let keys = if shown.objects.contains(id) { interaction.selection.objects.as_slice() } else { std::slice::from_ref(id) };
+                    objects.extend(keys.iter().copied().filter(|key| listed.insert(*key)));
                 }
                 current.set(objects);
             }
@@ -203,16 +203,7 @@ pub fn open_make(app: &mut VectorcraftApp) -> Result<Value, String> {
         return Err(tl!("Select at least two objects to blend.").into());
     }
     let (spacing, orientation) = make_options(app);
-    let (mode, steps, distance) = match spacing {
-        BlendSpacing::SmoothColor => ("smooth", 5, 10.0),
-        BlendSpacing::Steps(n) => ("steps", i64::from(n), 10.0),
-        BlendSpacing::Distance(d) => ("distance", 5, d),
-    };
-    let mut fields = DialogFields::new();
-    fields.set("spacing", FieldValue::Text(mode.to_owned()));
-    fields.set("steps", FieldValue::Int(steps));
-    fields.set("distance", FieldValue::Number(distance));
-    fields.set("orientation", FieldValue::Json(json!(if orientation == BlendOrientation::AlignToPath { "path" } else { "page" })));
+    let mut fields = option_fields(spacing, orientation);
     fields.set("__target", FieldValue::Text("make".into()));
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let lengths = general_lengths(app);
@@ -233,6 +224,44 @@ pub fn open_make(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
     app.object_dialogs.blend_make = Some(Making { opening, document, preview: LivePreview::default(), shown: None });
     Ok(Value::Null)
+}
+
+/// The rows' values for a blend of this spacing and orientation. The count that the spacing does not use has its default.
+fn option_fields(spacing: BlendSpacing, orientation: BlendOrientation) -> DialogFields {
+    let (mode, steps, distance) = match spacing {
+        BlendSpacing::SmoothColor => ("smooth", 5, 10.0),
+        BlendSpacing::Steps(n) => ("steps", i64::from(n), 10.0),
+        BlendSpacing::Distance(d) => ("distance", 5, d),
+    };
+    let mut fields = DialogFields::new();
+    fields.set("spacing", FieldValue::Text(mode.to_owned()));
+    fields.set("steps", FieldValue::Int(steps));
+    fields.set("distance", FieldValue::Number(distance));
+    fields.set("orientation", FieldValue::Json(json!(if orientation == BlendOrientation::AlignToPath { "path" } else { "page" })));
+    fields
+}
+
+/// The option rows of the Blend tool with the options new blends start with.
+pub(crate) fn rows(app: &vectorcraft_ui_dialogs::VectorcraftApp) -> ToolRows {
+    let saved = app.session().prefs.blend_options.unwrap_or_default();
+    ToolRows::new(option_params(general_lengths(app)), option_fields(saved.spacing, saved.orientation), save_defaults)
+}
+
+/// Sets the options new blends start with to the `changed` ones of [`rows`]. No blend changes.
+fn save_defaults(app: &mut vectorcraft_ui_dialogs::VectorcraftApp, _: &str, changed: Map<String, Value>) -> Result<(), String> {
+    let ToolRows { params: option_params, mut fields, .. } = rows(app);
+    for (key, value) in form::fields_of(&option_params, &changed).iter() {
+        fields.set(key, value.clone());
+    }
+    let spacing_changed = ["spacing", "steps", "distance"].iter().any(|key| changed.contains_key(*key));
+    let mut p = if spacing_changed { make_params(&fields) } else { json!({}) };
+    p["defaults"] = json!(true);
+    if changed.contains_key("orientation") {
+        p["orientation"] = json!(orientation(&fields));
+    } else if let Some(p) = p.as_object_mut() {
+        p.remove("orientation");
+    }
+    app.run(CMD, p).map(|_| ())
 }
 
 /// `object.blend.make` parameters from the fields: every option, since the new blend takes them all.
@@ -328,24 +357,30 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// The dialog over its rows; Steps shows (disabled for Smooth Color) with the two modes that have a count of steps.
-/// It previews a blend on `canvas`.
+/// The dialog over its rows. It previews a blend on `canvas`.
 fn dialog<'a>(on_blend: bool, lengths: LengthUnits, canvas: Option<egui::Id>) -> ParamDialog<'a> {
+    ParamDialog::new(KIND, tl!("Blend Options"), option_params(lengths)).previews_on(on_blend, canvas)
+}
+
+/// The rows. Steps shows with Smooth Color, disabled, and with Specified Steps.
+fn option_params(lengths: LengthUnits) -> Vec<Param> {
     let spacing = SPACING.iter().map(|(value, label)| ((*value).to_owned(), tl!(label).into())).collect();
-    let params = vec![
+    vec![
         Param::new("spacing", tl!("Spacing:"), ParamKind::choice(spacing, None)),
         Param::new("steps", tl!("Steps"), ParamKind::int(Some(1), Some(1000), 5))
             .enabled_when("spacing", "steps")
             .visible_when_in("spacing", ["smooth", "steps"]),
         Param::number("distance", tl!("Distance"), 10.0, 1.0, 3).length(lengths).bounds(Some(0.001), None).visible_when("spacing", "distance"),
         Param::custom("orientation", tl!("Orientation:"), orientation_row),
-    ];
-    ParamDialog::new(KIND, tl!("Blend Options"), params).previews_on(on_blend, canvas)
+    ]
 }
 
 /// The orientation the fields hold: `page` unless it is `path`.
 fn orientation(fields: &DialogFields) -> &'static str {
-    if matches!(fields.get("orientation"), Some(FieldValue::Json(Value::String(s))) if s == "path") { "path" } else { "page" }
+    match fields.get("orientation") {
+        Some(FieldValue::Json(Value::String(s)) | FieldValue::Text(s)) if s == "path" => "path",
+        _ => "page",
+    }
 }
 
 /// The Align to Page / Align to Path buttons.
