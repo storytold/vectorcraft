@@ -1673,10 +1673,13 @@ fn banded_inks(bands: &mut craft_image_codecs::TiffBands<'_>) -> Option<Result<I
 pub fn tiff_inks_past(bytes: &[u8], drawn: u64, allowance: u64) -> Option<((u32, u32), bool)> {
     let (size, sample_bytes) = tiff_ink_layout(bytes)?;
     let pixels = u64::from(size.0) * u64::from(size.1);
-    let past = pixels.saturating_mul(drawn) > allowance
-        || samples_past_limit(bytes, pixels, sample_bytes)
-        || (sample_bytes == 2 && deep_inks_past_limit(bytes));
+    let past = pixels.saturating_mul(drawn) > allowance || whole_inks_past_limit(bytes, pixels, sample_bytes);
     Some((size, past))
+}
+
+/// Whether the inks exceed the limit for a whole read.
+fn whole_inks_past_limit(bytes: &[u8], pixels: u64, sample_bytes: u64) -> bool {
+    samples_past_limit(bytes, pixels, sample_bytes) || (sample_bytes == 2 && deep_inks_past_limit(bytes))
 }
 
 /// [`ImageBlob::inks_past_limit`] of the image file `bytes`.
@@ -1717,8 +1720,9 @@ impl<'a> InkRows<'a> {
     const PIXELS: usize = 1 << 20;
 
     /// Opens CMYK TIFF `bytes` without decoding its pixels. `None` for other images, for one with alpha
-    /// or with planes besides those of its inks, when a group and the buffers for reading it exceed
-    /// the limit, for a file too short for its size ([`crate::reads_in_parts`]), and in the web app.
+    /// or with planes besides those of its inks, when a group, decoder scratch and one buffered row
+    /// exceed seven eighths of the allowance, for a file too short for its size
+    /// ([`crate::reads_in_parts`]), and in the web app.
     pub fn open(bytes: &'a [u8]) -> Option<Self> {
         let page = cmyk_page(bytes)?;
         let (_, size) = page.inks?;
@@ -1727,10 +1731,11 @@ impl<'a> InkRows<'a> {
             return None;
         }
         let allowance = crate::raster_allowance(bytes);
+        let reading_budget = allowance - allowance.div_ceil(8);
         let mut limits = craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: pixels, max_alloc: allowance / 2 };
         let bands = match craft_image_codecs::TiffBands::open(bytes, Some(page.index), &limits) {
             Err(craft_image_codecs::CodecError::LimitExceeded(_)) => {
-                limits.max_alloc = allowance;
+                limits.max_alloc = reading_budget;
                 craft_image_codecs::TiffBands::open(bytes, Some(page.index), &limits)
             }
             opened => opened,
@@ -1749,7 +1754,7 @@ impl<'a> InkRows<'a> {
         let sample_row = ink_row.checked_mul(sample.bytes())?;
         let buffered_row = if sample == craft_image_codecs::SampleType::U16 { sample_row } else { ink_row };
         let decoding = (group as u64).saturating_add(bands.decode_scratch_bytes());
-        let rows_fitting = allowance.saturating_sub(decoding) / buffered_row as u64;
+        let rows_fitting = reading_budget.saturating_sub(decoding) / buffered_row as u64;
         let rows_at_once = (Self::PIXELS / width).max(1).min(group / sample_row).min(usize::try_from(rows_fitting).unwrap_or(usize::MAX));
         if rows_at_once == 0 {
             return None;
@@ -2303,7 +2308,9 @@ fn jpeg_inks_from(
 /// per ink. An error when allocating the inks fails or a file past the whole-read limit can be
 /// read by [`InkRows`]. `None` for files neither [`decoded_tiff`] nor [`read_samples_at_depth`] takes.
 fn tiff_inks(bytes: &[u8]) -> Result<Option<Inks>, TooLarge> {
-    if samples_need_parts(bytes) && InkRows::open(bytes).is_some() {
+    if tiff_ink_layout(bytes).is_some_and(|((w, h), sample_bytes)| whole_inks_past_limit(bytes, u64::from(w) * u64::from(h), sample_bytes))
+        && InkRows::open(bytes).is_some()
+    {
         return Err(TooLarge);
     }
     if let Some(inks) = page_inks(bytes).transpose()? {
@@ -3127,7 +3134,7 @@ mod tests {
         let read = |file: &[u8], calls: usize| {
             crate::with_max_raster_alloc(512, || {
                 let rows = InkRows::open(file)?;
-                assert_eq!((rows.size(), rows.pixels_at_once()), ((2, 64), 2 * 16));
+                assert_eq!((rows.size(), rows.pixels_at_once()), ((2, 64), 2 * 12));
                 assert!(rows.held() < 1 << 20, "peak bytes: {}", rows.held());
                 let (mut read, mut left) = (Vec::<u8>::new(), calls);
                 let end = rows.read(|top, part| {
@@ -3175,7 +3182,7 @@ mod tests {
     #[test]
     fn a_cmyk_tiff_past_the_limit_is_stored_when_its_strips_are_within_it() {
         let (samples, _) = tall_inks();
-        let kept = |file: &[u8]| crate::with_max_raster_alloc(512, || stored_cmyk_tiff(file, None));
+        let kept = |file: &[u8]| crate::with_max_raster_alloc(512, || super::stored_cmyk_tiff(file, None));
         let file = deep_strips(&samples, 2, 0);
         let read_whole = |file| crate::with_max_raster_alloc(512, || ImageBlob::new("image/tiff", file).try_cmyk());
         assert_eq!(read_whole(file.clone()), Err(TooLarge), "read in parts");
@@ -3231,7 +3238,7 @@ mod tests {
         let blob = ImageBlob::new("image/tiff", tiff_file(false, &entries, &data));
         let whole = crate::with_max_raster_alloc(16_000, || blob.try_cmyk()).unwrap().unwrap();
         let mut read = Vec::new();
-        crate::with_max_raster_alloc(8_000, || {
+        crate::with_max_raster_alloc(8_800, || {
             assert_eq!(blob.try_cmyk(), Err(TooLarge));
             let rows = InkRows::open(&blob.bytes).unwrap();
             assert_eq!(rows.size(), (whole.width, whole.height));

@@ -129,12 +129,12 @@ fn a_cmyk_tiff_past_the_limit_is_placed_as_it_is() {
         let file = file.into_inner();
         vectorcraft_doc::with_max_raster_alloc(8_000, || {
             let rows = vectorcraft_doc::cmyk::InkRows::open(&file).unwrap();
-            if strip_rows == 8 {
-                assert!(rows.held() <= 8_000);
-            } else {
+            assert!(rows.held() <= 7_000);
+            if strip_rows == 24 {
                 assert!(rows.pixels_at_once() < 64 * u64::from(strip_rows));
             }
-            assert!(vectorcraft_render::reduced_size(&file).is_some());
+            let (w, h) = vectorcraft_render::reduced_size(&file).unwrap();
+            assert!(w < 64 && h < 64);
         });
         let open = || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file).map(|image| (image, super::load::size_note(&file))));
         let (placed, note) = open().unwrap();

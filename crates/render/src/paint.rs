@@ -668,8 +668,8 @@ struct Reduction {
     inks: bool,
     /// The bytes reading the image takes besides the result: the PNG reader's row buffers and what
     /// converting its rows from the file's ICC profile takes ([`vectorcraft_doc::source_icc::row_scratch`]),
-    /// or the image decoded whole and a band of its rows as RGBA, or a group of a TIFF's rows and the
-    /// pixels some of them show.
+    /// or the image decoded whole and a band of its rows as RGBA, or the TIFF row reader and the
+    /// reduction's row accumulators.
     scratch: u64,
     /// Rows read one at a time are converted from the file's ICC profile; false when converting
     /// them would take the reading past the allowance, and the rows are drawn as they are.
@@ -778,10 +778,10 @@ fn ink_reduction(bytes: &[u8]) -> Option<Reduction> {
         return None;
     }
     let rows = InkRows::open(bytes).filter(|rows| rows.size() == size)?;
-    let scratch = rows.held();
-    // The inks are read at this size too while the pixels are held ([`crate::ink::sized_key_inks`]).
-    let whole = allowance_for(bytes);
-    let to = fitted_dims(size.0, size.1, whole.saturating_sub(scratch).max(whole / 2) / 2)?;
+    // The reduced copy's budget is split between the inks and the pixels they show.
+    let budget = vectorcraft_doc::raster_allowance(bytes).saturating_sub(rows.held()).min(allowance_for(bytes));
+    let to = fitted_dims(size.0, size.1, budget / 2)?;
+    let scratch = rows.held().saturating_add(u64::from(to.0) * Shrink::ACCUMULATOR_BYTES as u64);
     Some(Reduction { size, to, rows: true, inks: true, scratch, convert: false, past: false })
 }
 
@@ -2021,7 +2021,7 @@ mod tests {
         assert!(!failed.any());
     }
 
-    /// A strip can fit the raster limit while its decoding and display buffers together exceed it.
+    /// The strip and one display row exceed the seven-eighths budget.
     #[test]
     fn a_cmyk_image_with_scratch_past_the_raster_limit_has_no_reduction() {
         let inks = vectorcraft_doc::cmyk::Inks::new(100, 1, [201, 37, 118, 64].repeat(100)).unwrap();

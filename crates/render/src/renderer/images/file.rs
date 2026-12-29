@@ -77,8 +77,9 @@ impl FileImage<'_> {
         let bytes = &self.blob.bytes;
         let made: Vec<InkTile> = if sizes.inks {
             let lut = ink::key_lut(&self.key)?;
-            let made = decode_ink_tiles(bytes, missing, (&self.recolor, early), &lut, with_inks, self.size.is_some())?;
-            if self.size.is_none()
+            let size = images::blob_id(self.blob).size;
+            let made = decode_ink_tiles(bytes, missing, (&self.recolor, early), &lut, with_inks, size.is_some())?;
+            if size.is_none()
                 && let (Ok(w), Ok(h)) = (u16::try_from(sizes.reduced.0), u16::try_from(sizes.reduced.1))
             {
                 images::remember_size(self.blob, (w, h));

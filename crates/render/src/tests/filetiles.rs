@@ -996,7 +996,7 @@ fn an_opaque_colorized_cmyk_image_past_the_limit_shows_its_own_pixels() {
     let [mut large, mut whole] = ink_documents(&ink_pattern(34), vectorcraft_doc::ColorMode::Rgb);
     for d in [&mut large, &mut whole] {
         let id = image_id(d);
-        let extras = d.node_mut(id).unwrap().extras_mut();
+        let mut extras = d.node_mut(id).unwrap().extras_mut();
         extras.colorize = Some(Box::new(Paint::solid(Color::rgb(0.8, 0.1, 0.1))));
         extras.colorize_opaque = true;
     }
