@@ -314,19 +314,24 @@ pub(crate) fn fits(total: u64, limit: u64, more: u64) -> Result<(), Past> {
     if total > most(limit) {
         return Err(Past::Limit);
     }
-    if total <= limit {
-        return Ok(());
+    if has_memory(total, limit, more) { Ok(()) } else { Err(Past::Memory) }
+}
+
+/// Whether there is the memory for the last `more` of `total` bytes, which only bytes past one chunk's `limit` in
+/// a drawing of several chunks need. Unlike [`fits`], it is for what is kept past the limit of all the chunks too.
+pub(crate) fn has_memory(total: u64, limit: u64, more: u64) -> bool {
+    if total <= limit || current() == Chunks::default() {
+        return true;
     }
-    let charge = more.max(1);
-    if let Some(left) = ALLOWANCE.get().checked_sub(charge) {
+    if let Some(left) = ALLOWANCE.get().checked_sub(more.max(1)) {
         ALLOWANCE.set(left);
-    } else {
-        need_memory(more.saturating_add(STEP)).map_err(|_| Past::Memory)?;
-        if CURRENT.get().is_some() {
-            ALLOWANCE.set(STEP);
-        }
+        return true;
     }
-    Ok(())
+    let is_free = need_memory(more.saturating_add(STEP)).is_ok();
+    if is_free {
+        ALLOWANCE.set(STEP);
+    }
+    is_free
 }
 
 /// The most bytes of memory that something in the drawing being imported may take, of which one chunk may take
@@ -427,6 +432,11 @@ mod tests {
         assert_eq!(take(Some(room - 1), 101), Err(Past::Memory));
         assert_eq!(take(None, 101), Err(Past::Memory), "memory that isn't known");
         assert_eq!(Room::of(Chunks::of(3, 1), 100).after(150).most(), 150);
+        // What is kept past the limit of all the chunks needs its memory too.
+        let kept = |chunks, free: u64, total: u64| {
+            with_at_least(chunks, || reading("<svg/>", || with_free(Some(free), None, || has_memory(total, 100, 50))))
+        };
+        assert_eq!([kept(3, room, 301), kept(3, room - 1, 301), kept(3, 0, 100), kept(1, 0, 301)], [true, false, true, true]);
     }
 
     #[test]

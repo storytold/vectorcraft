@@ -3577,8 +3577,9 @@ for each 4 MB of it. In the web app they hold for the whole file, with 500,000 e
 sheets of an SVG may have 4,000,000 parts (selectors, declarations and values) in all, and as many declarations when each counts once
 for every selector of its rule: a rule with 2,001 selectors and 2,000 declarations is past that. Each `style` attribute may have
 4,000,000 parts too. These two limits hold for a whole SVG, and an SVG image is counted alone. Installed memory or a container's memory limit can lower the element limit.
-Beyond one chunk's limits, only elements, copied styles, and text or bytes kept in memory require free memory. Selector tests, object
-counts, and image counts use the per-chunk limits alone. If the required memory is unavailable, the SVG is refused with
+Beyond one chunk's limits, only elements, objects made by converting patterns, masks, clip paths, filters, and markers, copied styles,
+and text or bytes kept in memory require free memory. Selector tests, the count of imported objects, and image counts use the
+per-chunk limits alone. If the required memory is unavailable, the SVG is refused with
 `there isn't enough memory to read the file`, or an image is left out with a warning, or text shown through `<use>` elements comes in
 without the properties the `<use>` passes on, with a warning.
 A color import can't read
