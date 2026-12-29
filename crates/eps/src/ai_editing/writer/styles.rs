@@ -3334,7 +3334,9 @@ impl Writer<'_> {
     /// cut to a clipping object takes none. Envelopes in opacity masks, pattern tiles, art cut to a clipping
     /// object and other envelopes' contents are not among them, nor are those the reader opens in another shape, those
     /// of threaded type or type with text wrap options, or those of any type in a symbol's definition:
-    /// they are written as their art ([`super::ENVELOPES`]).
+    /// they are written as their art ([`super::ENVELOPES`]). The boxes of the objects are at the scale of
+    /// the canvas and the pages at full size, which are the same here: a large canvas compares no paths
+    /// or type ([`drawn_on_large_canvas`], [`plain_type_style`]).
     fn warped_type_save(&mut self) -> crate::import::WarpedTypeSave {
         let limit = crate::import::ENVELOPE_CHECKS;
         let doc = self.doc;
@@ -3344,8 +3346,8 @@ impl Writer<'_> {
         // An object on the layers that is in a graph written as a graph or in art cut to a clipping object
         // takes no check.
         let mut drawn_alone = HashSet::new();
-        // The objects outside opacity masks. One in a mask or hidden takes a check, but the reader
-        // compares it with no page: its box is on none.
+        // The objects outside opacity masks. One in a mask or hidden takes a check, but its box is on no
+        // page: the reader compares a hidden one with none, and one in a mask after the type.
         let mut outside = HashSet::new();
         if self.styled.values().any(|n| compared_path(n) && warped_path(n) || checked_image(n)) {
             let mut designs = crate::ai_graph::Designs::new(doc);
@@ -3442,7 +3444,9 @@ impl Writer<'_> {
 
     /// How many comparisons with pages `n`, an envelope or an image written live here, takes of those the
     /// reader makes for a file ([`Self::page_comparisons`]): one for each page it is on. An object that is
-    /// hidden, in an opacity mask or in a definition is compared with no page.
+    /// hidden or in a definition is compared with no page. One in an opacity mask counts as none here: the
+    /// reader compares those that show after the rest of the file, with the comparisons that are left, and
+    /// opens the ones past them as their drawn looks.
     pub(super) fn page_comparisons_of(&mut self, n: &Node) -> usize {
         if self.in_definition() || (self.hidden > 0 && !self.at_group()) || !n.visible {
             return 0;

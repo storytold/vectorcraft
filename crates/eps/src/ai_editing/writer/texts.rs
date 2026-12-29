@@ -1284,10 +1284,14 @@ fn tab_entry(tabs: &[TabStop], scale: f64) -> (u32, V) {
     (30, dict(vec![(0, V::List(tabs.iter().map(stop).collect()))]))
 }
 
+/// The tab stops of a stored paragraph style as [`ParaSheets::run`] takes them: `None` where its sheet
+/// gives them ([`ParaSheets::writes_tabs`]).
+type RunTabs = Option<Vec<TabStop>>;
+
 /// Returns the tab stops for each stored paragraph style, the number of stops the paragraphs
 /// write, and whether the total including inherited stops exceeds [`crate::import::MAX_STORY_TABS`].
 /// Returns `None` if the stops the paragraphs write exceed `room`.
-fn story_tabs(t: &TextObject, sheets: &ParaSheets, scale: f64, room: usize) -> Option<(Vec<Vec<TabStop>>, usize, bool)> {
+fn story_tabs(t: &TextObject, sheets: &ParaSheets, scale: f64, room: usize) -> Option<(Vec<RunTabs>, usize, bool)> {
     let stored = stored_paras(t);
     // The paragraphs in the last style stored.
     let last = t.paragraph_count() - (stored.len() - 1);
@@ -1298,13 +1302,15 @@ fn story_tabs(t: &TextObject, sheets: &ParaSheets, scale: f64, room: usize) -> O
         let paragraphs = if i + 1 == stored.len() { last } else { 1 };
         let stops = tabs.len().saturating_mul(paragraphs);
         read = read.saturating_add(stops);
-        if sheets.writes_tabs(p, &tabs, scale) {
+        let writes = sheets.writes_tabs(p, &tabs, scale);
+        if writes {
             written = written.saturating_add(stops);
         }
         if written > room {
             return None;
         }
-        held.push(tabs);
+        // A paragraph without stops still clears those of its sheet.
+        held.push((writes || tabs.is_empty()).then_some(tabs));
     }
     Some((held, written, read > crate::import::MAX_STORY_TABS))
 }
@@ -2396,7 +2402,7 @@ impl TextDoc {
             dict(vec![(0, dict(vec![(0, dict(sheet))])), (1, V::Int(n as i64))])
         };
         let para_run = |(i, p): (usize, &str)| {
-            let tabs = tabs.as_ref().map(|tabs| tabs.get(i).or(tabs.last()).map(Vec::as_slice).unwrap_or_default());
+            let tabs = tabs.as_ref().and_then(|tabs| tabs.get(i).or(tabs.last())?.as_deref());
             let (features, sheet) = self.para_sheets.run(t.para_at(i), tabs, scale);
             run((5, features), (6, sheet), p.chars().count())
         };

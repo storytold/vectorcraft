@@ -32209,7 +32209,8 @@ fn art_past_the_comparisons_with_artboards_is_written_as_it_draws() {
     let most = crate::import::MAX_PAGE_COMPARISONS / boards;
     let count = most + 3;
     let moved: Make = |doc| warped_photo(doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
-    let bent: Make = |doc| warped_photo(doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))]);
+    // Bent this little, the photo stays on the first artboard.
+    let bent: Make = |doc| warped_photo(doc, vec![fx("warp.arc", serde_json::json!({"bend": 10.0}))]);
     let envelope: Make = |doc| {
         let points = [(30.0, 10.0), (50.0, 10.0), (30.0, 30.0), (50.0, 30.0)].map(kurbo::Point::from).to_vec();
         envelope_node(doc, EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }, 50.0, false, EnvelopeOptions::NEW)
