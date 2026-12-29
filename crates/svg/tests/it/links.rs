@@ -7,9 +7,9 @@ use craft_geom::{Affine, Rect, shapes};
 use craft_svg::tree::draw::resvg;
 use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, ImageObject, Knockout, LayerColor, Node, NodeKind, RepeatSpec, Symbol};
-use vectorcraft_svg::{ExportOptions, Output, export, export_full, import};
+use vectorcraft_svg::{ExportOptions, Output, export, export_full, import, import_with_report};
 
 const OUTER: &str = "https://example.com/outer";
 const INNER: &str = "https://example.com/inner";
@@ -394,6 +394,111 @@ fn a_linked_instance_warns_only_about_flattened_group_links_its_elements_inherit
         assert_eq!(leads(&svg), [[OUTER]], "{svg}");
         assert_eq!(warnings.iter().any(|w| w.starts_with(NESTED_LINKS)), own.is_empty(), "{own:?}: {warnings:?}");
     }
+}
+
+/// An SVG that shows `art` twice by a `<use>`, with a clip path `c` and a mask `m`.
+fn shown_twice(sheet: &str, art: &str) -> String {
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><style>{sheet}</style><defs>
+        <clipPath id="c"><circle cx="5" cy="5" r="5"/></clipPath>
+        <mask id="m"><rect width="9" height="9" fill="white"/></mask>
+        <g id="g">{art}</g></defs><use href="#g"/><use href="#g" x="50"/></svg>"##
+    )
+}
+
+/// The clip groups of `d`, and its objects with a mask.
+fn clips_and_masks(d: &Document) -> (usize, usize) {
+    let (mut clips, mut masks) = (0, 0);
+    d.walk(|n| {
+        clips += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. }));
+        masks += usize::from(n.extras().mask.is_some());
+    });
+    (clips, masks)
+}
+
+/// The links in art that a `<use>` shows come in with each copy, and what marks them clips and masks nothing.
+#[test]
+fn links_in_art_that_a_use_shows_are_kept() {
+    let rect = r#"<rect width="9" height="9"/>"#;
+    let link = |url: &str, look: &str| format!(r#"<a href="{url}" {look}>{rect}</a>"#);
+    let clip = r##"clip-path="url(#c)""##;
+    let mask = r##"mask="url(#m)""##;
+    // Rules that win over what is added to a `style`, or match it.
+    let rules = "a{clip-path:none!important;mask:none!important}[style]{display:none}";
+    let blending = "rect{mix-blend-mode:multiply}";
+    for (sheet, art, found, looks) in [
+        ("", link(OUTER, "") + &link(INNER, ""), vec![OUTER, INNER], (0, 0)),
+        ("", link(OUTER, clip) + &link(INNER, clip), vec![OUTER, INNER], (4, 0)),
+        ("path{fill:none;filter:url(#missing)}", link(OUTER, clip), vec![OUTER], (2, 0)),
+        ("", link(OUTER, mask), vec![OUTER], (0, 2)),
+        (rules, link(OUTER, ""), vec![OUTER], (0, 0)),
+        ("a:not(.cut){clip-path:none;mask:none}", link(OUTER, ""), vec![OUTER], (0, 0)),
+        ("a:first-child{clip-path:url(#c)}", link(OUTER, ""), vec![OUTER], (2, 0)),
+        ("a:first-child{mask:url(#m)}", link(OUTER, ""), vec![OUTER], (0, 2)),
+        ("", link(OUTER, &format!(r#"id="named" {clip}"#)), vec![OUTER], (2, 0)),
+        (blending, link(OUTER, r#"clip-path="inherit""#), vec![OUTER], (0, 0)),
+    ] {
+        let svg = shown_twice(sheet, &art);
+        let (d, warnings) = import_with_report(&svg).unwrap();
+        assert_eq!(urls(&d), found.repeat(2), "{svg}");
+        assert_eq!(clips_and_masks(&d), looks, "{svg}");
+        assert!(warnings.is_empty(), "{svg}: {warnings:?}");
+        if sheet == blending {
+            let mut multiplied = 0;
+            d.walk(|n| {
+                assert!(!n.isolate, "{svg}");
+                multiplied += usize::from(n.blend == BlendMode::Multiply);
+            });
+            assert_eq!(multiplied, 2, "{svg}");
+        }
+    }
+}
+
+/// An `<a>` with both a clip path and a mask leaves no place for a mark: its link is left out with a warning.
+#[test]
+fn a_link_that_cannot_be_marked_is_left_out_with_a_warning() {
+    let both = r##"<a href="https://example.com/a" clip-path="url(#c)" mask="url(#m)"><rect width="9" height="9"/></a>"##;
+    let nested = format!(r##"<defs><g id="nested">{both}</g></defs><use href="#nested"/>"##);
+    let (d, warnings) = import_with_report(&shown_twice("", &nested)).unwrap();
+    assert_eq!(urls(&d), Vec::<String>::new());
+    assert_eq!(warnings.iter().filter(|w| w.contains("<a> elements")).count(), 1, "{warnings:?}");
+    assert_eq!(clips_and_masks(&d), (2, 2));
+}
+
+#[test]
+fn a_use_in_unused_defs_gives_no_link_warning() {
+    let art = r##"<defs><a id="unused" href="https://example.com/a" clip-path="url(#c)" mask="url(#m)">
+        <rect width="9" height="9"/></a><use href="#unused"/></defs><rect width="9" height="9"/>"##;
+    let (d, warnings) = import_with_report(&shown_twice("", art)).unwrap();
+    assert!(urls(&d).is_empty());
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn art_that_is_not_shown_gives_no_link_warning() {
+    let link = r##"<a href="https://example.com/a" clip-path="url(#c)" mask="url(#m)"><rect width="9" height="9"/></a>"##;
+    let drawn = r#"<rect width="9" height="9"/>"#;
+    for art in [format!("<switch>{drawn}{link}</switch>"), format!(r#"{drawn}<g requiredExtensions="http://example.com/none">{link}</g>"#)] {
+        let (d, warnings) = import_with_report(&shown_twice("", &art)).unwrap();
+        assert!(urls(&d).is_empty(), "{art}");
+        assert!(warnings.is_empty(), "{art}: {warnings:?}");
+    }
+}
+
+/// The link of an object in a symbol comes back from an exported SVG.
+#[test]
+fn a_link_in_a_symbol_survives_export_and_import() {
+    let mut d = Document::new(100.0, 40.0);
+    let children = vec![square(&mut d, 0.0, INNER), square(&mut d, 30.0, "")];
+    let art = Arc::new(Node::group(d.alloc_id(), children));
+    d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art });
+    let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    add(&mut d, n);
+    let back = import(&export(&d, &ExportOptions::default())).unwrap();
+    let [symbol] = back.symbols.as_slice() else { panic!("{} symbols", back.symbols.len()) };
+    let mut found = vec![];
+    symbol.art.walk(&mut |n| found.extend(n.url().map(str::to_string)));
+    assert_eq!(found, [INNER]);
 }
 
 /// A link in a symbol's art is left out with a warning when an instance leads elsewhere, also when the
