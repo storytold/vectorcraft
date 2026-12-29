@@ -122,6 +122,14 @@ impl SymbolOverride {
         }
     }
 
+    /// Whether group, layer, path or compound path `n` has a fill or stroke that draws once this
+    /// override's paints are on it: a new paint shows nothing on one that is hidden or at 0% opacity.
+    /// `true` for other objects.
+    pub(crate) fn draws_on(&self, n: &Node) -> bool {
+        !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. })
+            || self.painted(n).appearance.paints_members()
+    }
+
     /// An empty group with the appearance of `n`, an object other than type, as this override paints
     /// it at the widest: a stroke without a weight that it paints is 1 pt wide even when it has a
     /// paint, which another override of the same object can take away before.

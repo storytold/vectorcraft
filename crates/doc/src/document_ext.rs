@@ -353,7 +353,7 @@ impl Document {
         let d = drawn.without_template_layers();
         let (changed, painted): (Vec<Option<Arc<Node>>>, Vec<Symbol>) = {
             let symbols = d.symbol_boxes();
-            let mut artless = ArtlessObjects::new(&symbols);
+            let mut artless = ArtlessObjects::new(&symbols, &drawn);
             (d.art_roots().map(|n| artless.emptied(n, false, None)).collect(), artless.painted_symbols())
         };
         if matches!((&drawn, &d), (Cow::Borrowed(_), Cow::Borrowed(_))) && changed.iter().all(Option::is_none) {
@@ -391,7 +391,7 @@ impl Document {
                 symbol.art = art;
             }
         }
-        ArtlessObjects::looking_in(&symbols, members_placed_alone).show_copies_with_hidden_objects(&mut d, &drawn);
+        ArtlessObjects::looking_in(&symbols, members_placed_alone, &drawn).show_copies_with_hidden_objects(&mut d, &drawn);
         d.with_placing_art_of(&drawn, false)
     }
 
@@ -1126,23 +1126,24 @@ impl PaintedClips {
 }
 
 impl<'s, 'a> ArtlessObjects<'s, 'a> {
-    fn new(symbols: &'s crate::SymbolBoxes<'a>) -> Self {
-        let mut artless = Self::looking_in(symbols, members_with_own_boxes);
+    fn new(symbols: &'s crate::SymbolBoxes<'a>, drawn: &Document) -> Self {
+        let mut artless = Self::looking_in(symbols, members_with_own_boxes, drawn);
         // The box of a symbol with 9-slice guides places its art, so it is measured with all of it.
         artless.painted.retain(|name, _| symbols.document().symbol_nine_slice(name).is_none());
         artless
     }
 
     /// Those with a copy for the instances that paint clipping paths in the objects that `members`
-    /// gives, at any depth.
-    fn looking_in(symbols: &'s crate::SymbolBoxes<'a>, members: Members) -> Self {
+    /// gives, at any depth. The copies get names that `drawn` does not use: the document of `symbols`
+    /// before template layers were emptied, whose art is shown again where it places other art.
+    fn looking_in(symbols: &'s crate::SymbolBoxes<'a>, members: Members, drawn: &Document) -> Self {
         let doc = symbols.document();
         let mut painted = std::collections::HashMap::new();
         for root in doc.art_roots() {
             Self::find_painted_clips(symbols, root, members, &mut painted);
         }
         if !painted.is_empty() {
-            let mut names = symbol_names(doc);
+            let mut names = symbol_names(drawn);
             for (symbol, copies) in &mut painted {
                 for copy in copies {
                     copy.name = free_name(format!("{symbol} painted"), &mut names);
@@ -1367,11 +1368,11 @@ fn has_clipping_path(n: &Node) -> bool {
 /// The objects of the symbol art `art` that draw because the instance's override `o` paints along a
 /// clipping path in them: the clipping layers and groups on the way to the path that `o` paints, and
 /// the layer or group that `o` paints, when it is or holds a clipping one. Empty when `o` paints no
-/// clipping path.
+/// clipping path, or gives its paint to a fill or stroke that is hidden or at 0% opacity.
 fn painted_clips<'n>(art: &'n Node, o: &crate::SymbolOverride) -> Vec<&'n Node> {
     let mut clips = vec![];
     let paints = o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
-    if o.path.len() > crate::symbol_overrides::MAX_PATH_DEPTH || !paints {
+    if !paints || !crate::symbol_overrides::part(art, &o.path).is_some_and(|n| o.draws_on(n)) {
         return clips;
     }
     let (mut n, mut paints) = (art, false);
