@@ -584,7 +584,7 @@ struct ApartRepeat {
     boxes: Vec<(Arc<RepeatKind>, ApartBox)>,
     /// The size of those kinds ([`repeat_kind_list_bytes`]).
     size: usize,
-    /// Whether the [`SymbolBoxes`] that hold these boxes have read or measured one of them.
+    /// Whether any box for this set of sources has been read or measured since [`ApartRepeats::settle`].
     used: bool,
 }
 
@@ -606,8 +606,8 @@ impl ApartRepeats {
     }
 
     /// Keeps the box `measured` of `r`, whose sources are at `key`. If the kind needs more room within
-    /// [`KEPT_KINDS_SIZE`], drops boxes not used since [`Self::settle`] only if that makes enough room.
-    /// If the kind cannot fit, leaves the cache unchanged.
+    /// [`KEPT_KINDS_SIZE`], drops entire sets of sources for which no box was used since [`Self::settle`],
+    /// provided that makes enough room. If the kind cannot fit, leaves the cache unchanged.
     fn keep(&mut self, key: Vec<usize>, r: &RepeatSpec, measured: ApartBox) {
         let many_areas = matches!(&r.kind, RepeatKind::Repeater(grid) if grid.template.as_deref().is_some_and(|t| t.areas().len() > KEPT_AREAS));
         let same = self.by_sources.get(&key);
@@ -8550,6 +8550,40 @@ mod tests {
     }
 
     #[test]
+    fn a_larger_template_replaces_its_old_kind_and_drops_unused_sources() {
+        let mut d = Document::new(200.0, 200.0);
+        let large = KEPT_KINDS_SIZE / 4;
+        let old = template_for_apart_cache(&mut d, 1, large);
+        let unused = template_for_apart_cache(&mut d, 1, large);
+        let used = template_for_apart_cache(&mut d, 1, 4);
+        let also_kept = turned_apart_template(used.clone());
+        let areas = KEPT_AREAS + 1;
+        let mut new = template_for_apart_cache(&mut d, areas, (KEPT_KINDS_SIZE / 5 * 4) / areas);
+        new.source = old.source.clone();
+
+        let new_size = repeat_kind_list_bytes(&new.kind);
+        assert!(new_size + repeat_kind_list_bytes(&old.kind) > KEPT_KINDS_SIZE);
+        assert!(new_size + repeat_kind_list_bytes(&unused.kind) > KEPT_KINDS_SIZE);
+
+        let key = apart_source_key;
+        let mut kept = ApartRepeats::default();
+        for r in [&old, &unused, &used, &also_kept] {
+            kept.keep(key(r), r, APART_MEASURED);
+        }
+        assert_eq!(kept.by_sources.len(), 3);
+        kept.settle();
+        assert_eq!(kept.get(&key(&old), &old.kind), Some(APART_MEASURED));
+        assert_eq!(kept.get(&key(&used), &used.kind), Some(APART_MEASURED));
+
+        kept.keep(key(&new), &new, APART_MEASURED);
+        assert_eq!(kept.get(&key(&new), &new.kind), Some(APART_MEASURED));
+        assert_eq!(kept.get(&key(&old), &old.kind), None);
+        assert!(!kept.by_sources.contains_key(&key(&unused)));
+        assert_eq!(kept.get(&key(&used), &used.kind), Some(APART_MEASURED));
+        assert_eq!(kept.get(&key(&used), &also_kept.kind), Some(APART_MEASURED));
+    }
+
+    #[test]
     fn merging_apart_repeats_keeps_the_receivers_measurement_and_adds_new_sources() {
         let mut d = Document::new(200.0, 200.0);
         let first = template_for_apart_cache(&mut d, 1, 4);
@@ -8564,6 +8598,28 @@ mod tests {
         kept.add(other);
         assert_eq!(kept.get(&first_key, &first.kind), Some(APART_MEASURED));
         assert_eq!(kept.get(&second_key, &second.kind), Some(APART_MEASURED));
+    }
+
+    #[test]
+    fn merging_too_many_sets_of_sources_clears_apart_repeats() {
+        let mut d = Document::new(200.0, 200.0);
+        let repeat = template_for_apart_cache(&mut d, 1, 4);
+        let mut kept = ApartRepeats::default();
+        let mut other = ApartRepeats::default();
+        for key in 0..KEPT_SOURCES {
+            kept.keep(vec![key], &repeat, APART_MEASURED);
+        }
+        let new_key = vec![KEPT_SOURCES];
+        other.keep(new_key.clone(), &repeat, APART_MEASURED);
+        assert_eq!(kept.by_sources.len(), KEPT_SOURCES);
+        assert_eq!(other.by_sources.len(), 1);
+
+        kept.add(other);
+        assert!(kept.by_sources.is_empty());
+        assert_eq!(kept.size, 0);
+
+        kept.keep(new_key.clone(), &repeat, APART_MEASURED);
+        assert_eq!(kept.get(&new_key, &repeat.kind), Some(APART_MEASURED));
     }
 
     #[test]

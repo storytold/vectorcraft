@@ -641,11 +641,15 @@ mod tests {
         let region = bytes(&|grid| grid.boundary_region = Some(Box::new((outline.clone(), FillRule::NonZero))));
         let distorted = bytes(&|grid| grid.boundary_distortion = distortion(Some(outline.clone()), vec![]));
         let effects = bytes(&|grid| grid.boundary_distortion = distortion(None, vec![xml.clone()]));
-        let sample = bytes(&|grid| grid.backdrop.sample = BackdropSample::new(50, 50, Affine::IDENTITY, vec![[0; 3]; 2500]).map(Arc::new));
+        let mut pixels = Vec::with_capacity(3000);
+        pixels.resize(2500, [0; 3]);
+        let pixel_capacity = pixels.capacity();
+        let backdrop = BackdropSample::new(50, 50, Affine::IDENTITY, pixels).map(Arc::new);
+        let sample = bytes(&|grid| grid.backdrop.sample = backdrop.clone());
         assert!(name >= 5000 && areas >= 100 * size_of::<TemplateArea>(), "{name} {areas}");
         assert!(region >= 1000 * size_of::<Anchor>() && distorted >= 1000 * size_of::<Anchor>(), "{region} {distorted}");
         assert!(effects >= 5000, "{effects}");
-        assert_eq!(sample, 7500);
+        assert_eq!(sample, pixel_capacity * size_of::<[u8; 3]>());
     }
 
     #[test]

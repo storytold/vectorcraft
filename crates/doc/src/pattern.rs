@@ -4192,8 +4192,8 @@ impl RepeatSpec {
         self.copy_reach(symbols, symbols.measures_exact_geometry().then_some(&charge), reach)
     }
 
-    /// [`Self::unclipped_copy_reach`], with the layout charged to `charge` when it is given, and the
-    /// symbol art that it measures to `symbols`.
+    /// When `charge` is given, the layout is charged to `charge` and the symbol art it measures is
+    /// charged to `symbols`. Otherwise, the layout boxes use their own allowance.
     fn copy_reach(
         &self,
         symbols: &SymbolBoxes<'_>,
@@ -4665,7 +4665,9 @@ impl RepeatSpec {
             let transform = Affine::new([a, b, c, d, 0.0, 0.0]);
             let copy = Arc::new(self.copy(RepeatInstance { transform, color: None, ..*instance }, false));
             // Measurements are kept by address, so those of this copy go when it does.
-            fitted_node_bounds(&copy, m, true, &count.for_copies(count.charge_layout), &interrupted)
+            // The copy's symbol art was already charged by `charge_placed_art` in `copies_as_drawn`.
+            let copy_count = count.for_copies(count.charge_layout).taking_work_from(None);
+            fitted_node_bounds(&copy, m, true, &copy_count, &interrupted)
         };
         (!interrupted.get()).then_some(bounds)
     }
@@ -7009,6 +7011,7 @@ mod tests {
                 }
 
                 let assert_estimate = |work| {
+                    let reach = |_: &[Arc<Node>], _: Affine| panic!("{what}: reach called after the layout ran out of work");
                     assert_eq!(repeat.charged_copy_reach(&limited_to(work), reach), None, "{what}");
                     let limited = limited_to(work);
                     let estimate = repeat.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
