@@ -69,7 +69,7 @@ fn a_page_of_the_arts_bounds_keeps_the_layout_of_inline_graphics_with_non_printi
 
     let bounds = |include: bool| {
         let p = json!({"useArtboards": false, "includeNonPrinting": include, "createLayers": false});
-        super::pdf::art_page("document.exportPdf", &doc, &p).unwrap().unwrap().0.artboards[0].rect
+        super::pdf::art_page("document.exportPdf", &doc, &p, Default::default()).unwrap().unwrap().0.artboards[0].rect
     };
     let (printed, all) = (bounds(false), bounds(true));
     assert!(all.width() > 210.0, "{all:?}");
