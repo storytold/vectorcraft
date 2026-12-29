@@ -322,11 +322,11 @@ pub fn reach_past_art(art: &Node, overrides: &[SymbolOverride], xf: Affine, reac
 /// override gives a symbol instance in the art. `None` when all the paint overrides are in the box.
 fn boxed_art(art: &Node, overrides: &[SymbolOverride]) -> Option<Node> {
     let mut objects: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
-    for o in overrides.iter().filter(|o| o.paints()) {
+    for o in overrides.iter().filter(|o| o.paints() && part(art, &o.path).is_some()) {
         objects.entry(&o.path).or_default().push(o);
     }
     let count = objects.len();
-    objects.retain(|path, own| part(art, path).is_none_or(|n| groups_children(n).is_some() || own.iter().any(|o| o.paints_farther(n))));
+    objects.retain(|path, own| part(art, path).is_some_and(|n| groups_children(n).is_some() || own.iter().any(|o| o.paints_farther(n))));
     if objects.len() == count {
         return None;
     }
@@ -1841,6 +1841,33 @@ mod tests {
             let room = inst.visual_bounds_with(&boxes).unwrap().inflate(reach + 1e-6, reach + 1e-6);
             assert!(room.contains_rect(drawn(&dynamic_art(art, &inst))), "{name}: {room:?}");
         }
+    }
+
+    /// An override of an object nested deeper than [`MAX_PATH_DEPTH`] is not drawn, so its stroke does
+    /// not make the reach of the other overrides smaller.
+    #[test]
+    fn an_override_past_the_path_limit_does_not_change_the_reach_of_another() {
+        let square = |id| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 40.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let mut d = crate::Document::new(200.0, 200.0);
+        d.symbols.push(crate::Symbol { dynamic: false, name: "Square".into(), art: square(1) });
+        let mut nested = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        nested.appearance = Appearance::basic(Paint::None, Paint::None, 40.0).into();
+        let deep = (0..MAX_PATH_DEPTH).fold(square(3), |n, _| Arc::new(Node::group(NodeId(4), vec![n])));
+        let art = Node::group(NodeId(5), vec![Arc::new(nested), deep]);
+        let stroke = |path| SymbolOverride { path, stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+        let own = stroke(vec![0]);
+        let too_deep = stroke([vec![1], vec![0; MAX_PATH_DEPTH]].concat());
+        let boxes = d.symbol_boxes();
+        let left = |n: &Node| n.visual_bounds_with(&boxes).unwrap().x0;
+        let reach = |overrides: &[SymbolOverride]| {
+            reach_past_art(&art, overrides, Affine::IDENTITY, |shown, others| others.iter().map(|n| left(n) - left(shown)).fold(0.0, f64::max))
+        };
+        let alone = reach(std::slice::from_ref(&own));
+        assert!(alone > 19.99, "the stroke of the symbol instance is not in the box: {alone}");
+        assert!((reach(&[own, too_deep]) - alone).abs() < 1e-6);
     }
 
     /// A tint colors every solid paint of its object and of the objects in it, leaves out those with a
