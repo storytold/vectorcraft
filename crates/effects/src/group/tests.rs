@@ -3153,6 +3153,7 @@ fn plain_instances_that_an_effect_reaches_keep_to_the_total_for_symbol_art() {
         art.children().unwrap().iter().map(|c| paths_and_rest(c).1).collect::<Vec<_>>()
     };
     assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), [0, 0], "room for both");
+    assert_eq!(left(2 * nodes - 1), [0, 1], "room for one");
     assert_eq!(left(nodes - 1), [1, 1], "room for neither");
 
     // Each symbol shows the next one twice, so the first one shows 2^30 squares.

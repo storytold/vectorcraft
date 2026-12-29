@@ -2933,6 +2933,37 @@ fn a_color_adjustment_is_baked_into_the_art_of_nested_instances() {
     }
 }
 
+/// The steps between a symbol instance and a path mix the paints that their keys have and are then
+/// adjusted once, whichever key is nearer: by the group around the blend, after the keys' own adjustments.
+#[test]
+fn the_steps_between_an_instance_and_a_path_are_adjusted_once() {
+    let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let plain = instance(901, "Square", Affine::IDENTITY);
+    let stained = Node { appearance: red().into(), ..plain.clone() };
+    let path = Node::path(NodeId(902), shapes::rectangle(Rect::new(200.0, 10.0, 220.0, 30.0)), red());
+    let grouped = |id: u64, n: &Node| Node::group(NodeId(id), vec![Arc::new(n.clone())]);
+    let (green, blue) = ("#00ff00", "#0000ff");
+    for (what, blend, want) in [
+        // The blue art of the instance without a fill turns red.
+        ("an instance without a fill", three_steps(&plain, &path), ["#ff0000", green, green, green, green]),
+        ("a red instance", three_steps(&stained, &path), [green; 5]),
+        ("a red instance in a group", three_steps(&grouped(903, &stained), &grouped(904, &path)), [green; 5]),
+        ("a group and a path", three_steps(&grouped(903, &stained), &path), [green; 5]),
+        ("adjusted keys", three_steps(&hue_turned(stained.clone()), &hue_turned(path.clone())), [blue; 5]),
+    ] {
+        let mut d = doc_with(hue_turned(Node::group(NodeId(900), vec![Arc::new(blend)])));
+        add_symbol(&mut d, "Square", blue_square(800, 10.0));
+        let out = bake_document(&d).unwrap();
+        let mut found = vec![];
+        out.node(NodeId(900)).unwrap().walk(&mut |c| {
+            if matches!(c.kind, NodeKind::Path { .. }) {
+                found.push(c.appearance.fill_paint().color().unwrap().to_hex());
+            }
+        });
+        assert_eq!(found, want, "{what}");
+    }
+}
+
 /// A recolored instance inside the art of another counts toward the nested symbol art of the export, and
 /// stays an instance once that is full. One in the art of its own symbol is left as an instance at the
 /// depth limit.

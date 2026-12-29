@@ -211,6 +211,39 @@ fn an_adjustment_recolours_the_symbols_nested_in_its_object() {
     }
 }
 
+/// In a group with an adjustment, the step halfway between a symbol instance and a red path, a copy of the
+/// front key, mixes the paints that the keys have and is then adjusted once, after the adjustments that the
+/// keys have themselves. A key without a fill mixes nothing in.
+#[test]
+fn a_step_between_an_instance_and_a_path_is_adjusted_once() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    let with_hue = |mut n: Node| {
+        n.appearance.effects.push(hue());
+        n
+    };
+    let path = red_square(65.0, 35.0);
+    let plain = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Blue".into(), xf: Affine::translate((20.0, 50.0)) });
+    let mut stained = plain.clone();
+    stained.appearance = path.appearance.clone();
+    let mut art = red_square(-15.0, -15.0);
+    art.appearance.set_fill(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    let (green, blue) = ([0, 255, 0, 255], [0, 0, 255, 255]);
+    for (what, keys, want) in [
+        ("an instance without a fill", [plain, path.clone()], green),
+        ("a red instance", [stained.clone(), path.clone()], green),
+        ("adjusted keys", [with_hue(stained), with_hue(path)], blue),
+    ] {
+        let [instance, path] = keys.map(Arc::new);
+        for (front, children) in [("the path", vec![instance.clone(), path.clone()]), ("the instance", vec![path, instance])] {
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+            let blend = Node::new(NodeId(0), NodeKind::Blend { children, spec });
+            let mut d = doc_with(vec![with_hue(Node::group(NodeId(0), vec![Arc::new(blend)]))]);
+            d.symbols.push(Symbol { dynamic: false, name: "Blue".into(), art: Arc::new(art.clone()) });
+            assert_eq!(render(&d).pixel(50, 50), want, "{what}, {front} in front");
+        }
+    }
+}
+
 /// Separations Preview shows a symbol instance (35..65 across, 10..40 down) inside its crop marks as
 /// it shows the instance without them: an adjustment recolors its own inks before the plate takes
 /// them, and its copy 45 pt below it is on the plate too.

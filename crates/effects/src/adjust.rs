@@ -426,10 +426,6 @@ impl ColorVisitor for Live<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         self.map.apply(c)
     }
-    // A symbol instance takes the adjustments as effects ([`adjust_instances`]).
-    fn enters(&mut self, n: &Node) -> bool {
-        !matches!(n.kind, NodeKind::SymbolInstance { .. })
-    }
     // No mask is left on the images it recolors: `show_color_masks` made the masked pixels their own.
     fn image(&mut self, key: &str, _embedded_profile: bool, _masked: bool) -> Option<String> {
         (self.images)(key, self.map)
@@ -445,11 +441,14 @@ impl ColorVisitor for Live<'_, '_> {
 /// `has_image` tells whether the document holds an image: an image whose color mask's pixels are
 /// missing is recoloured from its own pixels, as it is drawn without the adjustment.
 /// The symbol instances inside `n` keep their own adjustments, and get those of the objects around them
-/// after their own ([`adjust_instances`]): drawing or baking such an instance applies them to its
-/// symbol's art. Of their colors, only the paints of fills and strokes with adjustments change.
+/// after their own ([`recolor_around_instances`]): drawing or baking such an instance applies them to its
+/// symbol's art. Of their colors, only the paints of fills and strokes with adjustments change. The keys
+/// of a blend that holds instances keep all their adjustments and get the outer ones in the same way, so
+/// that each step mixes the paints of its keys before they are adjusted.
 pub fn adjust(n: &Node, outer: &[Effect], swatches: &SwatchKinds, images: &mut ImageHook<'_>, has_image: &dyn Fn(&str) -> bool) -> Option<Node> {
     let mut m: Option<Node> = None;
-    if let Some(ch) = n.children() {
+    let keeps_keys = matches!(n.kind, NodeKind::Blend { .. }) && holds_instance(n);
+    if !keeps_keys && let Some(ch) = n.children() {
         for (i, c) in ch.iter().enumerate() {
             let new = if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
                 // The adjustments of its top fill change the paint that stains it.
@@ -473,23 +472,38 @@ pub fn adjust(n: &Node, outer: &[Effect], swatches: &SwatchKinds, images: &mut I
         mm.appearance.effects.retain(|e| !is_adjustment(&e.id));
         show_color_masks(mm, has_image);
         crate::marks::keeping_marks(mm, |mm| {
-            recolor_node(mm, Reach::ALL, &mut Live { map: &map, swatches, images });
+            recolor_around_instances(mm, &adjustments, &mut Live { map: &map, swatches, images });
         });
-        adjust_instances(mm, &adjustments);
     }
     m
 }
 
-/// Add `adjustments` to the effects of each symbol instance inside `n`, after its own, at any depth of its
-/// members. Recoloring the instance's appearance would change its stain alone and leave its symbol's art.
-fn adjust_instances(n: &mut Node, adjustments: &[Effect]) {
-    for c in n.children_mut().into_iter().flatten() {
-        if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+/// Recolor `n` and its members through `live`, which has the map of `adjustments`. Each symbol instance
+/// inside `n`, at any depth of its members, gets `adjustments` as effects after its own: recoloring its
+/// appearance would change its stain alone and leave its symbol's art. So does each key of a blend that
+/// holds an instance. A step has the effects of the nearer key and mixes the paints of both, so the paints
+/// of every key stay as they are. Returns whether anything changed.
+fn recolor_around_instances(n: &mut Node, adjustments: &[Effect], live: &mut Live<'_, '_>) -> bool {
+    if !holds_instance(n) {
+        return recolor_node(n, Reach::ALL, live) > 0;
+    }
+    let mut members = n.children_mut().map(std::mem::take).unwrap_or_default();
+    recolor_node(n, Reach::ALL, live);
+    let keys = matches!(n.kind, NodeKind::Blend { .. });
+    for c in &mut members {
+        if keys || matches!(c.kind, NodeKind::SymbolInstance { .. }) {
             Arc::make_mut(c).appearance.effects.extend_from_slice(adjustments);
-        } else if holds_instance(c) {
-            adjust_instances(Arc::make_mut(c), adjustments);
+            continue;
+        }
+        let mut recolored = (**c).clone();
+        if recolor_around_instances(&mut recolored, adjustments, live) {
+            *c = Arc::new(recolored);
         }
     }
+    if let Some(slot) = n.children_mut() {
+        *slot = members;
+    }
+    true
 }
 
 /// Does `n` hold a symbol instance, at any depth of its members?
@@ -864,6 +878,44 @@ mod tests {
         assert_eq!(instance.fill_paint().color().unwrap().to_hex(), "#00ff00");
         assert!(instance.fill().unwrap().effects.is_empty(), "{:?}", instance.fill());
         assert_eq!(instance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["adjust.levels"]);
+    }
+
+    /// The keys of a blend that holds a symbol instance, here in a group that is a key, keep their paints and
+    /// their own adjustments, and get those around the blend as effects. The blend's object beside them is
+    /// recolored.
+    #[test]
+    fn the_keys_of_a_blend_with_an_instance_take_adjustments_as_effects() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red.clone());
+        let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut path = square(4);
+        path.appearance.effects.push(effect("adjust.levels", json!({"outputBlack": 50})));
+        let keys = vec![Arc::new(Node::group(NodeId(3), vec![Arc::new(instance)])), Arc::new(path)];
+        let blend = Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: Box::default() });
+        let mut group = Node::group(NodeId(1), vec![Arc::new(blend), Arc::new(square(6))]);
+        group.appearance.effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
+
+        let out = adjust(&group, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
+
+        let [blend, beside] = out.children().unwrap().as_slice() else { panic!("two members") };
+        let [grouped, path] = blend.children().unwrap().as_slice() else { panic!("two keys") };
+        let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(grouped), ["adjust.hueSaturation"]);
+        assert_eq!(ids(&grouped.children().unwrap()[0]), [""; 0], "the instance takes them with its group");
+        assert_eq!(ids(path), ["adjust.levels", "adjust.hueSaturation"]);
+        let fill = |n: &Node| n.appearance.fill_paint().color().unwrap().to_hex();
+        assert_eq!((fill(path), fill(beside)), ("#ff0000".into(), "#00ff00".into()));
+    }
+
+    /// The blend steps that color adjustments leave as they are ([`vectorcraft_doc::blend::only_recolors`])
+    /// go by the effects that are color adjustments here. Vector Halftone is not one.
+    #[test]
+    fn blend_steps_know_the_color_adjustments() {
+        let unknown = |id: &&str| !vectorcraft_doc::blend::only_recolors(id);
+        let ids = [&ADJUSTMENTS[..], &crate::addons::color::EFFECTS[..]].concat();
+        assert_eq!(ids.iter().copied().filter(unknown).collect::<Vec<_>>(), [""; 0]);
+        assert!(!vectorcraft_doc::blend::only_recolors(crate::addons::halftone::HALFTONE));
     }
 
     /// Adjustments recolor the source paints that generated art uses on a separation plate.
