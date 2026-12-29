@@ -202,6 +202,8 @@ pub struct Spots {
     /// The spot swatches in the art that are named like a process ink. Each prints its tint on the
     /// plate of that ink.
     pub process_plates: BTreeSet<String>,
+    /// Those of [`Self::process_plates`] that overprinting art uses.
+    pub overprinting_plates: BTreeSet<String>,
     /// Whether the art has Registration, which prints its tint on every plate.
     pub registration: bool,
     /// The job's spot plates that only Registration prints on: the art has none of these inks.
@@ -241,11 +243,22 @@ impl Spots {
             return None;
         }
         let overprints = separate.filter(|_| found.overprints).map(|s| DiscardWhite::printing(d, |name| s.contains(name)));
-        let Found { inks, symbols, patterns, needs_plates, process_plates, registration, .. } = found;
+        let Found { inks, symbols, patterns, needs_plates, process_plates, overprinting_plates, registration, .. } = found;
         let inks: Vec<String> = inks.into_iter().collect();
         // One image holds the four process plates and those of the other spot inks.
         let fits = inks.len() <= MAX_PLATES && other_spots.len() + cms::PROCESS_PLATES.len() <= MAX_PLATES;
-        let spots = Spots { inks, symbols, patterns, needs_plates, overprints, process_plates, registration, other_spots, ..Default::default() };
+        let spots = Spots {
+            inks,
+            symbols,
+            patterns,
+            needs_plates,
+            overprints,
+            process_plates,
+            overprinting_plates,
+            registration,
+            other_spots,
+            ..Default::default()
+        };
         (fits && (!spots.inks.is_empty() || spots.fixes_process())).then_some(spots)
     }
 
@@ -323,8 +336,8 @@ impl Spots {
             *plate = if self.process_plates.contains(name) { amounts(name)? } else { every_plate.clone() };
         }
         // Where such a swatch overprints the process ink of the same name, the plate has the larger
-        // amount.
-        let larger = cms::PROCESS_PLATES.map(|name| self.overprints() && self.process_plates.contains(name));
+        // amount. One that knocks out adds to what is left of that ink along a soft edge.
+        let larger = cms::PROCESS_PLATES.map(|name| self.overprints() && self.overprinting_plates.contains(name));
         let others = self.other_spots.iter().map(|name| (name.clone(), every_plate.clone())).collect();
         Some(Plates { spots, fixed: Some(FixedPlates { process, larger, others }) })
     }
@@ -521,6 +534,7 @@ struct Found<'a> {
     inks: BTreeSet<String>,
     /// Those of `on_process_plates` in the art ([`Spots::process_plates`], [`Spots::registration`]).
     process_plates: BTreeSet<String>,
+    overprinting_plates: BTreeSet<String>,
     registration: bool,
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
@@ -546,6 +560,20 @@ impl Found<'_> {
             } else {
                 self.process_plates.insert(name.to_owned());
             }
+        }
+    }
+
+    /// Note the swatches named like a process ink in `p`, a paint that overprints.
+    fn overprinting(&mut self, p: &Paint) {
+        let mut note = |name: Option<&str>| {
+            if let Some(name) = name.filter(|name| self.on_process_plates.contains(*name)) {
+                self.overprinting_plates.insert(name.to_owned());
+            }
+        };
+        match p {
+            Paint::Solid { swatch, .. } => note(swatch.as_deref()),
+            Paint::Gradient(g) => g.gradient.stops.iter().for_each(|s| note(s.swatch.as_deref())),
+            _ => {}
         }
     }
 
@@ -578,6 +606,9 @@ impl Found<'_> {
             return true;
         }
         let e = n.extras();
+        if let Some(color) = e.colorize.as_deref().filter(|_| n.colorize_overprints()) {
+            self.overprinting(color);
+        }
         let own = self.takes(n.blend)
             && e.color_mask.is_none()
             && e.mask.as_ref().is_none_or(|m| plain(&m.art))
@@ -588,6 +619,11 @@ impl Found<'_> {
                 NodeKind::PlacedDocument(_) => false,
                 NodeKind::Text(t) => {
                     self.overprints |= t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke);
+                    for style in t.runs.iter().map(|r| &r.style) {
+                        for (_, paint) in [(style.overprint_fill, &style.fill), (style.overprint_stroke, &style.stroke)].into_iter().filter(|p| p.0) {
+                            self.overprinting(paint);
+                        }
+                    }
                     n.type_path_shape().is_none_or(|frame| self.visit(d, &frame, false))
                         && t.runs.iter().all(|r| {
                             self.paint(d, &r.style.fill)
@@ -596,6 +632,9 @@ impl Found<'_> {
                         })
                 }
                 NodeKind::SymbolInstance { symbol, .. } => {
+                    // The art that a paint of the instance colors can overprint.
+                    n.appearance.items.iter().for_each(|i| self.overprinting(i.paint()));
+                    e.symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten().for_each(|p| self.overprinting(p));
                     e.symbol_overrides
                         .iter()
                         .all(|o| o.blend.is_none_or(|mode| self.takes(mode)) && [&o.fill, &o.stroke].into_iter().flatten().all(|p| self.paint(d, p)))
@@ -611,11 +650,17 @@ impl Found<'_> {
         if !effects::paints(item) {
             return true;
         }
+        if item.overprint() {
+            self.overprinting(item.paint());
+        }
         let (blend, brushed) = match item {
             AppearanceItem::Fill(l) => {
                 if let Some((corners, _)) = l.mesh_inks.as_ref().and_then(|inks| inks.of(&l.paint)) {
                     for name in corners.iter().filter_map(|(_, swatch, tint)| swatch.as_deref().filter(|_| *tint > 0.0)) {
                         self.ink(d, name);
+                        if l.overprint && self.on_process_plates.contains(name) {
+                            self.overprinting_plates.insert(name.to_owned());
+                        }
                     }
                 }
                 (l.blend, false)
