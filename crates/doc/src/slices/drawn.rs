@@ -3,7 +3,7 @@
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect, Vec2};
+use craft_geom::{Affine, Rect};
 
 use crate::brush_room::Reshaping;
 use crate::image_quad::max_stretch;
@@ -26,11 +26,13 @@ pub(super) struct Around<'a> {
     map: OnceCell<Option<EnvelopeMap<'a>>>,
     /// The copies of a Repeat.
     copies: OnceCell<Vec<CopySpan>>,
+    /// The whole box of a Repeater whose boundary distorts its copies.
+    distorted_box: OnceCell<Option<Rect>>,
 }
 
 impl<'a> Around<'a> {
     pub(super) fn new(node: &'a Arc<Node>, child: usize) -> Self {
-        Self { node, child, map: OnceCell::new(), copies: OnceCell::new() }
+        Self { node, child, map: OnceCell::new(), copies: OnceCell::new(), distorted_box: OnceCell::new() }
     }
 
     /// Can the node draw its children somewhere else than where they are?
@@ -86,11 +88,11 @@ impl Drawn {
         Self { art: self.art.union(other.art), clip, reach: self.reach.max(other.reach) }
     }
 
-    /// This in the clip `outline` too. `None` when nothing of it is in there.
+    /// This in the clip `outline` too. `None` when the shared box has no area.
     fn clipped(self, outline: Rect) -> Option<Self> {
         let clip = self.clip.map_or(Some(outline), |clip| shared(clip, outline))?;
         let clipped = Self { clip: Some(clip), ..self };
-        clipped.bounds().map(|_| clipped)
+        clipped.bounds().filter(|r| super::valid_rect(*r)).map(|_| clipped)
     }
 }
 
@@ -100,11 +102,17 @@ fn shared(a: Rect, b: Rect) -> Option<Rect> {
     (r.x0 <= r.x1 && r.y0 <= r.y1).then_some(r)
 }
 
-/// Does `n` hold type?
-fn holds_type(n: &Node) -> bool {
-    let mut any = false;
-    n.walk(&mut |n| any |= matches!(n.kind, NodeKind::Text(_)));
-    any
+/// Does `n` hold type or, if `with_symbols` is set, an instance whose art can hold type?
+fn holds_type(n: &Node, with_symbols: bool) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    n.try_walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Text(_)) || with_symbols && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            Break(())
+        } else {
+            Continue(())
+        }
+    })
+    .is_break()
 }
 
 /// Where the objects `around` object `n`, outermost first, draw it. Its strokes reach `reach` past it,
@@ -142,7 +150,7 @@ fn enveloped(n: &Arc<Node>, a: &Around, drawn: Option<Drawn>, inside: bool, reac
         let [xx, yx, xy, yy, ..] = to.as_coeffs();
         Some(b.inflate(grow * xx.hypot(xy), grow * yx.hypot(yy)))
     };
-    let reach = if bends && !holds_type(n) { 0.0 } else { reach };
+    let reach = if bends && !holds_type(n, false) { 0.0 } else { reach };
     let Some(map) = a.map.get_or_init(|| EnvelopeMap::of(a.node)) else {
         return Some(Drawn { art: part(Affine::IDENTITY)?, clip, reach });
     };
@@ -160,8 +168,12 @@ fn repeated(n: &Arc<Node>, a: &Around, inner: &[Around], drawn: Option<Drawn>, p
     };
     // A Repeater's boundary stays where it is.
     let Some(source) = r.repeated().get(a.child) else { return Some(drawn) };
-    // The copies scale the strokes of type, and not those of paths.
-    let scales = drawn.reach > 0.0 && holds_type(n);
+    if r.distorted() {
+        let art = (*a.distorted_box.get_or_init(|| distorted_box(a.node, measure.symbols)))?;
+        return Some(Drawn { art, clip: None, reach: drawn.reach });
+    }
+    // The copies scale the strokes of type, including type in symbols.
+    let scales = drawn.reach > 0.0 && holds_type(n, true);
     let outline = r.clip_bounds();
     let mut excess = None;
     let mut all: Option<Drawn> = None;
@@ -191,11 +203,25 @@ fn repeated(n: &Arc<Node>, a: &Around, inner: &[Around], drawn: Option<Drawn>, p
         }
         match outline {
             // Only the copies that show in the outline count.
-            Some(outline) => span.moves().iter().filter_map(|by: &Vec2| copy.placed(|b| b + *by).clipped(outline)).for_each(&mut add),
+            Some(outline) => span.moves().iter().filter_map(|by| copy.placed(|b| b + *by).clipped(outline)).for_each(&mut add),
             None => add(copy.placed(|b| span.moved(b))),
         }
     }
     all
+}
+
+/// The box of the placed copies as reshaped by the boundary's effects. When the reshaped region
+/// is unavailable, the Repeat's visual box measures the layout.
+fn distorted_box(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    if crate::hit::clip_region_inputs().1 {
+        let mut left = crate::live::MAX_GENERATED;
+        if let Some((copies, _)) = crate::live::expanded_repeat_group_charged(n, symbols.document(), &mut left)
+            && let Some(bounds) = crate::hit::reshaped_clip_box(&copies)
+        {
+            return Some(bounds);
+        }
+    }
+    n.visual_bounds_with(symbols)
 }
 
 /// Where a copy of `source` that `linear` turns, scales or flips draws the object that the places in
@@ -228,8 +254,11 @@ fn own_reach(n: &Arc<Node>, around: &[Around], symbols: &SymbolBoxes) -> f64 {
 
 /// The visual box of `n` as the objects `around` it, outermost first, draw it: painted by the
 /// outermost compound path or compound shape it is in, where the envelopes it is in put it, and in
-/// every copy of the Repeats it is in. Inside an envelope or a Repeat the strokes reach as far on every
-/// side as they can on any ([`crate::Appearance::outset`]). `None` when nothing of `n` is drawn.
+/// every copy of the Repeats it is in. A clipped Repeater is measured against the box of its clip
+/// outline. When the boundary's effects reshape the copies after placement, the whole distorted
+/// Repeat's box conservatively measures each source, with its stroke reach unchanged. Inside an
+/// envelope or a Repeat the strokes reach as far on every side as they can on any
+/// ([`crate::Appearance::outset`]). `None` when nothing of `n` is drawn.
 pub(super) fn drawn_box(n: &Arc<Node>, around: &[Around], symbols: &SymbolBoxes) -> Option<Rect> {
     let owner = around.iter().enumerate().find(|(_, a)| owns_members_appearance(a.node)).map(|(at, a)| (at, a.node));
     if around.iter().any(Around::moves_children) {

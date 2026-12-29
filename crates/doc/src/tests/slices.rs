@@ -5,7 +5,7 @@ use std::sync::Arc;
 use craft_geom::{BezPath, PathData, Point, Rect, shapes};
 use proptest::prelude::*;
 
-use crate::slices::auto_slices;
+use crate::slices::{auto_slices, valid_rect};
 use crate::{Appearance, Document, EnvelopeKind, Node, NodeId, NodeKind, RepeatSpec, Slice, SliceOptions, SliceSource};
 
 fn rect(d: &mut Document, r: Rect) -> crate::NodeId {
@@ -273,6 +273,23 @@ fn a_slice_in_a_repeat_covers_the_copies() {
     assert!(r.width() > 20.0 && r.height() > 20.0, "{r:?} holds one copy only");
 }
 
+#[test]
+fn a_slice_in_a_distorted_repeater_uses_the_whole_repeat_box() {
+    let outline = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let near = sliced(101, outline, 0.0);
+    let far = sliced(102, Rect::new(200.0, 0.0, 210.0, 10.0), 0.0);
+    let boundary = Arc::new(Node::path(NodeId(103), shapes::rectangle(outline), stroked(0.0)));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(Node::group(NodeId(110), vec![near, far]))], boundary);
+    let crate::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion {
+        outline: None,
+        effects: vec![crate::Effect { id: "distort.twist".into(), params: serde_json::json!({"angle": 30}), visible: true }],
+    }));
+    let got = slices_in(Node::new(NodeId(100), NodeKind::Repeat(spec)));
+    assert_eq!(got, vec![(101, outline), (102, outline)]);
+}
+
 /// A radial slice follows the thin path in each copy's axes.
 #[test]
 fn a_slice_in_a_radial_repeat_measures_the_turned_path() {
@@ -336,16 +353,14 @@ fn a_slice_in_a_clipped_repeater_leaves_out_the_copies_that_do_not_show() {
                 let Some(copy) = n.children().filter(|c| c.len() == 2 && c.iter().all(|c| matches!(c.kind, NodeKind::Path { .. }))) else { return };
                 for ((_, shown), member) in want.iter_mut().zip(copy) {
                     let b = member.geometric_bounds().expect("a square").intersect(outline);
-                    if b.width() > 0.0 && b.height() > 0.0 {
+                    if valid_rect(b) {
                         *shown = Some(shown.map_or(b, |shown| shown.union(b)));
                     }
                 }
             });
         }
         let want: Vec<(u64, [f64; 4])> = want.into_iter().filter_map(|(id, r)| r.map(|r| (id, [r.x0, r.y0, r.x1, r.y1]))).collect();
-        let mut got = slices_in(Node::new(NodeId(100), NodeKind::Repeat(spec)));
-        // A copy that only touches the outline has a slice without a size.
-        got.retain(|(_, r)| r.width() > 0.0 && r.height() > 0.0);
+        let got = slices_in(Node::new(NodeId(100), NodeKind::Repeat(spec)));
         assert_slices(&format!("{far}, {outline:?}"), &got, &want);
     }
 }
