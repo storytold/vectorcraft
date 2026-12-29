@@ -2101,6 +2101,37 @@ fn clipping_type_in_a_nested_overlap_group_is_measured_by_the_overlap() {
     assert_same_box(nested, direct, "in another group");
 }
 
+/// Clipping type beside an overlap group is measured with its letters when a member of the overlap has a
+/// shadow.
+#[test]
+fn clipping_type_beside_an_overlap_with_a_shadow_is_measured_with_its_letters() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    let (text, letters) = (node(&s, id), drawn_bounds(&s, id));
+    let corner = Rect::new(letters.x0, letters.y0, letters.x0 + 2.0, letters.y0 + 2.0);
+    let id = insert(&mut s, |d| {
+        let mut shadowed = box_path(d, corner);
+        shadowed.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "stylize.dropShadow".into(),
+            params: json!({"x": 1, "y": 0, "blur": 0}),
+            visible: true,
+        });
+        let mut overlap = Node::group(d.alloc_id(), vec![Arc::new(shadowed), Arc::new(box_path(d, corner))]);
+        overlap.extras_mut().clip_intersect = true;
+        let mut member = text.clone();
+        member.id = d.alloc_id();
+        let clip = Node::group(d.alloc_id(), vec![Arc::new(overlap), Arc::new(member)]);
+        let children = vec![Arc::new(clip), Arc::new(box_path(d, letters.inflate(20.0, 20.0)))];
+        Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+    });
+    let doc = &s.doc().unwrap().doc;
+    let drawn = vectorcraft_render::drawn_bounds(doc, doc.node(id).unwrap()).unwrap();
+    assert_same_box(drawn.inflate(0.01, 0.01).union(letters), drawn.inflate(0.01, 0.01), "the letters are in the box");
+}
+
 /// The art of an instance that reaches past the plane's horizon is refused, and the instance and the
 /// undo history stay as they are.
 #[test]
