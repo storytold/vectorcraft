@@ -380,6 +380,11 @@ pub(super) fn show_notes_again(app: &mut VectorcraftApp, ask: &LinkAsk) {
     crate::io::show_opened(app, notice, ask.notes.clone());
 }
 
+/// What canceling the read of the files that replace those of `ask` does ([`show_notes_again`]).
+pub(super) fn notes_on_cancel(ask: LinkAsk) -> crate::placing::OnCancel {
+    Box::new(move |app| show_notes_again(app, &ask))
+}
+
 /// Ask about the missing files `rest`, one at a time, then offer the modified ones `modified` for
 /// update. After the last question the status bar shows the open's `notes` again, after the line
 /// about the modified files when there is one ([`crate::io::show_opened`]), so their hover lists
@@ -537,7 +542,8 @@ pub(super) fn folder_and_name(path: &str) -> (std::path::PathBuf, String) {
 
 /// Relinks the first missing file of `ask` to the file at `path`, then asks about the next. Apply to
 /// All: the others by name in the same folder too; any not there are asked about. The files are read
-/// off the UI thread ([`crate::placing::relink`]).
+/// off the UI thread ([`crate::placing::relink`]). Canceling the read ends the questions, as the
+/// dialog's Cancel does.
 fn replace(app: &mut VectorcraftApp, ask: LinkAsk, path: String, apply_to_all: bool) {
     if ask.missing.is_empty() {
         return ask_next(app, vec![], ask.modified, ask.notes);
@@ -546,7 +552,7 @@ fn replace(app: &mut VectorcraftApp, ask: LinkAsk, path: String, apply_to_all: b
     let params = relink_params(&ask.missing, &path, apply_to_all);
     let slots: Vec<bool> = params.iter().map(Option::is_some).collect();
     let calls = params.into_iter().flatten().collect();
-    let started = crate::placing::relink(app, calls, Some(links), move |app, left, lost| {
+    let started = crate::placing::relink(app, calls, Some(links), Some(notes_on_cancel(ask.clone())), move |app, left, lost| {
         let mut ask = ask;
         // An image deleted or relinked meanwhile keeps the link it has, and is not asked about again.
         forget(lost, &mut ask.missing);
@@ -786,6 +792,38 @@ mod tests {
             crate::placing::poll(&mut app);
             assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], left, "apply to all: {all}");
             assert_eq!(asked_name(&app), if all { "c.png" } else { "b.png" });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Canceling the read of a replacement ends the questions, as the dialog's Cancel does: the links stay
+    /// as they are, and the status bar shows the open's notes again. When the document was closed, the
+    /// notes are not shown.
+    #[test]
+    fn canceling_the_read_of_a_replacement_shows_the_open_notes_again() {
+        for closed in [false, true] {
+            let (mut app, dir, _) = opened_without_links(&format!("read-canceled-{closed}"));
+            crate::tests_background::threaded(&mut app);
+            app.set_place_off_the_ui_thread(true);
+            let other = dir.join("other.png");
+            std::fs::write(&other, png([0, 0, 200])).unwrap();
+            let notes = vec!["a note".to_string()];
+            app.link_asks.as_mut().unwrap().notes = notes.clone();
+            drive::answer::<MissingLinksDialog>(&mut app, &[("path", json!(other))], true);
+            assert_eq!(app.places_pending().len(), 1, "{}", app.ui.status);
+            if closed {
+                app.session.execute("file.close", &json!({})).unwrap();
+            }
+            assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+            crate::placing::poll(&mut app);
+            assert!(!drive::is_open::<MissingLinksDialog>(&app));
+            if closed {
+                assert_eq!(app.ui.status, "");
+            } else {
+                let opened = crate::io::opened_with_notes(1, "a note");
+                assert_eq!((&app.ui.status, &app.ui.status_notes), (&opened, &Some((opened.clone(), notes))));
+                assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 2);
+            }
             let _ = std::fs::remove_dir_all(dir);
         }
     }

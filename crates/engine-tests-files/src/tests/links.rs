@@ -4253,8 +4253,9 @@ fn a_relink_read_ahead_goes_to_the_images_that_are_left() {
     // The call without ids took the selected images.
     s.execute("select.set", &json!({"ids": [a]})).unwrap();
     assert_eq!(left(&s)[1], Some(json!({"scope": "each", "paths": [{"ids": [a, b], "path": other}]})));
+    // Once `b` is deleted, the selected image is the one that is left of the call without ids.
     s.execute("edit.clear", &json!({"ids": [b]})).unwrap();
-    assert_eq!(left(&s), [Some(each(&[a])), Some(each(&[a])), Some(each(&[a])), None]);
+    assert_eq!(left(&s), [Some(each(&[a])), Some(calls[1].clone()), Some(each(&[a])), None]);
 }
 
 /// Relink of All Instances whose files were read keeps to the instances it had: one of them is
@@ -4388,6 +4389,8 @@ fn a_missing_in_folder_relink_read_ahead_reports_missing_names_after_a_given_ima
     let call = job.calls()[0].clone();
     let read = job.read().unwrap();
     s.execute("edit.clear", &json!({"ids": [deleted.0]})).unwrap();
+    // A file that appears in the folder after it was searched is not one of those that were read.
+    write(&dir.file("found/d.png"), &png(20, 20, BLUE));
 
     s.hand_in_relink(Some(read));
     let left = s.relink_left(&call, &Default::default()).unwrap();

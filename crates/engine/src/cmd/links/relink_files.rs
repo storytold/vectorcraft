@@ -1,7 +1,7 @@
 //! The files `links.relink` points objects at: reading and decoding each one, in the command or on
 //! another thread ahead of it ([`Session::prepare_relink`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -59,7 +59,7 @@ impl RelinkUses {
 }
 
 /// What is read of a file.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Wanted {
     image_names: Vec<PlateNames>,
     pages: Vec<ShownPage>,
@@ -72,7 +72,7 @@ impl Wanted {
 }
 
 /// A file to read for `links.relink`. Targets are equal when the same is read of the same file.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct RelinkTarget {
     path: String,
     /// Whether the file is copied, which needs its bytes.
@@ -356,12 +356,17 @@ impl RelinkRead {
         self.folder_files.get(path).copied()
     }
 
-    /// The parts of the file `target` needs, or the failure to open it.
+    /// The parts of the file `target` needs, or the failure to open it, which every part has.
     pub(super) fn file(&self, target: &RelinkTarget) -> Option<std::result::Result<RelinkFile, RelinkFailure>> {
-        self.files.iter().filter(|(of, _)| of.path == target.path).find_map(|(of, read)| match read {
-            TargetRead::Opened { file, .. } => target.covered_by(file).then(|| Ok((**file).clone())),
-            TargetRead::Failed(failure) => (of == target).then(|| Err(failure.clone())),
-        })
+        let mut failed = None;
+        for (_, read) in self.files.iter().filter(|(of, _)| of.path == target.path) {
+            match read {
+                TargetRead::Opened { file, .. } if target.covered_by(file) => return Some(Ok((**file).clone())),
+                TargetRead::Opened { .. } => {}
+                TargetRead::Failed(failure) => failed = Some(failure),
+            }
+        }
+        failed.map(|failure| Err(failure.clone()))
     }
 }
 
@@ -378,6 +383,7 @@ impl Session {
         let st = self.active()?;
         let doc = with_brush_art(&st.doc);
         let mut targets: Vec<RelinkTarget> = vec![];
+        let mut seen = HashSet::new();
         let mut folder_files = BTreeMap::new();
         let call = |params: &Value| {
             let plan = relink_plan(st, &doc, params, None).ok();
@@ -385,7 +391,7 @@ impl Session {
                 for (ids, path) in &plan.files {
                     let target = RelinkTarget::new(&doc, ids, path, plan.copy_to.is_some());
                     // Calls that read different parts of a file fail apart.
-                    if !targets.contains(&target) {
+                    if seen.insert(target.clone()) {
                         targets.push(target);
                     }
                 }

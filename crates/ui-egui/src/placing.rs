@@ -230,7 +230,12 @@ pub struct Pending {
     _keep: Option<Box<dyn std::any::Any + Send>>,
     /// The selection its document gets back when the file is not placed ([`Placing::select_on_failure`]).
     select_on_failure: Option<Reselect>,
+    /// What runs when the read is canceled ([`cancel_all`]) while its document is still there.
+    on_cancel: Option<OnCancel>,
 }
+
+/// What a canceled read still does in the app ([`Pending::on_cancel`]).
+pub(crate) type OnCancel = Box<dyn FnOnce(&mut VectorcraftApp) + Send>;
 
 impl Pending {
     /// The busy indicator names a decoded paste that is waiting, even when another status message
@@ -579,11 +584,13 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
 /// decoded there first ([`vectorcraft_engine::Session::prepare_relink`]). `run` then runs in the document
 /// they were given in, with the params for the objects that are left of each call, `None` for a call
 /// without any ([`vectorcraft_engine::Session::relink_left`]), and the ids whose recorded links changed.
-/// The status bar shows a deferred error. An error when the commands ran at once and failed.
+/// The status bar shows a deferred error. `on_cancel` runs instead of `run` when the read is canceled.
+/// An error when the commands ran at once and failed.
 pub(crate) fn relink(
     app: &mut VectorcraftApp,
     calls: Vec<Value>,
     links: Option<EmbedLinks>,
+    on_cancel: Option<OnCancel>,
     run: impl FnOnce(&mut VectorcraftApp, Vec<Option<Value>>, &BTreeSet<u64>) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     if !available(app) {
@@ -609,7 +616,7 @@ pub(crate) fn relink(
     };
     spawn_labeled(app, name, label, false, None, read)?;
     if let Some(started) = app.placing.pending.last_mut() {
-        started.relink = true;
+        (started.relink, started.on_cancel) = (true, on_cancel);
     }
     Ok(())
 }
@@ -620,7 +627,7 @@ pub(crate) fn relink_one(
     p: Value,
     run: impl FnOnce(&mut VectorcraftApp, Value) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
-    relink(app, vec![p], None, |app, left, _| left.into_iter().flatten().next().map_or(Ok(()), |p| run(app, p)))
+    relink(app, vec![p], None, None, |app, left, _| left.into_iter().flatten().next().map_or(Ok(()), |p| run(app, p)))
 }
 
 /// Whether `clipboard` holds a bitmap another app copied that is still to be converted for the active
@@ -760,6 +767,7 @@ fn spawn_labeled(
         fonts,
         _keep: keep,
         select_on_failure,
+        on_cancel: None,
     });
     let status = format!("{label}…");
     app.status(status.clone());
@@ -1434,6 +1442,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         fonts: Arc::default(),
         _keep: None,
         select_on_failure: None,
+        on_cancel: None,
     };
     app.placing.pending.insert(0, pending);
     None
@@ -1569,12 +1578,14 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
             Err(TryRecvError::Empty) => p.paste,
             Err(TryRecvError::Disconnected) => false,
         };
-        if let Some(back) = &p.select_on_failure
-            && app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts)
-        {
+        let there = app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts);
+        if let Some(back) = p.select_on_failure.as_ref().filter(|_| there) {
             reselect(app, back);
         }
         clear_status(app, &p);
+        if let Some(on_cancel) = p.on_cancel.take().filter(|_| there) {
+            on_cancel(app);
+        }
         // Each canceled paste leaves its chain; a paste of the chain that waits on its question still holds its own
         // place there until the question is answered.
         if let Some(chain) = p.chain {

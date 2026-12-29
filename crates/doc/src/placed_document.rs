@@ -72,7 +72,7 @@ pub struct PlacedDocument {
 
 /// The box of a PDF page a placed PDF or `.ai` file shows (File › Place's `crop`, other than
 /// `bounding`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PageBox {
     /// The visible page area.

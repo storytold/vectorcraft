@@ -1240,8 +1240,9 @@ takes `path` (or picks a file) for the next row of `links`, adds it to `paths` a
 `{next}` (the next row's name); the last row's confirm runs `links.relink {scope: "each", paths}` for every row as one
 undo step. In the desktop app this dialog, `missingLinks`, `findLinks`, Relink to Folder and Replace Image read their
 files off the UI thread: the dialog closes, `ui.inspect` lists the files in `placing`, and the links change once they are
-read, for the objects that are still there. `file.cancelPlace` drops them. The status bar then says how many images were
-relinked or why a file can't be read. `engine.execute` `links.relink` reads its files at once.
+read, for the objects that are still there. `file.cancelPlace` drops them, and ends the questions of
+`missingLinks` as its Cancel does. Otherwise the status bar says how many images were relinked or why a file can't be
+read. `engine.execute` `links.relink` reads its files at once.
 The Links panel (`window.panel {panel: "links"}`) shows `links.list` and the first selected image's
 `links.info`; `links.editOriginal` and `links.reveal` (Edit › Edit Original, Show in Folder) hand the linked file to
 the system and return `{path}`, the place where the file was found. Edit Original opens only a regular file whose extension is a format `document.open`

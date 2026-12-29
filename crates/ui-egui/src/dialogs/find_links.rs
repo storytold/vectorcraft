@@ -39,7 +39,7 @@ use craft::ui::patterns::form_dialogs::FormDialog;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::file_access::ScopeHandle;
 
-use super::missing_links::{Asked, LinkAsk, flag_field, ids, label, show_notes_again, text_field};
+use super::missing_links::{Asked, LinkAsk, flag_field, ids, label, notes_on_cancel, show_notes_again, text_field};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 
@@ -558,8 +558,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if let Some(result) = dialogs.with(|h| h.take::<FindLinksDialog>()) {
         let ask = app.link_asks.take_if(|ask| ask.back);
         match (result.ok(), ask) {
-            (Some(fields), _) => {
-                if let Err(e) = relink(app, &fields) {
+            (Some(fields), ask) => {
+                if let Err(e) = relink(app, &fields, ask) {
                     app.status(e);
                 }
             }
@@ -611,8 +611,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// relinked files warn of, and the other files still relink. From Linked File Not Found, the
 /// rows left without a file and the rows that failed to relink go back to it, then the modified
 /// files are offered for update; what the relinked files warn of joins the open's notes. The files are
-/// read off the UI thread ([`crate::placing::relink`]).
-fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<(), String> {
+/// read off the UI thread ([`crate::placing::relink`]). Canceling the read shows the notes of `ask`,
+/// the questions Linked File Not Found opened the dialog for, as the dialog's Cancel does.
+fn relink(app: &mut VectorcraftApp, d: &Fields, ask: Option<LinkAsk>) -> Result<(), String> {
     activate(app, d)?;
     let picks = rows(d, "picks");
     let (mut calls, mut asked) = (vec![], vec![]);
@@ -624,7 +625,7 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<(), String> {
     let objects = [super::missing_links::ids(&rows(d, "missing")), rows(d, "modified")].concat();
     let links = app.session.links_of(&objects);
     let fields = d.clone();
-    crate::placing::relink(app, calls, Some(links), move |app, left, lost| {
+    crate::placing::relink(app, calls, Some(links), ask.map(notes_on_cancel), move |app, left, lost| {
         relink_rows(app, &fields, asked, left, lost);
         Ok(())
     })

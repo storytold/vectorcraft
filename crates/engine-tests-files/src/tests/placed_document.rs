@@ -3563,6 +3563,33 @@ fn a_relink_uses_the_page_read_ahead_after_the_missing_page_object_is_deleted() 
     assert_eq!((p.link.path.as_str(), p.link.page), (one.as_str(), Some(1)));
 }
 
+/// A file that could not be opened ahead of a relink is not opened again for the objects that are left,
+/// which show fewer pages than those it was prepared for.
+#[test]
+fn a_file_that_could_not_be_opened_ahead_fails_the_relink_of_the_pages_left() {
+    let dir = Folder::new("placed-relink-ahead-unopened");
+    let (two, one) = (dir.file("two.ai"), dir.file("one.ai"));
+    let ai = |pages: &[[u8; 3]]| cmd::fileio::encode_all(&pdf_artwork(pages, 0), "ai", &json!({"pdfCompatible": true})).unwrap().files.remove(0).1;
+    write(&two, &ai(&[RED, BLUE]));
+    let mut s = session();
+    let ids = [1, 2].map(|page| {
+        let r = s.execute("file.place", &json!({"path": two, "link": true, "page": page, "at": [200, 150]})).unwrap();
+        r["ids"][0].as_u64().unwrap()
+    });
+    let job = s.prepare_relink(&[json!({"ids": ids, "path": one})]).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    write(&one, &ai(&[BLUE]));
+    s.execute("edit.clear", &json!({"ids": [ids[1]]})).unwrap();
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    let e = s.execute("links.relink", &left).unwrap_err().to_string();
+    assert!(e.contains("one.ai"), "{e}");
+    assert_eq!(placed(&s, NodeId(ids[0])).link.path, two);
+    s.hand_in_relink(None);
+    assert_eq!(s.execute("links.relink", &left).unwrap()["relinked"], json!([ids[0]]));
+}
+
 #[test]
 fn what_cant_be_placed_linked_is_an_error() {
     let dir = Folder::new("placed-errors");

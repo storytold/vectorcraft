@@ -293,6 +293,30 @@ fn the_files_chosen_are_read_off_the_ui_thread() {
     assert_eq!(drive::fields::<MissingLinksDialog>(&app)["missing"][0]["name"], "c.png");
 }
 
+/// Canceling the read of the files chosen leaves the links as they are and shows the notes of the open
+/// that Linked File Not Found asked about, as the dialog's Cancel does.
+#[test]
+fn canceling_the_read_of_the_files_chosen_shows_the_open_notes_again() {
+    let root = folder("read-canceled");
+    let mut app = app_for(&root);
+    let files = opened_without(&mut app, &root, &["a.png"]);
+    crate::tests_background::threaded(&mut app);
+    app.set_place_off_the_ui_thread(true);
+    let found = at(&root, "found/a.png");
+    write(&found, &files[0]);
+    let missing = drive::fields::<MissingLinksDialog>(&app)["missing"].as_array().cloned().unwrap();
+    drive::answer::<MissingLinksDialog>(&mut app, &[], false);
+    let notes = vec!["a note".to_string()];
+    from_missing_links(&mut app, missing, vec![], notes.clone(), &root.join("found").to_string_lossy()).unwrap();
+    drive::answer::<FindLinksDialog>(&mut app, &[("picks", json!([found]))], true);
+    assert_eq!(app.places_pending().len(), 1, "{}", app.ui.status);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    let opened = crate::io::opened_with_notes(1, "a note");
+    assert_eq!((&app.ui.status, &app.ui.status_notes), (&opened, &Some((opened.clone(), notes))));
+    assert!(!drive::is_open::<FindLinksDialog>(&app) && !drive::is_open::<MissingLinksDialog>(&app));
+    assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 1);
+}
+
 /// A file that Linked File Not Found's Replace already named in the open's notes, by another
 /// spelling of its path, isn't named again when Relink in Find Linked Files uses it too.
 #[test]
