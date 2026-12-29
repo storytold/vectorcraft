@@ -6319,10 +6319,21 @@ fn converted_colors(blob: &vectorcraft_doc::ImageBlob, written: &vectorcraft_doc
     shown.collect()
 }
 
+/// The formats Unembed can name from a stored image's MIME type.
+fn stored_formats() -> impl Iterator<Item = &'static fileio::Format> {
+    fileio::FORMATS.iter().filter(|f| f.raster)
+}
+
+/// The extensions Unembed can add to a file name, including its PNG fallback.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn stored_extensions() -> impl Iterator<Item = &'static str> {
+    stored_formats().filter_map(|f| f.extensions.first().copied()).chain(std::iter::once("png"))
+}
+
 /// The extension of the format embedded image `blob` is stored in (PNG for one Unembed doesn't
 /// name).
 fn stored_extension(blob: &vectorcraft_doc::ImageBlob) -> &'static str {
-    fileio::FORMATS.iter().find(|f| f.raster && f.mime == blob.mime).map_or("png", |f| f.extensions.first().copied().unwrap_or("png"))
+    stored_formats().find(|f| f.mime == blob.mime).and_then(|f| f.extensions.first().copied()).unwrap_or("png")
 }
 
 /// The bytes of embedded image `blob` in the format of extension `ext`: its own buffer when it is
@@ -6339,8 +6350,11 @@ fn with_unembed_extension(path: &str, ext: &str) -> String {
 
 /// The file `links.unembed {id, path}` writes embedded image `id` of the active document to: `path`
 /// with the extension of the format the image is stored in added when `path` has none. `None` when
-/// `id` is not an embedded image there.
+/// `path` is blank or `id` is not an embedded image there.
 pub fn unembed_path(s: &Session, id: u64, path: &str) -> Option<String> {
+    if path.trim().is_empty() {
+        return None;
+    }
     let st = s.doc().ok()?;
     let doc = with_brush_art(&st.doc);
     let im = image_of(&doc, NodeId(id)).filter(|im| im.link.is_none())?;

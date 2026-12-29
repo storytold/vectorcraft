@@ -29,7 +29,7 @@ use crate::EngineError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cmd::swatchlib::{concealed_file_name, concealed_library_ids};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::cmd::webexport::WebPreset;
+use crate::cmd::webexport::{COLOR_TABLE_EXT, WebPreset};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::journal::{Journal, json_heap_bytes, json_member_overhead};
 #[cfg(not(target_arch = "wasm32"))]
@@ -412,7 +412,7 @@ fn writes_beside_path(id: &str) -> bool {
         || (redirects_export_file(id) && !exports_font_file(id) && id != CUT_EXPORT)
 }
 
-/// Whether `id` writes only the file at its `path`, and adds an extension to a `path` without one.
+/// Whether `id` writes a single file for its `path`, adding an extension of its own when needed.
 #[cfg(not(target_arch = "wasm32"))]
 fn only_adds_extension(id: &str) -> bool {
     matches!(id, COLOR_TABLE | "links.unembed")
@@ -442,7 +442,7 @@ fn exports_write<'a>(s: &Session, steps: impl Iterator<Item = &'a Value>, file: 
         // Each source adds the settings it remembers, so any format and any folder layout counts.
         "assets.export" => existing.is_written(params, 1..=3, &writes_extension),
         "document.exportForScreens" => existing.is_written_for_screens(s, params, &changes),
-        id if only_adds_extension(id) => existing.is_path_with_extension(params),
+        id if only_adds_extension(id) => existing.is_path_with_extension(id, params),
         _ => existing.is_beside_path(params),
     })
 }
@@ -495,23 +495,31 @@ impl ExistingFile {
     }
 
     /// Whether the file is one that a save or an export with the `path` of `params` can write beside it, or
-    /// in a folder there as a page's images are ([`writes_beside_path`]), or the one that
-    /// [`Self::is_path_with_extension`] finds.
+    /// in a folder there as a page's images are ([`writes_beside_path`]), or has the name of that
+    /// `path` with an extension added.
     fn is_beside_path(&self, params: &Value) -> bool {
         let Some(path) = path_param(params, "path") else { return false };
         let template = |ext: &str| super::format(ext).is_some_and(|f| f.id == "template");
         let written = |ext: &str| super::screens::writes_extension(ext) || template(ext) || matches!(ext, "html" | "map");
-        self.is_path_with_extension(params) || path.parent().is_some_and(|folder| self.is_in(Some(folder), &(1..=2), &written))
-    }
-
-    /// Whether the file has the name of the `path` of `params` with an extension added. A path without an
-    /// extension gets one as the step runs, so any extension counts.
-    fn is_path_with_extension(&self, params: &Value) -> bool {
-        let Some(path) = path_param(params, "path") else { return false };
         self.names.iter().any(|name| {
             let ext = name.extension().map(|ext| ext.to_string_lossy()).unwrap_or_default();
             same_file(name, Path::new(&format!("{}.{ext}", path.to_string_lossy())))
-        })
+        }) || path.parent().is_some_and(|folder| self.is_in(Some(folder), &(1..=2), &written))
+    }
+
+    /// Whether the file is at the `path` of `params` with an extension the command can add, including
+    /// when that path is a link to the file. The path as given is checked separately by the batch.
+    fn is_path_with_extension(&self, id: &str, params: &Value) -> bool {
+        let Some(path) = params["path"].as_str().filter(|path| !path.trim().is_empty()) else { return false };
+        let is_file = |ext| {
+            let added = super::absolute_path(&format!("{path}.{ext}"));
+            self.names.iter().any(|name| same_file(name, Path::new(&added)))
+        };
+        match id {
+            COLOR_TABLE => Path::new(path).extension().is_none() && is_file(COLOR_TABLE_EXT),
+            "links.unembed" => super::extension(path).is_empty() && crate::cmd::links::stored_extensions().any(is_file),
+            _ => false,
+        }
     }
 }
 
@@ -2854,6 +2862,7 @@ mod tests {
             (&template, "Cards.txt", false),
             // A color table and an unembedded image get theirs too, and are the only files of their steps.
             (&at(COLOR_TABLE, "Palette"), "Palette.act", true),
+            (&at(COLOR_TABLE, "Palette"), "Palette.txt", false),
             (&at(COLOR_TABLE, "Palette"), "Palette-2.png", false),
             (&at("links.unembed", "Photo"), "Photo.png", true),
             (&at("links.unembed", "Photo"), "Photo-2.png", false),
@@ -2874,7 +2883,10 @@ mod tests {
             std::fs::write(&inside, "kept").unwrap();
             std::fs::write(out.join("Logo.png"), "kept").unwrap();
             std::os::unix::fs::symlink(out.join("Logo.png"), &alias).unwrap();
-            for (step, file) in [(&rows, inside), (&screens, alias)] {
+            let notes = out.join("notes.txt");
+            std::fs::write(&notes, "kept").unwrap();
+            std::os::unix::fs::symlink(&notes, out.join("Palette.act")).unwrap();
+            for (step, file) in [(&rows, inside), (&screens, alias), (&at(COLOR_TABLE, "Palette"), notes)] {
                 assert!(exports_write(&s, std::iter::once(step), &file), "{}", file.display());
             }
         }

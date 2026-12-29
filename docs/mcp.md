@@ -18899,8 +18899,9 @@ can give the preset, every format and layout counts, in the step's own `folder` 
 or an export to a `path` can write artboard files, images or an image map beside its file, so a file there, or in a
 folder there, counts when it has the extension of an export format, `.vctemplate`, `.html` or `.map`. So does a file named
 as the `path` with an extension added, since a path without one gets it as the step runs. For
-`document.exportForWeb.saveColorTable` and `links.unembed` only that file and the one at the `path` count. Prints, font exports and
-`cut.export` count only by the file they name. A step that Override Save or Override Export points into the destination
+`document.exportForWeb.saveColorTable` and `links.unembed`, the file at `path` and files at that path with an extension
+the step can add count. Prints, font exports and `cut.export` count only by the file they name. A step that Override
+Save or Override Export points into the destination
 folder is not checked. Canceling the batch once it has made the file does not stop the log from being
 written; one canceled before that leaves a file there as it is. The reply gives the file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the
 batch first wrote, as when a step wrote it (it is kept), the reply gives the reason as `errorLogError`, and the dialog's
