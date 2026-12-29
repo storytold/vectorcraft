@@ -1890,7 +1890,33 @@ fn a_filter_keeps_a_large_embedded_picture() {
     let most = (64 << 20) / url.len();
     let (d, w) = import_with_report(&svg(&filtered_by_image(&fe, most + 2))).unwrap();
     assert_eq!(kept_filters(&d).len(), most);
-    assert_eq!(left_out(&w), ["filters were left out: the pictures in the filters of all objects take more than 64 MB"]);
+    assert_eq!(w, ["filters were left out: the pictures in the filters of all objects take more than 64 MB"]);
+}
+
+/// The uses of a symbol whose art passes the limit of the filters' files stay instances of it: each has the
+/// filters that fitted when the symbol was made, all or some of them left out.
+#[test]
+fn a_symbol_made_past_the_filter_file_limit_keeps_its_instances() {
+    let dir = folder("filterpastsymbol");
+    let picture = noise(90);
+    std::fs::write(dir.join("img").join("a.png"), &picture).unwrap();
+    let url = "data:image/png;base64,".len() + picture.len().div_ceil(3) * 4;
+    let most = (64 << 20) / url;
+    let tile: String = (0..2).map(|i| format!(r#"<rect y="{}" width="50" height="50" filter="url(#f)"/>"#, i * 60)).collect();
+    let symbol = format!(r#"<symbol id="tile" overflow="visible">{tile}</symbol>"#);
+    let uses = r##"<use xlink:href="#tile"/>"##.repeat(3);
+    for fitting in [0, 1] {
+        let before = filtered_by_image(r#"<feImage href="img/a.png"/>"#, most - fitting);
+        let (d, w) = open_in(&dir, &format!("{symbol}{before}{uses}"));
+        let [symbol] = &d.symbols[..] else { panic!("one symbol is made") };
+        let mut filters = 0;
+        symbol.art.walk(&mut |n| filters += n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count());
+        assert_eq!(filters, fitting);
+        let instances = art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        assert_eq!(instances, 3, "{fitting}");
+        assert_eq!(left_out(&w), ["images linked from filters were left out: a filter shows only the images it holds"]);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The patterns and symbols that are first shown by a use of a symbol that comes in as plain art count

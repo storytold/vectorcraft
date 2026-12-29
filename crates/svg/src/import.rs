@@ -61,6 +61,7 @@ mod css;
 mod css_transform;
 mod depth;
 mod files;
+mod filter_budget;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
@@ -362,7 +363,6 @@ fn import_after(
     // name stays what `Document::new` gave it, for the caller to name after the file.
     doc.metadata.title = root_title(xml.root_element());
     warnings.extend(unused_symbols::note(&xml));
-    let filter_sources = fx::sources(&xml, &scan.markers, |h| files.data_href(h));
     let mut im = Importer {
         doc,
         warnings,
@@ -381,8 +381,8 @@ fn import_after(
         pattern_names: HashSet::new(),
         pattern_suffixes: HashMap::new(),
         filter_metadata: Arc::new(fx::filter_metadata(&xml, &scan.markers)),
-        filters_hold_pictures: filter_sources.values().any(fx::Source::holds_pictures),
-        filter_sources,
+        filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
+        filter_budget: filter_budget::FilterBudget::default(),
         files,
         image_keys: HashMap::new(),
         hidden_images: BTreeMap::new(),
@@ -643,8 +643,8 @@ struct Importer {
     filter_metadata: Arc<fx::RecordedFilters>,
     /// Each `<filter>` element as written, by id ([`fx::sources`]).
     filter_sources: HashMap<String, fx::Source>,
-    /// Does one of them hold pictures that count for each object ([`fx::held`])?
-    filters_hold_pictures: bool,
+    /// What the filters that the objects made so far keep hold.
+    filter_budget: filter_budget::FilterBudget,
     /// The files `<image>` elements link to.
     files: files::Files,
     /// The image key of each raster image usvg got, by the address of its bytes, with the bytes
