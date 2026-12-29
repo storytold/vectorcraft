@@ -28,11 +28,11 @@ use craft::table::ui::{
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, PaintUi, Politeness, Props as _, Show as _, ShowContainer as _, Sizing, WrapWidth};
+use craft::ui::contract::{Bind, PaintUi, Politeness, Props as _, Show as _, ShowContainer as _, WrapWidth};
 use craft::ui::dialog::{
     DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, serde_fields, set_serde_field,
 };
-use craft::ui::form::Field;
+use craft::ui::display::Text;
 use craft::ui::layout_components::Row;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::FormDialog;
@@ -604,9 +604,10 @@ fn digits(typed: Option<f64>, max: u64) -> Option<u64> {
     typed.filter(|n| n.is_finite()).map(|n| n.round().clamp(0.0, max as f64) as u64)
 }
 
-/// The number field captioned `label` that sets the width of every column.
-fn column_width(ui: &mut egui::Ui, label: &'static str, units: &Units, values: &mut Sheet, lines: &mut Lines) {
-    let field = whole(units, label, width(values), MAX_WIDTH).show(ui);
+/// The Column Width caption and its field, which sets the width of every column.
+fn column_width(ui: &mut egui::Ui, units: &Units, values: &mut Sheet, lines: &mut Lines) {
+    Text::new(tl!("Column Width:")).show(ui);
+    let field = whole(units, tl!("Column Width"), width(values), MAX_WIDTH).show(ui);
     let events = &field.edit.events;
     if events.began() {
         lines.width_from = Some((values.width, values.widths.clone()));
@@ -676,8 +677,7 @@ fn body(ui: &mut egui::Ui, values: &mut Sheet, pane: &mut Pane<'_>) -> bool {
                 values.decimals = Some(n);
             }
         });
-        let label = tl!("Column Width:");
-        Field::new(label).sizing(Sizing::Content).show(ui, |ui, _| column_width(ui, label, &units, values, lines));
+        Row::new().show(ui, |ui, _| column_width(ui, &units, values, lines));
     });
     lines.sync(extent(values, active(state)), values);
     let model = SheetModel { sheet: values, rows: &lines.rows, columns: &lines.columns };
@@ -1351,7 +1351,7 @@ mod tests {
         assert_eq!(read(h.state(), |d| active(&d.state)), (2, 0), "Enter moves down in the sheet");
         assert_eq!(data(h.state_mut(), id), before, "Enter in the sheet applies nothing");
         // A field that does not use Enter.
-        h.get_by_label("Column Width:").click();
+        h.get_by_label("Column Width").click();
         h.run_steps(2);
         h.key_press(egui::Key::Enter);
         h.run_steps(4);
@@ -1575,7 +1575,7 @@ mod tests {
         edit(&panel.app(), |d| set_col_digits(&mut d.sheet, 1, 4));
         panel.frame();
         let style = |panel: &Panel| read(&panel.app(), |d| (d.sheet.decimals, d.sheet.width, d.sheet.widths.clone()));
-        for name in ["Number of Decimals", "Column Width:"] {
+        for name in ["Number of Decimals", "Column Width"] {
             let before = style(&panel);
             panel.click_role(name, Role::SPIN_BUTTON);
             panel.key(Key::A, Modifiers::COMMAND);
@@ -1603,7 +1603,7 @@ mod tests {
         panel.frame();
         edit(&panel.app(), |d| set_col_digits(&mut d.sheet, 1, 4));
         panel.frame();
-        panel.click_role("Column Width:", Role::SPIN_BUTTON);
+        panel.click_role("Column Width", Role::SPIN_BUTTON);
         panel.key(Key::A, Modifiers::COMMAND);
         panel.type_text("5");
         set_field(&panel.app(), "width", json!(13)).unwrap();
@@ -1625,7 +1625,7 @@ mod tests {
         panel.room(egui::vec2(1280.0, 1100.0));
         open(&mut panel.app()).unwrap();
         panel.frame();
-        panel.click_role("Column Width:", Role::SPIN_BUTTON);
+        panel.click_role("Column Width", Role::SPIN_BUTTON);
         panel.key(Key::A, Modifiers::COMMAND);
         panel.type_text("5");
         set_field(&panel.app(), "widths", json!([null, 13, null])).unwrap();
