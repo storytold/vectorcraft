@@ -14,7 +14,8 @@
 //!
 //! The rule reports the two calls in a test when an earlier one gave the same app to [`OPENERS`] or to the
 //! `open` of a dialog's module, in the test itself or in a function of the file that the test gives the app
-//! or takes it from. A function whose name starts with `close` and that gets the app between the two calls
+//! or takes it from. Calls in different branches of the same `if` or arms of the same `match` are skipped.
+//! A function whose name starts with `close` and that gets the app between the two calls
 //! closes the dialog, so the rule reports nothing then. It does not find a dialog that a command (`app.run(…)`) or a function of another file
 //! opens. Another `threaded` or `with_jobs`, one that the file does not take from a `background` module, is
 //! not reported.
@@ -22,7 +23,9 @@
 use std::collections::HashSet;
 
 use super::flow::{Callable, arguments, callables, path_start};
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, let_pattern_end, matching, norm, statement_end, statement_start, words};
+use super::{
+    File, Hit, Rule, calls_at, contains, enclosing_open, exclusive_execution, let_pattern_end, matching, norm, statement_end, statement_start, words,
+};
 
 /// The functions that open a file in the app or show a dialog.
 const OPENERS: &[&str] = &["open_path", "open_with_on", "open_dialog", "show_question"];
@@ -48,6 +51,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
                     && !method
                     && (opens(m, *opener, called) || helpers.contains(called))
                     && has_app(m, t.open, *opener, app)
+                    && !exclusive_execution(m, t.open, &[*opener], &[*at], false)
                     && !bound_again(m, app, *opener, *at)
                     && !calls.iter().any(|(closer, name, method)| {
                         (*opener..*at).contains(closer) && !method && name.starts_with("close") && has_app(m, t.open, *closer, app)
@@ -140,6 +144,7 @@ mod tests {
     fn a_new_window_after_a_dialog_opened_is_reported() {
         for body in [
             "let mut app = app_for(&root);\nopened(&mut app, &root);\ncrate::tests_background::threaded(&mut app);",
+            "let mut app = app_for(&root);\nif ready { opened(&mut app, &root); }\ncrate::tests_background::threaded(&mut app);",
             "let (mut app, dir) = opened_app(&root);\ncrate::tests_background::threaded(&mut app);",
             "for all in [false, true] {\n    let (mut app, dir) = opened_app(&root);\n    crate::tests::background::with_jobs(&mut app, held.clone());\n}",
             "let mut app = app_for(&root);\ncrate::io::open_path(&mut app, &path).unwrap();\nuse crate::tests::background::{Gate, threaded};\nthreaded(&mut app);",
@@ -157,6 +162,8 @@ mod tests {
         for body in [
             // Before the dialog.
             "let mut app = app_for(&root);\ncrate::tests_background::threaded(&mut app);\nopened(&mut app, &root);",
+            "let mut app = app_for(&root);\nif ready { opened(&mut app, &root); } else if later { other(); } else { crate::tests_background::threaded(&mut app); }",
+            "let mut app = app_for(&root);\nmatch ready { true => opened(&mut app, &root), false => crate::tests_background::threaded(&mut app), }",
             // In the window that the app has.
             "let (mut app, dir) = opened_app(&root);\ncrate::tests_background::threaded_in_window(&mut app);",
             // Another app.

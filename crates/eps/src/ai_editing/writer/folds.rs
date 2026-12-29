@@ -209,7 +209,7 @@ fn depth(n: &Node) -> usize {
 fn same_moved(a: &Node, b: &Node, d: Vec2, slack: f64) -> bool {
     let near = |p: Point, q: Point| (q - p - d).hypot() <= slack;
     let all = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_moved(a, b, d, slack));
-    if a.appearance != b.appearance || a.extras() != b.extras() {
+    if a.appearance != b.appearance || !same_extras(a.extras(), b.extras()) {
         return false;
     }
     match (&a.kind, &b.kind) {
@@ -231,6 +231,15 @@ fn same_moved(a: &Node, b: &Node, d: Vec2, slack: f64) -> bool {
         (NodeKind::Group { children: a, clip: r }, NodeKind::Group { children: b, clip: s }) => r == s && all(a, b),
         _ => false,
     }
+}
+
+/// Whether the extras match apart from the axes of connector ports, which draw nothing.
+fn same_extras(a: &NodeExtras, b: &NodeExtras) -> bool {
+    if a.port_frame.is_none() && a.port_segment_delta.is_none() && b.port_frame.is_none() && b.port_segment_delta.is_none() {
+        return a == b;
+    }
+    let without_ports = |e: &NodeExtras| NodeExtras { port_frame: None, port_segment_delta: None, ..e.clone() };
+    without_ports(a) == without_ports(b)
 }
 
 impl Writer<'_> {

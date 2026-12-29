@@ -16,9 +16,8 @@
 //! `format!`, or placeholders that stand side by side in a string that is not the text of a `format!`. Raw
 //! strings (`r"…"`) hold markup, paths and JSON in this repository, and it does not read them.
 
-use super::flow::arguments;
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, is_ident, literals_in, norm, unescape};
+use super::{File, Hit, Rule, calls_at, contains, literals_in, matching, norm, skip_ws, split_args, unescape};
 
 /// The fewest words that a message has besides its values.
 const MIN_WORDS: usize = 3;
@@ -30,7 +29,10 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let mut hits = vec![];
     for (at, _, _) in calls_at(&m, 0, m.len()).into_iter().filter(|(_, name, _)| name == "format!") {
-        let Some(&(from, to)) = arguments_of_macro(&m, at).first() else { continue };
+        let bang = skip_ws(&m, at + "format".len());
+        let open = skip_ws(&m, bang + 1);
+        let Some(close) = matching(&m, open) else { continue };
+        let Some(&(from, to)) = split_args(&m, open + 1, close).first() else { continue };
         if norm(&m[from..to]) != "\"\"" {
             continue;
         }
@@ -41,13 +43,6 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         hits.push(hit);
     }
     hits
-}
-
-/// The arguments of the macro whose name starts at `at`.
-fn arguments_of_macro(m: &[u8], at: usize) -> Vec<(usize, usize)> {
-    let name = m[at..].iter().take_while(|&&c| is_ident(c)).count();
-    // `arguments` reads a name and the parenthesis after it: start at the end of the name, past the `!`.
-    if m.get(at + name) == Some(&b'!') { arguments(m, at + name + 1) } else { vec![] }
 }
 
 /// The names of the first two placeholders side by side in the message `text`, or `None` when it has none
@@ -155,6 +150,20 @@ mod tests {
         ] {
             assert_ne!(src, CODE);
             assert_eq!(hits_in("crates/x/src/save.rs", &src), [], "{src}");
+        }
+    }
+
+    #[test]
+    fn format_with_brackets_or_braces_is_read() {
+        for (text, pair) in [
+            ("format![\"some stops were left out: {list}{more}\"]", ("list", "more")),
+            ("format!{\"some stops were left out: {list}{more}\"}", ("list", "more")),
+        ] {
+            let src = format!("fn warn(list: &str, more: &str) -> String {{ {text} }}");
+            let hits = hits_in("crates/x/src/save.rs", &src);
+            let (left, right) = pair;
+            assert_eq!(hits.len(), 1, "{text}");
+            assert_eq!(hits[0].note, format!("no translation can match a message with `{{{left}}}{{{right}}}`"));
         }
     }
 

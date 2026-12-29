@@ -6752,18 +6752,18 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_defined_by_one_repeat() {
 }
 
 /// An opaque path that lies exactly on a copy of another one is written once, also when the paths have
-/// been scaled, which leaves them the axes of their connector ports.
+/// different connector port axes after scaling.
 #[test]
 fn a_scaled_path_hides_the_equal_copy_under_it_in_a_pattern() {
-    let tiled = |scaled: bool| {
+    let tiled = |scaled: [bool; 2]| {
         let mut doc = Document::new(200.0, 100.0);
         let mut art = [0.0, 20.0].map(|x| square(&mut doc, Rect::new(x, 4.0, x + 12.0, 16.0), Color::rgb(1.0, 0.0, 0.0)));
-        if scaled {
-            for n in &mut art {
+        for (n, scaled) in art.iter_mut().zip(scaled) {
+            if scaled {
                 n.transform(Affine::scale(0.5), false);
                 n.transform(Affine::scale(2.0), false);
-                assert!(n.extras().port_frame.is_some());
             }
+            assert_eq!(n.extras().port_frame.is_some(), scaled);
         }
         let mut def = vectorcraft_doc::PatternDef::new("Twice", art.map(Arc::new).to_vec());
         def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
@@ -6773,7 +6773,10 @@ fn a_scaled_path_hides_the_equal_copy_under_it_in_a_pattern() {
         let (_, definition) = text.split_once("%AI3_BeginPattern: (Twice)").unwrap();
         definition.split_once("%AI3_EndPattern").unwrap().0.to_owned()
     };
-    assert_eq!(tiled(true), tiled(false));
+    let plain = tiled([false, false]);
+    for scaled in [[true, true], [true, false], [false, true]] {
+        assert_eq!(tiled(scaled), plain, "{scaled:?}");
+    }
 }
 
 /// A document with a pattern "Weave" of a 63 pt tile holding `png` (7 × 7 pixels) at 70 × 70 pt

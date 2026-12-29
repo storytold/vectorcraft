@@ -769,9 +769,9 @@ None of these rules reads code that only test builds have, and none follows a se
 
 ### Rarely set parts compared with their default
 
-`NodeExtras` holds the rarely set parts of an object: a mask, a note, a link. Scaling, turning or shearing a path also sets `port_frame` there, the axes of its connector ports, which draw nothing. A check such as `*n.extras() == NodeExtras::default()` is then false for a plain path, and the code handles it as one with settings of its own.
+`NodeExtras` holds rarely set parts of an object, such as a mask, a note, or a link. Scaling, turning, or shearing most paths sets `port_frame`, the axes of the connector ports. Flattening a straight path also sets `port_segment_delta`. These fields draw nothing, but a check such as `*n.extras() == NodeExtras::default()` is then false for a plain path, and the code handles it as one with settings of its own.
 
-- `default-extras` reports `==` and `!=` between a value named `extras` and `NodeExtras::default()`, `Extras::default()` or `Default::default()` in the code that ships. It also reports `==` and `!=` with a `NodeExtras { …, ..NodeExtras::default() }` that does not name `port_frame`. Use `n.extras().only_ports()`, or give the compared value the `port_frame` and `port_segment_delta` of the object. The rule does not report a comparison for a group, which has no such axes, and it does not follow a local that holds the default. Where the axes count, write `// test-lint: allow default-extras <reason>` on the line above.
+- `default-extras` reports `==` and `!=` between a value named `extras` and `NodeExtras::default()`, `Extras::default()` or `Default::default()` in the code that ships. It also reports `==` and `!=` with a `NodeExtras { …, ..NodeExtras::default() }` unless it names both `port_frame` and `port_segment_delta`. Use `n.extras().only_ports()`, or give the compared value the `port_frame` and `port_segment_delta` of the object. The rule can exempt a comparison when a condition names a group, which has no such axes. It does not check that the group in the condition is the object being compared, and it does not follow a local that holds the default. Where the axes count, write `// test-lint: allow default-extras <reason>` on the line above.
 
 ### Messages with two values side by side
 

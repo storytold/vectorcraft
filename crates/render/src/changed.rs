@@ -1359,8 +1359,8 @@ fn ends_closed(n: &Node) -> bool {
 }
 
 /// Are `a` and `b` the same but for where the anchors of their paths are: two paths, or two
-/// compound paths with the same members by id, without live shapes, guides, clipping or extras that draw
-/// something?
+/// compound paths with the same members by id, without live shapes, guides, or clipping? The only
+/// extras allowed are the axes of the connector ports.
 fn same_but_anchors(a: &Node, b: &Node) -> bool {
     let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras: _ } = a;
     let kinds = match (kind, &b.kind) {

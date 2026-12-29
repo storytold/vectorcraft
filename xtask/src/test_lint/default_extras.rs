@@ -1,23 +1,23 @@
 //! The `default-extras` rule: the rarely set parts of an object compared with their default.
 //!
 //! `*n.extras() == NodeExtras::default()` asks whether a path has nothing but its look: no mask, no note, no
-//! link. The answer is `false` for a plain path that was scaled or turned, because each transform keeps the
-//! axes of the path's connector ports in `NodeExtras::port_frame`, which draw nothing. The path is then
-//! handled as one with settings of its own: a cache is not used, or a blend counts it as art with effects.
-//! `NodeExtras::only_ports` leaves the axes out.
+//! link. Scaling, turning, or shearing most paths stores the axes of the connector ports in
+//! `NodeExtras::port_frame`. Flattening a straight path also sets `port_segment_delta`. These fields draw
+//! nothing, but a comparison with the default makes the path count as one with settings of its own.
+//! `NodeExtras::only_ports` leaves both fields out.
 //!
 //! In the code that ships, outside the files of `crates/doc/src/node` that define the type, the rule reports
 //! `==` and `!=` between a value named `extras` and `NodeExtras::default()`, `Extras::default()` or
-//! `Default::default()`, and `==` and `!=` with a `NodeExtras { …, ..NodeExtras::default() }` that does not
-//! name `port_frame`. Only paths and compound paths have such axes, so a comparison is not reported when the
-//! code before it takes a group (`let NodeKind::Group { .. } = &n.kind else { … }`) and the function names
-//! neither of the two.
+//! `Default::default()`, and `==` and `!=` with a `NodeExtras { …, ..NodeExtras::default() }` unless it
+//! names both `port_frame` and `port_segment_delta`. Only paths and compound paths have such axes, so the
+//! rule can exempt a comparison when a condition names a group or the code before it takes a group.
+//! It does not check that the group named in a condition is the object whose parts are compared.
 //!
 //! The default has to stand on the right. The rule does not follow a local that holds the default.
 
 use super::flow::{Callable, callables, holder, path_start};
 use super::loops::{checked_open, shipped};
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, matching, norm, statement_start, words};
+use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, matching, norm, split_args, statement_start, words};
 
 /// The files that define the parts, compare them field by field and save them.
 const OWN: &str = "crates/doc/src/node/";
@@ -53,8 +53,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 }
 
 /// Where the value that ends with the default at `from` starts: the default itself, or the
-/// `NodeExtras { … }` that takes its other fields from it. `None` for one that names `port_frame` and for
-/// the default of another type's field.
+/// `NodeExtras { … }` that takes its other fields from it. `None` for one that names both port fields and
+/// for the default of another type's field.
 fn written_from(m: &[u8], from: usize) -> Option<usize> {
     if !m[..from].ends_with(b"..") {
         return Some(from);
@@ -62,8 +62,13 @@ fn written_from(m: &[u8], from: usize) -> Option<usize> {
     let open = enclosing_open(m, from)?;
     let end = m[..open].trim_ascii_end().len();
     let start = path_start(m, end);
-    let is_extras = m[start..end].ends_with(b"NodeExtras");
-    (is_extras && words(m, b"port_frame", open, matching(m, open)?).is_empty()).then_some(start)
+    if !m[start..end].ends_with(b"NodeExtras") {
+        return None;
+    }
+    let fields = split_args(m, open + 1, matching(m, open)?);
+    let names =
+        |field: &[u8]| fields.iter().any(|&(from, to)| m[from..to].split(|&c| c == b':').next().is_some_and(|name| name.trim_ascii() == field));
+    (!(names(b"port_frame") && names(b"port_segment_delta"))).then_some(start)
 }
 
 /// The code before the `==` or `!=` that compares the value at `at`.
@@ -165,6 +170,7 @@ mod tests {
             "    let e = n.extras();\n    *e == NodeExtras::default()",
             "    n.extras != vectorcraft_doc::Extras::default()",
             "    let e = n.extras();\n    *e != (NodeExtras { pixelated: e.pixelated, ..NodeExtras::default() })",
+            "    let e = n.extras();\n    *e == NodeExtras { port_frame: e.port_frame, ..NodeExtras::default() }",
             "    let NodeKind::Path { .. } = &n.kind else { return false };\n    *n.extras() == NodeExtras::default()",
             "    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. }) && *n.extras() == NodeExtras::default()",
             "    matches!(n.kind, NodeKind::Group { .. }) || *n.extras() == NodeExtras::default()",

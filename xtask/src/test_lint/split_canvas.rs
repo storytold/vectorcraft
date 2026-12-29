@@ -6,12 +6,12 @@
 //! nothing says so before the action runs. `DockPlacement::Edge` docks the panel at the side of the docked
 //! area.
 //!
-//! In `crates/ui-egui` and the crates of its tests, the rule reports a call of [`CALLS`] with `CANVAS` as the
-//! anchor and a `Split`, `SplitSized` or `Tab` placement written in the call. A test of the refusal says so
-//! in an allow comment.
+//! In `crates/ui-egui` and the crates of its tests, the rule reports a call of [`CALLS`] with `CANVAS` or
+//! `"canvas"` as the anchor and a `Split`, `SplitSized` or `Tab` placement written in the call. A test of
+//! the refusal says so in an allow comment.
 
 use super::flow::arguments;
-use super::{File, Hit, Rule, calls_at, contains, norm, words};
+use super::{File, Hit, Rule, calls_at, contains, norm, skip_ws, words};
 
 /// The calls that take an anchor and a placement, with the place of the anchor among the arguments. The
 /// placement comes after it.
@@ -22,7 +22,8 @@ const REFUSED: &[&str] = &["Split(", "SplitSized{", "Tab{", "split_sized(", "tab
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
-    if !file.path.starts_with("crates/ui-egui") || !contains(m, b"DockPlacement::") || !contains(m, b"CANVAS") {
+    let canvas = b"\"canvas\"";
+    if !file.path.starts_with("crates/ui-egui") || !contains(m, b"DockPlacement::") || !(contains(m, b"CANVAS") || contains(file.src, canvas)) {
         return vec![];
     }
     let mut hits = vec![];
@@ -30,9 +31,10 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         let Some(&(_, anchor)) = CALLS.iter().find(|(call, _)| !method && *call == name) else { continue };
         let args = arguments(m, at);
         let (Some(&(from, to)), Some(&(start, end))) = (args.get(anchor), args.get(anchor + 1)) else { continue };
+        let literal = file.src[skip_ws(&m[..to], from)..to].starts_with(canvas);
         let placement = norm(&m[start..end]);
         let refused = placement.split_once("DockPlacement::").and_then(|(_, variant)| REFUSED.iter().find(|r| variant.starts_with(**r)));
-        if let Some(refused) = refused.filter(|_| !words(m, b"CANVAS", from, to).is_empty()) {
+        if let Some(refused) = refused.filter(|_| literal || !words(m, b"CANVAS", from, to).is_empty()) {
             let refused = refused.trim_end_matches(['(', '{']);
             let mut hit = file.hit(at, Rule::SplitCanvas, file.test_at(at), format!("the canvas refuses `DockPlacement::{refused}`"));
             hit.last = file.lines.of(end);
@@ -60,6 +62,9 @@ mod tests {
     fn a_panel_moved_into_the_frame_of_the_canvas_is_reported() {
         for body in [
             "let bottom = Action::move_beside(panel.clone(), CANVAS.to_owned(), DockPlacement::Split(DockSide::Bottom));",
+            "let bottom = Action::move_beside(panel.clone(), \"canvas\".to_owned(), DockPlacement::Split(DockSide::Bottom));",
+            "let bottom = Action::move_beside(panel, CANVAS.to_owned(), DockPlacement::SplitSized { zone: DockSide::Bottom, size, outer });",
+            "let bottom = Action::move_beside(panel, CANVAS.to_owned(), DockPlacement::split_sized(DockSide::Bottom, size, outer));",
             "let tab = Action::move_beside(panel.clone(), CANVAS.to_owned(), craft::DockPlacement::tab(None));",
             "let tab = Action::move_beside(panel, crate::panels::CANVAS.into(), DockPlacement::Tab { before: None });",
             "let tab = Action::open_at(panel, CANVAS.to_owned(), DockPlacement::tab(None));",

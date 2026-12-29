@@ -549,8 +549,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
 };
 
 impl NodeExtras {
-    /// Whether nothing is set but the axes of the object's connector ports ([`Self::port_frame`] and
-    /// [`Self::port_segment_delta`]). They draw nothing, and scaling or turning a path sets them.
+    /// True when no extras are set or only the connector port axes are set. Scaling, turning, or
+    /// shearing most paths sets [`Self::port_frame`]. Flattening a straight path also sets
+    /// [`Self::port_segment_delta`]. Neither field draws anything.
     pub fn only_ports(&self) -> bool {
         *self == NodeExtras { port_frame: self.port_frame, port_segment_delta: self.port_segment_delta, ..NodeExtras::default() }
     }

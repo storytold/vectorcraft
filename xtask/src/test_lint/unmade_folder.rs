@@ -11,17 +11,18 @@
 //! commands of [`SAVES`] write to. It reports one that names a folder in a test folder that the test made
 //! itself (`dir.file("doc/art.vectorcraft")`, `dir.join("doc/art.vectorcraft")`), when no text of the test
 //! before it names that folder. It takes the folder as made when the test gave the whole test folder to
-//! another function, or made a folder whose path is not one text (`dir.join("doc").join("links")`).
+//! another function, or made a folder whose path could be in it but is not one text
+//! (`dir.join("doc").join("links")`).
 //!
 //! A function of the file named `save` that makes the folders of its path is not reported. The rule does not
 //! see into one of another file. It does not read the saves in a `Folder` that the file defines or gets
 //! from an `include!`, whose `new` can make folders in it.
 
-use super::flow::{arguments, callables, path_start, plain_let, receiver};
+use super::flow::{arguments, callables, path_start, plain_let, receiver, unborrowed};
 use super::{File, Hit, Rule, TestFn, calls_at, contains, literals_in, norm, unescape, words};
 
 /// The commands that write the document to their `path`.
-const SAVES: &[&str] = &["document.save", "file.save", "file.saveAs", "file.saveCopy"];
+const SAVES: &[&str] = &["document.save", "file.save", "file.saveAs", "file.saveAsTemplate", "file.saveCopy"];
 
 /// The calls that make an empty folder for a test, as they end in the code.
 const FRESH: &[&str] = &["Folder::new", "TempDir::new", "temp_dir", "tempdir"];
@@ -58,7 +59,7 @@ fn test_hits(file: &File, t: &TestFn, own_save_makes: bool) -> Vec<Hit> {
             let [(text, text_end)] = arguments(m, part)[..] else { continue };
             let Some(path) = literal(file, text, text_end) else { continue };
             let Some((folder, _)) = path.rsplit_once('/') else { continue };
-            if !can_be_made(file, &calls, (*bound, *at), base, folder) {
+            if !can_be_made(file, &calls, &fresh, (*bound, *at), base, folder) {
                 hits.push(file.hit(part, Rule::UnmadeFolder, &t.name, format!("nothing makes the folder `{folder}` in the test folder `{base}`")));
             }
         }
@@ -110,30 +111,55 @@ fn literal(file: &File, from: usize, to: usize) -> Option<String> {
 }
 
 /// Whether the code in `from..to` can have made `folder` in the test folder `base`: it names the folder or a
-/// path in it, it gives `base` to a function, or it makes a folder that is not written as one text in `base`.
-fn can_be_made(file: &File, calls: &[(usize, String, bool)], (from, to): (usize, usize), base: &str, folder: &str) -> bool {
+/// path in it, it gives `base` to a function, or it makes a folder whose path could be in `base`.
+fn can_be_made(
+    file: &File,
+    calls: &[(usize, String, bool)],
+    fresh: &[(String, String, usize)],
+    (from, to): (usize, usize),
+    base: &str,
+    folder: &str,
+) -> bool {
     let m = &file.exec;
-    let named = literals_in(file.src, m, from, to).iter().any(|text| {
-        let text = String::from_utf8_lossy(text);
-        text.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    });
+    let named = |from, to| {
+        literals_in(file.src, m, from, to).iter().any(|text| {
+            let text = String::from_utf8_lossy(text);
+            text.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
     let is_base = |arg: &str| {
         let arg = arg.trim_start_matches('&');
         arg == base || arg.strip_prefix(base).is_some_and(|rest| matches!(rest, ".path()" | ".clone()" | ".to_path_buf()" | ".as_path()"))
     };
-    let earlier = calls.iter().filter(|(at, _, _)| (from..to).contains(at));
-    named
-        || earlier.into_iter().any(|(at, name, _)| {
-            let args = arguments(m, *at);
-            let whole = args.iter().any(|&(from, to)| is_base(&norm(&m[from..to])));
-            // A folder of another name in `base` is not this one. Any other path can be.
-            let plain = |arg: &str| {
-                let part = arg.trim_start_matches('&').strip_prefix(base).map(|part| part.strip_prefix(".path()").unwrap_or(part));
-                matches!(part, Some(".file(\"\")" | ".join(\"\")"))
-            };
-            let unnamed = name.starts_with("create_dir") && !args.iter().any(|&(from, to)| plain(&norm(&m[from..to])));
-            whole || unnamed
-        })
+    let mut text_from = from;
+    for (at, name, _) in calls.iter().filter(|(at, _, _)| (from..to).contains(at)) {
+        if *at < text_from {
+            continue;
+        }
+        let args = arguments(m, *at);
+        if name.starts_with("create_dir")
+            && let Some(&span) = args.first()
+        {
+            let (start, end) = unborrowed(m, span);
+            let path = norm(&m[start..end]);
+            let root = path.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or_default();
+            if root != base && fresh.iter().any(|(name, _, bound)| name == root && bound < at) {
+                // Even a matching folder name inside this path belongs to the other test folder.
+                if named(text_from, start) {
+                    return true;
+                }
+                text_from = end;
+                continue;
+            }
+            let part = path.strip_prefix(base).map(|part| part.strip_prefix(".path()").unwrap_or(part));
+            if !matches!(part, Some(".file(\"\")" | ".join(\"\")")) {
+                return true;
+            }
+        } else if args.iter().any(|&(from, to)| is_base(&norm(&m[from..to]))) {
+            return true;
+        }
+    }
+    named(text_from, to)
 }
 
 #[cfg(test)]
@@ -158,9 +184,12 @@ mod tests {
             "let dir = vectorcraft_testkit::temp_dir(\"ahead\");\nlet f = std::fs::File::create(dir.join(\"a/b.txt\")).unwrap();",
             "let dir = Folder::new(\"ahead\");\ns.execute(\"document.save\", &json!({\"path\": dir.file(\"doc/art.vectorcraft\")})).unwrap();",
             "let dir = Folder::new(\"ahead\");\napp.run(\"file.saveAs\", json!({\"path\": dir.file(\"doc/art.vectorcraft\")})).unwrap();",
+            "let dir = Folder::new(\"ahead\");\napp.run(\"file.saveAsTemplate\", json!({\"path\": dir.file(\"doc/art.ait\")})).unwrap();",
             "let dir = tempfile::tempdir().unwrap();\nstd::fs::write(dir.path().join(\"a/b.txt\"), b\"b\").unwrap();",
             // A folder beside it.
             "let dir = Folder::new(\"ahead\");\nstd::fs::create_dir(dir.file(\"docs\")).unwrap();\nsave(&mut s, &dir.file(\"doc/art.vectorcraft\"));",
+            "let dir = Folder::new(\"ahead\");\nlet other = Folder::new(\"behind\");\nstd::fs::create_dir(other.file(\"links\")).unwrap();\nsave(&mut s, &dir.file(\"doc/art.vectorcraft\"));",
+            "let dir = Folder::new(\"ahead\");\nlet other = tempfile::tempdir().unwrap();\nstd::fs::create_dir_all(other.path().join(\"doc/links\")).unwrap();\nsave(&mut s, &dir.file(\"doc/art.vectorcraft\"));",
         ] {
             assert_eq!(in_test(body), 1, "{body}");
         }

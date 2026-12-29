@@ -1027,7 +1027,7 @@ impl Rule {
                 "write one whole sentence for each case, or put words between the values: a catalog row can't have two placeholders side by side"
             }
             Rule::DefaultExtras => {
-                "ask `NodeExtras::only_ports()`, or give the compared `NodeExtras` the `port_frame` and `port_segment_delta` of the object: every transform but a move sets them on a path, and they draw nothing"
+                "use `NodeExtras::only_ports()` or copy the object's `port_frame` and `port_segment_delta` into the compared value. Transforms can set these fields, which draw nothing"
             }
             Rule::ReplacedWindow => {
                 "use `threaded_in_window`, which keeps the window of the app, or give the app its jobs before the dialog opens: the dialogs stay in the old window"
@@ -1187,6 +1187,7 @@ fn route_gate_changed(
 /// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes`,
 /// `foreign-href` and `english-label`, which read the code that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
+/// An `unmade-folder` hit also counts if the test lost the line that made the folder.
 /// `joined-values` and `default-extras` read the code that ships as well.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1208,6 +1209,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ForeignHref
             | Rule::EnglishLabel
             | Rule::IdleFrame
+            | Rule::UnmadeFolder
     )
 }
 
@@ -23046,6 +23048,24 @@ mod tests {
         git(&repo, &["add", "-A"]).unwrap();
         let tree = git(&repo, &["write-tree"]).unwrap();
         std::fs::write(repo.join(path), below).unwrap();
+        assert_eq!(newly_shipped(&repo, &tree, path, &hits, &ctx()), hits);
+    }
+
+    #[test]
+    fn an_unchanged_save_counts_when_the_change_removes_its_folder() {
+        let path = "crates/x/src/tests.rs";
+        let base = "#[test]\nfn t() {\n    let dir = Folder::new(\"ahead\");\n    std::fs::create_dir(dir.file(\"doc\")).unwrap();\n    save(&mut s, &dir.file(\"doc/art.vectorcraft\"));\n}\n";
+        let src = base.replace("    std::fs::create_dir(dir.file(\"doc\")).unwrap();\n", "");
+        let repo = TempRepo::new("unmade-folder");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        std::fs::write(repo.join(path), base).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let tree = git(&repo, &["write-tree"]).unwrap();
+        std::fs::write(repo.join(path), &src).unwrap();
+        let hits: Vec<_> = lint_file(path, &src, &ctx()).into_iter().filter(|h| h.rule == Rule::UnmadeFolder).collect();
+        assert_eq!(hits.iter().map(|h| h.line).collect::<Vec<_>>(), [4]);
+        assert_eq!(moved_code::Hunks::by_file(&line_diff(&repo, &tree).unwrap())[path].base_line(4), Some(5));
         assert_eq!(newly_shipped(&repo, &tree, path, &hits, &ctx()), hits);
     }
 
