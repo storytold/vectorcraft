@@ -4595,7 +4595,8 @@ a blend, repeat or other live object, or with a random Transform effect left in 
 so. Symbols in pattern tiles that are written as vector art become their art without this expansion.
 Effects in that art and the fills and strokes of its groups can be missing there, and this warning is not given. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
 included. An object whose raster effect goes past that is left unexpanded with its members, with a warning, and the
-instance's other objects are still expanded. Another warning says when art more than 8 deep in symbols and live objects is left out. With
+instance's other objects are still expanded. The raster effects (shadows, glows, blurs, feathering) on art in blends,
+envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. With
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
 written as `hiddenObjects` says. Each file holds the objects that touch its page after their effects are expanded. The
 page of the art's bounds (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without

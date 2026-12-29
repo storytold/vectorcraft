@@ -155,6 +155,10 @@ pub struct NodeExtras {
     /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
     /// symbol's art. Copies keep it. Documents do not save it.
     pub drawn_instance: bool,
+    /// This node is a Transform effect copy of a template layer or one of its descendants.
+    /// ID repair clears the mark and gives eligible copies new IDs so the source keeps its own.
+    /// Documents do not save the mark.
+    pub effect_copy: bool,
     /// While the images that Transform effects place are measured, drawn or exported: how often those
     /// around this object draw it, and which of its Transform effects place none. Copies keep it.
     /// Documents do not save it, and nothing in a document sets it.
@@ -483,6 +487,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask_copied_whole: None,
     drawn_object: false,
     drawn_instance: false,
+    effect_copy: false,
     image_marks: None,
     measured_by_last: false,
     carries_marks: false,

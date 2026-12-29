@@ -675,6 +675,7 @@ impl From<NodeWire> for Node {
             mask_copied_whole: None,
             drawn_object: false,
             drawn_instance: false,
+            effect_copy: false,
             image_marks: None,
             measured_by_last: false,
             carries_marks: false,

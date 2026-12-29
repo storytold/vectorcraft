@@ -1123,6 +1123,46 @@ fn tiles_stop_at_the_object_limit(link: Option<vectorcraft_doc::LinkInfo>) {
     }
 }
 
+/// The tiles that fill a path of many points are cut to the part of it that they reach, and together
+/// they paint all of it.
+#[test]
+fn the_tiles_of_a_detailed_shape_are_cut_to_the_part_they_reach() {
+    // GUARDS: each tile was cut to the whole shape, so the time grew with its points times its tiles.
+    const POINTS: usize = 3000;
+    const RADIUS: f64 = 200.0;
+    let mut doc = Document::new(400.0, 400.0);
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(tile), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));
+    doc.patterns.push(vectorcraft_doc::PatternDef {
+        tile,
+        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+        ..vectorcraft_doc::PatternDef::new("Bricks", vec![Arc::new(art)])
+    });
+    // A disk with a jagged edge.
+    let at = |i: usize| {
+        let radius = if i.is_multiple_of(2) { RADIUS } else { RADIUS - 5.0 };
+        Point::new(RADIUS, RADIUS) + Vec2::from_angle(i as f64 / POINTS as f64 * std::f64::consts::TAU) * radius
+    };
+    let outline = PathData::single(SubPath::polyline(&(0..POINTS).map(at).collect::<Vec<_>>(), true));
+    let whole = outline.to_bezpath().area().abs();
+    let fill = Paint::Pattern { pattern: "Bricks".into(), xf: Affine::IDENTITY };
+    let disk = Node::path(doc.alloc_id(), outline, Appearance::basic(fill, Paint::None, 0.0));
+    put(&mut doc, disk);
+    writer::TILES_MADE.with(|c| c.set(0));
+    writer::TILE_CLIP_ANCHORS.with(|c| c.set(0));
+    let out = as_tiles(|| export_ai_editing(&doc, &opts()).unwrap());
+    let (tiles, held) = (writer::TILES_MADE.with(std::cell::Cell::get), writer::TILE_CLIP_ANCHORS.with(std::cell::Cell::get));
+    assert!(tiles > 1000, "{tiles} tiles");
+    assert!(held < tiles * POINTS / 20, "{held} points for {tiles} tiles");
+    let mut painted = 0.0;
+    crate::ai_alone(&out.program).unwrap().0.walk(|n| {
+        if let NodeKind::Path { path, .. } = &n.kind {
+            painted += path.subpaths.iter().map(|sp| PathData::single(sp.clone()).to_bezpath().area().abs()).sum::<f64>();
+        }
+    });
+    assert!((painted / whole - 1.0).abs() < 1e-3, "{painted} painted, not {whole}");
+}
+
 /// The fill and the stroke of one path too large to fit count as one path left out, so a small copy
 /// after it is still written.
 #[test]

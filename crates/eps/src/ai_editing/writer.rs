@@ -49,7 +49,7 @@ pub(super) use brushes::{BRUSH_EFFECTS, BRUSH_SEEDS, BRUSHES};
 #[cfg(test)]
 pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, NAMES_COPIED, PIECES_MADE,
-    SHORT_TEXT, TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
+    SHORT_TEXT, TILE_CLIP_ANCHORS, TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
 pub(super) use copies::{copied_anchor_limit, instance_ids, own_names};
 pub(super) use envelopes::ENVELOPES;
@@ -3646,7 +3646,8 @@ impl<'a> Writer<'a> {
                 // tiles the shape cuts away whole are passed over.
                 let mut reach = None;
                 let mut short = 0;
-                for o in offsets {
+                let mut parts = self.tile_clips(def, &clip, &offsets);
+                for (i, o) in offsets.iter().copied().enumerate() {
                     if self.made_many()
                         && let Some((region, tile)) = reach.get_or_insert_with(|| {
                             self.clip = Some(clip.clone());
@@ -3668,9 +3669,7 @@ impl<'a> Writer<'a> {
                     self.grad_space = spaces.1 * m;
                     self.canvas = spaces.2 * m;
                     self.instance_space = spaces.3 * m;
-                    let mut clip = region.clone();
-                    clip.transform(inverse);
-                    self.clip = Some(clip);
+                    self.clip = Some(copies::tile_clip(&mut parts, i, (def, o), (&region, inverse)));
                     self.shown = shown.iter().map(|p| inverse * p).collect();
                     for n in &art {
                         self.node(n);

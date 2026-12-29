@@ -4081,7 +4081,7 @@ fn own_piece_ids(d: &mut Document, art: &mut Node) {
 }
 
 /// [`fresh_ids_with`] on `n`, which is mask art when `in_mask` is set. Nodes whose ids are in
-/// `kept` keep them.
+/// `kept` keep them unless marked as copies.
 fn fresh_ids_in(
     d: &mut Document,
     n: &mut Node,
@@ -4091,7 +4091,10 @@ fn fresh_ids_in(
     in_mask: bool,
     renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
 ) {
-    if (!in_mask || masks.is_some_and(|ids| ids.contains(&n.id))) && !seen.insert(n.id) && !kept.contains(&n.id) {
+    // Clear the copy mark even when mask IDs are preserved. Marked copies eligible for repair
+    // leave their source IDs free for the original subtree, which is visited after them.
+    let copied = n.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.effect_copy));
+    if (!in_mask || masks.is_some_and(|ids| ids.contains(&n.id))) && (copied || (!seen.insert(n.id) && !kept.contains(&n.id))) {
         let old = n.id;
         n.id = d.alloc_id();
         seen.insert(n.id);

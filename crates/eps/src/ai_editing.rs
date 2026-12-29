@@ -1057,13 +1057,34 @@ impl Templates<'_> {
     /// which names none of them.
     fn find(&mut self, n: &Arc<Node>, end: u64) {
         if n.is_template() && n.id != NodeId(0) && n.id.0 < end {
-            self.layers.entry(n.id).or_insert_with(|| n.clone());
+            self.layers.entry(n.id).or_insert_with(|| Self::without_template_copies(n, end).unwrap_or_else(|| n.clone()));
         }
         if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } = &n.kind {
             for c in children {
                 self.find(c, end);
             }
         }
+    }
+
+    /// Remove copied template layers from the kept subtree, cloning only changed containers.
+    fn without_template_copies(n: &Node, end: u64) -> Option<Arc<Node>> {
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children }) = &n.kind else {
+            return None;
+        };
+        let mut held = None;
+        for (i, c) in children.iter().enumerate() {
+            if c.is_template() && c.id != NodeId(0) && c.id.0 >= end {
+                held.get_or_insert_with(|| children[..i].to_vec());
+            } else if let Some(new) = Self::without_template_copies(c, end) {
+                held.get_or_insert_with(|| children[..i].to_vec()).push(new);
+            } else if let Some(held) = &mut held {
+                held.push(c.clone());
+            }
+        }
+        let held = held?;
+        let mut new = n.clone();
+        *new.children_mut()? = held;
+        Some(Arc::new(new))
     }
 
     /// Note the ids in `n`, other than those of its emptied template layers.
@@ -1114,7 +1135,8 @@ impl Templates<'_> {
 
 /// `printed`, which is `doc` without the art of its template sublayers, baked, with the template
 /// sublayers of `full`, which is `doc` baked with their art, in their places. Of the copies that an
-/// effect makes of a template layer, the lowest one is kept: the farthest from the original.
+/// effect makes of a template layer none is kept, only the original
+/// ([`vectorcraft_doc::NodeExtras::effect_copy`]).
 fn with_template_sublayers(mut full: Document, mut printed: Document, doc: &Document) -> Document {
     // The template sublayers left out of a symbol's art count in the size that type gives the symbol.
     full.keep_inline_sizes_of(doc);
