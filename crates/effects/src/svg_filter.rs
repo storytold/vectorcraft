@@ -435,6 +435,26 @@ fn primitives_of<'a, 'i>(f: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 
     f.children().filter(|c| c.is_element() && PRIMITIVES.contains(&c.tag_name().name())).collect()
 }
 
+/// The [`primitives_of`] filter `f` that usvg reads: those before the first element that stops it
+/// ([`without_size`]).
+fn read_primitives<'a, 'i>(f: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 'i>> {
+    let read = f.children().filter(roxmltree::Node::is_element).take_while(|n| !without_size(*n));
+    read.filter(|n| PRIMITIVES.contains(&n.tag_name().name())).collect()
+}
+
+/// Does the `width` or `height` of `n`, an element of a filter, give it a subregion without a size?
+/// `false` when that takes more than the attributes to tell, such as the size of the filter's region.
+fn without_size(n: roxmltree::Node) -> bool {
+    let length = |k: &str| n.attribute(k).filter(|v| !v.contains(char::is_whitespace)).map(|v| region_length(Some(v), 1.0, true));
+    let none = |(from, size)| match (length(from), length(size)) {
+        (Some(Length::User(from)), Some(Length::User(size))) => !spans(from, size),
+        // A percentage and a number can't be compared here.
+        (_, Some(Length::User(size) | Length::Box(size))) => !spans(0.0, size),
+        (_, None) => false,
+    };
+    [("x", "width"), ("y", "height")].into_iter().any(none)
+}
+
 /// The result names usvg gives `primitives`: their own, or `result<n>` generated in order.
 fn results_of(primitives: &[roxmltree::Node]) -> Vec<String> {
     let mut drawn: Vec<String> = Vec::with_capacity(primitives.len());
@@ -459,10 +479,11 @@ fn results_of(primitives: &[roxmltree::Node]) -> Vec<String> {
     drawn
 }
 
-/// Whether every primitive preserves transparency. Inputs read the source or earlier results,
-/// with unknown names reading the previous result or the source on the first primitive.
+/// Whether every primitive that usvg reads ([`read_primitives`]) preserves transparency. Inputs read
+/// the source or earlier results, with unknown names reading the previous result or the source on the
+/// first primitive.
 fn needs_input(f: roxmltree::Node) -> bool {
-    primitives_of(f).iter().all(|p| vectorcraft_doc::appearance::INPUT_PRIMITIVES.contains(&p.tag_name().name()))
+    read_primitives(f).iter().all(|p| vectorcraft_doc::appearance::INPUT_PRIMITIVES.contains(&p.tag_name().name()))
 }
 
 /// The primitive whose result primitive `i` reads as `input` (its `in`, for one), by index among the
@@ -477,8 +498,9 @@ fn read_by(results: &[String], i: usize, input: Option<&str>) -> Option<usize> {
 
 /// Does a blur reach the result of filter `f`: is an `feGaussianBlur` or `feDropShadow` with a
 /// `stdDeviation` other than zero its last primitive, or one that the last reads, also through others?
+/// The last is that of the ones usvg reads ([`read_primitives`]).
 fn blurs_result(f: roxmltree::Node) -> bool {
-    let primitives = primitives_of(f);
+    let primitives = read_primitives(f);
     let results = results_of(&primitives);
     let mut reached = vec![false; primitives.len()];
     if let Some(last) = reached.last_mut() {
