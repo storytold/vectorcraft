@@ -267,10 +267,9 @@ struct WholeReach {
 struct SlicedArt {
     /// The box of the objects that the guides cut, or clip to their cells.
     cut: Option<Rect>,
-    /// The objects that the guides can place in one piece, by the cell of their center.
+    /// Objects the guides can place whole or draw clipped in each cell and rebuild when scaled.
     pieces: Vec<SlicedPiece>,
-    /// The clipping paths that clip by the overlap of their members and hold objects that the guides
-    /// can place in one piece.
+    /// Overlap clips with members that need per-object placement.
     overlaps: Vec<SlicedOverlap>,
 }
 
@@ -332,14 +331,13 @@ enum AcrossGuides {
     Clipped {
         /// Where it lies in the art.
         at: Nesting,
-        /// The object with its hidden members, which count in the box that picks the cells. `None`
-        /// when it has none.
+        /// The original object before pruning. `None` if pruning changes nothing, as when a Repeat
+        /// keeps its sources whole.
         full: Option<Box<Node>>,
     },
 }
 
-/// An object of symbol art that 9-slice guides place in one piece when it lies in one cell, and
-/// across them too when it is [`AcrossGuides::Whole`].
+/// An object placed whole within one cell. [`AcrossGuides`] describes what happens across cells.
 #[derive(Debug)]
 struct SlicedPiece {
     /// How the guides place it when it crosses them.
@@ -348,7 +346,7 @@ struct SlicedPiece {
     /// shows symbols with 9-slice guides of their own ([`SymbolBoxes::draws_sliced_symbols`]), which
     /// place their art again when a cell scales it.
     resliced: Option<u64>,
-    /// The box that picks the cell it is placed by ([`SymbolBoxes::slicing_box`]).
+    /// The box used to choose its placement cells ([`SymbolBoxes::slicing_box`]).
     slicing: Rect,
     /// The quick box of `art`.
     drawn: Rect,
@@ -3253,23 +3251,20 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// Whether the 9-slice guides of the symbol named `name`, whose art box is `art`, can place the art
-    /// of its instance `inst` in another box than the evenly scaled one: the art hides objects of the box
-    /// that the guides cut, or holds objects that they place in one piece, or lies in an outer cell
-    /// ([`crate::SymbolNineSlice::past_art`]).
+    /// of its instance `inst` in a different box due to hidden art, objects placed whole or rebuilt,
+    /// an outer cell ([`crate::SymbolNineSlice::past_art`]), or paint overrides.
     fn guides_move(&self, inst: &Node, name: &str, art: ArtBox) -> bool {
         let Some(guides) = self.doc.symbol_nine_slice(name) else { return false };
         art.geometric != art.frame || guides.past_art() || self.places_whole(name, None) || self.changed_paints(inst, name).is_some()
     }
 
-    /// Whether 9-slice guides place objects in the art of the symbol named `name`, with the paints of
-    /// instance `inst`, in one piece ([`Self::sliced_art`]). `true` when the measuring work runs out
-    /// before the art is searched.
+    /// Whether the art with `inst`'s paints has sliced pieces or overlaps ([`Self::sliced_art`]).
+    /// Returns `true` if the art could not be searched.
     fn places_whole(&self, name: &str, inst: Option<&Node>) -> bool {
         self.sliced_art(name, inst).is_none_or(|parts| !parts.pieces.is_empty() || !parts.overlaps.is_empty())
     }
 
-    /// The paints that instance `inst` of the symbol named `name` changes, when 9-slice guides place
-    /// objects in one piece with or without them. `None` otherwise.
+    /// Changed paints when the art has sliced pieces or overlaps with or without the overrides.
     fn changed_paints(&self, inst: &Node, name: &str) -> Option<SlicedPaints> {
         let extras = inst.extras();
         if extras.symbol_overrides.is_empty() && extras.repeater_color.is_none() {
@@ -3542,37 +3537,38 @@ impl<'a> SymbolBoxes<'a> {
                 AcrossGuides::Cut => return sides(piece.drawn),
                 AcrossGuides::Clipped { at, full } => {
                     let art = full.as_deref().unwrap_or(&piece.art);
-                    self.measure_in_cells(art, *at, page, to_axes, true)
+                    self.measure_in_cells(art, *at, page, to_axes)
                 }
             };
-            measured.filter(|_| !self.geometric_work_limit_hit()).unwrap_or_else(|| quick(piece))
+            measured.filter(|_| !self.geometric_work_limit_hit() && !self.copy_limited.get()).unwrap_or_else(|| quick(piece))
         };
         let measured_overlap = |overlap: &SlicedOverlap| {
-            let measured = self.measure_in_cells(&overlap.mask, Nesting::default(), page, to_axes, false);
-            if self.geometric_work_limit_hit() { quick_overlap(overlap) } else { measured }
+            let measured = self.measure_in_cells(&overlap.mask, Nesting::default(), page, to_axes);
+            if self.geometric_work_limit_hit() || self.copy_limited.get() { quick_overlap(overlap) } else { measured }
         };
         let placed = parts.placed(&sides, &measured_piece, &measured_overlap).unwrap_or_else(|| sides(art));
-        if !self.geometric_work_limit_hit() && self.sliced_instances.borrow().len() < MAX_MEASURED_PLACEMENTS {
+        if !self.geometric_work_limit_hit() && !self.copy_limited.get() && self.sliced_instances.borrow().len() < MAX_MEASURED_PLACEMENTS {
             self.sliced_instances.borrow_mut().insert(key, placed);
         }
         placed
     }
 
-    /// The box, in the frame `to_axes` maps the page to, of `n` once `map` places it: an object that
-    /// lies in symbol art as `at` says, or a clip group, measured by the region it clips to. `None`
-    /// when it shows nothing, when the work runs out, and with `reserve_copy` when these boxes may not
-    /// copy it ([`Self::may_copy`]).
-    fn measure_in_cells(&self, n: &Node, at: Nesting, map: &NineSliceMap, to_axes: Affine, reserve_copy: bool) -> Option<Rect> {
-        if self.geometric_work_limit_hit() || (reserve_copy && self.copy_limited.get()) {
+    /// Measure `n` at nesting `at` through the slice `map`, in the frame given by `to_axes`.
+    /// A clip group contributes its clip region. If both allowances hold, `None` means no visible box.
+    fn measure_in_cells(&self, n: &Node, at: Nesting, map: &NineSliceMap, to_axes: Affine) -> Option<Rect> {
+        if self.geometric_work_limit_hit() || self.copy_limited.get() {
             return None;
         }
         let map = map.for_geometric_box();
         let most = self.in_art(|| map.most_nested(n, at, self));
-        if reserve_copy && !self.may_copy(|| most) {
+        if !self.may_copy(|| most) {
             return None;
         }
         self.charge_geometric_work(most)?;
         let placed = self.in_art(|| map.place_nested(n, at, self));
+        if self.geometric_work_limit_hit() || self.copy_limited.get() {
+            return None;
+        }
         self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.charges_repeats()))?;
         placed.bounds_in_frame(self, to_axes, false)
     }
@@ -8027,6 +8023,30 @@ mod tests {
         assert!(at.distance(Point::new(drawn.center().x, drawn.y1)) < 1e-6, "{at:?}, expected the bottom of {drawn:?}");
     }
 
+    #[test]
+    fn the_corners_of_a_sliced_grid_use_the_moved_sides_when_cell_copies_run_out() {
+        let mut d = Document::new(400.0, 200.0);
+        sliced_grid(&mut d, crate::LineJoin::Miter);
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        let n = instance(&mut d, "Sliced", xf);
+        let boxes = d.symbol_boxes();
+        let art = boxes.art("Sliced").unwrap().geometric;
+        let map = boxes.slice_map("Sliced", xf).unwrap();
+        assert!(boxes.sliced_art("Sliced", None).is_some());
+        let grid = &boxes.symbol_art("Sliced").unwrap().children().unwrap()[0];
+        let most = boxes.in_art(|| map.for_geometric_box().most_placed_with(grid, &boxes));
+        // The initial placement reservation fits, but measuring a cell needs another copy.
+        boxes.copy_room.set(Some(most));
+
+        let corners = n.drawn_corners(&boxes).unwrap();
+        let want = [(art.x0, art.y0), (art.x1, art.y0), (art.x1, art.y1), (art.x0, art.y1)].map(|p| map.map_point(Point::from(p)));
+        assert!(near_corners(corners, want), "{corners:?}, expected {want:?}");
+        assert_eq!(boxes.copy_room.get(), Some(0));
+        assert!(boxes.copy_limited.get());
+        assert!(!boxes.geometric_work_limit_hit());
+        assert!(boxes.sliced_instances.borrow().is_empty());
+    }
+
     /// Each cell lays out the Grid of a turned instance along the page, so the second tile across
     /// lies past the cells and the corners end at the first, 10 pt wide. An Intertwine whose hidden
     /// member reaches farther than its Grid also shows the tiles that move down into that room.
@@ -8073,6 +8093,23 @@ mod tests {
             assert_eq!(cells(), 0, "starting work: {work:?}");
             assert!(boxes.geometric_work_limit_hit());
         }
+    }
+
+    #[test]
+    fn cells_of_a_sliced_grid_use_copy_work_when_measuring_drawn_envelopes() {
+        let mut d = Document::new(400.0, 200.0);
+        sliced_grid(&mut d, crate::LineJoin::Miter);
+        let boxes = d.symbol_boxes().quick().with_drawn_envelopes();
+        let art = boxes.symbol_art("Sliced").unwrap();
+        let map = boxes.slice_map("Sliced", Affine::scale_non_uniform(3.0, 1.0)).unwrap().for_geometric_box();
+        let before = boxes.copies_left.get().unwrap();
+        boxes.geometric_work.set(None);
+
+        let placed = boxes.in_art(|| map.place_with(art, &boxes));
+        assert!(placed.children().unwrap()[0].children().unwrap().len() > 1);
+        assert!(boxes.copies_left.get().unwrap() < before);
+        assert!(!boxes.copy_refused.get());
+        assert!(boxes.geometric_work_limit_hit());
     }
 
     #[test]
