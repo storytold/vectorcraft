@@ -1939,6 +1939,7 @@ fn stored_art(clip: &Clipboard, from: &[NodeId], mode: ColorMode, nothing: &str,
 
 /// Serializes library artwork as base64-encoded native document data.
 fn encode_art(doc: &Document, cmd: &str) -> Result<String> {
+    let doc = &*super::links::with_previews_apart(doc);
     let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let bytes = vectorcraft_format::save_with(doc, &options).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(vectorcraft_format::base64_encode(&bytes))
