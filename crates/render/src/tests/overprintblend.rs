@@ -306,7 +306,8 @@ fn the_preview_shares_one_symbol_copy_limit_across_knockout_shapes() {
         Arc::new(n)
     };
     let mut d = over_inks(Node::group(NodeId(0), vec![group(902, 903), group(904, 905)]));
-    let mut parts = vec![Arc::new(Node { visible: false, ..Node::group(NodeId(911), vec![]) }); 50_000];
+    let hidden = Arc::new(Node { visible: false, ..Node::group(NodeId(911), vec![]) });
+    let mut parts = vec![hidden; 50_000];
     parts.push(Arc::new(Node { id: NodeId(912), ..square(yellow(), true) }));
     d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(Node::group(NodeId(910), parts)), dynamic: false });
     let expanded = |shown: &Document, id| {

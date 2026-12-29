@@ -509,9 +509,9 @@ struct KnockoutShapes<'s, 'a> {
     patterns: HashMap<String, Vec<Arc<Node>>>,
     placed: HashMap<String, Arc<Node>>,
     /// Whether a definition loses paint at given definition and inline depths, for completed walks.
-    known: RefCell<HashMap<((Definition, String, u32), usize), bool>>,
+    known: RefCell<HashMap<(DefinitionUse, usize), bool>>,
     /// The shallowest definition depth visited at each inline depth while walking one element.
-    seen: RefCell<HashMap<(Definition, String, u32), usize>>,
+    seen: RefCell<HashMap<DefinitionUse, usize>>,
     /// How many definition walks stopped at a prior visit or the depth limit.
     stopped: Cell<usize>,
 }
@@ -523,6 +523,9 @@ enum Definition {
     Pattern,
     Placed,
 }
+
+/// A definition by kind and name or key, with the inline graphics around the art that draws it.
+type DefinitionUse = (Definition, String, u32);
 
 impl KnockoutShapes<'_, '_> {
     /// Whether `n`, or an object in it, is a knockout group whatever is around it.
@@ -652,7 +655,7 @@ impl KnockoutShapes<'_, '_> {
     }
 
     /// Whether the definition draws paint the plate leaves out at `depth` and the inline depth in `name`.
-    fn definition_loses_paint(&self, name: (Definition, String, u32), depth: usize) -> bool {
+    fn definition_loses_paint(&self, name: DefinitionUse, depth: usize) -> bool {
         let key = (name, depth);
         if let Some(&known) = self.known.borrow().get(&key) {
             return known;
