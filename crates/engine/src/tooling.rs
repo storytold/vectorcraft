@@ -2519,10 +2519,11 @@ impl Session {
         self.active().is_some_and(|d| d.interaction.as_ref().is_some_and(|it| it.preview.is_none() || std::sync::Arc::ptr_eq(&it.doc, &d.doc)))
     }
 
-    /// The bounding box of the selection a move drag is carrying (an Alt-drag copy included), where
-    /// the drag has carried it: the box of the selection at the drag's start, measured once per
-    /// drag, offset by the move of the latest preview. With General › Show Bounding Box While
-    /// Moving and Drawing on, for every tool that moves the selection; off, only for the Selection
+    /// The bounding box of the selection a move drag is carrying (an Alt-drag copy included).
+    /// The box is measured once for the starting document and again when a command or a patch
+    /// replaces that document. The latest preview offsets the box by its move.
+    /// With General › Show Bounding Box While Moving and Drawing on, this applies to every tool
+    /// that moves the selection. With it off, it applies only to the Selection
     /// tool with Real-time Drawing off, where the document moves on release. `None` for any other
     /// drag, and before a preview has moved the selection.
     pub fn move_drag_box(&self) -> Option<vectorcraft_doc::OrientedBox> {
