@@ -33,6 +33,7 @@ mod fill_area;
 mod live_paint;
 mod lookup;
 mod map;
+mod mask;
 
 #[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
 pub mod testing;

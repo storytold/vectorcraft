@@ -2202,10 +2202,10 @@ impl Session {
             return Err(EngineError::Busy);
         }
         self.script_text_left = None;
+        let n = self.next_input();
         if key == ToolKey::Escape && self.cancel_pending_edit() {
             return Ok(vec![]);
         }
-        let n = self.next_input();
         if self.tool_editing() {
             self.held_input.push_back((n, HeldInput::Key(key, mods), view));
             return Ok(vec![]);

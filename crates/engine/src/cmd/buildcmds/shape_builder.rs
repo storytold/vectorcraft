@@ -7,8 +7,8 @@ use super::super::pathops::Style;
 use super::{
     Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, SubPath, Touched, Value,
     as_one_key, b, bad, check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids, number_or,
-    outermost, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, root_ids, sb_gaps_too_many, shape_node,
-    switch_or,
+    outermost, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, root_ids, sb_gaps_too_many,
+    shape_node, switch_or,
 };
 
 /// Give `n` the fill (`fill`) or stroke `paint`, fitted to the box it paints when it is a current
@@ -125,10 +125,33 @@ fn merge_place(d: &Document, leaves: &[Node], picked: &[&po::Region], style: usi
         .ok_or_else(|| EngineError::Other("Shape Builder: no clipping path here shows the whole merged shape".into()))
 }
 
+/// Give `n`, a shape with the look of `from`, what the groups and layers around `from` add to that
+/// look and those around `to`, the object it goes beside, do not: their opacity and blending mode. The
+/// groups it goes into lower its opacity again, so its own is raised by theirs, up to 100%.
+fn keep_look_of_groups(d: &Document, n: &mut Node, from: NodeId, to: NodeId) {
+    // From the layer down to the object itself, which is left out.
+    let around = |id: NodeId| {
+        let mut line = d.ancestry(id).unwrap_or_default();
+        line.pop();
+        line
+    };
+    let (left, entered) = (around(from), around(to));
+    let mut look = Style::of(n);
+    for group in left.iter().rev().filter(|a| !entered.contains(a)).filter_map(|a| d.node(*a)) {
+        look = look.within(group);
+    }
+    let lowered: f32 = entered.iter().filter(|a| !left.contains(a)).filter_map(|a| d.node(*a)).map(|g| g.opacity).product();
+    if lowered > 0.0 {
+        look.opacity = (look.opacity / lowered).min(1.0);
+    }
+    n.opacity = look.opacity;
+    n.blend = look.blend;
+}
+
 /// Put the merged shape with its source's look into the chosen replacement list.
 fn build_merged(
     d: &mut Document,
-    leaves: &[Node],
+    (roots, leaves): (&[NodeId], &[Node]),
     picked: &[&po::Region],
     style: Option<usize>,
     union: &PathData,
@@ -142,6 +165,13 @@ fn build_merged(
     let mut merged = merged_shape(d, &leaves[style], union.clone(), inside, fill.is_some(), at.into_iter().flatten())?;
     if let Some(f) = fill {
         give_paint(&mut merged, true, f, shaped);
+    }
+    if place != style {
+        // A Live Paint or Shaper group is replaced as a whole, so the shape goes beside it.
+        let listed: HashSet<NodeId> = roots.iter().copied().collect();
+        let to = leaves[place].id;
+        let beside = d.ancestry(to).and_then(|line| replaced_unit(d, &listed, &line)).map_or(to, |unit| unit.0);
+        keep_look_of_groups(d, &mut merged, leaves[style].id, beside);
     }
     let id = merged.id;
     outs[place].get_or_insert_with(|| vec![leaves[place].clone()]).push(merged);
@@ -348,7 +378,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         let mut outs = merge_rests(d, &leaves, map, &inputs, &geometry.rests, &touched);
         let (placement, merged_id) = build_merged(
             d,
-            &leaves,
+            (&roots, &leaves),
             &picked,
             style_src.filter(|_| !erase && !union.is_empty()),
             union,

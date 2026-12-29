@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shape Builder",
             [],
             None,
-            "{ids?|id?: [id…] (default: selection), points: [[x,y]…] (drag path; one point = click; may be left out with rect), rect?: [x, y, width, height] (Shift-drag marquee from where the drag started, x and y, to x+width and y+height; width and height may be negative: touches every region whose outline crosses the rectangle or has an anchor inside it and the region holding the whole rectangle, the region under x, y comes first and the one under the opposite corner comes next; with points, it also touches the regions along them; for pickColorFrom, x, y is the drag's first point and the opposite corner is its last), erase?: bool (erase mode, Alt: deletes the regions touched, and the pieces of open paths that cut regions and the edges (outline pieces between the points where paths meet; see shapeBuilder.regions) within tolerance, except that a point in a region no more than twice the tolerance across there touches the region; a deleted edge opens its path there, and edges bounding a deleted region go with it; the edges of a clip group taken as one object cannot be erased on their own; what is left of each path keeps its look, with gradients fitted to its bounds kept where they were on it, its name, opacity mask and attributes, and its fill rule unless merged regions shaped it), splitStroke?: false (In Merge Mode, Clicking Stroke Splits the Path; not with erase or rect: when the one point of a click is within tolerance of a stroke, the path that stroke is on splits in two instead of a merge: the path keeps the rest of it, and a copy of the path holding the run of it from the anchor or crossing point before the click to the one after it, in the path's direction, goes directly above it (a key of a blend stays one object: a path of both, or a group of them when the run takes paint of its own); both keep the path's gradients where they were on it; the other objects stay as they are; with pickColorFrom \"swatches\" or fill, the run's stroke takes that paint; a path in a Live Paint group or a Shaper Group does not split, and nor does a path the run is all of, such as a lone line, or all but 0.05 pt or less of (a ten-thousandth of the larger side of a path over 500 pt)), tolerance?: pt (2, erase or splitStroke), gap?: pt (0–72; 0: Gap Detection off; when the gap search passes its work limit, the command is an error and changes nothing), openFilledAsClosed?: true (Consider Open Filled Paths as Closed: a filled open path bounds a region as if an invisible edge closed it, where filled means any fill row is shown, painted and above 0% opacity, whichever row is on top; false: it cuts the regions it crosses like an unfilled one, and so does one whose fill Don't Fill Open Paths hides, either way), pickColorFrom?: \"artwork\" (default: the merged shape takes the look of the front-most object under the first point, else under the last point, else of the front-most object) | \"swatches\" (the current fill, with the rest of the look of the front-most object over the first region the drag touches that an object covers, else of the front-most object), fill?: \"#rrggbb\" | {color|swatch|gradient|pattern|none} (overrides pickColorFrom)} replaces the paths it uses where they are; the merged shape goes in place of its style source unless a surrounding mask would hide part of it, in which case it uses the front-most contributor whose masks show it all. If no place shows the whole merge, the command returns an error and changes nothing. Other selected objects (type, hidden or locked objects, clipping paths) stay, and a group goes only when it is left empty. A clip group with filled art, an image or type in it is one object with the outline of its clipping path. Its remainder is the group with a smaller clipping path. A merge inside it that takes its paint copies the group with the merged shape as its clipping path. With fill or pickColorFrom \"swatches\", it makes a path with that paint. A merge that goes past it makes a path with the look of its front-most filled path there (a clip group with a locked object in it stays as it is; the paths of any other clip group or clipped layer are cut to what its clipping path shows) → {ids (selected after: each selected object still there, or what took its place), merged, regions, lines, edges (counts deleted, merged or split), split?: id (the run split off, after a split), warning?: text (when what is left of a path that overlaps itself more than 256 times lost lines inside it)}; after a split, ids are the roots, with the rest and the run in place of the path when it was one",
+            "{ids?|id?: [id…] (default: selection), points: [[x,y]…] (drag path; one point = click; may be left out with rect), rect?: [x, y, width, height] (Shift-drag marquee from where the drag started, x and y, to x+width and y+height; width and height may be negative: touches every region whose outline crosses the rectangle or has an anchor inside it and the region holding the whole rectangle, the region under x, y comes first and the one under the opposite corner comes next; with points, it also touches the regions along them; for pickColorFrom, x, y is the drag's first point and the opposite corner is its last), erase?: bool (erase mode, Alt: deletes the regions touched, and the pieces of open paths that cut regions and the edges (outline pieces between the points where paths meet; see shapeBuilder.regions) within tolerance, except that a point in a region no more than twice the tolerance across there touches the region; a deleted edge opens its path there, and edges bounding a deleted region go with it; the edges of a clip group taken as one object cannot be erased on their own; what is left of each path keeps its look, with gradients fitted to its bounds kept where they were on it, its name, opacity mask and attributes, and its fill rule unless merged regions shaped it), splitStroke?: false (In Merge Mode, Clicking Stroke Splits the Path; not with erase or rect: when the one point of a click is within tolerance of a stroke, the path that stroke is on splits in two instead of a merge: the path keeps the rest of it, and a copy of the path holding the run of it from the anchor or crossing point before the click to the one after it, in the path's direction, goes directly above it (a key of a blend stays one object: a path of both, or a group of them when the run takes paint of its own); both keep the path's gradients where they were on it; the other objects stay as they are; with pickColorFrom \"swatches\" or fill, the run's stroke takes that paint; a path in a Live Paint group or a Shaper Group does not split, and nor does a path the run is all of, such as a lone line, or all but 0.05 pt or less of (a ten-thousandth of the larger side of a path over 500 pt)), tolerance?: pt (2, erase or splitStroke), gap?: pt (0–72; 0: Gap Detection off; when the gap search passes its work limit, the command is an error and changes nothing), openFilledAsClosed?: true (Consider Open Filled Paths as Closed: a filled open path bounds a region as if an invisible edge closed it, where filled means any fill row is shown, painted and above 0% opacity, whichever row is on top; false: it cuts the regions it crosses like an unfilled one, and so does one whose fill Don't Fill Open Paths hides, either way), pickColorFrom?: \"artwork\" (default: the merged shape takes the look of the front-most object under the first point, else under the last point, else of the front-most object) | \"swatches\" (the current fill, with the rest of the look of the front-most object over the first region the drag touches that an object covers, else of the front-most object), fill?: \"#rrggbb\" | {color|swatch|gradient|pattern|none} (overrides pickColorFrom)} replaces the paths it uses where they are; the merged shape goes in place of its style source unless a surrounding mask would hide part of it, in which case it uses the front-most contributor whose masks show it all, and keeps the opacity and blending mode that the groups around the style source gave it. If no place shows the whole merge, the command returns an error and changes nothing. Other selected objects (type, hidden or locked objects, clipping paths) stay, and a group goes only when it is left empty. A clip group with filled art, an image or type in it is one object with the outline of its clipping path. Its remainder is the group with a smaller clipping path. A merge inside it that takes its paint copies the group with the merged shape as its clipping path. With fill or pickColorFrom \"swatches\", it makes a path with that paint. A merge that goes past it makes a path with the look of its front-most filled path there (a clip group with a locked object in it stays as it is; the paths of any other clip group or clipped layer are cut to what its clipping path shows) → {ids (selected after: each selected object still there, or what took its place), merged, regions, lines, edges (counts deleted, merged or split), split?: id (the run split off, after a split), warning?: text (when what is left of a path that overlaps itself more than 256 times lost lines inside it)}; after a split, ids are the roots, with the rest and the run in place of the path when it was one",
             has_selection_or_ids,
             sb_merge
         ),
@@ -416,12 +416,44 @@ fn clip_remnant(d: &mut Document, src: &Node, path: PathData, rule: Option<FillR
     n
 }
 
+/// What [`replace_leaves`] replaces for the leaf at the end of `line` (from its layer down to it),
+/// with `listed` the roots: the outermost Live Paint or Shaper group under the root, else the leaf.
+/// With the groups from there up to the root, innermost first.
+fn replaced_unit(d: &Document, listed: &HashSet<NodeId>, line: &[NodeId]) -> Option<(NodeId, Vec<NodeId>)> {
+    let below = line.get(line.iter().position(|a| listed.contains(a))?..)?;
+    let whole = below.iter().position(|a| d.node(*a).is_some_and(|n| is_live_paint(n) || n.extras().shaper.is_some()));
+    let at = whole.unwrap_or(below.len().saturating_sub(1));
+    Some((*below.get(at)?, below.get(..at)?.iter().rev().copied().collect()))
+}
+
+/// A copy of `m`, at the end of `line` (from its layer down to it), that shows as `m` does where
+/// `unit` goes: inside a copy of each clip group around it in `unit`, with the clipping path but
+/// without the other members.
+fn clipped_copy(d: &mut Document, unit: NodeId, m: &Node, line: &[NodeId]) -> Node {
+    let within = line.iter().position(|a| *a == unit).and_then(|at| line.get(at + 1..)).unwrap_or_default();
+    let mut copy = m.clone();
+    for (group, member) in within.iter().zip(within.iter().skip(1)).rev() {
+        let Some(mut clip) = d.node(*group).filter(|g| g.clips()).cloned() else { continue };
+        let mask = clip.clipping_path().map(|p| p.id);
+        if let Some(children) = clip.children_mut() {
+            children.retain(|c| Some(c.id) == mask || c.id == *member);
+            for c in children.iter_mut().filter(|c| c.id == *member) {
+                *c = Arc::new(copy.clone());
+            }
+        }
+        // It stands for the group in the groups around it.
+        copy = clip;
+    }
+    d.reid(&copy)
+}
+
 /// Put each list of `outs` in place of the leaf of `leaves` at the same index (none: the leaf stays
 /// as it is), then remove the groups under `roots` that this leaves empty. A Live Paint or Shaper
 /// group (the outermost one under the root) is replaced as a whole, by the lists of its leaves,
-/// with a copy of each leaf that stays and of each hidden or locked object in it. Other objects
-/// under the roots, such as type, hidden or locked objects and clipping paths, stay where they are. Returns what to select: each root
-/// still there, or what went in its place.
+/// with a copy of each leaf that stays and of each member that is not a leaf: hidden, locked, or
+/// clipped away whole ([`clipped_copy`]). Other objects under the roots, such as type, hidden or
+/// locked objects and clipping paths, stay where they are. Returns what to select: each root still
+/// there, or what went in its place.
 fn replace_leaves(d: &mut Document, roots: &[NodeId], leaves: &[Node], outs: Vec<Option<Vec<Node>>>) -> Result<Vec<NodeId>> {
     let listed: HashSet<NodeId> = roots.iter().copied().collect();
     let paths = d.index_paths(leaves.iter().map(|l| l.id));
@@ -429,12 +461,8 @@ fn replace_leaves(d: &mut Document, roots: &[NodeId], leaves: &[Node], outs: Vec
     // parent up to its root, innermost first.
     let mut places: Vec<(NodeId, Vec<NodeId>)> = vec![];
     for leaf in leaves {
-        let anc = paths.get(&leaf.id).and_then(|p| d.ancestry_at(p)).unwrap_or_default();
-        let below = anc.iter().position(|a| listed.contains(a)).and_then(|r| anc.get(r..)).unwrap_or_default();
-        let whole = below.iter().position(|a| d.node(*a).is_some_and(|n| is_live_paint(n) || n.extras().shaper.is_some()));
-        let at = whole.unwrap_or(below.len().saturating_sub(1));
-        let unit = below.get(at).copied().unwrap_or(leaf.id);
-        places.push((unit, below.get(..at).unwrap_or_default().iter().rev().copied().collect()));
+        let line = paths.get(&leaf.id).and_then(|p| d.ancestry_at(p)).unwrap_or_default();
+        places.push(replaced_unit(d, &listed, &line).unwrap_or_else(|| (leaf.id, vec![])));
     }
     // (unit, groups above it, what goes in place of each of its leaves, whether it changes); a
     // unit's leaves are next to each other, in paint order.
@@ -461,19 +489,22 @@ fn replace_leaves(d: &mut Document, roots: &[NodeId], leaves: &[Node], outs: Vec
     let mut put: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     let mut emptied = vec![];
     for (unit, above, lists, _) in units {
-        // A group replaced as a whole keeps a copy of each hidden or locked object in it, where it was.
+        // A group replaced as a whole keeps a copy of each member that is not a leaf, where it was.
         let members: Vec<Node> = d.node(unit).map(|n| b::builder_members(d, n).into_iter().cloned().collect()).unwrap_or_default();
         let mut at: HashMap<NodeId, usize> = HashMap::new();
         for (k, l) in lists.iter().enumerate() {
             at.entry(l.0).or_insert(k);
         }
         let mut lists: Vec<Option<Vec<Node>>> = lists.into_iter().map(|l| Some(l.1)).collect();
+        let lines = d.index_paths(members.iter().map(|m| m.id).filter(|m| !at.contains_key(m)));
         let mut list = vec![];
         for m in &members {
             if let Some(l) = at.remove(&m.id).and_then(|k| lists.get_mut(k)).and_then(Option::take) {
                 list.extend(l);
-            } else if !b::builder_takes(d, m) && m.id != unit {
-                list.push(d.reid(m));
+            } else if m.id != unit {
+                // Not one of the leaves: hidden, locked, or without a part that a clipping mask shows.
+                let line = lines.get(&m.id).and_then(|p| d.ancestry_at(p)).unwrap_or_default();
+                list.push(clipped_copy(d, unit, m, &line));
             }
         }
         list.extend(lists.into_iter().flatten().flatten());
