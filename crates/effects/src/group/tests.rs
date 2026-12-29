@@ -3041,15 +3041,71 @@ fn a_groups_offset_reshapes_the_art_of_a_plain_symbol_instance() {
 }
 
 /// Under an effect that reshapes paths, a symbol instance stays when no art is left to place it with, and
-/// when its symbol holds an object with a 3D effect.
+/// when its symbol holds an object with a 3D effect, also in the symbol of an instance in it that has a
+/// Transform effect.
 #[test]
 fn a_plain_symbol_instance_that_cannot_be_drawn_stays_under_a_groups_offset() {
     let solid = with_effect(square_at_100(), effect("threeD.extrude", serde_json::json!({"depth": 10})));
     assert!(crate::has_solid(&solid));
-    let doc = doc_with_symbols(vec![("s", square_at_100()), ("solid", Node::group(NodeId(20), vec![Arc::new(solid)]))]);
+    let moved = |symbol: &str| Node::group(NodeId(21), vec![Arc::new(with_effect(instance_of(7, symbol), scaled(50.0)))]);
+    let doc = doc_with_symbols(vec![
+        ("s", square_at_100()),
+        ("solid", Node::group(NodeId(20), vec![Arc::new(solid)])),
+        ("moved", moved("s")),
+        ("moved solid", moved("solid")),
+    ]);
     let left = |symbol: &str| paths_and_rest(&drawn_group(&doc, vec![instance_of(6, symbol)], offset_10())).1;
     assert_eq!((left("s"), left("solid")), (0, 1));
+    assert_eq!((left("moved"), left("moved solid")), (0, 1), "one symbol deeper");
     assert_eq!(starting_with_placed_room(0, || left("s")), 1, "no room");
+}
+
+/// The search of a symbol for objects with 3D effects goes through the instances with effects of their own
+/// in it, ends at symbols that show one another, and leaves out an instance without effects. Inside a
+/// drawing, which keeps what it finds, the answers are the same in any order.
+#[test]
+fn a_symbol_shows_the_three_d_objects_of_the_effects_instances_in_it() {
+    let solid = with_effect(square_at_100(), effect("threeD.extrude", serde_json::json!({"depth": 10})));
+    let holding = |members: Vec<Node>| Node::group(NodeId(20), members.into_iter().map(Arc::new).collect());
+    let moved = |symbol: &str| with_effect(instance_of(7, symbol), scaled(50.0));
+    let doc = doc_with_symbols(vec![
+        ("solid", holding(vec![solid])),
+        ("plain", holding(vec![instance_of(7, "solid")])),
+        ("a", holding(vec![moved("b")])),
+        ("b", holding(vec![moved("a"), moved("solid")])),
+        ("c", holding(vec![moved("d")])),
+        ("d", holding(vec![moved("c"), moved("missing")])),
+    ]);
+    let wants = [("solid", true), ("plain", false), ("a", true), ("b", true), ("c", false), ("d", false)];
+    let found = |(symbol, _): (&'static str, bool)| {
+        let art = &doc.symbols.iter().find(|s| s.name == symbol).unwrap().art;
+        (symbol, symbol_holds_three_d(&doc, art))
+    };
+    assert_eq!(wants.map(found), wants);
+    let mut backward = wants;
+    backward.reverse();
+    for order in [wants, backward] {
+        let _frame = DrawnFrame::enter().unwrap();
+        assert_eq!(order.map(found), order);
+        assert_eq!(order.map(found), order, "from what was kept");
+    }
+}
+
+/// The effects listed after a stage add nothing to the instances that are reshaped: the members they run on
+/// are drawn already. The live objects in the art of a mask keep the instances without effects of their own,
+/// whatever effects are around the masked object.
+#[test]
+fn instances_in_masks_and_later_stages_stay_under_an_offset() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
+    let live = with_effect(one_cell(instance_of(6, "s")), scaled(50.0));
+    {
+        let _later = crate::raster::LaterGroups::enter_listed(&[&offset_10()], 1);
+        assert!(!crate::reshape::ReshapedInstances::on());
+    }
+    let _instances = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
+    let drawn = crate::reshape::outlined_mask_art(Some(&doc), &live, None);
+    assert_eq!(paths_and_rest(&drawn).1, 1, "the instance stays");
+    assert!(crate::reshape::ReshapedInstances::on());
 }
 
 /// The effects after a Transform effect that copies a group or an instance with its shadow reshape the
@@ -3087,6 +3143,7 @@ fn instances_that_stay_do_not_count_as_art() {
         let doc = doc_with_symbols(vec![
             ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])),
             ("solid", Node::group(NodeId(20), vec![Arc::new(solid.clone())])),
+            ("moved solid", Node::group(NodeId(23), vec![Arc::new(with_effect(instance_of(24, "solid"), scaled(50.0)))])),
             ("outer", outer),
         ]);
         let _instances = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
@@ -3095,6 +3152,7 @@ fn instances_that_stay_do_not_count_as_art() {
     // The group and the square of the outer symbol, and of the one inside it.
     assert_eq!(nodes(instance_of(22, "s")), 4);
     assert_eq!(nodes(instance_of(22, "solid")), 2);
+    assert_eq!(nodes(instance_of(22, "moved solid")), 2);
     assert_eq!(nodes(masked_by(instance_of(22, "s"), image_node(90), true)), 2);
 }
 

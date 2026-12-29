@@ -4837,8 +4837,9 @@ fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
 /// Replace `c`, a symbol instance without geometry effects of its own under an effect that reshapes the
 /// art of instances ([`crate::reshape::ReshapedInstances`]), by the art it draws ([`drawn_instance`]).
 /// `false` when `c` is another object or stays: in a clipping path, without `doc`, for its mask
-/// ([`DrawnPlaced::stays`]), with a 3D effect of its own or in its symbol's art, which keeps it
-/// ([`three_d::keeps_members_three_d`]), and past the limits of [`drawn_instance`].
+/// ([`DrawnPlaced::stays`]), with a 3D effect of its own or in what its symbol shows
+/// ([`symbol_holds_three_d`]), which keeps it ([`three_d::keeps_members_three_d`]), and past the limits of
+/// [`drawn_instance`].
 fn draw_plain_instance(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) -> bool {
     let n: &Node = c;
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
@@ -4847,7 +4848,7 @@ fn draw_plain_instance(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) -
     if crate::reshape::has_own_effects_art(n) || crate::has_solid(n) || crate::has_revolve(n) || stays() {
         return false;
     }
-    if doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| symbol_holds_three_d(&s.art)) {
+    if doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| symbol_holds_three_d(doc, &s.art)) {
         return false;
     }
     let around = n.extras().inside_symbols.clone().unwrap_or_default();
@@ -4856,22 +4857,65 @@ fn draw_plain_instance(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) -
     true
 }
 
-/// Does `art`, that of a symbol, hold an object with a 3D effect? While a [`members_as_drawn`] call runs,
-/// the art of each symbol is searched once.
-pub(crate) fn symbol_holds_three_d(art: &Arc<Node>) -> bool {
-    fn holds(n: &Node) -> bool {
-        crate::has_solid(n) || crate::has_revolve(n) || n.children().into_iter().flatten().any(|c| holds(c))
+/// Does `art`, that of a symbol in `doc`, hold an object with a 3D effect, itself or in the symbols of the
+/// instances with geometry effects of their own in it, at any depth? An instance without such effects is
+/// asked about when it is reached itself ([`draw_plain_instance`]). While a [`members_as_drawn`] call
+/// runs, what is found of each symbol is kept.
+pub(crate) fn symbol_holds_three_d(doc: &Document, art: &Arc<Node>) -> bool {
+    /// Does `n` hold such an object itself? The symbols of those instances go in `shown`.
+    fn holds<'a>(n: &'a Node, shown: &mut Vec<&'a str>) -> bool {
+        if crate::has_solid(n) || crate::has_revolve(n) {
+            return true;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && crate::reshape::has_own_effects_art(n)
+        {
+            shown.push(symbol);
+        }
+        n.children().into_iter().flatten().any(|c| holds(c, shown))
     }
-    if DRAWN.get().0 == 0 {
-        return holds(art);
+    let keep = DRAWN.get().0 > 0;
+    let known = |art: &Arc<Node>| {
+        let key = Arc::as_ptr(art) as usize;
+        THREE_D_SYMBOLS.with_borrow(|known| known.get(&key).filter(|_| keep).map(|(_, found)| *found))
+    };
+    // The art of each symbol reached, once, with the place in this list of the art that shows it.
+    let mut reached: Vec<(&Arc<Node>, Option<usize>)> = vec![(art, None)];
+    let mut names: HashSet<&str> = HashSet::new();
+    let mut holder = None;
+    let mut at = 0;
+    while let Some(&(art, _)) = reached.get(at) {
+        let mut shown = vec![];
+        if known(art).unwrap_or_else(|| holds(art, &mut shown)) {
+            holder = Some(at);
+            break;
+        }
+        for name in shown {
+            if names.insert(name)
+                && let Some(s) = doc.symbols.iter().find(|s| s.name == name)
+            {
+                reached.push((&s.art, Some(at)));
+            }
+        }
+        at += 1;
     }
-    let key = Arc::as_ptr(art) as usize;
-    if let Some(found) = THREE_D_SYMBOLS.with_borrow(|known| known.get(&key).map(|(_, found)| *found)) {
-        return found;
+    if keep {
+        THREE_D_SYMBOLS.with_borrow_mut(|known| {
+            let mut learn = |art: &Arc<Node>, found| known.insert(Arc::as_ptr(art) as usize, (art.clone(), found));
+            if holder.is_none() {
+                for (art, _) in &reached {
+                    learn(art, false);
+                }
+            }
+            // The art that shows the holder, directly or through others, holds the object too.
+            let mut next = holder;
+            while let Some(&(art, around)) = next.and_then(|at| reached.get(at)) {
+                learn(art, true);
+                next = around;
+            }
+        });
     }
-    let found = holds(art);
-    THREE_D_SYMBOLS.with_borrow_mut(|known| known.insert(key, (art.clone(), found)));
-    found
+    holder.is_some()
 }
 
 /// What `probe` finds from art that it makes and drops. That art names no places, and the enclosing
@@ -5145,7 +5189,7 @@ thread_local! {
     /// they have visited since the outermost one started.
     static DRAWN: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
 
-    /// Whether the art of each symbol that those calls looked at holds an object with a 3D effect, by the
+    /// Whether the art of each symbol that those calls looked at shows an object with a 3D effect, by the
     /// address of that art, which the entry keeps ([`symbol_holds_three_d`]).
     static THREE_D_SYMBOLS: RefCell<HashMap<usize, (Arc<Node>, bool)>> = RefCell::new(HashMap::new());
 

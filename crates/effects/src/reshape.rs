@@ -7587,12 +7587,11 @@ pub(crate) fn instance_art_nodes(doc: &Document, n: &Node) -> Option<u64> {
 /// that art is made ([`vectorcraft_doc::depth::MAX_DEPTH`]) counts what it places as well. Copies, and
 /// members of groups whose own effects can leave fewer objects, are not counted.
 pub(crate) fn nested_art_nodes(doc: &Document, n: &Node) -> u64 {
-    /// What an instance adds: its objects, the symbols among them, and the symbols whose instances were
-    /// left out because they are around it.
+    /// What an instance adds: its objects, and the symbols whose instances were left out because they are
+    /// around it.
     #[derive(Default)]
     struct Count<'a> {
         nodes: u64,
-        symbols: HashSet<&'a str>,
         cut: HashSet<&'a str>,
     }
 
@@ -7603,8 +7602,10 @@ pub(crate) fn nested_art_nodes(doc: &Document, n: &Node) -> u64 {
         /// [`SYMBOL_ART_MAX_NODES`] no more are visited, so symbols that show one another in many orders
         /// take no longer than that many objects.
         visited: u64,
-        /// The count depends on the remaining depth and which effects reach the instance.
-        by_placement: HashMap<(&'a str, usize, bool, bool), Count<'a>>,
+        /// The objects that an instance of a symbol adds, which depend on the remaining depth and on which
+        /// effects reach the instance. Only for symbols in which no instance was left out: their art
+        /// shows no symbol that can be around them.
+        by_placement: HashMap<(&'a str, usize, bool, bool), u64>,
     }
 
     /// What the instances under `n`, a member of the art of a symbol, add to it.
@@ -7634,31 +7635,29 @@ pub(crate) fn nested_art_nodes(doc: &Document, n: &Node) -> u64 {
             return;
         }
         let key = (symbol, depth, all, plain);
-        if let Some(count) = counts.by_placement.get(&key).filter(|count| count.symbols.is_disjoint(&counts.active)) {
-            total.nodes = total.nodes.saturating_add(count.nodes);
-            total.symbols.extend(count.symbols.iter().copied());
+        if let Some(nodes) = counts.by_placement.get(&key) {
+            total.nodes = total.nodes.saturating_add(*nodes);
             return;
         }
         let Some(s) = doc.symbols.iter().find(|s| s.name == symbol).filter(|_| depth < vectorcraft_doc::depth::MAX_DEPTH) else { return };
-        // A plain instance stays when its symbol holds an object with a 3D effect.
-        if counts.visited > SYMBOL_ART_MAX_NODES || plain && crate::group::symbol_holds_three_d(&s.art) {
+        // A plain instance stays when its symbol shows an object with a 3D effect.
+        if counts.visited > SYMBOL_ART_MAX_NODES || plain && crate::group::symbol_holds_three_d(doc, &s.art) {
             return;
         }
         let nodes = s.art.count_with_masks() as u64;
         counts.visited = counts.visited.saturating_add(nodes);
-        let mut count = Count { nodes, symbols: HashSet::from([symbol]), cut: HashSet::new() };
+        let mut count = Count { nodes, cut: HashSet::new() };
         counts.active.insert(symbol);
         add_members(doc, &s.art, counts, depth + 1, all, &mut count);
         counts.active.remove(symbol);
         total.nodes = total.nodes.saturating_add(count.nodes);
-        total.symbols.extend(count.symbols.iter().copied());
-        count.cut.remove(symbol);
-        // A count that skips an enclosing symbol depends on where it was made.
+        // A count that leaves out an instance of a symbol around it, or of its own, depends on where it was
+        // made: the symbols between the two are around one another.
         if count.cut.is_empty() {
-            counts.by_placement.insert(key, count);
-        } else {
-            total.cut.extend(count.cut);
+            counts.by_placement.insert(key, count.nodes);
         }
+        count.cut.remove(symbol);
+        total.cut.extend(count.cut);
     }
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return 0 };
     let all = ReshapedInstances::on() || reshapes_instance_art(&n.appearance.effects);
@@ -8102,7 +8101,9 @@ pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Opt
 /// Run `f`, which outlines and evaluates `art`, the art of an opacity mask. It is painted art, also
 /// that of an object in a clipping path. Distorted Repeaters in it take nothing from what an export
 /// lets them generate ([`vectorcraft_doc::live::RepeatersInMask`]). A hidden `art` is evaluated as art
-/// that draws, outside [`crate::HiddenArt`], and stays hidden.
+/// that draws, outside [`crate::HiddenArt`], and stays hidden. The symbol instances without geometry
+/// effects of their own that the live objects in it show stay, whatever effects are around the masked
+/// object ([`ReshapedInstances`]).
 fn as_mask_art(art: &Node, f: impl FnOnce(&Node) -> Node) -> Node {
     if !art.visible && !crate::HiddenArt::on() {
         let shown = Node { visible: true, ..art.clone() };
@@ -8111,6 +8112,7 @@ fn as_mask_art(art: &Node, f: impl FnOnce(&Node) -> Node) -> Node {
     let _mask = vectorcraft_doc::live::RepeatersInMask::enter();
     let _painted = PaintedType::members(OutlineUse::Paint);
     let _shapes = TypeOnOnePath::separate();
+    let _instances = ReshapedInstances::leave();
     crate::group::as_painted(|| f(art))
 }
 
