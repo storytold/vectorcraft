@@ -560,6 +560,49 @@ fn overprints_keep_the_ink_below_them_where_the_art_is_see_through() {
     }
 }
 
+/// A tint that overprints a stronger tint of its own ink replaces it, also where two placed files
+/// each define that ink.
+#[test]
+fn an_overprinting_tint_replaces_the_same_ink_of_another_placed_file() {
+    let dir = Folder::new("one-ink-of-two-files-overprinting");
+    let mut s = session();
+    for (name, x, size, tint) in [("solid", 20.0, 160.0, 100), ("tint", 60.0, 80.0, 30)] {
+        let mut linked = session();
+        let id = square(&mut linked, x, size, json!({"swatch": "Red Ink", "tint": tint}));
+        run(&mut linked, "object.setOverprint", json!({"ids": [id], "fill": true}));
+        let file = dir.file(&format!("{name}.vectorcraft"));
+        save(&mut linked, &file);
+        run(&mut s, "file.place", json!({"path": file, "at": [100, 100]}));
+    }
+    // See-through, and apart from the others.
+    square(&mut s, 185.0, 10.0, black());
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    check_composite(&mut s, &[((40, 40), &[("Red Ink", 100)]), ((100, 100), &[("Red Ink", 30)]), ((190, 190), &[("Black", 50)])]);
+}
+
+/// PostScript Level 2 can't print two spot inks together in flattened art. An overprinting square on
+/// another ink stays in its own ink there only where it is opaque: a see-through one never prints more
+/// of its ink than it has.
+#[test]
+fn a_see_through_overprint_is_no_solid_of_its_ink_in_level_2() {
+    for opacity in [100, 50] {
+        let mut s = session();
+        run(&mut s, "swatch.new", json!({"name": "Blue Ink", "color": {"c": 90, "m": 40, "y": 0, "k": 0}, "spot": true}));
+        square(&mut s, 20.0, 100.0, red_ink());
+        let id = square(&mut s, 60.0, 100.0, json!({"swatch": "Blue Ink"}));
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": opacity}));
+        // See-through, and apart from the others.
+        square(&mut s, 170.0, 20.0, black());
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let v = run(&mut s, "document.exportEps", json!({"level": 2, "previewFormat": "none", "thumbnails": false}));
+        let eps = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+        let tints = tints(&vectorcraft_eps::import(&eps).unwrap().document);
+        let blue: Vec<i32> = tints.iter().filter(|(ink, _)| ink.as_deref() == Some("Blue Ink")).map(|(_, tint)| *tint).collect();
+        assert!(!blue.is_empty() && blue.iter().all(|tint| *tint == opacity), "{opacity}%: {tints:?}");
+    }
+}
+
 /// A fade to transparent and an opacity mask keep a flattened page's spot art on the plate it has
 /// with live transparency.
 #[test]

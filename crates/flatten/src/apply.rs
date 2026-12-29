@@ -2831,14 +2831,16 @@ fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spot
     let process = fill(Paint::solid(color), false);
     let Some((spots, _)) = used else { return Filled::Paint(process) };
     let Some(Printed { process: under, spots: amounts }) = printed else { return Filled::Mixed(process) };
-    let mut inked = amounts.into_iter().filter(|(_, amount)| *amount >= NO_INK);
+    let mut inked = amounts.iter().copied().filter(|(_, amount)| *amount >= NO_INK);
     let Some((ink, amount)) = inked.next() else { return Filled::Paint(process) };
     if inked.next().is_some() {
-        // Only an image can hold more than one spot ink.
+        // Whether the region prints all the spot ink of `f`: a see-through object prints less.
+        let whole = |f: &Fill| amounts.iter().all(|&(ink, amount)| f.solid_tint(ink) < NO_INK || near(&[f.solid_tint(ink)], &[amount]));
         return match c.top {
+            // Only an image can hold more than one spot ink.
             _ if spots.images => Filled::Complex,
             // An overprinting paint stays in its own ink where the inks can't print together.
-            Some(f) if f.keeps_its_ink() => Filled::Paint(fill(f.paint.clone(), f.overprint)),
+            Some(f) if f.keeps_its_ink() && whole(f) => Filled::Paint(fill(f.paint.clone(), f.overprint)),
             _ => Filled::Mixed(process),
         };
     }
