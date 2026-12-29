@@ -919,14 +919,16 @@ pub(in crate::cmd) fn full_documents_for_svg_links<'a>(
     (out, warnings)
 }
 
-/// Resolve the preview keys needed by `d` using links throughout `sources`. Fallback warnings
-/// are collected from the sheets after layout.
-pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> Cow<'a, Document> {
-    use super::super::links::{OutputArt, output_linked_images};
+/// Resolve the preview keys needed by `d` using links throughout `sources`. Return color warnings
+/// from the image reads. Fallback warnings are collected from the sheets after layout.
+pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
+    use super::super::links::{OutputArt, ProfileNotes, output_linked_images};
 
-    let (mut out, mut warnings) = output_linked_images(d, sources, base, OutputArt::Visible);
-    recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), OutputArt::Visible);
-    out
+    let colors = RefCell::new(ProfileNotes::default());
+    let art = OutputArt::Print(&colors);
+    let (mut out, mut warnings) = output_linked_images(d, sources, base, art);
+    recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), art);
+    (out, colors.into_inner().warnings())
 }
 
 #[derive(Default)]
