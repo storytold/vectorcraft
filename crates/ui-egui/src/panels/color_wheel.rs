@@ -1953,7 +1953,7 @@ pub(crate) fn apply_opacity(app: &mut VectorcraftApp, tgt: &Target, o: f32, phas
         }
         Target::Point { index, .. } => {
             let p = json!({"index": index, "opacity": o, "stroke": !app.session.fill_active});
-            super::try_live_run(app, "Opacity", "paint.freeform.setPoint", p, phase)
+            super::gradient::try_edit_point(app, "Opacity", p, phase)
         }
         _ => {
             let cmd = super::proxy_cmd(app, false);
@@ -2055,7 +2055,7 @@ pub(crate) fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alph
             if let Some(a) = alpha {
                 p["opacity"] = json!(a);
             }
-            super::try_live_run(app, "Color", "paint.freeform.setPoint", p, Live::Released)
+            super::gradient::try_edit_point(app, "Color", p, Live::Released)
         }
         _ => {
             let cmd = super::proxy_cmd(app, false);

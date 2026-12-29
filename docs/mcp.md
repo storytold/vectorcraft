@@ -4955,6 +4955,8 @@ object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). 
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
 line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `splitLine {line, segment, t?}` and
 `selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step).
+After adding a point to several gradients with different point counts, an edit without `index` takes each
+gradient's newly added point. An explicit numeric index keeps its literal meaning.
 `opacity` and `spread` take 0 to 1, or a percentage up to 100, and `t` takes 0 to 1. A number outside its range is
 refused, also for the points of a paint's `freeform`. A saved step uses the nearest end of the range. With
 characters selected by the Type tool and no `ids`, `id` or `item`, `paint.editGradient`, `paint.setGradientGeom`,

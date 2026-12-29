@@ -403,6 +403,31 @@ fn freeform_gradient_picker_edits_point_six_on_wide_art() {
     assert_eq!(actual, expected);
 }
 
+#[test]
+fn picker_of_new_freeform_points_rejects_changed_selection_with_the_same_first_object() {
+    let (mut app, ctx) = app();
+    let mut rect = |x, width, height| {
+        let id = app.run("shape.rectangle", json!({"x": x, "y": 70, "width": width, "height": height})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+        id
+    };
+    let square = rect(10, 40, 40);
+    let wide = rect(60, 120, 40);
+    let replacement = rect(190, 120, 40);
+    app.run("select.set", json!({"ids": [square, wide]})).unwrap();
+    app.run("paint.freeform.addPoint", json!({"at": [30, 90], "color": "#808000"})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(&target, Target::FreeformPoint { added: Some(_), .. }));
+    assert!(target.paint_row_problem(&app).is_none());
+
+    app.run("select.set", json!({"ids": [square, replacement]})).unwrap();
+    let uid = app.session.proxy_source_id(false).unwrap().0;
+    assert_eq!(uid, NodeId(square), "the displayed gradient still belongs to the first object");
+    assert!(target.paint_row_problem(&app).is_some(), "the picker refuses a changed set of gradient targets");
+}
+
 /// Recolors a white and black freeform default for the fill or stroke through the picker and checks that its first stop
 /// takes the color.
 fn recolor_freeform_default(app: &mut VectorcraftApp, ctx: &egui::Context, stroke: bool) {
