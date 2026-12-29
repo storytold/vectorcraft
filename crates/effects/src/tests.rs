@@ -11,6 +11,7 @@ mod imageoutline;
 mod loneanchor;
 mod maskart;
 mod offsetfx;
+mod onart;
 mod painted;
 mod placedfx;
 mod rasterfollow;
@@ -1450,7 +1451,7 @@ fn an_overlay_is_left_out_with_geometry_past_the_budget() {
     let (bounds, ctx) = (square.bounds().unwrap(), GeomContext::default());
     let shown = |budget: Budget| {
         let mut overlays = Vec::new();
-        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some((&mut overlays, &mut Steps::default()))));
+        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some((&mut overlays, &mut Steps::default())), None));
         (path, overlays.iter().map(|o| (**o).clone()).collect::<Vec<Overlay>>())
     };
     // Drawing runs the plug-in, which leaves its result in the cache the canvas reads.
@@ -3120,6 +3121,27 @@ fn scribble_produces_filled_outline_inside_bounds() {
     assert_eq!(out, run("stylize.scribble", json!({}), &square()));
 }
 
+/// A positive angle turns the lines counterclockwise from level: they rise to the right at 30, the
+/// default, and fall at -30.
+#[test]
+fn scribble_lines_turn_counterclockwise() {
+    // One straight line across the square.
+    let one = json!({"spacing": 200, "strokeWidth": 1, "curviness": 0, "overlapVariation": 0, "spacingVariation": 0});
+    for (angle, rises) in [(Some(30.0), true), (None, true), (Some(-30.0), false)] {
+        let mut params = one.clone();
+        if let Some(angle) = angle {
+            params["angle"] = json!(angle);
+        }
+        let line = run("stylize.scribble", params, &square());
+        let points: Vec<Point> = line.subpaths.iter().flat_map(|sp| &sp.anchors).map(|a| a.p).collect();
+        let left = points.iter().copied().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        let right = points.iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        assert!(right.x - left.x > 50.0, "{angle:?}: {left:?} to {right:?}");
+        // The page is y down.
+        assert_eq!(right.y < left.y, rises, "{angle:?}: {left:?} to {right:?}");
+    }
+}
+
 #[test]
 fn scribble_variations_are_separate() {
     // At 0° the lines run along x: the Path Overlap variation moves their ends in x only, the
@@ -3184,6 +3206,75 @@ fn scribble_angle_is_stored_above_minus_180_and_up_to_180() {
     assert_eq!(upgrade_params("distort.twist", &json!({"angle": 270})), json!({"angle": 270}));
 }
 
+/// A Warp or Twist with `strokeBounds` bends the path in the box of what its strokes paint, and one on
+/// a fill in the box of the outline.
+#[test]
+fn a_warp_or_twist_can_measure_the_path_with_its_strokes() {
+    use vectorcraft_doc::{Appearance, color::Paint};
+    let black = || Paint::solid(vectorcraft_doc::color::Color::BLACK);
+    let appearance = Appearance::basic(black(), black(), 20.0);
+    let own = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let fill = appearance.items.iter().position(|i| i.is_fill());
+    for id in ["warp.arc", "distort.twist"] {
+        let plain = fx(id, json!({"angle": 40, "bend": 50, "version": 1}));
+        let mut stroked = plain.clone();
+        stroked.params[crate::STROKE_BOUNDS] = json!(true);
+        let on = |e: &Effect, item| {
+            let ctx = GeomContext { appearance: Some(&appearance), item, ..GeomContext::default() };
+            apply_geometry_with(std::slice::from_ref(e), &square(), own, &ctx)
+        };
+        let grown = apply_geometry(std::slice::from_ref(&plain), &square(), own.inflate(10.0, 10.0));
+        let alike = |a: &PathData, b: &PathData| {
+            let points = |p: &PathData| p.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect::<Vec<_>>();
+            let (a, b) = (points(a), points(b));
+            a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.distance(*q) < 1e-6)
+        };
+        assert!(alike(&on(&stroked, None), &grown), "{id}");
+        assert!(!alike(&on(&plain, None), &grown), "{id}: without the parameter");
+        assert!(alike(&on(&stroked, fill), &on(&plain, None)), "{id}: on the fill");
+        // A stroke that doesn't show adds nothing.
+        let mut unseen = appearance.clone();
+        for item in &mut unseen.items {
+            if let vectorcraft_doc::AppearanceItem::Stroke(s) = item {
+                s.opacity = 0.0;
+            }
+        }
+        let ctx = GeomContext { appearance: Some(&unseen), ..GeomContext::default() };
+        assert!(alike(&apply_geometry_with(std::slice::from_ref(&stroked), &square(), own, &ctx), &on(&plain, None)), "{id}: unseen");
+        // In a group with an effect of its own, the path takes its effect as it does alone.
+        let member =
+            vectorcraft_doc::Node::path(vectorcraft_doc::NodeId(2), square(), Appearance { effects: vec![stroked.clone()], ..appearance.clone() });
+        let mut group = vectorcraft_doc::Node::group(vectorcraft_doc::NodeId(1), vec![std::sync::Arc::new(member)]);
+        group.appearance.effects = vec![fx("distort.transform", json!({"moveH": 5}))];
+        let (got, want) = (evaluate_container(None, &group).unwrap().geometric_bounds().unwrap(), grown.bounds().unwrap());
+        assert!(
+            close(got.x0, want.x0 + 5.0, 0.01) && close(got.width(), want.width(), 0.01) && close(got.height(), want.height(), 0.01),
+            "{id}: {got:?} {want:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stroke_measured_warp_bends_a_linked_opacity_mask_with_its_path() {
+    use vectorcraft_doc::{
+        Appearance, NodeId, OpacityMask,
+        color::{Color, Paint},
+    };
+
+    let path = square();
+    let black = Paint::solid(Color::BLACK);
+    let mut source = Node::path(NodeId(1), path.clone(), Appearance::basic(black.clone(), black, 20.0));
+    let mask = Node::path(NodeId(2), path.clone(), Appearance::default_art());
+    source.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let warp = fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": true}));
+
+    let bent = crate::reshape::reshape_path_alone(source, &[warp], crate::Budget::EFFECTS, None).unwrap();
+    let outline = bent.path_data().unwrap();
+    let mask = &bent.extras().mask.as_ref().unwrap().art;
+    assert_ne!(outline, &path);
+    assert_eq!(outline, mask.path_data().unwrap());
+}
+
 #[test]
 fn effects_chain_in_order_and_skip_hidden_and_raster() {
     let chain = [fx("distort.transform", json!({"moveH": 10})), fx("distort.transform", json!({"scaleH": 200}))];
@@ -3220,8 +3311,20 @@ fn raster_effects_parse_and_outset() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(r[2], RasterFx::InnerGlow { center: true, .. }));
-    assert!(close(outset(&list, craft_geom::Rect::ZERO, 1), 10.0 + 9.0, 1e-9));
+    // The glow goes round the shadow, and the blur spreads both.
+    assert!(close(outset(&list, craft_geom::Rect::ZERO, 1), (10.0 + 9.0) + 7.5 + 3.0, 1e-9));
     assert_eq!(outset(&[], craft_geom::Rect::ZERO, 1), 0.0);
+}
+
+/// A shadow at zero opacity counts toward the largest reach, and later effects use the earlier paint.
+#[test]
+fn zero_opacity_shadows_do_not_extend_later_effects() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 1000, "y": 0, "blur": 0, "opacity": 0}));
+    let blur = fx("blur.gaussian", json!({"radius": 2}));
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let single = outset(std::slice::from_ref(&shadow), bounds, 1);
+    assert!(single > outset(std::slice::from_ref(&blur), bounds, 1));
+    assert_eq!(outset(&[shadow.clone(), shadow, blur], bounds, 1), single);
 }
 
 #[test]

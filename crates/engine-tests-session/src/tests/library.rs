@@ -2180,6 +2180,31 @@ fn saving_an_edited_graphic_names_the_settings_and_data_left_out() {
     assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!(notes));
 }
 
+#[test]
+fn saving_an_edited_graphic_names_units_artboards_and_unused_swatches() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    run(&mut s, "document.setUnits", json!({"units": "pixels"}));
+    run(&mut s, "swatch.new", json!({"name": "Unused ink", "color": "#123456"}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut extra = doc.artboards[0].clone();
+    extra.id += 1;
+    extra.name = "Extra".into();
+    doc.artboards.push(extra);
+    let unused = doc.swatches.iter().find(|swatch| swatch.name == "Unused ink").unwrap().clone();
+    doc.swatches.retain(|swatch| swatch.name != "Unused ink");
+    doc.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Extra inks".into(), swatches: vec![unused] });
+    let saved = run(&mut s, "document.save", json!({}));
+    assert_eq!(
+        saved["warnings"],
+        json!([
+            "the graphic does not keep the document's ruler units",
+            "the graphic does not keep extra artboards",
+            "the graphic does not keep unused swatches"
+        ])
+    );
+}
+
 /// A layer with a look of its own goes back into the library as a group that keeps it, a plain one
 /// as its objects, and a template layer is left out. A layer's lock is not kept. The reply names
 /// what the graphic doesn't keep.
@@ -2329,6 +2354,32 @@ fn a_graphic_warns_of_a_wrap_object_that_type_of_two_layers_would_flow_around() 
         assert_eq!(has_wrap(&s, &r["ids"][2]), reached, "type at {x}");
         assert_eq!(r["warning"].as_str().is_some_and(|w| w.contains("on another layer")), reached, "{r}");
     }
+}
+
+#[test]
+fn a_graphic_places_a_mockups_photo_and_artwork_when_its_settings_cannot_be_used() {
+    let mut s = session();
+    let png = vectorcraft_trace::Raster::from_fn(100, 100, |_, _| [128, 128, 128, 255]).encode_png();
+    run(&mut s, "file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+    let photo = s.doc().unwrap().selection.objects[0];
+    run(&mut s, "object.setBounds", json!({"x": 0, "y": 0, "width": 100, "height": 100, "reference": 0}));
+    let art = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40}))["id"].clone();
+    run(&mut s, "object.mockup.make", json!({"ids": [photo.0, art]}));
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut file: Value = serde_json::from_slice(&bytes).unwrap();
+    file["document"]["layers"][0]["kind"]["children"][0]["mockup"] = json!({});
+    let data = vectorcraft_format::base64_encode(&serde_json::to_vec(&file).unwrap());
+    let lib = import(&mut s, "Brand", json!({"graphics": [{"id": "g", "name": "Mockup", "width": 100, "height": 100, "data": data}]}));
+
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": "g"}));
+    assert_eq!(r["warning"], vectorcraft_doc::mockup::unusable_note(1).unwrap());
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    let group = s.doc().unwrap().doc.node(id).unwrap();
+    assert!(group.extras().mockup.is_none());
+    let [photo, artwork] = group.children().unwrap().as_slice() else { panic!("expected the photo and artwork") };
+    assert!(matches!(photo.kind, NodeKind::Image(_)));
+    assert!(matches!(artwork.kind, NodeKind::Envelope { .. }));
 }
 
 /// A wrap object that reaches a frame of threaded type of its own layer keeps its text wrap options
@@ -3916,12 +3967,13 @@ fn a_library_is_exported_to_a_file_and_imported_from_it() {
     assert_eq!(groups(&mut v), [("Logos".into(), refs(&[("graphic", &g)]))]);
 }
 
-/// A library file over 512 MB is refused from its size before it is opened: the file here cannot
-/// be opened at all, so only the size check gives this error.
+/// A library file over 512 MB that the free memory has no room for is refused from its size before it is
+/// opened: the file here cannot be opened at all, so only the size check gives this error.
 #[cfg(unix)]
 #[test]
-fn a_library_file_over_the_size_limit_is_refused_before_it_is_read() {
+fn a_library_file_without_the_memory_for_it_is_refused_before_it_is_read() {
     use std::os::unix::fs::PermissionsExt;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
     let dir = std::env::temp_dir().join(format!("vc-library-too-big-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -3931,10 +3983,11 @@ fn a_library_file_over_the_size_limit_is_refused_before_it_is_read() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     // A process that may read any file (root) opens it: nothing to check.
     let opened = std::fs::File::open(&path).is_ok();
-    let r = (!opened).then(|| session().execute("library.import", &json!({"path": path.to_string_lossy()})));
+    let import = || session().execute("library.import", &json!({"path": path.to_string_lossy()}));
+    let r = (!opened).then(|| with_free(Some(SPARE_MEMORY), None, import));
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     let _ = std::fs::remove_dir_all(&dir);
     let Some(r) = r else { return }; // root opened the file: the size check is not what refuses it
     let e = r.err().unwrap_or_else(|| panic!("the file was imported")).to_string();
-    assert!(e.contains("the file is larger than 512 MB"), "{e}");
+    assert!(e.contains(&SourceError::Memory.to_string()), "{e}");
 }

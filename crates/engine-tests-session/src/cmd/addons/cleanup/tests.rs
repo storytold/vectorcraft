@@ -454,6 +454,57 @@ fn art_shown_by_a_clipping_path_an_effect_moves_is_kept() {
     assert_eq!(found(&mut s, "offArtboard", "document"), 1, "hidden");
 }
 
+/// The clipping rectangle and its plain stroke are off the artboard. A visible brush can still
+/// reach it unless an enclosing mask hides the overlap.
+#[test]
+fn cleanup_keeps_an_off_artboard_clip_group_when_its_brush_reaches_the_artboard() {
+    for (ys, visible, clipped, kept) in [
+        (&[20.0][..], true, false, true),
+        (&[20.0][..], true, true, false),
+        (&[20.0][..], false, false, false),
+        (&[-80.0, 330.0][..], true, false, false),
+    ] {
+        let mut s = session();
+        s.execute("brush.options", &json!({"name": "3 pt. Round", "params": {"size": 20}})).unwrap();
+        let groups: Vec<_> = ys
+            .iter()
+            .map(|&y| {
+                let art = rect(&mut s, 406.0, y + 10.0, 6.0, 25.0);
+                let mask = rect(&mut s, 404.0, y, 12.0, 50.0);
+                change(&mut s, mask, |n| {
+                    n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+                    let stroke = n.appearance.stroke_mut().unwrap();
+                    stroke.brush = Some("3 pt. Round".into());
+                    stroke.visible = visible;
+                });
+                wrap_all(&mut s, &[mask, art], |children| NodeKind::Group { children, clip: true })
+            })
+            .collect();
+        // Two brush bounds can enclose part of the artboard without either touching it.
+        let group = if groups.len() == 1 {
+            groups[0]
+        } else {
+            let group = wrap_all(&mut s, &groups, plain_group);
+            change(&mut s, group, |n| {
+                n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": -100}), visible: false });
+            });
+            group
+        };
+        if clipped {
+            // The layer shows the group's paths but masks the part of the brush that reaches the artboard.
+            let layer = s.doc().unwrap().doc.layers[0].id;
+            let mask = rect(&mut s, 402.0, 0.0, 30.0, 100.0);
+            change(&mut s, mask, |n| n.set_clipping_path(true));
+            change(&mut s, layer, |n| n.set_clips(true));
+            assert_eq!(node(&s, layer).unwrap().clipping_path().unwrap().id, mask);
+        }
+        let case = format!("brushes at {ys:?}, visible: {visible}, inside a clipping layer: {clipped}");
+        assert_eq!(found(&mut s, "offArtboard", "document"), usize::from(!kept), "{case}");
+        s.execute("addon.cleanup.fix", &json!({"kinds": ["offArtboard"], "scope": "document"})).unwrap();
+        assert_eq!(node(&s, group).is_some(), kept, "{case}");
+    }
+}
+
 /// An envelope or a repeat clips by the paths in it with their effects: a Transform effect on such a
 /// path that moves the region onto the artboard, or into the clipping path around it, keeps the art
 /// the region shows. One that moves the region elsewhere does not.
@@ -1055,7 +1106,16 @@ fn plain_group(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
 }
 
 fn sublayer(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
-    NodeKind::Layer { color: LayerColor::Preset(0), template: false, printable: true, children: c, clip: false, preview: true, dim_images: None }
+    NodeKind::Layer {
+        color: LayerColor::Preset(0),
+        template: false,
+        printable: true,
+        children: c,
+        clip: false,
+        preview: true,
+        dim_images: None,
+        dim_all_art: false,
+    }
 }
 
 /// Named by `ids`, Deep Ungroup takes apart locked and hidden groups, those nested in a group it
@@ -1143,7 +1203,9 @@ fn deep_ungroup_named_locked_and_hidden_groups() {
     assert_eq!(s.doc().unwrap().selection.objects, [off_board]);
 }
 
-fn clipping_group(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
+/// A clip group that clips by the first of `c`.
+fn clipping_group(mut c: Vec<std::sync::Arc<Node>>) -> NodeKind {
+    std::sync::Arc::make_mut(&mut c[0]).set_clipping_path(true);
     NodeKind::Group { children: c, clip: true }
 }
 
@@ -1187,7 +1249,10 @@ fn deep_ungroup_of_a_clipping_layer_keeps_its_clipping_path() {
     let art = rect(&mut s, 5.0, 5.0, 100.0, 50.0);
     let mask = wrap_all(&mut s, &[a, b], plain_group);
     let above = wrap_all(&mut s, &[art], plain_group);
-    change(&mut s, layer, |n| n.set_clips(true));
+    change(&mut s, layer, |n| {
+        n.set_clips(true);
+        std::sync::Arc::make_mut(&mut n.children_mut().unwrap()[0]).set_clipping_path(true);
+    });
     let steps = undo_steps(&s);
     let r = s.execute("addon.cleanup.deepUngroup", &json!({"ids": [layer.0]})).unwrap();
     assert_eq!((r["ungrouped"].clone(), r["ids"].clone(), undo_steps(&s)), (json!(1), json!([art.0]), steps + 1));

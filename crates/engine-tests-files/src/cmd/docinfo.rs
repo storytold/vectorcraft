@@ -359,6 +359,28 @@ mod tests {
         assert_eq!(with.as_array().unwrap().len(), without.as_array().unwrap().len() + 1);
     }
 
+    #[test]
+    fn info_puts_path_area_last_for_a_compound_path_of_text() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points"})).unwrap();
+        let a = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let b = s.execute("shape.rectangle", &json!({"x": 30, "y": 10, "width": 10, "height": 10})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        let compound = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let text = s.execute("text.create", &json!({"x": 10, "y": 40, "text": "H", "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut text = d.node(NodeId(text)).unwrap().clone();
+        let NodeKind::Compound { children, .. } = &mut d.node_mut(NodeId(compound)).unwrap().kind else { panic!("expected a compound path") };
+        text.id = children[0].id;
+        *children = vec![std::sync::Arc::new(text)];
+
+        s.execute("select.set", &json!({"ids": [compound]})).unwrap();
+        let info = s.execute("document.info", &json!({"selectionOnly": true, "category": "objects"})).unwrap();
+        let rows = info["sections"][0]["rows"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row[0] != "Paths"), "{rows:?}");
+        assert_eq!(rows.last().unwrap()[0], "Path Area");
+    }
+
     /// A selection containing both a compound and its member counts the member once; selecting
     /// only the member still reports that path's area.
     #[test]
@@ -379,6 +401,53 @@ mod tests {
         let picked = s.execute("select.set", &json!({"ids": [member.0, compound]})).unwrap();
         assert_eq!(picked["count"], 2);
         assert!((area(&mut s) - 125.0).abs() < 1e-6);
+    }
+
+    /// A closed path whose area cannot be measured is counted in `pathAreaUnmeasured` and in a row of its own, and the
+    /// area of the other paths stays.
+    #[test]
+    fn info_counts_the_paths_whose_area_is_not_measured() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points"})).unwrap();
+        let measured = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        let refused = s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        // Coordinates this large leave the area no precision.
+        let far = 1e14;
+        let corners = [(0.0, 0.0), (far, 0.0), (far, far)].map(|(x, y)| craft_geom::Point::new(x, y));
+        let outline = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { path, .. } = &mut d.node_mut(NodeId(refused)).unwrap().kind else { panic!("not a path") };
+        *path = outline;
+        // (the selection, the area, the paths left out, the labels of the rows about the area)
+        for (ids, area, unmeasured, labels) in [
+            (json!([measured]), 100.0, 0, json!(["Path Area"])),
+            (json!([refused]), 0.0, 1, json!(["Path Areas Not Measured"])),
+            (json!([measured, refused]), 100.0, 1, json!(["Path Area", "Path Areas Not Measured"])),
+        ] {
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+            let info = s.execute("document.info", &json!({"selectionOnly": true, "category": "objects"})).unwrap();
+            assert!((info["pathArea"].as_f64().unwrap() - area).abs() < 1e-6, "{ids}: {}", info["pathArea"]);
+            assert_eq!(info["pathAreaUnmeasured"], json!(unmeasured), "{ids}");
+            let rows = info["sections"][0]["rows"].as_array().unwrap();
+            let shown: Vec<&Value> = rows.iter().map(|r| &r[0]).filter(|l| l.as_str().is_some_and(|l| l.starts_with("Path Area"))).collect();
+            assert_eq!(json!(shown), labels, "{ids}");
+            assert_eq!(s.selection_path_metrics().unwrap().unmeasured, unmeasured, "{ids}");
+        }
+        s.execute("select.set", &json!({"ids": [refused]})).unwrap();
+        for params in [json!({"selectionOnly": true, "pathArea": false}), json!({"selectionOnly": true, "category": "fonts"})] {
+            let info = s.execute("document.info", &params).unwrap();
+            assert_eq!(info.get("pathAreaUnmeasured"), Some(&Value::Null), "{params}");
+        }
+    }
+
+    #[test]
+    fn info_refuses_switches_that_are_not_true_or_false() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        for (key, value) in [("pathArea", json!("false")), ("selectionOnly", json!(1))] {
+            let err = s.execute("document.info", &json!({ key: value })).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}: {err}");
+        }
     }
 
     /// Document Info › Brushes lists the brushes the art's strokes use, each once with its type, and

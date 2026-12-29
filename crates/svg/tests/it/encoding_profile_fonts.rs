@@ -584,11 +584,6 @@ fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded()
     let font = skrifa::FontRef::new(&fonts[0].2).unwrap();
     assert!(['a', 'b'].iter().all(|c| font.cmap().unwrap().map_codepoint(*c).is_some()));
     assert!(o.warnings.is_empty(), "{:?}", o.warnings);
-    // A font embedded whole keeps its ligatures, which a subset drops.
-    let whole = export_full(&carried("abfi", carried_blocks(Some(0x0100))), &embed, None);
-    let fonts = embedded(&whole.svg);
-    assert!(whole.svg.contains("<text") && carried_warnings(&whole).is_empty(), "{:?}: {}", whole.warnings, whole.svg);
-    assert!(skrifa::FontRef::new(&fonts[0].2).unwrap().gsub().is_ok(), "the ligatures are embedded");
 
     let tiny = ExportOptions { profile: Profile::Tiny12, ..embed.clone() };
     let bitmap = colour_bitmap_font(false).unwrap();
@@ -596,6 +591,8 @@ fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded()
     for (s, font, options, why) in [
         ("abab", carried_blocks(None), &tiny, "Tiny"),
         ("abab", carried_blocks(Some(0x0002)), &embed, "license"),
+        // May be embedded whole only, and the document has just the glyphs its file shows.
+        ("abab", carried_blocks(Some(0x0100)), &embed, "license"),
         ("abfi", carried_blocks(None), &embed, "ligatures"),
         (color.as_str(), bitmap, &embed, "color glyphs"),
     ] {
@@ -603,6 +600,8 @@ fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded()
         assert!(!o.svg.contains("<text") && !o.svg.contains("@font-face"), "{why}: {}", o.svg);
         let warnings = carried_warnings(&o);
         assert!(warnings.len() == 1 && warnings[0].contains(why), "{why}: {:?}", o.warnings);
+        // A warning about a license names the font it is about.
+        assert_eq!(warnings[0].contains(&format!("{CARRIED} Regular")), why == "license", "{:?}", o.warnings);
     }
 }
 
@@ -613,7 +612,7 @@ fn two_carried_fonts_of_one_name_are_told_apart() {
     use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
     let mut d = carried_doc(carried_blocks(None), &[("abab", style(CARRIED, "Regular"))], |_| {});
     // Its embedding permissions make it another font: the same bytes are one font.
-    d.images.insert("second".into(), ImageBlob::new(FILE_FONT_MIME, carried_blocks(Some(0x0100))));
+    d.images.insert("second".into(), ImageBlob::new(FILE_FONT_MIME, carried_blocks(Some(0x0008))));
     let mut n = text(Point::new(20.0, 120.0), &[("baba", style(CARRIED, "Regular"))]);
     let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
     let fonts = vec![FileFont { family: CARRIED.into(), style: "Regular".into(), key: "second".into() }];
@@ -626,9 +625,9 @@ fn two_carried_fonts_of_one_name_are_told_apart() {
     assert_eq!(families, [format!("\"{CARRIED} Regular\""), format!("\"{CARRIED}\"")], "{}", o.svg);
 }
 
-/// A font that can only be embedded whole and is refused is left out of the SVG: type in a carried
-/// font, and bidirectional type in any font, is outlined for it. Left-to-right type in an installed
-/// font stays live, and so does all of it with the font allowed.
+/// An installed font that can only be embedded whole and is refused is left out of the SVG:
+/// bidirectional type is outlined for it. Left-to-right type stays live, and so does all of it with
+/// the font allowed. Type in a carried font with that license is outlined either way.
 #[test]
 fn type_that_needs_a_font_left_out_of_the_file_is_outlined() {
     let folder = "Refusd Sans 3";
@@ -641,9 +640,17 @@ fn type_that_needs_a_font_left_out_of_the_file_is_outlined() {
         add(&mut d, text(Point::new(20.0, 60.0), &[("abab", st)]));
         d
     };
+    let checks: [fn(&vectorcraft_text::FontFace) -> bool; _] = [|_| true, |_| false];
+    for d in [carried(style(CARRIED, "Regular")), carried(rtl(style(CARRIED, "Regular")))] {
+        for check in checks {
+            let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
+            let o = export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
+            assert!(!o.svg.contains("<text") && embedded(&o.svg).is_empty(), "{:?}: {}", o.warnings, o.svg);
+            let warnings = carried_warnings(&o);
+            assert!(warnings.len() == 1 && warnings[0].contains("license doesn't allow embedding"), "{:?}", o.warnings);
+        }
+    }
     for (name, d, why) in [
-        ("carried", carried(style(CARRIED, "Regular")), Some("type in a font only the document carries")),
-        ("carried, right to left", carried(rtl(style(CARRIED, "Regular"))), Some("type in a font only the document carries")),
         ("installed, right to left", installed(rtl(style(folder, "Regular"))), Some("bidirectional text")),
         ("installed", installed(style(folder, "Regular")), None),
     ] {

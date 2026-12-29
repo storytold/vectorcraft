@@ -1160,6 +1160,9 @@ thread_local! {
     pub static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Why a job failed whose worker ended without a result.
+pub(crate) const WORKER_STOPPED: &str = "the background worker stopped";
+
 /// Apply the jobs' results as they arrive (in the order the jobs were started) until `ready` holds
 /// or no job is left. If the drainer stops, fail jobs that gave no result.
 pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> bool) {
@@ -1171,11 +1174,43 @@ pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> b
             app.background.lane = Lane::default();
             app.background.results = None;
             for job in std::mem::take(&mut app.background.jobs) {
-                apply(app, job, Err("the background worker stopped".into()));
+                apply(app, job, Err(WORKER_STOPPED.into()));
             }
             return;
         };
         finish(app, done);
+    }
+}
+
+/// Sends the job's result. Dropping the reply releases the sender and then wakes the interface if there is a UI context.
+/// This also wakes the interface when the job panics or is dropped before sending a result.
+pub(crate) struct JobReply<T> {
+    sender: Option<Sender<T>>,
+    ctx: Option<egui::Context>,
+}
+
+impl<T> JobReply<T> {
+    /// Creates a reply with an optional UI context to wake.
+    pub fn new(sender: Sender<T>, ctx: Option<egui::Context>) -> Self {
+        JobReply { sender: Some(sender), ctx }
+    }
+
+    /// Sends the result and wakes the interface if there is a UI context. It ignores a dropped receiver.
+    pub fn send(self, result: T) {
+        if let Some(sender) = &self.sender {
+            // The receiver is gone when nothing waits for the result anymore.
+            let _ = sender.send(result);
+        }
+    }
+}
+
+impl<T> Drop for JobReply<T> {
+    fn drop(&mut self) {
+        // Drop the sender before requesting a frame so it can see a missing result.
+        drop(self.sender.take());
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1253,11 +1288,6 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
     } else {
         return;
     };
-    add_note(app, note);
-}
-
-/// Insert `note` after the current status message and update the indexes of existing notes.
-pub(crate) fn add_note(app: &mut VectorcraftApp, note: String) {
     let status = app.ui.status.clone();
     let mut notes = app
         .ui

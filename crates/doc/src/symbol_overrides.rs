@@ -407,7 +407,8 @@ fn widened_by<'a>(art: &Node, path: &'a [u32]) -> Option<&'a [u32]> {
     let (ancestors, target) = visible_path(art, path)?;
     for (at, n) in ancestors.into_iter().enumerate() {
         if n.clips() {
-            return (path[at] == 0 && visible_member(n, 0)?.strokes_past_clip()).then_some(&path[..=at]);
+            let clip = u32::try_from(n.clipping_path_index()?).ok()?;
+            return (path[at] == clip && visible_member(n, clip)?.strokes_past_clip()).then_some(&path[..=at]);
         }
     }
     (!target.clips()).then_some(path)
@@ -640,6 +641,21 @@ pub(crate) type PaintKey = Vec<(Vec<u32>, [Option<PaintExtent>; 2])>;
 pub(crate) fn paint_key(overrides: &[SymbolOverride]) -> PaintKey {
     let extent = |p: &Option<Paint>| p.as_ref().map(PaintExtent::of);
     overrides.iter().filter(|o| o.paints()).map(|o| (o.path.clone(), [extent(&o.fill), extent(&o.stroke)])).collect()
+}
+
+/// The objects of symbol art `art` that `overrides` show or hide by their opacity, by path and in the
+/// order of the paths: each one at 0% opacity in the art that gets more, with `true`, and each one with
+/// more that gets 0%, with `false`.
+pub(crate) fn opacity_switches(art: &Node, overrides: &[SymbolOverride]) -> Vec<(Vec<u32>, bool)> {
+    // The last override of an object counts, and a tint changes no opacity ([`SymbolOverride::apply`]).
+    let set = overrides.iter().filter(|o| o.tint.is_none());
+    let last: BTreeMap<&[u32], f32> = set.filter_map(|o| Some((o.path.as_slice(), o.opacity.filter(|v| v.is_finite())?))).collect();
+    let switched = last.into_iter().filter_map(|(path, opacity)| {
+        let shown = opacity > 0.0;
+        let stored = part(art, path)?.opacity > 0.0;
+        (shown != stored).then(|| (path.to_vec(), shown))
+    });
+    switched.collect()
 }
 
 /// What tells the overrides of two instances apart when the reach of the effects in their art is
@@ -1208,6 +1224,23 @@ mod tests {
     use craft_geom::{Rect, shapes};
     use vectorcraft_color::{Gradient, GradientPaint};
 
+    /// An override of a clip group's clipping path widens what the art shows by the path's stroke,
+    /// wherever the path lies; one of the art it clips does not.
+    #[test]
+    fn an_override_of_a_clipping_path_widens_the_art_wherever_it_lies() {
+        let square = |id: u64, paint: Paint| {
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::None, paint, 4.0)))
+        };
+        let mut mask = Node::clone(&square(2, Paint::solid(vectorcraft_color::Color::BLACK)));
+        mask.set_clipping_path(true);
+        let (mask, art) = (Arc::new(mask), square(3, Paint::None));
+        for (children, clip) in [(vec![mask.clone(), art.clone()], 0), (vec![art, mask], 1)] {
+            let group = Node::new(NodeId(1), NodeKind::Group { children, clip: true });
+            assert_eq!(widened_by(&group, &[clip]), Some(&[clip][..]));
+            assert_eq!(widened_by(&group, &[1 - clip]), None, "the clipped art");
+        }
+    }
+
     /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and
     /// the art of any other object takes all of them.
     #[test]
@@ -1772,6 +1805,32 @@ mod tests {
         assert_eq!(paints(&[0]), (green.clone(), red.clone()), "its own fill goes over the tint");
         assert_eq!(paints(&[1, 0]), (red.clone(), red));
         assert_eq!(paints(&[1, 1]), (blue, green), "the kept object");
+    }
+
+    /// Only an override that takes an object to 0% opacity or from it counts, the last one of an
+    /// object that has several, as they go on the art.
+    #[test]
+    fn opacity_switches_name_the_objects_that_overrides_show_or_hide() {
+        let mut faded = Node::clone(&square(2));
+        faded.opacity = 0.0;
+        let art = Node::group(NodeId(1), vec![Arc::new(faded), square(3)]);
+        let set = |path: &[u32], opacity: f32| SymbolOverride { path: path.to_vec(), opacity: Some(opacity), ..Default::default() };
+        let tint = SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), tint: Some(1.0), ..set(&[0], 1.0) };
+        let cases = [
+            (vec![set(&[1], 0.0), set(&[0], 0.5), set(&[], 0.0)], vec![(vec![], false), (vec![0], true), (vec![1], false)]),
+            (vec![set(&[0], 0.0), set(&[1], 0.5), set(&[], 1.0)], vec![]),
+            (vec![set(&[0], 1.0), set(&[0], -1.0)], vec![]),
+            (vec![set(&[0], 0.0), set(&[0], 1.0), set(&[0], f32::NAN)], vec![(vec![0], true)]),
+            (vec![tint, set(&[2], 0.0), set(&[1, 0], 0.0)], vec![]),
+        ];
+        for (overrides, switched) in cases {
+            assert_eq!(opacity_switches(&art, &overrides), switched, "{overrides:?}");
+            let mut shown = art.clone();
+            apply(&mut shown, &overrides);
+            for (path, visible) in switched {
+                assert_eq!(part(&shown, &path).unwrap().opacity > 0.0, visible, "{path:?} with {overrides:?}");
+            }
+        }
     }
 
     #[test]

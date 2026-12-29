@@ -40,7 +40,7 @@ The existing plug-in interface includes dedicated dockable panels, native number
 
 | Command | Params | What it does |
 |---|---|---|
-| `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, tool?, toolGroup?, icon?, cursor?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters) or [exporter](#heavy-exporters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `tool`, `toolGroup`, `icon` and `cursor` are a [tool](#tools)'s: `tool` is the id to choose it with (`tool.select`); `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
+| `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, tool?, toolGroup?, icon?, ownIcon?, cursor?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters) or [exporter](#heavy-exporters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `tool`, `toolGroup`, `icon`, `ownIcon` and `cursor` are a [tool](#tools)'s: `tool` is the id to choose it with (`tool.select`), and `ownIcon` is true when the plug-in [draws its icon itself](#a-tools-own-icon); `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
 | `plugin.info` | `{"id"}` | One plug-in: the `plugin.list` entry plus `manifest`, `defaults` and `lastError` (a live effect's last failure). |
 | `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...]}` (plug-in params may also be top-level keys) | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
 | `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection"\|"document", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` and `document` go only to a panel that asks for them and refuse returned commands) and runs the commands it returns. → `{plugin, panel, results}` |
@@ -106,14 +106,16 @@ importers that set `place`: when no built-in format reads the file, the first su
 extension reads it, and `"importer": "plugin.<id>"` names one, which must set `place` and list the file's extension,
 also one a built-in format reads. `"params"?: {…}` holds its parameters, which take their defaults when left out. The
 importer is given at most 128 MiB of the file and `_context.mode` `"place"`, and returns its objects as it does for
-File › Open. The visible layers' objects are placed in the open document as one group named after the file,
+File › Open. In the desktop app an importer that sets `readsParts` also places a file on disk of any size. Scripts keep
+the limit, and some larger files need `importer`
+([Reading a file in parts](#reading-a-file-in-parts-api-level-10)). The visible layers' objects are placed in the open document as one group named after the file,
 from the bottom layer to the top, in each layer's listed object order. Without layers, objects keep their returned
 order. The group uses the place, size or object `at`, `rect`, `replace` and `template` give, as one undo step;
 guides are left out, and the group's box is the bounds of what the
 other objects draw. The file is embedded whatever `link`
 says, as a format that can't be linked is, and the reply's `linked` is `false`. A decline, invalid output, a trap or
 Cancel places nothing and leaves the document and its undo steps as they were. An importer without `place` is not used
-by File › Place, and naming it is an error. A larger file is refused from its size. With `importer`, a `path` is refused
+by File › Place, and naming it is an error. A file over the limit is refused from its size. With `importer`, a `path` is refused
 before any of it is read and `dataBase64` before any of it is decoded. Without `importer`, the first 64 KiB of the file
 are read or decoded first to look for a built-in format. The web's File › Place reads the picked file in the browser
 before the 128 MiB limit applies. In the app, File › Place lists a placing importer's extensions under "All placeable
@@ -492,6 +494,7 @@ With the permission `ui.hover` it also [follows the pointer](#hover-events-api-l
 - `icon`: one of the app's icons: `wrench` (the default), `brush`, `circle`, `compass`, `diamond`, `droplet`, `flag`,
   `flame`, `gauge`, `grid`, `network`, `pencil`, `pentagon`, `ruler`, `scan`, `sparkles`, `spline`, `square`, `stamp`,
   `star`, `target`, `triangle`, `wand` or `zigzag`.
+- `iconSvg`: an icon the plug-in draws itself, shown in place of `icon` ([below](#a-tools-own-icon)).
 - `cursor`: the pointer over the canvas: `crosshair` (the default), `arrow`, `pen` or `move`.
 - `permissions` (required): `ui.tool`, and any of `doc.read`, which hands the tool the objects near the pointer and at
   `api` 10 the selection, `doc.write`, which lets it return `objects` and at `api` 10 a `transform`, and at `api` 10 `ui.hover`, which sends it
@@ -592,6 +595,56 @@ objects a gesture returned, as `plugin.toolEdit {id, objects, select?}`, or the 
 `plugin.toolEdit` is refused for a plug-in that isn't an installed tool with `doc.write`.
 
 **On the web** a tool works the same way, under the same limits. Its events run on the page, not in a worker.
+
+#### A tool's own icon
+
+`iconSvg` (plug-in API level 10) is the text of a small SVG document. The tool shows it wherever it shows its icon: in
+the toolbar and its flyouts, the All Tools drawer, Edit › Keyboard Shortcuts, toolbars made with New Toolbar and the
+Command Palette.
+
+```json
+{"icon": "sparkles",
+ "iconSvg": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke-width='1.5'><circle cx='12' cy='12' r='9' stroke='currentColor'/><path d='M12 5v14M5 12h14' stroke='orange'/><circle cx='12' cy='12' r='2.5' fill='teal'/></svg>"}
+```
+
+`fill` and `stroke` take `none`, `currentColor` or one of seven names. `currentColor` is the ink of the app's own icons,
+and it is also the fill of a shape that names none. The drawing gives no color values: the app draws each name in one
+shade for each choice of User Interface › Brightness. Each shade has a contrast of at least 3:1 on the backgrounds the
+interface has at that brightness, so the shades for Medium Dark are pale.
+
+| Name | Dark | Medium Dark | Medium Light | Light |
+|---|---|---|---|---|
+| `red` | `#fea6a0` | `#fdc8c9` | `#ac011a` | `#ac011a` |
+| `orange` | `#fead55` | `#ffcd9c` | `#8d3d00` | `#a74a04` |
+| `yellow` | `#fdd506` | `#fdd506` | `#6b550a` | `#746b17` |
+| `green` | `#06da76` | `#1af486` | `#115702` | `#115702` |
+| `teal` | `#52f0fd` | `#52f0fd` | `#05605a` | `#0d736a` |
+| `blue` | `#82c5fd` | `#b3d9fe` | `#0256a9` | `#0256a9` |
+| `purple` | `#d0affe` | `#edc7ff` | `#90108b` | `#90108b` |
+
+Draw the main shape in `currentColor` and use `orange` and `blue` for accents. Keep `red` for errors and for tools that
+remove something.
+
+Do not tell two things apart by color alone. Some of the shades look alike to people with red-weak, green-weak or
+blue-weak color vision, and the pale ones are close to each other for everyone, so give the parts different shapes too.
+
+- Elements: `svg`, `g`, `path`, `rect`, `circle`, `ellipse`, `line`, `polyline` and `polygon`.
+- Attributes: the ones that give a shape's geometry, `transform`, `fill`, `fill-rule`, `stroke`, `stroke-width`,
+  `stroke-linecap`, `stroke-linejoin` and `stroke-miterlimit`. Numbers have no units. `width` and `height` on `svg` are
+  ignored: the icon has the size of the button.
+- `viewBox` is required and square, such as `0 0 24 24`.
+- Limits: 16 KiB of text, 64 elements nested at most 8 deep, and 2,000 line and curve segments.
+
+Anything else is refused when the plug-in is installed, and the error names it: scripts, links, images, text, styles,
+classes, gradients, filters, opacity, other colors, and a drawing with no shape whose bounds reach into its `viewBox`. A
+drawing that passes this check and still paints nothing there shows a placeholder square. A disabled tool's icon, and
+one on a solid accent fill, is drawn in one ink.
+
+A tool of any API level may give `iconSvg`. A version of VectorCraft from before API level 10 ignores the key and shows
+`icon`, so keep `"api": 8` and give both keys to support those versions. With `"api": 10` they refuse the plug-in.
+
+`ui.tool.list` and `plugin.list` give the tool's id, `plugin.<id>`, as the `icon` of a tool that draws its own, and
+`plugin.list` has `"ownIcon": true`.
 
 #### Transforming the selection (API level 10)
 
@@ -700,14 +753,15 @@ defaults):
 
 | Limit | Default | On violation |
 |---|---|---|
-| Host imports | none at API level 1; from level 2 on only the [host imports](#host-imports-api-level-2), and from level 8 on the one that reads [chosen files](#chosen-files-api-level-8): no WASI, file system, network, clock or randomness | module rejected at install, naming the import |
+| Host imports | none at API level 1; from level 2 on only the [host imports](#host-imports-api-level-2), and from level 8 on the one that reads [chosen files](#chosen-files-api-level-8), and from level 10 on the one that reads [the file being opened](#reading-a-file-in-parts-api-level-10): no WASI, file system, network, clock or randomness | module rejected at install, naming the import |
 | Module size | 32 MiB | rejected |
 | Linear memory | 512 MiB per instance (input and parameters: at most half) | `memory.grow` returns -1; oversized input or initial memory fails |
 | Output | 64 MiB of JSON | `Limit("output size")` |
 | Instructions (fuel) | 50 M per call + 4,000 per input byte for `vc_run`; an object filter with the [Large instruction budget](#instruction-budget-preference) 250 M + 4,000 per byte; a [heavy filter](#heavy-filters) 1 G + 4,000 per byte; an export or import 10 G + 4,000 per byte; a [heavy exporter](#heavy-exporters)'s export 100 G + 4,000 per byte; [storage calls](#settings-and-cache) and reads of [chosen files](#chosen-files-api-level-8) take one more for every 64 bytes they move | `Limit("instruction budget")` |
 | Wall clock | 60 s per filter run, 5 s per live-effect run, 300 s per heavy filter run, export or import (checked every 20 M instructions, after each [storage call](#settings-and-cache) and with each MiB read of a [chosen file](#chosen-files-api-level-8); the web build reads the page's `performance.now()`) | `Limit("time budget")` |
 | Chosen files | 32 files per run, 16 MiB per `vc_file_read` call, 64 MiB read per run (VectorCraft's own values) | more files can't be chosen; a read past a limit returns a negative code |
-| Import input | 128 MiB of the file (`vectorcraft_plugins::import::MAX_INPUT_BYTES`) | the file doesn't open; a larger file named by `path` is not read past that |
+| Import input | The limit is 128 MiB (`vectorcraft_plugins::import::MAX_INPUT_BYTES`). It does not apply to a file on disk that the importer [reads in parts](#reading-a-file-in-parts-api-level-10). | A file over the limit does not open. If it was given by `path`, the host reads at most 128 MiB of it. |
+| Import read | Each `vc_import_read` call can request up to 16 MiB. | A request over the limit returns `-3`. |
 | Call depth | 1,024 frames | trap |
 | Module shape | wasmi's strict limits (≤ 10,000 functions, 1 memory, …) | rejected |
 
@@ -982,8 +1036,9 @@ capability model proposed for PhotoCraft plug-ins
   `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; `7`, which adds
   filter and command [input scopes](#input); `8`, which adds [tools](#tools) and [chosen files](#chosen-files-api-level-8);
   `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs); and `10`, which adds a
-  tool's [hover events](#hover-events-api-level-10) and its [transform of the
-  selection](#transforming-the-selection-api-level-10). A higher level is
+  tool's [hover events](#hover-events-api-level-10), its [transform of the
+  selection](#transforming-the-selection-api-level-10) and [its own icon](#a-tools-own-icon), and an importer's
+  [`readsParts`](#reading-a-file-in-parts-api-level-10). A higher level is
   refused. `plugin.list` and `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
@@ -1283,6 +1338,39 @@ answering, ends only once the system answers.
 - No plug-in can use the network. If a later API level adds network access, `files.read` together with it needs a
   security review of its own, since such a plug-in could send what it reads elsewhere.
 
+### Reading a file in parts (API level 10)
+
+An importer whose manifest gives `"api": 10` and `"readsParts": true` is handed no bytes of the file being opened:
+`vc_run` gets an empty input (`input_len` is 0), `_context.size` holds the file's size in bytes, and the importer reads
+the ranges it needs with a host import from module `env`:
+
+| Import | Signature | What it does |
+|---|---|---|
+| `vc_import_read` | `(offset: i64, out: i32, out_cap: i32) -> i32` | copies the bytes from `offset` on of the file being opened into the `out_cap` bytes at `out`; returns how many it copied: `out_cap`, or fewer when the file ends first, `0` from its end on |
+
+- The module imports `vc_import_read` exactly when its manifest sets `readsParts`; otherwise it is refused when it is
+  installed. The import needs `import.read`, which every importer has, and no other permission.
+- A call returns `-1` outside `vc_run` (from the start function or `vc_alloc`), `-2` for a buffer outside the module's
+  memory, `-3` for an `out_cap` over 16 MiB, and `-4` for a negative offset. Such a call reads nothing.
+- A file that can't be read any further, such as one that changed on disk since it was opened, ends the run, and no
+  document opens and nothing is placed.
+- A read costs an instruction for each 64 bytes it copies. The time budget and Cancel are checked with each MiB. The run
+  gets instructions for the size of the file as any import does, counting at most 128 MiB of it.
+- In the desktop app, `document.open {"path", "importer"}` and Open With leave the file on disk at any size.
+  Without a named importer, `document.open {"path"}` and File › Open also leave a file of at most 64 KiB on disk.
+  The first bytes already contain the whole file. Files over 64 KiB and up to 128 MiB are held in memory so the whole
+  file can be checked for a built-in format. Files over 128 MiB stay on disk when the first 64 KiB are enough to choose
+  the importer. The importer reads ranges the same way in either case.
+- In the desktop app, `file.place {"path", "importer"}` and File › Place with a named importer hold a file of up to
+  64 MiB in memory and leave a larger one on disk at any size. Without a named importer, a placed file of up to 128 MiB
+  is held in memory, and a larger one stays on disk by the rule for `document.open`.
+- A file given as data (`dataBase64`), or opened or placed in the web app, is held in memory, and the 128 MiB limit
+  applies to it. A script's `document.open` and `file.place` read no file over 128 MiB.
+- For a file over 128 MiB without a named importer, the first 64 KiB are checked for a built-in format. A file needs a
+  named importer if it starts as a ZIP archive, has a possible FreeHand extension or first byte (`0x1C`), starts
+  with `WL` and could be a legacy CDR drawing, or starts with escape sequences and printer job lines that take up all
+  of the 64 KiB and could come before an HP-GL plot.
+
 ### Command calls
 
 A filter whose manifest lists the `commands` permission and names commands in `commandAllowlist` runs those commands
@@ -1428,7 +1516,7 @@ or the document's contents.
   `"generator"` ([generators](#generators)), `"panel"` ([panels](#panels)) or `"tool"` ([tools](#tools)). Exporters,
   importers, generators, panels and tools came after the first ABI v1 hosts, which refuse the kind when the plug-in is
   installed. A panel or a tool can't be `heavy`, and lists `permissions`.
-- `toolGroup`, `icon` and `cursor` (tools only): where the tool goes and how it looks ([tools](#tools)).
+- `toolGroup`, `icon`, `iconSvg` and `cursor` (tools only): where the tool goes and how it looks ([tools](#tools)).
 - `budget` (filters and exporters only): `"light"` (the default) or `"heavy"`, for work that takes minutes ([heavy
   filters](#heavy-filters), [heavy exporters](#heavy-exporters)). Hosts from before it ignore the key, so there the
   filter gets a light run's budget. Hosts from before heavy exporters refuse `"heavy"` on an exporter at install.
@@ -1480,6 +1568,9 @@ or the document's contents.
   refused when the plug-in is installed. It asks for no permission beyond `import.read`: the importer is given the file
   and its parameters alone, and the host places what it returns. Hosts from before the key ignore it, so there the
   importer opens its files and places none.
+- `readsParts` lets an importer at `api` 10 [read its file in parts](#reading-a-file-in-parts-api-level-10) when set
+  to `true`. The default is `false`, which gives the importer the whole file. The host accepts `false` on any kind and
+  API level. It refuses `true` on another kind or below `api` 10 and refuses values that are not booleans.
 - `commands` (filters and live effects; not heavy filters): up to 32 commands of the plug-in's own
   ([Commands](#commands)), each `{"id": "grow", "label": "Grow", "params"?: {…}, "menu"?: {…}}`. An `id` is 1–32
   characters from `a-z 0-9 _` that starts with a letter, and appears once. A `label` is 1–64 printable characters;
@@ -1629,6 +1720,7 @@ may write a newer one. Images of 8 KiB or more are listed in `images` with their
 data, which follows the JSON in a saved file; smaller ones keep their base64 `data`.
 
 An **importer** gets the bytes of the file being opened, as they are (not JSON), at most 128 MiB of them.
+An importer that sets `readsParts` gets no bytes and [reads the file in parts](#reading-a-file-in-parts-api-level-10).
 
 ```json
 {"objects": [
@@ -1899,7 +1991,9 @@ with no file written, so an exporter that can estimate its own work declines wit
 before it starts instead. `fuel` is exact; how much work fits in `timeMs` depends on the computer. Hosts from before
 `fuel` and `timeMs` leave them out. An import's `_context` is `{"mode": "import", "extension": "plt", "name": "Poster",
 "fuel": 10000480000, "timeMs": 300000}`: the extension of the file being opened, its name without the extension, and
-the instructions and time the run may use, an import's budget plus 4,000 for each byte of the file, as for an export. A
+the instructions and time the run may use, an import's budget plus 4,000 for each byte of the file, as for an export. An
+importer that sets `readsParts` is also given `size`, the size of the file in bytes, and its instructions count at most
+128 MiB of the file. A
 place's `_context` is the same with `"mode": "place"`; the importer is given nothing of the document the file is placed
 in.
 
@@ -2290,7 +2384,7 @@ take more than the 4 MiB the panel may keep, or with a quoted cell that isn't cl
 45 degrees, the Up and Down arrow keys add and take away a ray during the drag, and dashed guides show the circles the
 rays reach. With Alt held, the drag turns the selection about the press instead. With no button held, a small square
 marks the center a press would take. It lists `doc.write`, `ui.tool`
-and `ui.hover` only. `crates/plugins/tests/fixtures/example-tool/build.sh` builds it, File ›
+and `ui.hover` only, and draws its own icon. `crates/plugins/tests/fixtures/example-tool/build.sh` builds it, File ›
 Open of the `.wasm` installs it, and the tool is then in the Rectangle tool's group. It is not a workspace member.
 
 ## JavaScript filters

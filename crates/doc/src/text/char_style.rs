@@ -75,6 +75,7 @@ pub struct CharStyle {
     pub h_scale: f64,
     #[serde(default = "hundred")]
     pub v_scale: f64,
+    /// Counterclockwise degrees. Horizontal type centers the cluster in its turned cell.
     #[serde(default)]
     pub rotation: f64,
     pub fill: Paint,
@@ -823,7 +824,7 @@ impl CharStyle {
         for paint in [&mut self.fill, &mut self.stroke] {
             match paint {
                 Paint::Gradient(g) => g.transform(a),
-                Paint::Pattern { xf, .. } => *xf = a * *xf,
+                Paint::Pattern { xf, .. } => *xf = crate::pattern::moved_placement(a, *xf),
                 Paint::None | Paint::Solid { .. } => {}
             }
         }

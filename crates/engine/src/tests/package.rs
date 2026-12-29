@@ -3,10 +3,23 @@
 
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::link_paths::reads_of;
 use crate::tests_links::{BLUE, Folder, RED, open, place, png, save, session, write};
 use crate::*;
 
 include!("support/package.rs");
+
+/// Package writes nothing when the native document cannot be saved.
+#[test]
+fn package_refuses_to_write_an_oversized_document() {
+    let dir = Folder::new("package-too-much-art");
+    let mut s = session();
+    save(&mut s, &dir.file("drawing.vectorcraft"));
+    let err = vectorcraft_format::with_save_node_budget(0, || s.execute("file.package", &json!({"folder": dir.file("out")}))).unwrap_err();
+    assert!(err.to_string().contains(&vectorcraft_format::FormatError::TooMuchArt.to_string()), "{err}");
+    assert!(!dir.0.join("out").exists());
+}
 
 #[test]
 fn package_copies_the_files_a_linked_eps_files_native_document_places_beside_it() {
@@ -22,7 +35,16 @@ fn package_copies_the_files_a_linked_eps_files_native_document_places_beside_it(
     let placed = run(&mut s, "file.place", json!({"path": src}));
     assert_eq!(placed["linked"], true, "{placed}");
     save(&mut s, &dir.file("poster.vectorcraft"));
-    let r = run(&mut s, "file.package", json!({"folder": dir.file("out")}));
+    // The EPS file takes a copy of the limit while its links are collected.
+    let limited = |s: &mut Session, max| {
+        cmd::package::COPIES_ALLOWED.set(Some(max));
+        let r = s.execute("file.package", &json!({"folder": dir.file("out")}));
+        cmd::package::COPIES_ALLOWED.set(None);
+        r
+    };
+    assert!(limited(&mut s, 1).unwrap_err().to_string().contains("package dependencies in smaller parts"));
+    assert!(!dir.0.join("out").exists());
+    let r = limited(&mut s, 2).unwrap();
     assert_eq!((r["links"].as_u64(), r["missingLinks"].clone(), r["warnings"].clone()), (Some(2), json!([]), json!([])), "{r}");
     let root = dir.0.join("out/poster Folder");
     assert_eq!(std::fs::read(root.join("Links/photo.png")).unwrap(), png(600, 300, RED));
@@ -42,6 +64,7 @@ fn package_copies_the_files_a_linked_eps_files_native_document_places_beside_it(
 
 /// With Copy Fonts off, Package reads no placed PDF page for its type: neither a page of a PDF it
 /// copies nor a page of one another document placed and it copied already.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn package_reads_no_placed_pdf_page_without_copy_fonts() {
     use cmd::package::PAGES_READ;
@@ -61,11 +84,14 @@ fn package_reads_no_placed_pdf_page_without_copy_fonts() {
     run(&mut s, "file.place", json!({"path": path, "page": 1}));
     run(&mut s, "file.place", json!({"path": part_path}));
     save(&mut s, &dir.file("poster.vectorcraft"));
-    for (copy_links, copy_fonts, fonts, reads, out) in [(true, false, 0, 0, "links"), (false, false, 0, 0, "neither"), (true, true, 1, 2, "both")] {
+    // The PDF itself is read once, for its copy, though two documents place it.
+    let cases = [(true, false, 0, 0, 1, "links"), (false, false, 0, 0, 0, "neither"), (true, true, 1, 2, 1, "both")];
+    for (copy_links, copy_fonts, fonts, pages, files, out) in cases {
         let before = PAGES_READ.with(std::cell::Cell::get);
-        let r = run(&mut s, "file.package", json!({"folder": dir.file(out), "copyLinks": copy_links, "copyFonts": copy_fonts}));
+        let params = json!({"folder": dir.file(out), "copyLinks": copy_links, "copyFonts": copy_fonts});
+        let (r, files_read) = reads_of("flyer.pdf", || run(&mut s, "file.package", params));
         let read = PAGES_READ.with(std::cell::Cell::get) - before;
-        assert_eq!((r["fonts"].as_u64(), read), (Some(fonts), reads), "{out}: {r}");
+        assert_eq!((r["fonts"].as_u64(), read, files_read), (Some(fonts), pages, files), "{out}: {r}");
     }
 }
 

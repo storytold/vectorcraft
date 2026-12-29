@@ -21,6 +21,11 @@ impl Piece {
     pub(crate) fn bytes(&self) -> &[u8] {
         self.stream.get(self.range.clone()).unwrap_or(&[])
     }
+
+    /// The bytes that this piece holds itself: none when it shares the stream it was read from.
+    pub(crate) fn copied(&self) -> usize {
+        if self.range == (0..self.stream.len()) { self.range.len() } else { 0 }
+    }
 }
 
 impl From<Vec<u8>> for Piece {
@@ -159,7 +164,7 @@ impl<'a> Cur<'a> {
             Some(stream) => Piece { stream: Rc::clone(stream), range: start..self.pos },
             None => {
                 let mut copy = Vec::new();
-                copy.try_reserve_exact(n).map_err(|_| Error::new("the FreeHand file is larger than can be read"))?;
+                copy.try_reserve_exact(n).map_err(|_| crate::no_memory())?;
                 copy.extend_from_slice(bytes);
                 copy.into()
             }
@@ -174,13 +179,14 @@ impl<'a> Cur<'a> {
         self.data.get(abs).copied().ok_or_else(|| self.fail())
     }
 
-    /// NUL-terminated bytes, the NUL consumed, capped so a missing NUL cannot run away.
+    /// NUL-terminated bytes, the NUL consumed, capped so a missing NUL cannot run away. The error of a
+    /// string past `cap` is not that of bytes that end too early: more of the file doesn't help.
     pub(crate) fn cstr(&mut self, cap: usize) -> Result<&'a [u8], Error> {
         let start = self.pos;
         let end = start.saturating_add(cap).min(self.data.len());
         let window = self.data.get(start..end).ok_or_else(|| self.fail())?;
         let Some(rel) = window.iter().position(|b| *b == 0) else {
-            return Err(self.fail());
+            return Err(if window.len() == cap { Error::new("the FreeHand file has a name longer than can be read") } else { self.fail() });
         };
         self.pos = start + rel + 1;
         self.data.get(start..start + rel).ok_or_else(|| self.fail())

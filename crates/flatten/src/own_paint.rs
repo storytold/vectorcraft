@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use vectorcraft_doc::live::{self, MAX_GENERATED, is_live};
+use vectorcraft_doc::live::{self, is_live};
 use vectorcraft_doc::pattern::{RepeatKind, RepeatSpec};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::{EngineError, Result};
@@ -58,13 +58,19 @@ impl PaintScope {
 
     /// The scope of child `index` of `n`, which has this scope.
     pub fn child(self, n: &Node, index: usize) -> Self {
-        self.through(n, index, true)
+        self.member(n, n.clipping_path_index() == Some(index))
     }
 
-    /// [`Self::child`]. Without `own`, the own fills and strokes of `n` count as none.
-    fn through(self, n: &Node, index: usize, own: bool) -> Self {
+    /// The scope of a member of `n`, which has this scope: of its clipping path (`is_clip`), or of
+    /// another one. For a loop over the members, which looks for the clipping path once.
+    pub fn member(self, n: &Node, is_clip: bool) -> Self {
+        self.through(n, is_clip, true)
+    }
+
+    /// [`Self::member`]. Without `own`, the own fills and strokes of `n` count as none.
+    fn through(self, n: &Node, is_clip: bool, own: bool) -> Self {
         // What a clip group or a clipped Repeater holds adds only the clipping region to the shapes.
-        let inside = !(n.clips() && index > 0) && !clips_copies(n);
+        let inside = !(n.clips() && !is_clip) && !clips_copies(n);
         let compound = n.is_compound_shape();
         // A compound shape draws its area and no fill or stroke of the groups in it.
         let paints = own && !self.clipping && paints_members(n) && self.painted == self.shaped;
@@ -72,7 +78,7 @@ impl PaintScope {
             painted: inside && !compound && (paints || (n.visible && self.painted)),
             shaped: inside && (paints || (own && compound) || (n.visible && self.shaped)),
             reshaped: self.reshaped || reshapes(n),
-            clipping: if n.clips() { index == 0 } else { self.clipping },
+            clipping: if n.clips() { is_clip } else { self.clipping },
             solid: self.solid || three_d(n),
         }
     }
@@ -128,7 +134,9 @@ fn finds(n: &Node, scope: PaintScope, own: bool, replaced: &Replaced<'_>) -> boo
     if !own && !scope.shaped {
         return false;
     }
-    reached(n, scope, replaced) || n.children().into_iter().flatten().enumerate().any(|(i, c)| finds(c, scope.through(n, i, own), own, replaced))
+    let clip_at = n.clipping_path_index();
+    let mut members = n.children().into_iter().flatten().enumerate();
+    reached(n, scope, replaced) || members.any(|(i, c)| finds(c, scope.through(n, clip_at == Some(i), own), own, replaced))
 }
 
 /// Do the own fills and strokes of `n`, or its area as a compound shape, reach an object ([`reached`])?
@@ -138,7 +146,8 @@ fn reaches(n: &Node, clipping: bool, replaced: &Replaced<'_>) -> bool {
         return false;
     }
     let bare = PaintScope { clipping, ..PaintScope::default() };
-    n.children().into_iter().flatten().enumerate().any(|(i, c)| finds(c, bare.child(n, i), false, replaced))
+    let clip_at = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| finds(c, bare.member(n, clip_at == Some(i)), false, replaced))
 }
 
 /// `n` with its own fills and strokes as art among its members, and a compound shape as its area.
@@ -170,9 +179,10 @@ fn paint_reaching(d: &Document, n: &mut Node, scope: PaintScope, replaced: &Repl
     if matches!(n.kind, NodeKind::Blend { .. }) {
         return changed;
     }
-    let (first, rest) = (scope.child(n, 0), scope.child(n, 1));
+    let clip_at = n.clipping_path_index();
+    let (clip, rest) = (scope.member(n, true), scope.member(n, false));
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-        let scope = if i == 0 { first } else { rest };
+        let scope = if clip_at == Some(i) { clip } else { rest };
         if finds(c, scope, true, replaced) {
             changed |= paint_reaching(d, Arc::make_mut(c), scope, replaced);
         }
@@ -189,7 +199,8 @@ fn reader(n: &Node, scope: PaintScope) -> bool {
 
 /// Whether an object in `n`, itself included, is a [`reader`]. `scope` is the scope of `n`.
 fn holds_reader(n: &Node, scope: PaintScope) -> bool {
-    reader(n, scope) || n.children().into_iter().flatten().enumerate().any(|(i, c)| holds_reader(c, scope.child(n, i)))
+    let clip_at = n.clipping_path_index();
+    reader(n, scope) || n.children().into_iter().flatten().enumerate().any(|(i, c)| holds_reader(c, scope.member(n, clip_at == Some(i))))
 }
 
 /// Is `n` a blend, a Repeat, an Intertwine group or a placed document, which Expand turns into a group?
@@ -208,8 +219,9 @@ fn add_kept(n: &Node, scope: PaintScope, replaced: &Replaced<'_>, kept: &mut Has
             }
         });
     }
+    let clip_at = n.clipping_path_index();
     for (i, c) in n.children().into_iter().flatten().enumerate() {
-        add_kept(c, scope.child(n, i), replaced, kept);
+        add_kept(c, scope.member(n, clip_at == Some(i)), replaced, kept);
     }
 }
 
@@ -240,8 +252,9 @@ pub fn collect_reaching_paint<'n>(n: &'n Node, scope: PaintScope, replaced: &Rep
     if !(n.visible && scope.shaped) && !scope.reshaped && !reshapes(n) && reaches(n, scope.clipping, replaced) {
         out.extend(n.appearance.items.iter().filter(|i| effects::paints(i)));
     }
+    let clip_at = n.clipping_path_index();
     for (i, c) in n.children().into_iter().flatten().enumerate() {
-        collect_reaching_paint(c, scope.child(n, i), replaced, out);
+        collect_reaching_paint(c, scope.member(n, clip_at == Some(i)), replaced, out);
     }
 }
 
@@ -309,7 +322,7 @@ pub fn before_steps(d: &mut Document, n: &mut Node, scope: PaintScope) -> HashSe
     fix_ids(d, n);
     // The paint becomes art in the room that the steps leave, which the caller takes from its budget
     // with the art.
-    let room = live::generation_left().unwrap_or(MAX_GENERATED).saturating_sub(n.count_with_masks());
+    let room = live::generation_left().unwrap_or_else(live::max_generated).saturating_sub(n.count_with_masks());
     with_paint_budget(room, || before_replacing(d, n, scope, &none))
 }
 

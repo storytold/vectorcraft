@@ -252,28 +252,30 @@ fn app_bar_in(chrome: craft::host::target::WindowChrome) -> Shown {
     bar
 }
 
-/// The ArtCraft mark shows in every window frame, directly left of Home and right of the app icon where the bar draws
-/// one, and stays inside the bar at UI scales 1 and 2.
+/// The app icon, the ArtCraft mark and Home start the bar in that order in every window frame, on one line, and stay
+/// inside the bar at UI scales 1 and 2 and in a narrow window.
 #[test]
-fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
+fn the_app_icon_and_the_artcraft_mark_sit_left_of_home_in_every_window_frame() {
     use craft::host::target::WindowChrome;
-    for (chrome, has_icon) in [(WindowChrome::Integrated, true), (WindowChrome::Native, false)] {
+    for chrome in [WindowChrome::Integrated, WindowChrome::Native, WindowChrome::Inset] {
         let mut bar = app_bar_in(chrome);
-        for scale in [1.0_f32, 2.0] {
+        for (scale, width) in [(1.0_f32, 1600.0_f32), (2.0, 1600.0), (2.0, 800.0)] {
+            let case = format!("{chrome:?} at scale {scale}, {width} wide");
             bar.app().session.prefs.ui_scaling = f64::from(scale);
             bar.fixture.ctx().set_zoom_factor(scale);
-            bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
+            bar.fixture.window(egui::vec2(width, 1000.0) / scale);
             bar.settle();
-            let rect = |name: &str| bar.app_bar_control(name).map(|control| control.rect);
-            let mark = rect("About VectorCraft").unwrap_or_else(|| panic!("the mark shows in {:?}", bar.names()));
-            let home = rect("Home").expect("Home shows");
+            let rect = |name: &str| bar.app_bar_control(name).unwrap_or_else(|| panic!("{case}: {name} is missing from {:?}", bar.names())).rect;
+            let (icon, mark, home) = (rect("VectorCraft"), rect("About VectorCraft"), rect("Home"));
             let window = bar.fixture.ctx().content_rect();
             let title = craft::ui::runtime::env::Env::of_root(bar.fixture.ctx()).tokens.size.bar.title;
-            assert!(mark.top() >= window.top() && mark.bottom() <= window.top() + title, "{mark:?} is outside the {title} pt bar");
-            assert!(mark.right() <= home.left(), "the mark {mark:?} is left of Home {home:?}");
-            let icon = rect("VectorCraft");
-            assert_eq!(icon.is_some(), has_icon, "the app icon in {chrome:?}");
-            assert!(icon.is_none_or(|icon| icon.right() <= mark.left()), "the app icon {icon:?} is left of the mark {mark:?}");
+            let strip = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), title));
+            for (name, rect) in [("the app icon", icon), ("the mark", mark), ("Home", home)] {
+                assert!(strip.contains_rect(rect), "{case}: {name} at {rect:?} is outside the {title} pt bar");
+                assert!((rect.center().y - mark.center().y).abs() <= 1.0, "{case}: {name} at {rect:?} is not level with the mark {mark:?}");
+            }
+            assert!(icon.right() <= mark.left(), "{case}: the app icon {icon:?} is not left of the mark {mark:?}");
+            assert!(mark.right() <= home.left(), "{case}: the mark {mark:?} is not left of Home {home:?}");
         }
     }
 }
@@ -466,7 +468,7 @@ fn status_messages_keep_their_origin_when_the_pointer_enters_and_leaves() {
     }
 }
 
-/// `view.statusBarShow` takes only the five readouts, leaving the choice as it was otherwise, and the
+/// `view.statusBarShow` takes only the readouts of the Show menu, leaving the choice as it was otherwise, and the
 /// choice is saved with the UI state, which reads a value it does not know as Current Tool.
 #[test]
 fn the_status_bar_show_choice_is_checked_and_saved() {
@@ -475,7 +477,8 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     assert_eq!(app.run("view.statusBarShow", json!({"show": "dateTime"})).unwrap(), json!("dateTime"));
     for bad in [json!({}), json!({"show": "zoom"}), json!({"show": 2}), json!({"show": null}), json!({"show": "DateTime"})] {
         let err = app.run("view.statusBarShow", bad.clone()).unwrap_err();
-        assert!(err.contains("`show` must be one of artboardName, currentTool, dateTime, undos, colorProfile"), "{bad}: {err}");
+        let choices = "artboardName, currentTool, dateTime, undos, colorProfile, selectedObjects, selectionPathMetrics";
+        assert!(err.contains(&format!("`show` must be one of {choices}")), "{bad}: {err}");
         assert_eq!(app.ui.status_bar_show, super::StatusBarShow::DateTime, "{bad} leaves the choice");
     }
     let saved = serde_json::to_value(&app.ui).unwrap();
@@ -484,6 +487,8 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     assert_eq!(read.status_bar_show, super::StatusBarShow::DateTime);
     for (stored, shown) in [
         (json!("colorProfile"), super::StatusBarShow::ColorProfile),
+        (json!("selectedObjects"), super::StatusBarShow::SelectedObjects),
+        (json!("selectionPathMetrics"), super::StatusBarShow::SelectionPathMetrics),
         (json!("zoom"), super::StatusBarShow::CurrentTool),
         (json!(7), super::StatusBarShow::CurrentTool),
     ] {
@@ -1943,6 +1948,21 @@ fn the_zoom_hint_follows_animated_zoom() {
     bar.app().run("prefs.set", json!({"key": "animatedZoom", "value": false})).unwrap();
     let off = hint(&mut bar);
     assert!(off.contains(" to zoom into an area") && !off.contains("Hold"), "{off}");
+}
+
+/// The Reflect tool's hint says that a drag draws the line while Selection & Anchor Display › Draw the
+/// Reflect Axis with One Drag is on.
+#[test]
+fn the_reflect_hint_follows_the_one_drag_axis() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.select_tool("reflect");
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 300.0), super::hint_bar);
+    let hint = |bar: &mut Shown| bar.settle().texts().into_iter().map(|t| t.text).collect::<String>();
+    let off = hint(&mut bar);
+    assert!(off.contains(" to transform") && !off.contains(" along the line"), "{off}");
+    bar.app().run("prefs.set", json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    let on = hint(&mut bar);
+    assert!(on.contains(" along the line to reflect across") && !on.contains(" to transform"), "{on}");
 }
 
 /// With no document the window's title names the app.
@@ -4236,6 +4256,54 @@ fn the_control_bar_align_to_menu_chooses_what_align_aligns_to() {
     assert_eq!(menu(&mut bar).1.as_deref(), Some("Align to Selection"));
 }
 
+/// Below the choices, the Control bar's Align To menu has the Align panel's rows that change how Align measures objects.
+/// Each is checked while its preference is on, and a pick turns it on or off. With the Artboard tool chosen the menu
+/// has the choices alone.
+#[test]
+fn the_control_bar_align_to_menu_sets_how_align_measures() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 50, "y": 40, "width": 30, "height": 20})).unwrap();
+    let mut bar = control_shown(app);
+    let open = |bar: &mut Shown| {
+        let opener = bar.settle().named("Align To:");
+        bar.click_on(&opener).settle();
+    };
+    let on = |bar: &Shown| {
+        let app = bar.app();
+        let prefs = &app.session.prefs;
+        [prefs.use_preview_bounds, prefs.align_optical_centers, prefs.align_glyph_bounds_point, prefs.align_glyph_bounds_area]
+    };
+    open(&mut bar);
+    let (last_choice, first_row) = (bar.named("Align to Artboard").rect, bar.named("Use Preview Bounds").rect);
+    assert!(last_choice.bottom() < first_row.top(), "the choices come first");
+    bar.key(egui::Key::Escape);
+    let rows = [("Use Preview Bounds", false), ("Align by Optical Center", false), ("Point Text", true), ("Area Text", true)];
+    for (i, (name, submenu)) in rows.into_iter().enumerate() {
+        for was_on in [false, true] {
+            open(&mut bar);
+            if submenu {
+                bar.click("Align to Glyph Bounds").settle();
+            }
+            let row = bar.named(name);
+            assert_eq!(bar.tree().toggled_of(row.node), Some(Mixed::Same(was_on)), "{name} checked");
+            bar.click_on(&row).settle();
+            let mut expected = [false; 4];
+            expected[i] = !was_on;
+            assert_eq!(on(&bar), expected, "{name} changes its preference alone");
+            assert!(bar.find("Align to Artboard").is_none(), "the menu closes");
+        }
+    }
+    // The Artboard tool's buttons align artboards, which none of the rows changes.
+    bar.app().select_tool("artboard");
+    open(&mut bar);
+    assert!(bar.find("Align to Artboard").is_some(), "the menu is open");
+    for name in ["Use Preview Bounds", "Align by Optical Center", "Align to Glyph Bounds"] {
+        assert!(bar.find(name).is_none(), "{name} is left out");
+    }
+}
+
 /// What the latest frame paints in the Control bar's Style field.
 struct StyleFace {
     /// The field's rect.
@@ -5016,7 +5084,11 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
     let fonts = |faces: &[EmbeddedFace]| {
         let semibold = Family::named(SEMIBOLD).weight(600);
-        UiFonts::new(&I18nScripts).craft_faces(&vectorcraft_text::INTERFACE_FACES).craft_faces(faces).family(semibold)
+        UiFonts::new(&I18nScripts)
+            .craft_faces(&vectorcraft_text::INTERFACE_FACES)
+            .packed_faces(vectorcraft_text::craft_fonts::packed_interface_faces())
+            .craft_faces(faces)
+            .family(semibold)
     };
     fonts(&[TAB]).install(bar.fixture.ctx());
     let read = |bar: &mut Shown| -> Vec<f32> {

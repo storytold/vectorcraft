@@ -2,7 +2,8 @@
 //! drawn with the glyph of the composed letter (`é`) in a font that has one, so the font needs no
 //! glyph for the mark.
 
-use unicode_normalization::char::{canonical_combining_class, compose, decompose_canonical, is_combining_mark};
+use icu_normalizer::properties::{CanonicalDecomposition, Decomposed};
+use unicode_normalization::char::{canonical_combining_class, compose, is_combining_mark};
 
 use crate::FontFace;
 
@@ -29,43 +30,49 @@ pub(crate) fn composed(cluster: &str, has: impl Fn(char) -> bool) -> Option<Vec<
 /// The most marks after one letter that the shaper puts in canonical order.
 const MAX_ORDERED_MARKS: usize = 32;
 
-/// Appends the parts of a canonical decomposition the font can draw. Tries to split the first
-/// part further before using its own glyph. Leaves the output alone if the split fails.
+/// Appends the parts of `c`'s canonical decomposition that the font can draw, and splits the first
+/// part further where the font has those parts too. Returns false and appends nothing when the font
+/// cannot draw `c` in parts, and for the Indic letters that the shaper's Indic rules keep whole. A
+/// font whose layout tables name only the default or the Latin script, or a script tag that ends in 3
+/// such as `dev3`, is shaped without those rules; such a letter then falls back although its parts
+/// could be drawn.
 fn decompose_in_font(c: char, has: &impl Fn(char) -> bool, parts: &mut Vec<char>) -> bool {
-    let start = parts.len();
-    decompose_canonical(c, |part| parts.push(part));
-    let split = parts.get(start..).and_then(|parts| {
-        let (&last, prefix) = parts.split_last()?;
-        match prefix {
-            [] if last != c => Some((last, None)),
-            [first, rest @ ..] if has(last) => Some((rest.iter().try_fold(*first, |a, &b| compose(a, b))?, Some(last))),
-            _ => None,
-        }
-    });
-    parts.truncate(start);
-    let Some((a, b)) = split else { return false };
-    if !(b.is_some() && decompose_in_font(a, has, parts)) {
-        if !has(a) {
+    if matches!(c, '\u{0931}' | '\u{09DC}' | '\u{09DD}' | '\u{0B94}') {
+        return false;
+    }
+    let (first, last) = match CanonicalDecomposition::new().decompose(c) {
+        Decomposed::Default => return false,
+        Decomposed::Singleton(first) => (first, None),
+        Decomposed::Expansion(first, last) => (first, Some(last)),
+    };
+    if last.is_some_and(|last| !has(last)) {
+        return false;
+    }
+    if !decompose_in_font(first, has, parts) {
+        if !has(first) {
             return false;
         }
-        parts.push(a);
+        parts.push(first);
     }
-    parts.extend(b);
+    parts.extend(last);
     true
 }
 
 /// [`composed`], which records the parts of decomposed characters and each composed letter in `steps`.
 fn composed_in_steps(cluster: &str, has: impl Fn(char) -> bool, steps: &mut Vec<char>) -> Option<Vec<char>> {
     cluster.chars().nth(1)?;
-    let has_selector =
-        cluster.chars().any(|c| matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{180B}'..='\u{180D}' | '\u{180F}'));
+    let characters: Vec<char> = cluster.chars().collect();
     let mut parts: Vec<char> = vec![];
-    for c in cluster.chars() {
-        let start = parts.len();
-        if has_selector || !decompose_in_font(c, &has, &mut parts) {
-            parts.push(c);
-        } else if let Some(added) = parts.get(start..) {
-            steps.extend_from_slice(added);
+    // A letter and its marks. The shaper takes none of them apart when a variation selector is among them.
+    for letter in characters.chunk_by(|_, &next| is_combining_mark(next)) {
+        let has_selector = letter.iter().any(|c| matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'));
+        for &c in letter {
+            let start = parts.len();
+            if has_selector || !decompose_in_font(c, &has, &mut parts) {
+                parts.push(c);
+            } else if let Some(added) = parts.get(start..) {
+                steps.extend_from_slice(added);
+            }
         }
     }
     for marks in parts.split_mut(|&c| canonical_combining_class(c) == 0) {
@@ -109,8 +116,8 @@ pub(crate) fn undrawn(cluster: &str, whole: bool, has: impl Fn(char) -> bool) ->
 
 impl FontFace {
     /// The characters of `cluster`, a grapheme cluster in the numeral system and case it is drawn in
-    /// ([`crate::cased_text`]), that the face has no glyph for: none when it has the letters composed
-    /// with their marks and the cluster is `whole`, in one style.
+    /// ([`crate::cased_text`]), that the face has no glyph for: none when the cluster is `whole`, in
+    /// one style, and the face draws its letters composed with their marks or taken apart.
     pub fn undrawn_in_cluster(&self, cluster: &str, whole: bool) -> Vec<char> {
         let map = self.character_map();
         undrawn(cluster, whole, |c| map.as_ref().is_some_and(|m| m.map(c).is_some()))
@@ -154,6 +161,8 @@ mod tests {
             ("eê\u{302}ế", "ê\u{301}", Some("ế")),
             ("ỚƠỢ\u{301}", "Ớ\u{323}", Some("Ợ\u{301}")),
             ("eêẹệ\u{302}", "ê\u{323}\u{FE0F}", None),
+            // The selector follows a joiner, so it leaves the letter before the joiner alone.
+            ("eêẹ\u{302}", "ê\u{323}\u{200D}\u{FE0F}", Some("ẹ\u{302}\u{200D}\u{FE0F}")),
             // A mark of the same class before it keeps the second mark from the letter.
             ("eē\u{301}", "e\u{301}\u{304}", None),
             // A joiner keeps the letter and the mark apart.
@@ -178,6 +187,69 @@ mod tests {
         let drawn = composed_in_steps("ê\u{323}", |c| "eêẹệ\u{302}".contains(c), &mut steps);
         assert_eq!(drawn, Some(vec!['ệ']));
         assert_eq!(steps, ['e', '\u{302}', 'ẹ', 'ệ']);
+        // The angstrom sign is drawn as Å in a font without the ring.
+        steps.clear();
+        assert_eq!(composed_in_steps("\u{212B}\u{301}", |c| "\u{C5}\u{1FA}".contains(c), &mut steps), Some(vec!['\u{1FA}']));
+        assert_eq!(steps, ['\u{C5}', '\u{1FA}']);
+    }
+
+    /// A font that has only the characters `characters`, and no layout tables.
+    fn font(characters: &str) -> Vec<u8> {
+        use write_fonts::tables::cmap::Cmap;
+        use write_fonts::types::{GlyphId, Tag};
+        let cmap = Cmap::from_mappings(characters.chars().zip((1..).map(GlyphId::new))).unwrap();
+        let count = characters.chars().count() as u16;
+        let mut head = vec![0; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let mut hhea = vec![0; 36];
+        // One advance width, for all glyphs.
+        hhea[35] = 1;
+        let mut hmtx = vec![0, 100, 0, 0];
+        hmtx.resize(4 + 2 * usize::from(count), 0);
+        let maxp = [&[0, 0, 0x50, 0][..], &(count + 1).to_be_bytes()].concat();
+        let mut builder = write_fonts::FontBuilder::new();
+        builder.add_table(&cmap).unwrap();
+        for (tag, bytes) in [(b"head", head), (b"hhea", hhea), (b"hmtx", hmtx), (b"maxp", maxp)] {
+            builder.add_raw(Tag::new(tag), bytes);
+        }
+        builder.build()
+    }
+
+    /// Does the shaper draw `cluster` in a font with the characters `characters` without a missing glyph?
+    fn shapes(characters: &str, cluster: &str) -> bool {
+        let bytes = font(characters);
+        let font = harfrust::FontRef::from_index(&bytes, 0).unwrap();
+        let data = harfrust::ShaperData::new(&font);
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(cluster);
+        buffer.guess_segment_properties();
+        let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
+        assert!(!shaped.glyph_infos().is_empty());
+        shaped.glyph_infos().iter().all(|glyph| glyph.glyph_id != 0)
+    }
+
+    #[test]
+    fn a_font_draws_the_clusters_that_the_shaper_draws_in_it() {
+        for (characters, cluster, drawable) in [
+            ("eé", "e\u{301}", true),
+            ("e", "e\u{301}", false),
+            ("\u{C5}\u{1FA}", "\u{212B}\u{301}", true),
+            // The shaper never gets to Ǻ without Å.
+            ("\u{1FA}\u{301}", "\u{212B}\u{301}", false),
+            // A variation selector keeps the letter whole.
+            ("eẹệ\u{302}", "ê\u{323}\u{FE0F}", false),
+            ("eẹệ\u{302}", "ê\u{323}\u{E0100}", false),
+            // A Mongolian selector, unlike the others, lets the shaper take the letter apart.
+            ("eẹệ\u{302}\u{180B}", "ê\u{323}\u{180B}", true),
+            // These Indic letters stay whole.
+            ("\u{930}\u{93C}\u{93F}", "\u{931}\u{93F}", false),
+            ("\u{9A1}\u{9BC}\u{9BF}", "\u{9DC}\u{9BF}", false),
+            ("\u{9A2}\u{9BC}\u{9BF}", "\u{9DD}\u{9BF}", false),
+            ("\u{B92}\u{BD7}\u{B82}", "\u{B94}\u{B82}", false),
+        ] {
+            assert_eq!(shapes(characters, cluster), drawable, "the shaper, {cluster:?} in a font with {characters:?}");
+            assert_eq!(drawn(characters, cluster).is_some(), drawable, "{cluster:?} in a font with {characters:?}");
+        }
     }
 
     /// The shaper leaves a longer run of marks in the order it was typed.

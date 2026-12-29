@@ -64,6 +64,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "transformAgainFollowsHistory",
                     "doubleClickToIsolate",
                     "showClippedArtInIsolation",
+                    "isolateActiveLayerWhenNothingSelected",
                     "ungroupKeepsClippingMasks",
                     "openEyedropperOptions",
                     "openPathfinderOptions",
@@ -145,7 +146,9 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "reshapeKeepsHandleAngles",
                     "reshapeBendsNearPointer",
                     "cmdDragScalesHandles",
+                    "arrowKeysMoveHandles",
                     "altDragKeepsCopy",
+                    "reflectDragDrawsAxis",
                     "selectSameTintPercent",
                 ],
             ),
@@ -281,6 +284,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
             section(
                 "Panels and Tools",
                 &[
+                    "panelDividers",
                     "autoCollapseIconPanels",
                     "toolGroupLabels",
                     "toolStripsInRow",
@@ -293,7 +297,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "hidePropertiesSnapOptions",
                 ],
             ),
-            section("Menus", &["menuToggleCheckmarks"]),
+            section("Menus", &["menuToggleCheckmarks", "windowPanelsInOneList"]),
             section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "compactTabs", "regularWidthTabTitles"]),
             section("Window", &["systemTitleBar", "appTitleBar", "linuxDisplayServer"]),
             section("UI Scaling", &["uiScaling", "scaleCursorWithUi"]),
@@ -345,6 +349,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
 /// Other words people search for a setting by, in English.
 const SYNONYMS: &[(&str, &str)] = &[
     ("doubleClickToIsolate", "double click"),
+    ("isolateActiveLayerWhenNothingSelected", "isolation isolate active layer selection"),
     ("linuxDisplayServer", "Wayland X11 XWayland"),
     ("explorerAppIcon", "thumbnail preview Windows"),
     ("historyStates", "undo redo memory"),
@@ -367,6 +372,7 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("saveToFileInterval", "autosave"),
     ("uiBrightness", "theme dark light"),
     ("uiColorScheme", "theme"),
+    ("panelDividers", "separator line section"),
     ("renderThreads", "CPU cores"),
     (super::controls::AUTO_THREADS_KEY, "CPU cores"),
     ("interfaceLanguage", "locale"),

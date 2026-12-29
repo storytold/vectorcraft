@@ -1412,7 +1412,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the document has no symbols to save"));
     }
     let mut out = json!({ "count": lib.len() });
-    let bytes = vectorcraft_format::save_file(&lib.doc);
+    let bytes = vectorcraft_format::save_with(&lib.doc, &vectorcraft_format::SaveOptions::for_doc(&lib.doc)).map_err(|e| bad(C, e.to_string()))?;
     s.symbol_libraries.write(p, &lib.name, SYMBOLS_EXT, FileData::Binary(bytes), &mut out, C)?;
     Ok(out)
 }
@@ -1420,8 +1420,8 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.loadLibrary";
     let mut warnings = vec![];
-    let (info, lib) = s.symbol_libraries.load(p, C, |bytes, file| {
-        let mut loaded = super::fileio::load_library_document(file, bytes, p).map_err(|e| bad(C, e.to_string()))?;
+    let (info, lib) = s.symbol_libraries.load(p, C, |held, file| {
+        let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }

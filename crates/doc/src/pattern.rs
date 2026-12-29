@@ -1401,6 +1401,15 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
     }
 }
 
+/// The pattern placement `xf` moved by `m`: `m * xf`. A placement that flattens its tile to a line or
+/// a point paints nothing, and still does once moved: where rounding would make a thin sliver of it,
+/// which paints, it becomes a point at its origin.
+pub fn moved_placement(m: Affine, xf: Affine) -> Affine {
+    let moved = m * xf;
+    let sliver = xf.is_finite() && xf.determinant() == 0.0 && moved.is_finite() && moved.determinant() != 0.0;
+    if sliver { Affine::scale(0.0).then_translate(moved.translation()) } else { moved }
+}
+
 /// Apply `m`, a transform of the space `n` is stored in, to the pattern placement of every pattern
 /// paint of the characters of type `n`, which stay where they are. A placement is in the type's own
 /// space, so it takes `m` through the type's transform; type flattened to a line or a point has no
@@ -1419,7 +1428,7 @@ pub fn transform_character_patterns(n: &mut Node, m: Affine) {
         let sources = [style.fill_plate_source.as_deref_mut(), style.stroke_plate_source.as_deref_mut()].into_iter().flatten();
         for p in [&mut style.fill, &mut style.stroke].into_iter().chain(sources) {
             if let Paint::Pattern { xf, .. } = p {
-                *xf = in_type * *xf;
+                *xf = moved_placement(in_type, *xf);
             }
         }
     }
@@ -1430,7 +1439,7 @@ pub fn transform_character_patterns(n: &mut Node, m: Affine) {
 pub fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
     let transform = |p: &mut Paint| {
         if let Paint::Pattern { xf, .. } = p {
-            *xf = m * *xf;
+            *xf = moved_placement(m, *xf);
         }
     };
     for it in items {
@@ -2708,6 +2717,12 @@ fn resets_envelope_frame(content: &[Arc<Node>], transform: Affine) -> bool {
 /// `interrupted` when a nested layout or the shared measurement allowance stopped early; the
 /// bounds returned at the document's own axes are then the nested layouts' estimates.
 fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>, interrupted: &Cell<bool>) -> Option<Rect> {
+    // A placed Grid can replace a symbol instance by a group while keeping its layout square.
+    if blank_type.is_none()
+        && let Some(b) = n.extras().layout_box
+    {
+        return Some(m.transform_rect_bbox(b));
+    }
     match &n.kind {
         // The Warp measures moving art into its axes before evaluating live layouts. In
         // particular a Grid Repeat still lays out along those axes after its source is rotated.
@@ -2801,9 +2816,6 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
         _ => {
             if let Some(blank) = blank_type {
                 return crate::live::envelope_content_geometry(n, m, blank);
-            }
-            if let Some(b) = n.extras().layout_box {
-                return Some(m.transform_rect_bbox(b));
             }
             if m == Affine::IDENTITY {
                 return n.geometric_bounds();
@@ -4829,6 +4841,23 @@ mod tests {
         }
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "First"));
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "Second"));
+    }
+
+    /// A placement that flattens its tile to a line stays flat when it is moved, and one that is not
+    /// flat takes the move as it is, however thin it is.
+    #[test]
+    fn a_moved_flat_placement_stays_flat() {
+        let line = Affine::new([1.0, 3.0, 3.0, 9.0, 5.0, 6.0]);
+        let tenth = Affine::scale(0.1);
+        // GUARDS: the products round apart, and the line became a sliver that paints.
+        assert_ne!((tenth * line).determinant(), 0.0);
+        let moved = moved_placement(tenth, line);
+        assert_eq!(moved.determinant(), 0.0);
+        assert_eq!(moved.translation(), (tenth * line).translation());
+        let thin = Affine::new([1.0, 1.0, 1.0, 1.0 + f64::EPSILON, 5.0, 6.0]);
+        assert_eq!(moved_placement(tenth, thin), tenth * thin);
+        let infinite = Affine::scale(f64::INFINITY);
+        assert!(!moved_placement(infinite, line).is_finite());
     }
 
     /// The tiles on characters take a transform of the document through the type's own transform;
@@ -7983,6 +8012,26 @@ mod tests {
             shape.appearance = look(own).into();
             let found = PatternDef::new("p", vec![Arc::new(shape.clone())]).stand_in_paint(false, &|_| false).unwrap();
             assert_eq!(&found.paint, want);
+        }
+    }
+
+    /// A clip group is searched inside its clipping path wherever that lies: art outside the clipping
+    /// path gives no color, and the clipping path is not taken for art.
+    #[test]
+    fn the_stand_in_paint_of_a_clip_group_is_inside_its_clipping_path_wherever_it_lies() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let filled = |id: u64, at: f64, fill: &Paint| {
+            let r = Rect::new(at, at, at + 10.0, at + 10.0);
+            Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(fill.clone(), Paint::None, 0.0))
+        };
+        let (outside, inside) = (filled(1, 50.0, &red), filled(2, 0.0, &blue));
+        let mut mask = filled(3, 0.0, &Paint::None);
+        mask.set_clipping_path(true);
+        for order in [[&mask, &outside, &inside], [&outside, &mask, &inside], [&outside, &inside, &mask]] {
+            let children = order.map(|n| Arc::new(n.clone())).to_vec();
+            let group = Node::new(NodeId(4), NodeKind::Group { children, clip: true });
+            let found = PatternDef::new("p", vec![Arc::new(group)]).stand_in_paint(false, &|_| false).unwrap();
+            assert_eq!(found.paint, blue, "{:?}", order.map(|n| n.id));
         }
     }
 

@@ -84,6 +84,8 @@ mod tests_nesting;
 #[cfg(test)]
 mod tests_page_fonts;
 #[cfg(test)]
+mod tests_parts;
+#[cfg(test)]
 mod tests_reads;
 #[cfg(test)]
 mod tests_strings;
@@ -92,6 +94,7 @@ mod tests_type1;
 #[cfg(test)]
 mod tests_type42;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -99,10 +102,13 @@ use craft_geom::{Affine, Rect};
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::clipnest::Drawn;
+use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeId};
 
+use crate::file::{EpsFile, Marks, Parts, ReadError};
 use graphics::{GState, Out};
 use interp::{Fault, Interp};
+use lex::Lexer;
 use obj::PsError;
 
 #[cfg(any(test, feature = "work-count"))]
@@ -129,34 +135,40 @@ pub(crate) use ai::principal_axes;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::with_type_paint_limit;
 pub use ai::{
-    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EnvelopeGridPoint, IMAGE_RASTER_EFFECTS, MAX_ASSET_ARTS,
-    MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_BRUSHED_ART, MAX_BRUSHED_TYPE,
-    MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_FLOWED_TEXT, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS, MAX_LISTED, MAX_LISTED_NAME,
-    MAX_MESH_LINK_BYTES, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATH_WARPS, MAX_PATTERNS, MAX_SYMBOLS,
-    MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, STOP_MIDPOINTS, TYPE_PAINTS_LEFT_OUT, WarpedTypeSave, affine_corners, art_strokes, blend_reads,
-    brush_plugin_name, brushes_kept, designs_read_within, draws_as_look, envelope_outline, envelope_upright, flow_left, gradient_size, holds_blend,
-    holds_type, image_draws_as, laid_cost, last_copy_shows, mesh_links_swatch, mesh_reads, nested_cost, parse_art_style, parsed_moves_with,
-    parsed_type_color, parsed_type_gradient, parsed_type_pattern, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted,
-    puckers_outline, read_brush_object, read_panel_style, read_parsed_style, read_style_list, replaceable, reshapes_whole, same_steps_scaled,
-    short_swatch_name, shows_nothing, symbol_art_member, texts_in, transform_copies, turn_brush_art_over, type_as_read, type_paint_limit,
-    warp_number, warps, wrapped_around,
+    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EVEN_ALONG_CURVES_KEY, EnvelopeGridPoint,
+    IMAGE_RASTER_EFFECTS, KEEP_STROKE_WEIGHT_KEY, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS,
+    MAX_BRUSHED_ART, MAX_BRUSHED_TYPE, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_FLOWED_TEXT, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS,
+    MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_LINK_BYTES, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATH_WARPS,
+    MAX_PATTERNS, MAX_SYMBOLS, MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, STOP_MIDPOINTS, TYPE_PAINTS_LEFT_OUT, WarpedTypeSave, affine_corners,
+    art_strokes, blend_reads, brush_plugin_name, brushes_kept, designs_read_within, draws_as_look, envelope_outline, envelope_upright, flow_left,
+    gradient_size, holds_blend, holds_type, image_draws_as, laid_cost, last_copy_shows, mesh_links_swatch, mesh_reads, nested_cost, parse_art_style,
+    parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, pathfinder_command, pathfinder_precision,
+    pathfinder_removes_unpainted, puckers_outline, read_brush_object, read_panel_style, read_parsed_style, read_style_list, replaceable,
+    reshapes_whole, same_steps_scaled, short_swatch_name, shows_nothing, symbol_art_member, texts_in, transform_copies, turn_brush_art_over,
+    type_as_read, type_paint_limit, warp_number, warps, wrapped_around,
 };
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
+pub use ai::{ImageLook, outlines_countable, save_work};
 pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
 pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
-pub use ai::{blurs_follow, image_checks};
+pub use ai::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
+#[cfg(any(test, feature = "work-count"))]
+pub use ai::{MAX_OUTLINE_LINES, OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+pub use ai::{PathShares, bends_path, blurs_follow, image_checks, path_row_takes, stores_too_many};
+pub use ate::mojikumi as mojikumi_file;
 pub use ate::{
-    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER,
-    MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,
-    dictionary_language_code, justification_percent, length_fraction, linked_own_scales, record_version, spacing_share, turn_under,
+    MAX_AREA_LENGTH, MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS,
+    MAX_SPACING_NUMBER, MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE,
+    NORMAL_PARA_STYLE, OpenType, STRAIGHT_TURN, dictionary_language_code, held_features, held_leader, justification_percent, length_fraction,
+    linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key,
+    decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key, put_back_on_layers,
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 pub(crate) use native::{data_effect_scaling, keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
@@ -326,10 +338,13 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
 fn program(bytes: &[u8]) -> Result<&[u8], String> {
     let (ps, _) = crate::sections(bytes).ok_or("the file's preview header points outside the file")?;
     if !ps.starts_with(b"%!") {
-        return Err("this is not a PostScript file".into());
+        return Err(NOT_POSTSCRIPT.into());
     }
     Ok(ps)
 }
+
+/// Why a file whose program doesn't start as PostScript does isn't read.
+const NOT_POSTSCRIPT: &str = "this is not a PostScript file";
 
 /// An EPS or PostScript file's page at the origin, read from its comments without running its
 /// program: its bounding box (`%%HiResBoundingBox` when it has one), a US Letter page without
@@ -366,11 +381,21 @@ pub fn import_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEn
 }
 
 /// [`import_names`] for a `.ai` (or `.ait`) in PostScript form: a program in the legacy format
-/// that comes in through its layers keeps the artboard its header gives, with its art outside it,
-/// where an EPS comes in on its page, its art's box. A `.ai` of versions 3 and 4, which doesn't
-/// give its artboard's size, has a US Letter artboard around its template box's center.
+/// keeps the artboard its header gives, with its art outside it, whether it comes in through its
+/// layers or as its page, where an EPS comes in on its page, its art's box. A `.ai` of versions 3
+/// and 4, which doesn't give its artboard's size, has a US Letter artboard around its template
+/// box's center.
 pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding) -> Result<Imported, String> {
     read_checked(bytes, editing_data, trust, names, true).map(|read| *read)
+}
+
+/// [`import_names`] of a file in memory or on disk, or [`import_ai`] when `ai_file`. The program of a
+/// file on disk is read in order as it runs. One that carries an editing copy of its art, or that is in
+/// the legacy format, is held whole when that copy is read (`editing_data`): it is gone through more
+/// than once. The caller calls [`Source::finish`] afterward to check whether the file changed during the read.
+/// What is read is on the heap ([`read_checked`]).
+pub fn import_file(file: &EpsFile<'_>, editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, ReadError> {
+    read_file(file, editing_data, trust, names, ai_file)
 }
 
 /// [`import_names`] (a `.ai` when `ai_file`, see [`import_ai`]). An EPS file can include others,
@@ -378,9 +403,15 @@ pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncod
 /// steps that don't read an included file are functions of their own, so that a level takes little
 /// stack.
 fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, String> {
-    let read = read_names(bytes, editing_data, trust, names, ai_file);
+    let file = EpsFile::open(Source::Borrowed(bytes)).map_err(|e| e.to_string())?;
+    read_file(&file, editing_data, trust, names, ai_file).map_err(|e| e.to_string())
+}
+
+/// [`import_file`], what is read kept on the heap.
+fn read_file(file: &EpsFile<'_>, editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, ReadError> {
+    let read = read_names(file, editing_data, trust, names, ai_file);
     // The PostScript reader can fall back to the page or preview when the editing data fails.
-    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    vectorcraft_doc::cancel::check()?;
     let mut r = read?;
     text::drop_unshown_note(&mut r.warnings);
     r.document.limit_depth_noting(&mut r.warnings);
@@ -391,46 +422,85 @@ fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncodi
     Ok(r)
 }
 
+/// The program of `file`, whose header is `dsc`, when the read needs all of it at once: it is in memory
+/// already, or it can have an editing copy of the art to read (`editing_data`).
+fn held_program<'a>(file: &EpsFile<'a>, dsc: &Dsc, editing_data: bool) -> Result<Option<Cow<'a, [u8]>>, SourceError> {
+    if let Some(ps) = file.program_in_memory()? {
+        return Ok(Some(ps));
+    }
+    let has_copy = |marks: Marks| marks.private || marks.layers;
+    if editing_data && (dsc.own_legacy || dsc.illustrator || has_copy(file.marks()?)) { file.editing_program().map(Some) } else { Ok(None) }
+}
+
 /// [`import_names`] before the type's fonts are checked (a `.ai` when `ai_file`, see [`import_ai`]).
-fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, String> {
-    let ps = program(bytes)?;
-    let dsc = Dsc::read(ps);
+fn read_names(file: &EpsFile<'_>, editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, ReadError> {
+    let ends = file.ends(craft_eps::MAX_EXTENDED_HEADER, craft_eps::MAX_TRAILER)?;
+    if !ends.starts_with(b"%!") {
+        return Err(NOT_POSTSCRIPT.to_string().into());
+    }
+    let dsc = Dsc::read(&ends);
+    drop(ends);
+    let held = held_program(file, &dsc, editing_data)?;
+    // The program to look for an editing copy in. One that is read in order has none.
+    let copied = held.as_deref().filter(|_| editing_data);
     // A legacy `.ai` VectorCraft wrote: its prolog prints the art plainly (gradients flat, no
     // type), and its program has all of it, which is read as the format (as before the file
     // printed).
-    if editing_data
-        && dsc.own_legacy
+    if let Some(ps) = copied.filter(|_| dsc.own_legacy)
         && let Some(Ok(read)) = native::program_alone(ps, dsc.illustrator, ai_file, names)
     {
         return Ok(read);
     }
-    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    vectorcraft_doc::cancel::check()?;
     let [llx, lly, urx, ury] = dsc.bbox.unwrap_or(LETTER);
     let frame = Rect::new(0.0, 0.0, urx - llx, ury - lly);
     let page = Affine::new([1.0, 0.0, 0.0, -1.0, -llx, ury]);
-    let ran = run_program(ps, &dsc, page, frame);
+    let program = held.as_deref().map_or_else(|| Program::Parts(file.parts()), Program::Held);
+    let mut ran = run_program(program, &dsc, page, frame);
+    // What was drawn of a file that can't be read to its end isn't the file's art.
+    if let Some(e) = ran.unread.take() {
+        return Err(e.into());
+    }
     let why = match &ran.result {
-        Ok(()) if ran.drew() && editing_data => return native::layered(ps, ran.finish(), page, trust, &dsc, ai_file, names),
-        Ok(()) if ran.drew() => return Ok(ran.finish()),
+        Ok(()) if ran.drew() => {
+            let Some(ps) = copied else { return Ok(ran.finish()) };
+            return Ok(native::layered(ps, ran.finish(), page, trust, &dsc, ai_file, names)?);
+        }
         Ok(()) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
         Err(why) => why.clone(),
     };
     // A file in the legacy Illustrator format whose program can't be run (a `.ai` that names the
     // prolog defining its operators without including it): its layers, which the program has, or
     // its art on one layer when it has none (Illustrator 3).
-    let why = match editing_data.then(|| native::program_alone(ps, dsc.illustrator, ai_file, names)).flatten() {
+    let why = match copied.and_then(|ps| native::program_alone(ps, dsc.illustrator, ai_file, names)) {
         Some(Ok(read)) => return Ok(read),
         Some(Err(e)) => format!("{why}; its layers couldn't be read either ({e})"),
         None => why,
     };
-    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
-    preview_or_drawn(bytes, ps, frame, ran, &why)
+    vectorcraft_doc::cancel::check()?;
+    // Only a `.ai` still needs its program, for the artboard.
+    let held = held.filter(|_| ai_file && editing_data);
+    let mut read = preview_or_drawn(file, frame, ran, &why)?;
+    // What a legacy `.ai` drew before the error keeps the file's artboard, as its whole page does.
+    if let Some(ps) = held.as_deref().filter(|_| !read.preview) {
+        native::on_header_artboard(&mut read, ps, page);
+    }
+    Ok(read)
+}
+
+/// A program to run: one in memory, or one that is read in order as it runs.
+#[derive(Clone, Copy)]
+enum Program<'a> {
+    Held(&'a [u8]),
+    Parts(Parts<'a>),
 }
 
 /// A PostScript program run to its end, or to the error that stopped it ([`run_program`]).
 struct Ran {
     /// `Err` with what stopped it ([`reason`]).
     result: Result<(), String>,
+    /// Why the program couldn't be read to where it ended.
+    unread: Option<SourceError>,
     art: Box<Art>,
 }
 
@@ -478,18 +548,18 @@ impl From<Out> for Art {
     }
 }
 
-/// Run the program `ps`, whose header is `dsc`, drawing on `frame` by `page`, on a thread with a deep
-/// stack: its procedures can nest [`interp::MAX_DEPTH`] deep. Nothing in it reads another file, so
-/// an EPS file that includes others takes one such thread at a time.
+/// Run `program`, whose header is `dsc`, drawing on `frame` by `page`, on a thread with a deep stack:
+/// its procedures can nest [`interp::MAX_DEPTH`] deep. Nothing in it reads another file, so an EPS
+/// file that includes others takes one such thread at a time.
 #[inline(never)]
-fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Ran {
+fn run_program(program: Program<'_>, dsc: &Dsc, page: Affine, frame: Rect) -> Ran {
     let caller = std::thread::current().id();
     #[cfg(test)]
     let limits = testing::Limits::here();
     let run = || {
         // It runs on the caller's own stack where there are no threads, or none could be started.
         let room = if std::thread::current().id() == caller { interp::STACK_ROOM } else { interp::DEEP_STACK_ROOM };
-        run_within(ps, dsc, page, frame, room)
+        run_within(program, dsc, page, frame, room)
     };
     #[cfg(not(test))]
     return vectorcraft_text::with_deep_stack(run);
@@ -502,28 +572,33 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Ran {
 }
 
 /// [`run_program`] on this thread, its procedures taking at most `stack_room` bytes of stack.
-fn run_within(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect, stack_room: usize) -> Ran {
+fn run_within(program: Program<'_>, dsc: &Dsc, page: Affine, frame: Rect, stack_room: usize) -> Ran {
     let mut doc = Document::new(frame.width(), frame.height());
     doc.layers.clear();
-    let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
+    let lex = match program {
+        Program::Held(ps) => Lexer::new(ps),
+        Program::Parts(parts) => Lexer::in_parts(parts),
+    };
+    let mut it = Interp::over(lex, GState::default(), Out::new(doc, page, frame));
     it.stack_room = stack_room;
     it.illustrator = dsc.illustrator;
     it.own_writer = dsc.own_legacy || dsc.own_eps;
     let result = it.run();
     it.release();
     let result = result.map_err(|e| reason(&e, it.fault.as_ref()));
+    let unread = it.lex.take_unread();
     let mut out = it.out;
     if let Some(n) = dsc.pages.filter(|n| *n > 1) {
         out.warn(&format!("only the first of the file's {n} pages was read"));
     }
-    Ran { result, art: Box::new(out.into()) }
+    Ran { result, unread, art: Box::new(out.into()) }
 }
 
-/// The file `bytes` whose program `ps` can't be shown whole, `why` saying what stopped it: its
-/// preview, else what the program drew (`ran`).
+/// The file `file` whose program can't be shown whole, `why` saying what stopped it: its preview, else
+/// what the program drew (`ran`).
 #[inline(never)]
-fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Ran, why: &str) -> Result<Box<Imported>, String> {
-    if let Some(p) = preview::preview(bytes, ps, frame) {
+fn preview_or_drawn(file: &EpsFile<'_>, frame: Rect, mut ran: Ran, why: &str) -> Result<Box<Imported>, ReadError> {
+    if let Some(p) = preview::preview(file, frame)? {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
         return Ok(Box::new(Imported { document: p.document, warnings, preview: true, line_strokes: HashMap::new() }));
     }
@@ -536,7 +611,7 @@ fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Ran, why: &st
             ran.art.warnings.push("the file draws nothing".into());
             Ok(ran.finish())
         }
-        Err(_) => Err(format!("this PostScript file can't be read ({why}): save it as PDF or SVG in the app that made it")),
+        Err(_) => Err(format!("this PostScript file can't be read ({why}): save it as PDF or SVG in the app that made it").into()),
     }
 }
 

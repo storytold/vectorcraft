@@ -94,7 +94,7 @@ pub fn without_copy_room<T>(make: impl FnOnce() -> T) -> T {
 }
 
 /// Whether there is a limit on the anchors of copies.
-pub(crate) fn copy_room_limited() -> bool {
+pub fn copy_room_limited() -> bool {
     ROOM.get().is_some()
 }
 

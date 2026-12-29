@@ -3,6 +3,7 @@
 //! counterparts, Locate Object. Rows default to the highlighted ones, else the current layer (see
 //! [`super::layer`]).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -234,7 +235,7 @@ fn template(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether `id` is the clipping path of the clip group or clipping layer that holds it.
 pub(super) fn is_clipping_path(d: &Document, id: NodeId) -> bool {
-    d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
+    d.position(id).is_some_and(|(parent, i, _)| parent.and_then(|p| d.node(p)).and_then(Node::clipping_path_index) == Some(i))
 }
 
 /// The clipping paths that the art of a layer or group is in.
@@ -292,10 +293,12 @@ fn release_keeps_clipping_paths(d: &Document, id: NodeId) -> bool {
     ClippingPathsAround::of(d, d.layer_containing(id)).keep_shape(&ClippingPathsAround::of(d, Some(id)))
 }
 
-/// Objects released from a layer or group, from bottom to top. A clipping layer keeps its first child.
+/// Objects released from a layer or group, from bottom to top. A clipping layer keeps its
+/// clipping path.
 fn releasable_objects(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
-    let first_object = usize::from(n.is_layer() && n.clips());
-    n.children().into_iter().flatten().skip(first_object).filter(|c| !c.is_layer() && !c.is_ruler_guide())
+    let clip = n.clipping_path_index().filter(|_| n.is_layer());
+    let objects = n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != clip).map(|(_, c)| c);
+    objects.filter(|c| !c.is_layer() && !c.is_ruler_guide())
 }
 
 /// Whether `id` is a layer or group with objects to release. A group whose release could change the
@@ -497,15 +500,19 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The members of group `n` as they go to the layer it is in, and whether the group gave them text wrap
 /// options ([`Node::members_with_text_wrap`]): its own, or those it takes along from a live object it is
-/// in ([`super::textwrap::wrap_to_take_along`]).
+/// in ([`super::textwrap::wrap_to_take_along`]). The clipping path of a clip group comes first, for the
+/// lowest layer: above the type it clipped, that type would wrap around it.
 fn group_members(d: &Document, n: &Node) -> (Vec<Arc<Node>>, bool) {
     let along = d.parent_of(n.id).and_then(|from| super::textwrap::wrap_to_take_along(d, n.id, from, d.layer_containing(n.id)));
-    if along.is_none() {
-        return (n.members_with_text_wrap(), n.text_wrap_for_members().is_some());
+    let mut n = Cow::Borrowed(n);
+    if along.is_some() {
+        n.to_mut().extras_mut().wrap = along;
     }
-    let mut n = n.clone();
-    n.extras_mut().wrap = along;
-    (n.members_with_text_wrap(), n.text_wrap_for_members().is_some())
+    let mut members = n.members_with_text_wrap();
+    if let Some(clip) = n.clipping_path_index() {
+        members[..=clip].rotate_right(1);
+    }
+    (members, n.text_wrap_for_members().is_some())
 }
 
 /// Object `o` in a layer that Build makes: itself in the top layer (`keeps`), else a copy. When a layer
@@ -542,7 +549,8 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         NodeKind::Group { .. } => true,
         _ => return Err(bad(C, "release a layer or a group")),
     };
-    let layer_insert_index = usize::from(n.clips());
+    // The bottom of the layer, over a clipping path that lies there.
+    let layer_insert_index = usize::from(n.clipping_path_index() == Some(0));
     // Its objects, bottom first (sublayers, ruler guides and a layer's clipping path stay as they are).
     let (objects, wraps): (Vec<Arc<Node>>, bool) = if group {
         let (members, wraps) = group_members(&st.doc, n);

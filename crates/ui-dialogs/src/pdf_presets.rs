@@ -1,6 +1,6 @@
 //! Edit → PDF Presets: every preset in a list (built-in ones in brackets, read only) with the
-//! selected one's description and how its settings differ from the app default beside it; New…
-//! (a preset starting from the selected one), Edit… (saved presets), Delete, Import… and Export…
+//! selected one's description and how its settings differ from the app default beside it, or under
+//! it where the window is too narrow; New… (a preset starting from the selected one), Edit… (saved presets), Delete, Import… and Export…
 //! (the selected preset) under the list. New… and Edit… open the preset editor (the Save PDF
 //! dialog in its preset mode), whose OK comes back here.
 //!
@@ -34,9 +34,11 @@ pub(crate) static SOURCE: Source = Source {
     run,
 };
 
-/// Open the presets manager on `selected` (default: the app default).
-pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
-    preset_manager::open(app, &SOURCE, selected.unwrap_or(&default_preset_name(APP)));
+/// Open the presets manager on `selected`. Omission or `default` opens the app default.
+pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) -> Result<(), String> {
+    let selected = selected.unwrap_or("default");
+    let builtin = builtin_preset(selected, APP);
+    preset_manager::open(app, &SOURCE, builtin.as_ref().map_or(selected, |preset| preset.name.as_str()))
 }
 
 /// The presets, the built-in ones first.

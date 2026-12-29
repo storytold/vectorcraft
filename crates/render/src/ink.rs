@@ -573,6 +573,13 @@ pub(crate) fn needs_black_coverage(opts: &RenderOptions) -> bool {
     opts.rich_black && crate::proof::preserving(opts).is_none()
 }
 
+/// Whether a pixel of the ink planes `cmy` and `k` holds black ink alone at 100%: the only pixels
+/// [`compose`] darkens by their black coverage, so a picture without one needs no coverage pass.
+pub(crate) fn holds_pure_black(cmy: &[u8], k: &[u8]) -> bool {
+    let mut planes = cmy.as_chunks::<4>().0.iter().zip(k.as_chunks::<4>().0);
+    planes.any(|(p, q)| p[3] > 0 && p[..3].iter().all(|v| *v >= p[3]) && q[3] > 0 && q[0] == 0)
+}
+
 /// The coverage pass paints complemented eligibility, with the same alpha and compositing as
 /// the artwork: black for vector paints with pure black ink, white for other paints and all image pixels.
 pub(crate) fn black_coverage(pixels: &[u8]) -> Vec<u8> {
@@ -1542,6 +1549,7 @@ mod tests {
             mip: 0,
             tile: None,
             stack: 0,
+            own_grid: false,
         };
         let source = Arc::new(Pixmap::from_parts(
             vec![PremulRgba8 { r: 200, g: 80, b: 40, a: 255 }, PremulRgba8 { r: 100, g: 40, b: 20, a: 128 }, PremulRgba8 { r: 0, g: 0, b: 0, a: 0 }],
@@ -1578,6 +1586,7 @@ mod tests {
             mip: 0,
             tile: None,
             stack: 0,
+            own_grid: false,
         };
         let pm =
             Arc::new(Pixmap::from_parts(vec![PremulRgba8 { r: 204, g: 102, b: 51, a: 255 }, PremulRgba8 { r: 102, g: 51, b: 26, a: 128 }], 2, 1));
@@ -1613,6 +1622,7 @@ mod tests {
             mip: 0,
             tile: None,
             stack: 0,
+            own_grid: false,
         };
         let pm = Arc::new(Pixmap::from_parts(vec![PremulRgba8 { r: 204, g: 102, b: 51, a: 255 }], 1, 1));
         let (k, p) = ink_image(&key, &pm, dark, None, false).unwrap();

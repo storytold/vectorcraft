@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::harmony::THEME_SIZE;
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, GradientPaint, Paint, Swatch, SwatchGroup};
+use vectorcraft_doc::source::{SourceError, need_memory};
 use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId, NodeKind, TextStyleDef};
 
 use super::clipboard::resources::Imported;
@@ -50,7 +51,8 @@ pub const LIBRARY_EXT: &str = "vclibrary";
 pub const LIBRARY_EXTS: &[&str] = &[LIBRARY_EXT];
 /// The name of a library made without one.
 const DEFAULT_NAME: &str = "My Library";
-/// Bytes a library file may have when read or written (graphics with large images included).
+/// Bytes a library file may have when read or written (graphics with large images included), without a
+/// look at the free memory, and the most in the web app ([`fits`]).
 const MAX_FILE: u64 = 512 << 20;
 /// Items of one kind a library may hold.
 const MAX_ITEMS: usize = 10_000;
@@ -477,10 +479,11 @@ impl Libraries {
     fn save(&self, id: &str) -> std::result::Result<Unflushed, WriteFailed> {
         let Some(lib) = self.get(id) else { return Ok(None) };
         let Some(path) = self.path(id) else {
-            return match serde_json::to_writer(Room(max_file()), lib) {
-                Ok(()) => Ok(None),
-                Err(_) => Err(EngineError::Other(too_large()).into()),
-            };
+            let length = checked_file_len(lib).map_err(EngineError::Other)?;
+            if length > max_file() {
+                build_file_text(lib).map_err(EngineError::Other)?;
+            }
+            return Ok(None);
         };
         let text = file_text(lib).map_err(EngineError::Other)?;
         let written = crate::file_access::unconfined(|| {
@@ -990,11 +993,13 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// The bytes [`file_text`] and [`read_library`] allow in a test, in place of [`MAX_FILE`].
+    /// The bytes [`fits`] takes in a test without a look at the free memory, in place of [`MAX_FILE`].
     pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
+    /// How many times a library's text was built.
+    pub(crate) static FILE_TEXT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The bytes a library's file may have: [`MAX_FILE`], or fewer in a test.
+/// The bytes one chunk of a library's file may have: [`MAX_FILE`], or fewer in a test.
 fn max_file() -> u64 {
     #[cfg(test)]
     return MAX_FILE_IN_TEST.get();
@@ -1002,23 +1007,82 @@ fn max_file() -> u64 {
     MAX_FILE
 }
 
+/// Can a library's file of `len` bytes be read? One of more than [`max_file`] bytes needs free memory for
+/// its text and for the library read from it, and is not read in the web app.
+fn fits(len: u64) -> bool {
+    len <= max_file() || (!cfg!(target_family = "wasm") && need_memory(len.saturating_mul(2)).is_ok())
+}
+
+/// Can the library's file `text`, now in memory, be parsed? One that [`fits`] only with a look at the
+/// free memory also needs room for its values: a long list of small ones takes many times its text.
+fn parses(text: &[u8]) -> bool {
+    text.len() as u64 <= max_file() || (!cfg!(target_family = "wasm") && need_memory(values_memory(text)).is_ok())
+}
+
+/// Explains why a library file exceeds the read allowance.
+fn library_read_refusal() -> String {
+    if cfg!(target_family = "wasm") { format!("the file is larger than {} MB", MAX_FILE >> 20) } else { SourceError::Memory.to_string() }
+}
+
+/// The most memory the values of the JSON `text` take, in bytes: its strings, and what each object, list
+/// and further item or member takes beside them.
+fn values_memory(text: &[u8]) -> u64 {
+    const OBJECT: u64 = 4 << 10;
+    const VALUE: u64 = 128;
+    let (mut in_string, mut escaped) = (false, false);
+    let mut memory = text.len() as u64;
+    for b in text {
+        if in_string {
+            in_string = escaped || *b != b'"';
+            escaped = !escaped && *b == b'\\';
+        } else {
+            in_string = *b == b'"';
+            let more = match b {
+                b'{' => OBJECT,
+                b'[' | b',' => VALUE,
+                _ => 0,
+            };
+            memory = memory.saturating_add(more);
+        }
+    }
+    memory
+}
+
 fn too_large() -> String {
-    format!("the library's file would be larger than {} MB", MAX_FILE >> 20)
+    if cfg!(target_family = "wasm") {
+        format!("the library's file would be larger than {} MB", MAX_FILE >> 20)
+    } else {
+        format!("the library's file could not be read again: {}", SourceError::Memory)
+    }
 }
 
-/// The text of `lib`'s file. An error when it has more than [`max_file`] bytes: the file could not
-/// be read again.
+/// The text of `lib`'s file. An error when the file could not be read again ([`fits`], [`parses`]).
 fn file_text(lib: &Library) -> std::result::Result<String, String> {
-    let text = serde_json::to_string(lib).map_err(|e| e.to_string())?;
-    if text.len() as u64 > max_file() { Err(too_large()) } else { Ok(text) }
+    checked_file_len(lib)?;
+    build_file_text(lib)
 }
 
-/// Takes at most this many bytes, keeping none: measures a library's file without its text.
-struct Room(u64);
+/// Measures the serialized file and checks that memory has room for it.
+fn checked_file_len(lib: &Library) -> std::result::Result<u64, String> {
+    let mut length = Length(0);
+    serde_json::to_writer(&mut length, lib).map_err(|e| e.to_string())?;
+    if fits(length.0) { Ok(length.0) } else { Err(too_large()) }
+}
 
-impl std::io::Write for Room {
+/// Builds the library text after its length was checked, then checks that its values can be read.
+fn build_file_text(lib: &Library) -> std::result::Result<String, String> {
+    #[cfg(test)]
+    FILE_TEXT_BUILDS.set(FILE_TEXT_BUILDS.get() + 1);
+    let text = serde_json::to_string(lib).map_err(|e| e.to_string())?;
+    if parses(text.as_bytes()) { Ok(text) } else { Err(too_large()) }
+}
+
+/// Counts the bytes written to it and keeps none: measures a library's file without its text.
+struct Length(u64);
+
+impl std::io::Write for Length {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.checked_sub(bytes.len() as u64).ok_or(std::io::ErrorKind::FileTooLarge)?;
+        self.0 = self.0.saturating_add(bytes.len() as u64);
         Ok(bytes.len())
     }
 
@@ -1092,8 +1156,17 @@ fn thumbnail_ok(b64: &str) -> bool {
 /// file is the app's own: automation roots don't apply to it ([`crate::file_access`]).
 fn read_library(path: &str) -> Option<Library> {
     let bytes = crate::file_access::unconfined(|| {
-        super::fileio::file_stamp(path).filter(|(len, _)| *len <= max_file()).and_then(|_| super::fileio::read_file(path).ok())
+        let (len, _) = super::fileio::file_stamp(path)?;
+        if !fits(len) {
+            log::warn!("Skipping library `{path}`: {}", library_read_refusal());
+            return None;
+        }
+        super::fileio::read_file(path).ok()
     })?;
+    if !parses(&bytes) {
+        log::warn!("Skipping library `{path}`: {}", library_read_refusal());
+        return None;
+    }
     let mut lib = serde_json::from_slice::<Library>(&bytes).ok()?;
     lib.sanitize();
     Some(lib)
@@ -1300,7 +1373,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into)",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into). A graphic with a Mockup whose settings can't be used is placed as a plain group with a `warning`.",
             has_doc,
             use_item
         ),
@@ -1566,7 +1639,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let para = kind == Kind::ParaStyle;
             let attrs = super::textstyles::selected_style_attrs(s, para)?.ok_or_else(|| bad(C, "select some type first"))?;
             let patterns = super::clipboard::resources::pattern_resources(&s.doc()?.doc, if para { &attrs.chars } else { &attrs.attrs });
-            let data = patterns.map(|d| vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false))).unwrap_or_default();
+            let data = patterns.map(|d| encode_art(&d, C)).transpose()?.unwrap_or_default();
             Item::Style(para, attrs, data)
         }
         Kind::Text => {
@@ -1857,9 +1930,16 @@ fn stored_art(clip: &Clipboard, from: &[NodeId], mode: ColorMode, nothing: &str,
         Some(a) => a.rect = board,
         None => return Err(bad(cmd, "the graphic's document has no artboard")),
     }
+    let data = encode_art(&doc, cmd)?;
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
-    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(StoredArt { bounds, data, thumbnail })
+}
+
+/// Serializes library artwork as base64-encoded native document data.
+fn encode_art(doc: &Document, cmd: &str) -> Result<String> {
+    let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
+    let bytes = vectorcraft_format::save_with(doc, &options).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(vectorcraft_format::base64_encode(&bytes))
 }
 
 fn edit_graphic(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1967,6 +2047,23 @@ fn edited_graphic(doc: &Document, name: String, warnings: &mut Vec<String>, cmd:
     document_notes(doc, "graphic", warnings);
     let nothing = "the graphic has no art: draw or show something before saving it";
     let (clip, from) = Clipboard::from_layers(doc);
+    if doc.units != vectorcraft_doc::Unit::Points {
+        warnings.push("the graphic does not keep the document's ruler units".into());
+    }
+    if doc.artboards.len() > 1 {
+        warnings.push("the graphic does not keep extra artboards".into());
+    }
+    // The stored graphic starts with the default palette and replaces entries that its art brings.
+    let (defaults, groups) = vectorcraft_color::default_swatches(doc.color_mode.model());
+    let kept: HashMap<_, _> = defaults
+        .iter()
+        .chain(groups.iter().flat_map(|group| &group.swatches))
+        .chain(&clip.swatches)
+        .map(|swatch| (swatch.name.as_str(), swatch))
+        .collect();
+    if doc.swatches_iter().any(|swatch| kept.get(swatch.name.as_str()).copied() != Some(swatch)) {
+        warnings.push("the graphic does not keep unused swatches".into());
+    }
     stored_graphic(&clip, &from, doc.color_mode, name, nothing, cmd)
 }
 
@@ -2155,8 +2252,8 @@ fn pattern_item(d: &Document, name: &str, cmd: &str) -> Result<Item> {
     if !CanvasKind::Standard.contains_rect(r) {
         doc.canvas = CanvasKind::Infinite;
     }
+    let data = encode_art(&doc, cmd)?;
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
-    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(Item::Pattern(LibraryPattern { name: name.to_string(), pattern: name.to_string(), data, thumbnail }, Box::new(doc)))
 }
 
@@ -2253,7 +2350,8 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
                 .and_then(Value::as_str)
                 .and_then(vectorcraft_format::base64_decode)
                 .ok_or_else(|| bad(C, "the graphic's data is damaged"))?;
-            let doc = vectorcraft_format::load(&bytes).map_err(|e| bad(C, format!("the graphic can't be read: {e}")))?;
+            let vectorcraft_format::NativeFile { doc, depth_notes: mut warnings, .. } =
+                vectorcraft_format::load_file(&bytes).map_err(|e| bad(C, format!("the graphic can't be read: {e}")))?;
             let (clip, flows_between_layers) = graphic_to_place(doc);
             if clip.is_empty() {
                 return Err(bad(C, "the graphic is empty"));
@@ -2262,8 +2360,9 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             let mut r = super::edit::place_clip(s, &clip, center)?;
             r["kind"] = json!("graphic");
             if flows_between_layers {
-                Imported::warn(&[layers::FLOWS_BETWEEN_LAYERS.to_string()], &mut r);
+                warnings.push(layers::FLOWS_BETWEEN_LAYERS.to_string());
             }
+            Imported::warn(&warnings, &mut r);
             Ok(r)
         }
         Kind::FillColor | Kind::StrokeColor => {
@@ -3131,19 +3230,24 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.import";
-    let too_big = || bad(C, format!("the file is larger than {} MB", MAX_FILE >> 20));
+    let too_big = || bad(C, library_read_refusal());
     let bytes: std::borrow::Cow<[u8]> = match (str_param(p, "path"), str_param(p, "data"), str_param(p, "dataBase64")) {
         (Some(path), ..) => {
-            if super::fileio::file_stamp(path).is_some_and(|(len, _)| len > MAX_FILE) {
+            if super::fileio::file_stamp(path).is_some_and(|(len, _)| !fits(len)) {
                 return Err(too_big());
             }
             super::fileio::read_file(path)?.into()
         }
         (None, Some(text), _) => text.as_bytes().into(),
-        (None, None, Some(b64)) => vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?.into(),
+        (None, None, Some(b64)) => {
+            if !fits(vectorcraft_format::base64_decoded_len(b64)) {
+                return Err(too_big());
+            }
+            vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?.into()
+        }
         _ => return Err(bad(C, "give `path`, `data` or `dataBase64`")),
     };
-    if bytes.len() as u64 > MAX_FILE {
+    if !parses(&bytes) {
         return Err(too_big());
     }
     let not_library = |e: String| bad(C, format!("not a library file: {e}"));

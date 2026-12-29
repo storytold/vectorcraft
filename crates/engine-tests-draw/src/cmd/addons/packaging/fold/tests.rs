@@ -155,4 +155,15 @@ fn the_print_leaves_out_fold_lines_and_layers_that_do_not_print() {
     let (blanks, issues) = cmd::fold_source(d);
     assert_eq!((blanks.len(), blanks[0].panels.len()), (1, 5));
     assert!(issues.is_empty(), "{issues:?}");
+    s.edit("Change role strokes", |d, _| {
+        for (&id, (visible, width, opacity)) in creases.iter().zip([(false, 1.0, 1.0), (true, 0.0, 1.0), (true, 1.0, 0.0)]) {
+            let stroke = d.node_mut(NodeId(id)).unwrap().appearance.stroke_mut().unwrap();
+            (stroke.visible, stroke.width, stroke.opacity) = (visible, width, opacity);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let hidden = cmd::print_hidden(&s.doc().unwrap().doc, false);
+    assert!(creases[..3].iter().all(|&id| !hidden.contains(&NodeId(id))));
+    assert!(hidden.contains(&NodeId(creases[3])));
 }

@@ -251,6 +251,34 @@ fn a_missing_link_keeps_its_relative_path_when_the_moved_document_is_saved() {
     }
 }
 
+/// Export Print and Cut PDFs looks for a linked file beside the document, as the other exports do: an
+/// image that was missing when a moved document opened is output from its file once that is back.
+#[test]
+fn print_and_cut_pdfs_find_a_linked_image_beside_the_moved_document() {
+    let a = Folder::new("paired-pdf-a");
+    let b = Folder::new("paired-pdf-b");
+    let away = Folder::new("paired-pdf-away");
+    let pic = a.file("art/photo.png");
+    write(&pic, &png(600, 300, RED));
+    let mut s = session();
+    place(&mut s, &pic);
+    let cut = s.execute("layer.new", &json!({"name": "Knife"})).unwrap()["id"].clone();
+    super::rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    save(&mut s, &a.file("poster.vectorcraft"));
+    std::fs::remove_dir_all(&b.0).unwrap();
+    std::fs::rename(&a.0, &b.0).unwrap();
+    std::fs::rename(b.0.join("art"), away.0.join("art")).unwrap();
+    let r = open(&mut s, &b.file("poster.vectorcraft"));
+    assert_eq!(r["missingLinks"][0]["name"].as_str(), Some("photo.png"), "{r}");
+    let mut warned = |name: &str| {
+        let r = s.execute("cut.exportPdfs", &json!({"folder": b.0, "name": name, "cut": cut})).unwrap();
+        r["warnings"].to_string().contains("linked image output as its preview")
+    };
+    assert!(warned("missing"));
+    std::fs::rename(away.0.join("art"), b.0.join("art")).unwrap();
+    assert!(!warned("found"));
+}
+
 /// A file found by name in the document's folder, then missing before the next save, keeps the
 /// place it was last found: the saved relative path names that place, not the folder its old
 /// relative path named.
@@ -864,7 +892,7 @@ fn update_links_reads_files_again_inside_symbols_patterns_and_masks() {
     s.doc().unwrap().doc.symbols[0].art.walk(&mut |n| {
         if let NodeKind::Group { children, clip: true } = &n.kind {
             clipped |=
-                matches!(&children[..], [c, im] if matches!(c.kind, NodeKind::Path { clipping: true, .. }) && matches!(im.kind, NodeKind::Image(_)));
+                matches!(&children[..], [im, c] if matches!(c.kind, NodeKind::Path { clipping: true, .. }) && matches!(im.kind, NodeKind::Image(_)));
         }
     });
     assert!(clipped, "{:?}", s.doc().unwrap().doc.symbols[0].art);
@@ -1277,6 +1305,49 @@ fn updating_an_image_in_stored_brush_art_makes_its_color_mask_again() {
     assert_eq!(masks, [(true, true)], "the mask is made for the new pixels");
 }
 
+/// An image that is the clipping path of a clip goes on clipping, in the clip group its Placement
+/// Options put it in when its file grows, in the layers and in a symbol's art.
+#[test]
+fn placement_options_clip_an_image_that_is_a_clipping_path_in_its_place() {
+    let dir = Folder::new("clip-a-mask");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(20, 10, RED));
+    let mut s = session();
+    let mut clips = vec![];
+    for _ in 0..2 {
+        let art = super::rect(&mut s, 0.0, 0.0, 400.0, 300.0);
+        let id = place(&mut s, &photo);
+        s.execute("links.placementOptions", &json!({"ids": [id.0], "preserve": "fill", "clip": true})).unwrap();
+        // Make Clipping Mask takes no image, so the image gets the role directly, as a file can give it.
+        let clip = s
+            .edit("Clip by the image", |d, _| {
+                d.node_mut(id).unwrap().set_clipping_path(true);
+                let group = d.alloc_id();
+                Ok(d.wrap(&[art, id], |children| vectorcraft_doc::Node::new(group, NodeKind::Group { children, clip: true }))?)
+            })
+            .unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(clip).unwrap().clipping_path().map(|c| c.id), Some(id));
+        clips.push(clip);
+    }
+    s.execute("symbol.new", &json!({"name": "Mark", "ids": [clips[1].0]})).unwrap();
+    write(&photo, &png(60, 20, BLUE));
+    s.execute("links.update", &json!({})).unwrap();
+    // The clip still clips by its last member, now a clip group of the image and its new clipping path.
+    let clips_by_image_group = |n: &vectorcraft_doc::Node| {
+        let [art, mask] = &n.children().unwrap()[..] else { panic!("the art and the clipping path: {n:?}") };
+        assert!(n.clips() && matches!(art.kind, NodeKind::Path { .. }));
+        assert_eq!(n.clipping_path().map(|c| c.id), Some(mask.id));
+        let [image, path] = &mask.children().unwrap()[..] else { panic!("the image and its clipping path: {mask:?}") };
+        assert!(mask.clips() && matches!(image.kind, NodeKind::Image(_)));
+        assert_eq!(mask.clipping_path().map(|c| c.id), Some(path.id));
+    };
+    let d = &s.doc().unwrap().doc;
+    clips_by_image_group(d.node(clips[0]).unwrap());
+    let art = &d.symbols[0].art;
+    let clip = if art.clips() { art } else { &art.children().unwrap()[0] };
+    clips_by_image_group(clip);
+}
+
 /// An image that Placement Options clip, alone in a group the user made, goes into a new clip group
 /// inside that group when its file grows, in the layers and in a symbol's art; the user's group
 /// stays a plain group.
@@ -1300,7 +1371,7 @@ fn placement_options_clip_an_image_alone_in_a_group_inside_that_group() {
     // A plain group holding just a clip group of a clipping path and an image.
     let plain_of_clip = |n: &vectorcraft_doc::Node| match &n.kind {
         NodeKind::Group { children, clip: false } => matches!(&children[..], [c] if matches!(&c.kind,
-            NodeKind::Group { children, clip: true } if matches!(&children[..], [p, im]
+            NodeKind::Group { children, clip: true } if matches!(&children[..], [im, p]
                 if matches!(p.kind, NodeKind::Path { clipping: true, .. }) && matches!(im.kind, NodeKind::Image(_))))),
         _ => false,
     };
@@ -2165,6 +2236,53 @@ fn the_notes_on_missing_links_follow_what_each_still_shows() {
         let r = open(&mut session(), &doc_path);
         let warnings = r["warnings"].as_array().unwrap();
         assert_eq!([LINKED_PAGE_PICTURES, LINKED_PREVIEWS].map(|note| warnings.iter().any(|w| w == note)), want, "{there:?}: {r}");
+    }
+}
+
+/// A linked EPS file that an older `.ai` only names shows a placeholder, and the note on it, while the
+/// file is missing. The file's art takes the placeholder's place, in the same box, when it is there.
+#[test]
+fn a_linked_eps_that_an_older_ai_only_names_shows_its_file_once_it_is_there() {
+    use vectorcraft_eps::LINKED_PLACEHOLDERS;
+    let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 20\n%%EndComments\n1 0 0 setrgbcolor 0 0 40 20 rectfill\nshowpage\n%%EOF\n";
+    for there in [false, true] {
+        let dir = Folder::new("legacy-linked-eps");
+        let linked = dir.file("art.eps");
+        if there {
+            write(&linked, eps);
+        }
+        let named = linked.replace('\\', "/");
+        let program = format!(
+            "%!PS-Adobe-3.0\n%%Creator: a script\n%%BoundingBox: 10 10 90 50\n%AI5_FileFormat 4.0\n%AI3_TemplateBox: 100 50 100 50\n\
+             %AI5_ArtSize: 200 100\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n%AI5_BeginLayer\n\
+             1 1 1 1 0 0 0 79 128 255 Lb\n(Art) Ln\n0 A\n[2 0 0 2 10 10] 0 0 40 20 ({named}) `\n%%IncludeFile: {named}\n~\nLB\n\
+             %AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n"
+        );
+        let doc_path = dir.file("poster.ai");
+        write(&doc_path, program.as_bytes());
+        let mut s = session();
+        let r = open(&mut s, &doc_path);
+        assert_eq!(r["warnings"].as_array().is_some_and(|notes| notes.iter().any(|w| w == LINKED_PLACEHOLDERS)), !there, "{r}");
+        assert_eq!(r["missingLinks"].as_array().unwrap().len(), usize::from(!there), "{r}");
+        for cmd in ["links.check", "links.list"] {
+            let r = s.execute(cmd, &json!({})).unwrap();
+            assert_eq!(r["links"][0]["preview"], if there { Value::Null } else { json!(true) }, "{r}");
+        }
+        let doc = &s.doc().unwrap().doc;
+        let node = &doc.layers[0].children().unwrap()[0];
+        let NodeKind::PlacedDocument(p) = &node.kind else { panic!("{:?}", node.kind) };
+        assert_eq!(doc.images[&p.key].is_proxy(), !there);
+        let (got, want) = (node.geometric_bounds().unwrap(), Rect::new(10.0, 50.0, 90.0, 90.0));
+        assert!((got.origin() - want.origin()).hypot() < 1e-6 && (got.size() - want.size()).to_vec2().hypot() < 1e-6, "{got:?}");
+        if !there {
+            let id = node.id;
+            write(&linked, eps);
+            let r = s.execute("links.update", &json!({})).unwrap();
+            assert_eq!(r["updated"], json!([id.0]), "{r}");
+            let doc = &s.doc().unwrap().doc;
+            let NodeKind::PlacedDocument(p) = &doc.node(id).unwrap().kind else { panic!("expected a placed document") };
+            assert!(!doc.images[&p.key].is_proxy());
+        }
     }
 }
 

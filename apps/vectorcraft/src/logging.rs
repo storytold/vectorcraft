@@ -16,8 +16,8 @@
 //! Levels: `info` for VectorCraft's own crates, `warn` for everything else. `RUST_LOG` replaces that
 //! with env_logger-style directives: `debug`, `warn,vectorcraft_render=trace`, `wgpu_core=info`. A
 //! directive ending in `*` matches every target that starts with it (`vectorcraft*=debug`). The HTTP
-//! client's raw requests and answers, and every address it asks, are never logged: they can hold a sign-in or lead to
-//! a person's picture.
+//! client's raw requests and answers, and the paths of the addresses it asks, are never logged: they can hold a key.
+//! `RUST_LOG=debug` can log the host.
 //!
 //! This is the desktop app's logger only. `vectorcraft-cli mcp` installs its own
 //! (`vectorcraft_mcp::logging`, MCP `notifications/message`); the two never share a process.
@@ -56,11 +56,11 @@ pub fn install() -> Option<&'static AppLogger> {
     Some(&logger.0)
 }
 
-/// The logger without the records of the HTTP client that hold a sign-in or an address: the raw bytes of every request
+/// The logger without the records of the HTTP client that hold a key or an address: the raw bytes of every request
 /// and answer, and the addresses, whole or with the query left out. No `RUST_LOG` turns those on.
 struct SafeLogger(AppLogger);
 
-/// Whether a record like `metadata` can hold a sign-in or an address.
+/// Whether a record like `metadata` can hold a key or an address.
 fn holds_secrets(metadata: &log::Metadata<'_>) -> bool {
     matches!(metadata.target(), "ureq_proto::util" | "ureq::util")
 }

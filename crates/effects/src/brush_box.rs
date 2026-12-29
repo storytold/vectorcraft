@@ -14,10 +14,10 @@ use crate::reshape::{as_art, geometry_effects};
 pub type BrushBox<'a> = &'a mut dyn FnMut(&BezPath, &StrokeLayer, &mut usize) -> Option<Rect>;
 
 /// The box of the brush art that the brushed strokes of `n`, and of the objects in it and in the
-/// symbols it shows, draw: along the paths they follow once geometry effects and live objects have
-/// reshaped them. Hidden art, guides and template layers draw none, and a clip group or clipping
-/// layer only its clipping path's. `n` itself counts as visible. Raster effects are not measured, and nor are gradient meshes and
-/// placed files. `Some(None)` when `n` draws no brush art, and `None` when it can't be told: past
+/// symbols and placed files it shows, draw: along the paths they follow once geometry effects and live
+/// objects have reshaped them. Hidden art, guides and template layers draw none, and a clip group or clipping
+/// layer only its clipping path's. A placed file that is not read draws none. `n` itself counts as visible. Raster
+/// effects are not measured, and nor are gradient meshes. `Some(None)` when `n` draws no brush art, and `None` when it can't be told: past
 /// `left` objects and anchors, in art nested too deep, for 3D and halftone effects, and where the reshaped
 /// art can't be made.
 pub fn brush_art_box(doc: &Document, n: &Node, left: &mut usize, brush: BrushBox<'_>) -> Option<Option<Rect>> {
@@ -102,6 +102,14 @@ impl Measure<'_> {
                 if geometry_effects(n).is_empty() {
                     let (art, _) = crate::expanded_live_group_charged(doc, n, self.left)?;
                     return self.members(&art);
+                }
+                self.members(&as_art(doc, n, None)?)
+            }
+            NodeKind::PlacedDocument(p) => {
+                let Some(read) = p.art_read(doc).0 else { return Some(None) };
+                self.take(read.shown_art().count_with_masks())?;
+                if geometry_effects(n).is_empty() {
+                    return p.art_in(n, doc).iter().try_fold(None, |b, art| Some(union_opt(b, self.object(art)?)));
                 }
                 self.members(&as_art(doc, n, None)?)
             }

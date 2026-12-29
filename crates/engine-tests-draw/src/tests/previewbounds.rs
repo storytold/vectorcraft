@@ -497,9 +497,12 @@ fn a_blur_and_a_shadow_reach_apart() {
     let id = square_with(&mut s, 100.0, "blur.gaussian", json!({"radius": 6}), None);
     run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(50.0, 0.0, 0.0), "ids": [id.0], "item": null}));
     preview(&mut s, true);
-    // The shadow is cast by the art before the blur: it ends at x 250, and the blur reaches 6 pt
-    // round the square.
-    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(94.0, 94.0, 250.0, 206.0));
+    // The blur reaches 6 pt round the square, and the blurred square casts the shadow 50 pt right of it.
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(94.0, 94.0, 256.0, 206.0));
+    let id = square_with(&mut s, 400.0, "stylize.dropShadow", shadow(50.0, 0.0, 0.0), None);
+    run(&mut s, "effect.apply", json!({"effect": "blur.gaussian", "params": {"radius": 6}, "ids": [id.0], "item": null}));
+    // Listed after the shadow, the blur spreads the shadow with the square.
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(394.0, 94.0, 556.0, 206.0));
 }
 
 #[test]
@@ -1736,11 +1739,12 @@ fn mirrored_preview_clamps_only_in_page_basis_unless_numeric_sizing_opts_out() {
 #[test]
 fn transform_review_rejects_a_preview_floor_that_would_put_area_type_out_of_range() {
     let mut s = session();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
     let area = json!({"x": 0, "y": 0, "size": 12, "area": {"width": 100, "height": 100}, "text": "Area type"});
     let id = NodeId(run(&mut s, "text.create", area)["id"].as_u64().unwrap());
     preview(&mut s, false);
     let before = s.doc().unwrap().doc.node(id).unwrap().clone();
-    let mut params = json!({"basis": "page", "width": -0.001, "typeAreas": true, "origin": [3_999_900, 0]});
+    let mut params = json!({"basis": "page", "width": -0.001, "typeAreas": true, "origin": [999_950_000, 0]});
     s.begin_interaction("Set Bounds").unwrap();
     let err = s.preview("object.setBounds", &params).unwrap_err();
     assert!(err.to_string().contains("outside its allowed range"), "{err}");

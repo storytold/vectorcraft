@@ -32,11 +32,11 @@ const KEPT: usize = 8;
 
 /// A halftone art kept: the object it was made for, what that read from the document, whether its
 /// 3D effects were sampled at Low quality ([`RenderOptions::three_d_draft`]), and the art (`None`:
-/// the object draws as it is), with the trimming key, whether sampling reported a stroke lobe fallback
-/// or left white strokes in the dots, the local and mounted brush libraries, with whether open paths
-/// draw without their fills in the local one and in the object, and the pattern tiles sampled, which
-/// tell where the art can be used again ([`Nesting::serves`]).
-type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, (Option<Value>, bool, bool), Option<PlacedBrushIdentity>, Nesting);
+/// the object draws as it is), with the trimming key, warnings from sampling, the local and mounted
+/// brush libraries, and whether open paths draw without their fills in the library and in the
+/// object. The pattern tiles sampled tell where the art can be used again ([`Nesting::serves`]).
+type Kept =
+    (Node, Found, bool, Option<Node>, u64, bool, crate::paint::DrawWarnings, (Option<Value>, bool, bool), Option<PlacedBrushIdentity>, Nesting);
 
 #[cfg(not(test))]
 static CACHE: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
@@ -361,33 +361,31 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let found_art = with_cache(|cache| {
         let at = cache.iter().position(same)?;
         let kept = cache.remove(at);
-        let (_, _, _, art, _, fallback, uncut, _, _, nesting) = &kept;
-        if *fallback {
+        let (_, _, _, art, _, fallback, warnings, _, _, nesting) = &kept;
+        let found = (art.clone(), *fallback, warnings.clone(), *nesting);
+        cache.insert(0, kept);
+        Some(found)
+    });
+    if let Some((art, fallback, warnings, nesting)) = found_art {
+        if fallback {
             note_lobe_fallback();
         }
-        if *uncut {
-            add_uncut_strokes(1);
-        }
+        warnings.replay();
         nesting.note();
-        let art = art.clone();
-        cache.insert(0, kept);
-        Some(art)
-    });
-    if let Some(art) = found_art {
         return art;
     }
     // Sampling draws other objects that may have the effect: not inside `with_cache`.
-    let uncut_before = uncut_strokes();
+    let warnings = crate::paint::DrawMark::now();
     let previews = crate::placed_document::stand_ins();
     let ((art, fallback), nesting) = with_nesting(|| with_lobe_fallback(|| make(doc, n, &ht, draft)));
     if crate::placed_document::stand_ins() != previews {
         // Sampled from the preview of a file that is being read: made again once it is.
         return art;
     }
-    let uncut = uncut_strokes() != uncut_before;
+    let warnings = warnings.warnings();
     let brushes = (brushes.0.cloned(), brushes.1, brushes.2);
     with_cache(|cache| {
-        cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, brushes, mounted, nesting));
+        cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, warnings, brushes, mounted, nesting));
         cache.truncate(KEPT);
     });
     art
