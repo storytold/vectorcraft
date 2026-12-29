@@ -20,12 +20,96 @@ const MAX_TARGET_SEGMENTS: usize = 512;
 
 #[derive(Clone, Default)]
 pub(super) struct StrokeTargets {
-    candidates: Arc<[Candidate]>,
+    index: Option<Arc<StrokeIndex>>,
 }
 
 struct Candidate {
     node: Arc<Node>,
     reach: Rect,
+    // Front-to-back position before the spatial sort.
+    order: usize,
+}
+
+struct StrokeIndex {
+    candidates: Vec<Candidate>,
+    tree: CandidateTree,
+}
+
+struct CandidateTree {
+    reach: Rect,
+    first: usize,
+    entries: CandidateEntries,
+}
+
+enum CandidateEntries {
+    Leaf(std::ops::Range<usize>),
+    Branch(Box<[CandidateTree; 2]>),
+}
+
+type RankedCandidate<'a> = (f64, &'a Candidate);
+
+fn candidate_order(a: (f64, usize), b: (f64, usize)) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+}
+
+impl CandidateTree {
+    fn build(candidates: &mut [Candidate], start: usize) -> Option<Self> {
+        let reach = candidates.iter().map(|c| c.reach).reduce(Rect::union)?;
+        let first = candidates.iter().map(|c| c.order).min()?;
+        let entries = if candidates.len() <= 8 {
+            CandidateEntries::Leaf(start..start + candidates.len())
+        } else {
+            let horizontal = reach.width() >= reach.height();
+            let center = |r: Rect| if horizontal { r.x0.midpoint(r.x1) } else { r.y0.midpoint(r.y1) };
+            let mid = candidates.len() / 2;
+            candidates.select_nth_unstable_by(mid, |a, b| center(a.reach).total_cmp(&center(b.reach)).then(a.order.cmp(&b.order)));
+            let (left, right) = candidates.split_at_mut(mid);
+            CandidateEntries::Branch(Box::new([Self::build(left, start)?, Self::build(right, start + mid)?]))
+        };
+        Some(Self { reach, first, entries })
+    }
+
+    fn collect<'a>(&self, candidates: &'a [Candidate], distance_sq: &impl Fn(Rect) -> f64, limit: f64, nearby: &mut Vec<RankedCandidate<'a>>) {
+        // The union bounds give a lower distance and the first rank gives a lower tie-break
+        // than any entry below this node. A full result can therefore prune the entire node.
+        let admits = |key: (f64, usize), nearby: &[RankedCandidate<'_>]| {
+            key.0 <= limit && (nearby.len() < MAX_VISITS || nearby.last().is_some_and(|&(d, c)| candidate_order(key, (d, c.order)).is_lt()))
+        };
+        if !admits((distance_sq(self.reach), self.first), nearby) {
+            return;
+        }
+        match &self.entries {
+            CandidateEntries::Leaf(range) => {
+                for c in &candidates[range.clone()] {
+                    let distance = distance_sq(c.reach);
+                    let key = (distance, c.order);
+                    if !admits(key, nearby) {
+                        continue;
+                    }
+                    let at = nearby.partition_point(|&(d, other)| candidate_order((d, other.order), key).is_lt());
+                    if nearby.len() == MAX_VISITS {
+                        nearby.pop();
+                    }
+                    nearby.insert(at, (distance, c));
+                }
+            }
+            CandidateEntries::Branch(children) => {
+                let mut nodes = children.each_ref();
+                nodes.sort_by(|a, b| candidate_order((distance_sq(a.reach), a.first), (distance_sq(b.reach), b.first)));
+                for node in nodes {
+                    node.collect(candidates, distance_sq, limit, nearby);
+                }
+            }
+        }
+    }
+}
+
+impl StrokeIndex {
+    fn nearby(&self, tol: f64, distance_sq: &impl Fn(Rect) -> f64) -> Vec<RankedCandidate<'_>> {
+        let mut nearby = Vec::with_capacity(MAX_VISITS.min(self.candidates.len()));
+        self.tree.collect(&self.candidates, distance_sq, tol * tol, &mut nearby);
+        nearby
+    }
 }
 
 #[derive(Default)]
@@ -56,7 +140,8 @@ impl StrokeTargets {
         skip.extend(exclude);
         let mut candidates = Vec::new();
         Self::collect(&art.doc.layers, art, &skip, visible, &mut candidates);
-        Self { candidates: candidates.into() }
+        let index = CandidateTree::build(&mut candidates, 0).map(|tree| Arc::new(StrokeIndex { candidates, tree }));
+        Self { index }
     }
 
     fn collect(nodes: &[Arc<Node>], art: SnapArt<'_>, skip: &HashSet<NodeId>, visible: Option<Rect>, candidates: &mut Vec<Candidate>) {
@@ -97,7 +182,7 @@ impl StrokeTargets {
                     }
                     let reach = straight_stroke_reach(path, stroke, bounds).unwrap_or(reach);
                     if visible.is_none_or(|area| overlaps(area, reach)) {
-                        candidates.push(Candidate { node: Arc::clone(node), reach });
+                        candidates.push(Candidate { node: Arc::clone(node), reach, order: candidates.len() });
                     }
                 }
                 _ => {}
@@ -106,27 +191,11 @@ impl StrokeTargets {
     }
 
     fn outlines(&self, tol: f64, distance_sq: impl Fn(Rect) -> f64) -> StrokeOutlines {
-        let mut nearby: Vec<_> = self
-            .candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| {
-                let distance = distance_sq(c.reach);
-                (distance <= tol * tol).then_some((distance, i, c))
-            })
-            .collect();
-        // Limit the expensive work to the nearest eligible strokes, keeping front-to-back
-        // order when the painted bounds are equally close.
-        let order = |a: &(f64, usize, &Candidate), b: &(f64, usize, &Candidate)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-        if nearby.len() > MAX_VISITS {
-            nearby.select_nth_unstable_by(MAX_VISITS, order);
-            nearby.truncate(MAX_VISITS);
-        }
-        nearby.sort_unstable_by(order);
         let mut out = StrokeOutlines::default();
+        let Some(index) = &self.index else { return out };
         let mut work =
             Work { expansion: MAX_EXPANSION, profile_curves: MAX_PROFILE_CURVES, boundary: MAX_BOUNDARY_WORK, large_boundary_available: true };
-        for (_, _, candidate) in nearby {
+        for (_, candidate) in index.nearby(tol, &distance_sq) {
             if out.segments.len() == MAX_TARGET_SEGMENTS || work.expansion == 0 || work.boundary == 0 {
                 break;
             }
@@ -466,6 +535,62 @@ mod tests {
         assert_eq!(queried.visits, 1);
         assert_eq!(queried.expansions, 1);
         assert_eq!(DrawSnap::default().press(&cx, Point::new(101.0, 99.0), &[], None), Point::new(100.0, 100.0));
+    }
+
+    #[test]
+    fn nearest_stroke_keeps_its_place_ahead_of_a_crowd_of_frontmost_strokes() {
+        let mut doc = Document::new(800.0, 400.0);
+        let layer = doc.layers[0].id;
+        let mut appearance = Appearance::default_art();
+        appearance.stroke_mut().unwrap().width = 1.0;
+        let mut add = |i, x| {
+            let id = doc.alloc_id();
+            let path = craft_geom::shapes::line(Point::new(x, 80.0), Point::new(x, 120.0));
+            doc.insert(Some(layer), i, Node::path(id, path, appearance.clone())).unwrap();
+            id
+        };
+
+        // The reverse drawing-order walk sees the nearer stroke after the entire crowd.
+        let nearest = add(0, 101.0);
+        let mut frontmost = add(1, 106.0);
+        for i in 2..=MAX_VISITS + 64 {
+            frontmost = add(i, 106.0);
+        }
+
+        let point = Point::new(100.0, 100.0);
+        let targets = StrokeTargets::gather((&doc).into(), &[], None);
+        let index = targets.index.as_ref().unwrap();
+        let at = Rect::from_points(point, point);
+        let ranked = index.nearby(8.0, &|reach| rect_distance_sq(reach, at));
+        assert_eq!(ranked.len(), MAX_VISITS, "overlapping candidates cannot grow the materialized result");
+        assert_eq!(ranked[0].1.node.id, nearest, "the cap cannot hide a closer stroke late in the walk");
+        // The shared x bounds of the crowd compare equally. Its first collected peer survives.
+        assert_eq!(ranked[1].1.node.id, frontmost);
+        assert!(targets.nearest(point, 8.0).unwrap().distance(Point::new(100.5, 100.0)) < OUTLINE_TOL);
+    }
+
+    #[test]
+    fn strokes_far_from_the_contact_do_not_need_individual_distance_checks() {
+        let mut doc = Document::new(100_000.0, 400.0);
+        let layer = doc.layers[0].id;
+        let mut appearance = Appearance::default_art();
+        appearance.stroke_mut().unwrap().width = 1.0;
+        for i in 0..1024 {
+            let id = doc.alloc_id();
+            let x = 100.0 + 80.0 * f64::from(i);
+            let path = craft_geom::shapes::line(Point::new(x, 80.0), Point::new(x, 120.0));
+            doc.insert(Some(layer), 0, Node::path(id, path, appearance.clone())).unwrap();
+        }
+        let targets = StrokeTargets::gather((&doc).into(), &[], None);
+        let index = targets.index.as_ref().unwrap();
+        let at = Rect::from_points(Point::new(100.0, 100.0), Point::new(100.0, 100.0));
+        let checks = std::cell::Cell::new(0);
+        let ranked = index.nearby(2.0, &|reach| {
+            checks.set(checks.get() + 1);
+            rect_distance_sq(reach, at)
+        });
+        assert_eq!(ranked.len(), 1);
+        assert!(checks.get() < 64, "distant branches are rejected as a unit: {} checks", checks.get());
     }
 
     #[test]
