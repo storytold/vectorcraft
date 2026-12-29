@@ -174,6 +174,12 @@ fn repeated(n: &Arc<Node>, a: &Around, inner: &[Around], drawn: Option<Drawn>, p
     }
     // The copies scale the strokes of type, including type in symbols.
     let scales = drawn.reach > 0.0 && holds_type(n, true);
+    let bends_strokes = reach > 0.0
+        && !matches!(n.kind, NodeKind::Text(_))
+        && inner
+            .iter()
+            .take(painter)
+            .any(|a| matches!(&a.node.kind, NodeKind::Envelope { options, .. } if options.distort_appearance && !options.keep_stroke_weight));
     let outline = r.clip_bounds();
     let mut excess = None;
     let mut all: Option<Drawn> = None;
@@ -186,16 +192,27 @@ fn repeated(n: &Arc<Node>, a: &Around, inner: &[Around], drawn: Option<Drawn>, p
     for span in a.copies.get_or_init(|| r.copy_spans(measure.symbols)).iter().filter(|span| span.draws(a.child)) {
         let linear = span.linear();
         let lays_out_again = measure.symbols.lays_out_repeats_again(source, linear);
-        let mut copy = if (lays_out_again || !keeps_axes(linear)) && measure.takes(source) {
+        let stretch = if bends_strokes || lays_out_again { max_stretch(linear) } else { 1.0 };
+        let least = if bends_strokes { linear.determinant().abs() / stretch.max(f64::MIN_POSITIVE) } else { 1.0 };
+        let rescales_strokes = bends_strokes && ((stretch - 1.0).abs() > 1e-9 || (least - 1.0).abs() > 1e-9);
+        let mut copy = if (lays_out_again || !keeps_axes(linear) || rescales_strokes) && measure.takes(source) {
             let Some(copy) = copied(source, inner, painter, reach, linear, measure) else { continue };
             copy
-        } else if lays_out_again {
-            // The new layout can reach past the turned boxes of both the art and its clip.
-            let (x, y) = *excess.get_or_insert_with(|| most_turned_excess(std::slice::from_ref(source), measure.symbols));
-            let stretch = max_stretch(linear);
-            drawn.placed(|b| linear.transform_rect_bbox(b).inflate(x * stretch, y * stretch))
         } else {
-            drawn.placed(|b| linear.transform_rect_bbox(b))
+            let (x, y) = if lays_out_again {
+                // The new layout can reach past the turned boxes of both the art and its clip.
+                let (x, y) = *excess.get_or_insert_with(|| most_turned_excess(std::slice::from_ref(source), measure.symbols));
+                (x * stretch, y * stretch)
+            } else {
+                (0.0, 0.0)
+            };
+            let mut copy = drawn.placed(|b| linear.transform_rect_bbox(b).inflate(x, y));
+            // Allow for the stroke reach the transform removes from the art box.
+            if rescales_strokes {
+                let lost = reach * (1.0 - least).max(0.0);
+                copy.art = copy.art.inflate(lost, lost);
+            }
+            copy
         };
         if scales {
             let [xx, yx, xy, yy, ..] = linear.as_coeffs();

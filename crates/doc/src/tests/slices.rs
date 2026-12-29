@@ -274,6 +274,32 @@ fn a_slice_in_a_repeat_covers_the_copies() {
 }
 
 #[test]
+fn a_slice_keeps_the_bent_stroke_in_smaller_repeater_copies() {
+    let square = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let mut envelope = envelope_onto(110, vec![sliced(101, square, 4.0)], square);
+    let NodeKind::Envelope { options, .. } = &mut envelope.kind else { panic!("an envelope") };
+    *options = crate::live::EnvelopeOptions::NEW;
+    let boundary = Arc::new(Node::path(NodeId(103), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)), stroked(0.0)));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(envelope.clone())], boundary);
+    let crate::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.content = 50.0;
+    grid.clipped = false;
+    let want = spec
+        .transforms(None)
+        .into_iter()
+        .map(|transform| {
+            assert!(transform.as_coeffs()[0] < 1.0);
+            let mut copy = envelope.clone();
+            copy.transform(transform, false);
+            slices_in(copy)[0].1
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap();
+    let got = slices_in(Node::new(NodeId(100), NodeKind::Repeat(spec)));
+    assert_slices("smaller copies", &got, &[(101, [want.x0, want.y0, want.x1, want.y1])]);
+}
+
+#[test]
 fn a_slice_in_a_distorted_repeater_uses_the_whole_repeat_box() {
     let outline = Rect::new(0.0, 0.0, 10.0, 10.0);
     let near = sliced(101, outline, 0.0);
