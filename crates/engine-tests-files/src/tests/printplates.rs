@@ -355,16 +355,17 @@ fn skip_blank_keeps_an_artboard_with_crop_marks_around_unpainted_art() {
 
 /// Crop Marks inside a symbol or repeat, and those on the copies that a Transform effect makes, print
 /// with Skip Blank Artboards where their lines are: an artboard with the lines prints, and one between
-/// the lines around larger art is blank.
+/// the lines around larger art is blank. The marks around art in a scaled instance keep their size.
 #[test]
 fn skip_blank_counts_crop_marks_inside_an_object_where_their_lines_are() {
     let (within, beyond) = (Rect::new(350.0, 50.0, 450.0, 150.0), Rect::new(250.0, -50.0, 550.0, 250.0));
     let beside = Rect::new(285.0, 50.0, 297.0, 150.0);
+    // The marks end 27 pt from the art, at x = 287. Marks scaled by 3 would end at x = 341.
+    let short = Rect::new(200.0, 50.0, 260.0, 150.0);
     for kind in ["symbol", "scaled symbol", "nested symbol", "repeat", "copies", "copies of a group"] {
-        // The nested instance's marks reach the page from farther away than unscaled marks.
-        let beside = if kind == "nested symbol" { Rect::new(200.0, 50.0, 260.0, 150.0) } else { beside };
-        for (area, pages) in [(within, 2), (beyond, 1), (beside, 2)] {
-            if kind == "repeat" && area == beside {
+        for (area, pages) in [(within, 2), (beyond, 1), (beside, 2), (short, 1)] {
+            // The second copy of the repeat is on the artboard in these two.
+            if kind == "repeat" && (area == beside || area == short) {
                 continue;
             }
             let mut s = session();
@@ -430,11 +431,11 @@ fn skip_blank_counts_crop_marks_inside_an_object_where_their_lines_are() {
 fn skip_blank_keeps_pages_reached_only_by_rotated_symbol_crop_marks() {
     let mut s = session();
     square(&mut s, 20.0, 100.0, black());
-    // A 20 pt square rotated 45 degrees and translated to (345, 100) spans
-    // x = 345 ± 20/√2 (about 330.86 to 359.14). The marks run 9 to 27 pt
-    // out from its corners. The outward marks from (20, 0) and (0, 20)
-    // pass through (345 ± 40/√2, 100 + 40/√2), about (373.28, 128.28)
-    // and (316.72, 128.28).
+    // A 20 pt square rotated 45 degrees about its corner at (345, 100) spans
+    // x = 345 ± 20/√2 (about 330.86 to 359.14) and y = 100 to 100 + 40/√2
+    // (about 128.28). The marks are upright around that box: the horizontal
+    // ones at its bottom edge run 9 to 27 pt out from its sides, x = 303.86
+    // to 321.86 and 368.14 to 386.14 at y = 128.28.
     // Both pages meet these lines and lie outside the square's box.
     run(&mut s, "artboard.new", json!({"x": 365, "y": 119, "width": 15, "height": 16}));
     run(&mut s, "artboard.new", json!({"x": 310, "y": 119, "width": 15, "height": 16}));

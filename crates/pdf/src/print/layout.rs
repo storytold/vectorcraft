@@ -303,8 +303,8 @@ impl<'a> Blanks<'a> {
         }
         // Its raster effects paint past the members, so members that far from `r` count.
         let spreads = lists().flatten().any(|e| e.visible);
-        let bounds = if spreads { n.visual_bounds_with(&self.measure.roomy).unwrap_or_default() } else { Rect::ZERO };
-        let spread = lists().map(|fx| vectorcraft_effects::outset(fx, bounds, n.id.0)).fold(0.0, f64::max);
+        let bounds = if spreads { n.visual_bounds_with(&self.measure.roomy) } else { None };
+        let spread = lists().map(|fx| vectorcraft_effects::outset(fx, bounds.unwrap_or_default(), n.id.0)).fold(0.0, f64::max);
         let r = r.inflate(spread, spread);
         // The fills and strokes of the layer or group paint the shapes of its members, or of its
         // clipping path, where those draw nothing themselves, and strokes reach past the shapes.
@@ -346,8 +346,9 @@ impl<'a> Blanks<'a> {
             None => r,
         };
         let members = || children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_at).map(|(_, c)| c);
-        // Some effects of the layer or group draw where its members draw nothing.
-        members().any(|c| self.draws(c, r)) || (self.effects_draw(n) && members().any(|c| covers(&self.measure, c, r)))
+        // Some effects of the layer or group draw where its members draw nothing, between them too.
+        members().any(|c| self.draws(c, r))
+            || (self.effects_draw(n) && (bounds.is_some_and(|b| overlaps(b, r)) || members().any(|c| covers(&self.measure, c, r))))
     }
 
     /// Does `n` draw, its box reaching into `r`? The Crop Marks around it, and those around the type path
