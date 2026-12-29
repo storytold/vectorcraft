@@ -763,14 +763,14 @@ fn needs_full_size(n: &Node) -> bool {
 /// of those whose art draws a blend, has an opacity mask that isn't linked to its object, or has an
 /// envelope that bends pattern tiles ([`bends_tiles`]): in the art itself, its opacity masks' art, a
 /// file it places (`files`), or the art of a symbol that one of these shows, at any depth. A symbol
-/// whose art shows one with guides is among them too. So are those of `sized`, whose effects have a
-/// size of their own ([`super::expanded::symbols_shaped_at_size`]).
-pub(in crate::ai_editing) fn symbols_at_full_size(doc: &Document, sized: &HashSet<String>, files: &mut FileBlends) -> HashSet<String> {
+/// whose art shows one with guides is among them too. So are those in `shaped`, whose effects are
+/// applied where an instance puts the art ([`super::expanded::ShapedSymbols`]).
+pub(in crate::ai_editing) fn symbols_at_full_size(doc: &Document, shaped: &HashSet<&String>, files: &mut FileBlends) -> HashSet<String> {
     // The symbols whose art shows each symbol.
     let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut todo: Vec<&str> = vec![];
     for s in &doc.symbols {
-        let mut holds = doc.symbol_nine_slice(&s.name).is_some() || sized.contains(&s.name);
+        let mut holds = doc.symbol_nine_slice(&s.name).is_some() || shaped.contains(&s.name);
         walk_with_masks(&s.art, &mut |n| {
             holds |= match &n.kind {
                 NodeKind::Blend { .. } => true,

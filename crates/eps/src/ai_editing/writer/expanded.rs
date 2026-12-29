@@ -123,30 +123,101 @@ fn bakes_more_than_type(n: &Node) -> bool {
     }
 }
 
-/// Does an effect of `n` itself make its shape by lengths or directions of its own, which an instance
-/// that places the art doesn't scale or turn: a geometry effect, on a fill or stroke too, a 3D effect,
-/// Crop Marks, a vector bevel or a halftone?
-fn shaped_at_size(n: &Node) -> bool {
-    vectorcraft_effects::has_geometry(&n.appearance.effects)
-        || n.appearance.items.iter().any(|i| vectorcraft_effects::has_geometry(i.effects()))
-        || vectorcraft_effects::has_revolve(n)
-        || vectorcraft_effects::has_solid(n)
-        || vectorcraft_effects::has_crop_marks(n)
-        || vectorcraft_effects::has_vector_bevel(n)
-        || vectorcraft_effects::addons::halftone::has_halftone(n)
+/// The symbols whose art has effects that change its shape, which the canvas applies after an instance
+/// has placed the art, by how the instance changes what they give.
+#[derive(Default)]
+pub(in crate::ai_editing) struct ShapedSymbols {
+    /// Those with an effect that has a length of its own, such as Offset Path: only an instance that
+    /// moves the art leaves its result as it is.
+    pub(super) sized: HashSet<String>,
+    /// Those with another one, such as a Warp, which follows the art's box but not a turn, a mirror or
+    /// a stretch of it, and those that show one of these or of [`Self::sized`] at any depth.
+    pub(super) upright: HashSet<String>,
+    /// Those with one of either kind whose art can't be baked on its own ([`bakes_apart`]).
+    pub(super) kept: HashSet<String>,
 }
 
-/// The symbols of `doc`, before baking, whose art has an effect that makes a shape by lengths or
-/// directions of its own ([`shaped_at_size`]), the opacity masks in it included. The canvas applies it
-/// after placing an instance, so what baking makes of the art in the symbol's space is right only where
-/// an instance just moves it. Type alone isn't looked at: it is told of by [`styles::unbaked_type`].
-pub(in crate::ai_editing) fn symbols_shaped_at_size(doc: &Document) -> HashSet<String> {
-    let shaped = |art: &Node| {
-        let mut found = false;
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= !is_type(n) && shaped_at_size(n));
+impl ShapedSymbols {
+    /// Those of `doc`, which isn't baked yet. Symbols where only type has such effects aren't among
+    /// them: [`super::styles::unbaked_type`] tells of them.
+    pub(in crate::ai_editing) fn of(doc: &Document) -> Self {
+        let mut found = Self::default();
+        let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
+        for s in &doc.symbols {
+            let (mut shaped, mut sized) = (false, false);
+            vectorcraft_doc::swatches::walk_with_masks(&s.art, &mut |n| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                    shown_by.entry(symbol).or_default().push(&s.name);
+                }
+                if !is_type(n) {
+                    let (any, with_lengths) = shaping_effects(n);
+                    (shaped, sized) = (shaped || any, sized || with_lengths);
+                }
+            });
+            let into = match (shaped && !bakes_apart(&s.art, doc), sized) {
+                (true, _) => &mut found.kept,
+                (false, true) => &mut found.sized,
+                (false, false) if shaped => &mut found.upright,
+                _ => continue,
+            };
+            into.insert(s.name.clone());
+        }
+        let mut todo: Vec<&str> =
+            doc.symbols.iter().map(|s| s.name.as_str()).filter(|s| found.sized.contains(*s) || found.upright.contains(*s)).collect();
+        while let Some(name) = todo.pop() {
+            for holder in shown_by.get(name).into_iter().flatten() {
+                if !found.sized.contains(*holder) && !found.kept.contains(*holder) && found.upright.insert((*holder).to_string()) {
+                    todo.push(holder);
+                }
+            }
+        }
         found
-    };
-    doc.symbols.iter().filter(|s| shaped(&s.art)).map(|s| s.name.clone()).collect()
+    }
+
+    /// Does an instance that places the art of `symbol` by `xf` change what its effects give?
+    pub(super) fn changed_by(&self, symbol: &str, xf: Affine) -> bool {
+        (self.sized.contains(symbol) && !symbols::only_moves(xf)) || (self.upright.contains(symbol) && !scales_evenly(xf))
+    }
+
+    /// The names of all of them that can be baked where they are placed.
+    pub(in crate::ai_editing) fn baked_where_placed(&self) -> impl Iterator<Item = &String> {
+        self.sized.iter().chain(&self.upright)
+    }
+}
+
+/// Does `xf` scale evenly, without a turn or a mirror?
+fn scales_evenly(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let near = 1e-9 * a.abs().max(1.0);
+    a > 0.0 && (a - d).abs() < near && b.abs() < near && c.abs() < near
+}
+
+/// Has `n` itself an effect that changes its shape, on a fill or stroke too, and has one of them a
+/// length of its own? A plug-in's can have lengths that nothing tells of.
+fn shaping_effects(n: &Node) -> (bool, bool) {
+    let effects = || n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).filter(|e| e.visible);
+    let own_size = vectorcraft_effects::has_crop_marks(n)
+        || vectorcraft_effects::has_vector_bevel(n)
+        || vectorcraft_effects::addons::halftone::has_halftone(n)
+        || vectorcraft_effects::has_plugin_effect(n);
+    let solid = vectorcraft_effects::has_revolve(n) || vectorcraft_effects::has_solid(n);
+    // Glyph outlines and the open or closed parts of a path are the same at any size and direction.
+    let same = |e: &Effect| e.id == "path.outlineObject" || vectorcraft_doc::open_fills::is_part_effect(&e.id);
+    let geometry = |e: &&Effect| vectorcraft_effects::is_geometry(&e.id) && !same(e);
+    let sized = own_size || solid || effects().filter(geometry).any(has_length);
+    (sized || effects().any(|e| geometry(&e)), sized)
+}
+
+/// Has `e` a length other than 0 among the parameters it works with? Roughen has its points per inch,
+/// and Outline Stroke the stroke's weight.
+fn has_length(e: &Effect) -> bool {
+    if matches!(e.id.as_str(), "distort.roughen" | "path.outlineStroke") {
+        return true;
+    }
+    let params = vectorcraft_effects::merged_params(&e.id, &e.params);
+    let mut scaled = Effect { params: params.clone(), ..e.clone() };
+    vectorcraft_effects::scale_effect(&mut scaled, 2.0);
+    scaled.params != params
 }
 
 /// Note in `kept`, by id, whether baking keeps the shape of each object of `n`, the art of its opacity
@@ -203,7 +274,7 @@ fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, kept: &HashMap<N
         || art.extras().mask.as_ref().is_some_and(|m| m.linked && cut_by_guides(&m.art, map, doc, kept))
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
     /// Write an instance as the art it places when it fits in the symbol budget. `xf` and `source`: the
     /// transform and the symbol's art that [`Self::symbol_placement`] gives.
     pub(super) fn expanded_instance(&mut self, n: &Node, symbol: &str, xf: Affine, source: &Arc<Node>) {
@@ -289,14 +360,12 @@ impl Writer<'_> {
     /// instance can't place `art`, the symbol's art as [`Self::instance_source`] has it, as the canvas
     /// draws it: when its changes reach a part that baking made other art of
     /// ([`symbols::names_same_parts`]), when 9-slice guides cut it (`sliced`) and effects reshape its
-    /// objects, which can reach over the guides then, or when `xf`, which places it, does more than move
-    /// a symbol of [`Self::sized_symbols`]. `None` for other instances and for art that can't be baked on
+    /// objects, which can reach over the guides then, or when `xf`, which places it, changes what its effects
+    /// give ([`ShapedSymbols::changed_by`]). `None` for other instances and for art that can't be baked on
     /// its own ([`bakes_apart`]). On a large canvas it is given only for the last reason
-    /// ([`Self::live_sized_art`]). It has short names for the long ones ([`Self::art_to_copy`]).
+    /// ([`Self::live_shaped_art`]). It has short names for the long ones ([`Self::art_to_copy`]).
     pub(super) fn unbaked_instance_art(&mut self, n: &Node, symbol: &str, art: &Node, xf: Affine, sliced: bool) -> Option<Node> {
-        if !symbols::only_moves(xf)
-            && let Some(live) = self.live_sized_art(symbol)
-        {
+        if let Some(live) = self.live_shaped_art(symbol, xf) {
             return Some(vectorcraft_brush::instance_art(&self.art_to_copy(live), n));
         }
         if !self.symbols_live {
@@ -310,20 +379,27 @@ impl Writer<'_> {
         bakes_apart(live, self.doc).then(|| vectorcraft_brush::instance_art(&self.art_to_copy(live), n))
     }
 
-    /// The art before baking of `symbol`, one of [`Self::sized_symbols`], to bake where it is placed. `None`
-    /// for other symbols and, with a warning, for art that can't be baked on its own ([`bakes_apart`]).
-    /// On a large canvas the art is placed at the document's own size ([`Self::places_at_full_size`]).
-    pub(super) fn live_sized_art(&mut self, symbol: &str) -> Option<&'a Arc<Node>> {
-        if !self.sized_symbols.contains(symbol) {
+    /// The art before baking of `symbol`, to bake where `xf` places it, when that changes what its effects
+    /// give ([`ShapedSymbols::changed_by`]). On a large canvas it is placed at the document's own size
+    /// ([`Self::places_at_full_size`]), but in a pattern's tiles, which take the baked art with a warning.
+    pub(super) fn live_shaped_art(&mut self, symbol: &str, xf: Affine) -> Option<&'a Arc<Node>> {
+        self.warn_kept_effects(symbol, xf);
+        if !self.shaped_symbols.changed_by(symbol, xf) {
             return None;
         }
-        let doc = self.live;
-        let live = &doc.symbols.iter().find(|s| s.name == symbol)?.art;
-        if !(self.symbols_live || self.places_at_full_size(symbol)) || !bakes_apart(live, self.doc) {
+        if !self.symbols_live && !self.places_at_full_size(symbol) {
             self.warn(SYMBOL_SIZE_EFFECTS);
             return None;
         }
-        Some(live)
+        let doc = self.live;
+        doc.symbols.iter().find(|s| s.name == symbol).map(|s| &s.art)
+    }
+
+    /// Warn when `xf` does more than move the art of `symbol`, whose effects can't be applied there.
+    pub(super) fn warn_kept_effects(&mut self, symbol: &str, xf: Affine) {
+        if self.shaped_symbols.kept.contains(symbol) && !symbols::only_moves(xf) {
+            self.warn(SYMBOL_SIZE_EFFECTS);
+        }
     }
 
     /// `art` from [`Self::unbaked_instance_art`] as an instance places it and baking leaves it there.

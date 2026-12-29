@@ -376,8 +376,60 @@ fn effects_in_a_symbols_art_have_their_size_in_each_instance() {
     }
 }
 
-/// The same in a symbol inside another, on an instance with an effect of its own or that scales the
-/// effects, in an inline graphic and on a large canvas.
+/// A Warp follows the box of the art, so an instance that scales it evenly stays an instance. One that
+/// turns, mirrors or stretches it is written as its art.
+#[test]
+fn an_even_scale_keeps_an_instance_of_warped_art() {
+    let placed = [
+        ("scaled", Affine::scale(4.0), true),
+        ("turned", Affine::rotate(0.5), false),
+        ("mirrored", Affine::scale_non_uniform(1.0, -1.0), false),
+        ("stretched", Affine::scale_non_uniform(4.0, 2.0), false),
+    ];
+    for (how, xf, live) in placed {
+        let doc = shaped_badge(fx("warp.arc", serde_json::json!({"bend": 50})), Affine::translate((150.0, 120.0)) * xf);
+        let back = read_back(&doc);
+        let one = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(one.kind, NodeKind::SymbolInstance { .. }), live, "{how}");
+        if !live {
+            assert_same_shapes(&path_shapes(&back), &drawn_on_canvas(&doc), how);
+        }
+    }
+}
+
+/// Outline Object gives the same shape at any size, so its instances stay instances.
+#[test]
+fn an_effect_that_keeps_the_shape_keeps_an_instance() {
+    let turned = Affine::translate((150.0, 120.0)) * Affine::rotate(0.5) * Affine::scale(4.0);
+    let back = read_back(&shaped_badge(fx("path.outlineObject", serde_json::json!({})), turned));
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+}
+
+/// 9-slice guides cut the art before its effects are applied, as on the canvas.
+#[test]
+fn effects_in_a_sliced_symbols_art_have_their_size() {
+    let xf = Affine::translate((150.0, 120.0)) * Affine::scale_non_uniform(6.0, 3.0);
+    let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 3})), xf);
+    doc.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    assert_same_shapes(&path_shapes(&read_back(&doc)), &drawn_on_canvas(&doc), "9-slice");
+}
+
+/// Art with an opacity mask that has effects can't be baked where it is placed, and the save says so.
+#[test]
+fn effects_that_keep_their_size_in_the_symbol_warn() {
+    let warned = |xf: Affine| {
+        let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 3})), Affine::translate((150.0, 120.0)) * xf);
+        let mut mask = square(&mut doc, Rect::new(-9.0, -9.0, 9.0, 9.0), Color::WHITE);
+        mask.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 1}))];
+        let art = Arc::make_mut(&mut doc.symbols[0].art);
+        Arc::make_mut(&mut art.children_mut().unwrap()[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        private_data(&doc, &opts()).unwrap().1.iter().any(|w| w == writer::SYMBOL_SIZE_EFFECTS)
+    };
+    assert!(warned(Affine::scale(4.0)) && !warned(Affine::IDENTITY));
+}
+
+/// The same in a symbol inside another, on an instance with an effect of its own, in an
+/// inline graphic and on a large canvas.
 #[test]
 fn effects_in_a_symbols_art_have_their_size_wherever_it_is_placed() {
     let offset = || fx("path.offsetPath", serde_json::json!({"offset": 3}));
@@ -390,13 +442,7 @@ fn effects_in_a_symbols_art_have_their_size_wherever_it_is_placed() {
     let mut own = shaped_badge(offset(), xf);
     let id = own.layers[0].children().unwrap()[0].id;
     own.node_mut(id).unwrap().appearance.effects.push(offset());
-    // Scale Strokes & Effects on: the instance scales the effect as well.
-    let mut scaled = shaped_badge(offset(), xf);
-    let id = scaled.layers[0].children().unwrap()[0].id;
-    scaled.node_mut(id).unwrap().scale_art_strokes(4.0);
-    for (what, doc) in
-        [("nested", nested), ("own effect", own), ("scaled effects", scaled), ("large canvas", on_large_canvas(shaped_badge(offset(), xf)))]
-    {
+    for (what, doc) in [("nested", nested), ("own effect", own), ("large canvas", on_large_canvas(shaped_badge(offset(), xf)))] {
         assert_same_shapes(&path_shapes(&read_back(&doc)), &drawn_on_canvas(&doc), what);
     }
 
