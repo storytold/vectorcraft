@@ -83,6 +83,7 @@ use vectorcraft_plugins::picked::PickedFiles;
 
 mod context;
 mod mapped_art;
+mod reshaped;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
 #[cfg(test)]
 pub(crate) use mapped_art::GeometryLimit;
@@ -711,15 +712,9 @@ impl FilterRun {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
             // Type whose text the output changed is laid out again.
-            let retyped: Vec<NodeId> = ids
-                .iter()
-                .copied()
-                .filter(|&id| match (d.node(id).map(|n| &n.kind), now.node(id).map(|n| &n.kind)) {
-                    (Some(NodeKind::Text(new)), Some(NodeKind::Text(old))) => new.runs != old.runs || new.paras != old.paras || new.para != old.para,
-                    _ => false,
-                })
-                .collect();
+            let retyped = retyped(now, &d, &ids);
             super::typecmd::refresh_bounds_of(&mut d, &retyped);
+            art.check_reshaped(Some((now, inputs.as_slice())), &d, &ids)?;
             if let Some(data) = data.clone() {
                 d.set_plugin_data(&m.id, data);
             }
@@ -774,6 +769,15 @@ impl FilterRun {
         }
         Ok(out)
     }
+}
+
+/// The type of `ids` whose text or paragraph settings are others in `new` than in `old`.
+fn retyped(old: &Document, new: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let changed = |id: &NodeId| match (new.node(*id).map(|n| &n.kind), old.node(*id).map(|n| &n.kind)) {
+        (Some(NodeKind::Text(new)), Some(NodeKind::Text(old))) => new.runs != old.runs || new.paras != old.paras || new.para != old.para,
+        _ => false,
+    };
+    ids.iter().copied().filter(changed).collect()
 }
 
 /// Whether layer lists `a` and `b` hold the same art: a layer that is shared is not compared again.
@@ -1492,7 +1496,8 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// Admits the effect records a filter returned for object `n` (written, its effects still its own)
 /// as `effect.apply` would apply them: each new record a known effect (one of ours, or an installed
 /// live-effect plug-in) with parameters it takes, filled in to their defaults. A record the object
-/// already had stays as it was. An object takes one 3D effect (its fills' and strokes' own
+/// already had stays as it was, and [`MappedArt::check_reshaped`] counts the 3D effects among those
+/// that build from another shape now. An object takes one 3D effect (its fills' and strokes' own
 /// counted), which must fit it and, with those of the whole output, the limit on building them
 /// ([`MappedArt::within_geometry`]), and the `textureImage` of an effect with Load Texture (Glass,
 /// Texturizer, Rough Pastels) comes as the effect stores it, never as a file to read: a plug-in
@@ -1538,6 +1543,7 @@ pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Ef
             if let Some(name) = art.missing(doc, &named) {
                 return Err(refuse(format!("no symbol named `{name}`")));
             }
+            art.admitted.borrow_mut().insert(n.id);
         }
         admitted.visible = e.visible;
         out.push(admitted);

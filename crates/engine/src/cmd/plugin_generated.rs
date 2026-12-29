@@ -140,7 +140,7 @@ fn draw(d: &mut Document, gid: NodeId, out: Vec<OutObject>, settings: &Generated
     if !super::super::sanity::objects_in_range(d, &ids) {
         return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
     }
-    Ok(())
+    art.check_reshaped(None, d, &ids)
 }
 
 /// `plugin.generate {id, params?}`: runs generator `id` with its parameters (checked first: missing
