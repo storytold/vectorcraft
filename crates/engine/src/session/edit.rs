@@ -2717,6 +2717,8 @@ impl Session {
                     options[key] = v.clone();
                 }
             }
+            // The drag of a shape took points of its neighbors along, and so does Transform Again.
+            cmd::repeat_neighbors(&st.doc, &st.selection, &preview.1, &mut options);
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
             Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1)))
@@ -3698,7 +3700,7 @@ fn previewed_paths(cmd: &str, params: &Value, doc: &Document, selection: &Select
             }
             return vectorcraft_addons::pathtools::paths_under(doc, &targets());
         }
-        "path.moveHandles" => return items("handles").filter_map(id).collect(),
+        "path.moveHandles" => return items("handles").chain(items("follow")).filter_map(id).collect(),
         "text.reshapeArea" if has(params, "items") => return items("items").filter_map(id).collect(),
         "dimension.create" => {
             use vectorcraft_doc::dimension::DimensionSource;
@@ -3722,19 +3724,14 @@ fn previewed_paths(cmd: &str, params: &Value, doc: &Document, selection: &Select
         _ => false,
     };
     let with = match cmd {
-        "path.insertAnchor"
-        | "path.removeAnchor"
-        | "path.setHandle"
-        | "path.editSegment"
-        | "path.reshapeSegment"
-        | "path.moveAnchors"
-        | "object.nudge" => Some("with"),
-        _ => None,
+        "path.setHandle" | "path.reshapeSegment" => &["with", "follow"][..],
+        "path.insertAnchor" | "path.removeAnchor" | "path.editSegment" | "path.moveAnchors" | "object.nudge" => &["with"],
+        _ => &[],
     };
     id(params)
         .filter(|_| single)
         .into_iter()
-        .chain(with.into_iter().flat_map(items).filter_map(id))
+        .chain(with.iter().copied().flat_map(items).filter_map(id))
         .chain(params.get("connect").filter(|_| cmd == "path.quickPen").and_then(id))
         .collect()
 }
