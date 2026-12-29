@@ -5,7 +5,7 @@
 use craft_geom::Rect;
 use serde_json::Value;
 use vectorcraft_cad::hpgl::write::{DEFAULT_TOLERANCE, MANY_COLORS, MAX_PENS, TOLERANCE_RANGE};
-use vectorcraft_cad::hpgl::{HpglOptions, Origin, ReadError, Version};
+use vectorcraft_cad::hpgl::{HpglOptions, HpglOutput, Origin, ReadError, Version};
 use vectorcraft_doc::Document;
 
 use super::super::{Result, bad, number_or, switch_or, text_param};
@@ -189,6 +189,30 @@ fn boards(doc: &Document, p: &Value, use_artboards: Option<bool>) -> Result<(Vec
     Ok((boards, regions))
 }
 
+/// The warning that `out`, the plot of artboard `board` of `doc`, is empty or leaves art out, with the
+/// reasons. `None` for a plot with lines that leaves none out. A document with more than one artboard
+/// has the number of the empty one in it.
+fn left_out_warning(doc: &Document, board: usize, out: &HpglOutput) -> Option<String> {
+    let left_out = out.left_out;
+    let reasons = [
+        (left_out.off, "art off the artboard"),
+        (left_out.hidden, "hidden or non-printing art"),
+        (left_out.unpainted, "art with no visible fill or stroke"),
+    ];
+    let reasons: Vec<&str> = reasons.into_iter().filter(|(holds, _)| *holds).map(|(_, reason)| reason).collect();
+    let list = match reasons.split_last() {
+        None => None,
+        Some((last, [])) => Some((*last).to_string()),
+        Some((last, first)) => Some(format!("{} and {last}", first.join(", "))),
+    };
+    let of = if doc.artboards.len() > 1 { format!(" of artboard {}", board + 1) } else { String::new() };
+    match (out.empty, list) {
+        (true, Some(list)) => Some(format!("the plot{of} is empty: it leaves out {list}")),
+        (true, None) => Some(format!("the plot{of} is empty")),
+        (false, list) => list.map(|list| format!("the plot leaves out {list}")),
+    }
+}
+
 /// Encode `doc` as HP-GL: a plot of the chosen artboard (default the first), or with
 /// `use_artboards` one plot per chosen artboard (default all), with one pen numbering for them all.
 pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> Result<Encoded> {
@@ -196,6 +220,11 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> 
     let (boards, regions) = boards(doc, p, use_artboards)?;
     let plots = vectorcraft_cad::hpgl::export_regions(doc, &opts, &regions).map_err(|e| bad(C, e))?;
     let mut enc = Encoded::default();
+    // An empty plot is reported first: the status bar shows the first warning.
+    let mut left_out: Vec<(bool, String)> =
+        boards.iter().zip(&plots).filter_map(|(b, out)| Some((!out.empty, left_out_warning(doc, *b, out)?))).collect();
+    left_out.sort_by_key(|(drawn, _)| *drawn);
+    enc.add_warnings(left_out.iter().map(|(_, w)| w.as_str()));
     for (b, out) in boards.into_iter().zip(plots) {
         enc.files.push((Some(b), out.bytes));
         for w in out.warnings {

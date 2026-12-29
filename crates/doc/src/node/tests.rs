@@ -520,6 +520,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     repeater_choice: None,
     stroke_scale: None,
     keep_box_angle: false,
+    start_corner_axes: false,
 };
 
 #[test]

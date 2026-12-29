@@ -43,8 +43,9 @@ fn an_object_of_one_colour_keeps_it() {
         [201.0, 119.0, 61.0, 255.0].map(|v: f64| (v * a / 255.0).round() as u8)
     });
     for (id, p) in cases() {
-        // Sponge's blobs and the bristles are drawn on flat colours too.
-        if id == "artistic.sponge" || p["brushType"] == "lightRough" {
+        // Sponge's blobs and the bristles are drawn on flat colours too, and Fresco and Watercolor
+        // spread the disc's tone away from the clear corners'.
+        if ["artistic.sponge", "artistic.fresco", "artistic.watercolor"].contains(&id) || p["brushType"] == "lightRough" {
             continue;
         }
         let out = run(id, p.clone(), &src, w, h);
@@ -99,15 +100,44 @@ fn solid_art_elsewhere_leaves_faint_art_filtered() {
 }
 
 #[test]
-fn a_mostly_light_object_stays_light() {
+fn solid_art_elsewhere_does_not_decide_whether_the_faintest_art_is_painted() {
+    // Stripes at 5% opacity, whose colors no window reads, alone and with a solid block far away.
+    let (w, h) = (120, 24);
+    let art = |block: bool| {
+        image(w, h, |x, _| match x {
+            0..50 => [if x % 4 < 2 { 12 } else { 3 }, 3, 3, 12],
+            100.. if block => grey(90),
+            _ => [0; 4],
+        })
+    };
+    let (alone, beside) = (art(false), art(true));
+    for (id, p, rounding) in [
+        ("artistic.filmGrain", json!({"intensity": 0}), 0),
+        ("artistic.smudgeStick", json!({"intensity": 0}), 0),
+        ("artistic.sponge", json!({}), 0),
+        ("artistic.paintDaubs", json!({"brushType": "lightRough"}), 0),
+        // Its running sums are floating point.
+        ("artistic.underpainting", json!({}), 1),
+    ] {
+        let (a, b) = (run(id, p.clone(), &alone, w, h), run(id, p, &beside, w, h));
+        assert_ne!(a, alone, "{id}: the stripes are painted over");
+        let off = (0..w * h * 4).filter(|i| i / 4 % w < 100).map(|i| a[i].abs_diff(b[i])).max().unwrap();
+        assert!(off <= rounding, "{id}: off by {off}");
+    }
+    // Those that only gather the colors around a pixel find none to repaint it with.
+    for id in ["artistic.dryBrush", "artistic.fresco", "artistic.paletteKnife", "artistic.watercolor"] {
+        assert_eq!(run(id, json!({}), &alone, w, h), alone, "{id}");
+    }
+}
+
+#[test]
+fn a_mostly_light_object_stays_light_in_watercolor() {
     // One light tone but for a dark bar over 5% of it: hardly any tones to spread.
     let (w, h) = (80, 40);
     let src = image(w, h, |x, _| grey(if x < 4 { 40 } else { 200 }));
-    for id in ["artistic.fresco", "artistic.watercolor"] {
-        let out = run(id, json!({"shadowIntensity": 4}), &src, w, h);
-        let light: Vec<u8> = (20..w).map(|x| tone(&out, w, x)).collect();
-        assert_eq!(light, vec![200; w - 20], "{id}");
-    }
+    let out = run("artistic.watercolor", json!({"shadowIntensity": 4}), &src, w, h);
+    let light: Vec<u8> = (20..w).map(|x| tone(&out, w, x)).collect();
+    assert_eq!(light, vec![200; w - 20]);
 }
 
 #[test]
@@ -120,10 +150,11 @@ fn a_translucent_fill_beside_a_dark_detail_is_not_speckled() {
         let v = if corner { 40.0 } else { 201.0 };
         [v, v, v, 255.0].map(|v: f64| (v * a / 255.0).round() as u8)
     });
-    for id in ["artistic.fresco", "artistic.watercolor"] {
+    // Fresco turns the whole of it black, and Watercolor keeps it.
+    for (id, kept) in [("artistic.fresco", 0), ("artistic.watercolor", 1)] {
         let out = run(id, json!({}), &src, w, h);
         for (k, (o, s)) in out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).enumerate().filter(|(k, _)| k % w >= 12) {
-            assert!(o[0].abs_diff(s[0]) <= 8, "{id} at {}, {}: {} from {}", k % w, k / w, o[0], s[0]);
+            assert!(o[0].abs_diff(s[0] * kept) <= 8, "{id} at {}, {}: {} from {}", k % w, k / w, o[0], s[0]);
         }
     }
 }
@@ -422,6 +453,29 @@ fn a_round_window_reaches_as_far_in_every_direction() {
             let away = ((k % w) as f64 - 45.0).hypot((k / w) as f64 - 45.0);
             assert!(*v == 200 || away > exact * radius, "radius {radius}: {away} away isn't reached");
             assert!(*v == 100 || away <= radius, "radius {radius}: {away} away is reached");
+        }
+    }
+}
+
+#[test]
+fn clearing_narrow_marks_leaves_wide_ones_in_place() {
+    let (w, h) = (32, 32);
+    let picture = |light: u8, dark: u8| -> Vec<[u8; 4]> {
+        // A square 16 wide, and a line 2 wide.
+        (0..w * h)
+            .map(|k| grey(if ((4..20).contains(&(k % w)) && (8..24).contains(&(k / w))) || (26..28).contains(&(k % w)) { light } else { dark }))
+            .collect()
+    };
+    for (mark, ground) in [(200, 50), (50, 200)] {
+        let px = picture(mark, ground);
+        let art = Canvas::new(&px, w, h, &space(w, h)).unwrap();
+        // Windows an odd and an even number of pixels wide.
+        for side in [5.0, 6.0] {
+            let (tone, window) = (art.tone(), art.square(side));
+            let out = if mark > ground { art.without_light(&tone, &window) } else { art.without_dark(&tone, &window) };
+            for (k, v) in out.iter().enumerate() {
+                assert_eq!(*v, if k % w < 24 { tone[k] } else { ground }, "{mark} {side} {k}");
+            }
         }
     }
 }
