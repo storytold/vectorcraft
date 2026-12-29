@@ -1398,6 +1398,37 @@ mod tests {
         assert_eq!(vector_bevel_art(&Document::new(400.0, 200.0), &after).expect("a bevel").appearance.effects, [intersect()]);
     }
 
+    /// The shape modes of a compound shape combine its members before they get facets.
+    #[test]
+    fn the_members_of_a_compound_shape_combine_before_the_bevel() {
+        let mut shape = squares(10, [0.0, 60.0], vec![fx(VECTOR_BEVEL, json!({"size": 8.0}))]);
+        shape.appearance.items = Appearance::basic(Paint::solid(Color::rgb8(210, 30, 30)), Paint::None, 0.0).items;
+        shape.extras_mut().compound_shape = true;
+        assert_eq!(beveled_span(&shape), [0, 160]);
+        Arc::make_mut(&mut shape.children_mut().unwrap()[1]).extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        assert_eq!(beveled_span(&shape), [0, 60]);
+    }
+
+    /// The own stroke of a beveled group keeps its geometry and raster effects on each of its paths.
+    #[test]
+    fn the_own_stroke_of_a_beveled_group_keeps_its_effects() {
+        let mut group = squares(10, [0.0, 120.0], vec![fx(VECTOR_BEVEL, json!({"size": 8.0}))]);
+        let black = Paint::solid(Color::BLACK);
+        let effects = vec![fx("path.offsetPath", json!({"offset": 10.0})), fx("blur.gaussian", json!({"radius": 3.0}))];
+        group.appearance.items = Appearance::basic(Paint::None, black.clone(), 4.0).items;
+        for item in group.appearance.items.iter_mut().filter(|i| !i.is_fill()) {
+            item.effects_mut().clone_from(&effects);
+        }
+        let art = vector_bevel_art(&Document::new(400.0, 200.0), &group).expect("a bevel");
+        let mut kept = vec![];
+        art.walk(&mut |n| {
+            if n.path_data().is_some() {
+                kept.extend(n.appearance.items.iter().filter(|i| !i.is_fill() && *i.paint() == black).map(|i| i.effects().clone()));
+            }
+        });
+        assert_eq!(kept, [effects.clone(), effects]);
+    }
+
     /// The own fill of a beveled group gets facets, and its own stroke stays a stroke over them.
     #[test]
     fn the_own_fill_and_stroke_of_a_beveled_group_are_drawn() {

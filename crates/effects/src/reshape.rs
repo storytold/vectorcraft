@@ -3404,8 +3404,25 @@ fn take_outline_copies(copied: usize) -> bool {
 /// [`OutlineUse::Region`] let the Pathfinder effects of the type combine its letters and bars
 /// ([`combined_letters`]), above the art of the color glyphs. A [`MarkedStrokes`] held marks the
 /// character strokes that became filled paths, as [`OutlineUse::Print`] does. While a
-/// [`ShapeSources`] is held, every piece is marked with its type object.
+/// [`ShapeSources`] is held, every piece is marked with its type object. For the own fills of a group or
+/// layer alone, the letters are one shape ([`letters_to_fill`]).
 fn outline_text_art<E>(
+    symbols: Option<&SymbolBoxes>,
+    n: &Node,
+    t: &TextObject,
+    (made, paint): (OutlineUse, OutlinePaint),
+    rows: &InstanceRowEffects,
+    reserve: impl Fn(usize) -> Result<(), E>,
+    place_inline: impl FnMut(&vectorcraft_doc::Symbol, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
+) -> Result<Option<Node>, E> {
+    if made != OutlineUse::Region && fills_letters(n, t) {
+        return letters_to_fill(n, t, &reserve);
+    }
+    outline_text_pieces(symbols, n, t, (made, paint), rows, reserve, place_inline)
+}
+
+/// [`outline_text_art`] with each run and the object's own fills and strokes as pieces.
+fn outline_text_pieces<E>(
     symbols: Option<&SymbolBoxes>,
     n: &Node,
     t: &TextObject,
@@ -3504,6 +3521,54 @@ fn outline_text_art<E>(
         }
     }
     Ok(Some(g))
+}
+
+/// Is type `n`, laid out as `t`, outlined as [`letters_to_fill`]? Not with a painted frame or inline
+/// graphics, which are shapes too, where a Pathfinder effect of the type makes the shapes, or where an
+/// Outline Stroke effect takes the type's strokes.
+fn fills_letters(n: &Node, t: &TextObject) -> bool {
+    TypeOnOnePath::only_fills(n)
+        && !OutlinedMembers::on()
+        && !n.combines_letters()
+        && !has_painted_type_frame(n)
+        && t.runs.iter().all(|run| run.inline.is_none())
+}
+
+/// Type `n`, laid out as `t`, as what the own fills of a group or layer around it paint: the art of its
+/// color glyphs and one path of the contours of its fonts, underlines and strikethroughs. The character
+/// strokes that the type draws as filled paths under a nonuniform placement are hidden: they are no
+/// shape of a fill, but the Transform effects around them measure the type with them.
+fn letters_to_fill<E>(n: &Node, t: &TextObject, reserve: &impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
+    use vectorcraft_doc::color::{Color, Paint};
+
+    reserve(1)?;
+    let db = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::layout(db, t);
+    let mut children: Vec<Arc<Node>> = vec![];
+    for mut piece in outline_colour_glyphs(&layout, t.xf, reserve)?.into_values().flatten() {
+        set_outline_id(&mut piece, n.id);
+        children.push(Arc::new(piece));
+    }
+    let letters = whole_type_outline(&layout, &vectorcraft_text::decorations(&layout, db, t), &[]).into_fill();
+    if !letters.elements().is_empty() {
+        reserve(1)?;
+        let path = PathData::from_bezpath(&letters).transformed(t.xf);
+        children.push(Arc::new(Node::path(n.id, path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))));
+    }
+    if !is_similarity(t.xf) && t.runs.iter().any(|run| run.style.has_stroke()) {
+        let outlines = LetterOutlines::new(n, t, (db, &layout), true, reserve)?;
+        for (i, run) in t.runs.iter().enumerate() {
+            let Some(paths) = outlines.run(i) else { continue };
+            let (_, stroke) = outlined_run(n, paths, &run.style, (layout.bounds, t.xf), reserve)?;
+            children.extend(stroke.map(|mut stroke| {
+                stroke.visible = false;
+                Arc::new(stroke)
+            }));
+        }
+    }
+    let mut art = Node::group(n.id, children);
+    art.extras_mut().type_outlines = true;
+    Ok(Some(art))
 }
 
 /// The run `outlines` of type `n` on the path of its stroke, painted with `style`, and its stroke as a

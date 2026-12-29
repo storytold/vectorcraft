@@ -271,6 +271,32 @@ fn crossed_type_in_a_moved_group_fills_as_on_the_canvas() {
     }
 }
 
+/// Crossed type with a stroke in a moved group that has a fill, a stroke or both of its own fills as it
+/// does without the Transform effect.
+#[test]
+fn crossed_type_in_a_moved_group_with_own_paint_fills_as_on_the_canvas() {
+    let _adding = adding_fonts();
+    let own_fill = AppearanceItem::Fill(FillLayer::new(fill()));
+    let own_stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 3.0));
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 20.0}), visible: true };
+    for (what, items) in [("fill", vec![own_fill.clone()]), ("stroke", vec![own_stroke.clone()]), ("fill and stroke", vec![own_fill, own_stroke])] {
+        for (effects, filled, open) in [(vec![], 63, 73), (vec![moved.clone()], 83, 93)] {
+            let mut s = crossed(StrokeOf::Characters, 1.0);
+            group_type(&mut s, items.clone(), effects);
+            let live = s.doc().unwrap().doc.clone();
+            assert_crossed(&live, filled, open, &format!("{what}, the canvas, {filled}"));
+            if filled == 63 {
+                continue;
+            }
+            for (format, read) in files(&live) {
+                assert_crossed(&read, filled, open, &format!("{what}, {format}"));
+            }
+            s.execute("effect.expandAppearance", &json!({})).unwrap();
+            assert_crossed(&s.doc().unwrap().doc, filled, open, &format!("{what}, expanded"));
+        }
+    }
+}
+
 /// The own stroke of a group goes around the outside of a letter in it: the end of the crossbar, which
 /// lies in the left stem, shows the fill of the group.
 #[test]

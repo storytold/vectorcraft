@@ -270,6 +270,28 @@ thread_local! {
     static ON_ONE_PATH: Cell<bool> = const { Cell::new(false) };
     /// Does a stroke of a group or layer go along the outlines of type ([`TypeOnOnePath::is_stroked`])?
     static STROKED: Cell<GroupStroke> = const { Cell::new(GroupStroke::None) };
+    /// Do only the own fills of a group or layer paint the outlines of type ([`TypeOnOnePath::filled`])?
+    static FILLED: Cell<bool> = const { Cell::new(false) };
+    /// The group or layer whose own fills and strokes take no shapes from its members as they are drawn
+    /// ([`OwnPaintApart`]).
+    static PAINT_APART: Cell<Option<NodeId>> = const { Cell::new(None) };
+}
+
+/// Until it is dropped, the own fills and strokes of a group or layer do not keep the type in it on one
+/// path: their shapes come from outlines of their own.
+#[must_use = "it counts only while it is held"]
+pub(crate) struct OwnPaintApart(Option<NodeId>);
+
+impl OwnPaintApart {
+    pub(crate) fn enter(owner: &Node) -> Self {
+        Self(PAINT_APART.replace(Some(owner.id)))
+    }
+}
+
+impl Drop for OwnPaintApart {
+    fn drop(&mut self) {
+        PAINT_APART.set(self.0);
+    }
 }
 
 /// Until it is dropped, type outlined on this thread keeps its fills and strokes on one path when what
@@ -278,13 +300,14 @@ thread_local! {
 pub struct TypeOnOnePath {
     was: bool,
     was_stroked: GroupStroke,
+    was_filled: bool,
     // Drop restores the settings on the thread that creates the guard.
     _thread: PhantomData<*const ()>,
 }
 
 impl TypeOnOnePath {
-    fn new(one: bool, stroked: GroupStroke) -> Self {
-        Self { was: ON_ONE_PATH.replace(one), was_stroked: STROKED.replace(stroked), _thread: PhantomData }
+    fn new(one: bool, stroked: GroupStroke, filled: bool) -> Self {
+        Self { was: ON_ONE_PATH.replace(one), was_stroked: STROKED.replace(stroked), was_filled: FILLED.replace(filled), _thread: PhantomData }
     }
 
     /// Keep all type on one path.
@@ -294,13 +317,17 @@ impl TypeOnOnePath {
 
     /// Leave type as it is without another of these around it, for art of its own such as a mask.
     pub fn separate() -> Self {
-        Self::new(false, GroupStroke::None)
+        Self::new(false, GroupStroke::None, false)
     }
 
     /// Keep the type in `n` on one path when `n` takes its members as shapes. A stroke of `n` shares
     /// their paths when its effects allow it.
     pub fn in_members_of(n: &Node) -> Self {
-        Self::sharing(takes_member_paths(n), shares_stroke(n))
+        // Its own fills and strokes leave the paths of the members as they are.
+        let filled = FILLED.get() && !reshapes_member_paths(n);
+        let paths = Self::sharing(takes_member_paths(n), shares_stroke(n));
+        FILLED.set(filled);
+        paths
     }
 
     /// Keep the type `id` of `doc` on one path when something it is in takes the paths of its members
@@ -315,6 +342,13 @@ impl TypeOnOnePath {
     /// Keep all type on one path that a stroke of a group or layer goes along.
     pub(crate) fn stroked() -> Self {
         Self::with(true, GroupStroke::StrokeOnly)
+    }
+
+    /// Outline type for the own fills of a group or layer alone: each type object is one path with the
+    /// contours of its fonts and nothing else that it paints. Type that an effect of its own or around it
+    /// reshapes is outlined as [`Self::enter`] has it.
+    pub(crate) fn filled() -> Self {
+        Self::new(true, STROKED.get(), true)
     }
 
     /// Keep the type that the effects of `owner` take, in it or `owner` itself, on one path when they
@@ -334,7 +368,17 @@ impl TypeOnOnePath {
     }
 
     fn with(one: bool, stroked: GroupStroke) -> Self {
-        Self::new(one || ON_ONE_PATH.get(), stroked.max(STROKED.get()))
+        Self::new(one || ON_ONE_PATH.get(), stroked.max(STROKED.get()), FILLED.get() && !one)
+    }
+
+    /// Are these outlines for the own fills or the own strokes of a group or layer alone?
+    pub(crate) fn is_for_one_paint() -> bool {
+        FILLED.get() || Self::is_stroke_only()
+    }
+
+    /// Is the type `n` outlined only for the own fills of a group or layer ([`Self::filled`])?
+    pub(crate) fn only_fills(n: &Node) -> bool {
+        FILLED.get() && !takes_own_paths(n) && !crate::has_item_geometry(n)
     }
 
     /// Does a stroke of a group or layer go along the type outlined now?
@@ -364,14 +408,21 @@ impl Drop for TypeOnOnePath {
     fn drop(&mut self) {
         ON_ONE_PATH.set(self.was);
         STROKED.set(self.was_stroked);
+        FILLED.set(self.was_filled);
     }
 }
 
 /// Does `n` take the paths of its members as shapes: a live object that does more than place copies, a
 /// Shaper group, a compound shape, or an object with a visible geometry ([`effects_take_paths`]),
-/// Pathfinder, Vector Bevel or 3D effect or, on a group or layer, a fill or stroke of its own? A fill
-/// and a stroke of one letter on two paths would be two shapes there.
+/// Pathfinder, Vector Bevel or 3D effect or, on a group or layer, a fill or stroke of its own that is
+/// not [`OwnPaintApart`]? A fill and a stroke of one letter on two paths would be two shapes there.
 pub(crate) fn takes_member_paths(n: &Node) -> bool {
+    reshapes_member_paths(n) || (crate::group::has_own_paint(n) && PAINT_APART.get() != Some(n.id))
+}
+
+/// Does `n` take the paths of its members as shapes for more than its own fills and strokes
+/// ([`takes_member_paths`])?
+pub(crate) fn reshapes_member_paths(n: &Node) -> bool {
     let live_takes_paths = match &n.kind {
         NodeKind::Repeat(r) => r.distorted(),
         _ => vectorcraft_doc::live::is_live(n),
@@ -384,7 +435,6 @@ pub(crate) fn takes_member_paths(n: &Node) -> bool {
         || crate::has_vector_bevel(n)
         || crate::has_solid(n)
         || crate::has_revolve(n)
-        || crate::group::has_own_paint(n)
 }
 
 /// Does a visible geometry effect of `n` take the paths of its art as shapes ([`take_paths`])?
@@ -409,12 +459,12 @@ fn only_places(e: &Effect) -> bool {
 /// that path, and an effect of one can read the others there ([`reads_sibling_rows`]). Vector Bevel
 /// makes facets of each path. They do under a [`TypeOnOnePath`] too.
 pub fn outlines_as_one_path(n: &Node) -> bool {
-    ON_ONE_PATH.get()
-        || effects_take_paths(n)
-        || crate::has_vector_bevel(n)
-        || crate::has_solid(n)
-        || crate::has_revolve(n)
-        || reads_sibling_rows(&n.appearance.items)
+    ON_ONE_PATH.get() || takes_own_paths(n)
+}
+
+/// Does an effect of the type `n` keep its fills and strokes on one path ([`outlines_as_one_path`])?
+fn takes_own_paths(n: &Node) -> bool {
+    effects_take_paths(n) || crate::has_vector_bevel(n) || crate::has_solid(n) || crate::has_revolve(n) || reads_sibling_rows(&n.appearance.items)
 }
 
 /// Does a visible effect of a visible fill or stroke among `items` read the others? Outline Stroke

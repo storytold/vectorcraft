@@ -620,6 +620,22 @@ fn outlining_a_stroke_in_a_painted_group_keeps_its_look() {
     assert_eq!(stroke_colors(&s), Vec::<Paint>::new());
 }
 
+/// The own stroke of a beveled group is drawn where its Offset Path effect puts it, 20 pt outside the
+/// square, and stays there after Expand Appearance.
+#[test]
+fn the_own_stroke_of_a_beveled_group_draws_with_its_effects() {
+    let mut group = painted_group(100, vec![square(101, 80.0, 80.0)]);
+    for item in group.appearance.items.iter_mut().filter(|i| !i.is_fill()) {
+        item.effects_mut().push(effect("path.offsetPath", json!({"offset": 20})));
+    }
+    group.appearance.effects.push(effect("stylize.vectorBevel", json!({"size": 6})));
+    let mut s = holding(vec![group], &[100]);
+    let image = render(&s);
+    let pixel = |x: usize| image.pixels[(95 * 200 + x) * 4..][..3].to_vec();
+    assert_eq!([pixel(60), pixel(70)], [vec![255, 0, 0], vec![255; 3]], "the stroke and the page beside it");
+    command_keeps_look(&mut s, "effect.expandAppearance", json!({}), "a beveled group");
+}
+
 /// Making paths of the group's stroke leaves the effects that are hidden on the group.
 #[test]
 fn a_painted_group_keeps_its_hidden_effects() {
