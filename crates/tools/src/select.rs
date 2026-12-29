@@ -602,8 +602,7 @@ impl MoveSnap {
         // axis without one that Smart Guides left free, the bounds line up with the ruler guides
         // (#5746), alongside the Smart Guides.
         if let Some(t) = rulers {
-            let (adj, ov, held, axes, angled) =
-                t.snap_moved_to_rulers_with_contact(start + d, self.bounds.map(|b| b + d), cx.snap_tol(), taken);
+            let (adj, ov, held, axes, angled) = t.snap_moved_to_rulers_with_contact(start + d, self.bounds.map(|b| b + d), cx.snap_tol(), taken);
             angled_ruler = angled;
             taken = [taken[0] || axes[0], taken[1] || axes[1]];
             if adj != Vec2::ZERO {
@@ -729,11 +728,7 @@ impl MoveSnap {
                 && let (Some(t), Some(b)) = (targets, self.edges)
             {
                 let move_by = d - unsnapped;
-                let ordinary = if coupled {
-                    OrdinaryMoveContact::Coupled(move_by)
-                } else {
-                    OrdinaryMoveContact::Alignment { move_by, axes: taken }
-                };
+                let ordinary = if coupled { OrdinaryMoveContact::Coupled(move_by) } else { OrdinaryMoveContact::Alignment { move_by, axes: taken } };
                 if let Some((shift, ov)) = t.snap_stroke_move(
                     start + unsnapped,
                     b + unsnapped,
