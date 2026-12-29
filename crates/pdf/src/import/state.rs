@@ -920,6 +920,8 @@ pub(super) struct Builder<'p> {
     /// The fill overprint (`/op`) and overprint mode (`/OPM`) the interpreter reported last. It
     /// reports them before each image it draws, and an image paints with the fill's overprint.
     pub(super) fill_overprint: (bool, u8),
+    /// The blend mode before each open group of a path that is filled and stroked.
+    pub(super) fill_stroke_blends: Vec<BlendMode>,
     /// These mask keys identify images whose decoded alpha is opaque.
     pub(super) opaque: HashSet<u128>,
     pub(super) warnings: Vec<String>,
@@ -1007,6 +1009,9 @@ pub(super) struct Builder<'p> {
     /// filled with a pattern ([`Builder::fill_stencil`]), and the color key, the explicit mask or, under
     /// `/AIS`, the soft mask of an image ([`Builder::placed_image_mask`]). Any other soft mask is an opacity.
     pub(super) stencil_masks: HashSet<NodeId>,
+    /// The knockout groups that stay one element of the knockout group round them for their blend mode
+    /// ([`Builder::keep_mixed_blends`]).
+    pub(super) whole_blends: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
     pub(super) scans_repeatable: bool,
@@ -1026,8 +1031,6 @@ pub(super) struct Builder<'p> {
     /// The clip groups, and those of [`Self::plain_groups`], with art on layers that don't all show
     /// alike ([`Shows`]), until they reach the page ([`Builder::split_mixed`]).
     pub(super) mixed: HashMap<NodeId, MixedClip>,
-    /// For each form and image in [`Self::marked`], how many of those are around it.
-    pub(super) marked_round: Vec<usize>,
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,

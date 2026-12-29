@@ -1479,6 +1479,47 @@ mod tests {
         }
     }
 
+    /// A click takes the stroke of a member as wide as it is in the member's smaller image, in a clip
+    /// group as outside one, with the Transform effect that moves the member on that group or on a group
+    /// around it.
+    #[test]
+    fn a_click_takes_the_stroke_of_a_clipped_member_as_wide_as_in_its_image() {
+        use craft_geom::Point;
+        use vectorcraft_doc::hit::{hit_test, set_drawn_art};
+
+        set_drawn_art(crate::preview::drawn_art);
+        let effects = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"scaleH": 25, "scaleV": 25}))];
+        for (clipped, nested) in [(false, false), (true, false), (true, true)] {
+            let mut wide = stroke();
+            let AppearanceItem::Stroke(line) = &mut wide else { panic!("a stroke") };
+            line.width = 40.0;
+            let mut g = group(json!({"moveH": 5}), effects(), wide, vec![]);
+            g.id = NodeId(102);
+            let NodeKind::Group { children, clip } = &mut g.kind else { panic!("a group") };
+            Arc::make_mut(&mut children[0]).id = NodeId(101);
+            if clipped {
+                let mut mask = Node::path(NodeId(103), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 40.0)), Appearance::default());
+                mask.set_clipping_path(true);
+                children.insert(0, Arc::new(mask));
+                *clip = true;
+            }
+            if nested {
+                let moves = std::mem::take(&mut g.appearance.effects);
+                g = Node::group(NodeId(104), vec![Arc::new(g)]);
+                g.appearance.effects = moves;
+            }
+            let mut d = Document::new(400.0, 400.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, g).unwrap();
+            d.fix_next_id();
+            let taken = |x: f64| hit_test(&d, Point::new(x, 18.0), Default::default()).map(|h| h.leaf);
+            // The image of the path is drawn over 22.5..27.5 pt, and its stroke reaches 5 pt past it.
+            let what = format!("clipped {clipped}, nested {nested}");
+            assert_eq!(taken(30.0), Some(NodeId(101)), "{what}: on the stroke in the image");
+            assert_ne!(taken(40.0), Some(NodeId(101)), "{what}: as far as the stroke reaches without the image");
+        }
+    }
+
     /// The images of all the strokes of a member count toward one limit, and the places of a stroke past
     /// it are not made.
     #[test]

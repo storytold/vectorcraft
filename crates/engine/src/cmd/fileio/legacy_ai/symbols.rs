@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::placed_document::{MAX_DEPTH, RESOURCE_PREFIX};
+use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PlacedDocument, Symbol, symbol_overrides};
 use vectorcraft_eps::HiddenObjects;
 use vectorcraft_render::DrawMark;
@@ -170,7 +170,8 @@ impl Looked {
 }
 
 /// Visit shared symbol names in live art. A single budget bounds cache storage and repeated visits.
-fn live_symbols(d: &Document, n: &Node, within: Option<&PlacedDocument>, depth: usize, looked: &mut Looked, f: &mut dyn FnMut(Arc<str>)) {
+/// `within` is the placed file the art is from and what the names of its resources start with in `d`.
+fn live_symbols(d: &Document, n: &Node, within: Option<(&PlacedDocument, &str)>, depth: usize, looked: &mut Looked, f: &mut dyn FnMut(Arc<str>)) {
     let _ = n.try_walk(&mut |n| {
         #[cfg(test)]
         NODES_LOOKED.with(|count| count.set(count.get() + 1));
@@ -179,11 +180,11 @@ fn live_symbols(d: &Document, n: &Node, within: Option<&PlacedDocument>, depth: 
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                let name = within.map_or_else(|| Arc::from(symbol.as_str()), |p| Arc::from(format!("{RESOURCE_PREFIX}{}/{symbol}", p.key)));
+                let name = within.map_or_else(|| Arc::from(symbol.as_str()), |(_, prefix)| Arc::from(format!("{prefix}{symbol}")));
                 looked.emit(name, f);
             }
             NodeKind::PlacedDocument(p) if depth < MAX_DEPTH => {
-                let p = within.map_or_else(|| (**p).clone(), |outer| p.within(outer, Some(d)));
+                let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer, Some(d)));
                 let key = (p.key.clone(), depth);
                 if !looked.files.contains_key(&key) {
                     if !looked.take() {
@@ -193,7 +194,8 @@ fn live_symbols(d: &Document, n: &Node, within: Option<&PlacedDocument>, depth: 
                     FILES_LOOKED.with(|count| count.set(count.get() + 1));
                     let mut names = BTreeSet::new();
                     if let (Some(read), _) = p.art_read(Some(d)) {
-                        live_symbols(d, &read.art, Some(&p), depth + 1, looked, &mut |name| {
+                        let prefix = read.resource_prefix(&p.key);
+                        live_symbols(d, &read.art, Some((&p, &prefix)), depth + 1, looked, &mut |name| {
                             names.insert(name.clone());
                             f(name);
                         });
@@ -515,6 +517,7 @@ fn standing_for(d: &mut Document, inst: &Node, art: Node, own: bool, wrap: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
     use vectorcraft_doc::{LinkInfo, NodeId};
 
     fn placed(key: &str) -> PlacedDocument {

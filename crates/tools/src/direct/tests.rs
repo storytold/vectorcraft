@@ -4255,6 +4255,42 @@ fn turned_bar() -> (vectorcraft_doc::Document, NodeId, Affine) {
     (d, id, m)
 }
 
+#[test]
+fn releasing_alt_moves_the_turned_original_with_its_neighbor() {
+    let (mut doc, bar, transform) = turned_bar();
+    let neighbor = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    let at = transform * Point::new(70.0, 90.0);
+    let path = polyline(&[(at.x, at.y), (150.0, 50.0)], false);
+    doc.insert(Some(layer), 0, Node::path(neighbor, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut selection = Selection::default();
+    selection.set([bar]);
+    let paint = paint();
+    let c = ToolContext { smart_guides: false, snap_to_point: false, allow_snapping: false, ..cx(&doc, &selection, &paint) };
+    let mut tool = DirectSelectionTool::shared_points();
+    let start = Point::new(100.0, 100.0);
+    let drag = PointerEvent::new(PointerKind::Drag, 120.0, 100.0).with_mods(Mods { alt: true, ..Mods::default() });
+    let out = tool.drag_move_object(&c, &drag, drag.pos, (start, None, start, false, false));
+    let Some(Action::Preview(command, params)) = out.last() else { panic!("{out:?}") };
+    assert_eq!((command.as_str(), &params["copy"], &params["drawn"]), ("object.transform", &json!(true), &json!(true)));
+
+    let mut previewed = doc.clone();
+    let copy = previewed.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(110.0, 70.0, 130.0, 130.0));
+    previewed.insert(Some(layer), 0, Node::path(copy, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut copies = Selection::default();
+    copies.set([copy]);
+    let c = ToolContext { doc: &previewed, selection: &copies, interaction_doc: Some(&doc), interaction_base: Some((&selection, 0)), ..c };
+    let out = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 110.0));
+    assert_eq!(
+        out,
+        [Action::Preview(
+            "path.moveAnchors".into(),
+            json!({"dx": 30.0, "dy": 10.0, "drawn": true, "with": [{"id": neighbor, "anchors": [[0, 0]], "select": false}]}),
+        )]
+    );
+}
+
 /// With a blend and anchors of its turned key selected, Snap to Grid goes by the box round both where
 /// they are drawn, (-210, -110)–(110, 130), and not by the anchors' stored place, 20 pt to the right.
 #[test]

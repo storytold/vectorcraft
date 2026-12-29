@@ -807,7 +807,9 @@ impl Targets {
     fn moving(cx: &ToolContext, exclude: &[NodeId], gather: Gather) -> Self {
         let mut t = Self::collect_inner(cx.snap_art(), exclude, &[], None, gather).styled(cx);
         if cx.spacing_guides {
-            (t.boxes, t.boxes_without_guides) = spacing_boxes(cx, &cx.selection.objects);
+            // The neighbors that change with the move are in `exclude` too.
+            let moving: Vec<NodeId> = cx.selection.objects.iter().chain(exclude).copied().collect();
+            (t.boxes, t.boxes_without_guides) = spacing_boxes(cx, &moving);
         }
         t.last_location = cx.snap_to_last_location && !cx.snaps_to_pixel(crate::PixelOp::Moving) && !exclude.is_empty();
         t
