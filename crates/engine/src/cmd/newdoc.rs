@@ -376,7 +376,7 @@ impl DocSettings {
         if !side_in_range(self.width) || !side_in_range(self.height) {
             return Err(side_error(cmd, self.units));
         }
-        match text_param(p, "orientation", cmd)? {
+        match super::recorded_text(p, "orientation", cmd)? {
             None => {}
             Some(o) if o.eq_ignore_ascii_case("portrait") => (self.width, self.height) = (self.width.min(self.height), self.width.max(self.height)),
             Some(o) if o.eq_ignore_ascii_case("landscape") => (self.width, self.height) = (self.width.max(self.height), self.width.min(self.height)),
@@ -395,7 +395,7 @@ impl DocSettings {
         if let Some(b) = p.get("backgroundContents").filter(|v| !v.is_null()) {
             self.background = super::docsetup::background_param(b, cmd)?;
         }
-        if let Some(m) = text_param(p, "colorMode", cmd)? {
+        if let Some(m) = super::recorded_text(p, "colorMode", cmd)? {
             self.color_mode = match m.to_ascii_lowercase().as_str() {
                 "rgb" | "rgb color" => ColorMode::Rgb,
                 "cmyk" | "cmyk color" => ColorMode::Cmyk,
@@ -495,7 +495,7 @@ impl DocSettings {
     }
 
     /// The new document (title and swatches set by `file.new`). The transparency grid is shown in a
-    /// document of the Film & Video profile and hidden in the others.
+    /// document of the Film & Video profile. Other documents inherit the preference.
     pub fn document(&self) -> Document {
         let mut d = Document::new_with_mode(self.width, self.height, self.color_mode);
         if self.color_mode == ColorMode::Cmyk {
@@ -507,7 +507,7 @@ impl DocSettings {
         d.setup.background = self.background;
         d.setup.align_new_objects_to_pixel_grid = self.align_new_objects_to_pixel_grid;
         d.canvas = self.canvas;
-        d.transparency_grid = self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE);
+        d.transparency_grid = (self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE)).then_some(true);
         d.artboards = self
             .boards()
             .into_iter()
@@ -1027,7 +1027,7 @@ const RECENT: usize = 12;
 /// `file.new`: a new document from a preset and/or explicit settings.
 pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.new";
-    let (name, title) = (text_param(p, "name", C)?, text_param(p, "title", C)?);
+    let (name, title) = (super::recorded_text(p, "name", C)?, super::recorded_text(p, "title", C)?);
     let title = name.or(title).map(str::trim).filter(|t| !t.is_empty());
     let base = preset_param(s, p, C)?;
     // A preset keeps its name in Recent unless its size changed (turning it doesn't count).
@@ -1096,7 +1096,7 @@ fn remember(s: &mut Session, settings: &DocSettings) {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    let names: Vec<&str> = match text_param(p, "category", "file.newPresets")? {
+    let names: Vec<&str> = match super::recorded_text(p, "category", "file.newPresets")? {
         Some(c) => vec![
             category_names()
                 .find(|n| n.eq_ignore_ascii_case(c))
