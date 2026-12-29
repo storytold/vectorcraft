@@ -45,7 +45,7 @@ pub(super) struct FlattenReport {
     own_definitions: HashSet<(bool, String)>,
     /// The ids of the placed files among the objects of the document's own layers, and of its symbols
     /// and patterns, by [`Definition::key`]. Opacity masks are included.
-    placed_files: (HashSet<NodeId>, HashMap<(bool, String), HashSet<NodeId>>),
+    placed_files: PlacedFiles,
     /// The placed file whose art is being looked at where baking put it into the document's own art.
     /// The group that holds the art has this id, and the objects in it have the ids of the file, which can
     /// be the same id. With `true` the group itself is looked at, and with `false` an object in it.
@@ -89,6 +89,9 @@ pub(super) struct FlattenReport {
     /// by the id of the object made ([`super::note_split_losses`]).
     pub split_losses: HashMap<NodeId, bool>,
 }
+
+/// The ids of placed files: those among the objects of layers, and those in each definition, by [`Definition::key`].
+type PlacedFiles = (HashSet<NodeId>, HashMap<(bool, String), HashSet<NodeId>>);
 
 type MaskContext = (MaskId, bool, bool, super::effects::ArtAllowance, super::effects::RasterStagingWork);
 
