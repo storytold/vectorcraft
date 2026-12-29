@@ -8,8 +8,8 @@ use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_three_d::{spend_boolean_work, spend_geometry_work};
 
 use super::{
-    ON_SHAPES_ONLY, OwnPaint, PATHFINDER_EFFECT_PRECISION, PATHFINDER_MAX_SEGMENTS, geometry, has_no_points, reshapes, shape_node, shaped_leaf,
-    shows_shape, top_painting_fill,
+    ON_SHAPES_ONLY, OwnPaint, PATHFINDER_EFFECT_PRECISION, PATHFINDER_MAX_SEGMENTS, discard_closed_fills, geometry, has_no_points, operand_geometry,
+    reshapes, shape_node, shaped_leaf, shows_shape, top_painting_fill,
 };
 use crate::reshape::SymbolNodes;
 
@@ -132,7 +132,7 @@ fn segments_of(p: &PathData) -> usize {
 
 /// Close `sp` when it is open, as a fill does: with a straight line when its ends are apart, or by
 /// joining the two end anchors into one when they meet.
-fn close_outline(sp: &mut SubPath) {
+pub(super) fn close_outline(sp: &mut SubPath) {
     let (Some(&first), Some(&last)) = (sp.anchors.first(), sp.anchors.last()) else { return };
     if sp.closed || sp.anchors.len() < 2 {
         return;
@@ -212,9 +212,9 @@ impl ClipRegion {
 /// Cut leaf `l` to what `region` shows of it, or leave it without points when that is nothing. The
 /// effects that its fills and strokes share reshape it first ([`shaped_leaf`]), and a gradient fitted to
 /// `l` stays where it is. A contour is cut as a line when it encloses no area, as a straight line does,
-/// or when it is open and [`OwnPaint::lines`] is set, and as the area it fills otherwise. When the
-/// region's outline can cross `l`, the segments of `l` and those of the outline within its bounds count
-/// in `nodes`, and for an area so do all the segments of the outline it is cut with
+/// or when it stays open with [`OwnPaint::lines`] set ([`operand_geometry`]), and as the area it fills
+/// otherwise. When the region's outline can cross `l`, the segments of `l` and those of the outline
+/// within its bounds count in `nodes`, and for an area so do all the segments of the outline it is cut with
 /// ([`ClipRegion::around`]). So does each pass over the region's outline. `l` stays whole past that
 /// budget, that of the effects or the steps left for 3D geometry, which stops the operation, and when a
 /// coordinate is not finite.
@@ -228,7 +228,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
             return nodes.spend();
         }
     }
-    let Some((path, rule)) = geometry(l) else { return };
+    let Some((path, rule, closed_outline)) = operand_geometry(l, paint.lines) else { return };
     // The region itself, as a fill of the clip group paints it.
     if path == region.path && rule == region.rule {
         return;
@@ -301,6 +301,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
     if !shown.bounds().is_some_and(kept) {
         l.pin_gradients();
     }
+    discard_closed_fills(l, closed_outline);
     // Under another rule, a contour that goes over itself could fill an area. The areas do not overlap.
     l.kind = NodeKind::Path { path: shown, rule, live: None, clipping: false, guide: false };
 }

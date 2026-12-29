@@ -14,7 +14,7 @@ use crate::solids::graphics::{self, SymbolArt};
 use crate::solids::wireframe::{WireFace, wireframe_params};
 use crate::solids::{
     Build, Profile, Scope, built_group, is_container, members, object_profile, object_shapes, own_shape, past_effect, profile, reshape_members,
-    resolve_for, solid_members, solid_paints, solid_shapes, union_bounds, without_instance_pathfinder,
+    resolve_for, solid_members, solid_paints, solid_shapes, union_bounds, without_idle_pathfinder,
 };
 use crate::util::{flag, num, text};
 use crate::{GeomContext, is_geometry, merged_params};
@@ -1381,7 +1381,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
         }
     };
     if is_container(n) {
-        return group_art(doc, n, expand, build, warning).map(|art| without_instance_pathfinder(object, art));
+        return group_art(doc, n, expand, build, warning).map(|art| without_idle_pathfinder(object, art));
     }
     let (path, rule) = profile(n)?;
     let mut children = vec![];

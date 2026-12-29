@@ -25,7 +25,7 @@ pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLO
 pub(crate) mod bent_type;
 mod source;
 pub use source::{any_placed_document, shows_placed_document, three_d_document};
-pub(crate) use source::{placing_work, resolve, resolve_for, resolves_live, spend_sliced_anchors, spend_symbol_anchors, without_instance_pathfinder};
+pub(crate) use source::{placing_work, resolve, resolve_for, resolves_live, spend_sliced_anchors, spend_symbol_anchors, without_idle_pathfinder};
 
 pub(crate) mod graphics;
 pub use graphics::map_art::{
@@ -3131,7 +3131,7 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
     let object = n;
     let n = &*resolve(doc, n, "").ok()?;
     if is_container(n) {
-        return group_solid_art(doc, n, build, warning).map(|art| without_instance_pathfinder(object, art));
+        return group_solid_art(doc, n, build, warning).map(|art| without_idle_pathfinder(object, art));
     }
     let (path, rule) = profile(n)?;
     let (sources, paints) = solid_paint_sources(n);

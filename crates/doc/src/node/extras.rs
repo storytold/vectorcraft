@@ -226,6 +226,9 @@ pub struct NodeExtras {
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
+    /// An open outline that an Effect › Pathfinder › Outline left, while an operation around its group
+    /// takes shapes: a fill of the group fills it. Copies keep it. Documents do not save it.
+    pub open_outline: bool,
     /// The members of Intertwines that this shape is part of, from the innermost Intertwine out, while an
     /// Effect › Pathfinder effect takes members that pass over each other. Copies keep it. Documents do
     /// not save it.
@@ -478,6 +481,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     converted_type: false,
     outlined_text_stroke: false,
     shape_source: None,
+    open_outline: false,
     woven: Vec::new(),
     hidden_text_strokes: false,
     pixelated: false,

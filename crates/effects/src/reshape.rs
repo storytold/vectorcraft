@@ -4092,7 +4092,8 @@ enum InstanceEffects<'a> {
     Draw(OutlineHook<'a>),
     /// The art carries the instance's own effects, for the caller to apply: before the effects of the
     /// live object around the instance, and after the map of an envelope around it. That of an instance
-    /// in perspective outside an envelope has them applied ([`crate::group::instance_on_plane`]).
+    /// in perspective outside an envelope has them applied ([`crate::group::instance_on_plane`]), and so
+    /// has that of an instance with effects on its fill or stroke as well ([`runs_before_rows`]).
     Carry,
 }
 
@@ -5417,11 +5418,21 @@ pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
     art
 }
 
+/// Do the own geometry effects of `n`, a symbol instance in a live object that carries them as `effects`
+/// says, run on its art before those of its active fill and stroke, as they do on an instance outside one?
+/// They do where an operation takes the shapes of its art ([`PathShapes`]), for an instance with both. A 3D
+/// effect builds from the art that carries them all, and an envelope bends the art before either.
+fn runs_before_rows(n: &Node, nodes: &SymbolNodes, effects: InstanceEffects<'_>) -> bool {
+    let takes_shapes = matches!(effects, InstanceEffects::Carry) && PathShapes::on() && !nodes.in_envelope();
+    takes_shapes && has_item_geometry(n) && !geometry_effects(n).is_empty() && !crate::live::makes_solid(n)
+}
+
 /// Replace every symbol instance under `n` for which [`art_of`] gives art by that art, with the
 /// instances' own geometry effects as `effects` says. Nothing draws those of an instance in a hidden
 /// object, so its art stands for it. Outside an envelope, the art of an instance in perspective is the
 /// one on its plane ([`crate::group::instance_on_plane`]), with its own geometry effects applied where
-/// that of others carries theirs. An envelope gets the flat art with that plane, on which it draws the
+/// that of others carries theirs, and so is that of an instance whose own effects run before those of its
+/// fill and stroke ([`runs_before_rows`]). An envelope gets the flat art with that plane, on which it draws the
 /// art before it bends it ([`vectorcraft_doc::NodeExtras::flat_of`]). `shown` names the symbols whose art
 /// `n` is in, outermost first, and an instance that stays keeps those names
 /// ([`vectorcraft_doc::NodeExtras::inside_symbols`]). The instances in `finished` stay as they are, and
@@ -5447,9 +5458,14 @@ fn instances_as_art(
                 continue;
             }
             let on_plane = matches!(effects, InstanceEffects::Stay | InstanceEffects::Carry) && c.projection().is_some() && !nodes.in_envelope();
+            // Its own effects run before those of its fill and stroke, so its art cannot carry them either.
+            let before_rows = !on_plane && runs_before_rows(c, nodes, effects);
+            let applied = before_rows.then(|| crate::group::instance_on_plane(paint_doc, c, outline, nodes)).flatten();
+            let on_plane = on_plane || applied.is_some();
             let art = match effects {
                 InstanceEffects::Stay if has_instance_geometry(c) => None,
                 InstanceEffects::Draw(draw) if has_instance_geometry(c) || c.projection().is_some() => draw(c),
+                _ if applied.is_some() => applied,
                 // The projection runs after the instance's own effects, so its art cannot carry them.
                 _ if on_plane => crate::group::instance_on_plane(paint_doc, c, outline, nodes),
                 _ => art_of(doc, paint_doc, c, outline, (nodes, shown), effects),
