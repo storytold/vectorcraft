@@ -15765,7 +15765,9 @@ and `layerRows`, the rows highlighted in the panel.
   Build is also refused, and off in the menu, when a Pathfinder effect other than Trap combines the objects of that
   path, or when an object to copy is or holds a threaded text frame that takes a paragraph, list numbers or polytonic
   Greek from the rest of its story, or area type with an object below it, or in the same group, that has text wrap
-  options),
+  options. Both commands also refuse, though the menu leaves them on, when area type in a clipping path would wrap
+  around objects in another way: the objects of a layer go below its sublayers, and those of a group in another group go
+  to the top of the layer),
   `layer.reverse {ids?}` (two or more rows of one layer or group, or two or more top-level layers; a clipping path,
   the sources group of a Shaper Group and the boundary of a Repeater keep their places and do not count as rows; a
   layer's ruler guides stay above its art and are reversed apart from it; off in the menu when too few are left), `layer.template {ids?, on?}`, `layer.hideOthers` / `layer.showAll`,

@@ -8,7 +8,7 @@ mod tests;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use vectorcraft_doc::{Document, NodeId};
+use vectorcraft_doc::{Document, Node, NodeId};
 
 use super::checks::Scope;
 use super::{named, retain_targets, scope_of};
@@ -76,14 +76,18 @@ pub(in crate::cmd) fn layers_keeping_out(d: &Document, id: NodeId) -> Vec<NodeId
     holders
 }
 
-/// Has the layers `holders` ([`layers_keeping_out`] for `id`) keep `new`, made of the art of `id`, out of
-/// those bounds too, in place of `id` when it is gone.
+/// Has the layers `holders` ([`layers_keeping_out`] for `id`) keep the sublayers `new`, made of the art of
+/// `id`, out of those bounds too, in place of `id` when it is gone. A sublayer whose art a holder already
+/// keeps out is not listed, so it counts once other art is in it. One with copies is listed as a whole:
+/// Build makes far too many copies to list each.
 pub(in crate::cmd) fn keep_out(d: &mut Document, holders: &[NodeId], id: NodeId, new: &[NodeId]) {
     let gone = d.node(id).is_none();
     for holder in holders {
+        let Some(bounds) = d.node(*holder).and_then(Node::clip_paint_bounds) else { continue };
+        let listed: Vec<NodeId> = new.iter().copied().filter(|l| d.node(*l).is_some_and(|l| !bounds.excludes_node(l))).collect();
         if let Some(bounds) = d.node_mut(*holder).and_then(|n| n.extras_if_any()).and_then(|extras| extras.clip_paint_bounds.as_mut()) {
             bounds.paint.retain(|paint| !gone || *paint != id);
-            bounds.paint.extend(new);
+            bounds.paint.extend(listed);
         }
     }
 }

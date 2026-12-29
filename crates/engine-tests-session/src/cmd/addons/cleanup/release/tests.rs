@@ -151,12 +151,45 @@ fn released_layers_of_separated_paint_stay_out_of_clipping_bounds() {
             let new: Vec<NodeId> = r["ids"].as_array().unwrap().iter().map(|i| NodeId(i.as_u64().unwrap())).collect();
             let out: Vec<bool> = new.iter().map(|l| keeps_out(&s, holder, *l)).collect();
             assert_eq!(out, [true, true], "{listed} build {build}");
+            // A layer of listed members needs no entry of its own. The lower layer of Build holds a copy.
+            let kept_out = match (listed, build) {
+                ("group", _) => new,
+                ("around", _) => vec![paint[0], new[0], new[1]],
+                (_, false) => members.to_vec(),
+                (_, true) => vec![members[0], members[1], new[0]],
+            };
+            assert_eq!(node(&s, holder).unwrap().clip_paint_bounds().unwrap().paint, kept_out, "{listed} build {build}");
         }
     }
 }
 
+/// Outline Stroke of separated clipping paint in a group or sublayer, which puts a new object in its place,
+/// keeps it out of the effect bounds of the layer around it that lists it.
+#[test]
+fn outlined_separated_paint_stays_out_of_clipping_bounds() {
+    for sublayer in [false, true] {
+        let mut s = session();
+        let paint = rect(&mut s, 0.0, 0.0);
+        let parent = group(&mut s, &[paint]);
+        let holder = paint_holder(&mut s, paint, false);
+        let parent = if sublayer {
+            let r = s.execute("layer.releaseToLayers", &json!({"id": parent.0})).unwrap();
+            NodeId(r["ids"][0].as_u64().unwrap())
+        } else {
+            parent
+        };
+        assert!(keeps_out(&s, holder, parent));
+        select(&mut s, &[paint]);
+        s.execute("object.path.outlineStroke", &json!({})).unwrap();
+        let outlined: Vec<NodeId> = node(&s, parent).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_ne!(outlined, [paint], "the paint has a new id");
+        assert_eq!(node(&s, holder).unwrap().clip_paint_bounds().unwrap().paint, outlined, "sublayer {sublayer}");
+        assert!(keeps_out(&s, holder, parent), "sublayer {sublayer}");
+    }
+}
+
 /// Collect in New Layer of separated clipping paint keeps the new sublayer out of the effect bounds of the
-/// layer that holds it. With other art in it, the sublayer counts.
+/// layer that holds it. With other art in it, the sublayer counts. A ruler guide in it is not art.
 #[test]
 fn a_layer_of_collected_separated_paint_stays_out_of_clipping_bounds() {
     for with_art in [false, true] {
@@ -166,6 +199,9 @@ fn a_layer_of_collected_separated_paint_stays_out_of_clipping_bounds() {
         let ids = if with_art { vec![paint.0, art.0] } else { vec![paint.0] };
         let new = id_of(&s.execute("layer.collectInNew", &json!({ "ids": ids })).unwrap());
         assert_eq!(keeps_out(&s, holder, new), !with_art, "with art {with_art}");
+        s.execute("guide.add", &json!({"layer": new.0, "vertical": true, "pos": 20})).unwrap();
+        assert!(node(&s, new).unwrap().holds_ruler_guides());
+        assert_eq!(keeps_out(&s, holder, new), !with_art, "with art {with_art} and a guide");
     }
 }
 

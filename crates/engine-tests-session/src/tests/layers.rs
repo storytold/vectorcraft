@@ -1968,6 +1968,135 @@ fn building_layers_does_not_wrap_copied_type_in_a_clipping_path() {
     }
 }
 
+/// Area type in the current layer.
+fn area_type(s: &mut Session) -> NodeId {
+    id(&run(s, "text.create", json!({"x": 10, "y": 10, "text": "One two", "area": {"width": 150, "height": 60}})))
+}
+
+/// Gives `id` text wrap options.
+fn set_wrap(s: &mut Session, id: NodeId) {
+    s.edit("t", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Both Release to Layers commands take `id`, or refuse it with no undo step.
+fn assert_released(s: &mut Session, id: NodeId, taken: bool, case: &str) {
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undos(s));
+    for command in ["layer.releaseToLayers", "layer.releaseToLayersBuild"] {
+        assert_eq!(s.execute(command, &json!({"id": id.0})).is_ok(), taken, "{command} {case}");
+        if taken {
+            run(s, "edit.undo", json!({}));
+        }
+        assert_eq!((&s.doc().unwrap().doc.layers, undos(s)), (&before.layers, steps), "{command} {case}");
+    }
+}
+
+/// In a sublayer that is a clipping path, Release to Layers is refused when an object with text wrap options
+/// and area type are on either side of a sublayer's edge: the released objects go below the sublayers.
+#[test]
+fn release_to_layers_keeps_the_wrap_of_type_in_a_clipping_path() {
+    for (clips, type_moves, wraps, above, taken) in [
+        (true, false, true, true, false),
+        (true, true, true, true, false),
+        (true, false, false, true, true),
+        (true, false, true, false, true),
+        (false, false, true, true, true),
+    ] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let mut moved = NodeId(0);
+        for in_inner in [above, !above] {
+            if in_inner {
+                run(&mut s, "layer.newSublayer", json!({"parent": sub.0}));
+            }
+            let object = if in_inner == type_moves { rect(&mut s, 20.0) } else { area_type(&mut s) };
+            if in_inner == type_moves && wraps {
+                set_wrap(&mut s, object);
+            }
+            if !in_inner {
+                moved = object;
+            }
+            run(&mut s, "layer.setCurrent", json!({"id": sub.0}));
+        }
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        rect(&mut s, 5.0);
+        if clips {
+            clip_layer(&mut s, layer, sub);
+        }
+        assert_eq!(children(&s, sub).last() == Some(&moved), above);
+        assert_released(&mut s, sub, taken, &format!("clips {clips} type moves {type_moves} wraps {wraps} above {above}"));
+    }
+}
+
+/// In a sublayer that is a clipping path, Release to Layers of a group in another group is refused when its
+/// object with text wrap options would go above area type, or out of an outer group with such options.
+#[test]
+fn releasing_a_nested_group_keeps_the_wrap_of_type_in_a_clipping_path() {
+    for (type_above, outer_wraps, taken) in [(true, false, false), (false, false, true), (false, true, false)] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let below = if type_above { rect(&mut s, 80.0) } else { area_type(&mut s) };
+        let wrapped = rect(&mut s, 20.0);
+        let inner = grouped(&mut s, &[wrapped], false);
+        let above = if type_above { area_type(&mut s) } else { rect(&mut s, 80.0) };
+        let outer = grouped(&mut s, &[inner, above], false);
+        set_wrap(&mut s, if outer_wraps { outer } else { wrapped });
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        rect(&mut s, 5.0);
+        clip_layer(&mut s, layer, sub);
+        assert_eq!((children(&s, sub), children(&s, outer)), (vec![below, outer], vec![inner, above]));
+        assert_released(&mut s, inner, taken, &format!("type above {type_above} outer wraps {outer_wraps}"));
+    }
+}
+
+/// Release to Layers of a layer that clips by area type is refused when an object with text wrap options is
+/// above that type and would go below it. Type that the layer clips can wrap in another way.
+#[test]
+fn releasing_a_clipping_layer_keeps_the_wrap_of_its_clipping_type() {
+    for (type_clips, wraps, below, taken) in
+        [(true, true, true, false), (true, false, true, true), (true, true, false, true), (false, true, true, true)]
+    {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        if below {
+            rect(&mut s, 80.0);
+        }
+        let (mask, object) = if type_clips { (area_type(&mut s), rect(&mut s, 20.0)) } else { (rect(&mut s, 20.0), area_type(&mut s)) };
+        if wraps {
+            set_wrap(&mut s, if type_clips { object } else { mask });
+        }
+        clip_layer(&mut s, layer, mask);
+        assert_eq!(children(&s, layer).iter().position(|c| *c == mask), Some(usize::from(below)));
+        assert_released(&mut s, layer, taken, &format!("type clips {type_clips} wraps {wraps} below {below}"));
+    }
+}
+
+/// Release to Layers of a layer is refused when an object with text wrap options is above a sublayer that
+/// clips by area type and would go below it.
+#[test]
+fn releasing_a_layer_keeps_the_wrap_of_type_that_clips_a_sublayer() {
+    for clips in [true, false] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let mask = area_type(&mut s);
+        rect(&mut s, 80.0);
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        let object = rect(&mut s, 20.0);
+        set_wrap(&mut s, object);
+        if clips {
+            clip_layer(&mut s, sub, mask);
+        }
+        assert_eq!(children(&s, layer), [sub, object]);
+        assert_released(&mut s, layer, !clips, &format!("clips {clips}"));
+    }
+}
+
 /// In a sublayer that is a clipping path, Release to Layers (Build) is refused when it would copy a threaded
 /// text frame that continues a numbered list: the copy counts from 1, so its marker has another shape.
 #[test]

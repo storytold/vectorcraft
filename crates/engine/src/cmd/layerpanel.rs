@@ -7,14 +7,15 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::SubPath;
 use serde_json::{Value, json};
-use vectorcraft_doc::text::TextKind;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, TextKind, TextObject, TextWrap, WrapShape};
 
 use super::buildcmds::LivePaintMove;
 use super::layer::{MAX_ROWS, NewLayers, can_leave, row_roots, rows_param};
 use super::{CommandSpec, Result, Session, bad, checked_id, cmd, has_doc, object_param, ok, switch_or};
 use crate::EngineError;
+use crate::session::EditValidation;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -41,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release to Layers (Sequence)",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. A clipping layer keeps its clipping path below the new sublayers. The shown objects of a group take its text wrap options when it has some (in a clip group, the clipping path does and the art it clipped has none); with `build`, each has them in the lowest layer that holds it, and area type in every layer. Refused for a group that is a clipping path or is inside one, until its clipping mask is released; a plain group in a sublayer that is a clipping path is released where layer.merge could take its objects out of it. One undo step → {ids}",
+            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. A clipping layer keeps its clipping path below the new sublayers. The shown objects of a group take its text wrap options when it has some (in a clip group, the clipping path does and the art it clipped has none); with `build`, each has them in the lowest layer that holds it, and area type in every layer. Refused for a group that is a clipping path or is inside one, until its clipping mask is released; a plain group in a sublayer that is a clipping path is released where layer.merge could take its objects out of it. Also refused when area type in a clipping path would wrap around objects in another way: the objects of a layer go below its sublayers, and those of a group in another group go to the top of the layer. One undo step → {ids}",
             has_doc,
             release
         ),
@@ -335,6 +336,53 @@ fn copies_keep_glyphs(copied: &[&Arc<Node>]) -> bool {
     })
 }
 
+/// Refuses an edit of the art in top-level layer `layer` after which type in a clipping path wraps around
+/// other shapes than before.
+fn keep_clipping_type_wrap(stage: EditValidation<'_>, layer: Option<NodeId>) -> Result<()> {
+    let EditValidation::BeforeCommit { before, doc, .. } = stage else { return Ok(()) };
+    let (mut was, mut now) = (HashMap::new(), HashMap::new());
+    if let Some(layer) = layer.and_then(|id| before.node(id)) {
+        clipping_type(layer, false, &mut was);
+    }
+    if was.is_empty() {
+        return Ok(());
+    }
+    if let Some(layer) = layer.and_then(|id| doc.node(id)) {
+        clipping_type(layer, false, &mut now);
+    }
+    if was.iter().any(|(id, t)| now.get(id).is_some_and(|now| !same_wrap(&t.wrap, &now.wrap))) {
+        return Err(bad(
+            "layer.releaseToLayers",
+            "type in a clipping path would wrap around objects in another way; release the clipping mask first",
+        ));
+    }
+    Ok(())
+}
+
+/// The type objects of `n` that are clipping paths or in one. `clips`: `n` is one or in one.
+fn clipping_type<'a>(n: &'a Node, clips: bool, out: &mut HashMap<NodeId, &'a TextObject>) {
+    if clips && let NodeKind::Text(t) = &n.kind {
+        out.insert(n.id, t);
+    }
+    let path = n.clipping_path_index();
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        clipping_type(c, clips || Some(i) == path, out);
+    }
+}
+
+/// Whether type wraps around the same outlines with the same options in `a` and `b`. The outlines of a
+/// group's members can be together in one shape or apart, and copies can repeat them.
+fn same_wrap(a: &[WrapShape], b: &[WrapShape]) -> bool {
+    if a == b {
+        return true;
+    }
+    let outlines = |shapes: &[WrapShape]| -> Vec<(TextWrap, SubPath)> {
+        shapes.iter().flat_map(|s| s.path.subpaths.iter().map(|p| (s.wrap, p.clone()))).collect()
+    };
+    let (a, b) = (outlines(a), outlines(b));
+    a == b || a.iter().all(|o| b.contains(o)) && b.iter().all(|o| a.contains(o))
+}
+
 /// Whether [`can_release_to_layers`] allows Release to Layers (Build) for `id` too: its copies keep the
 /// shape of every clipping path.
 pub fn can_build_layers(d: &Document, id: NodeId) -> bool {
@@ -342,7 +390,8 @@ pub fn can_build_layers(d: &Document, id: NodeId) -> bool {
 }
 
 /// Whether `id` is a layer or group with objects to release. A group whose release could change the
-/// shape of a clipping path is excluded.
+/// shape of a clipping path is excluded. The command also refuses a release that changes how type in a
+/// clipping path wraps, which it finds out from the result.
 pub fn can_release_to_layers(d: &Document, id: NodeId) -> bool {
     d.node(id).is_some_and(|n| {
         (n.is_layer() || matches!(n.kind, NodeKind::Group { .. }) && release_keeps_clipping_paths(d, id)) && releasable_objects(n).next().is_some()
@@ -607,7 +656,8 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The layers that keep separated clipping paint out of their effect bounds, when this is such paint.
     let kept_out = super::addons::layers_keeping_out(&st.doc, id);
-    let new = s.edit(if build { "Release to Layers (Build)" } else { "Release to Layers (Sequence)" }, |d, sel| {
+    let top = st.doc.layer_of(id);
+    let release = |d: &mut Document, sel: &mut Selection| -> Result<Vec<NodeId>> {
         // A group's objects go into sublayers of the layer holding it, where it was.
         let (parent, index) = if group {
             let layer = d.layer_containing(id).ok_or(EngineError::NoNode(id))?;
@@ -657,7 +707,9 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sel.prune(d);
         Ok(new)
-    })?;
+    };
+    let label = if build { "Release to Layers (Build)" } else { "Release to Layers (Sequence)" };
+    let new = s.edit_validated(label, release, |stage| keep_clipping_type_wrap(stage, top))?;
     s.doc_mut()?.layer_rows = new.clone();
     Ok(json!({ "ids": new.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }
@@ -675,7 +727,10 @@ fn reverse_plan(d: &Document, ids: &[NodeId]) -> Result<ReversedSlots> {
     }
     by_parent.retain(|_, slots| slots.len() >= 2);
     if by_parent.is_empty() {
-        return Err(bad("layer.reverse", "highlight two or more rows in one layer or group, not counting its clipping path"));
+        return Err(bad(
+            "layer.reverse",
+            "highlight two or more objects, sublayers or ruler guides of one layer or group, or two or more top-level layers; a clipping path, a Shaper Group's sources group and a Repeater's boundary keep their places, and ruler guides are reversed apart from the art",
+        ));
     }
     Ok(by_parent)
 }
