@@ -296,6 +296,29 @@ fn a_membership_puts_shown_content_on_the_layer_of_a_group_that_is_on() {
     assert_eq!(opened("/VE [/Not {0}]"), (on_the_page.to_vec(), false));
 }
 
+/// A valid visibility expression decides which group shows the content, whichever groups `/OCGs` names.
+/// Content that shows because a group is off stays on the layer round it.
+#[test]
+fn a_membership_puts_no_content_on_the_layer_of_a_group_that_does_not_show_it() {
+    let groups = [("A", ""), ("Off", ""), ("C", "")];
+    let content = format!("{GREEN} /OC /M BDC {BLUE} EMC");
+    let on = |layer: &str| vec!["0 Page 1".to_string(), "1 green".into(), format!("0 {layer}"), "1 blue".into()];
+    let on_the_page = ["0 Page 1", "1 green", "1 blue"].map(String::from).to_vec();
+    for (member, want) in [
+        ("/OCGs [{0}] /VE [/Or [/And {0} {1}] {2}]", on("C")),
+        ("/OCGs [{0}] /VE [/Not {1}]", on_the_page.clone()),
+        ("/VE [/Or [/Not {0}] [/Not {1}]]", on_the_page.clone()),
+        ("/OCGs [{0} {1}] /P /AnyOff", on_the_page.clone()),
+        ("/OCGs [{1} {0}] /P /AnyOff", on_the_page.clone()),
+        ("/OCGs [{1}] /P /AllOff", on_the_page),
+        // A `/Not` takes one operand, so the policy decides.
+        ("/OCGs [{0}] /VE [/Not {1} {2}]", on("A")),
+    ] {
+        let opened = open(&file(&groups, &format!("<< /Type /OCMD {member} >>"), &content, "/OFF [{1}]"));
+        assert_eq!(opened.0, want, "{member}");
+    }
+}
+
 /// A group that the catalog doesn't list is on, so content that shows because of it goes to its layer.
 #[test]
 fn a_membership_puts_content_on_the_layer_of_a_group_the_catalog_does_not_list() {

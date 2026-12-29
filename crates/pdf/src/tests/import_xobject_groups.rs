@@ -158,6 +158,11 @@ fn a_visibility_expression_puts_a_form_or_an_image_on_the_layer_of_its_group() {
         let rows = opened(&file(&groups, &[xobject], &format!("{RED} {drawn}"), "/OFF [{0}]"));
         assert_eq!(rows, ["0 Page 1", "1 red", "0 Notes withheld", row]);
     }
+    // The expression takes precedence over the group in `/OCGs`, which is on too.
+    let groups = [("Draft", ""), ("Off", ""), ("Notes", NO_PRINT)];
+    let member = "/OC << /Type /OCMD /OCGs [{0}] /VE [/Or [/And {0} {1}] {2}] >>";
+    let rows = opened(&file(&groups, &[form(member, BLUE)], &format!("{RED} {DRAWN}"), "/OFF [{1}]"));
+    assert_eq!(rows, ["0 Page 1", "1 red", "0 Notes withheld", "1 blue"]);
 }
 
 #[test]
