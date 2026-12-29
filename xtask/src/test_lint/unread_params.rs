@@ -10,7 +10,7 @@
 //! params texts cannot read it ([`command_specs`]). The text can be in a constant or in a macro away from the
 //! command, so a change of any line of the file counts.
 
-use super::{File, Hit, Rule, command_params, command_specs, in_regions};
+use super::{File, Hit, Rule, command_params, command_specs, in_regions, item_at, words};
 
 /// Whether the file can declare commands.
 pub(super) fn concerns(path: &str, src: &str) -> bool {
@@ -35,6 +35,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         }
         let why = match &declared.text {
             Some(text) => command_params::unread(text)?,
+            // The uses of the macro give the text.
+            None if used_at.is_none() && in_macro(&file.m, declared.at) => return None,
             None => "it is not a string literal, a constant of the file or a `concat!` of these".to_owned(),
         };
         let mut hit = file.hit(declared.at, Rule::UnreadParams, "", format!("the params text of `{}` cannot be read: {why}", declared.id));
@@ -45,6 +47,11 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         Some(hit)
     };
     found.into_iter().filter_map(hit).collect()
+}
+
+/// Whether `at` is in the body of a `macro_rules!`.
+fn in_macro(m: &[u8], at: usize) -> bool {
+    words(m, b"macro_rules", 0, at).into_iter().filter_map(|start| item_at(m, start)).any(|(_, _, open, close)| open < at && at < close)
 }
 
 #[cfg(test)]
@@ -109,6 +116,9 @@ mod tests {
         let made = MADE.replace("set: \"attrs: {…}\"", "set: \"in any order\"");
         let note = "the params text of `charStyle.set` cannot be read: `in any order` doesn't start with a parameter name";
         assert_eq!(shown(&made), [(15, note.to_owned())], "at the use of the macro");
+        let in_macro = |text: &str| format!("macro_rules! join {{\n    ($text:literal) => {{\n{}    }};\n}}\n", command(text));
+        assert_eq!(shown(&in_macro("$text")), [], "a use of the macro gives the text");
+        assert_eq!(shown(&in_macro("\"{ids?, in any order}\"")), [(5, NO_KEY.to_owned())]);
     }
 
     #[test]
