@@ -1371,8 +1371,15 @@ fn replacing_an_object_by_its_art_keeps_the_box_of_its_envelope() {
     let turns = [(105.0, 35.0), (180.0, 50.0), (105.0, 65.0), (30.0, 80.0), (105.0, 95.0)].map(Point::from);
     spec.spine.insert(PathData::default()).subpaths.push(SubPath::polyline(&turns, false));
 
+    let mut clear = Node::clone(&square(103, 90.0, 20.0));
+    clear.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 6.0).into();
+    clear.opacity = 0.5;
+
     let fills = json!({"object": false, "stroke": false, "fill": true});
+    let outlines = json!({"strokesToOutlines": true});
     let cases = [
+        ("stroke that flattening outlines", stroked.clone(), 103, "object.flattenTransparency", outlines),
+        ("see-through stroke", envelope_around(102, clear), 103, "object.flattenTransparency", json!({})),
         ("stroke", stroked, 103, "object.rasterize", json!({})),
         ("gradient fill with an effect", envelope_around(102, shaded), 103, "object.expand", fills),
         ("type with a painted frame", envelope_around(102, framed), 103, "type.createOutlines", json!({})),

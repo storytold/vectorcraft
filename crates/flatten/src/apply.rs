@@ -6585,8 +6585,23 @@ fn joined(d: &mut Document, pieces: [Pieces; 2], covered: Vec<PathData>, wrap: O
     Node::group(d.alloc_id(), children)
 }
 
-/// Put `plan` in `d`. `applied` takes what is left to report ([`Applied`]).
+/// Put `plan` in `d`. `applied` takes what is left to report ([`Applied`]). The envelopes around the art
+/// that changes keep the boxes they map from: flat art and outlined strokes and type have other bounds.
 pub fn apply_with_repeat_placement(
+    d: &mut Document,
+    sel: &mut vectorcraft_doc::Selection,
+    plan: Plan,
+    o: &FlattenOptions,
+    expansion: &mut crate::repeats::RepeatExpansion<'_>,
+    applied: &mut Applied,
+) -> Result<(Vec<NodeId>, usize, usize)> {
+    let outlined = plan.work.iter().filter(|k| k.changes).map(|k| k.id);
+    let changed: Vec<NodeId> = plan.flat.iter().flat_map(|f| f.roots.iter().copied()).chain(outlined).collect();
+    d.keep_envelope_sources(&changed, |d| put_plan(d, sel, plan, o, expansion, applied))
+}
+
+/// [`apply_with_repeat_placement`] without keeping the boxes of the envelopes around the art.
+fn put_plan(
     d: &mut Document,
     sel: &mut vectorcraft_doc::Selection,
     plan: Plan,
