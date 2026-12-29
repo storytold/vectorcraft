@@ -32464,11 +32464,15 @@ fn masked_images_past_the_comparisons_with_artboards_are_written_as_they_draw() 
     }
 }
 
-/// A group in a mask with a Transform, with copies or without, takes 128 comparisons. A photo in its
-/// member's mask is compared as part of the group, leaving room for 15 independently compared photos.
+/// A group in a mask, linked to a graphic style whose Transform makes a copy, is written live and takes
+/// 128 comparisons, which leaves room for 15 transformed photos. With an opacity mask on its member, the
+/// group is written as it draws, with the photo in that mask: neither takes comparisons, which leaves
+/// room for 16.
 #[test]
-fn a_compared_group_in_a_mask_includes_its_members_masks() {
-    for copies in [0, 1] {
+fn a_group_in_a_mask_takes_comparisons_only_where_its_style_is_written() {
+    // Whether the member has a mask, the photos in the next mask, and the groups and photos written live.
+    for (masked_member, photos, live) in [(false, 15, (1, 15)), (false, 16, (1, 15)), (true, 16, (0, 16)), (true, 17, (0, 16))] {
+        let what = format!("masked member {masked_member}, {photos} photos");
         let mut doc = Document::new(200.0, 100.0);
         for i in 1..128 {
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
@@ -32477,20 +32481,27 @@ fn a_compared_group_in_a_mask_includes_its_members_masks() {
         let moved = |doc: &mut Document| warped_photo(doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
         let below = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), SKY);
         put(&mut doc, below);
-        let photo = moved(&mut doc);
-        let member = masked_square(&mut doc, photo);
+        let mut member = square(&mut doc, Rect::new(10.0, 10.0, 70.0, 50.0), SKY);
+        if masked_member {
+            let photo = moved(&mut doc);
+            member = with_mask(member, photo);
+        }
         let other = square(&mut doc, Rect::new(20.0, 60.0, 60.0, 80.0), SKY);
-        let art = group(&mut doc, vec![member, other], false);
-        let transform = fx("distort.transform", serde_json::json!({"moveH": 80.0, "copies": copies}));
-        let masked = masked_square(&mut doc, with_effects(art, &[transform]));
+        let copied = fx("distort.transform", serde_json::json!({"moveH": 80.0, "copies": 1}));
+        let mut art = with_effects(group(&mut doc, vec![member, other], false), &[copied]);
+        let mut style = vectorcraft_doc::GraphicStyle::new("Repeated", (*art.appearance).clone());
+        style.id = 9;
+        doc.graphic_styles.push(style);
+        art.extras_mut().graphic_style = Some(9);
+        let masked = masked_square(&mut doc, art);
         put(&mut doc, masked);
-        let photos = (0..15).map(|_| moved(&mut doc)).collect();
-        let art = group(&mut doc, photos, false);
+        let art = (0..photos).map(|_| moved(&mut doc)).collect();
+        let art = group(&mut doc, art, false);
         let masked = masked_square(&mut doc, art);
         put(&mut doc, masked);
 
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::MASK_COMPARISONS), "{copies} copies: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::MASK_COMPARISONS), photos > live.1, "{what}: {:?}", out.warnings);
         let (back, notes) = crate::ai_alone(&out.program).unwrap();
         let (mut groups, mut images) = (0, 0);
         vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
@@ -32499,7 +32510,8 @@ fn a_compared_group_in_a_mask_includes_its_members_masks() {
                 images += usize::from(matches!(n.kind, NodeKind::Image(_)));
             }
         });
-        assert_eq!((groups, images), (1, 16), "{copies} copies: {notes:?}");
+        assert_eq!((groups, images), live, "{what}: {notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("drawn look")), "{what}: {notes:?}");
     }
 }
 
