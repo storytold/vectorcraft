@@ -183,7 +183,7 @@ fn a_device_hairline_next_to_the_fill_counts_as_shown() {
 /// What the fill leaves out of its tiles can't print in anything.
 #[test]
 fn an_object_without_an_outline_knocks_out_only_where_the_fill_shows_it() {
-    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextKind, TextObject, TextRun};
 
     let clip = square(5.0, 8.0, Paint::None);
     let clipped = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(0.0, 9.0, magenta()))], clip: true });
@@ -193,7 +193,26 @@ fn an_object_without_an_outline_knocks_out_only_where_the_fill_shows_it() {
     second.style.fill = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
     text.runs.push(second);
     let type_in_two_paints = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
-    for (case, above) in [("clipped art", clipped), ("type in two paints", type_in_two_paints)] {
+    let small = CharStyle { size: 1.0, fill: magenta(), ..CharStyle::default() };
+    let mut framed = TextObject::point(Point::ZERO, "A", small.clone());
+    framed.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(6.0, 6.0, 9.0, 9.0)) };
+    framed.type_path_paint = Some(Box::new(Appearance::basic(magenta(), Paint::None, 0.0)));
+    let mut inline = TextObject::point(Point::new(6.0, 7.5), "A", small.clone());
+    let mark = InlineArt { bounds: Some(Rect::new(0.0, 0.0, 1.0, 1.0)), ..InlineArt::new("Mark") };
+    inline.runs.push(TextRun::inline(mark, small));
+    let [framed, inline] = [framed, inline].map(|t| Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+    let tiled = |art: Vec<Node>, area: Rect, overprint: bool| {
+        let mut d = tiled(art, area, overprint);
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(square(0.0, 1.0, magenta())) });
+        d
+    };
+    let cases = [
+        ("clipped art", clipped),
+        ("type in two paints", type_in_two_paints),
+        ("type in a painted frame", framed),
+        ("type with an inline graphic", inline),
+    ];
+    for (case, above) in cases {
         let art = vec![square(0.0, 8.0, cyan()), square(1.0, 3.0, magenta()), above];
         let part = page(&tiled(art.clone(), Rect::new(20.0, 20.0, 24.0, 24.0), true));
         assert_eq!(inks_at(&part.body, 23.5, 23.5), [YELLOW, CYAN], "{case}: {}", part.body);
@@ -203,6 +222,22 @@ fn an_object_without_an_outline_knocks_out_only_where_the_fill_shows_it() {
         assert_eq!(inks_at(&whole.body, 23.5, 23.5), [CYAN], "{case}: {}", whole.body);
         assert!(warned(&whole), "{case}: {:?}", whole.warnings);
     }
+}
+
+/// Rounding puts the right edge of the first fill 3.7e-9 past the side of the clipped art that it touches, in
+/// the space of a pattern placed 1e8 pt away. The second fill shows 1 pt of that art.
+#[test]
+fn clipped_art_at_the_edge_of_a_far_fill_does_not_knock_out() {
+    let clip = square(4.0, 8.0, Paint::None);
+    let clipped = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(0.0, 9.0, magenta()))], clip: true });
+    let far = Affine::new([3.0, 0.0, 0.0, 3.0, 100_000_001.0, 0.0]);
+    let warns = |right: f64| {
+        let mut d = tiled(vec![square(0.0, 8.0, cyan()), clipped.clone()], Rect::new(11.0, 30.0, right, 60.0), true);
+        let id = d.layers[0].children().unwrap()[1].id;
+        d.node_mut(id).unwrap().appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "Tile".into(), xf: far };
+        warned(&page(&d))
+    };
+    assert_eq!([warns(23.0), warns(26.0)], [false, true]);
 }
 
 /// The tiles are placed by the box of the art, which leaves out the art of a symbol. Here that lies 10,000

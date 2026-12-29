@@ -283,7 +283,7 @@ impl PageLinks {
 }
 
 /// Warns when a page or form exceeds the PDF 1.4 limit for tagged type.
-const TOO_MUCH_TAGGED_TYPE: &str = "PDF 1.4 allows at most 8,191 tagged type objects per page or per group of art stored as its own form. The remaining type is written as artifacts.";
+const TOO_MUCH_TAGGED_TYPE: &str = "a page, or a group of art stored as its own form, has more than the 8,191 tagged type objects that PDF 1.4 allows: the rest of its type is written as artifacts";
 
 /// Refuse tags in a file whose PDF version has none.
 pub fn check_tagged(set: &PdfSettings) -> Result<(), PdfError> {
@@ -1253,6 +1253,42 @@ mod tests {
         let (at, size) = (pdf.len(), objects.len() + 1);
         pdf.extend(format!("xref\n0 {size}\n{entries}trailer\n<</Size {size}/Root 1 0 R>>\nstartxref\n{at}\n%%EOF").bytes());
         pdf
+    }
+
+    /// Two pages with 8,192 type objects each. PDF 1.4 has room for one less on a page, and one warning tells of
+    /// both pages.
+    #[test]
+    fn only_a_pdf_14_file_limits_the_tagged_type_on_a_page() {
+        let mut doc = Document::new(100.0, 100.0);
+        let node = doc.alloc_id();
+        let on_page = 8_192;
+        let tags: Vec<Tag> = (0..2 * on_page).map(|_| Tag { node, actual: None }).collect();
+        let content = |first: u32| {
+            let marked = |i: u32| format!("{}BT (a) Tj ET\n{}", written(false, i, "0 0", "1 1"), written(true, i, "0 0", "1 1"));
+            let content: String = (first..first + on_page).map(marked).collect();
+            format!("<</Length {}>>\nstream\n{content}\nendstream", content.len())
+        };
+        let pdf = file(&[
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>",
+            "<</Type/Page/Parent 2 0 R/Contents 5 0 R>>",
+            "<</Type/Page/Parent 2 0 R/Contents 6 0 R>>",
+            &content(0),
+            &content(on_page),
+        ]);
+        let cases = [(crate::Compatibility::Pdf14, 8_191, vec![TOO_MUCH_TAGGED_TYPE.to_string()]), (crate::Compatibility::Pdf17, 8_192, vec![])];
+        for (compatibility, paragraphs, expected) in cases {
+            let set = PdfSettings { compatibility, ..Default::default() };
+            let mut warnings = vec![];
+            let tagged = finish(pdf.clone(), &doc, &set, (&tags, &[]), &mut warnings).unwrap();
+            let objects = objects(&tagged, &Xref::read(&tagged).unwrap());
+            let found = [5, 6].map(|page| {
+                let content = String::from_utf8(objects[&page].data(&tagged, u64::MAX).unwrap()).unwrap();
+                (content.matches("/P <</MCID").count(), content.matches("/Artifact BMC").count())
+            });
+            assert_eq!(found, [(paragraphs, 8_192 - paragraphs); 2], "{compatibility:?}");
+            assert_eq!(warnings, expected, "{compatibility:?}");
+        }
     }
 
     /// The roles of the elements in element `number`, down to the type, with how many times each repeats in

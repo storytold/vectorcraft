@@ -325,7 +325,7 @@ impl Exporter<'_> {
         let place = TilePlace::content(at, self.tile_placement * at);
         let mut inks = self.known_inks(def, place);
         let groups = self.holds_groups();
-        let area = at.inverse().transform_rect_bbox(area);
+        let area = def.surely_in(at.inverse().transform_rect_bbox(area));
         if inks == TileInks::Mixed || (inks == TileInks::Covered && !groups) {
             // What the fill leaves out of the tiles doesn't matter.
             let shown = self.inks_of_tiles(def, place, Some(area));
@@ -751,6 +751,21 @@ mod tests {
             let d = tiled(art);
             assert_eq!(AREAS.map(|area| drawn(&d, 1.0, area)), [(Some(inks), false), (None, true)], "{case}");
         }
+    }
+
+    /// Rounding puts the right edge of the first fill 3.7e-9 past the side of the see-through object that it
+    /// touches, in the space of a pattern placed 1e8 pt away. The second fill shows 1 pt of that object.
+    #[test]
+    fn art_at_the_edge_of_a_far_fill_does_not_knock_out() {
+        let d = tiled(vec![bar(0.0, 4.0, cyan()), Node { opacity: 0.5, ..bar(4.0, 8.0, magenta()) }]);
+        let far = Affine::new([3.0, 0.0, 0.0, 3.0, 100_000_001.0, 0.0]);
+        let settings = crate::PdfSettings::default();
+        let inks = |right: f64| {
+            let mut ex = Exporter::new(&d, &settings);
+            (ex.overprint, ex.tiles_overprint) = (true, true);
+            ex.instance_inks(&d.patterns[0], far, (1.0, BlendMode::Normal), Rect::new(11.0, 30.0, right, 60.0))
+        };
+        assert_eq!([inks(23.0), inks(26.0)], [Some(TileInks::Apart), None]);
     }
 
     #[test]

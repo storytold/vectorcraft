@@ -330,7 +330,7 @@ impl Scene<'_> {
         if !self.overprinting || (self.plate && !self.tiles_keep_below) {
             return TileCuts::Apart;
         }
-        let area = paint_xf.inverse().transform_rect_bbox(area);
+        let area = def.surely_in(paint_xf.inverse().transform_rect_bbox(area));
         let key = (self.pattern_depth > 0).then(|| self.cuts_key(def, paint_xf, offsets, area));
         if let Some(cuts) = key.as_ref().and_then(|key| self.known_cuts.found.get(key)) {
             return cuts.clone();
@@ -553,12 +553,10 @@ impl Scene<'_> {
     }
 
     /// [`Self::find_pieces`] of type object `n`, which is one piece, [`Piece::tangled`] unless one paint draws
-    /// all of it.
+    /// all of it. Its frame or path with paint of its own and its inline graphics are parts of the piece.
     fn find_type(&self, n: &Node, t: &TextObject, (clips, depth): (&[Arc<Clip>], Depth), found: &mut Pieces) -> Option<()> {
-        let framed = n.type_path_shape().is_some_and(|shape| shape.appearance.items.iter().any(draws));
-        if framed || t.runs.iter().any(|r| r.inline.is_some()) {
-            return None;
-        }
+        let frame = n.type_path_shape().filter(|shape| shape.appearance.items.iter().any(draws));
+        let joined = frame.is_some() || t.runs.iter().any(|r| r.inline.is_some());
         let rows = n.appearance.items.iter().filter(|i| draws(i)).map(|i| (i.overprint(), i.paint()));
         let characters = t.runs.iter().filter(|r| !r.text.is_empty()).flat_map(|r| {
             let stroke = r.style.has_stroke().then_some((r.style.overprint_stroke, &r.style.stroke));
@@ -566,13 +564,14 @@ impl Scene<'_> {
         });
         let mut paints = rows.chain(characters.flatten());
         let first = paints.next();
-        let tangled = paints.any(|p| Some(p) != first) || {
+        let tangled = joined || paints.any(|p| Some(p) != first) || {
             let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             layout.glyphs.iter().any(|g| g.placed_image().is_some() || g.placed_colour(Affine::IDENTITY).is_some())
         };
         let area = n.visual_bounds_with(&self.symbols).map(|area| {
-            let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
-            area.inflate(reach, reach)
+            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+            let hairline = frame.as_ref().map_or(0.0, |shape| self.hairlines_reach(shape));
+            area.inflate(reach + hairline, reach + hairline)
         });
         let (node, nest, clips) = (shown(n), depth.nest, clips.to_vec());
         if tangled {
@@ -585,6 +584,12 @@ impl Scene<'_> {
         let opaque = self.covers_plate(overprint, paint);
         let left_out = self.leaves_ink(overprint || depth.leaves, paint);
         found.add(Piece { node, nest, clips, area, settled, opaque, solid, left_out, tangled, seen: true })
+    }
+
+    /// The largest [`Self::hairline_reach`] of the strokes that path `node` draws.
+    fn hairlines_reach(&self, node: &Node) -> f64 {
+        let reach = |i: &AppearanceItem| if let AppearanceItem::Stroke(st) = i { self.hairline_reach(node, st) } else { 0.0 };
+        node.appearance.items.iter().filter(|i| draws(i)).map(reach).fold(0.0, f64::max)
     }
 
     /// How far beyond its box stroke `st` of `node` can print: a [`HAIRLINE`] where the file holds it as a
