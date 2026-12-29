@@ -987,6 +987,9 @@ fn plan_keeping(
         let (stays, place) = place_after_images(&g, stays, place, &fit)?;
         under.extend(g.drain(..stays));
         out.kept.extend(under.iter().take(stays).map(|&i| roots[i]));
+        // The objects under the group show in the document, and art that is not flattened can lie over
+        // them there. The flat art covers only what replaces the group.
+        let stays = if o.in_layers { under.len() } else { stays };
         let under_shown = under.iter().copied().filter(|&i| drawn_under(i));
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
