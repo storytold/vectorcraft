@@ -386,9 +386,8 @@ pub(crate) fn item_shortcut_in(chord: &dyn Fn(&CommandRef) -> Option<Chord>, id:
 pub(crate) fn listed_shortcut_in(chord: &dyn Fn(&CommandRef) -> Option<Chord>, id: &str, p: &Value) -> Option<Chord> {
     use crate::addons::pathtools::{BOUNDING_CIRCLE, CIRCLE};
 
-    let shortcut = item_shortcut_in(chord, id, p).or_else(|| {
-        if crate::shortcut_editor::has_item_row(id, p) { None } else { chord(&crate::keymap::command_of(id)) }
-    });
+    let shortcut = item_shortcut_in(chord, id, p)
+        .or_else(|| if crate::shortcut_editor::has_item_row(id, p) { None } else { chord(&crate::keymap::command_of(id)) });
     // Saved Bounding Circle shortcuts open the combined dialog.
     if id == CIRCLE { shortcut.or_else(|| chord(&crate::keymap::command_of(BOUNDING_CIRCLE))) } else { shortcut }
 }
