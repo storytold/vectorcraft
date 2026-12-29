@@ -694,7 +694,7 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
         effects::STROKE_BOUNDS if effects::takes_stroke_bounds(effect) => Some(Value::Bool(false)),
         "onArt" if effects::takes_on_art(effect) => Some(Value::Bool(false)),
         "wide" if effect == "stylize.feather" => Some(Value::Bool(false)),
-        "scaleSharesSwapped" if effect == "distort.transform" => Some(Value::Bool(false)),
+        "scaleSharesSwapped" | "randomSettled" if effect == "distort.transform" => Some(Value::Bool(false)),
         "precision" if effects::takes_pathfinder_options(effect) => number(),
         "removeRedundantPoints" | "removeUnpainted" | effects::PATHFINDER_AFTER_PAINT if effects::takes_pathfinder_options(effect) => {
             Some(Value::Bool(false))

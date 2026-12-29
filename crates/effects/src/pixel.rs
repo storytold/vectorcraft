@@ -128,21 +128,22 @@ pub enum PixelFx {
     /// Artistic › Dry Brush: small flat dabs with crisp borders; `size` (1..10) is the brush width,
     /// `detail` (0..10) how much detail is kept, `texture` (1..3) how strong the dabs' colours are.
     DryBrush { size: f64, detail: f64, texture: f64 },
-    /// Artistic › Film Grain: monochrome grain in shadows and midtones, a wider bright
-    /// highlight area (0..20), and tonal intensity (0..10), preserving coverage.
+    /// Artistic › Film Grain: each point mixed with a random tone as strongly as `grain` (0..20)
+    /// says, the object's lightest tones lightened by `intensity` (0..10) over a range that
+    /// `highlight` (0..20) widens.
     FilmGrain { grain: f64, highlight: f64, intensity: f64 },
     /// Artistic › Fresco: coarse dabs on dark plaster, the tones spread to black and white; the dabs
     /// widen with `brush_size` (1..10) and narrow with `brush_detail` (0..10), and `texture` (1..3)
-    /// darkens busy areas.
+    /// darkens busy areas and the rims of shapes beside lighter ones.
     Fresco { brush_size: f64, brush_detail: f64, texture: f64 },
-    /// Artistic › Smudge Stick: the dark areas smudged along short diagonal strokes `stroke`
-    /// (0..10) long, the light areas (widened by `highlight`, 0..20) smudged longer and lightened
-    /// by up to `intensity` (0..10).
+    /// Artistic › Smudge Stick: the darker tones smudged into the lighter ones along short
+    /// diagonal strokes `stroke` (0..10) long, the object's lightest tones lightened by `intensity`
+    /// (0..10) over a range that `highlight` (0..20) widens.
     SmudgeStick { stroke: f64, highlight: f64, intensity: f64 },
-    /// Artistic › Sponge: flat blobs of lighter and darker colour, contrasting as `definition`
-    /// (0..25) says, larger with `brush` (0..10) and simpler with `smoothness` (1..15).
+    /// Artistic › Sponge: flat blobs of a lighter and a darker tone, contrasting as `definition`
+    /// (0..25) says, larger and darker with `brush` (0..10) and simpler with `smoothness` (1..15).
     Sponge { brush: f64, definition: f64, smoothness: f64 },
-    /// Artistic › Watercolor: flat washes with dark borders, larger the smaller `detail` (1..14)
+    /// Artistic › Watercolor: flat washes with dark borders and flecks, larger the smaller `detail` (1..14)
     /// is, the shadows deepened by `shadow` (0..10), and tide lines as strong as `texture` (1..3).
     Watercolor { detail: f64, shadow: f64, texture: u32 },
     /// Artistic › Neon Glow: the object in grays, with `colour` (straight RGB, 0..1) glowing in the
@@ -460,7 +461,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "artistic.smudgeStick" => PixelFx::SmudgeStick {
             stroke: num(p, "strokeLength", 2.0).clamp(0.0, 10.0),
-            highlight: num(p, "highlightArea", 12.0).clamp(0.0, 20.0),
+            highlight: num(p, "highlightArea", 0.0).clamp(0.0, 20.0),
             intensity: num(p, "intensity", 10.0).clamp(0.0, 10.0),
         },
         "artistic.sponge" => PixelFx::Sponge {
@@ -765,7 +766,6 @@ impl PixelFx {
             PixelFx::DarkStrokes { .. } => brushstrokes::dark_carry(),
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
             PixelFx::SumiE { width, pressure, .. } => brushstrokes::sumi_carry(width, pressure),
-            PixelFx::PlasticWrap { .. } => drawn::plastic_wrap_carry(),
             // Without depth there are neither cracks nor relief.
             PixelFx::Craquelure { depth, .. } if depth <= 0.0 => 0.0,
             PixelFx::AccentedEdges { .. }
@@ -773,6 +773,7 @@ impl PixelFx {
             | PixelFx::ColoredPencil { .. }
             | PixelFx::Crosshatch { .. }
             | PixelFx::NeonGlow { .. }
+            | PixelFx::PlasticWrap { .. }
             | PixelFx::PosterEdges { .. }
             | PixelFx::RoughPastels { .. }
             | PixelFx::Spatter { .. }
@@ -796,13 +797,15 @@ impl PixelFx {
 
     /// How far (document units) from a pixel the content that decides it lies, with lines of the
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
-    /// (Radial Blur, the filters that turn a share of the object's tones black and white, and those
+    /// (Radial Blur, the filters that turn a share of the object's tones black or white, and those
     /// that measure where the object ends). It holds for pixels up to a point in size: larger ones
     /// reach farther, as the filters read whole pixels. A step narrower than a pixel reads the
     /// adjacent pixel beyond this distance ([`super::RasterFx::narrow_step_extra`]).
     pub fn reach(&self, line: f64) -> Option<f64> {
         match *self {
             PixelFx::RadialBlur { .. } => None,
+            // Which tones they lighten depends on how much of the whole object has them.
+            PixelFx::SmudgeStick { intensity, .. } | PixelFx::FilmGrain { intensity, .. } if intensity > 0.0 => None,
             PixelFx::SmartBlur { radius, samples, mode, .. } => {
                 let (blur, edges) = (blur::smart_reach(radius, samples), blur::edge_reach(radius, samples));
                 Some(match mode {
@@ -841,14 +844,13 @@ impl PixelFx {
             PixelFx::Crystallize { cell } => Some(pixelate::crystallize_reach(cell)),
             PixelFx::StainedGlass { cell, .. } => Some(texture::glass_reach(cell)),
             PixelFx::ColoredPencil { width, .. } => Some(drawn::colored_pencil_reach(width)),
+            PixelFx::PlasticWrap { smoothness, .. } => Some(drawn::plastic_wrap_reach(smoothness)),
             PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } => Some(0.0),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
             PixelFx::PaintDaubs { size, kind, .. } => Some(artistic::paint_daub_reach(size, kind)),
             // Cutout's pieces and the tones Fresco and Watercolor spread come from the whole object.
-            // The Sketch filters but Stamp measure where the object ends, and Plastic Wrap how far
-            // from every edge a pixel lies.
+            // The Sketch filters but Stamp measure where the object ends.
             PixelFx::Cutout { .. }
-            | PixelFx::PlasticWrap { .. }
             | PixelFx::Fresco { .. }
             | PixelFx::Watercolor { .. }
             | PixelFx::BasRelief { .. }
@@ -896,14 +898,15 @@ impl PixelFx {
             PixelFx::DryBrush { .. } | PixelFx::PaletteKnife { .. } | PixelFx::Sponge { .. } => vec![brushstrokes::MARGIN; 2],
             // The neighbors that sharpen the dabs too.
             PixelFx::PaintDaubs { .. } => vec![brushstrokes::MARGIN; 3],
-            // The pixels a sample of a stroke lies between, or the softened tones around the pixel.
-            PixelFx::SmudgeStick { .. } => vec![brushstrokes::MARGIN],
+            // The pixels that tell where an outline runs, those that join a thin mark, and the rounding
+            // of a stroke, and of the window that clears specks, to whole pixels.
+            PixelFx::SmudgeStick { .. } => vec![brushstrokes::MARGIN; 3],
             PixelFx::Stamp { smoothness, .. } => sketch_ink::stamp_steps(smoothness).to_vec(),
             PixelFx::NeonGlow { size, .. } => drawn::neon_glow_steps(size).to_vec(),
             PixelFx::PosterEdges { .. } => drawn::poster_edges_steps().to_vec(),
             PixelFx::ColoredPencil { width, .. } => drawn::colored_pencil_steps(width).to_vec(),
-            PixelFx::RoughPastels { length, .. } => drawn::rough_pastels_steps(length).to_vec(),
-            PixelFx::Underpainting { brush_size, .. } => drawn::underpainting_steps(brush_size).to_vec(),
+            PixelFx::PlasticWrap { smoothness, .. } => drawn::plastic_wrap_steps(smoothness).to_vec(),
+            PixelFx::Underpainting { .. } => drawn::underpainting_steps().to_vec(),
             PixelFx::Pointillize { .. } | PixelFx::Crystallize { .. } | PixelFx::StainedGlass { .. } => vec![pixelate::CELL_SOFT],
             _ => vec![],
         }
@@ -1785,6 +1788,8 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_artistic;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]

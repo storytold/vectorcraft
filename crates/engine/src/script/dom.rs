@@ -61,8 +61,8 @@
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
 //!   setting it on one view sets it on every view. Its `zoom` is 1 at the window's displayed 100%;
-//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas and from 0.000001
-//!   to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
+//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas, from 0.00313 to 640
+//!   on a Large Canvas and from 0.000001 to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
 //!   density with Display Print Size at 100% Zoom enabled. `screenMode` reads
 //!   Presentation Mode as `ScreenMode.FULLSCREEN`. Changing a view runs no command, is not
 //!   undoable and stays when the run fails.

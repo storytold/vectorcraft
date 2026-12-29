@@ -144,6 +144,30 @@ impl Guide {
         }
         (lo <= hi).then_some((lo, hi))
     }
+
+    /// Does the guide's line run through the inside of `r`, with corners of `r` on both sides of it? A line
+    /// along an edge or through one corner alone, within a rounding error, does not.
+    pub fn crosses(&self, r: Rect) -> bool {
+        let n = self.normal();
+        let (mut positive, mut negative) = (false, false);
+        for (x, y) in [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)] {
+            let (nx, ny) = (n.x * x, n.y * y);
+            let offset = nx + ny - self.pos;
+            let bound = 4.0 * f64::EPSILON * (nx.abs() + ny.abs() + self.pos.abs());
+            positive |= offset > bound;
+            negative |= offset < -bound;
+        }
+        positive && negative
+    }
+
+    /// Where the guide's line runs across `r` ([`Self::within`]). A line that does not cross the inside of
+    /// `r` ([`Self::crosses`]) runs as far as the corners of `r` reach along it.
+    pub fn across(&self, r: Rect) -> (f64, f64) {
+        self.within(r).filter(|_| self.crosses(r)).unwrap_or_else(|| {
+            let ts = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|p| self.along(p));
+            (ts.into_iter().fold(f64::INFINITY, f64::min), ts.into_iter().fold(f64::NEG_INFINITY, f64::max))
+        })
+    }
 }
 
 /// Is `angle` the angle of a horizontal guide ([`Guide::angle`])?
