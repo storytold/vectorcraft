@@ -24,20 +24,379 @@ fn pattern(mark: u8) -> Vec<u8> {
 
 /// A document of the image `file`, a point for each of its pixels.
 fn document(file: Vec<u8>) -> Document {
-    let mut d = Document::new(f64::from(SIDE), f64::from(SIDE));
+    document_of(file, (SIDE, SIDE))
+}
+
+/// [`document`] of a file of `width` × `height` pixels.
+fn document_of(file: Vec<u8>, (width, height): (u32, u32)) -> Document {
+    let mut d = Document::new(f64::from(width), f64::from(height));
     d.images.insert("large".into(), ImageBlob::png(file));
     let id = d.alloc_id();
-    let im =
-        ImageObject { key: "large".into(), width: SIDE, height: SIDE, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let im = ImageObject { key: "large".into(), width, height, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
     d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
     d
 }
 
 /// The colors of the 100 × 100 device pixels from (`at`, `at`) at `scale`, row by row.
 fn view(d: &Document, scale: f64, at: u32, opts: &RenderOptions) -> Vec<[u8; 3]> {
+    with_allowance(ALLOWANCE, || drawn_whole(d, scale, at, opts))
+}
+
+/// [`view`] with the usual limit, which holds the test images whole.
+fn drawn_whole(d: &Document, scale: f64, at: u32, opts: &RenderOptions) -> Vec<[u8; 3]> {
     let to = Affine::translate((-f64::from(at), -f64::from(at))) * Affine::scale(scale);
-    let r = with_allowance(ALLOWANCE, || Renderer::new().render(d, 100, 100, to, opts));
+    let r = Renderer::new().render(d, 100, 100, to, opts);
     (0..100 * 100).map(|i| r.pixel(i % 100, i / 100)).map(|p| [p[0], p[1], p[2]]).collect()
+}
+
+/// Reencodes a PNG as interlaced while preserving its color and alpha samples.
+fn interlaced(file: &[u8]) -> Vec<u8> {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
+    let decoded = image::load_from_memory(file).unwrap();
+    let (layout, samples) = if decoded.color().has_alpha() {
+        (ChannelLayout::Rgba, decoded.to_rgba8().into_raw())
+    } else {
+        (ChannelLayout::Rgb, decoded.to_rgb8().into_raw())
+    };
+    let img = Image::from_u8(decoded.width(), decoded.height(), layout, samples).unwrap();
+    encode(&img, Format::Png, &EncodeOptions { png_interlaced: true, ..Default::default() }).unwrap()
+}
+
+/// How many pixels of `file` past the limit, in a document that `look` changes, are drawn otherwise than
+/// those of the same image drawn whole, and how often the file was read.
+fn drawn_otherwise(file: &[u8], look: impl Fn(&mut Document), (scale, at): (f64, u32), opts: &RenderOptions) -> (usize, u64) {
+    let made = |file: Vec<u8>| {
+        let mut d = document(file);
+        look(&mut d);
+        d
+    };
+    let whole = drawn_whole(&made(interlaced(file)), scale, at, opts);
+    assert!(whole.windows(2).any(|p| p[0] != p[1]), "the image shows");
+    let decodes = image_decodes();
+    let tiled = view(&made(file.to_vec()), scale, at, opts);
+    let read = image_decodes() - decodes;
+    (tiled.iter().zip(&whole).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 1)).count(), read)
+}
+
+/// The image's node in a [`document`].
+fn image_id(d: &Document) -> vectorcraft_doc::NodeId {
+    d.layers[0].children().unwrap()[0].id
+}
+
+/// Outline mode shows the file's pixels in gray, also in the next frame of kept images.
+#[test]
+fn an_image_past_the_limit_shows_its_own_pixels_in_outline_mode() {
+    let opts = RenderOptions { outline: true, ..hard_pixels() };
+    let look = |d: &mut Document| d.setup.outline_images = true;
+    let file = pattern(10);
+    assert_eq!(drawn_otherwise(&file, look, (1.0, 980), &opts), (0, 2), "the smaller copy, and the four tiles in one pass");
+    assert_eq!(drawn_otherwise(&file, look, (1.0, 980), &RenderOptions { kept_images_only: true, ..opts }), (0, 0), "kept");
+}
+
+/// A color adjustment recolors the file's pixels before they are averaged.
+#[test]
+fn a_recolored_image_past_the_limit_is_made_from_its_own_pixels() {
+    let look = |d: &mut Document| {
+        let curve = serde_json::json!({"points": [[0, 40], [128, 60], [255, 250]]});
+        let effect = vectorcraft_doc::Effect { id: "adjust.curves".into(), params: curve, visible: true };
+        let id = image_id(d);
+        d.node_mut(id).unwrap().appearance.effects.push(effect);
+    };
+    assert_eq!(drawn_otherwise(&pattern(11), look, (1.0, 980), &hard_pixels()).0, 0, "at its size");
+    assert_eq!(drawn_otherwise(&pattern(12), look, (0.5, 450), &hard_pixels()).0, 0, "halved");
+}
+
+/// Tile reads apply both the image and group adjustments and keep different chains apart.
+#[test]
+fn tiles_apply_nested_adjustments_in_order() {
+    let mark = 19;
+    let mut d = document(pattern(mark));
+    let id = image_id(&d);
+    let image = d.layers[0].children().unwrap()[0].clone();
+    let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![image], clip: false });
+    let curve =
+        |points: [[u8; 2]; 2]| vectorcraft_doc::Effect { id: "adjust.curves".into(), params: serde_json::json!({ "points": points }), visible: true };
+    group.appearance.effects.push(curve([[0, 0], [255, 128]]));
+    d.children_mut(Some(d.layers[0].id)).unwrap()[0] = Arc::new(group);
+    let want: Vec<_> =
+        (0..100 * 100).map(|i| color(980 + i % 100, 980 + i / 100, mark).map(|c| (((255 - u32::from(c)) * 128 + 127) / 255) as u8)).collect();
+    let decodes = image_decodes();
+    d.node_mut(id).unwrap().appearance.effects = vec![curve([[0, 255], [255, 0]])];
+    assert!(near(&view(&d, 1.0, 980, &hard_pixels()), &want));
+    assert_eq!(image_decodes() - decodes, 2, "the reduced copy and the tiles");
+    d.node_mut(id).unwrap().appearance.effects = vec![curve([[0, 60], [255, 60]])];
+    assert!(near(&view(&d, 1.0, 980, &hard_pixels()), &[[30; 3]; 100 * 100]));
+    assert_eq!(image_decodes() - decodes, 3, "the changed chain's tiles");
+}
+
+/// Tile reads match the full-image adjustment chain for pixels with different alpha values.
+#[test]
+fn tiled_adjustments_match_full_image_translucent_pixels() {
+    let img = image::RgbaImage::from_fn(SIDE, SIDE, |x, y| {
+        let [r, g, b] = color(x, y, 22);
+        image::Rgba([r, g, b, [9, 11, 255][(x % 3) as usize]])
+    });
+    let file = encoded(image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png);
+    let look = |d: &mut Document| {
+        let curve = |points| vectorcraft_doc::Effect { id: "adjust.curves".into(), params: serde_json::json!({ "points": points }), visible: true };
+        let id = image_id(d);
+        d.node_mut(id).unwrap().appearance.effects.push(curve(vec![[0, 0], [25, 0], [28, 255], [255, 255]]));
+        let image = d.layers[0].children().unwrap()[0].clone();
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![image], clip: false });
+        group.appearance.effects.push(curve(vec![[0, 0], [255, 128]]));
+        d.children_mut(Some(d.layers[0].id)).unwrap()[0] = Arc::new(group);
+    };
+    let opts = RenderOptions { background: Some([255; 4]), ..hard_pixels() };
+    assert_eq!(drawn_otherwise(&file, look, (1.0, 980), &opts), (0, 2));
+}
+
+/// The pieces of a bent image show the file's pixels, whose tiles are read in one pass for all of them.
+#[test]
+fn a_bent_image_past_the_limit_shows_its_own_pixels() {
+    for (masked, mark) in [(false, 13), (true, 14)] {
+        let look = |d: &mut Document| {
+            let n = Node::clone(&d.layers[0].children().unwrap()[0]);
+            let NodeKind::Image(im) = &n.kind else { panic!("the image") };
+            let bent = vectorcraft_doc::live::mesh_warp_image(&n, im, &|p| p, 4, false, masked);
+            d.children_mut(Some(d.layers[0].id)).unwrap()[0] = Arc::new(bent);
+        };
+        let (off, read) = drawn_otherwise(&pattern(mark), look, (1.0, 980), &hard_pixels());
+        // A pixel on the line between two pieces can take its neighbor's color.
+        assert!(off < 300, "masked {masked}: {off} pixels of the smaller copy");
+        assert_eq!(read, 2, "masked {masked}: the smaller copy, and the tiles of all pieces in one pass");
+    }
+}
+
+/// Outline mode draws the whole image of each piece, not only the part under the piece.
+#[test]
+fn a_bent_image_past_the_limit_shows_its_own_pixels_in_outline_mode() {
+    let look = |d: &mut Document| {
+        d.setup.outline_images = true;
+        let n = Node::clone(&d.layers[0].children().unwrap()[0]);
+        let NodeKind::Image(im) = &n.kind else { panic!("the image") };
+        let bend = |p: craft_geom::Point| craft_geom::Point::new(p.x + p.x * p.y / 12_000.0, p.y);
+        let bent = vectorcraft_doc::live::mesh_warp_image(&n, im, &bend, 20, false, false);
+        d.children_mut(Some(d.layers[0].id)).unwrap()[0] = Arc::new(bent);
+    };
+    let opts = RenderOptions { outline: true, ..hard_pixels() };
+    let (off, read) = drawn_otherwise(&pattern(17), look, (1.0, 980), &opts);
+    assert!(off < 300, "{off} pixels of the smaller copy");
+    assert_eq!(read, 2, "the smaller copy, and the tiles of all pieces in one pass");
+}
+
+/// Outline mode reads a piece's image even when its clipping path is outside the view.
+#[test]
+fn outline_mode_reads_tiles_outside_a_warp_pieces_clip() {
+    let look = |d: &mut Document| clip_warp_piece(d, Rect::new(10.0, 10.0, 40.0, 40.0));
+    let opts = RenderOptions { outline: true, ..hard_pixels() };
+    assert_eq!(drawn_otherwise(&pattern(18), look, (1.0, 1080), &opts), (0, 2));
+}
+
+/// A partial tile of a warped image needs room for its actual pixels.
+#[test]
+fn a_warp_piece_reads_an_edge_tile_when_it_fits() {
+    let file = pattern(21);
+    let bounds = Rect::new(1050.0, 1050.0, 1190.0, 1190.0);
+    let opts = RenderOptions { outline: true, ..hard_pixels() };
+    let mut whole = document(interlaced(&file));
+    clip_warp_piece(&mut whole, bounds);
+    let want = drawn_whole(&whole, 1.0, 1080, &opts);
+    let mut tiled = document(file);
+    clip_warp_piece(&mut tiled, bounds);
+    let decodes = image_decodes();
+    let shown = paint::with_decode_room(2_000_000, || view(&tiled, 1.0, 1080, &opts));
+    assert!(near(&shown, &want));
+    assert_eq!(image_decodes() - decodes, 2);
+}
+
+/// Wraps the image in a clipping group marked as a warp piece and enables Outline images.
+fn clip_warp_piece(d: &mut Document, bounds: Rect) {
+    d.setup.outline_images = true;
+    clip_at(d, bounds);
+    let id = image_id(d);
+    d.node_mut(id).unwrap().extras_mut().warp_piece = true;
+}
+
+/// So do the pieces that outline mode draws an image with moved corners in.
+#[test]
+fn an_image_with_moved_corners_past_the_limit_is_read_once_in_outline_mode() {
+    let look = |d: &mut Document| {
+        d.setup.outline_images = true;
+        let id = image_id(d);
+        let corners = [(0.0, 0.0), (1201.0, 0.0), (1190.0, 1201.0), (10.0, 1201.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+        d.node_mut(id).unwrap().set_image_corners(corners).unwrap();
+    };
+    let opts = RenderOptions { outline: true, ..hard_pixels() };
+    let (off, read) = drawn_otherwise(&pattern(15), look, (1.0, 980), &opts);
+    assert!(off < 300, "{off} pixels of the smaller copy");
+    assert_eq!(read, 2, "the smaller copy, and the tiles of all pieces in one pass");
+}
+
+/// Whether pixel (`x`, `y`) of plate `mark` is black: noise, which a PNG can't make small.
+fn is_black(x: u32, y: u32, mark: u32) -> bool {
+    let mixed = (x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77) ^ mark.wrapping_mul(0xC2B2_AE3D)).wrapping_mul(0x27D4_EB2F);
+    (mixed ^ (mixed >> 15)).wrapping_mul(0x1656_67B1) >> 31 == 0
+}
+
+/// A black and white image.
+fn plate(mark: u32) -> Vec<u8> {
+    let img = image::GrayImage::from_fn(SIDE, SIDE, |x, y| image::Luma([if is_black(x, y, mark) { 0 } else { 255 }]));
+    encoded(image::DynamicImage::ImageLuma8(img), image::ImageFormat::Png)
+}
+
+/// Adds a second image, `file`, on the grid of the first: red and blue plates of a separation.
+fn stacked_with(d: &mut Document, file: Vec<u8>, opaque: bool) {
+    let id = image_id(d);
+    let mut above = Node::clone(d.node(id).unwrap());
+    above.id = d.alloc_id();
+    d.images.insert("above".into(), ImageBlob::png(file));
+    let NodeKind::Image(im) = &mut above.kind else { panic!("the image") };
+    im.key = "above".into();
+    above.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+    d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+    d.insert(Some(d.layers[0].id), 1, above).unwrap();
+}
+
+/// Halved, colorized images on one grid cover each pixel as their files' pixels together do. At its
+/// size and larger, a stack of black and white images keeps hard pixels.
+#[test]
+fn stacked_images_past_the_limit_are_made_from_their_own_pixels() {
+    let above = plate(1);
+    let whole_above = interlaced(&above);
+    for (opaque, mark) in [(false, 2), (true, 3)] {
+        let below = plate(mark);
+        let drawn = |scale: f64, at: u32| {
+            let opts = RenderOptions { background: Some([255; 4]), image_mips: true, ..Default::default() };
+            let (mut whole, mut tiled) = (document(interlaced(&below)), document(below.clone()));
+            stacked_with(&mut whole, whole_above.clone(), opaque);
+            stacked_with(&mut tiled, above.clone(), opaque);
+            near(&view(&tiled, scale, at, &opts), &drawn_whole(&whole, scale, at, &opts))
+        };
+        assert!(drawn(0.5, 450), "opaque {opaque}: halved");
+        assert!(drawn(1.5, 900), "opaque {opaque}: enlarged");
+    }
+}
+
+/// Making a stack's tiles leaves a reduced copy of every ink for views outside those tiles.
+#[test]
+fn a_stack_keeps_every_ink_for_the_next_view() {
+    let mut d = document(plate(7));
+    stacked_with(&mut d, plate(8), false);
+    let opts = RenderOptions { background: Some([255; 4]), ..hard_pixels() };
+    let decodes = image_decodes();
+    view(&d, 0.5, 0, &opts);
+    assert_eq!(image_decodes() - decodes, 3, "the stack's tiles and two reduced copies");
+    let kept = view(&d, 1.0, 1080, &RenderOptions { kept_images_only: true, ..opts });
+    assert_eq!([0, 2].map(|c| kept.iter().any(|p| p[c].saturating_sub(p[1]) > 30)), [true; 2]);
+    assert_eq!(image_decodes() - decodes, 3);
+}
+
+/// The room for stack tiles counts their dimensions at the mip being drawn.
+#[test]
+fn a_stack_reads_its_partial_mip_tiles_when_they_fit() {
+    let (below, above) = (plate(9), plate(10));
+    let mut whole = document(interlaced(&below));
+    stacked_with(&mut whole, interlaced(&above), false);
+    let opts = RenderOptions { background: Some([255; 4]), ..hard_pixels() };
+    let want = drawn_whole(&whole, 0.5, 450, &opts);
+    let mut tiled = document(below);
+    stacked_with(&mut tiled, above, false);
+    let decodes = image_decodes();
+    // The two 601 × 601 tiles and the drawing window fit in 6 MB.
+    let shown = paint::with_decode_room(6_000_000, || view(&tiled, 0.5, 450, &opts));
+    assert!(near(&shown, &want));
+    assert_eq!(image_decodes() - decodes, 3);
+}
+
+/// A stack draws every cached tile when there is room for the drawing windows.
+#[test]
+fn a_stack_reuses_its_tiles_when_only_the_windows_fit() {
+    let mut d = document(plate(11));
+    stacked_with(&mut d, plate(12), false);
+    let opts = RenderOptions { background: Some([255; 4]), ..hard_pixels() };
+    let draw = || view(&d, 0.5, 450, &opts);
+    let before = image_decodes();
+    let want = draw();
+    let decodes = image_decodes();
+    assert_eq!(decodes - before, 3);
+    // The window spans one 601 × 601 tile, so each takes about 1.4 MB.
+    let shown = paint::with_decode_room(2_000_000, draw);
+    assert_eq!(shown, want);
+    assert_eq!(image_decodes(), decodes);
+}
+
+/// A frame that draws only made stacks defers a missing tile even when it has a reduced mip.
+#[test]
+fn a_made_stacks_frame_defers_a_missing_tile() {
+    let mut d = document(plate(13));
+    stacked_with(&mut d, plate(14), false);
+    let opts = RenderOptions { background: Some([255; 4]), ..hard_pixels() };
+    let mut r = Renderer::new();
+    let reduced = with_allowance(ALLOWANCE, || r.render(&d, 100, 100, Affine::scale(0.25), &opts));
+    assert_ne!(reduced.pixel(50, 50), [255; 4]);
+
+    r.set_made_stacks_only(true);
+    let opts = RenderOptions { kept_images_only: true, ..opts };
+    let decodes = image_decodes();
+    let deferred = with_allowance(ALLOWANCE, || r.render(&d, 100, 100, Affine::scale(0.5), &opts));
+    assert_eq!(r.stats.stacks_deferred, 2);
+    assert_eq!(deferred.pixel(50, 50), [255; 4]);
+    assert_eq!(image_decodes(), decodes);
+}
+
+/// The images of a stack wider than 65,535 pixels are halved together too: two that cover each pixel
+/// between them leave nothing of the page below.
+#[test]
+fn a_very_wide_stack_past_the_limit_covers_the_page_when_halved() {
+    let (w, h) = (70_000, 210);
+    let plate = |white: bool| {
+        let img = image::GrayImage::from_fn(w, h, |x, y| image::Luma([if is_black(x, y, 6) == white { 255 } else { 0 }]));
+        encoded(image::DynamicImage::ImageLuma8(img), image::ImageFormat::Png)
+    };
+    let mut d = document_of(plate(false), (w, h));
+    stacked_with(&mut d, plate(true), false);
+    let opts = RenderOptions { background: Some([255; 4]), image_mips: true, ..Default::default() };
+    // More than the 1.5 MB that reading its rows takes, less than the image's 59 MB.
+    let shown = with_allowance(3_000_000, || drawn_whole(&d, 0.5, 0, &opts));
+    let most = [0, 1, 2].map(|c| shown.iter().map(|p| p[c]).max());
+    assert!(most[0] > Some(100) && most[2] > Some(100), "both inks show: {most:?}");
+    assert!(most[1] <= Some(2), "the page shows: {most:?}");
+}
+
+/// A limit on image work counts the pixels of the file that are recolored, not the fewer ones made of
+/// them.
+#[test]
+fn recoloring_a_halved_image_past_the_limit_is_charged_for_the_files_pixels() {
+    use vectorcraft_effects::render_allowance::{self, Allowance};
+    let mut d = document(pattern(16));
+    let id = image_id(&d);
+    let curve = serde_json::json!({"points": [[0, 40], [255, 250]]});
+    let effect = vectorcraft_doc::Effect { id: "adjust.curves".into(), params: curve, visible: true };
+    d.node_mut(id).unwrap().appearance.effects.push(effect);
+    // The tile of 601 × 601 pixels is made of all 1.44 million pixels of the file.
+    for (pixels, refused) in [(1_300_000, true), (4_000_000, false)] {
+        let allowance = Allowance { images: 10, pixels, refused: false };
+        let (_, left) = render_allowance::with_allowance(allowance, || view(&d, 0.5, 450, &hard_pixels()));
+        assert_eq!(left.refused, refused, "{pixels} pixels");
+    }
+}
+
+/// One pass over the files of a stack makes the tiles of all its images, when there is room.
+#[test]
+fn the_tiles_of_a_stack_need_room_for_each_image() {
+    let files = [plate(4), plate(5)].map(|file| paint::StackFile { bytes: Arc::new(file), recolor: Vec::new() });
+    let tint = |rgb| images::Tint { rgb, conversion: None, direct: false, plates: None, paper: None };
+    let tints = [tint([255, 0, 0]), tint([0, 0, 255])];
+    let read = |files: &[paint::StackFile], room| {
+        with_allowance(ALLOWANCE, || paint::with_decode_room(room, || paint::decode_stack_tiles(files, &tints, 1, &[(0, 0)])))
+    };
+    // Two images of 601 × 601 pixels take 2.9 MB.
+    assert!(read(&files, 2_800_000).is_none());
+    let decodes = image_decodes();
+    let sizes: Vec<_> = read(&files, 6_000_000).unwrap().iter().flatten().map(|pm| (pm.width(), pm.height())).collect();
+    assert_eq!((sizes, image_decodes() - decodes), (vec![(601, 601); 2], 1));
+    assert!(read(&files[..1], 6_000_000).is_none(), "a tint without an image");
 }
 
 fn hard_pixels() -> RenderOptions {
@@ -74,6 +433,26 @@ fn an_image_first_drawn_enlarged_has_a_copy_for_the_next_view() {
     assert_eq!(image_decodes(), decodes);
     // The light box of an image that isn't decoded has one color.
     assert!(kept.windows(2).any(|p| p[0] != p[1]), "the copy");
+}
+
+/// Switching to Outline mode keeps a gray preview for regions whose tiles are still missing.
+#[test]
+fn changing_the_look_keeps_a_preview_without_reading_the_file_again() {
+    let mut d = document(pattern(20));
+    d.setup.outline_images = true;
+    view(&d, 1.0, 0, &hard_pixels());
+    let outline = RenderOptions { outline: true, ..hard_pixels() };
+    let decodes = image_decodes();
+    view(&d, 1.0, 0, &outline);
+    let kept = view(&d, 1.0, 1080, &RenderOptions { kept_images_only: true, ..outline });
+    assert_eq!(image_decodes(), decodes);
+    let reduced = paint::with_decode_room(200_000, || view(&d, 1.0, 1080, &outline));
+    assert!(reduced.windows(2).any(|p| p[0] != p[1]));
+    assert!(near(&kept, &reduced));
+
+    images::store().remove(&blobs::blob_key(&d.images["large"]).0);
+    view(&d, 1.0, 0, &outline);
+    assert_eq!(image_decodes(), decodes);
 }
 
 /// At half its size, each pixel is the mean of the four it covers.
@@ -120,12 +499,17 @@ fn a_clipped_window_needs_room_for_the_whole_tiles_it_intersects() {
 }
 
 fn clipped(mut d: Document) -> Document {
+    clip_at(&mut d, Rect::new(10.0, 10.0, 40.0, 40.0));
+    d
+}
+
+/// Clips the image to the rectangle at `bounds`.
+fn clip_at(d: &mut Document, bounds: Rect) {
     let image = Arc::clone(&d.layers[0].children().unwrap()[0]);
-    let mut clip = rect_node(&mut d, Rect::new(10.0, 10.0, 40.0, 40.0), Paint::None, Paint::None, 0.0);
+    let mut clip = rect_node(d, bounds, Paint::None, Paint::None, 0.0);
     clip.set_clipping_path(true);
     let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), image], clip: true });
     d.children_mut(Some(d.layers[0].id)).unwrap()[0] = Arc::new(group);
-    d
 }
 
 #[test]
@@ -210,7 +594,7 @@ fn tiles_need_room_for_accumulators_and_tint_tables() {
         let pixels = scratch + (side + edge) * edge * 4;
         let accumulators = (side + edge) * 40;
         let tables = 2 * 256 * 3 * 4;
-        let read = |room, tint| paint::with_decode_room(room, || paint::decode_tiles(&file, 0, &[(0, 1), (1, 1)], tint));
+        let read = |room, tint| paint::with_decode_room(room, || paint::decode_tiles(&file, &[(0, (0, 1)), (0, (1, 1))], &[], tint));
         assert!(read(pixels + accumulators - 1, None).is_none());
         assert!(read(pixels + accumulators, None).is_some());
         let tint = images::Tint::OPAQUE;
@@ -222,9 +606,29 @@ fn tiles_need_room_for_accumulators_and_tint_tables() {
 #[test]
 fn a_bilevel_scan_needs_room_for_a_full_width_accumulator() {
     let file = pattern(8);
-    let scan = |room| with_allowance(ALLOWANCE, || paint::with_decode_room(room, || paint::rows_bilevel(&file, false)));
+    let scan = |room| with_allowance(ALLOWANCE, || paint::with_decode_room(room, || paint::rows_bilevel(&file, &[], paint::Stencil::Coverage)));
     assert_eq!(scan(560_000), None);
     assert_eq!(scan(650_000), Some(false));
+}
+
+/// A bilevel scan charges the file's pixels when it recolors them.
+#[test]
+fn a_recolored_bilevel_scan_charges_the_files_pixels() {
+    use vectorcraft_effects::render_allowance::{self, Allowance};
+    let file = plate(15);
+    let effect = vectorcraft_doc::Effect { id: "adjust.curves".into(), params: serde_json::json!({ "points": [[0, 0], [255, 0]] }), visible: true };
+    let maps = [Arc::new(vectorcraft_effects::color_map(&[effect]).unwrap())];
+    let pixels = u64::from(SIDE) * u64::from(SIDE);
+    let scan = |budget, recolor: &[Arc<_>]| {
+        let allowance = Allowance { images: 0, pixels: budget, refused: false };
+        let (answer, left) = render_allowance::with_allowance(allowance, || {
+            with_allowance(ALLOWANCE, || paint::rows_bilevel(&file, recolor, paint::Stencil::Coverage))
+        });
+        (answer, left.pixels, left.refused)
+    };
+    assert_eq!(scan(pixels - 1, &maps), (None, pixels - 1, true));
+    assert_eq!(scan(pixels, &maps), (Some(true), 0, false));
+    assert_eq!(scan(0, &[]), (Some(true), 0, false));
 }
 
 /// A block at the image's edge is the mean of the pixels it has. Tiles aren't read after a cancel, and
@@ -232,7 +636,10 @@ fn a_bilevel_scan_needs_room_for_a_full_width_accumulator() {
 #[test]
 fn tiles_end_with_the_image() {
     let file = pattern(4);
-    let read = |bytes: &[u8], tiles: &[(u32, u32)]| with_allowance(ALLOWANCE, || paint::decode_tiles(bytes, 1, tiles, None));
+    let read = |bytes: &[u8], tiles: &[(u32, u32)]| {
+        let tiles: Vec<_> = tiles.iter().map(|tile| (1, *tile)).collect();
+        with_allowance(ALLOWANCE, || paint::decode_tiles(bytes, &tiles, &[], None))
+    };
     let made = read(&file, &[(0, 0)]).expect("read");
     let last = made[0].sample(600, 600);
     assert_eq!((made[0].width(), made[0].height(), [last.r, last.g, last.b]), (601, 601, color(1200, 1200, 4)));

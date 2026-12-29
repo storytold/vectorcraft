@@ -26,7 +26,7 @@ pub(crate) struct Stack {
 
 impl Stack {
     /// The address of the stack's images, the same for each of them.
-    fn id(&self) -> usize {
+    pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.members).cast::<()>() as usize
     }
 }

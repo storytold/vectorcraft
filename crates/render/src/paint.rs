@@ -1,6 +1,6 @@
 //! Paint conversion (solid, gradients, patterns) and image decoding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -8,6 +8,7 @@ use craft_geom::{Rect, Vec2};
 use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::resample::{Resample, resized};
+use vectorcraft_effects::ColorMap;
 use vello_cpu::RenderContext;
 use vello_cpu::peniko::{self, ColorStop};
 
@@ -375,6 +376,7 @@ pub fn drawn_in_tiles(bytes: &[u8]) -> bool {
 
 /// The size of an image that is [`drawn_in_tiles`], its [`reduced_size`], and the bytes that the copy
 /// of that size and reading it take.
+#[derive(Clone, Copy)]
 pub(crate) struct Tiled {
     /// The image's original size in pixels.
     pub size: (u32, u32),
@@ -389,35 +391,212 @@ pub(crate) fn tiled_sizes(bytes: &[u8]) -> Option<Tiled> {
     tiled(bytes).map(|r| Tiled { size: r.size, reduced: r.to, copy_bytes: r.bytes() })
 }
 
-/// Whether all pixels of the image `bytes`, one that is [`drawn_in_tiles`], are black and white once
-/// colorized ([`crate::images::bilevel`]), and opaque too for an opaque `stencil`
-/// ([`crate::images::opaque_stencil_bilevel`]). The rows are read from the top until one is not. `None`
-/// when a row can't be read, when the buffers don't fit, or after a cancel.
-pub(crate) fn rows_bilevel(bytes: &[u8], stencil: bool) -> Option<bool> {
-    use craft_image_codecs::{CodecError, PngDecodeRows};
+/// Checks whether the file's pixels are black and white after recoloring and meet the stencil's
+/// opacity requirement. Returns `None` if the scan cannot finish within the available memory and
+/// work budgets, if a row cannot be read, or if the render is canceled.
+pub(crate) fn rows_bilevel(bytes: &[u8], recolor: &[Arc<ColorMap>], stencil: Stencil) -> Option<bool> {
     let r = tiled(bytes)?;
-    let per_pixel = Shrink::ACCUMULATOR_BYTES + std::mem::size_of::<vello_cpu::color::PremulRgba8>();
-    let row_bytes = u64::from(r.size.0) * per_pixel as u64;
-    if r.scratch.saturating_add(row_bytes) > decode_room() {
+    if FileRows::bytes(&r, recolor) > decode_room() {
         return None;
     }
-    let mut dec = PngDecodeRows::new_bounded_streaming(bytes, &r.row_limits(allowance_for(bytes))).ok().filter(PngDecodeRows::streamable)?;
-    let hdr = dec.header();
-    let bilevel = |row: &[vello_cpu::color::PremulRgba8]| row.iter().all(|px| crate::images::bilevel_pixel(*px) && (!stencil || px.a == 255));
-    // The image at its own size, each row taken from the result once the next one is read.
-    let mut rows = Shrink::new((hdr.width, 1), (hdr.width, 1));
-    (rows.size.1, rows.to.1) = (hdr.height, hdr.height);
-    rows.source = row_profile(&dec, &r);
-    for _ in 0..hdr.height {
+    let mut rows = FileRows::open(bytes, &r, recolor)?;
+    vectorcraft_doc::cancel::check().ok()?;
+    if !recolor.is_empty() && !vectorcraft_effects::render_allowance::take_pixels(u64::from(r.size.0) * u64::from(r.size.1)) {
+        return None;
+    }
+    let alpha = |a: u8| match stencil {
+        Stencil::Coverage => true,
+        Stencil::Binary => a == 0 || a == 255,
+        Stencil::Opaque => a == 255,
+    };
+    for _ in 0..r.size.1 {
         vectorcraft_doc::cancel::check().ok()?;
-        let _extras = dec.step_stream::<CodecError>(1, &mut || false, &mut |_y, row| rows.png_row(hdr.layout, hdr.sample, row)).ok()?;
-        if !bilevel(&rows.out) {
+        if !rows.read(true)?.iter().all(|px| crate::images::bilevel_pixel(*px) && alpha(px.a)) {
             return Some(false);
         }
-        rows.out.clear();
     }
-    rows.flush();
-    (rows.at.1 == hdr.height).then(|| bilevel(&rows.out))
+    Some(true)
+}
+
+/// What [`rows_bilevel`] asks of the pixels' opacity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stencil {
+    /// Nothing: the colorized image shows its darkness alone.
+    Coverage,
+    /// All or nothing, for an opaque image of a stack ([`crate::images::bilevel`]).
+    Binary,
+    /// All ([`crate::images::opaque_stencil_bilevel`]).
+    Opaque,
+}
+
+/// The rows of an image that is [`drawn_in_tiles`], read from the top, one at a time.
+struct FileRows<'a> {
+    dec: craft_image_codecs::PngDecodeRows<&'a [u8]>,
+    /// Makes the pixels of one row.
+    row: Shrink,
+}
+
+impl<'a> FileRows<'a> {
+    /// The bytes that reading the rows takes, as `r` says and with `recolor`.
+    fn bytes(r: &Reduction, recolor: &[Arc<ColorMap>]) -> u64 {
+        let per_pixel = Shrink::ACCUMULATOR_BYTES + std::mem::size_of::<vello_cpu::color::PremulRgba8>();
+        r.scratch.saturating_add(u64::from(r.size.0) * per_pixel as u64 + recolor_bytes(recolor))
+    }
+
+    fn open(bytes: &'a [u8], r: &Reduction, recolor: &[Arc<ColorMap>]) -> Option<Self> {
+        use craft_image_codecs::PngDecodeRows;
+        let dec = PngDecodeRows::new_bounded_streaming(bytes, &r.row_limits(allowance_for(bytes))).ok().filter(PngDecodeRows::streamable)?;
+        let mut row = Shrink::new((r.size.0, 1), (r.size.0, 1));
+        row.source = row_profile(&dec, r);
+        row.recolor = recolor.to_vec();
+        Some(Self { dec, row })
+    }
+
+    /// Read the next row and give its pixels, or none when they aren't `wanted`. `None` when it can't be
+    /// read.
+    fn read(&mut self, wanted: bool) -> Option<&[vello_cpu::color::PremulRgba8]> {
+        let hdr = self.dec.header();
+        let row = &mut self.row;
+        row.out.clear();
+        row.at = (0, 0);
+        let mut put = |_y: u32, samples: &[u8]| if wanted { row.png_row(hdr.layout, hdr.sample, samples) } else { Ok(()) };
+        let _extras = self.dec.step_stream::<craft_image_codecs::CodecError>(1, &mut || false, &mut put).ok()?;
+        if wanted {
+            if self.row.at.1 != 1 {
+                return None;
+            }
+            self.row.flush();
+        }
+        Some(&self.row.out)
+    }
+
+    /// The pixels of the row read last.
+    fn pixels(&self) -> &[vello_cpu::color::PremulRgba8] {
+        &self.row.out
+    }
+}
+
+/// An image of a stack as [`decode_stack_tiles`] reads it.
+pub(crate) struct StackFile {
+    /// The encoded image.
+    pub bytes: Arc<Vec<u8>>,
+    /// Recolors its pixels before they are colorized.
+    pub recolor: Vec<Arc<ColorMap>>,
+}
+
+/// The tiles (column, row) `tiles` of [`TILE`](crate::images::TILE) pixels a side of `files`, a stack's
+/// images from the bottom up, each colorized with its entry of `tints` and halved `mip` times as
+/// [`crate::images::stacked`] does it: for each tile, the pixels of each image. All the files are read
+/// together, a row at a time, to the end of the last tile. `None` when one of them isn't
+/// [`drawn_in_tiles`], when they aren't all one size or there isn't a tint for each, when a row can't be
+/// read, when there is no room for the tiles, or after a cancel.
+pub(crate) fn decode_stack_tiles(
+    files: &[StackFile],
+    tints: &[crate::images::Tint],
+    mip: u8,
+    tiles: &[(u32, u32)],
+) -> Option<Vec<Vec<vello_cpu::Pixmap>>> {
+    let (read, spans) = stack_reading(files, mip, tiles).filter(|_| tints.len() == files.len())?;
+    let mut rows: Vec<FileRows> = files.iter().zip(&read).map(|(file, r)| FileRows::open(&file.bytes, r, &file.recolor)).collect::<Option<_>>()?;
+    count_decode();
+    let mut sums: Vec<_> = spans.iter().map(|span| crate::images::StackSums::new(tints, mip, span.source())).collect();
+    for y in 0..spans.iter().map(|span| span.rows.end).max()? {
+        vectorcraft_doc::cancel::check().ok()?;
+        let wanted = spans.iter().any(|span| span.rows.contains(&y));
+        for file in &mut rows {
+            file.read(wanted)?;
+        }
+        for (span, sums) in spans.iter().zip(&mut sums).filter(|(span, _)| span.rows.contains(&y)) {
+            let across = span.columns.start as usize..span.columns.end as usize;
+            sums.add_row(|at| rows.get(at).and_then(|file| file.pixels().get(across.clone())).unwrap_or_default());
+        }
+    }
+    sums.into_iter().map(crate::images::StackSums::finish).collect()
+}
+
+/// Whether [`decode_stack_tiles`] has room to read `tiles` of `files`, images of one size that are each
+/// [`drawn_in_tiles`].
+pub(crate) fn stack_tiles_fit(files: &[StackFile], mip: u8, tiles: &[(u32, u32)]) -> bool {
+    stack_reading(files, mip, tiles).is_some()
+}
+
+/// How [`decode_stack_tiles`] reads each of `files`, and the part of them under each of `tiles`.
+fn stack_reading(files: &[StackFile], mip: u8, tiles: &[(u32, u32)]) -> Option<(Vec<Reduction>, Vec<TileSpan>)> {
+    let read: Vec<Reduction> = files.iter().map(|file| tiled(&file.bytes)).collect::<Option<_>>()?;
+    let size = read.first()?.size;
+    if read.iter().any(|r| r.size != size) {
+        return None;
+    }
+    let mut room = read.iter().zip(files).fold(0u64, |sum, (r, file)| sum.saturating_add(FileRows::bytes(r, &file.recolor)));
+    let spans = tiles.iter().map(|tile| TileSpan::of(*tile, mip, size)).collect::<Option<Vec<_>>>()?;
+    for span in &spans {
+        room = room.saturating_add(crate::images::StackSums::bytes(files.len() as u64, mip, span.source()));
+    }
+    (room <= decode_room()).then_some((read, spans))
+}
+
+/// The part of an image that a tile of it shows.
+struct TileSpan {
+    columns: std::ops::Range<u32>,
+    rows: std::ops::Range<u32>,
+}
+
+impl TileSpan {
+    /// Tile (`col`, `row`) of an image of `size` pixels halved `mip` times. `None` past the image.
+    fn of((col, row): (u32, u32), mip: u8, size: (u32, u32)) -> Option<Self> {
+        let span = crate::images::TILE.checked_mul(1u32.checked_shl(mip.into())?)?;
+        let along = |at: u32, n: u32| {
+            let from = at.checked_mul(span).filter(|from| *from < n)?;
+            Some(from..from.saturating_add(span).min(n))
+        };
+        Some(Self { columns: along(col, size.0)?, rows: along(row, size.1)? })
+    }
+
+    /// The size of the part in the image's pixels.
+    fn source(&self) -> (u32, u32) {
+        (self.columns.end - self.columns.start, self.rows.end - self.rows.start)
+    }
+}
+
+/// Count a read of an image's file ([`image_decodes`]).
+fn count_decode() {
+    #[cfg(test)]
+    DECODE_ATTEMPTS.with(|n| n.set(n.get() + 1));
+    DECODES.with(|n| n.set(n.get() + 1));
+}
+
+/// The colors that [`recolored`] keeps the results of at once.
+const RECOLORED_COLORS: usize = 1 << 14;
+
+/// The bytes of the results kept while pixels are recolored, none without `recolor`.
+fn recolor_bytes(recolor: &[Arc<ColorMap>]) -> u64 {
+    if recolor.is_empty() { 0 } else { 256 << 10 }
+}
+
+/// Applies a color adjustment to 8-bit premultiplied channels.
+pub(crate) fn adjust_pixel(map: &ColorMap, rgb: [u8; 3], alpha: u8) -> [u8; 3] {
+    match alpha {
+        0 => rgb,
+        255 => map.apply_rgb8(rgb),
+        _ => {
+            let a = u32::from(alpha);
+            let straight = rgb.map(|v| ((u32::from(v) * 255 + a / 2) / a).min(255) as u8);
+            map.apply_rgb8(straight).map(|v| ((u32::from(v) * a + 127) / 255) as u8)
+        }
+    }
+}
+
+/// Premultiplies the pixel, applies the color adjustments in order, and caches the result.
+fn recolored(maps: &[Arc<ColorMap>], kept: &mut HashMap<[u8; 4], [u8; 3]>, p: [u8; 4]) -> [u8; 4] {
+    let [r, g, b, a] = if p[3] == 255 { p } else { premultiply(p) };
+    if a == 0 || maps.is_empty() {
+        return [r, g, b, a];
+    }
+    if kept.len() >= RECOLORED_COLORS {
+        kept.clear();
+    }
+    let [r, g, b] = *kept.entry([r, g, b, a]).or_insert_with(|| maps.iter().fold([r, g, b], |rgb, map| adjust_pixel(map, rgb, a)));
+    [r, g, b, a]
 }
 
 /// How the tiles of an image that is [`drawn_in_tiles`] are read.
@@ -727,32 +906,31 @@ fn read_row(
     Ok(())
 }
 
-/// The tiles (column, row) `tiles` of [`TILE`](crate::images::TILE) pixels a side of the image `bytes`
-/// halved `mip` times, in that order: each pixel is the mean of the block of the image's pixels it
-/// covers, colorized with `tint` before that. The rows are read from the top of the image to the end of
-/// the last tile, and only one is held at a time. `None` when the image isn't one that is
-/// [`drawn_in_tiles`], when a row can't be read, when there is no room for the tiles, or after a cancel.
-pub(crate) fn decode_tiles(bytes: &[u8], mip: u8, tiles: &[(u32, u32)], tint: Option<&crate::images::Tint>) -> Option<Vec<vello_cpu::Pixmap>> {
+/// The tiles `tiles` (how many times the image is halved, and the tile's column and row) of
+/// [`TILE`](crate::images::TILE) pixels a side of the image `bytes`, in that order: each pixel is the mean
+/// of the block of the image's pixels it covers, recolored by `recolor` and colorized with `tint` before
+/// that. The rows are read from the top of the image to the end of the last tile, and only one is held at
+/// a time. `None` when the image isn't one that is [`drawn_in_tiles`], when a row can't be read, when there
+/// is no room for the tiles, or after a cancel.
+pub(crate) fn decode_tiles(
+    bytes: &[u8],
+    tiles: &[(u8, (u32, u32))],
+    recolor: &[Arc<ColorMap>],
+    tint: Option<&crate::images::Tint>,
+) -> Option<Vec<vello_cpu::Pixmap>> {
     use craft_image_codecs::{CodecError, PngDecodeRows};
     let r = tiled(bytes)?;
-    let (w, h) = r.size;
     let mut dec = PngDecodeRows::new_bounded_streaming(bytes, &r.row_limits(allowance_for(bytes))).ok().filter(PngDecodeRows::streamable)?;
     let hdr = dec.header();
     let per_pixel = hdr.layout.channels() * hdr.sample.bytes();
     let source = row_profile(&dec, &r);
-    let side = 1u32.checked_shl(mip.into())?;
-    let span = crate::images::TILE.checked_mul(side)?;
-    // Where a tile is in the image along a side of `n` pixels, and its size in pixels of its own.
-    let along = |at: u32, n: u32| {
-        let from = at.checked_mul(span).filter(|from| *from < n)?;
-        let to = from.saturating_add(span).min(n);
-        Some((from..to, (to - from).div_ceil(side)))
-    };
     let mut reads = Vec::with_capacity(tiles.len());
     // What there is room for, without a note that an image didn't fit: the smaller copy is drawn then.
-    let mut room = r.scratch;
-    for &(col, row) in tiles {
-        let ((x, tw), (rows, th)) = (along(col, w)?, along(row, h)?);
+    let mut room = r.scratch.saturating_add(recolor_bytes(recolor));
+    for &(mip, tile) in tiles {
+        let span = TileSpan::of(tile, mip, r.size)?;
+        let side = 1u32.checked_shl(mip.into())?;
+        let (tw, th) = (span.source().0.div_ceil(side), span.source().1.div_ceil(side));
         let table = tint.and_then(|t| t.table());
         let tile_bytes = u64::from(tw) * (u64::from(th) * 4 + Shrink::ACCUMULATOR_BYTES as u64);
         let table_bytes = table.as_ref().map_or(0, std::mem::size_of_val);
@@ -764,11 +942,11 @@ pub(crate) fn decode_tiles(bytes: &[u8], mip: u8, tiles: &[(u32, u32)], tint: Op
         shrink.source = source.clone();
         shrink.tint = tint.cloned();
         shrink.table = table.map(Box::new);
-        reads.push(TileRead { part: x.start as usize * per_pixel..x.end as usize * per_pixel, rows, shrink });
+        shrink.recolor = recolor.to_vec();
+        let part = span.columns.start as usize * per_pixel..span.columns.end as usize * per_pixel;
+        reads.push(TileRead { part, rows: span.rows, shrink });
     }
-    #[cfg(test)]
-    DECODE_ATTEMPTS.with(|n| n.set(n.get() + 1));
-    DECODES.with(|n| n.set(n.get() + 1));
+    count_decode();
     let mut converting = Converting::default();
     for _ in 0..reads.iter().map(|tile| tile.rows.end).max()? {
         vectorcraft_doc::cancel::check().ok()?;
@@ -785,6 +963,8 @@ struct Shrink {
     /// The ICC profile the rows' colors are converted to sRGB from, and whether the rows are
     /// gray ([`vectorcraft_doc::source_icc::rgba_in_srgb`]); `None` for rows already in sRGB.
     source: Option<(Arc<vectorcraft_color::cms::IccProfile>, bool)>,
+    /// Recolors the pixels, in sRGB, before the tint.
+    recolor: Vec<Arc<ColorMap>>,
     converting: Converting,
     table: Option<Box<[[f32; 3]; 256]>>,
     /// The image's size.
@@ -810,6 +990,8 @@ struct Converting {
     /// The row converted, and a 16-bit one.
     row: Vec<[u8; 4]>,
     row16: Vec<[u16; 4]>,
+    /// Colors and what [`Shrink::recolor`] makes of them.
+    recolored: HashMap<[u8; 4], [u8; 3]>,
 }
 
 impl Shrink {
@@ -821,6 +1003,7 @@ impl Shrink {
         Self {
             tint: None,
             source: None,
+            recolor: Vec::new(),
             converting: Converting::default(),
             table: None,
             size,
@@ -905,15 +1088,18 @@ impl Shrink {
         for (x, p) in (0..w).zip(rgba) {
             // `tx` is the result column that the image's column `x` falls in.
             let tx = (x * tw / w) as usize;
-            let a = u64::from(p[3]);
-            let rgba = match &self.tint {
-                Some(tint) => {
-                    let premul = |v: u8| ((u64::from(v) * a + 127) / 255) as u8;
-                    let px = vello_cpu::color::PremulRgba8 { r: premul(p[0]), g: premul(p[1]), b: premul(p[2]), a: p[3] };
+            let pixel = (!self.recolor.is_empty() || self.tint.is_some()).then(|| recolored(&self.recolor, &mut self.converting.recolored, p));
+            let rgba = match (pixel, &self.tint) {
+                (Some([r, g, b, a]), Some(tint)) => {
+                    let px = vello_cpu::color::PremulRgba8 { r, g, b, a };
                     let [r, g, b, alpha] = tint.rgba(px, self.table.as_deref());
                     [(r * 255.0).round() as u64, (g * 255.0).round() as u64, (b * 255.0).round() as u64, alpha.round() as u64]
                 }
-                None => [u64::from(p[0]) * a, u64::from(p[1]) * a, u64::from(p[2]) * a, a],
+                (Some([r, g, b, a]), None) => [u64::from(r) * 255, u64::from(g) * 255, u64::from(b) * 255, u64::from(a)],
+                (None, _) => {
+                    let a = u64::from(p[3]);
+                    [u64::from(p[0]) * a, u64::from(p[1]) * a, u64::from(p[2]) * a, a]
+                }
             };
             if let Some(s) = self.sums.get_mut(tx) {
                 for (sum, value) in s.iter_mut().zip(rgba) {

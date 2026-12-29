@@ -1444,6 +1444,8 @@ impl Renderer {
                 self.draw_trace_view(ctx, f, n, children, knockout)
             }
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
+                // A knockout group reads its own ([`Self::draw_knockout_elements`]).
+                let read = self.read_warp_tiles(f, if knockout { &[] } else { children }, !f.opts.outline);
                 if !knockout && let Some(boxes) = self.flat_layer_boxes(f, n) {
                     for (&(bounds, hairlines), child) in boxes.iter().zip(children) {
                         if near_view(f, bounds, hairlines) {
@@ -1464,6 +1466,7 @@ impl Renderer {
                 } else {
                     self.draw_children(ctx, f, children, knockout);
                 }
+                self.warp_tiles.truncate(read);
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if f.opts.outline => {
                 // Inside live type (a color glyph's clip box), the clipping path draws hollow and
@@ -2285,12 +2288,17 @@ impl Renderer {
             }
         }
         let mut pieces: Vec<Arc<Node>> = vec![];
-        if backdrop.is_none() && !f.opts.outline {
+        if !f.opts.outline {
             elements(f, children, &mut |c| {
                 if c.extras().warp_piece {
                     pieces.push(c.clone());
                 }
             });
+        }
+        // The area that the pieces knock out needs no pixels.
+        let read = self.read_warp_tiles(f, if as_shape { &[] } else { &pieces }, true);
+        if backdrop.is_some() {
+            pieces.clear();
         }
         let images = self.warp_images(pieces);
         let edge_over = images.as_ref().and_then(|i| self.warp_edges(f, i));
@@ -2355,6 +2363,7 @@ impl Renderer {
             self.knockout_passes -= u32::from(nests);
         });
         self.draw_warp_pieces(ctx, f, outline(run.0), run.1, as_shape);
+        self.warp_tiles.truncate(read);
         self.backdrop = backdrop;
     }
 
