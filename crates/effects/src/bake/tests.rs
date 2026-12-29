@@ -8609,6 +8609,33 @@ fn brush_art_of_all_strokes_shares_one_limit() {
     assert_eq!(untouched, plain());
 }
 
+/// Strokes whose art lies elsewhere count apart toward the limits, whatever the art is made of.
+#[test]
+fn the_brush_art_of_two_strokes_counts_apart() {
+    let image = |x: f64| {
+        let kind = NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::translate((x, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        }));
+        Node::new(NodeId(0), kind)
+    };
+    let instance = |x: f64| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((x, 0.0)) });
+    let text = |x: f64| Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 0.0), "Ab", CharStyle::default()))));
+    let path = |x: f64| Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default());
+    let kinds: [(&str, &dyn Fn(f64) -> Node); _] = [("an image", &image), ("a symbol instance", &instance), ("type", &text), ("a path", &path)];
+    for (what, make) in kinds {
+        let key = |xs: &[f64]| brush_art::key(&xs.iter().map(|x| make(*x)).collect::<Vec<_>>());
+        assert_eq!(key(&[0.0, 20.0]), key(&[0.0, 20.0]), "{what}, drawn again");
+        assert_ne!(key(&[0.0, 20.0]), key(&[5.0, 25.0]), "{what} in another place");
+        assert_ne!(key(&[0.0, 20.0]), key(&[0.0]), "{what} once less");
+    }
+}
+
 /// Baking an image with a color adjustment makes a new image, which the document of the writer doesn't
 /// have: the piece holds its pixels.
 #[test]

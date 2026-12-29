@@ -132,18 +132,27 @@ impl State {
     }
 }
 
-/// Tells the art of one stroke from that of another by where its paths and symbol instances lie. Art of
-/// two strokes with one key only counts once toward the limits.
-fn key(pieces: &[Node]) -> u64 {
+/// Tells the art of one stroke from that of another by what kinds of objects it has and where each lies.
+/// Art of two strokes with one key only counts once toward the limits.
+pub(super) fn key(pieces: &[Node]) -> u64 {
     let mut hash = DefaultHasher::new();
-    let mut add = |values: [f64; 6]| values.map(f64::to_bits).hash(&mut hash);
+    let mut add = |values: &[f64]| values.iter().for_each(|v| v.to_bits().hash(&mut hash));
     for piece in pieces {
         piece.walk(&mut |n| {
-            if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
-                add(xf.as_coeffs());
-            }
-            for a in n.path_data().into_iter().flat_map(|p| &p.subpaths).flat_map(|s| &s.anchors) {
-                add([a.p.x, a.p.y, a.h_in.x, a.h_in.y, a.h_out.x, a.h_out.y]);
+            // Tells how many objects there are and where the anchors of each begin.
+            add(&[f64::NAN]);
+            if let Some(path) = n.path_data() {
+                for a in path.subpaths.iter().flat_map(|s| &s.anchors) {
+                    add(&[a.p.x, a.p.y, a.h_in.x, a.h_in.y, a.h_out.x, a.h_out.y]);
+                }
+            } else if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                add(&xf.as_coeffs());
+            } else if let NodeKind::Text(t) = &n.kind {
+                add(&t.xf.as_coeffs());
+            } else if n.children().is_none()
+                && let Some(b) = n.geometric_bounds()
+            {
+                add(&[b.x0, b.y0, b.x1, b.y1]);
             }
         });
     }
