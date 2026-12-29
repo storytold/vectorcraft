@@ -6,7 +6,7 @@ use super::records::{ImageBlob, SavedSelection, SavedView, Symbol};
 use super::repeater_template::template_name_in;
 use super::{
     Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
-    SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolRegistration, placed_document,
+    SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
 };
 
 impl Document {
@@ -353,7 +353,7 @@ impl Document {
         let d = drawn.without_template_layers();
         let (changed, painted): (Vec<Option<Arc<Node>>>, Vec<Symbol>) = {
             let symbols = d.symbol_boxes();
-            let mut artless = ArtlessObjects::new(&symbols);
+            let mut artless = ArtlessObjects::new(&symbols, &drawn);
             (d.art_roots().map(|n| artless.emptied(n, false, None)).collect(), artless.painted_symbols())
         };
         if matches!((&drawn, &d), (Cow::Borrowed(_), Cow::Borrowed(_))) && changed.iter().all(Option::is_none) {
@@ -374,25 +374,24 @@ impl Document {
     /// ([`Self::empty_artless_objects`]), and symbols whose undrawn objects are hidden
     /// ([`with_undrawn_objects_hidden`]). The guides of a symbol with 9-slice guides cut the box of
     /// all its art, hidden objects included, so its instances are placed as the page places them and
-    /// measured by what they paint there. An instance in a blend, envelope or repeat keeps the art
-    /// that places it ([`Self::with_placing_art_of`]).
+    /// measured by what they paint there. An instance whose own paint draws along a clipping path in an
+    /// object that is hidden for the others shows a copy of the symbol that keeps the object
+    /// ([`ArtlessObjects::show_copies_with_hidden_objects`]). An instance in a blend, envelope or
+    /// repeat keeps the art that places it ([`Self::with_placing_art_of`]).
     pub fn measuring_without_template_layers(&self) -> Document {
         // Emptied further, so that both have the same symbols.
         let drawn = self.without_template_sublayers();
         let bare = drawn.without_template_layers();
-        let hidden: Vec<Option<Arc<Node>>> = {
-            let (symbols, mut known) = (bare.symbol_boxes(), std::collections::HashMap::new());
-            let arts = drawn.symbols.iter().zip(&bare.symbols);
-            arts.map(|(whole, bare)| with_undrawn_objects_hidden(&symbols, &whole.art, &bare.art, &mut known)).collect()
-        };
         let mut d = Document::clone(&drawn);
         d.layers.clone_from(&bare.layers);
         bare.empty_artless_objects(&mut d.layers);
-        for (symbol, art) in d.symbols.iter_mut().zip(hidden) {
-            if let Some(art) = art {
+        let (symbols, mut known) = (bare.symbol_boxes(), HashMap::new());
+        for ((symbol, whole), bare) in d.symbols.iter_mut().zip(&drawn.symbols).zip(&bare.symbols) {
+            if let Some(art) = with_undrawn_objects_hidden(&symbols, &whole.art, &bare.art, false, None, &mut known) {
                 symbol.art = art;
             }
         }
+        ArtlessObjects::looking_in(&symbols, members_placed_alone, &drawn).show_copies_with_hidden_objects(&mut d, &drawn);
         d.with_placing_art_of(&drawn, false)
     }
 
@@ -902,15 +901,22 @@ fn places_by_boxes(n: &Node) -> bool {
 /// other art. Each hidden object is in a group that is not hidden, because the box of a layer leaves
 /// out its hidden members and that of a group does not. `None` when nothing changes. `bare` is `n` as
 /// [`Document::without_template_layers`] has it, and `symbols` and `known` are those of that document,
-/// for [`crate::SymbolBoxes::holds_art`]. A clipping path stays as it is.
+/// for [`crate::SymbolBoxes::holds_art`]. A clipping path stays as it is. So does a blend, envelope or
+/// repeat with a clipping path in it that a fill or stroke of a layer or group around it paints along.
+/// `painted`: one of a layer or group that holds `n` paints. `clips`: the objects of `bare` that a
+/// symbol instance paints.
 fn with_undrawn_objects_hidden<'a>(
     symbols: &crate::SymbolBoxes<'a>,
     n: &Arc<Node>,
     bare: &'a Arc<Node>,
-    known: &mut std::collections::HashMap<&'a str, bool>,
+    painted: bool,
+    clips: Option<&PaintedClips>,
+    known: &mut HashMap<&'a str, bool>,
 ) -> Option<Arc<Node>> {
     let undrawn = match &n.kind {
-        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => !symbols.holds_art(bare, known),
+        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+            !(painted && holds_clipping_path(bare) || symbols.holds_art(bare, known))
+        }
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. } => n.is_template(),
         _ => return None,
     };
@@ -923,10 +929,12 @@ fn with_undrawn_objects_hidden<'a>(
     if places_by_boxes(n) {
         return None;
     }
+    let painted = painted || n.appearance.paints_members() || clips.is_some_and(|clips| clips.0.contains(&Arc::as_ptr(bare)));
     let (children, bares) = (n.children()?, bare.children()?);
+    let clip_at = n.clipping_path_index();
     let mut changed: Option<Vec<Arc<Node>>> = None;
-    for (i, (c, bare)) in children.iter().zip(bares).enumerate().skip(usize::from(has_clipping_path(n))) {
-        if let Some(new) = with_undrawn_objects_hidden(symbols, c, bare, known)
+    for (i, (c, bare)) in children.iter().zip(bares).enumerate().filter(|(i, _)| Some(*i) != clip_at) {
+        if let Some(new) = with_undrawn_objects_hidden(symbols, c, bare, painted, clips, known)
             && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
         {
             *slot = new;
@@ -1111,23 +1119,34 @@ impl PaintedCopy {
 struct PaintedClips(std::collections::HashSet<*const Node>);
 
 impl PaintedClips {
-    /// Those of the instance `inst` of a symbol with the art `art`.
+    /// Collects the clipping layers and groups on the way to each clipping path that `inst` paints
+    /// in `art`. It also collects the layers and groups that `inst` paints and that clip or contain
+    /// a clipping layer or group.
     fn of(art: &Node, inst: &Node) -> Self {
-        Self(inst.extras().symbol_overrides.iter().flat_map(|o| painted_clips(art, o)).map(std::ptr::from_ref).collect())
+        let overrides = overrides_by_path(inst);
+        Self(overrides.iter().flat_map(|(path, at)| painted_clips(art, path, at, &overrides)).map(std::ptr::from_ref).collect())
     }
 }
 
 impl<'s, 'a> ArtlessObjects<'s, 'a> {
-    fn new(symbols: &'s crate::SymbolBoxes<'a>) -> Self {
+    fn new(symbols: &'s crate::SymbolBoxes<'a>, drawn: &Document) -> Self {
+        let mut artless = Self::looking_in(symbols, members_with_own_boxes, drawn);
+        // The box of a symbol with 9-slice guides places its art, so it is measured with all of it.
+        artless.painted.retain(|name, _| symbols.document().symbol_nine_slice(name).is_none());
+        artless
+    }
+
+    /// Those with a copy for the instances that paint clipping paths in the objects that `members`
+    /// gives, at any depth. The copies get names that `drawn` does not use: the document of `symbols`
+    /// before template layers were emptied, whose art is shown again where it places other art.
+    fn looking_in(symbols: &'s crate::SymbolBoxes<'a>, members: Members, drawn: &Document) -> Self {
         let doc = symbols.document();
         let mut painted = std::collections::HashMap::new();
         for root in doc.art_roots() {
-            Self::find_painted_clips(symbols, root, &mut painted);
+            Self::find_painted_clips(symbols, root, members, &mut painted);
         }
-        // The box of a symbol with 9-slice guides places its art, so it is measured with all of it.
-        painted.retain(|name, _| doc.symbol_nine_slice(name).is_none());
         if !painted.is_empty() {
-            let mut names = symbol_names(doc);
+            let mut names = symbol_names(drawn);
             for (symbol, copies) in &mut painted {
                 for copy in copies {
                     copy.name = free_name(format!("{symbol} painted"), &mut names);
@@ -1138,8 +1157,13 @@ impl<'s, 'a> ArtlessObjects<'s, 'a> {
     }
 
     /// Adds to `found`, by symbol, a copy for each set of clipping paths that the instances in `n`
-    /// paint, where [`Self::emptied`] comes to the instances.
-    fn find_painted_clips(symbols: &crate::SymbolBoxes<'a>, n: &'a Node, found: &mut std::collections::HashMap<&'a str, Vec<PaintedCopy>>) {
+    /// paint, looking for them in the objects that `members` gives.
+    fn find_painted_clips(
+        symbols: &crate::SymbolBoxes<'a>,
+        n: &'a Node,
+        members: Members,
+        found: &mut std::collections::HashMap<&'a str, Vec<PaintedCopy>>,
+    ) {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && !n.extras().symbol_overrides.is_empty()
             && let Some(s) = symbols.symbol(symbol)
@@ -1156,8 +1180,8 @@ impl<'s, 'a> ArtlessObjects<'s, 'a> {
                 }
             }
         }
-        for c in members_with_own_boxes(n).into_iter().flatten() {
-            Self::find_painted_clips(symbols, c, found);
+        for c in members(n).into_iter().flatten() {
+            Self::find_painted_clips(symbols, c, members, found);
         }
     }
 
@@ -1233,6 +1257,66 @@ impl<'s, 'a> ArtlessObjects<'s, 'a> {
             })
             .collect()
     }
+
+    /// Makes the instances in `d` that paint clipping paths of their symbols show copies of the
+    /// symbols, which it adds: the art of `drawn` with its undrawn objects hidden
+    /// ([`with_undrawn_objects_hidden`]), but for those that the instances showing the copy paint.
+    /// The symbols of `d` are those of `drawn` and of the document of these boxes, with other art. An
+    /// instance in a blend, envelope or repeat stays as it is.
+    fn show_copies_with_hidden_objects(&mut self, d: &mut Document, drawn: &Document) {
+        if self.painted.is_empty() {
+            return;
+        }
+        for (whole, bare) in drawn.symbols.iter().zip(&self.symbols.document().symbols) {
+            // An instance shows the first symbol of its name.
+            if !self.symbols.symbol(&bare.name).is_some_and(|first| std::ptr::eq(first, bare)) {
+                continue;
+            }
+            for copy in self.painted.get(bare.name.as_str()).into_iter().flatten() {
+                let art = with_undrawn_objects_hidden(self.symbols, &whole.art, &bare.art, false, Some(&copy.clips), &mut self.known);
+                d.copy_symbol_placement(drawn, &whole.name, &copy.name);
+                d.symbols.push(Symbol { name: copy.name.clone(), art: art.unwrap_or_else(|| whole.art.clone()), dynamic: whole.dynamic });
+            }
+        }
+        for root in d.art_roots_mut() {
+            if let Some(new) = self.with_painted_symbols_shown(root) {
+                *root = new;
+            }
+        }
+    }
+
+    /// `n` with each instance in it that paints a clipping path of its symbol showing the copy
+    /// ([`Self::showing_painted_symbol`]), or `None` when nothing changes. Instances in a blend,
+    /// envelope or repeat stay as they are.
+    fn with_painted_symbols_shown(&self, n: &Arc<Node>) -> Option<Arc<Node>> {
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            return self.showing_painted_symbol(n);
+        }
+        let children = members_placed_alone(n)?;
+        let mut changed: Option<Vec<Arc<Node>>> = None;
+        for (i, c) in children.iter().enumerate() {
+            if let Some(new) = self.with_painted_symbols_shown(c)
+                && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
+            {
+                *slot = new;
+            }
+        }
+        let changed = changed?;
+        let mut new = Node::clone(n);
+        if let Some(held) = new.children_mut() {
+            *held = changed;
+        }
+        Some(Arc::new(new))
+    }
+}
+
+/// Gives the members of an object to look in, or `None` for an object whose members are left out.
+type Members = fn(&Node) -> Option<&Vec<Arc<Node>>>;
+
+/// The members of any object whose members are not placed by the boxes of one another
+/// ([`places_by_boxes`]).
+fn members_placed_alone(n: &Node) -> Option<&Vec<Arc<Node>>> {
+    if places_by_boxes(n) { None } else { n.children() }
 }
 
 /// The members of a layer or group without a clipping path, or of an Intertwine object, whose boxes
@@ -1285,24 +1369,36 @@ fn has_clipping_path(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. })
 }
 
-/// The objects of the symbol art `art` that draw because the instance's override `o` paints along a
-/// clipping path in them: the clipping layers and groups on the way to the path that `o` paints, and
-/// the layer or group that `o` paints, when it is or holds a clipping one. Empty when `o` paints no
-/// clipping path.
-fn painted_clips<'n>(art: &'n Node, o: &crate::SymbolOverride) -> Vec<&'n Node> {
-    let mut clips = vec![];
-    let paints = o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
-    if o.path.len() > crate::symbol_overrides::MAX_PATH_DEPTH || !paints {
-        return clips;
+type OverridesByPath<'a> = HashMap<&'a [u32], Vec<&'a SymbolOverride>>;
+
+/// Groups an instance's overrides by target path, preserving their order at each target.
+fn overrides_by_path(inst: &Node) -> OverridesByPath<'_> {
+    let mut paths = OverridesByPath::new();
+    for o in inst.extras().symbol_overrides.iter().filter(|o| o.path.len() <= crate::symbol_overrides::MAX_PATH_DEPTH) {
+        paths.entry(&o.path).or_default().push(o);
     }
+    paths
+}
+
+/// Returns the clipping layers and groups along a painted clipping path, or the painted container
+/// that holds clipping paths. A container at zero opacity hides paint on its descendants, using
+/// its overridden opacity when present and its stored opacity otherwise.
+fn painted_clips<'n>(art: &'n Node, path: &[u32], at: &[&SymbolOverride], overrides: &OverridesByPath<'_>) -> Vec<&'n Node> {
+    let mut clips = vec![];
     let (mut n, mut paints) = (art, false);
-    for &i in &o.path {
+    for (depth, &i) in path.iter().enumerate() {
         let Some(c) = crate::symbol_overrides::part(n, &[i]) else { return vec![] };
+        if overrides.get(&path[..depth]).and_then(|at| SymbolOverride::overridden_opacity(at)).unwrap_or(n.opacity) <= 0.0 {
+            return vec![];
+        }
         if has_clipping_path(n) {
             clips.push(n);
             paints |= n.clipping_path_index() == Some(i as usize);
         }
         n = c;
+    }
+    if !SymbolOverride::draws_with_overrides(n, at) {
+        return vec![];
     }
     if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && holds_clipping_path(n) {
         clips.push(n);
@@ -1311,9 +1407,10 @@ fn painted_clips<'n>(art: &'n Node, o: &crate::SymbolOverride) -> Vec<&'n Node> 
     if paints { clips } else { vec![] }
 }
 
-/// Whether the symbol instance `inst` paints along a clipping path of its symbol's art `art`.
+/// Returns whether the symbol instance `inst` paints along a clipping path in `art`.
 fn paints_clips(art: &Node, inst: &Node) -> bool {
-    inst.extras().symbol_overrides.iter().any(|o| !painted_clips(art, o).is_empty())
+    let overrides = overrides_by_path(inst);
+    overrides.iter().any(|(path, at)| !painted_clips(art, path, at, &overrides).is_empty())
 }
 
 impl<'a> crate::SymbolBoxes<'a> {

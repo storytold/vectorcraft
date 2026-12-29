@@ -496,6 +496,45 @@ fn the_bleed_check_leaves_an_instance_in_a_clipping_path_out() {
     }
 }
 
+/// The bleed check measures a blend of clipping paths in symbol art when a fill of the layer around
+/// it, or a stroke that the symbol instance gives that layer, paints along them at the trim edge.
+/// Without that paint the blend draws nothing.
+#[test]
+fn the_bleed_check_measures_painted_clipping_paths_in_symbol_art() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol, SymbolOverride};
+    let black = || Paint::solid(Color::BLACK);
+    for (paint, short) in [("no paint", 0), ("a fill of the layer", 1), ("a stroke of the instance", 1)] {
+        let mut d = Document::new(200.0, 200.0);
+        // The clipping paths end at the trim's right edge.
+        let mut clipping_group = || {
+            let path = craft_geom::shapes::rectangle(Rect::new(150.0, 50.0, 200.0, 100.0));
+            let path = Arc::new(Node::path(d.alloc_id(), path, Appearance::default()));
+            let mut group = Node::group(d.alloc_id(), vec![path]);
+            group.set_clips(true);
+            Arc::new(group)
+        };
+        let children = vec![clipping_group(), clipping_group()];
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::default() });
+        let mut around = Node::layer(d.alloc_id(), "Around", vectorcraft_doc::LayerColor::Preset(1));
+        around.children_mut().unwrap().push(Arc::new(blend));
+        if paint == "a fill of the layer" {
+            around.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
+        }
+        let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(around)]));
+        d.symbols.push(Symbol { name: "Art".into(), art, dynamic: true });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+        if paint == "a stroke of the instance" {
+            let stroke = SymbolOverride { path: vec![0], stroke: Some(black()), ..Default::default() };
+            instance.extras_mut().symbol_overrides.push(stroke);
+        }
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(instance));
+        assert_eq!(super::pdf::short_of_bleed(&d, [9.0; 4], None, false), short, "{paint}");
+    }
+}
+
 /// Transparent art in a clipping layer whose clipping path is area type holding only a space,
 /// which hides it: the files without transparency are written, without the art.
 #[test]
