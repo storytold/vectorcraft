@@ -773,6 +773,12 @@ impl Renderer {
         v
     }
 
+    /// What [`Self::live_expanded`] last made of `a`, when it is still kept. Nothing is evaluated.
+    pub(crate) fn kept_copies(&mut self, a: &Arc<Node>) -> Option<Expanded> {
+        let (node, copies, ..) = self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp)?;
+        Arc::ptr_eq(node, a).then(|| copies.clone())
+    }
+
     /// Whether frame `f` of Separations Preview draws `a` in its own colors and separates the art
     /// made from it: `a` has a 3D effect, or is drawn through art that holds one, in it, in the
     /// symbols it shows or in the pattern tiles that an envelope makes part of that art.

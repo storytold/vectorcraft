@@ -113,7 +113,7 @@ pub fn swatch_ink(swatch: &vectorcraft_color::Swatch) -> Option<Color> {
 pub type Link<'a> = Option<(&'a str, f32)>;
 
 /// An ink amount clamped to 0..1; an amount that is not a finite number prints no ink.
-fn ink_amount(v: f32) -> f32 {
+pub fn ink_amount(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
 }
 
@@ -247,6 +247,13 @@ pub fn shown_solid(doc: &Document, c: &Color) -> Color {
         Color::Cmyk { c, m, y, k } if c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0 => Color::gray(1.0),
         inks => inks,
     }
+}
+
+/// Solid color `c` in 8-bit display RGB as `doc` shows it ([`shown_solid`]), for a file that holds
+/// one RGB color for a paint.
+pub fn shown_rgb8(doc: &Document, c: &Color) -> [u8; 3] {
+    let [r, g, b, _] = shown_solid(doc, c).to_rgba8(1.0);
+    [r, g, b]
 }
 
 /// Gradient `g` as the ink planes of a CMYK document draw it, for output that mixes display colors

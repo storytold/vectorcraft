@@ -5,7 +5,6 @@
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::time::Duration;
 
 use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
 use craft::ui::runtime::frame::take_output;
@@ -270,14 +269,15 @@ fn hold_art_formats(a: &mut App) -> (ClipboardOffers, mpsc::Sender<()>) {
     let offers = Arc::new(Mutex::new(Vec::new()));
     a.app.clipboard = Clipboard::new(Board(offers.clone()));
     a.app.services.write_shared = Some(Arc::new(|_: &str, _: &[u8]| Err("no fixture file writes".into())));
-    let (hold, held) = mpsc::channel();
+    let (hold, held) = mpsc::channel::<()>();
     background::run(
         &mut a.app,
         true,
         String::new(),
         None,
         move |_| {
-            let _ = held.recv_timeout(Duration::from_secs(10));
+            // Until the test drops `hold`.
+            let _ = held.recv();
             Ok(Value::Null)
         },
         |_, r| r,

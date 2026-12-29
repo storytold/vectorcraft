@@ -149,8 +149,15 @@ pub(crate) fn art_in_view(n: &Arc<Node>, view: Affine) -> ArtInView {
 
 /// The [`ArtInTypeGrid`] of `n` drawn through `view`.
 pub(crate) fn art_in_type_grid(n: &Arc<Node>, view: Affine) -> ArtInTypeGrid {
+    let (linear, phase) = type_grid(view);
+    (Arc::as_ptr(n) as usize, linear.map(f64::to_bits), phase)
+}
+
+/// The linear coefficients of `view`, and its [`type_phase`]: views with equal ones put type on the
+/// same whole pixels.
+pub(crate) fn type_grid(view: Affine) -> ([f64; 4], [i64; 2]) {
     let [a, b, c, d, _, _] = view.as_coeffs();
-    (Arc::as_ptr(n) as usize, [a, b, c, d].map(f64::to_bits), type_phase(view))
+    ([a, b, c, d], type_phase(view))
 }
 
 /// Where `view` puts the document's origin between whole pixels, in steps of 2^-30 pixels.
@@ -542,6 +549,14 @@ impl Frame<'_> {
     /// The size of this frame's own pixels in document units, which raster effects measure in.
     pub(crate) fn own_px(&self) -> f64 {
         self.px * self.coarser
+    }
+
+    /// This frame for art that is drawn through `map`, which does not flatten it.
+    pub(crate) fn placed_by(&self, map: Affine) -> Self {
+        // A pixel's size in document units through the view and the map, measured as a frame
+        // measures it from its view.
+        let px = self.px / map.determinant().abs().sqrt();
+        Self { view: self.view * map, visible: map.inverse().transform_rect_bbox(self.visible), px, output: self.output * map, ..*self }
     }
 
     pub(crate) fn source_symbol(&self, name: &str) -> Option<&vectorcraft_doc::Symbol> {
