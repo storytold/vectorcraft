@@ -195,7 +195,7 @@ fn keep_in_mask(n: &Node, bounds: &mut Vec<Rect>, painted: impl FnOnce(&Node) ->
 /// Whether `n` has visible effects that do more than change colors or move the whole art, so that
 /// where one member of `n` is does not tell where it shows. The copies of a Transform count: a copy
 /// of a clipping path can show art that the original hides.
-fn effects_mix_members(n: &Node) -> bool {
+pub(super) fn effects_mix_members(n: &Node) -> bool {
     let moves = |e: &Effect| effects::transform_translation(e).is_some_and(|(_, copies)| copies == 0);
     n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && i.effects().iter().any(changes_reach))
         || n.appearance.effects.iter().any(|e| changes_reach(e) && !moves(e))
@@ -280,7 +280,7 @@ pub struct Scratch {
     pub painted_clips: HashSet<NodeId>,
     /// Nested artwork calls, including groups inside symbol definitions.
     depth: usize,
-    /// Preparation exposes decorated placements while preserving live painting until rendering.
+    /// Preparation preserves live painting until rendering.
     preparing: bool,
     /// The prepared art is only inspected, never drawn: brush strokes under live parents become
     /// their art too.
@@ -440,7 +440,6 @@ impl Scratch {
     }
 
     /// Prepare art for inspection or raster coverage with shared resources and expansion budget.
-    /// Open decorated placements here; planning keeps them as single objects.
     /// Keep strokes as paths under live parents and where they supply clipping geometry.
     pub fn prepared_art(&mut self, n: &Node, preserve_strokes: bool) -> Node {
         let previous = (self.preparing, self.preserve_strokes);
@@ -495,7 +494,7 @@ impl Scratch {
 
     /// `n` as plain filled shapes: type outlined, symbol instances and placed documents replaced by
     /// their art, live objects evaluated and strokes outlined (brush strokes as their art), each keeping the
-    /// object's transparency. Decorated placements stay whole during planning.
+    /// object's transparency.
     /// A path or compound clipping path stays intact: outlining its
     /// strokes would change the clip region and lose which paint belongs inside or outside it. One with
     /// a brush stroke becomes its region, with what it paints as art beside it
@@ -1348,15 +1347,11 @@ impl Scratch {
     /// The art placed document `n` (`p`) shows as plain art in one group with `n`'s transparency,
     /// its resources named as [`Document::with_placed_art`] names them in `doc`. A color linked to
     /// a swatch that `doc` defines differently keeps its look, unlinked.
-    /// `None` when there is no art to show, or during planning when `n` has its own paint. In a
-    /// clipping path, it is the frame `n` clips by.
+    /// `None` when there is no art to show. In a clipping path, it is the frame `n` clips by. A placed
+    /// document draws only its file's art, so the art has none of the fills and strokes of `n`.
     fn placed_art(&mut self, n: &Node, p: &PlacedDocument, output: Option<OutlineOutput<'_>>) -> Option<Node> {
         if self.clipping {
             return n.placed_frame();
-        }
-        let decorated = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
-        if decorated && !self.preparing {
-            return None;
         }
         // Resource preparation supplies the cached read.
         let read = vectorcraft_doc::placed_document::read_cached(p)?;
@@ -1373,14 +1368,6 @@ impl Scratch {
         };
         let mut g = carry(&self.doc, n, vectorcraft_doc::live::expanded_group(&copy, None), false);
         g.children().filter(|c| !c.is_empty())?;
-        // Own paint follows the placement's frame, not the bounds of its source artwork.
-        // Prepare it in the parent's resources before borrowing the placed file's brushes.
-        let own = decorated.then(|| {
-            let mut frame = Node::path(self.doc.alloc_id(), super::shapes::rectangle(p.natural()).transformed(p.xf), (*n.appearance).clone());
-            frame.appearance.effects.clear();
-            let parent = OutlineParent { node: n, child: frame.id, outer: output.and_then(|o| o.parent) };
-            self.plain_in(&frame, output.map(|o| OutlineOutput { parent: Some(&parent), ..o }))
-        });
         // Its type is set in the file's composite fonts and its strokes are painted with the file's
         // brushes.
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
@@ -1490,11 +1477,6 @@ impl Scratch {
         (g, masks_fit) = self.effects_in_file(g, placed_xf, output);
         if !masks_fit {
             self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
-        }
-        if let Some(own) = own
-            && let Some(children) = g.children_mut()
-        {
-            children.push(Arc::new(own));
         }
         self.refresh_image_alpha();
         let outer = (self.placed_xf, self.in_placed);

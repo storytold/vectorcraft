@@ -6416,18 +6416,15 @@ fn flattening_regression_coverage_expands_decorated_placements() {
                 before.pixels.iter().zip(&shown.pixels).all(|(a, b)| a.abs_diff(*b) <= 2),
                 "nested {nested}, fill {fill}: the entire flattened picture must match the original over white"
             );
-            let mut samples = vec![(200, 150), (149, 150)];
-            if fill {
-                samples.push((160, 135));
+            let (want, got) = (before.pixel(200, 150), after.pixel(200, 150));
+            assert_eq!(got[3], 255, "nested {nested}, fill {fill}, unused pattern {unused}: painted interiors stay opaque");
+            for (a, b) in want.into_iter().zip(got) {
+                assert!(a.abs_diff(b) <= 2, "nested {nested}, fill {fill}: {want:?} != {got:?}");
             }
-            for (x, y) in samples {
-                let (want, got) = (before.pixel(x, y), after.pixel(x, y));
-                assert_eq!(got[3], 255, "nested {nested}, fill {fill}, unused pattern {unused}, ({x}, {y}): painted interiors stay opaque");
-                for (a, b) in want.into_iter().zip(got) {
-                    assert!(a.abs_diff(b) <= 2, "nested {nested}, fill {fill}, ({x}, {y}): {want:?} != {got:?}");
-                }
+            // The fill and the stroke of the placed document are not drawn, so they cover nothing.
+            for (x, y) in [(149, 150), (160, 135), (100, 100)] {
+                assert_eq!(after.pixel(x, y)[3], 0, "nested {nested}, fill {fill}, unused pattern {unused}, ({x}, {y}): empty space stays empty");
             }
-            assert_eq!(after.pixel(100, 100)[3], 0, "empty space stays empty");
         }
     }
 }

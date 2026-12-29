@@ -2059,6 +2059,59 @@ fn hidden_objects_of_a_flattened_layer_keep_the_place_of_random_transforms() {
     }
 }
 
+/// A group in a clipping layer turns about the center of the box that a hidden object or a guide path
+/// widens. Flattening keeps the turned art where it was, and so do files without transparency.
+#[test]
+fn hidden_objects_and_guides_of_a_group_in_a_clipping_layer_keep_its_transform_in_place() {
+    use craft_geom::shapes::rectangle;
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let _settings = settings_lock();
+    for guide in [false, true] {
+        let mut s = session();
+        let solid = |hex: &str| Paint::solid(Color::from_hex(hex).unwrap());
+        let (layer, group, wide) = s
+            .edit("Fixture", |d, _| {
+                let blue = Appearance::basic(solid("#0000ff"), Paint::None, 0.0);
+                let shown = Node::path(d.alloc_id(), rectangle(Rect::new(60.0, 60.0, 100.0, 100.0)), blue.clone());
+                let mut wide = Node::path(d.alloc_id(), rectangle(Rect::new(140.0, 60.0, 180.0, 100.0)), blue);
+                match &mut wide.kind {
+                    NodeKind::Path { guide: is_guide, .. } if guide => *is_guide = true,
+                    _ => wide.visible = false,
+                }
+                let wide_id = wide.id;
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(shown), Arc::new(wide)]);
+                group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true });
+                let group_id = group.id;
+                let stroke = Appearance::basic(Paint::None, solid("#00c000"), 10.0);
+                let mut path = Node::path(d.alloc_id(), rectangle(Rect::new(10.0, 10.0, 190.0, 190.0)), stroke);
+                path.set_clipping_path(true);
+                path.opacity = 0.5;
+                let layer = Arc::make_mut(&mut d.layers[0]);
+                *layer.children_mut().unwrap() = vec![Arc::new(path), Arc::new(group)];
+                layer.set_clips(true);
+                Ok((layer.id, group_id, wide_id))
+            })
+            .unwrap();
+        let before = picture(&s);
+        // The box is 120 pt wide with its center at x 120 pt, y 80 pt.
+        let points = [(120.0, 40.0), (120.0, 120.0), (80.0, 80.0)].map(|(x, y)| Point::new(x, y));
+        let was = points.map(|p| pixel(&before, p));
+        assert_eq!(was[2], [255, 255, 255], "guide {guide}: the art turned away from its own place");
+        assert_ne!(was[0], was[1], "guide {guide}: the art is above or below the center");
+        for (format, file) in files_without_transparency(&mut s) {
+            let after = Renderer::new().render_region(&file, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+            for (p, was) in points.iter().zip(was) {
+                let is = pixel(&after, *p);
+                assert!(was.iter().zip(is).all(|(a, b)| a.abs_diff(b) <= 8), "guide {guide}, {format}, at {p:?}: {was:?} became {is:?}");
+            }
+        }
+        flatten(&mut s, json!({"ids": [layer.0]}));
+        assert!(!exists(&s, group.0) && exists(&s, wide.0), "guide {guide}: only the object that does not show stays");
+        assert!(changed(&before, &picture(&s)) < 0.01, "guide {guide}: the picture changed");
+    }
+}
+
 /// A clipping layer with a random Transform effect on a hidden fill, or on a fill without paint, flattens
 /// with its clipping path, and the stroke of that path still shows.
 #[test]
@@ -2858,6 +2911,74 @@ fn flat_art_does_not_enter_or_leave_a_group_that_ends_a_knockout() {
     // violet art, and the yellow art alone.
     let points = [(30.0, 50.0), (110.0, 50.0), (80.0, 75.0), (110.0, 75.0), (140.0, 75.0), (170.0, 100.0)];
     assert_flattens(&mut s, &ids, &ids[1..], true, &points, "a group with Knockout Group off");
+}
+
+/// See-through objects that overlap on a knockout page keep their colors in flat art and in files
+/// without transparency: each one hides those below it. A group with Knockout Group off, a group with
+/// Knockout Group on and a clip group draw what they hold as one object of the page, and the objects of
+/// a neutral group are objects of the page themselves.
+#[test]
+fn overlapping_art_on_a_knockout_page_keeps_its_colors() {
+    use vectorcraft_doc::Knockout;
+
+    let _settings = settings_lock();
+    for kind in ["no group", "neutral", "off", "on", "clip group"] {
+        for preserve_alpha in [false, true] {
+            let case = format!("{kind}, preserveAlpha {preserve_alpha}");
+            let mut ids = vec![];
+            let mut s = session();
+            s.edit("Fixture", |d, _| {
+                d.page_knockout = true;
+                let blue = solid_art(d, Rect::new(20.0, 40.0, 180.0, 80.0), "#0000ff", 0.5);
+                let red = solid_art(d, Rect::new(40.0, 20.0, 120.0, 100.0), "#ff0000", 0.5);
+                let green = solid_art(d, Rect::new(80.0, 60.0, 160.0, 140.0), "#00c000", 0.5);
+                ids = vec![blue.id.0, red.id.0, green.id.0];
+                let mut art = vec![Arc::new(blue), Arc::new(red), Arc::new(green)];
+                if kind != "no group" {
+                    let mut group = Node::group(d.alloc_id(), art.split_off(1));
+                    match kind {
+                        "off" => group.knockout = Knockout::Off,
+                        "on" => group.knockout = Knockout::On,
+                        "clip group" => {
+                            let mut path = solid_art(d, Rect::new(10.0, 10.0, 190.0, 190.0), "#000000", 1.0);
+                            path.appearance = vectorcraft_doc::Appearance::default().into();
+                            path.set_clipping_path(true);
+                            group.children_mut().unwrap().insert(0, Arc::new(path));
+                            group.set_clips(true);
+                        }
+                        _ => {}
+                    }
+                    art.push(Arc::new(group));
+                }
+                *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = art;
+                Ok(())
+            })
+            .unwrap();
+            let before = picture(&s);
+            let at = |picture: &Rendered, x: f64, y: f64| pixel(picture, Point::new(x, y));
+            // The green art over the red art, and alone.
+            let over = at(&before, 100.0, 90.0);
+            assert_eq!(over == at(&before, 140.0, 120.0), kind != "off", "{case}: the red art shows through only without knockout");
+            // The blue, red and green art alone, each two of them, all three, and the paper.
+            let points = [(30.0, 50.0), (60.0, 90.0), (140.0, 120.0), (60.0, 50.0), (140.0, 70.0), (100.0, 90.0), (100.0, 70.0), (190.0, 190.0)];
+            let same = |after: &Rendered, what: &str| {
+                for (x, y) in points {
+                    let (was, is) = (at(&before, x, y), at(after, x, y));
+                    for (a, b) in was.into_iter().zip(is) {
+                        assert!(a.abs_diff(b) <= 8, "{case}, {what}, at {x}, {y}: {was:?} became {is:?}");
+                    }
+                }
+            };
+            if !preserve_alpha {
+                for (format, file) in files_without_transparency(&mut s) {
+                    same(&Renderer::new().render_region(&file, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true), format);
+                }
+            }
+            flatten(&mut s, json!({"ids": ids, "preserveAlpha": preserve_alpha}));
+            assert_eq!(ids.iter().filter(|id| exists(&s, **id)).count(), 0, "{case}: the objects are replaced");
+            same(&picture(&s), "flattened");
+        }
+    }
 }
 
 /// On a knockout page, see-through art whose opacity defines its knockout shape shows the art below it.
