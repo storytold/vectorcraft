@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft_geom::{PathData, Rect, shapes};
+use craft_geom::{Homography, PathData, Point, Rect, shapes};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, reserve_placement_work};
 pub use vectorcraft_doc::marks::CROP_MARKS;
@@ -138,24 +138,30 @@ pub(crate) fn has_marked_bounds(doc: &Document, n: &Node) -> bool {
 /// own box, such as its area frame, as they do when it has no copies, and where only Transform
 /// effects change them, around that box as they place it ([`type_box_bounds`]). A painted type path whose own
 /// effects change its shape is in `piece` as they draw it ([`draw_type_paths`]), and the marks leave out the
-/// characters without paint beside it ([`reshaped_type_bounds`]). The marks
-/// have the id of `source`, and `piece` is left without Crop Marks effects. They go around `measured`
-/// in place of `piece` when it is given ([`measured_art`]). `None` when there are no such marks or
-/// nothing to go around.
+/// characters without paint beside it. The marks have the id of `source`, and `piece` is left without
+/// Crop Marks effects. They go around `measured` in place of `piece` when it is given ([`measured_art`]).
+/// `None` when there are no such marks or nothing to go around.
 pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut Node, measured: Option<&Node>) -> Option<Node> {
     let (at, _) = outer_marks(source)?;
     piece.appearance.effects.retain(|e| e.id != CROP_MARKS);
     let shown = || with_measured_paint(&with_inline_boxes(doc, source)).into_owned();
     let reshaped_symbols = doc.is_some_and(|d| crate::preview::shows_reshaped_symbol(&d.symbol_boxes(), source));
+    let measure_piece = reshaped_symbols && crate::has_geometry(&source.appearance.effects);
     let bounds = if holds_type(source) && keeps_shape(source) && !reshaped_symbols && !draws_three_d(doc, source) {
         art_bounds(doc, &shown())
     } else if let Some(boxes) = type_box_bounds(doc, &shown()) {
         Some(boxes)
-    } else if let Some(bounds) = doc.filter(|d| marks_reshaped_type(d, source)).and_then(|d| reshaped_type_bounds(d, &shown())) {
+    } else if let Some(bounds) = doc.filter(|d| !measure_piece && marks_reshaped_type(d, source)).and_then(|d| reshaped_type_bounds(d, &shown())) {
         Some(bounds)
     } else {
-        // The piece as each copy draws it.
-        let piece = without_carried_marks(measured.unwrap_or(piece));
+        // The evaluated piece supplies the bounds of earlier geometry effects and copies.
+        let mut piece = without_carried_marks(measured.unwrap_or(piece));
+        if let Some(d) = doc.filter(|_| measure_piece) {
+            let ids = unpainted_type_ids(&d.symbol_boxes(), &shown());
+            if !ids.is_empty() {
+                remove_unpainted(piece.to_mut(), Some(&ids));
+            }
+        }
         symbol_art_bounds(doc, &with_measured_paint(&with_inline_boxes(doc, &piece)))
     };
     Some(marks_around(source, at, bounds?))
@@ -203,11 +209,10 @@ fn holds_reshaped_type_path(n: &Node) -> bool {
 }
 
 /// Do the marks that copies of `n` carry go around `n` as [`reshaped_type_bounds`] measures it: does it hold
-/// such type ([`holds_reshaped_type_path`]), or is it a symbol instance, or a group or layer without
-/// geometry or Pathfinder effects of its own, that shows such type in a symbol?
+/// such type ([`holds_reshaped_type_path`]), or does it show such type in a symbol and have no geometry or
+/// Pathfinder effects of its own?
 fn marks_reshaped_type(d: &Document, n: &Node) -> bool {
-    let shows_symbols =
-        || matches!(n.kind, NodeKind::SymbolInstance { .. }) || crate::reshape::geometry_effects(n).is_empty() && !crate::has_pathfinder(n);
+    let shows_symbols = || crate::reshape::geometry_effects(n).is_empty() && !crate::has_pathfinder(n);
     holds_reshaped_type_path(n) || shows_symbols() && crate::preview::holds_reshaped_type_path(&d.symbol_boxes(), n)
 }
 
@@ -549,7 +554,7 @@ fn marks_of_copies(art: &Node, n: &Node, t: usize) -> Option<Vec<Arc<Node>>> {
 /// `None` for other objects, without marks before the copies, where `n` is drawn without copies, where its
 /// copies carry no effects ([`crate::copies_carry_raster`]), where the 3D effect builds nothing or
 /// is on a fill or stroke, for symbol art in perspective that holds 3D effects, when the copies with their
-/// marks go past a limit and when a line reaches past the horizon.
+/// marks go past a limit and when the art or its marks reach past the horizon.
 fn copied_marks(d: &Document, n: &Node) -> Option<(Node, bool)> {
     let effects = &n.appearance.effects;
     let copying = effects.iter().rposition(crate::reshape::makes_copies)?;
@@ -573,7 +578,11 @@ fn copied_marks(d: &Document, n: &Node) -> Option<(Node, bool)> {
             NodeKind::SymbolInstance { .. } => crate::reshape::own_effects_art(Some(d), &flat)?,
             _ => crate::reshape(Some(d), &flat, None)?,
         };
-        Some((marks_of_copies(&art, &flat, t)?, flat, t, n.projection()))
+        let plane = n.projection();
+        if plane.is_some_and(|h| reaches_past_horizon(&art, &h, &d.symbol_boxes())) {
+            return None;
+        }
+        Some((marks_of_copies(&art, &flat, t)?, flat, t, plane))
     })?;
     let lines: Vec<Arc<Node>> = marks.iter().filter_map(|m| m.children()).flatten().cloned().collect();
     if lines.is_empty() {
@@ -581,15 +590,28 @@ fn copied_marks(d: &Document, n: &Node) -> Option<(Node, bool)> {
     }
     let mut group = Node::group(n.id, lines);
     group.name = Some(TrimMarks::GROUP_NAME.into());
-    if let Some(h) = plane {
-        let paths = group.children().into_iter().flatten().filter_map(|line| line.path_data());
-        if paths.flat_map(|p| &p.subpaths).flat_map(|sp| &sp.anchors).any(|a| h.apply(a.p).is_none()) {
-            return None;
-        }
+    if plane.is_some() {
         crate::reshape::project_onto_plane(&mut group, n, Some(d));
     }
     let around = listed.appearance.effects.iter().skip(t + 1).any(draws_marks);
     Some((group, around))
+}
+
+/// Test path anchors and the bounds corners of other leaves, including the lines of carried marks.
+fn reaches_past_horizon(art: &Node, h: &Homography, symbols: &SymbolBoxes) -> bool {
+    if !art.visible || art.is_guide() {
+        return false;
+    }
+    match &art.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().flat_map(|sp| &sp.anchors).any(|a| h.apply(a.p).is_none()),
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
+            children.iter().any(|child| reaches_past_horizon(child, h, symbols))
+        }
+        _ => art.geometric_bounds_with(symbols).is_some_and(|r| {
+            let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)];
+            corners.into_iter().any(|(x, y)| h.apply(Point::new(x, y)).is_none())
+        }),
+    }
 }
 
 /// `n` with the hidden fills and strokes that are in it for Crop Marks to go around
@@ -766,10 +788,8 @@ fn remove_unpainted(art: &mut Node, of: Option<&HashSet<NodeId>>) {
     }
 }
 
-/// The art that symbol instance `n`, which has geometry effects of its own, draws, without the characters
-/// in it that paint nothing beside a type path whose own effects reshape it. `None` when its symbol shows
-/// no such type, and when the instance draws no art.
-fn placed_type_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+/// The ids of type whose unpainted characters stay out of crop mark bounds.
+fn unpainted_type_ids(symbols: &SymbolBoxes, n: &Node) -> HashSet<NodeId> {
     /// A symbol and the overrides an instance shows it with.
     type Shown = (String, Vec<vectorcraft_doc::SymbolOverride>);
     /// Add the ids of such type in `n` and in the art of the symbols it shows, read once for each set of
@@ -792,11 +812,18 @@ fn placed_type_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
             find(symbols, c, seen, ids);
         }
     }
-    if !crate::preview::holds_reshaped_type_path(symbols, n) {
-        return None;
+    let mut ids = HashSet::new();
+    if crate::preview::holds_reshaped_type_path(symbols, n) {
+        find(symbols, n, &mut vec![], &mut ids);
     }
-    let (mut seen, mut ids) = (vec![], HashSet::new());
-    find(symbols, n, &mut seen, &mut ids);
+    ids
+}
+
+/// The art that symbol instance `n`, which has geometry effects of its own, draws, without the characters
+/// in it that paint nothing beside a type path whose own effects reshape it. `None` when its symbol shows
+/// no such type, and when the instance draws no art.
+fn placed_type_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    let ids = unpainted_type_ids(symbols, n);
     if ids.is_empty() {
         return None;
     }

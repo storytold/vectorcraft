@@ -5419,6 +5419,29 @@ fn each_copy_in_perspective_has_its_crop_marks_on_the_plane() {
     }
 }
 
+/// Offset Path can take a copy past the horizon while its marks stay in front of it.
+#[test]
+fn a_copy_offset_past_the_horizon_leaves_one_set_of_crop_marks() {
+    let mut d = Document::new(800.0, 800.0);
+    let copies = transform(json!({"moveH": -1000, "copies": 1}));
+    let offset = fx("path.offsetPath", json!({"offset": 50}));
+    let (flat, art) = instance(401, vec![crop_marks(), copies, offset]);
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+
+    let evaluated = crate::reshape::own_effects_art(Some(&d), &flat).unwrap();
+    let marks = marks_of_each_copy(&evaluated);
+    assert_eq!(marks.len(), 2, "the flat art has a set of marks for each copy");
+    assert!(marks[0].x0 > -1000.0 && marks[1].x0 > -1000.0, "both sets of marks stay in front of the horizon");
+    let artwork = crate::without_carried_marks(&evaluated);
+    assert!(artwork.geometric_bounds().unwrap().x0 < -1000.0, "the offset copy crosses the horizon");
+
+    let original = in_perspective(instance(401, vec![crop_marks()]).0);
+    let want = marks_of_each_copy(&crate::crop_marks_art(Some(&d), &original).unwrap());
+    let marks = marks_of_each_copy(&crate::crop_marks_art(Some(&d), &in_perspective(flat)).unwrap());
+    assert_eq!(marks.len(), 1, "the copy past the horizon leaves one set of marks");
+    assert!(rects_near(&marks, &want), "{marks:?}, expected the original's marks {want:?}");
+}
+
 /// The copies of a symbol instance in perspective with a 3D effect have their crop marks where the upright
 /// solids of each copy are.
 #[test]
@@ -5500,6 +5523,37 @@ fn crop_marks_leave_out_unpainted_characters_in_a_symbol_instance_that_moves() {
     let (mut cleared, _) = instance(400, vec![moved()]);
     cleared.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { fill: Some(Paint::None), ..Default::default() });
     assert_marks_at_each_depth_in(&d, &cleared, want);
+}
+
+/// Each copy in the second stage has marks around both painted frames of the first stage.
+#[test]
+fn a_symbols_second_crop_mark_stage_surrounds_both_painted_frames() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let mut d = Document::new(800.0, 800.0);
+    let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+    let mut area = area_node(905, frame, vec![]);
+    let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+    fill.effects.push(transform(json!({"moveH": 300})));
+    let NodeKind::Text(t) = &mut area.kind else { panic!("expected area type") };
+    t.runs[0].style.fill = Paint::None;
+    t.type_path_paint = Some(Box::new(Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }));
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(area) });
+
+    let first = transform(json!({"moveV": 400, "copies": 1}));
+    let second = transform(json!({"moveH": 500, "copies": 1}));
+    let (n, _) = instance(400, vec![crop_marks(), first, crop_marks(), second]);
+    let art = crate::reshape::own_effects_art(Some(&d), &n).unwrap();
+    let marks = marks_in(&art);
+    assert_eq!(marks.len(), 6, "each second-stage piece carries two first-stage sets and one second-stage set");
+    let painted = frame + Vec2::new(350.0, 50.0);
+    let both = painted.union(painted + Vec2::new(0.0, 400.0));
+    let copy = framed(both + Vec2::new(500.0, 0.0), 1.0);
+    let original = framed(both, 1.0);
+    assert!(rects_near(&marks[2..3], &[copy]), "{marks:?}, expected the second-stage copy's marks around {both:?} moved right");
+    assert!(rects_near(&marks[5..6], &[original]), "{marks:?}, expected the second-stage original's marks around {both:?}");
 }
 
 /// Crop Marks on type and symbol instances in perspective go around what earlier and later Transform effects
