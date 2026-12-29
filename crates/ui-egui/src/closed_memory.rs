@@ -38,8 +38,8 @@ impl ClosedMemory {
 }
 
 /// Runs once a frame, before anything is drawn. After a close, every renderer drops what it keeps, also of the documents
-/// still open, whose next frame renders whole. A renderer kept in a static is a [`vectorcraft_render::KeptRenderer`],
-/// which this reaches.
+/// still open: the next frame each of them draws renders whole. A renderer kept in a static is a
+/// [`vectorcraft_render::KeptRenderer`], which this reaches.
 pub(crate) fn release(app: &mut VectorcraftApp, ctx: &egui::Context) {
     vectorcraft_ui_dialogs::graphics::begin_frame();
     drop_save_records(app);
