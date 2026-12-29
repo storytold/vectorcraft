@@ -163,6 +163,8 @@ pub struct Prefs {
     /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
     /// keeps the tool in use.
     pub artboards_panel_selects_tool: bool,
+    /// Show the transparency grid in documents without their own visibility choice.
+    pub transparency_grid_by_default: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -1271,6 +1273,7 @@ impl Default for Prefs {
             artboard_update_while_dragging: true,
             convert_to_artboards_offset: 0.0,
             artboards_panel_selects_tool: false,
+            transparency_grid_by_default: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
