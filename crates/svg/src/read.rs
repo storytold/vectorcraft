@@ -60,7 +60,7 @@ fn text_up_to(file: Source<'_>, room: Room) -> Result<Cow<'_, str>, ReadError> {
             let bytes = file.read_at(0, file.len())?.ok_or(SourceError::Changed)?;
             Ok(Cow::Owned(owned_text(bytes)?))
         }
-        memory => Ok(svgz::decode(memory.head()).map_err(|_| not_utf8())?),
+        memory => Ok(decoded(memory.head())?),
     }
 }
 
@@ -71,16 +71,22 @@ fn too_big(most: usize) -> SvgError {
 
 /// The text of the plain bytes of an SVG file. UTF-8 text stays in their buffer.
 pub(crate) fn owned_text(mut bytes: Vec<u8>) -> Result<String, SvgError> {
-    if bytes.len() as u64 > MAX_SVGZ && std::str::from_utf8(&bytes).is_err() {
-        room_to_decode(bytes.len() as u64)?;
-    }
-    let len = match svgz::decode(&bytes).map_err(|_| not_utf8())? {
+    let len = match decoded(&bytes)? {
         Cow::Owned(text) => return Ok(text),
         Cow::Borrowed(text) => text.len(),
     };
     // What comes before the text is the byte order mark.
     bytes.drain(..bytes.len() - len);
     String::from_utf8(bytes).map_err(|_| not_utf8())
+}
+
+/// The text of `bytes`, which aren't compressed, lent where it is UTF-8. Text longer than [`MAX_SVGZ`] is
+/// converted from another encoding only where there is the memory for it.
+pub(crate) fn decoded(bytes: &[u8]) -> Result<Cow<'_, str>, SvgError> {
+    if bytes.len() as u64 > MAX_SVGZ && std::str::from_utf8(bytes).is_err() {
+        room_to_decode(bytes.len() as u64)?;
+    }
+    svgz::decode(bytes).map_err(|_| not_utf8())
 }
 
 /// Fails when `len` bytes that aren't UTF-8 don't leave the memory for their text, which takes up to twice as

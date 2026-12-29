@@ -684,7 +684,7 @@ pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::Ato
 /// [`text_of`], SVGZ bytes unpacking within `room`. `count` gets the number of bytes they unpack to.
 fn text_in(bytes: &[u8], room: chunks::Room, count: impl FnOnce(u64)) -> Result<std::borrow::Cow<'_, str>, SvgError> {
     if !is_svgz(bytes) {
-        return craft_svg::svgz::decode(bytes).map_err(|_| not_utf8());
+        return read::decoded(bytes);
     }
     // Without a check for a cancel: callers leave out a file that gives no text, as they do a damaged one.
     match read::unpacked(vectorcraft_doc::source::Source::Borrowed(bytes), room, || Ok(())) {
