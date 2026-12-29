@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use super::super::budget::{XLINK_NS, link_target, svg_name, value};
-use super::{Edits, Wrap, XNode, has_attribute_selectors, id_styles, roxmltree, rules_reach_styles};
+use super::{Edits, Wrap, XNode, css, has_attribute_selectors, id_styles, is_holder, roxmltree, rules_reach_styles, sets_display_important};
 
 /// The elements of an SVG that draw nothing for their size ([`ZeroSize::find`]).
 pub(super) struct ZeroSize<'a, 'i> {
@@ -19,6 +19,7 @@ pub(super) struct ZeroSize<'a, 'i> {
     /// The `<svg>`s to leave out where they stand only: a `<use>` shows them at another size, or their own
     /// `style` can win over what is added to it.
     shown: Vec<XNode<'a, 'i>>,
+    in_entity: bool,
 }
 
 impl<'a, 'i> ZeroSize<'a, 'i> {
@@ -32,7 +33,7 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
             }
             match svg_name(n) {
                 Some("use") => uses.push(n),
-                Some("svg") if is_nested(n) && is_empty(n, None) => svgs.push(n),
+                Some("svg") if n != xml.root_element() && is_empty(n, None) => svgs.push(n),
                 _ => {}
             }
         }
@@ -49,14 +50,23 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
             }
             empty
         });
+        let mut in_entity = false;
+        svgs.retain(|&n| {
+            if is_nested(n) {
+                return true;
+            }
+            // A resized use of a definition already shows it at a nonzero size.
+            in_entity |= !resized.contains(&n.id()) || n.ancestors().skip(1).filter(XNode::is_element).all(is_holder);
+            false
+        });
         // Of two important declarations of an element, usvg takes the first.
         let is_important = |n: &XNode| n.attribute("style").is_some_and(|style| style.contains("important"));
         let (shown, svgs) = svgs.into_iter().partition(|n| resized.contains(&n.id()) || is_important(n));
-        Self { uses, svgs, shown }
+        Self { uses, svgs, shown, in_entity }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.uses.is_empty() && self.svgs.is_empty() && self.shown.is_empty()
+        self.uses.is_empty() && self.svgs.is_empty() && self.shown.is_empty() && !self.in_entity
     }
 
     /// Has usvg draw nothing for them, in the text `svg` of `xml`. There is room for `depth` more elements
@@ -73,6 +83,9 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
     ) -> bool {
         if self.is_empty() {
             return false;
+        }
+        if self.in_entity {
+            warnings.push("an SVG of zero size is shown: it is in an XML entity".into());
         }
         for link in self.uses.iter().flat_map(|u| u.attributes()) {
             if link.name() == "href" && matches!(link.namespace(), None | Some(XLINK_NS)) {
@@ -108,10 +121,18 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
             warnings.push("copies of an SVG of zero size were left out: its elements nest too deeply".into());
         }
         let wraps_with_sheet = !wraps.is_empty() && xml.descendants().any(|n| n.tag_name().name() == "style");
-        let reaches = wraps_with_sheet || rules_reach_styles(xml);
+        let reaches = wraps_with_sheet || (!self.svgs.is_empty() || left_out || !self.uses.is_empty()) && rules_reach_styles(xml);
         let preserves = reaches && id_styles::can_preserve(svg, xml);
         if reaches && !preserves && (wraps_with_sheet || has_attribute_selectors(xml)) {
             warnings.push("style rules may not apply beside art of zero size: the style sheet can't be moved into the elements".into());
+        }
+        if reaches && !preserves && (!self.svgs.is_empty() || left_out) {
+            let css = css::Styles::new(xml);
+            let (important, unread) = css.of_rules(sets_display_important);
+            let unwrapped = self.shown.iter().filter(|n| !wrapped.contains(&n.id()));
+            if unread.contains(&true) || self.svgs.iter().chain(unwrapped).any(|&n| css.matches_any(n, |rule| important.get(rule) == Some(&true))) {
+                warnings.push("an SVG of zero size may be shown: the style sheet can't be moved into the elements".into());
+            }
         }
         // An element can start where another one ends: the ends go before what other groups put there, and
         // the starts after it.

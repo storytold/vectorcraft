@@ -971,6 +971,30 @@ fn split_style_sheets_warn_when_zero_size_edits_can_change_matches() {
     }
 }
 
+#[test]
+fn split_style_sheet_warns_when_important_display_can_show_a_zero_size_svg() {
+    let text = svg(&format!(
+        r##"<style>#n{{display:inline!important}}<!-- split -->rect{{stroke:red}}</style><svg id="n" width="0" height="20">{}</svg>"##,
+        rect(8),
+    ));
+    let opened = open(&text, &[]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert_eq!(opened.warnings, ["an SVG of zero size may be shown: the style sheet can't be moved into the elements"]);
+}
+
+#[test]
+fn a_zero_size_svg_in_an_xml_entity_is_shown_with_a_warning() {
+    let entity = format!(r#"<!DOCTYPE svg [<!ENTITY n '<svg id="n" width="0" height="20" overflow="visible">{}</svg>'>]>"#, rect(8));
+    let opened = open(&format!("{entity}{}", svg("&n;")), &[]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert_eq!(opened.warnings, ["an SVG of zero size is shown: it is in an XML entity"]);
+
+    let used = svg(r##"<defs>&n;</defs><use href="#n" width="20"/>"##);
+    let opened = open(&format!("{entity}{used}"), &[]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+}
+
 /// A link to the whole file the `<use>` is in leads back to art around it, also from another file.
 #[test]
 fn a_link_to_the_whole_file_around_it_is_left_out() {
