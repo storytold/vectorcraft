@@ -2444,7 +2444,16 @@ fn outline_text_as(
     let faces = (text.projection().is_some() || holds_graphics(&text)) && shows_faces(d, &text);
     let _shapes = effects::TypeOnOnePath::under_ancestors_of(d, id);
     let piece = |d: &mut Document, n: &Node| {
-        if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces).map(|(art, _)| art) } else { None }
+        let art = if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces).map(|(art, _)| art) } else { None };
+        // A piece that stays as it is, such as the frame, gets an id of its own. Its random Transform
+        // effects keep the values that the id of the type gives them.
+        art.or_else(|| {
+            crate::expand::has_seeded(n).then(|| {
+                let mut piece = n.clone();
+                settle_objects(&mut piece);
+                piece
+            })
+        })
     };
     if let Clips::Holder(holder) = clips
         && let Some(out) = separate_in_place(d, holder, &text, &piece, finish)
@@ -2943,13 +2952,19 @@ fn keep_clip_paint(region: &mut Node, source: &Node, outlined: &dyn Fn(NodeId) -
 /// Give what is in `n` with a random Transform effect the values it draws with under its own id, so
 /// that a copy under another id draws the same.
 fn settle_random(d: &mut Document, n: &mut Node) -> Result<(), effects::IncompleteEffect> {
-    fn settle(n: &mut Node) {
-        vectorcraft_doc::random_transform::settle_own(n);
-        n.children_mut().into_iter().flatten().for_each(|c| settle(Arc::make_mut(c)));
-    }
     bake_seeded_masks(d, n)?;
-    settle(n);
+    settle_objects(n);
     Ok(())
+}
+
+/// Give `n` and the objects in it and in its opacity masks the values that their random Transform
+/// effects draw with under their own ids.
+fn settle_objects(n: &mut Node) {
+    vectorcraft_doc::random_transform::settle_own(n);
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        settle_objects(Arc::make_mut(&mut mask.art));
+    }
+    n.children_mut().into_iter().flatten().for_each(|c| settle_objects(Arc::make_mut(c)));
 }
 
 /// Show and lock `piece`, a part of a group of clipping type, as that group is, and give one that
@@ -4051,6 +4066,44 @@ mod tests {
             drop_hidden_art(&mut n, ClearShape::default());
             let art = &n.extras().mask.as_ref().unwrap().art;
             assert_eq!((art.visible, art.opacity, art.appearance.effects.len()), (visible, opacity, kept));
+        }
+    }
+
+    /// The frame that clipping type paints is an object with an id of its own once the type is
+    /// outlined. Its random Transform effect keeps the move that the id of the type gives it.
+    #[test]
+    fn the_frame_of_outlined_clipping_type_keeps_its_random_move() {
+        use vectorcraft_doc::random_transform::share;
+        use vectorcraft_doc::{TextKind, TextObject};
+
+        let mut d = Document::new(100.0, 100.0);
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)) };
+        let mut look = Appearance::default_art();
+        look.effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30, "random": true}), visible: true }];
+        text.type_path_paint = Some(Box::new(look.clone()));
+        let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        text.set_clipping_path(true);
+        let id = text.id;
+        let mut mask = black_square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
+        mask.appearance.effects = look.effects;
+        let mask_id = mask.id;
+        text.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        let art = black_square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(text), Arc::new(art)]);
+        holder.set_clips(true);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, holder).unwrap();
+
+        let out = outline_text_in_place(&mut d, id, &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap().unwrap();
+        let [frame] = out.painted.as_slice() else { panic!("the frame is all that the type paints: {:?}", out.painted) };
+        assert_ne!(frame.id, id);
+        let frame = d.node(frame.id).unwrap();
+        for (drawn, seed) in [(frame, id), (&*frame.extras().mask.as_ref().unwrap().art, mask_id)] {
+            let [effect] = drawn.appearance.effects.as_slice() else { panic!("the frame and its mask keep their effect") };
+            let moved = effect.params["moveH"].as_f64().unwrap();
+            assert!((moved - 30.0 * share(seed.0, 2)).abs() < 1e-9, "{}", effect.params);
+            assert_eq!(effect.params["random"], serde_json::json!(false));
         }
     }
 

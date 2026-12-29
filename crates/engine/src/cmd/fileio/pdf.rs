@@ -699,7 +699,8 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
 fn text_warnings(cmd: &str, doc: &Document, p: &Value) -> Result<Vec<String>> {
     let opts = options(cmd, doc, p)?;
     let areas = vectorcraft_pdf::page_art_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
-    Ok(crate::cmd::fonts::export_text_warnings(doc, &pdf_art(doc, &opts.settings).layers, &areas))
+    let hidden = hidden_artwork(cmd, doc, &opts)?;
+    Ok(crate::cmd::fonts::export_text_warnings_in(doc, &pdf_art(doc, &opts.settings).layers, Some(&areas), hidden))
 }
 
 /// Those of the warnings `all` about previews of linked files

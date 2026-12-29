@@ -1,6 +1,7 @@
 //! The region a clip group clips to ([`Node::clip_outline`]) with text outlined by the font engine
 //! and several shapes united, so the renderer and the SVG and PDF writers clip alike.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use craft_geom::{BezPath, FillRule, PathData};
@@ -10,6 +11,15 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, InlineBou
 use vectorcraft_three_d::{spend_boolean_work, spend_union_work};
 
 use crate::warp_pieces::mask_dims;
+
+/// The most combinations that the path operations refuse for one clipping path before the members
+/// not combined yet are left out ([`overlap_of`]).
+const MAX_REFUSED_OVERLAPS: usize = 12;
+
+thread_local! {
+    /// Whether [`overlap_of`] left out a member since [`clips_partly`] cleared this.
+    static PARTIAL_OVERLAP: Cell<bool> = const { Cell::new(false) };
+}
 
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
@@ -25,6 +35,24 @@ use crate::warp_pieces::mask_dims;
 /// when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     clip_outline_reserving(clip, None)
+}
+
+/// Whether an overlap clip leaves out members that are too complex to combine.
+pub fn clips_partly(clip: &Node) -> bool {
+    if !clip.clips_by_overlap() {
+        return false;
+    }
+
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PARTIAL_OVERLAP.set(self.0);
+        }
+    }
+
+    let _restore = Restore(PARTIAL_OVERLAP.replace(false));
+    let _ = crate::stroke::without_lobe_fallback(|| crate::measuring_effects(|| clip_outline(clip)));
+    PARTIAL_OVERLAP.get()
 }
 
 /// [`clip_outline`] with the live art it generates charged to `reserve`: `None` after a refusal.
@@ -1788,12 +1816,54 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
 }
 
 /// What every one of `regions` covers, each under its own fill rule, as one path filled non-zero.
-/// Empty when finding it takes more steps than are left for 3D geometry.
-fn intersect(regions: &[(BezPath, FillRule)]) -> BezPath {
+/// Empty when finding it takes more steps than are left for 3D geometry. Where the path operations
+/// refuse to combine all of `regions`, those that they refuse are left out ([`overlap_of`]). When they
+/// refuse every one, the first region keeps its own fill rule.
+fn intersect(regions: &[(BezPath, FillRule)]) -> (BezPath, FillRule) {
     let paths: Vec<(PathData, FillRule)> = regions.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
-    if !spend_boolean_work(paths.iter().map(|(p, _)| p)) {
-        return BezPath::new();
-    }
     let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-    craft_pathops::boolean_n(&refs, |inside| inside.len() == refs.len()).to_bezpath()
+    let mut refusals = MAX_REFUSED_OVERLAPS;
+    match overlap_of(&refs, &mut refusals) {
+        Some(overlap) => (overlap.to_bezpath(), FillRule::NonZero),
+        None => regions.first().cloned().unwrap_or_default(),
+    }
+}
+
+/// The overlap of `regions`, filled non-zero. Regions that the path operations refuse to combine are
+/// combined by halves. Where they refuse the two halves too, the overlap is that of the first half, and
+/// an evaluation that requires whole effects fails ([`crate::try_whole_effects`]). `None` when they
+/// refuse each region on its own, and empty once no steps are left for 3D geometry. Each refusal takes
+/// one from `refusals`, and regions still to combine once none are left are left out.
+fn overlap_of(regions: &[(&PathData, FillRule)], refusals: &mut usize) -> Option<PathData> {
+    if *refusals > 0 {
+        if !spend_boolean_work(regions.iter().map(|(p, _)| *p)) {
+            return Some(PathData::default());
+        }
+        if let Ok(overlap) = craft_pathops::try_boolean_n(regions, |inside| inside.len() == regions.len()) {
+            return Some(overlap);
+        }
+        *refusals -= 1;
+    }
+    if regions.len() < 2 || *refusals == 0 {
+        PARTIAL_OVERLAP.set(true);
+        crate::note_incomplete_effect();
+        return None;
+    }
+    let (first, second) = regions.split_at(regions.len() / 2);
+    let (first, second) = match (overlap_of(first, refusals), overlap_of(second, refusals)) {
+        (Some(first), Some(second)) => (first, second),
+        (first, second) => return first.or(second),
+    };
+    if !spend_boolean_work([&first, &second]) {
+        return Some(PathData::default());
+    }
+    let both = [(&first, FillRule::NonZero), (&second, FillRule::NonZero)];
+    match craft_pathops::try_boolean_n(&both, |inside| inside.len() == 2) {
+        Ok(overlap) => Some(overlap),
+        Err(_) => {
+            PARTIAL_OVERLAP.set(true);
+            crate::note_incomplete_effect();
+            Some(first)
+        }
+    }
 }

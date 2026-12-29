@@ -8,9 +8,9 @@ use std::collections::HashSet;
 /// live above this crate (`craft-pathops`), so callers supply it.
 pub type Uniter<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 
-/// Intersects filled regions (each under its own fill rule) into one path filled non-zero: what
-/// all of them cover. Booleans live above this crate (`craft-pathops`), so callers supply it.
-pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
+/// Intersects filled regions and returns the resulting path and its fill rule. Booleans live
+/// above this crate (`craft-pathops`), so callers supply it.
+pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> (BezPath, FillRule);
 
 /// What the region of a clipping path takes from the crates above this one
 /// ([`Node::clip_outline_with`]).
@@ -386,8 +386,8 @@ impl Node {
     /// by the renderer and the SVG and PDF writers so every output clips alike. One shape keeps its
     /// own rule; several are united by `unite` (filled non-zero). A group that clips by its
     /// members' overlap ([`Self::clip_parts`]) has each member's shapes united that way, and the
-    /// members' regions intersected by `intersect` (filled non-zero). `None` when there is nothing
-    /// to clip by, members that do not overlap included: the clipped art is then hidden.
+    /// members' regions intersected by `intersect` under the rule it returns. `None` when there is
+    /// nothing to clip by, including disjoint members. The clipped art is then hidden.
     pub fn clip_outline(&self, text: Outliner, unite: Uniter, intersect: Intersector) -> Option<(BezPath, FillRule)> {
         self.clip_outline_with(ClipHooks { text, ..Default::default() }, unite, intersect)
     }
@@ -411,8 +411,8 @@ impl Node {
         if regions.is_empty() {
             return None;
         }
-        let overlap = intersect(&regions);
-        (!overlap.elements().is_empty()).then_some((overlap, FillRule::NonZero))
+        let (overlap, rule) = intersect(&regions);
+        (!overlap.elements().is_empty()).then_some((overlap, rule))
     }
 
     /// What this object paints as the clipping path of a clip group, shared by the renderer and

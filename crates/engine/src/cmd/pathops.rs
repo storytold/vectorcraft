@@ -927,6 +927,15 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
     clipped.filter(|c| !c.extras().raised_copy).try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
 }
 
+/// Is `n`, or a visible object in it, a compound shape too complex to combine, or a clip group whose
+/// clipping path clips by only some of its members ([`vectorcraft_render::effects::clips_partly`])?
+fn holds_uncombined(d: &Document, n: &Node) -> bool {
+    n.visible
+        && (n.clipping_path().is_some_and(|clip| vectorcraft_render::effects::clips_partly(clip))
+            || super::fonts::leaves_members_apart(d, n)
+            || n.children().into_iter().flatten().any(|c| holds_uncombined(d, c)))
+}
+
 /// The region that clipping path `first` shows the members of its clip group through, inside
 /// `outer`, the region of the clip groups around that one.
 fn clip_region(first: &Node, outer: Option<&Clip>, precision: f64) -> Result<Clip> {
@@ -1879,6 +1888,9 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         let mut prepared = Vec::new();
         for id in &roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+            if holds_uncombined(d, n) {
+                return Err(EngineError::Other(po::PathOpsError::TooComplex.to_string()));
+            }
             let mut leaves = Vec::new();
             clipped_pf_leaves(d, n, None, operand_precision, &mut leaves)?;
             use_boundary_rule(d, *id, shape_mode, &mut leaves);
@@ -3657,6 +3669,41 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
 mod unite_tests {
     use super::*;
     use craft_geom::Point;
+
+    #[test]
+    fn unite_leaves_art_too_complex_to_combine_unchanged() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let bars = |across| {
+            PathData::new(
+                (0..1100)
+                    .flat_map(|i| {
+                        let at = f64::from(i) * 0.5;
+                        let rect = if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) };
+                        craft_geom::shapes::rectangle(rect).subpaths
+                    })
+                    .collect(),
+            )
+        };
+        let mut path = |path| Arc::new(Node::path(doc.alloc_id(), path, Appearance::default_art()));
+        let members = vec![path(bars(true)), path(bars(false))];
+        let art = path(craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)));
+        let mut shape = Node::group(doc.alloc_id(), members.clone());
+        shape.extras_mut().compound_shape = true;
+        let mut clip = Node::group(doc.alloc_id(), members);
+        clip.extras_mut().clip_intersect = true;
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), art], clip: true });
+        let layer = doc.layers[0].id;
+        let ids = [group, shape].map(|n| doc.insert(Some(layer), 0, n).unwrap());
+        for id in ids {
+            s.execute("select.set", &json!({"ids": [id]})).unwrap();
+            let before = s.doc().unwrap().doc.clone();
+            let error = s.execute("object.pathfinder.unite", &json!({})).unwrap_err();
+            assert!(error.to_string().contains(po::PathOpsError::TooComplex.to_string().as_str()));
+            assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc));
+        }
+    }
 
     #[test]
     fn clipped_metadata_requires_overlap_with_a_nearby_result_band() {

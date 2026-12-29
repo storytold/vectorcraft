@@ -724,6 +724,53 @@ enum NotMapped {
     Full,
 }
 
+/// `path`, filled by `rule`, through `map` as [`map_path`] draws it, and the rule that fills the
+/// result. Of a path that is partly at or behind the eye, the part in front is drawn. Fails with
+/// [`NotMapped::Behind`] when no part is in front. A path that the path operations refuse to cut is cut
+/// as straight pieces ([`cut_straight`]), and an evaluation that requires whole effects fails
+/// ([`crate::try_whole_effects`]). One with too many of those pieces fails with [`NotMapped::Behind`]
+/// too, so it is left out alone.
+fn map_front(path: &PathData, rule: FillRule, map: &FaceMap, affine: Option<Affine>, room: usize) -> Result<(BezPath, FillRule), NotMapped> {
+    match map_path(path, map, affine, room) {
+        Err(NotMapped::Behind) => {
+            let part = path.bounds().and_then(|b| map.mapped_part(b)).ok_or(NotMapped::Behind)?;
+            let area = polygons_path([part.as_slice()]);
+            let op = craft_pathops::BoolOp::Intersect;
+            if let Ok(cut) = craft_pathops::try_boolean(path, rule, &area, FillRule::NonZero, op, craft_pathops::DEFAULT_PRECISION) {
+                return map_path(&cut, map, affine, room).map(|mapped| (mapped, FillRule::NonZero));
+            }
+            crate::note_incomplete_effect();
+            let cut = cut_straight(path, part).ok_or(NotMapped::Behind)?;
+            map_path(&cut, map, affine, room).map(|mapped| (mapped, rule)).map_err(|_| NotMapped::Behind)
+        }
+        done => done.map(|mapped| (mapped, rule)),
+    }
+}
+
+/// The part of `path` inside the convex polygon `window`, which the fill rule of `path` fills: each
+/// contour cut into straight pieces ([`straight_pieces`]) and clipped on its own. `None` when there are
+/// too many of those pieces.
+fn cut_straight(path: &PathData, mut window: Vec<Point>) -> Option<PathData> {
+    if lap::turn(&window) < 0.0 {
+        window.reverse();
+    }
+    let pieces = straight_pieces(&path.to_bezpath(), &mut 0)?;
+    let cut: Vec<Vec<Point>> = pieces.iter().map(|contour| map_art::clip_convex(contour, &window)).collect();
+    Some(polygons_path(cut.iter().map(Vec::as_slice)))
+}
+
+/// One path of `polygons`, each a closed contour. Those without corners are left out.
+fn polygons_path<'a>(polygons: impl IntoIterator<Item = &'a [Point]>) -> PathData {
+    let mut out = BezPath::new();
+    for polygon in polygons {
+        let Some((&first, rest)) = polygon.split_first() else { continue };
+        out.move_to(first);
+        rest.iter().for_each(|p| out.line_to(*p));
+        out.close_path();
+    }
+    PathData::from_bezpath(&out)
+}
+
 /// Curve `c` through `map`, cut into [`PERSPECTIVE_PIECES`] pieces. A piece that lies in front of
 /// the eye while a control point does not is split further ([`piece_to`]). `None` when part of a
 /// piece has no page point.
@@ -806,29 +853,7 @@ pub(super) fn face_art(
                 return None;
             }
             let room = MAX_ELEMENTS - before;
-            let mut rule = piece.rule;
-            let mapped = match map_path(&placed, map, affine, room) {
-                Err(NotMapped::Behind) => {
-                    // Part of it is at or behind the eye: the part in front is drawn.
-                    let Some(part) = placed.bounds().and_then(|b| map.mapped_part(b)) else { continue };
-                    let Some(&first) = part.first() else { continue };
-                    let mut front = BezPath::new();
-                    front.move_to(first);
-                    part.iter().skip(1).for_each(|p| front.line_to(*p));
-                    front.close_path();
-                    let cut = craft_pathops::boolean(
-                        &placed,
-                        piece.rule,
-                        &PathData::from_bezpath(&front),
-                        FillRule::NonZero,
-                        craft_pathops::BoolOp::Intersect,
-                    );
-                    rule = FillRule::NonZero;
-                    map_path(&cut, map, affine, room)
-                }
-                done => done,
-            };
-            let mapped = match mapped {
+            let (mapped, rule) = match map_front(&placed, piece.rule, map, affine, room) {
                 Ok(mapped) => mapped,
                 Err(NotMapped::Full) => return None,
                 Err(NotMapped::Behind) => continue,

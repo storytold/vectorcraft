@@ -1,4 +1,4 @@
-use craft_geom::shapes;
+use craft_geom::{BezPath, shapes};
 use serde_json::json;
 use vectorcraft_doc::Symbol;
 use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};

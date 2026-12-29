@@ -9483,7 +9483,8 @@ video rulers show.
 `object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound
 path, a text object or a plain group of paths, compound paths and text objects. A path, compound path or text
 object loses its paint. The clipping path stays on top. A group's members lose their paint, while the group keeps its own appearance. A group made a clipping mask this way clips to
-where all of its visible members overlap: two members that do not overlap clip everything away. Compound
+where all of its visible members overlap: two members that do not overlap clip everything away. When the members cross
+each other too often to combine, the mask clips by the members that it can combine, and an export says so in its `warnings`. Pathfinder refuses such art. Compound
 holes, even-odd fills, glyph outlines, that overlap and the union of the members of a group in a clip group
 made another way (an imported SVG clip path, for example) clip alike on screen, in raster export and in SVG
 and PDF. A text clipping path on a perspective plane follows its projected glyphs, including its geometry effects.
@@ -10970,7 +10971,8 @@ already walks Image Trace. Short agent entry points:
   are removed: a shape with a fill or a stroke without a brush, as above, stays editable, and one without either leaves
   an empty group. The editable shape keeps all its effects when its copies carry a raster effect, so copies past the effects budget do not refuse the command there. Otherwise it keeps its geometry and Pathfinder effects,
   Transform included, and the group that replaces it takes the others, such as Drop Shadow. A shape too complex to evaluate is refused
-  with "the compound shape is too complex to expand". When a visible geometry effect on the shape or one of its
+  with "the compound shape is too complex to expand". It draws its members as they are, and an export says so in its
+  `warnings`. When a visible geometry effect on the shape or one of its
   members can't be applied in full, for want of its live-effect plug-in or because it passes the effects budget, a
   brushed stroke that draws brush art is refused before any edit: turn that effect off or make fewer copies first. A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
