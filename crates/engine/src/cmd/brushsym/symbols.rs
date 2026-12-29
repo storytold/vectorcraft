@@ -1866,9 +1866,8 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                         };
                         let turn = about(Affine::rotate(if alt && avg.is_none() { -a } else { a }));
                         let sc = vectorcraft_doc::Scaling::default().for_edit();
-                        if let Some(placement) = placements.get(id) {
-                            n.start_corner_axes(*placement, Some((turn, sc.repeater_extent)));
-                        }
+                        let placement = placements.get(id).copied().unwrap_or(Affine::IDENTITY);
+                        n.start_corner_axes(placement, Some((turn, sc.repeater_extent)));
                         n.transform(turn, sc);
                     }
                     "stain" | "style" => {

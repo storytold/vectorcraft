@@ -584,7 +584,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     let sc = Scaling { patterns: !carried.is_empty() && transform_patterns(s, p, &carried)?, keep_corners: true, ..base };
     s.edit("Live Shape", |d, sel| {
         // Each object once, however often `ids` or `items` names it.
-        let placements = d.corner_placements(reshaped.iter().map(|(id, _)| *id));
+        let placements = d.corner_placements(reshaped.keys().copied());
         for (id, (old, new)) in &reshaped {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             if let Some(xf) = carry(old, new) {

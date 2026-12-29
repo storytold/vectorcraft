@@ -547,7 +547,7 @@ mod tests {
     #[test]
     fn an_unusable_projection_is_refused() {
         let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
-        let node = Node::path(NodeId(1), square, Appearance::default_art());
+        let node = Node::path(vectorcraft_doc::NodeId(1), square, Appearance::default_art());
         let with_last_row = |row| Homography([[1.0, 0.0, 5.0], [0.0, 1.0, 0.0], row]);
         for row in [[0.0, 0.0, 0.0], [0.0, 0.0, f64::NAN], [f64::INFINITY, 0.0, 1.0]] {
             let mut n = node.clone();
