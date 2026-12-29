@@ -207,6 +207,48 @@ fn the_export_dialogs_open_on_dwg_only_in_a_build_that_writes_it() {
     assert_eq!(try_set(&mut app, "format", json!("dwg")).is_ok(), refusal.is_none());
 }
 
+/// An export dialog asked for a format it can't use (unknown, only read, another dialog's, or not text) answers an error
+/// and doesn't open on another format. A format left out, or null in the options dialogs, takes the default.
+#[test]
+fn an_export_dialog_refuses_a_format_it_can_t_use() {
+    use vectorcraft_engine::cmd::fileio::writable_format;
+    let reason = |format: &str| writable_format(Some(format), None).expect_err(format);
+    let (mut app, _) = app(1);
+    let refused = |app: &mut VectorcraftApp, id: &str, format: serde_json::Value| {
+        let error = app.run(id, json!({"format": format})).expect_err(id).to_string();
+        assert_eq!(kind(app), None, "{id} {format} opened no dialog");
+        error
+    };
+    for id in ["file.exportAs", "ui.dxfOptionsDialog", "ui.epsOptionsDialog", "ui.hpglOptionsDialog"] {
+        for format in ["nosuch", "dwt", ".DWS", ""] {
+            assert_eq!(refused(&mut app, id, json!(format)), reason(format), "{id} {format}");
+        }
+        assert_eq!(refused(&mut app, id, json!(5)), "`format` must be a string", "{id}");
+    }
+    // Formats the build writes, which these dialogs have no choice for.
+    for (id, format, names) in [
+        ("file.exportAs", "vectorcraft", "file.saveAs"),
+        ("file.exportAs", "ai", "file.saveAs"),
+        ("ui.dxfOptionsDialog", "svg", "dxf or dwg"),
+        ("ui.epsOptionsDialog", "dxf", "eps"),
+        ("ui.hpglOptionsDialog", "eps", "hpgl"),
+    ] {
+        let error = refused(&mut app, id, json!(format));
+        assert!(error.contains(names), "{id} {format}: {error}");
+    }
+    for (id, format, opened) in [
+        ("file.exportAs", json!({}), "png"),
+        ("file.exportAs", json!({"format": ".SVG"}), "svg"),
+        ("ui.dxfOptionsDialog", json!({"format": null}), "dxf"),
+        ("ui.epsOptionsDialog", json!({"format": "eps"}), "eps"),
+        ("ui.hpglOptionsDialog", json!({"format": "plt"}), "hpgl"),
+    ] {
+        app.run(id, format.clone()).unwrap_or_else(|e| panic!("{id} {format}: {e}"));
+        assert_eq!(show(&fields(&app), "format"), opened, "{id} {format}");
+        cancel(&mut app);
+    }
+}
+
 /// DWG Options leave Binary DXF out, and exporting a DWG keeps the choice made for DXF.
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]
