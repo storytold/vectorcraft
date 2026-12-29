@@ -2589,14 +2589,16 @@ pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> 
 /// becomes other art, and type that is see-through or masked, or is in such a group, drawn over nothing first.
 fn draws_type_apart(n: &Node) -> bool {
     fn holds_type(n: &Node) -> bool {
-        match &n.kind {
-            NodeKind::Text(_) => true,
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| holds_type(c)),
-            _ => false,
-        }
+        n.visible
+            && match &n.kind {
+                NodeKind::Text(_) => true,
+                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| holds_type(c)),
+                _ => false,
+            }
     }
     let changed = matches!(n.kind, NodeKind::Text(_)) && (n.appearance.effects.iter().any(|e| e.visible) || n.extras().perspective.is_some());
-    changed || ((n.opacity < 1.0 || n.extras().mask.is_some()) && holds_type(n))
+    let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
+    changed || ((n.opacity < 1.0 || masked) && holds_type(n))
 }
 
 /// [`brush_has_knockout`], or a group in `n` has a white fill or stroke of its own that knocks out.
