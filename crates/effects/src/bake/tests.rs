@@ -9305,6 +9305,43 @@ fn a_repeat_with_one_instance_leaves_the_other_repeats_in_clipping_paths() {
     assert!(past(&blended, 55));
 }
 
+/// A Template Repeat in a clipping path that makes one placement counts only the Repeats in the source which
+/// that placement draws.
+#[test]
+fn a_template_repeat_with_one_placement_counts_the_repeats_in_its_drawn_source() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    for (drawn, objects) in [("Plain", 0), ("Repeated", 18)] {
+        let mut nested = RepeatSpec::grid(vec![Arc::new(square(720))], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut nested.kind else { panic!("expected a Grid") };
+        (*rows, *cols) = (3, 3);
+        let nested = Node { name: Some("Repeated".into()), ..Node::new(NodeId(721), NodeKind::Repeat(nested)) };
+        let plain = Node { name: Some("Plain".into()), ..square(722) };
+        let mut r = RepeatSpec::repeater(vec![Arc::new(plain), Arc::new(nested)], Arc::new(square(723)));
+        let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("expected a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        // The template covers the whole boundary, so one placement fills it.
+        let area = TemplateArea { name: drawn.into(), bounds: Rect::new(-5.0, -5.0, 15.0, 15.0) };
+        grid.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+        assert_eq!(r.instances(None), 1, "{drawn}");
+        let mut group = clipped_by_copies(0);
+        group.children_mut().unwrap()[0] = Arc::new(Node::new(NodeId(724), NodeKind::Repeat(r)));
+        let d = doc_with(group);
+        let past = |limit| {
+            let before = made::LIMIT.replace(limit);
+            let past = left_clips::repeats_pass_limit(&d, true, &|_| ());
+            made::LIMIT.set(before);
+            past
+        };
+        // Each of the nine instances counts the Repeat and its square.
+        assert!(!past(objects), "{drawn}");
+        assert_eq!(past(17), objects > 17, "{drawn}");
+    }
+}
+
 /// Each step of a blend counts the copies it draws of the nearer of the two keys beside it, without the
 /// opacity mask of a key: those in a placed file, once for each member that the file pairs with, in an
 /// ordinary clip group and in a blend in a clipping path, and the instances of Repeats. Of three steps, one

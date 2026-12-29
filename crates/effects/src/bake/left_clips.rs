@@ -1379,7 +1379,7 @@ impl Outline {
     }
 
     /// Counts the objects in the instances of the Repeats in `n` that have more than one. Those that effects
-    /// make are left out: baking counts them.
+    /// make are left out: baking counts them. A Repeat with one instance counts what that instance draws.
     fn repeated(&mut self, n: &Node) -> Objects {
         self.counted(n, true)
     }
@@ -1393,6 +1393,14 @@ impl Outline {
         } else {
             1
         };
+        let drawn = match &n.kind {
+            NodeKind::Repeat(r) if instances == 1 => r.selected_source_counts(None),
+            _ => None,
+        };
+        if let Some(drawn) = drawn {
+            let members = drawn.into_iter().fold(Objects::NONE, |sum, (source, _)| sum.plus(self.repeated(source)));
+            return Drawn { members, ..Drawn::NONE };
+        }
         let members = match (instances, &n.kind) {
             (0, _) => Objects::NONE,
             (1, NodeKind::Blend { children, spec }) => self.blend(children, spec, true),

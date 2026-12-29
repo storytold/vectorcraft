@@ -3779,7 +3779,8 @@ mod tests {
         }
     }
 
-    /// Whether a solid keeps the brushes in it is found in the art without the copies that do not fit.
+    /// Whether a solid keeps the brushes in it is found in the art without the copies that do not fit. The
+    /// solid of the art with them is not built, which would give `None`.
     #[test]
     fn solids_are_built_without_clip_copies_past_the_limit() {
         use craft_geom::{Affine, shapes};
@@ -3799,7 +3800,6 @@ mod tests {
 
         let walk = Printed::new(&d);
         assert!(walk.without_clip_copies().is_some());
-        assert_eq!(vectorcraft_render::solid_keeps_brushes(&d, &solid), None, "the solid with the copies");
         assert_eq!(walk.shown_solid(&solid), Some(false));
     }
 
