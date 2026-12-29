@@ -171,14 +171,16 @@ impl Libraries {
         self.read_again(id);
     }
 
-    /// Reads library `id` again when its file gives a linked file to a graphic that is not here, or that is
-    /// another one here: another window added it, or linked, renamed and edited it, and a change from here
-    /// would drop the link → the items open for editing that differ there ([`Self::replace`]). `None` when no
-    /// link is missed.
+    /// Reads library `id` again when a graphic with a linked file in its file is not here, or has another name
+    /// or other art here: another window added, linked, renamed or edited it, and a change from here would
+    /// drop the link or put the old art back → the items open for editing that differ there
+    /// ([`Self::replace`]). `None` when every linked graphic is the same here.
     fn missed_links(&mut self, id: &str) -> Option<Vec<EditedItem>> {
         let file = self.read_again(id)?;
-        let here = self.get(id)?.linked_files(None);
-        file.linked_files(None).iter().any(|name| !here.contains(name)).then(|| self.replace(id, file, None))
+        let here = &self.get(id)?.graphics;
+        let same = |g: &LibraryGraphic| here.iter().any(|x| x.id == g.id && x.name == g.name && x.data == g.data);
+        let missed = file.graphics.iter().any(|g| !g.linked_files.is_empty() && !same(g));
+        missed.then(|| self.replace(id, file, None))
     }
 
     /// Take the linked files `files` from the graphics of library `id`, here and not in its file.
@@ -189,7 +191,8 @@ impl Libraries {
     }
 
     /// Write the art `data` (base64) to the linked graphic's file `file`, unless it has it already.
-    /// The folder is the app's own: automation roots don't apply, as for the library files.
+    /// The folder is the app's own: automation roots don't apply, as for the library files. A file that was
+    /// written whole, though its folder could not be flushed, is written, as a library's is.
     pub(super) fn write_linked(&self, file: &str, data: &str) -> Result<()> {
         let Some(path) = self.linked_path(file) else { return Ok(()) };
         let bytes = art_bytes(data).ok_or_else(|| EngineError::Other("the graphic's data is damaged".into()))?;
@@ -200,7 +203,11 @@ impl Libraries {
             if let Some(dir) = std::path::Path::new(&path).parent() {
                 fileio::create_dir(&dir.to_string_lossy())?;
             }
-            fileio::write_file(&path, &bytes)
+            match fileio::write_file_leaving(&path, &bytes) {
+                Err(e) if e.left == fileio::Left::Written => log::warn!("{}", e.error),
+                written => written.map_err(|e| e.error)?,
+            }
+            Ok(())
         })
     }
 
@@ -293,8 +300,8 @@ impl Session {
 }
 
 /// Before a change of library `id`: an error when the change would drop the link of a graphic that another
-/// window added or changed ([`Libraries::missed_links`]). The library has been read again by then, so the next
-/// try starts from what that window saved.
+/// window added or changed, or put its old art or name back ([`Libraries::missed_links`]). The library has
+/// been read again by then, so the next try starts from what that window saved.
 pub(super) fn keep_links(s: &mut Session, id: &str) -> Result<()> {
     let Some(differ) = s.libraries.missed_links(id) else { return Ok(()) };
     let edited = if differ.iter().any(|item| open_to_edit(s, item)) {
@@ -454,7 +461,11 @@ fn linked_file(s: &mut Session, p: &Value, cmd: &str) -> Result<(String, String,
     let path = s.libraries.linked_path(&file).ok_or_else(|| bad(cmd, "the library folder is gone"))?;
     // Nothing is written for a caller that may not read the file it would place.
     crate::file_access::check_read(&path).map_err(|e| bad(cmd, e))?;
-    s.libraries.write_linked(&file, &data)?;
+    if let Err(e) = s.libraries.write_linked(&file, &data) {
+        // One cut short would stay with no library that names it.
+        let left = if is_new { s.libraries.remove_new(file, false) } else { vec![] };
+        return Err(with_reasons(e, &left));
+    }
     Ok((path, name, is_new.then_some(NewFile { at, file, data })))
 }
 

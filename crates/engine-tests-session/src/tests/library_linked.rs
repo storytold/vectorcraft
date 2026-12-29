@@ -275,7 +275,9 @@ fn an_older_copy_of_the_library_leaves_the_links_alone() {
     let mut stale = session(&dir);
     run(&mut fresh, "library.renameItem", json!({"library": "Client", "kind": "graphic", "item": "Logo", "name": "Mark"}));
     widen(&mut fresh, "Client", "Mark");
-    run(&mut stale, "library.createGroup", json!({"library": "Client", "name": "New"}));
+    let change = json!({"library": "Client", "name": "New"});
+    assert!(stale.execute("library.createGroup", &change).unwrap_err().to_string().contains("try again"));
+    run(&mut stale, "library.createGroup", change);
     assert!(std::fs::read_to_string(dir.join("Client.vclibrary")).unwrap().contains("linkedFiles"));
 
     // A window that never saw the link can't tell: its change is refused once, and starts from the file then.
@@ -566,4 +568,42 @@ fn linked_placing_is_refused_where_the_file_cannot_be_kept_or_read() {
     assert!(e.contains("folder"), "{e}");
     assert!(s.doc().unwrap().doc.layers[0].children().unwrap().is_empty());
     assert!(files(&dir).is_empty());
+}
+
+/// A second window with an older copy of the library changes something else: the art saved since stays.
+#[test]
+fn an_unrelated_change_in_another_session_keeps_the_new_art() {
+    let dir = TempDir::new("library-linked-old-art");
+    let (mut s, g) = placed(&dir);
+    let mut other = session(&dir);
+    let old = std::fs::read(&files(&dir)[0]).unwrap();
+    widen(&mut s, "Brand", &g);
+    let (saved, art) = (library_file(&dir, "Brand"), std::fs::read(&files(&dir)[0]).unwrap());
+    assert_ne!(art, old);
+
+    let group = json!({"library": "Brand", "name": "New"});
+    let e = other.execute("library.createGroup", &group).unwrap_err().to_string();
+    assert!(e.contains("try again"), "{e}");
+    assert_eq!(library_file(&dir, "Brand"), saved);
+    run(&mut other, "library.createGroup", group);
+    run(&mut other, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
+    assert_eq!(library_file(&dir, "Brand")["graphics"], saved["graphics"]);
+    assert_eq!(std::fs::read(&files(&dir)[0]).unwrap(), art);
+}
+
+/// A library file copied in the folder leaves the links to the graphics of the one it was copied from,
+/// also after a restart.
+#[test]
+fn a_copied_library_file_leaves_the_links_with_the_original() {
+    let dir = TempDir::new("library-linked-file-copy");
+    let (mut s, g) = placed(&dir);
+    std::fs::copy(dir.join("Brand.vclibrary"), dir.join("Brand copy.vclibrary")).unwrap();
+    let mut next = session(&dir);
+    widen(&mut next, "Brand", &g);
+    assert_eq!(status(&mut s), "modified");
+
+    let mut last = session(&dir);
+    let file = files(&dir).remove(0).to_string_lossy().to_string();
+    let at = last.linked_graphic(&file).unwrap().unwrap();
+    assert_eq!((at.library.as_str(), at.item), ("Brand", g));
 }

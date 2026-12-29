@@ -313,9 +313,10 @@ impl Libraries {
                     self.libs.push((stem_of(&path), lib));
                 }
             }
-            self.drop_shared_links();
         }
         self.changed();
+        // In name order, then by id: a library file copied in the folder comes after the one it was copied from.
+        self.drop_shared_links();
     }
 
     /// Count a change, and put the libraries back in name order.

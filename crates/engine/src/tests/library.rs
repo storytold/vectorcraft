@@ -225,6 +225,30 @@ fn a_library_whose_folder_cannot_be_flushed_is_made() {
     assert!(dir.join(format!("{id}.vclibrary")).is_file());
 }
 
+/// A new linked file that was written, though its folder could not be flushed, is placed. One that was not
+/// written whole does not stay.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_new_linked_file_is_placed_or_removed_after_a_failed_write() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    for left in [Left::Written, Left::Damaged, Left::Unchanged] {
+        let dir = vectorcraft_testkit::TempDir::new("library-linked-unflushed");
+        let mut s = session();
+        s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let id = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
+        let g = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id]}))["id"].clone();
+        WRITES_LEAVE.with(|w| w.borrow_mut().push_back(Some(left)));
+        let placed = s.execute("library.use", &json!({"kind": "graphic", "item": g, "place": "linked"}));
+        WRITES_LEAVE.with(|w| w.borrow_mut().clear());
+        let written = left == Left::Written;
+        assert_eq!(placed.is_ok(), written, "{left:?}: {placed:?}");
+        let files = std::fs::read_dir(dir.join("Linked Graphics")).unwrap().count();
+        let named = s.libraries.get("Brand").unwrap().graphics[0].linked_files.len();
+        assert_eq!((files, named), (usize::from(written), usize::from(written)), "{left:?}");
+    }
+}
+
 /// A library whose file could not be read again is not written: the change that makes it too large
 /// for the free memory is undone, and the export is refused. With the memory for it, a library longer
 /// than one chunk is saved, exported, imported and read again.
