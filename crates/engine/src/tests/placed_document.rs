@@ -522,9 +522,13 @@ fn an_export_reads_a_replaced_file_once_for_all_its_placed_pages() {
     let mut s = session();
     open(&mut s, &parent);
     pdf_source(&source, "pdf", &[BLUE, RED, BLUE], 3);
-    for export in ["first", "second"] {
+    for export in ["first", "second", "without a command"] {
         LINKED_TRIES.take();
-        s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+        if export == "without a command" {
+            crate::cmd::rasterfx::export_pdf_with_report(&s.doc().unwrap().doc, &Default::default()).unwrap();
+        } else {
+            s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+        }
         let mut tried = LINKED_TRIES.take();
         let all = tried.len();
         tried.sort_unstable();
