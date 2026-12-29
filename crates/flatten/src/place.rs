@@ -435,13 +435,15 @@ impl<'a> Places<'a> {
 
     /// The objects of `g` in clip groups and clipping layers that have a fill and don't hold every
     /// object, with the objects drawn over them or that fill, and the objects apart from those. `None`
-    /// when `top`, the topmost object, is not apart, or no object is in such a group or layer.
+    /// when `top`, the topmost object, is not apart, when no object is in such a group or layer, or when
+    /// the objects apart have no place in common because a group or layer changes only some of them.
     fn over_fills_and_apart(&self, g: &[usize], top: usize) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
         if self.fills.is_empty() {
             return Ok(None);
         }
         let chain = self.clips(top);
         let shared = g.iter().map(|&i| common(self.clips(i), chain)).min().unwrap_or(0);
+        let look = |i: usize| self.frames[self.objects[i].frame].look;
         let mut covered: Option<Rect> = None;
         let mut fills: HashSet<usize> = HashSet::new();
         let (mut over, mut apart) = (vec![], vec![]);
@@ -449,10 +451,17 @@ impl<'a> Places<'a> {
             vectorcraft_doc::cancel::check()?;
             let mine: Vec<usize> = self.clips(i)[shared..].iter().filter_map(|c| self.fills.get(c).copied()).collect();
             if mine.is_empty() && (over.is_empty() || !self.touches(i, covered, &fills)?) {
+                if look(i) != look(top) {
+                    return Ok(None);
+                }
                 apart.push(i);
                 continue;
             }
             covered = [covered, self.reaches[i]].into_iter().flatten().reduce(|a, b| a.union(b));
+            // The topmost object is drawn over these.
+            if covered.zip(self.reaches[top]).is_some_and(|(a, b)| a.intersect(b).area() > 0.0) {
+                return Ok(None);
+            }
             fills.extend(mine);
             over.push(i);
         }

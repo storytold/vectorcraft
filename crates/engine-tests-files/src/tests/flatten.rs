@@ -2592,8 +2592,8 @@ fn clip_group_of(d: &mut vectorcraft_doc::Document, clip: Rect, color: Option<&s
 
 /// See-through art on top, in a clip group whose clipping path reaches over a filled clip group beside
 /// it, does not cover that fill or the art in it when the art below both cannot give the flat art a
-/// place under the fill. That is the case when a clip group holds the art below, when a group with
-/// opacity does. Below two filled clip groups, with art above the first that is apart from both fills,
+/// place under the fill. That is the case when a clip group holds the art below, or when a group
+/// with opacity does. Below two filled clip groups, with art above the first that is apart from both fills,
 /// the art above goes under both. An isolated group gives the flat art a place under the fill
 /// and preserves the topmost art's Multiply blend with the art below.
 #[test]
@@ -2787,34 +2787,46 @@ fn flat_art_keeps_the_backdrop_of_multiply_art_in_an_isolated_group() {
     }
 }
 
-/// The stroke of a clip group's clipping path shows under see-through art above the group that is
-/// flattened with art below it. When the topmost art is away from the stroke, it flattens with the art
-/// below, under the clip group.
+/// The stroke of a clip group's clipping path, or its type frame when the path is type, shows under
+/// see-through art above the group that is flattened with art below it. When the topmost art is away
+/// from that paint, it flattens with the art below, under the clip group.
 #[test]
-fn flat_art_stays_over_the_stroke_of_a_clip_group_between_its_objects() {
-    use vectorcraft_doc::Appearance;
+fn flat_art_stays_over_the_paint_of_a_clipping_path_between_its_objects() {
+    use vectorcraft_doc::{Appearance, CharStyle, TextKind, TextObject};
 
     let _settings = settings_lock();
-    for over_stroke in [true, false] {
+    for (paint, over_paint) in [("stroke", true), ("stroke", false), ("type frame", true), ("type frame", false)] {
         for preserve_alpha in [false, true] {
-            let case = format!("over the stroke {over_stroke}, preserveAlpha {preserve_alpha}");
+            let case = format!("over the {paint} {over_paint}, preserveAlpha {preserve_alpha}");
             let mut ids = vec![];
             let mut s = session_with(|d| {
-                let green = solid_art(d, Rect::new(10.0, 70.0, 58.0, 90.0), "#00c000", 1.0);
+                let red = Paint::solid(Color::from_hex("#ff0000").unwrap());
+                let clip = Rect::new(60.0, 40.0, 120.0, 120.0);
+                // The green art reaches under the stroke or the frame.
+                let green = solid_art(d, Rect::new(10.0, 70.0, if paint == "stroke" { 58.0 } else { 90.0 }, 90.0), "#00c000", 1.0);
                 let blue = solid_art(d, Rect::new(75.0, 0.0, 200.0, 200.0), "#0000ff", 1.0);
-                let right = if over_stroke { 200.0 } else { 40.0 };
+                let right = if over_paint { 200.0 } else { 40.0 };
                 let violet = solid_art(d, Rect::new(0.0, 60.0, right, 100.0), "#8000ff", 0.5);
                 ids = vec![green.id, blue.id, violet.id];
-                let mut group = clip_group_of(d, Rect::new(60.0, 40.0, 120.0, 120.0), None, blue);
-                let red = Appearance::basic(Paint::None, Paint::solid(Color::from_hex("#ff0000").unwrap()), 20.0);
-                let path = &mut Arc::make_mut(&mut group).children_mut().unwrap()[0];
-                Arc::make_mut(path).appearance = red.into();
+                let mut group = clip_group_of(d, clip, None, blue);
+                let path = Arc::make_mut(&mut Arc::make_mut(&mut group).children_mut().unwrap()[0]);
+                if paint == "stroke" {
+                    path.appearance = Appearance::basic(Paint::None, red, 20.0).into();
+                } else {
+                    // One line of letters, above the green and the violet art.
+                    let mut text = TextObject::point(Point::ZERO, "HHHH", CharStyle::default());
+                    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(clip) };
+                    text.type_path_paint = Some(Box::new(Appearance::basic(red, Paint::None, 0.0)));
+                    *path = Node::new(path.id, NodeKind::Text(Box::new(text)));
+                    path.set_clipping_path(true);
+                }
                 vec![Arc::new(green), group, clip_group_of(d, Rect::new(0.0, 0.0, 200.0, 200.0), None, violet)]
             });
             // On the violet art over the paper, the green art, both halves of the stroke, and the blue
-            // art, and on the stroke and the blue art alone.
+            // art, and on the stroke and the blue art alone. The type frame is at the points from the
+            // clipping path on.
             let points = [(5.0, 80.0), (30.0, 80.0), (53.0, 80.0), (65.0, 80.0), (90.0, 80.0), (55.0, 110.0), (90.0, 115.0), (90.0, 105.0)];
-            let listed = if over_stroke { vec![ids[2]] } else { vec![ids[0], ids[2]] };
+            let listed = if over_paint { vec![ids[2]] } else { vec![ids[0], ids[2]] };
             assert_flattens(&mut s, &ids, &listed, preserve_alpha, &points, &case);
         }
     }

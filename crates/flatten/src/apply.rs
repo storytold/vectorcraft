@@ -857,7 +857,7 @@ fn plan_keeping(
     // An export puts no art back in layers.
     let opaque_apart = o.in_layers.then_some(see_through.as_slice());
     // Would parts of group `g` that stay at their own places lie under another group that they
-    // touch? Its place is that of its topmost object, between two objects of `g`.
+    // touch? The topmost object of that group is between two objects of `g`.
     let crossed = |g: &[usize]| {
         let touch = |i: usize, k: usize| reaches[i].zip(reaches[k]).is_some_and(|(a, b)| a.intersect(b).area() > 0.0);
         let between = |t: usize| g.first().is_some_and(|&first| first < t) && g.last().is_some_and(|&top| t < top);
@@ -917,7 +917,7 @@ fn plan_keeping(
         // A group without a place that keeps the look of all its objects replaces only those that have
         // one, over the others, which are flattened on their own.
         let fit = |g: &[usize]| places.as_ref().map_or(Ok(None), |places| places.fit(g, o.preserve_alpha, &layered));
-        let (g, under, place) = split_by_place(src, roots, g, &layered, opaque_apart, &crossed, &fit)?;
+        let (mut g, mut under, place) = split_by_place(src, roots, g, &layered, opaque_apart, &crossed, &fit)?;
         if !under.is_empty() {
             queue.push((under.clone(), keep_layer_alpha));
         }
@@ -9862,8 +9862,9 @@ mod tests {
     }
 
     /// Art that multiplies over selected art in a group with opacity, or in a clip group whose path has a
-    /// fill, is opaque and has the color that the two give, and the art in the group stays there. Art
-    /// that multiplies in the group itself flattens apart from art below the group.
+    /// fill, is opaque and has the color that the two give. The art in the group with opacity stays
+    /// there, and the art in the clip group flattens with the art above. Art that multiplies in the group
+    /// itself flattens apart from art below the group.
     #[test]
     fn placed_source_flattening_blends_over_art_in_a_group() {
         for (case, inside, colors) in [
@@ -9895,8 +9896,9 @@ mod tests {
             let planned = plan_placed_sources(&doc, &[below, above], &FlattenOptions::default(), false).unwrap();
             assert_eq!(planned.flat.len(), 1, "{case}, inside {inside}");
             let flat = &planned.flat[0];
-            assert_eq!(flat.roots, [above], "{case}, inside {inside}");
-            assert_eq!(planned.kept, [below], "{case}, inside {inside}");
+            let (together, kept) = if case == "see-through group" { (vec![above], vec![below]) } else { (vec![below, above], vec![]) };
+            assert_eq!(flat.roots, together, "{case}, inside {inside}");
+            assert_eq!(planned.kept, kept, "{case}, inside {inside}");
             let mut seen = vec![];
             for (_, fill) in &flat.regions {
                 let Paint::Solid { color, .. } = &fill.paint else { panic!("{case}: a solid fill") };
@@ -9940,6 +9942,43 @@ mod tests {
         let seen = RUN_BOUNDS_SEEN.with(std::cell::Cell::take);
         assert!(matches!(fit, Some(Fit::At(place)) if place == OBJECTS - 1), "all go in the place of the topmost object");
         assert!((1..=OBJECTS * 4).contains(&seen), "looked at bounds {seen} times");
+    }
+
+    /// Overlapping objects in groups with opacity split off one at a time, also with art in a filled clip
+    /// group below them all. Each split takes a look at bounds or two, not one for each object left.
+    #[test]
+    fn splitting_objects_off_one_at_a_time_takes_few_looks_at_bounds() {
+        const OBJECTS: usize = 128;
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.default_layer().unwrap();
+        let (left, right) = (Rect::new(0.0, 0.0, 30.0, 30.0), Rect::new(60.0, 0.0, 90.0, 30.0));
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut roots = vec![];
+        for i in 0..OBJECTS {
+            let bounds = if i == 0 { right } else { left };
+            let art = Node::path(doc.alloc_id(), shapes::rectangle(bounds), look());
+            roots.push(art.id);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+            if i == 0 {
+                let clip = Node::path(doc.alloc_id(), shapes::rectangle(bounds), look());
+                group.children_mut().unwrap().insert(0, Arc::new(clip));
+                group.set_clips(true);
+            } else {
+                group.opacity = 0.5;
+            }
+            doc.insert(Some(layer), i, group).unwrap();
+        }
+        let mut reaches = [Some(left); OBJECTS];
+        reaches[0] = Some(right);
+        let places = Places::new(&doc, &roots, &reaches, &[false; OBJECTS], &FlattenOptions::default()).unwrap();
+        let all: Vec<usize> = (0..OBJECTS).collect();
+        RUN_BOUNDS_SEEN.with(|s| s.set(0));
+        for top in (1..OBJECTS).rev() {
+            let Some(Fit::Apart(inside, below)) = places.fit(&all[..=top], false, &[]).unwrap() else { panic!("object {top} splits off") };
+            assert_eq!((inside, below), (vec![top], all[..top].to_vec()));
+        }
+        let seen = RUN_BOUNDS_SEEN.with(std::cell::Cell::take);
+        assert!((1..=OBJECTS * 2).contains(&seen), "looked at bounds {seen} times");
     }
 
     #[test]
