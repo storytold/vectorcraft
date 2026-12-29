@@ -1774,7 +1774,7 @@ fn neutral_rgb_images_stay_rgb_beside_device_cmyk_colors() {
 #[test]
 fn neutral_rgb_images_in_an_opacity_mask_stay_gray_with_a_cmyk_destination() {
     let set = json!({"standard": "pdfX4", "output": {"conversion": "destination", "destination": DEVICE_CMYK, "outputIntent": DEVICE_CMYK}});
-    // Whether each image is in CMYK inks, those of the page and those of the mask.
+    // Whether each image is in CMYK inks, those of the page and those of the mask, in a file that has a mask.
     let in_inks = |d: &Document| -> [Vec<bool>; 2] {
         let r = standard_pdf(d, set.clone());
         let t = String::from_utf8_lossy(&r.bytes).into_owned();
@@ -1810,10 +1810,11 @@ fn neutral_rgb_images_in_an_opacity_mask_stay_gray_with_a_cmyk_destination() {
             (g.gradient.kind, g.gradient.method) = (kind, method);
             let [page, mask] = in_inks(&masked(mode, art.clone()));
             assert!(page.is_empty() && !mask.is_empty() && !mask.contains(&true), "{mode:?}, {kind:?}: {page:?}, {mask:?}");
-            let mut d = doc(mode, &[]);
+            let mut d = masked(mode, art.clone());
             let l = d.layers[0].id;
-            d.insert(Some(l), 0, Node { id: vectorcraft_doc::NodeId(900), ..art }).unwrap();
-            assert!(in_inks(&d)[0].contains(&true), "{mode:?}, {kind:?}: on the page");
+            d.insert(Some(l), 1, Node { id: vectorcraft_doc::NodeId(900), ..art }).unwrap();
+            let [page, mask] = in_inks(&d);
+            assert!(page.contains(&true) && !mask.is_empty() && !mask.contains(&true), "{mode:?}, {kind:?}, on the page too: {page:?}, {mask:?}");
         }
     }
 }
