@@ -190,35 +190,59 @@ fn pixels_in_overprinting_brush_art_leave_the_inks_below_them() {
     }
 }
 
-/// An inline symbol in the type of a brush darkens what is below it, as a symbol instance in the brush does.
+/// Type in a brush leaves the inks below it, with its inline symbols, also when it is see-through or clipped, and when
+/// the type it was made from, which doesn't overprint, is still on the page. With a white that knocks out in it, its
+/// other characters do.
 #[test]
-fn an_inline_symbol_in_overprinting_brush_art_leaves_the_inks_below_it() {
-    let typed = |opacity: f32| {
-        let style = CharStyle { size: 60.0, ..Default::default() };
-        let mut text = TextObject::point(Point::new(0.0, 60.0), "", style.clone());
-        text.runs[0] = TextRun::inline(InlineArt::new("Dot"), style);
-        let mut art = Node::new(NodeId(905), NodeKind::Text(Box::new(text)));
-        art.opacity = opacity;
-        under_brush(|_| BrushKind::Scatter(Scatter { art: art.clone(), spacing: (100.0, 100.0), ..Default::default() }), Paint::None)
+fn type_in_overprinting_brush_art_leaves_the_inks_below_it() {
+    let style = |fill: Paint| CharStyle { font_family: "Source Sans 3".into(), size: 60.0, fill, ..Default::default() };
+    let yellow = || cmyk(0.0, 0.0, 1.0, 0.0);
+    let typed = |runs: Vec<TextRun>| {
+        let mut text = TextObject::point(Point::new(0.0, 60.0), "", style(yellow()));
+        text.runs = runs;
+        text.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds);
+        Node::new(NodeId(905), NodeKind::Text(Box::new(text)))
     };
-    // The see-through type is drawn over nothing first, so it darkens as one picture.
-    for opacity in [1.0, 0.5] {
-        let mut d = typed(opacity);
-        let dot = filled(906, Rect::new(0.0, 0.0, 60.0, 60.0), cmyk(0.0, 0.0, 1.0, 0.0));
+    let inline = || typed(vec![TextRun::inline(InlineArt::new("Dot"), style(yellow()))]);
+    let letter = |fill: Paint| TextRun::new("H", style(fill));
+    let mut see_through = inline();
+    see_through.opacity = 0.5;
+    let mut clip =
+        Node::path(NodeId(907), shapes::rectangle(Rect::new(-50.0, -50.0, 150.0, 150.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    clip.set_clipping_path(true);
+    let clipped = Node::new(NodeId(908), NodeKind::Group { children: vec![Arc::new(inline()), Arc::new(clip)], clip: true });
+    let arts = [
+        ("an inline symbol", inline()),
+        ("see-through", see_through),
+        ("clipped", clipped),
+        ("letters", typed(vec![letter(yellow()), letter(yellow())])),
+        ("a letter after a white one", typed(vec![letter(cmyk(0.0, 0.0, 0.0, 0.0)), letter(yellow())])),
+    ];
+    for (what, art) in arts {
+        let mut d = under_brush(|_| BrushKind::Scatter(Scatter { art: art.clone(), spacing: (100.0, 100.0), ..Default::default() }), Paint::None);
+        let dot = filled(906, Rect::new(0.0, 0.0, 60.0, 60.0), yellow());
         d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
-        // The least and most ink of a plate on the left and right half, away from the edge between them.
-        let range = |plate: &str| {
+        // The object the brush was made from, off the part of the page that is drawn.
+        let mut source = art.clone();
+        source.transform(Affine::translate((1000.0, 0.0)), false);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, source).unwrap();
+        let ink = |plate: &str| -> Vec<u8> {
             let proof = proof::ProofSetup { separations: Some(vec![plate.to_string()]), ..Default::default() };
             let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
             let shown = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
-            [0..48, 52..100].map(|columns| {
-                let ink = || columns.clone().flat_map(|x| (0..100).map(move |y| (x, y))).map(|(x, y)| 255 - shown.pixel(x, y)[0]);
-                (ink().min().unwrap(), ink().max().unwrap())
-            })
+            shown.pixels.as_chunks::<4>().0.iter().map(|p| 255 - p[0]).collect()
         };
-        assert_eq!(range("Yellow").map(|(_, most)| most > 120), [true; 2], "{opacity}: the symbol shows on both halves");
-        assert_eq!(range("Magenta")[0], (255, 255), "{opacity}: over the magenta");
-        assert_eq!(range("Red Ink")[1], (255, 255), "{opacity}: over the spot color");
+        let [yellow, magenta, red] = ["Yellow", "Magenta", "Red Ink"].map(ink);
+        // The pixels of each half that the yellow shows on, away from the edge between them, and the least of the ink
+        // below there.
+        let least = |below: &[u8], columns: std::ops::Range<usize>| {
+            let most = yellow.iter().copied().max().unwrap();
+            let on = (0..below.len()).filter(|i| columns.contains(&(i % 100)) && most > 100 && yellow[*i] == most);
+            on.map(|i| below[i]).min()
+        };
+        assert_eq!(least(&magenta, 0..48), Some(255), "{what}: over the magenta");
+        assert_eq!(least(&red, 52..100), Some(255), "{what}: over the spot color");
     }
 }
 

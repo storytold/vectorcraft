@@ -342,7 +342,10 @@ impl Renderer {
         let overprints = f.brush_plate.is_some() || proof::overprints(f.opts);
         let source_doc = f.unseparated.map(crate::SymbolBoxes::document).unwrap_or(f.doc);
         let white = self.proof_art.as_ref().and_then(|prepared| prepared.discard_white_for(source_doc));
-        let overprints_for_run = character_overprints(f, n.id, white, overprints);
+        // The type of a brush can have the id of the object it was made from, whose characters overprint or not on
+        // their own.
+        let id = if self.brush_overprints { crate::NodeId(0) } else { n.id };
+        let overprints_for_run = character_overprints(f, id, white, overprints);
         if t.anti_alias != TypeAntiAlias::Sharp
             && !(overprints && t.runs.iter().enumerate().map(&overprints_for_run).any(|(fill, stroke)| fill || stroke))
             && self.draw_type_edges(ctx, f, n, t, g, kept)

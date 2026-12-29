@@ -12421,10 +12421,9 @@ it by darkening (the stronger ink of each plate wins, so a colour overprinting i
 overprinting stroke with a brush, each fill and stroke of the brush's art overprints by itself, over the brush's own art
 too, and a paper white in it knocks out while `discardWhiteOverprint` is on. With it on, all the art of a stroke that is
 itself paper white knocks out. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
-one blends as a whole. Both previews darken any other symbol, image or mesh in that art, and inline graphics and color glyphs in its type, as one
-picture, and without such
-a white also any other isolated or knockout group and any object with an effect that makes pixels, such as Gaussian Blur
-or Rasterize. The faces
+one blends as a whole. Both previews darken any other symbol, image or mesh in that art as one picture, and without such
+a white also any other type with its inline graphics, isolated or knockout group, and object with a 3D effect or an effect
+that makes pixels, such as Gaussian Blur or Rasterize. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape

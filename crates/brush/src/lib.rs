@@ -2562,13 +2562,14 @@ fn darken_brush_paints(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
 /// that Discard White Overprint knocks out (`discards_white`) keeps its mode and covers what is below. An
 /// isolated or knockout group without such a white darkens as one picture, as in the separations to PDF:
 /// what its members darken is not the art below the group. So does an object whose effects make pixels or a solid
-/// of it (`remakes`), which are drawn over nothing, and type that is drawn apart ([`draws_type_apart`]). An object
-/// with a blend mode of its own blends as one picture in that mode.
+/// of it (`remakes`), which are drawn over nothing, and so does type, with its inline graphics and color glyphs:
+/// groups around it see the mode of an object, not the overprint of its characters. An object with a blend mode of
+/// its own blends as one picture in that mode.
 pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool, remakes: &dyn Fn(&[Effect]) -> bool) {
     if n.blend != BlendMode::Normal {
         return;
     }
-    let one_picture = n.isolate || n.knocks_out(false) || remakes(&n.appearance.effects) || draws_type_apart(n);
+    let one_picture = n.isolate || n.knocks_out(false) || remakes(&n.appearance.effects) || matches!(n.kind, NodeKind::Text(_));
     if one_picture && !art_knocks_out(n, discards_white) {
         n.blend = BlendMode::Darken;
         return;
@@ -2583,23 +2584,6 @@ pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> 
         }
         _ => darken_brush_paints(n, discards_white),
     }
-}
-
-/// Whether `n` draws type where its characters can't darken the art below: type with effects or in perspective, which
-/// becomes other art, and type that is see-through or masked, or is in such a group, drawn over nothing first.
-fn draws_type_apart(n: &Node) -> bool {
-    fn holds_type(n: &Node) -> bool {
-        n.visible
-            && n.opacity > 0.0
-            && match &n.kind {
-                NodeKind::Text(_) => true,
-                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| holds_type(c)),
-                _ => false,
-            }
-    }
-    let changed = matches!(n.kind, NodeKind::Text(_)) && (n.appearance.effects.iter().any(|e| e.visible) || n.extras().perspective.is_some());
-    let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
-    changed || ((n.opacity < 1.0 || masked) && holds_type(n))
 }
 
 /// [`brush_has_knockout`], or a group in `n` has a white fill or stroke of its own that knocks out.
