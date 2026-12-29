@@ -7,6 +7,7 @@ use vectorcraft_doc::pattern::uses_pattern;
 use super::analysis::{draws_image, reach};
 use super::apply::hidden_keys_draw;
 use super::presets::{FlattenerPreset, saved_preset};
+use super::spots::SpotPlates;
 use super::{
     BTreeSet, Color, ColorMode, Deserialize, Document, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Value, effects, json,
     str_param,
@@ -170,6 +171,15 @@ pub struct FlattenOptions {
     /// process). Not a preset option.
     #[serde(skip)]
     pub converted_spots: BTreeSet<String>,
+    /// In output that prints a plate for each spot ink of the document but [`Self::converted_spots`]
+    /// (separations), so that art in Registration prints on every one of them: the inks that the
+    /// job's settings give no plate. Not a preset option.
+    #[serde(skip)]
+    pub unprinted_plates: Option<BTreeSet<String>>,
+    /// The spot plates of such output, which the flattener finds in the document and the files placed
+    /// in it.
+    #[serde(skip)]
+    pub spot_plates: SpotPlates,
     /// The clip groups that hold the art of clipping layers for this flattening. What flattens with
     /// one stays in its layer, as with a clipping layer. Not a preset option.
     #[serde(skip)]
@@ -254,6 +264,8 @@ impl FlattenOptions {
             overprinting_colorize: HashMap::new(),
             converts_process: false,
             converted_spots: BTreeSet::new(),
+            unprinted_plates: None,
+            spot_plates: SpotPlates::default(),
             clip_layer_groups: vec![],
             target_clip_layers: vec![],
             in_layers: false,
@@ -471,6 +483,12 @@ impl FlattenOptions {
     /// output that converts every spot ink.
     pub(super) fn keeps_spots(&self) -> bool {
         (self.preserve_overprints || self.discards_overprints) && !self.converts_spots && !self.plate
+    }
+
+    /// Whether flattened art keeps Registration. Separations with Preserve Overprints keep it
+    /// even when every spot ink converts to process.
+    pub(super) fn keeps_registration(&self) -> bool {
+        self.keeps_spots() || (self.unprinted_plates.is_some() && self.converts_spots && !self.plate && self.preserve_overprints)
     }
 
     /// Whether a group that splits into `regions` atomic regions is rasterized whole.

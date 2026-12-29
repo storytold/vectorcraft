@@ -6,7 +6,7 @@
 //! PostScript separations flatten each plate instead ([`flatten_plate`]).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
@@ -78,6 +78,16 @@ impl JobFormat {
             Self::PostScript(level) => Some(level),
         }
     }
+}
+
+/// The inks that `set` gives no plates of their own, by the first options given for each: those that
+/// convert to process, a placed file's included, and those that don't print. The RIP makes the plates
+/// of In-RIP Separations, also of inks that don't print here.
+fn unprinted_plates(set: &PrintSettings) -> BTreeSet<String> {
+    let mut seen = HashSet::new();
+    let in_rip = set.output.mode == OutputMode::InRip;
+    let first = set.output.inks.iter().filter(|ink| seen.insert(ink.name.as_str()));
+    first.filter(|ink| ink.convert_to_process || (!ink.print && !in_rip)).map(|ink| ink.name.clone()).collect()
 }
 
 /// What [`prepare_noting`] reports about the art it prepares for printing.
@@ -155,6 +165,7 @@ pub(crate) fn prepare_noting(
     o.converts_spots = !composite && set.output.spots_to_process;
     o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, format.colors());
     o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set, format.colors());
+    o.unprinted_plates = (!composite).then(|| unprinted_plates(set));
     // Level 3 masks fully clear pixels out; Level 2 writes them white too.
     o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
     o.ink_images = true;

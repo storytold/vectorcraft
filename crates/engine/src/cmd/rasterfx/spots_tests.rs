@@ -10,7 +10,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, OpacityMask,
     PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
 };
-use vectorcraft_flatten::spots::{FlattenedSpots, Spots, coverage, uncolor};
+use vectorcraft_flatten::spots::{FlattenedSpots, SpotPlate, SpotPlates, Spots, coverage, uncolor};
 
 fn document() -> Document {
     let mut s = crate::Session::new();
@@ -37,6 +37,30 @@ fn coverage_at(d: &Document, art: Node) -> u8 {
     d.layers = vec![Arc::new(art)];
     let pixels = vectorcraft_render::Renderer::new().render_region(&d, Rect::new(0.0, 0.0, 40.0, 40.0), 1.0, true).pixels;
     coverage(&pixels)[20 * 40 + 20]
+}
+
+/// Registration in an image of flattened art prints on each spot plate of the job, on none when the
+/// output does not separate, and not on more plates than an image can hold.
+#[test]
+fn an_image_of_flattened_registration_has_the_spot_plates_of_the_job() {
+    let mut d = document();
+    let mut names = vec!["Ink".to_owned()];
+    let kind = |d: &Document, names: &[String]| {
+        let inks = names.iter().map(|name| SpotPlate { name: name.clone(), plate: name.clone(), color: Color::BLACK }).collect();
+        FlattenedSpots::for_plates(d, &square(Paint::registration()), &BTreeSet::new(), &SpotPlates { inks, conflict: false }).0
+    };
+    assert!(matches!(kind(&d, &[]), FlattenedSpots::None));
+    for k in 0..28 {
+        let FlattenedSpots::Kept(spots) = kind(&d, &names) else { panic!("{} plates", names.len()) };
+        assert_eq!(spots.inks().collect::<Vec<_>>(), names);
+        let (plate, art) = spots.plate(&d, &square(Paint::registration()), &names[k]);
+        assert!(coverage_at(&plate, art) > 250, "{}", names[k]);
+        let mut next = d.swatch("Ink").unwrap().clone();
+        next.name = format!("Ink {k}");
+        names.push(next.name.clone());
+        d.swatches.push(next);
+    }
+    assert!(matches!(kind(&d, &names), FlattenedSpots::Mixed));
 }
 
 #[test]
@@ -589,6 +613,28 @@ fn flattened_images_keep_their_spot_plates() {
     d.swatches.pop();
     let blank = separated_image(&mut d, plates(0));
     assert!(matches!(FlattenedSpots::of(&d, &blank, &all), FlattenedSpots::None), "a plate without ink");
+}
+
+#[test]
+fn the_process_art_of_a_separated_image_keeps_its_cmyk_profile() {
+    let mut d = document();
+    let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Image CMYK");
+    let source = plates(128).separated().unwrap();
+    let inks = BTreeSet::from(["Ink".to_owned()]);
+    for (amount, equivalent, tagged) in [(0, None, true), (102, Some([0.0, 0.0, 0.0, 0.5]), true), (102, None, false)] {
+        let mut plates = source.plates.clone();
+        plates.iter_mut().find(|p| p.name == "Unknown").unwrap().data[0] = amount;
+        let equivalents = equivalent.map(|inks| ("Unknown".to_owned(), inks)).into_iter().collect();
+        let image = Separated::new(1, 1, plates).unwrap().with_psd_equivalents(equivalents);
+        let blob = ImageBlob::psd_separated_tiff(&image, None, None, Some(&icc)).unwrap();
+        let art = separated_image(&mut d, blob);
+        let found = Spots::for_plates(&d, &art, Some(&inks)).unwrap();
+        let (process, art) = found.process(&d, &art);
+        let NodeKind::Image(im) = &art.kind else { panic!("an image") };
+        let blob = process.image_blob(im).unwrap();
+        assert_eq!(blob.cmyk_icc_profile().as_deref(), tagged.then_some(icc.as_slice()));
+        assert_eq!(blob.cmyk().unwrap().data, [51, 0, 0, if equivalent.is_some() { 51 } else { amount }]);
+    }
 }
 
 #[test]
