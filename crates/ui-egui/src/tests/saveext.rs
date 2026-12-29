@@ -273,6 +273,12 @@ fn save_as_asks_about_a_file_created_while_its_options_are_open() {
 #[test]
 fn a_pdf_is_viewed_once_the_replace_question_is_answered() {
     let (mut app, _, dir) = on_disk("meanwhile-view");
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    app.services.open_file = Some(Box::new(move |path| {
+        seen.borrow_mut().push(path.to_owned());
+        Ok(())
+    }));
     let path = in_dir(&dir, "card.pdf");
     vectorcraft_engine::cmd::fileio::expect_new(&path);
     std::fs::write(&path, b"another program's file").unwrap();
@@ -280,11 +286,12 @@ fn a_pdf_is_viewed_once_the_replace_question_is_answered() {
     io::save_pdf(&mut app, vectorcraft_engine::cmd::fileio::SaveMode::SaveAs, params).unwrap();
     crate::background::wait_all(&mut app);
     assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]));
-    assert_eq!(app.pending_url, None, "another program's file is not opened");
+    assert!(opened.borrow().is_empty() && app.pending_url.is_none(), "another program's file is not opened");
     answer_replace(&mut app, true);
     crate::background::wait_all(&mut app);
     assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
-    assert!(app.pending_url.as_deref().is_some_and(|url| url.ends_with("/card.pdf")), "{:?}", app.pending_url);
+    assert_eq!(*opened.borrow(), [std::path::absolute(&path).unwrap().to_string_lossy().into_owned()]);
+    assert!(app.pending_url.is_none(), "no browser URL");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

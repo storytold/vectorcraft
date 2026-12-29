@@ -3333,7 +3333,7 @@ pub(crate) fn view_written(app: &mut VectorcraftApp, r: &Value) {
                     && let Some(path) = r["path"].as_str()
                     && !is_web(app)
                 {
-                    app.open_url(&file_url(path));
+                    open_written_pdf(app, path);
                 }
             });
         }
@@ -3350,6 +3350,22 @@ pub(super) fn view_file(app: &mut VectorcraftApp, path: &str) {
     // The viewer is another app: an export automation asked for is written but not opened, also
     // when it goes on from a save panel automation opened.
     if !is_web(app) && !app.automation_asked() {
+        open_written_pdf(app, path);
+    }
+}
+
+/// A written PDF opens in the system's app for PDF files, not the browser (which is still used for
+/// Show in Browser). Use the browser as before if an embedding host has no file opener, or when
+/// the caller gave the output an extension other than PDF: do not invoke other file associations.
+fn open_written_pdf(app: &mut VectorcraftApp, path: &str) {
+    if Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        && let Some(open) = app.services.open_file.as_mut()
+    {
+        let result = std::path::absolute(path).map_err(|e| e.to_string()).and_then(|path| open(&path.to_string_lossy()));
+        if let Err(error) = result {
+            log::warn!("could not open {path:?}: {error}");
+        }
+    } else {
         app.open_url(&file_url(path));
     }
 }

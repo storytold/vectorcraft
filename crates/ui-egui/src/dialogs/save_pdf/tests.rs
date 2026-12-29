@@ -192,9 +192,21 @@ fn the_save_summary_button_writes_the_summary() {
     assert!(line_count(&String::from_utf8(d[0].1.clone()).unwrap()) > untouched);
 }
 
+/// Record the files handed to the system's viewer, without opening another app.
+fn record_pdf_viewer(app: &mut VectorcraftApp) -> Rc<RefCell<Vec<String>>> {
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    app.services.open_file = Some(Box::new(move |path| {
+        seen.borrow_mut().push(path.to_owned());
+        Ok(())
+    }));
+    opened
+}
+
 #[test]
 fn confirm_runs_export_pdf_with_the_dialog_options() {
     let (mut app, written) = app();
+    let opened = record_pdf_viewer(&mut app);
     app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.5"})).unwrap();
     set_field(&app, "artboards", json!("range"));
     set_field(&app, "range", json!("1,3"));
@@ -208,8 +220,8 @@ fn confirm_runs_export_pdf_with_the_dialog_options() {
     assert!(w[0].1.starts_with(b"%PDF-1.5"), "compatibility reaches the writer");
     assert_eq!(vectorcraft_pdf::import(&w[0].1).unwrap().artboards.len(), 2, "range 1,3");
     assert!(!String::from_utf8_lossy(&w[0].1).contains("/FlateDecode"), "uncompressed content");
-    let url = app.pending_url.take().expect("View PDF after Saving opens the file");
-    assert!(url.starts_with("file:///") && url.ends_with("/tmp/out.pdf"), "the written file as a URL: {url}");
+    assert_eq!(*opened.borrow(), [std::path::absolute(&w[0].0).unwrap().to_string_lossy().into_owned()]);
+    assert!(app.pending_url.is_none(), "the written PDF does not go to the browser");
     assert!(app.ui.status.starts_with("Saved /tmp/out.pdf"), "{}", app.ui.status);
 }
 
@@ -219,6 +231,7 @@ fn confirm_runs_export_pdf_with_the_dialog_options() {
 #[test]
 fn a_page_of_the_arts_bounds_has_no_artboards_section_and_takes_the_options() {
     let (mut app, written) = app();
+    let opened = record_pdf_viewer(&mut app);
     app.run("pdf.preset.save", json!({"name": "Mine", "compatibility": "1.5"})).unwrap();
     app.run("ui.savePdfDialog", json!({"path": "/tmp/artboards.pdf"})).unwrap();
     assert_eq!(fget(&app, "artboards"), "all");
@@ -236,8 +249,8 @@ fn a_page_of_the_arts_bounds_has_no_artboards_section_and_takes_the_options() {
     assert_eq!(pdf.artboards.len(), 1);
     let size = pdf.artboards[0].rect.size();
     assert!((50.0..52.0).contains(&size.width) && (40.0..42.0).contains(&size.height), "the rectangle's bounds with its stroke: {size:?}");
-    let url = app.pending_url.take().expect("View PDF after Saving opens the file");
-    assert!(url.ends_with("/tmp/art.pdf"), "{url}");
+    assert_eq!(*opened.borrow(), [std::path::absolute(&w[0].0).unwrap().to_string_lossy().into_owned()]);
+    assert!(app.pending_url.is_none(), "the written PDF does not go to the browser");
 }
 
 impl HeldJobs {
@@ -1409,11 +1422,12 @@ fn the_end_of_the_check_is_announced() {
 #[test]
 fn warnings_reach_the_status_and_errors_keep_the_dialog_open() {
     let (mut app, written) = app();
+    let opened = record_pdf_viewer(&mut app);
     app.run("ui.savePdfDialog", json!({"path": "/tmp/w.pdf"})).unwrap();
     set_field(&app, "security.printing", json!("low"));
     confirm(&mut app);
     assert!(app.ui.status.contains("1 note:") && app.ui.status.contains("permissions"), "{}", app.ui.status);
-    assert!(app.pending_url.is_none(), "not opened unless asked");
+    assert!(opened.borrow().is_empty() && app.pending_url.is_none(), "not opened unless asked");
     app.run("ui.savePdfDialog", json!({"path": "/tmp/bad.pdf"})).unwrap();
     set_field(&app, "artboards", json!("range"));
     set_field(&app, "range", json!("7"));
