@@ -2,3 +2,5 @@
 crates/cad/tests/data/*.dxf -text
 # `cargo xtask ui-commands --check` compares this file byte for byte with rustfmt's output (LF line endings).
 crates/mcp/src/ui_catalog.rs -text
+# Bash runs these on Windows runners, where Git writes CRLF line endings by default.
+.github/scripts/*.sh text eol=lf

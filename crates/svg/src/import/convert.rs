@@ -4,7 +4,7 @@ use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
 use vectorcraft_color::MidpointCurve;
 
-use super::budget::svg_name;
+use super::budget::{link_of, svg_name};
 use super::linear_rgb::for_copies;
 use crate::export::{one_place, smooth_offset_decimals};
 
@@ -309,9 +309,10 @@ pub(super) fn made_up(id: &str) -> bool {
     id.starts_with(MADE_UP_ID)
 }
 
-/// The URL an `<a>` element links to.
-pub(crate) fn href<'a>(a: XNode<'a, '_>) -> Option<&'a str> {
-    a.attribute("href").or_else(|| a.attribute(("http://www.w3.org/1999/xlink", "href"))).filter(|h| !h.is_empty())
+/// The URL element `n` links to: its `href`, else its `xlink:href`, in any order
+/// (<https://www.w3.org/TR/SVG2/linking.html#XLinkRefAttrs>). `None` when that is empty.
+pub(crate) fn href<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    link_of(n).filter(|h| !h.is_empty())
 }
 
 pub(super) fn aff(t: usvg::Transform) -> Affine {
