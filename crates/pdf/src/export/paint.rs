@@ -51,6 +51,9 @@ pub(super) struct MeshPlates {
     /// Whether the mesh is Registration tints and paper white ([`registration_tints`]): its white
     /// pieces print 0% of Registration, which is on every plate.
     registration: bool,
+    /// Whether the mesh is grays alone in an RGB document ([`Exporter::grays_in_rgb`]): its pieces stay gray, as
+    /// its shading does when it is opaque.
+    grays: bool,
 }
 
 /// The points of the patches of valid mesh `m` that show: those with a corner above 0% opacity.
@@ -851,8 +854,9 @@ impl Exporter<'_> {
         }
         let shown = shown_points(m);
         let registration = registration_tints(&shown).is_some();
-        let every = MeshPlates { process: [true; 4], spots: vec![], registration };
         let points = mesh_points(&shown);
+        let grays = !registration && !self.prints_spot(&points) && self.grays_in_rgb(&points);
+        let every = MeshPlates { process: [true; 4], spots: vec![], registration, grays };
         if registration || self.spot_stops(&points).or_else(|| self.overprinting_stops(&points)).is_none() {
             return Some(every);
         }
@@ -892,7 +896,7 @@ impl Exporter<'_> {
         if knocks_out || process != own {
             self.warn_gradient_knocks_out();
         }
-        let plates = MeshPlates { process, spots, registration };
+        let plates = MeshPlates { process, spots, registration, grays: false };
         // The inks that mixed pieces add can be more than a DeviceN space holds.
         let white = self.piece_color(&Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), &plates);
         Some(if white.is_some() { plates } else { every })
@@ -927,10 +931,15 @@ impl Exporter<'_> {
             // DeviceGray, DeviceRGB and Lab colors set every process plate themselves. A gray written as
             // black ink leaves the other plates as they are.
             let every = plates.process == [true; 4] && plates.spots.is_empty();
-            let keeps = match self.page_color(color) {
+            let shown = self.page_color(color);
+            let keeps = match shown {
                 Color::Cmyk { .. } => true,
                 Color::Gray { .. } => {
-                    !every || matches!(self.solid(color, None, 0.0), krilla::color::Color::Regular(krilla::color::RegularColor::Cmyk(_)))
+                    let ink = matches!(self.solid(color, None, 0.0), krilla::color::Color::Regular(krilla::color::RegularColor::Cmyk(_)));
+                    if ink && plates.grays && !self.grays_are_ink() {
+                        return Some(self::color(&shown));
+                    }
+                    !every || ink
                 }
                 Color::Rgb { .. } | Color::Lab { .. } => !every && vectorcraft_doc::overprint::is_white(paint),
             };
@@ -1087,13 +1096,7 @@ impl Exporter<'_> {
             return None;
         }
         let shades = matches!(g.kind, GradientKind::Linear | GradientKind::Radial | GradientKind::Conic);
-        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        let grays = !cmyk_doc
-            && g.stops.iter().zip(g.drawn_stops()).filter(|(_, draws)| *draws).all(|(s, _)| {
-                matches!(self.page_color(&s.color), Color::Gray { .. })
-                    || (matches!(s.color, Color::Rgb { .. } | Color::Lab { .. }) && vectorcraft_doc::overprint::is_white(&Paint::solid(s.color)))
-            });
-        if !shades || grays || g.method.is_hue() || !(g.method.is_classic() || g.fits_ink_tints()) {
+        if !shades || self.grays_in_rgb(g) || g.method.is_hue() || !(g.method.is_classic() || g.fits_ink_tints()) {
             self.warn_gradient_knocks_out();
             return None;
         }
@@ -1105,6 +1108,16 @@ impl Exporter<'_> {
             return None;
         }
         self.device_n_stops(g, false)
+    }
+
+    /// Is `g` grays alone, with RGB or Lab whites, in an RGB document, where black ink would show lighter than the
+    /// grays?
+    fn grays_in_rgb(&mut self, g: &vectorcraft_color::Gradient) -> bool {
+        self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk
+            && g.stops.iter().zip(g.drawn_stops()).filter(|(_, draws)| *draws).all(|(s, _)| {
+                matches!(self.page_color(&s.color), Color::Gray { .. })
+                    || (matches!(s.color, Color::Rgb { .. } | Color::Lab { .. }) && vectorcraft_doc::overprint::is_white(&Paint::solid(s.color)))
+            })
     }
 
     /// The stops of a gradient that mixes spot inks with process colors or with each other, or that

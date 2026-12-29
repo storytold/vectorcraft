@@ -750,6 +750,11 @@ fn the_gray_pieces_of_a_see_through_mesh_in_every_ink_set_every_plate() {
     d.color_mode = ColorMode::Rgb;
     let pdf = text(&export_with_report(&d, &options()).unwrap());
     assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
+    // A CMYK destination, where a gray that overprints is written as black ink elsewhere, doesn't change that.
+    let mut o = options();
+    o.settings.output = serde_json::from_value(serde_json::json!({"conversion": "destination", "destination": crate::DOCUMENT_CMYK})).unwrap();
+    let pdf = text(&export_with_report(&d, &o).unwrap());
+    assert!(device_n_inks(&pdf).is_empty() && !pdf.contains("0 0 0 0.6 ") && pdf.contains("/OP true"), "a CMYK destination: {pdf}");
 }
 
 /// A 0% gray shape in the brush art of an overprinting stroke knocks out with Discard White Overprint on, as in
