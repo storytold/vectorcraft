@@ -14807,10 +14807,10 @@ mod tests {
         let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
         let circle = PathData::single(SubPath::new(
             vec![
-                anc((r, 0.0), (r - kr, 0.0), (r, kr)),
-                anc((0.0, r), (0.0, r - kr), (-kr, r)),
-                anc((-r, 0.0), (-r + kr, 0.0), (-r, -kr)),
-                anc((0.0, -r), (0.0, -r + kr), (kr, -r)),
+                anc((r, 0.0), (r, -kr), (r, kr)),
+                anc((0.0, r), (kr, r), (-kr, r)),
+                anc((-r, 0.0), (-r, kr), (-r, -kr)),
+                anc((0.0, -r), (-kr, -r), (kr, -r)),
             ],
             true,
         ));
