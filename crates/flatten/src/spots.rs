@@ -14,7 +14,7 @@ use vectorcraft_doc::inks::{StopPlates, spot_color, swatch_ink, tree_blends_on_s
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::placed_document::{MAX_PLACED_READS, ReadDocument};
-use vectorcraft_doc::separated::{InkPlate, MAX_PLATES, Separated};
+use vectorcraft_doc::separated::{InkPlate, MAX_PLATES, MAX_SAMPLES, Separated};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
@@ -287,9 +287,12 @@ impl<'a> Drawn<'a> {
     }
 }
 
-/// How many spot plates that only Registration prints on ([`Spots::other_spots`]) one image holds beside
-/// the four process plates.
-const MAX_OTHERS: usize = MAX_PLATES - cms::PROCESS_PLATES.len();
+/// How many spot plates that only Registration prints on ([`Spots::other_spots`]) one image of `pixels`
+/// pixels holds beside the four process plates ([`Separated::fits`]): at least one.
+pub fn other_plates(pixels: u64) -> usize {
+    let plates = usize::try_from(MAX_SAMPLES / pixels.max(1)).unwrap_or(MAX_PLATES).min(MAX_PLATES);
+    plates.saturating_sub(cms::PROCESS_PLATES.len()).max(1)
+}
 
 /// The spot inks some art is painted with.
 #[derive(Default)]
@@ -404,9 +407,14 @@ impl Spots {
     }
 
     /// How many images the art's raster effects make at most: each ink's, the process colors', the
-    /// opacity mask's, and those of Registration and the swatches named like a process ink.
-    pub fn images(&self) -> u32 {
-        let fixed = if self.fixes_process() { self.other_spots.len().div_ceil(MAX_OTHERS).max(1) } else { 0 };
+    /// opacity mask's, and those of Registration and the swatches named like a process ink. `pixels`
+    /// gives the pixels of one image, which limit its plates.
+    pub fn images(&self, pixels: impl FnOnce() -> u64) -> u32 {
+        let fixed = match self.other_spots.len() {
+            _ if !self.fixes_process() => 0,
+            0 => 1,
+            others => others.div_ceil(other_plates(pixels())),
+        };
         u32::try_from(self.inks.len().saturating_add(fixed)).unwrap_or(u32::MAX).saturating_add(2)
     }
 
@@ -1227,8 +1235,8 @@ struct FixedPlates {
 
 impl FixedPlates {
     /// The images that print these amounts over the process colors `px` of the same art, which it
-    /// leaves only the rest of each process ink in: one, and another for each [`MAX_OTHERS`] spot plates
-    /// that the first has no room for. `None` when an image can't be made.
+    /// leaves only the rest of each process ink in: one, and more for the spot plates that the first has
+    /// no room for ([`other_plates`]). `None` when an image can't be made.
     fn over(self, px: &mut InkPixels) -> Option<Vec<ImageBlob>> {
         let (width, height) = px.size();
         let samples = px.alpha().len();
@@ -1247,7 +1255,7 @@ impl FixedPlates {
             let plates = process.chain(others).map(|(name, data)| InkPlate { name, cmyk: [0.0; 4], data }).collect();
             ImageBlob::separated_tiff(&Separated::new(width, height, plates)?, None, &[])
         };
-        let mut others = self.others.chunks(MAX_OTHERS);
+        let mut others = self.others.chunks(other_plates(samples as u64));
         let mut images = vec![image(process, others.next().unwrap_or_default())?];
         for others in others {
             vectorcraft_doc::cancel::check().ok()?;

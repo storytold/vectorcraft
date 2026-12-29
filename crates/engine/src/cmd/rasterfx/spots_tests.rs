@@ -13,7 +13,7 @@ use vectorcraft_doc::{
     PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
 };
 use vectorcraft_flatten::inks::InkPixels;
-use vectorcraft_flatten::spots::{FlattenedSpots, Process, SpotPlate, SpotPlates, Spots, coverage, group, uncolor};
+use vectorcraft_flatten::spots::{FlattenedSpots, Process, SpotPlate, SpotPlates, Spots, coverage, group, other_plates, uncolor};
 
 fn document() -> Document {
     let mut s = crate::Session::new();
@@ -349,7 +349,12 @@ fn registration_prints_on_more_spot_plates_than_one_image_holds() {
     let art = Node::group(NodeId(103), vec![Arc::new(square(Paint::registration())), Arc::new(square(ink()))]);
     let found = Spots::for_plates(&d, &art, Some(&separate)).expect("the art keeps its inks");
     assert_eq!(found.inks().collect::<Vec<_>>(), ["Ink"]);
-    assert_eq!(found.images(), 5, "the ink, the process colors, the mask and two images with the other plates");
+    assert_eq!(found.images(|| 4), 5, "the ink, the process colors, the mask and two images with the other plates");
+    // A large image holds fewer plates.
+    assert_eq!((other_plates(4), other_plates(3000 * 3000)), (60, 55));
+    assert!(Separated::fits(3000, 3000, 4 + 55) && !Separated::fits(3000, 3000, 4 + 56));
+    assert!(Separated::fits(8192, 8192, 4 + other_plates(8192 * 8192)), "the most pixels");
+    assert_eq!(found.images(|| 8192 * 8192), 19, "sixteen images with the other plates");
     let plates = found.plates(&d, &art, &mut |_| Some(vec![255; 4])).unwrap();
     let pixels = InkPixels::new(2, 2, vec![0; 16], vec![255; 4]);
     let place = |d: &mut Document, blob: ImageBlob| {

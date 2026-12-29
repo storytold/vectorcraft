@@ -919,7 +919,7 @@ fn image_scale(d: &Document, n: &Node) -> f64 {
 /// keep its spot inks ([`spots::Spots::images`]).
 pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) -> u32 {
     if !below && let Some(spots) = spots::Spots::of(d, &effect_art(d, n, below, members)) {
-        return spots.images();
+        return spots.images(|| raster_pixels(d, n, below, members));
     }
     let masked = d.color_mode == ColorMode::Cmyk
         && match (!below).then(|| rasterize_effect_size(d, n)).flatten() {
