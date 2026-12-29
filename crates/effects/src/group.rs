@@ -5366,6 +5366,9 @@ fn holds_undrawn(n: &Node) -> bool {
         .any(|(i, c)| if Some(i) == clip { crate::clip::clip_takes_geometry(c, true) } else { is_undrawn(c) })
 }
 
+/// The value of `DRAWN_PLACED`: the count of objects, and whether the fills and the strokes of images wait.
+type DrawnPlaced = (u64, (bool, bool));
+
 thread_local! {
     /// How many [`members_as_drawn`] calls are running, one inside another, and how many members
     /// they have visited since the outermost one started.
@@ -5386,7 +5389,7 @@ thread_local! {
     /// How many objects the art of images and symbol instances has that those calls made, and whether
     /// images whose fills, and images whose strokes, wait for the effects of a symbol instance stay as
     /// they are ([`instance_members_as_drawn`]).
-    static DRAWN_PLACED: std::cell::Cell<(u64, (bool, bool))> = const { std::cell::Cell::new((0, (false, false))) };
+    static DRAWN_PLACED: std::cell::Cell<DrawnPlaced> = const { std::cell::Cell::new((0, (false, false))) };
 
     /// Whether a [`PlacedTotal`] is held.
     static PLACED_TOTAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
