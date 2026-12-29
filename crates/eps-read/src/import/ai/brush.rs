@@ -73,7 +73,7 @@
 //! What isn't read keeps its default: an Art brush's settings that VectorCraft doesn't draw as the
 //! file does ([`art_options`]) apart from its colorization, a Pattern brush's options other than its
 //! scale and colorization, and a colorization whose code isn't read, which is left at None so the art keeps
-//! its own colors.
+//! its own colors. Notes count the brushes that lose settings ([`settings_unread`]).
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
@@ -211,6 +211,11 @@ pub(super) enum DraftKind {
         settings: Option<ArtSettings>,
         /// Whether the colorization was read. True for the older form.
         color_read: bool,
+        /// True when [`parse_tool_object`] reads the settings or finds [`OLD_ART_DEFAULTS`],
+        /// the remaining art slots are empty, and the other fields are plain.
+        /// [`settings_unread`] separately reports unread colorization, a `FoldAdjustment` of 0,
+        /// and guides that don't fit.
+        all_read: bool,
     },
     /// The five art sections the brush names, in its order ([`PatternTiles`]), its scale (%), its
     /// colorization, and whether those are all the settings it has ([`all_settings_read`]).
@@ -1170,6 +1175,11 @@ fn key_color(fields: &[&str], slots: usize) -> Option<Color> {
     }
 }
 
+/// The older form's 8 numbers for an Art brush with the settings of [`ArtBrush::default`], if they are
+/// in the order of the newer form's first 8: Tints, a width of 100%, a `Spacing` of 0, an `Adjustment`
+/// of 1, no flip and no Scale Proportionately. A brush with other numbers is noted.
+const OLD_ART_DEFAULTS: [f64; 8] = [1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+
 /// Builds an Art brush with its resolved colorization if [`art_options`] reads the other settings.
 fn art_definition(s: &ArtSettings, colorization: Colorization) -> Option<ArtBrush> {
     let mut uncolored = *s;
@@ -1279,6 +1289,18 @@ fn shades_compare(
     (all <= *left && spend(left, all)).then_some(all)
 }
 
+/// Do the parameters `fields` of an Art or Pattern brush of `slots` art sections have nothing unread
+/// between the sections and the numbers? The newer form's field after the sections isn't known; a
+/// plain one is `0 0`. Fields past that form's aren't known either.
+fn fields_plain(fields: &[&str], slots: usize) -> bool {
+    fields.len() < slots + 4 || (fields.len() == slots + 4 && fields.get(slots + 1).and_then(|f| numbers(f)).is_some_and(|f| f == [0.0, 0.0]))
+}
+
+/// Checks that only the first art slot is used and the other fields are plain.
+fn art_fields_read(fields: &[&str], slots: usize, tiles: &[Option<String>]) -> bool {
+    fields_plain(fields, slots) && tiles.iter().skip(1).all(Option::is_none)
+}
+
 /// The brush named `name` of kind `kind` from its parameters `params`.
 pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<BrushDraft, BrushError> {
     let kind = match kind {
@@ -1337,31 +1359,27 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                     // paths their drawn look. The count tells the form, not the first number.
                     // Any other count isn't a form this reads. Settings that aren't read keep the
                     // defaults but the colorization, and their paths their drawn look.
-                    let (brush, settings, color_read) = if let Ok(&[first, ref settings @ ..]) = <&[f64; 15]>::try_from(n.as_slice()) {
+                    let (brush, settings, color_read, all_read) = if let Ok(&[first, ref settings @ ..]) = <&[f64; 15]>::try_from(n.as_slice()) {
                         let color = brush_colorization(settings[0], key);
                         let colorization = color.unwrap_or(Colorization::None);
                         let (brush, settings) = match art_definition(settings, colorization).filter(|_| first == 1.0) {
                             Some(brush) => (brush, Some(*settings)),
                             None => (ArtBrush { colorization, ..ArtBrush::default() }, None),
                         };
-                        (brush, settings, color.is_some())
+                        (brush, settings, color.is_some(), settings.is_some())
                     } else if n.len() == 8 {
-                        (ArtBrush::default(), None, true)
+                        (ArtBrush::default(), None, true, n == OLD_ART_DEFAULTS)
                     } else {
                         return Err(BrushError::Values);
                     };
-                    DraftKind::Art { brush, art: art()?, settings, color_read }
+                    DraftKind::Art { brush, art: art()?, settings, color_read, all_read: all_read && art_fields_read(&fields, slots, &tiles) }
                 }
                 _ => {
                     let [_, p2, p3, ..] = n.as_slice() else { return Err(BrushError::Values) };
                     let tiles: [Option<String>; 5] = tiles.try_into().map_err(|_| BrushError::Values)?;
                     // Of the older form's 8 numbers only the scale is known.
                     let color = if n.len() == 15 { brush_colorization(*p2, key) } else { colorization(*p2).filter(|c| *c == Colorization::None) };
-                    // The newer form's field after the tiles isn't known; it is `0 0` in the files read
-                    // so far. Fields past that form's aren't known either.
-                    let extra_plain =
-                        fields.len() < slots + 4 || (fields.len() == slots + 4 && fields.get(slots + 1).is_some_and(|f| f.trim() == "0 0"));
-                    let all_read = color.is_some() && extra_plain && all_settings_read(&n);
+                    let all_read = color.is_some() && fields_plain(&fields, slots) && all_settings_read(&n);
                     DraftKind::Pattern { tiles, scale: p3 * 100.0, colorization: color.unwrap_or(Colorization::None), all_read }
                 }
             }
@@ -1592,15 +1610,18 @@ fn finished(d: BrushDraft, art: &HashMap<String, Node>) -> Option<Brush> {
 
 /// The notes for the brushes [`finish_brushes`] makes of `drafts` that lose settings of the file:
 /// Pattern brushes whose numbers hold more than is read ([`all_settings_read`]), Art brushes whose
+/// settings aren't read or whose guides leave no art between them, Art brushes whose
 /// `FoldAdjustment` of 0 comes in as 1, and Scatter and Art brushes whose colorization isn't read.
 /// `taken`: as [`finish_brushes`] takes it.
 pub(super) fn settings_unread(drafts: &[BrushDraft], taken: &[Cell<bool>], art: &HashMap<String, Node>) -> Vec<String> {
     let kept = kept_brushes(drafts, taken, art, MAX_BRUSH_ART_NODES);
-    let (mut patterns, mut folds, mut colors) = (0, 0, 0);
+    let (mut patterns, mut arts, mut folds, mut colors) = (0, 0, 0, 0);
     for (d, _) in drafts.iter().zip(kept).filter(|(_, kept)| *kept) {
         match &d.kind {
             DraftKind::Pattern { all_read, .. } => patterns += usize::from(!all_read),
-            DraftKind::Art { settings, color_read, .. } => {
+            DraftKind::Art { settings, color_read, all_read, art: name, .. } => {
+                let unfit = settings.as_ref().is_some_and(|s| guides_dropped(s, art.get(name)));
+                arts += usize::from(!all_read || unfit);
                 folds += usize::from(settings.as_ref().is_some_and(|s| s[13] == 0.0));
                 colors += usize::from(!color_read);
             }
@@ -1608,8 +1629,25 @@ pub(super) fn settings_unread(drafts: &[BrushDraft], taken: &[Cell<bool>], art: 
             _ => {}
         }
     }
-    let notes = [(patterns, settings_unread_note(patterns)), (folds, folds_unread_note(folds)), (colors, colors_unread_note(colors))];
+    let notes = [
+        (patterns, settings_unread_note(patterns)),
+        (arts, art_settings_unread_note(arts)),
+        (folds, folds_unread_note(folds)),
+        (colors, colors_unread_note(colors)),
+    ];
     notes.into_iter().filter(|(n, _)| *n > 0).map(|(_, note)| note).collect()
+}
+
+/// Does [`finished`] stretch the whole of `art` because the guides of settings `s` leave none of it
+/// between them ([`guides_fit`])?
+fn guides_dropped(s: &ArtSettings, art: Option<&Node>) -> bool {
+    s[10] != 0.0 && art.is_some_and(|a| !guides_fit(s, a.geometric_bounds().map_or(0.0, |b| b.width())))
+}
+
+/// The note for the Art brushes [`settings_unread`] counts for settings without a note of their own:
+/// all but a `FoldAdjustment` of 0 beside settings that are read, and a colorization of the newer form.
+pub(super) fn art_settings_unread_note(n: usize) -> String {
+    format!("Art brushes came in without the settings VectorCraft can't read yet ({n})")
 }
 
 /// The note for the Scatter and Art brushes [`settings_unread`] counts for their colorization.
@@ -1617,7 +1655,7 @@ pub(super) fn colors_unread_note(n: usize) -> String {
     format!("Scatter and Art brushes came in without their colorization, which VectorCraft can't read yet ({n})")
 }
 
-/// The note for the Art brushes [`settings_unread`] counts.
+/// The note for the Art brushes [`settings_unread`] counts for a `FoldAdjustment` of 0.
 pub(super) fn folds_unread_note(n: usize) -> String {
     format!("Art brushes came in without their setting for corners and folds, which VectorCraft can't read yet ({n})")
 }

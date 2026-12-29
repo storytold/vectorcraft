@@ -2018,16 +2018,19 @@ mod tests {
         assert_eq!(reader.brush_art.get("A").map(|n| n.id), first);
     }
 
+    /// An Art brush at the defaults with the art section `art`.
+    fn plain_art_brush(art: &str) -> brush::DraftKind {
+        let brush = vectorcraft_brush::ArtBrush::default();
+        brush::DraftKind::Art { brush, art: art.to_string(), settings: None, color_read: true, all_read: true }
+    }
+
     #[test]
     fn brushes_sharing_art_stop_at_the_budget_of_copied_nodes() {
         let mut reader = Reader::new(b"");
         reader.define_brush_art(b"(A)\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n");
         let nodes = reader.brush_art.get("A").map(brush::art_weight).unwrap_or_default();
         assert!(nodes > 0);
-        let draft = |i: usize| brush::BrushDraft {
-            name: format!("Brush {i}"),
-            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None, color_read: true },
-        };
+        let draft = |i: usize| brush::BrushDraft { name: format!("Brush {i}"), kind: plain_art_brush("A") };
         let drafts: Vec<_> = (0..5).map(draft).collect();
         let (kept, left_out) = brush::finish_brushes_within(drafts.clone(), &[], &reader.brush_art, None, 3 * nodes);
         assert_eq!((kept.len(), left_out), (3, 2));
@@ -2050,10 +2053,7 @@ mod tests {
         reader.define_brush_art(b"(B)\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n");
         let weight = |reader: &Reader<'_>, name: &str| reader.brush_art.get(name).map(brush::art_weight).unwrap_or_default();
         let budget = 2 * weight(&reader, "A");
-        let draft = |name: &str| brush::BrushDraft {
-            name: name.to_string(),
-            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: name.to_string(), settings: None, color_read: true },
-        };
+        let draft = |name: &str| brush::BrushDraft { name: name.to_string(), kind: plain_art_brush(name) };
         let drafts = vec![draft("A"), draft("B")];
         let taken = [false, true].map(std::cell::Cell::new);
         assert_eq!(brush::kept_brushes(&drafts, &taken, &reader.brush_art, budget), [true, true]);
@@ -2096,10 +2096,7 @@ mod tests {
         let drafts = [draft("Rail", [true; 5]), draft("Plain", [true, false, false, false, false])];
         assert_eq!(brush::kept_brushes(&drafts, &[], &reader.brush_art, 4 * nodes), [false, true]);
         // An Art brush after a Pattern brush takes its name and its share of the budget first.
-        let ribbon = |name: &str| brush::BrushDraft {
-            name: name.to_string(),
-            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None, color_read: true },
-        };
+        let ribbon = |name: &str| brush::BrushDraft { name: name.to_string(), kind: plain_art_brush("A") };
         assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Ribbon")], &[], &reader.brush_art, 5 * nodes), [false, true]);
         assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Rail")], &[], &reader.brush_art, 6 * nodes), [false, true]);
     }
