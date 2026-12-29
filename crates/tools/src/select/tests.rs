@@ -4419,6 +4419,30 @@ fn a_move_snaps_to_its_neighbors_only_when_copying() {
     }
 }
 
+/// A shape that changes with the move is no object to space the selection evenly with either: 21 pt after a square
+/// that stands 20 pt after another, the selection goes to 20 pt only when that square stays.
+#[test]
+fn a_move_is_not_spaced_evenly_with_a_neighbor_that_moves_too() {
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut d = Document::new(500.0, 500.0);
+    let [_, neighbor, id] = [(20.0, 300.0), (80.0, 300.0), (271.0, 311.0)].map(|(x, y)| {
+        let id = d.alloc_id();
+        let path = craft_geom::shapes::rectangle(Rect::new(x, y, x + 40.0, y + 40.0));
+        d.insert(Some(d.layers[0].id), 0, Node::path(id, path, Appearance::default_art())).unwrap();
+        id
+    });
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = ToolContext { spacing_guides: true, snap_moved_nearest: false, snap_moved_tangent: false, ..cx(&d, &s, &p) };
+    let (held, by, even) = (Point::new(285.0, 325.0), Vec2::new(-130.0, 0.0), Vec2::new(-131.0, 0.0));
+    assert_eq!(MoveSnap::new(&c).snap(&c, held, by, false).0, even, "the square stays");
+    let mut snap = MoveSnap::with_neighbors(&c, false, vec![neighbor]);
+    assert_eq!(snap.snap(&c, held, by, false), (by, vec![]), "the square moves too");
+    assert_eq!(snap.snap(&c, held, by, true).0, even, "a copy leaves the square");
+}
+
 /// A moved selection lines up with a guide object, and the point it is held by lands on its anchors
 /// and edges, until the guides are hidden, before the move or during it: with Smart Guides or Snap
 /// to Point, moved or copied, freely or along Shift's line.

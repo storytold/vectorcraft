@@ -16515,11 +16515,12 @@ handle is shared with one the edit leaves in place, it stays in place and the sm
 A listed handle that is retracted into its anchor stays there.
 An anchor whose handles are no longer in line becomes a corner. Listed anchors at other places stay. A bad `follow` is refused as a bad
 `with` is. `path.moveAnchors`
-takes `with: [{id, anchors: [[subpath, anchor], ...], select?}]`: anchors of other paths that move with the selection and are
+takes `with: [{id, anchors: [[subpath, anchor], ...], select?, outline?}]`: anchors of other paths that move with the selection and are
 selected with it afterwards, in the same undo step; a move by 0, 0 selects nothing, and neither does one that the pixel
 grid takes back (**Align to Pixel Grid**). With `select: false` an item's anchors move without joining the selection,
 unless its path has selected anchors already, and `object.transformAgain` of that move also moves the points that shapes
-selected whole then share with others. A bad `with` is refused in the same way. A path locked or hidden during a
+selected whole then share with others. With `outline: true` in the item too, which the Shared Points tool sends in
+Outline view, the repeat also moves points that a clipping mask hides in the other views. A bad `with` is refused in the same way. A path locked or hidden during a
 drag stays, and the drag goes on without it. `object.nudge` takes the same `with` while anchors, segments or whole
 objects are selected, and refuses it otherwise, and with `copy: true` or `typeAreas: true` unless anchors are selected; a path in it that has a selected curved segment keeps its segments selected,
 and that segment bends, or moves when both its ends are listed. Its `with` also takes `segments: [[subpath, segment], ...]`
@@ -17038,7 +17039,8 @@ whole stay selected whole. The default, `mode: "set"`, clears the selection firs
 It returns `{anchors: [{id, anchors}]}` or
 `{segments: [{id, segments}]}`, and is an error that keeps the selection when nothing is that near.
 A smooth point at the end of a bent curve or on a dragged handle turns its other handle, and the shapes that share that
-handle follow (`follow`), also when their points there are corners, so every curve that was shared stays shared. Points picked at one place count as a single anchor for
+handle follow (`follow`), also when their points there are corners, so every curve that was shared stays shared. With
+`mods.alt` a dragged handle moves alone (`independent: true`), and the other handle of the smooth point stays. Points picked at one place count as a single anchor for
 `showHandlesMultipleAnchors`. Drags run `path.moveAnchors`, `path.reshapeSegment` or `path.setHandle`, selection nudges run
 `object.nudge`, and double-clicks run `path.insertAnchor`, each with the other shapes' anchors, segments or handles in `with`.
 With `arrowKeysMoveHandles` on, an arrow key without Alt nudges shown, picked direction handles, and the handles of other

@@ -90,6 +90,10 @@ pub(crate) const GUIDE_STEP: &str = "guideStep";
 /// (an entry of its `with` has `select` false), so that Transform Again does too.
 pub(crate) const NEIGHBORS: &str = "neighbors";
 
+/// With [`NEIGHBORS`], the option that says those points were found in Outline view (`outline` in the entry), which
+/// shows points that clipping masks hide in the other views, so that Transform Again finds them in the same way.
+pub(crate) const NEIGHBORS_IN_OUTLINE: &str = "neighborsInOutline";
+
 /// What Object › Transform › Transform Again repeats ([`crate::DocState::last_transform`] and
 /// [`crate::DocState::last_perspective`]) on one side of an undo step. Steps with the same repeat
 /// share one snapshot.

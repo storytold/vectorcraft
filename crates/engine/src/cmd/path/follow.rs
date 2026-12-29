@@ -7,8 +7,9 @@ use crate::cmd::oncanvas::holding;
 use crate::cmd::{Result, Session, ok, switch_or};
 use craft_geom::{Affine, Anchor, AnchorKind, Point, Vec2};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use vectorcraft_doc::hit::drawn_transform;
+use vectorcraft_tools::shared::PointIndex;
 
 /// An edit of handles or of curves that the anchors at the same places follow.
 pub(in crate::cmd) struct Followed {
@@ -186,16 +187,80 @@ fn extended(a: &Anchor, out: bool) -> bool {
     end(a, out).distance(a.p) > COINCIDENCE
 }
 
-/// Where the handle `out` of `a`, an anchor before the edit, goes. An anchor with both its handles at one place takes
-/// the end of the handle on the same side.
-fn known(ends: &[End], a: &Anchor, out: bool) -> Option<End> {
-    if !extended(a, out) {
-        return None;
+/// Where the handles of the anchors of one place go.
+struct Handles<'a> {
+    /// The anchors before the edit.
+    anchors: Vec<&'a Anchor>,
+    /// The handles that have a length, by where they end: the number of the anchor, and whether it is the outgoing one.
+    index: PointIndex<(usize, bool)>,
+    /// The ends that the handles of each anchor take, incoming and outgoing.
+    ends: Vec<[Option<End>; 2]>,
+    /// The ends given so far: the coordinates they came from, the side, and whether they moved.
+    given: HashSet<([u64; 2], bool, bool)>,
+}
+
+impl<'a> Handles<'a> {
+    fn new(anchors: Vec<&'a Anchor>) -> Self {
+        let sides = |(i, a): (usize, &&'a Anchor)| [false, true].map(|out| extended(a, out).then(|| (end(a, out), (i, out))));
+        let index = PointIndex::new(anchors.iter().enumerate().flat_map(sides).flatten().collect());
+        let ends = vec![[None; 2]; anchors.len()];
+        Self { anchors, index, ends, given: HashSet::new() }
     }
-    let both = a.h_in.distance(a.h_out) <= COINCIDENCE;
-    let mut there = ends.iter().filter(|e| e.from.distance(end(a, out)) <= COINCIDENCE && (!both || e.out == out));
-    let first = there.clone().next();
-    there.find(|e| e.moved).or(first).copied()
+
+    /// Where the handle `out` of anchor `i` goes.
+    fn known(&self, i: usize, out: bool) -> Option<End> {
+        *self.ends.get(i)?.get(usize::from(out))?
+    }
+
+    /// Gives `new` to the handles that ended there and have no end yet, or one that did not move when `new` did. An
+    /// anchor with both its handles at one place takes it on the same side only. Returns the anchors that took it.
+    fn give(&mut self, new: End) -> Vec<usize> {
+        let mut took = vec![];
+        // The handles of many anchors can end at one point, and only the first end from there changes any.
+        if !self.given.insert(([new.from.x.to_bits(), new.from.y.to_bits()], new.out, new.moved)) {
+            return took;
+        }
+        for &(i, out) in self.index.all_within(new.from, COINCIDENCE) {
+            let both = self.anchors.get(i).is_some_and(|a| a.h_in.distance(a.h_out) <= COINCIDENCE);
+            let Some(known) = self.ends.get_mut(i).and_then(|ends| ends.get_mut(usize::from(out))) else { continue };
+            if (!both || new.out == out) && known.is_none_or(|e| new.moved && !e.moved) {
+                *known = Some(new);
+                took.push(i);
+            }
+        }
+        took
+    }
+
+    /// The end of the handle of the smooth anchor `i` that turns with its other one, whose end moved, when nothing
+    /// gives it one yet. `placed` is the anchor moved with the edit.
+    fn turned_end(&self, i: usize, mut placed: Anchor) -> Option<End> {
+        let a = self.anchors.get(i).filter(|a| a.kind == AnchorKind::Smooth)?;
+        [true, false].into_iter().find_map(|out| {
+            let to = self.known(i, out).filter(|e| e.moved)?.to;
+            if !extended(a, !out) || self.known(i, !out).is_some() {
+                return None;
+            }
+            placed.set_handle(out, to, false);
+            Some(End { from: end(a, !out), to: end(&placed, !out), out: !out, moved: true })
+        })
+    }
+
+    /// `now` with the ends that the handles of anchor `i` take, on the sides that `takes` allows. A handle that did
+    /// not move and is still shared keeps its coordinates.
+    fn with_ends(&self, i: usize, now: Anchor, takes: impl Fn(bool) -> bool) -> Anchor {
+        let mut a = now;
+        for out in [true, false].into_iter().filter(|out| takes(*out)) {
+            let Some(e) = self.known(i, out) else { continue };
+            let keep = if e.moved { 0.0 } else { COINCIDENCE };
+            if end(&now, out).distance(e.to) > keep {
+                if out { a.h_out = e.to } else { a.h_in = e.to }
+            }
+        }
+        if a != now && a.kind == AnchorKind::Smooth && !in_line(&a) {
+            a.kind = AnchorKind::Corner;
+        }
+        a
+    }
 }
 
 /// The anchors of one place after the edit that made the changes `edited`: those, then `followers`. Two handles that
@@ -205,7 +270,7 @@ fn known(ends: &[End], a: &Anchor, out: bool) -> Option<End> {
 /// handles are no longer in line becomes a corner.
 fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: bool) -> Vec<Anchor> {
     let Some(first) = edited.first() else { return followers.to_vec() };
-    let mut ends: Vec<End> = vec![];
+    let mut handles = Handles::new(edited.iter().map(|change| &change.before).chain(followers).collect());
     for placed in [true, false] {
         for (i, change) in edited.iter().enumerate() {
             let Change { before, after, .. } = change;
@@ -214,8 +279,8 @@ fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: 
                 let (from, to) = (end(before, out), end(after, out));
                 let moved = (to - from - by).hypot() > craft_geom::EPS;
                 // The other handles of the first anchor stay, and hold those that end with them.
-                if placed || i == 0 || moved && known(&ends, before, out).is_none() {
-                    ends.push(End { from, to, out, moved });
+                if placed || i == 0 || moved && handles.known(i, out).is_none() {
+                    handles.give(End { from, to, out, moved });
                 }
             }
         }
@@ -229,60 +294,34 @@ fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: 
         .map(|a| {
             let distance = |change: &Change| a.p.distance(change.before.p);
             let nearest = edited.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))).unwrap_or(first);
-            (a, placed(a, nearest))
+            placed(a, nearest)
         })
         .collect();
-    let turning = || {
-        edited
-            .iter()
-            .skip(1)
-            .filter(|_| between_edited)
-            .map(|change| (&change.before, placed(&change.before, first)))
-            .chain(followers.iter().copied())
-            .filter(|(a, _)| turns && a.kind == AnchorKind::Smooth)
-    };
-    // A turned handle can turn the next smooth anchor's.
-    while let Some(turned) = turning().find_map(|(a, now)| turned_end(a, &ends, now)) {
-        ends.push(turned);
+    // Where each anchor that can turn is after the edit, by its number.
+    let turning: Vec<Option<Anchor>> = edited
+        .iter()
+        .enumerate()
+        .map(|(i, change)| (i > 0 && between_edited).then(|| placed(&change.before, first)))
+        .chain(followers.iter().map(|now| Some(*now)))
+        .collect();
+    // The anchors to look at, the first listed one first. A turned handle can turn the next smooth anchor's: those that
+    // take its end are looked at again.
+    let mut ready: BTreeSet<usize> = (0..turning.len()).filter(|_| turns).collect();
+    while let Some(i) = ready.pop_first() {
+        if let Some(turned) = turning.get(i).copied().flatten().and_then(|now| handles.turned_end(i, now)) {
+            ready.extend(handles.give(turned));
+        }
     }
     let mut settled = vec![first.after];
     settled.extend(
         edited
             .iter()
+            .enumerate()
             .skip(1)
-            .map(|change| if between_edited { with_ends(&change.before, change.after, &ends, |out| !change.places(out)) } else { change.after }),
+            .map(|(i, change)| if between_edited { handles.with_ends(i, change.after, |out| !change.places(out)) } else { change.after }),
     );
-    settled.extend(followers.into_iter().map(|(a, now)| with_ends(a, now, &ends, |_| true)));
+    settled.extend(followers.into_iter().enumerate().map(|(i, now)| handles.with_ends(edited.len() + i, now, |_| true)));
     settled
-}
-
-/// The end of the handle of `a` that turns with its other one, whose end moved, when nothing gives it one yet.
-fn turned_end(a: &Anchor, ends: &[End], mut placed: Anchor) -> Option<End> {
-    [true, false].into_iter().find_map(|out| {
-        let to = known(ends, a, out).filter(|e| e.moved)?.to;
-        if !extended(a, !out) || known(ends, a, !out).is_some() {
-            return None;
-        }
-        placed.set_handle(out, to, false);
-        Some(End { from: end(a, !out), to: end(&placed, !out), out: !out, moved: true })
-    })
-}
-
-/// `now` with the ends that `ends` give the handles of `before`, the same anchor before the edit, on the sides that
-/// `takes` allows. A handle that did not move and is still shared keeps its coordinates.
-fn with_ends(before: &Anchor, now: Anchor, ends: &[End], takes: impl Fn(bool) -> bool) -> Anchor {
-    let mut a = now;
-    for out in [true, false].into_iter().filter(|out| takes(*out)) {
-        let Some(e) = known(ends, before, out) else { continue };
-        let keep = if e.moved { 0.0 } else { COINCIDENCE };
-        if end(&now, out).distance(e.to) > keep {
-            if out { a.h_out = e.to } else { a.h_in = e.to }
-        }
-    }
-    if a != now && a.kind == AnchorKind::Smooth && !in_line(&a) {
-        a.kind = AnchorKind::Corner;
-    }
-    a
 }
 
 /// Whether the handles of `a` point opposite ways along one line, or one has no length.
@@ -348,6 +387,35 @@ mod tests {
         assert_eq!(settled[1], c);
         assert!(near(settled[2].h_in, [0.0, 20.0]) && near(settled[2].h_out, LEFT));
         assert_eq!(settled[2].kind, AnchorKind::Corner);
+    }
+
+    /// Each of many smooth followers turns the next one's handle, listed from the last one to the first.
+    #[test]
+    fn a_turn_passes_through_a_long_chain_in_any_order() {
+        const LINKS: usize = 1000;
+        // Handle `i` ends on the x axis, on the other side of the anchor from the one before it.
+        let length = |i: usize| (10.0 + 0.01 * i as f64) * if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let on_x = |i: usize| [length(i), 0.0];
+        let a = anchor(O, O, on_x(0), AnchorKind::Corner);
+        let mut after = a;
+        after.h_out = Point::new(0.0, 10.0);
+        let followers: Vec<_> = (0..LINKS).rev().map(|i| anchor(O, on_x(i), on_x(i + 1), AnchorKind::Smooth)).collect();
+        let settled = settle(&[change(a, after, true)], &followers, true, true);
+        assert_eq!(settled.len(), LINKS + 1);
+        for (i, turned) in (0..LINKS).rev().zip(&settled[1..]) {
+            assert!(near(turned.h_in, [0.0, length(i)]) && near(turned.h_out, [0.0, length(i + 1)]), "{i}: {turned:?}");
+            assert_eq!(turned.kind, AnchorKind::Smooth);
+        }
+    }
+
+    /// Of several edited handles that ended at one point, one that did not move gives way to one that did, and the
+    /// first of those that moved sets the end for the others.
+    #[test]
+    fn the_first_moved_end_from_a_point_is_the_one_taken() {
+        let a = anchor(O, O, RIGHT, AnchorKind::Corner);
+        let [first, second] = [[0.0, 20.0], [0.0, 30.0]].map(|h_out| anchor(O, O, h_out, AnchorKind::Corner));
+        let settled = settle(&[change(a, a, true), change(a, first, true), change(a, second, true)], &[a], true, true);
+        assert_eq!(settled, [a, first, second, first]);
     }
 
     #[test]

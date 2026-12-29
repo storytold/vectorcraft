@@ -505,6 +505,8 @@ pub(crate) struct Joined {
     pub anchors: SharedAnchors,
     /// The paths among them that move without joining the selection: neighbors of a shape selected whole.
     pub apart: BTreeSet<NodeId>,
+    /// They were found in Outline view, which shows points that clipping masks hide in the other views.
+    pub outline: bool,
 }
 
 impl Joined {
@@ -512,9 +514,18 @@ impl Joined {
     pub(crate) fn items(&self) -> Vec<Value> {
         let mut items = items(&self.anchors);
         for (item, _) in items.iter_mut().zip(self.anchors.keys()).filter(|(_, id)| self.apart.contains(id)) {
-            item["select"] = json!(false);
+            stays_apart(item, self.outline);
         }
         items
+    }
+}
+
+/// Marks `item` of a `with` as a neighbor that moves without joining the selection, found in Outline view or not:
+/// Transform Again looks for neighbors in the same way.
+fn stays_apart(item: &mut Value, outline: bool) {
+    item["select"] = json!(false);
+    if outline {
+        item["outline"] = json!(true);
     }
 }
 
@@ -707,7 +718,7 @@ fn neighbors(cx: &ToolContext) -> SharedAnchors {
             path.anchors().filter(|(_, _, a)| places.within(a.p, COINCIDENCE).is_some() && shows(a.p)).map(|(si, ai, _)| (si, ai)).collect();
         let mut beside = vec![];
         for (refs, (from, to)) in straight_edges(path).filter(|(_, e)| edges.on(*e) && shown(*e)) {
-            beside.extend(refs.into_iter().zip([from, to]).filter(|(r, _)| set.insert(*r)).map(|(_, p)| (p, ())));
+            beside.extend(refs.into_iter().zip([from, to]).filter(|(r, p)| shows(*p) && set.insert(*r)).map(|(_, p)| (p, ())));
         }
         if !set.is_empty() && !is_source_in(doc, id) {
             found.insert(id, set);
@@ -744,7 +755,7 @@ pub fn moved_along(cx: &ToolContext) -> Vec<Value> {
     let mut anchors = neighbors(cx);
     leave_out(&mut anchors, &cx.selection.anchors);
     let apart = anchors.keys().filter(|id| cx.selection.partial(**id).is_none()).copied().collect();
-    Joined { anchors, apart }.items()
+    Joined { anchors, apart, outline: cx.outline }.items()
 }
 
 /// Takes the anchors `out` out of `anchors`.
@@ -831,7 +842,7 @@ pub(crate) fn nudged_along(cx: &ToolContext) -> Vec<Value> {
             item["segments"] = json!(segments);
         }
         if apart.contains(&id) {
-            item["select"] = json!(false);
+            stays_apart(&mut item, cx.outline);
         }
         item
     };
@@ -979,7 +990,7 @@ pub(crate) fn take_along(cx: &ToolContext) -> TakenAlong {
             selection.anchors.insert(*id, set.clone());
         }
     }
-    TakenAlong { joined: Joined { anchors, apart }, selection }
+    TakenAlong { joined: Joined { anchors, apart, outline: cx.outline }, selection }
 }
 
 #[cfg(test)]

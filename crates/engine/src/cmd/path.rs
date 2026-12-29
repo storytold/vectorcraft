@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchors",
             [],
             None,
-            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints), drawn?: bool (false; true: (dx, dy) is a move on the canvas: anchors in a blend key that the blend draws turned are moved so that each is drawn (dx, dy) from where it was, also with keys turned differently, and the key keeps its turn and its other points), with?: [{id, anchors: [[subpath, anchor], ...], select?: bool (true)}, ...] (anchors of other paths that move with the selection and join it in the same undo step, as the Shared Points tool sends; an item with select: false moves without joining it, and Transform Again of that move takes the anchors that shapes selected whole share with others along again; a locked or hidden path is refused), meshPoints?: [{id, index | points: [index…]}…] (points of gradient meshes or mesh, warp or top object envelopes, numbered as in object.mesh.movePoints: they move in the same undo step and the other points of those objects stay, as a Direct Selection drag of mesh points picked with anchors sends them; a point that is not there and a locked or hidden object are refused, and Transform Again does not repeat such a move)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
+            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints), drawn?: bool (false; true: (dx, dy) is a move on the canvas: anchors in a blend key that the blend draws turned are moved so that each is drawn (dx, dy) from where it was, also with keys turned differently, and the key keeps its turn and its other points), with?: [{id, anchors: [[subpath, anchor], ...], select?: bool (true), outline?: bool (false)}, ...] (anchors of other paths that move with the selection and join it in the same undo step, as the Shared Points tool sends; an item with select: false moves without joining it, and Transform Again of that move takes the anchors that shapes selected whole share with others along again: with outline: true, those that clipping masks hide outside Outline view too; a locked or hidden path is refused), meshPoints?: [{id, index | points: [index…]}…] (points of gradient meshes or mesh, warp or top object envelopes, numbered as in object.mesh.movePoints: they move in the same undo step and the other points of those objects stay, as a Direct Selection drag of mesh points picked with anchors sends them; a point that is not there and a locked or hidden object are refused, and Transform Again does not repeat such a move)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
             has_selection,
             move_anchors
         ),
@@ -510,6 +510,8 @@ fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, Join
             None if super::given(w, "segments").is_some() => BTreeSet::new(),
             _ => listed_anchors(w, path, ("with", i), cmd)?,
         };
+        // Only Transform Again reads `outline` (`repeat_neighbors`).
+        check_switches(w, &["outline"], cmd)?;
         Ok(Joining { anchors, segments, select: switch_or(w, "select", true, cmd)? })
     })
 }
@@ -517,14 +519,20 @@ fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, Join
 /// Repeat a move with neighbors when it moves listed anchors outside the whole-object move.
 pub(crate) fn repeat_neighbors(doc: &Document, selection: &Selection, p: &Value, options: &mut Value) {
     let with = || p.get("with").and_then(Value::as_array).into_iter().flatten();
-    if !with().any(|w| {
-        w["select"].as_bool() == Some(false)
-            && w["anchors"].as_array().is_some_and(|anchors| !anchors.is_empty())
-            && w["id"].as_u64().map(NodeId).is_some_and(|id| selection.partial(id).is_some() || !selection.contains_object(doc, id))
-    }) {
+    let mut neighbors = with()
+        .filter(|w| {
+            w["select"].as_bool() == Some(false)
+                && w["anchors"].as_array().is_some_and(|anchors| !anchors.is_empty())
+                && w["id"].as_u64().map(NodeId).is_some_and(|id| selection.partial(id).is_some() || !selection.contains_object(doc, id))
+        })
+        .peekable();
+    if neighbors.peek().is_none() {
         return;
     }
     options[crate::history::NEIGHBORS] = json!(true);
+    if neighbors.any(|w| w["outline"].as_bool() == Some(true)) {
+        options[crate::history::NEIGHBORS_IN_OUTLINE] = json!(true);
+    }
     let listed = with().filter_map(|w| w.get("id")?.as_u64()).map(NodeId);
     if let Some(drawn) = p.get("drawn") {
         options["drawn"] = drawn.clone();
@@ -709,8 +717,10 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         if drawn {
             options["drawn"] = json!(true);
         }
-        if switch_or(p, crate::history::NEIGHBORS, false, C)? {
-            options[crate::history::NEIGHBORS] = json!(true);
+        for key in [crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE] {
+            if switch_or(p, key, false, C)? {
+                options[key] = json!(true);
+            }
         }
         repeat_neighbors(&st.doc, &selection, p, &mut options);
         if by_guides != d {

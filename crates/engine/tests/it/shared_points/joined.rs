@@ -627,6 +627,64 @@ fn a_neighbor_hidden_by_a_mask_stays() {
     assert_eq!(stayed(&s, &map().0, &ids[1..2]), [vec![0, 1, 2, 3]]);
 }
 
+/// Of an edge that a clipping mask shows a part of, only the ends that the mask shows move.
+#[test]
+fn a_hidden_end_of_an_edge_shown_in_part_stays() {
+    for (top, moved) in [(180, vec![]), (140, vec![0])] {
+        let (mut s, ids) = tall_and_small();
+        let mask = shape(&mut s, json!([{"x": 190, "y": top}, {"x": 310, "y": top}, {"x": 310, "y": 220}, {"x": 190, "y": 220}]));
+        run(&mut s, "select.set", json!({"ids": [ids[1], mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        ready(&mut s);
+        drag(&mut s, (150.0, 150.0), (160.0, 155.0));
+        near(anchor(&s, ids[0], 1).p, (210.0, 105.0));
+        let still: Vec<usize> = (0..4).filter(|i| !moved.contains(i)).collect();
+        assert_eq!(stayed(&s, &tall_and_small().0, &ids[1..]), [still], "a mask from {top}");
+        for i in moved {
+            near(anchor(&s, ids[1], i).p, (210.0, 155.0));
+        }
+    }
+}
+
+/// Outline view shows the points that a clipping mask hides, so a move there takes them along, and Transform Again of
+/// it does too: after a move on a shape without neighbors in between, and when the journal is replayed.
+#[test]
+fn transform_again_of_a_move_in_outline_view_takes_masked_neighbors_along() {
+    let outline = ViewInfo { outline: true, ..view() };
+    for by_key in [false, true] {
+        let (mut s, ids) = map();
+        let far = shape(&mut s, json!([{"x": 500, "y": 400}, {"x": 600, "y": 400}, {"x": 600, "y": 500}, {"x": 500, "y": 500}]));
+        let mask = shape(&mut s, json!([{"x": 250, "y": 90}, {"x": 310, "y": 90}, {"x": 310, "y": 210}, {"x": 250, "y": 210}]));
+        run(&mut s, "select.set", json!({"ids": [ids[1], mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        ready(&mut s);
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        if by_key {
+            let with = s.tool_nudged_along(outline);
+            run(&mut s, "object.nudge", json!({"dx": 5, "dy": 0, "with": with}));
+        } else {
+            // Outline view has no fill to press: the left edge, which no other shape has, moves the shape too.
+            for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Drag, 103.0), (PointerKind::Drag, 105.0), (PointerKind::Up, 105.0)] {
+                s.pointer(&PointerEvent::new(kind, x, 150.0), outline).unwrap();
+            }
+        }
+        left_moved(&s, ids, (5.0, 0.0));
+        run(&mut s, "object.transformAgain", json!({}));
+        left_moved(&s, ids, (10.0, 0.0));
+        run(&mut s, "select.set", json!({"ids": [far]}));
+        run(&mut s, "object.transformAgain", json!({}));
+        near(anchor(&s, far, 0).p, (505.0, 400.0));
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        run(&mut s, "object.transformAgain", json!({}));
+        left_moved(&s, ids, (15.0, 0.0));
+        let mut replay = Session::new();
+        for (id, params) in &s.journal {
+            replay.replay(id, params).unwrap();
+        }
+        left_moved(&replay, ids, (15.0, 0.0));
+    }
+}
+
 /// A bend does not turn the handles of a shape whose point there a clipping mask hides.
 #[test]
 fn a_bend_leaves_a_neighbor_hidden_by_a_mask() {
