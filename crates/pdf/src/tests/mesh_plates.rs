@@ -133,6 +133,51 @@ fn overprint_black_leaves_out_mesh_pieces_that_mix_a_spot_ink() {
     }
 }
 
+/// How many warnings the job that prints `d` with `set` gives about ink that a mesh loses.
+fn ink_warnings(d: &Document, set: &PrintSettings) -> usize {
+    let (printed, warnings) = printed_document_noting(d, set);
+    let job = plan(d, &PrintOptions { settings: set.clone(), ..Default::default() }).unwrap();
+    let count = |warnings: &[String]| warnings.iter().filter(|w| w.starts_with("expanded gradient meshes that mix a spot color")).count();
+    assert!(!printed.layers.is_empty());
+    assert_eq!(count(&warnings), count(&job.warnings), "the plan has the warnings of the prepared art");
+    count(&warnings)
+}
+
+/// A 3D effect draws the mesh in shaded colors without the spot ink, and separations say so once.
+#[test]
+fn separations_warn_about_a_mesh_that_a_3d_effect_recolors() {
+    let extrude = Effect { id: "threeD.extrude".into(), params: json!({}), visible: true };
+    let to_process: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations", "spotsToProcess": true}})).unwrap();
+    let gold = linked("Gold", ORANGE);
+    for (what, left, effect, set, expected) in [
+        ("recolored", gold.clone(), extrude.clone(), separations(), 1),
+        ("cut into pieces that keep their inks", gold.clone(), offset(), separations(), 0),
+        ("in a converted ink", gold, extrude.clone(), to_process, 0),
+        ("in process colors", Paint::solid(ORANGE), extrude, separations(), 0),
+    ] {
+        let d = mesh_doc(&left, &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(effect));
+        assert_eq!(ink_warnings(&d, &set), expected, "a mesh {what}");
+    }
+}
+
+/// An instance's fill stains the pieces of a mesh in its symbol: part of the ink is lost under a
+/// translucent stain, and a solid one covers it all.
+#[test]
+fn separations_warn_about_a_cut_mesh_under_a_translucent_stain() {
+    let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations", "overprintBlack": true}})).unwrap();
+    for (opacity, expected) in [(0.5, 1), (1.0, 0)] {
+        let mut d = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(offset()));
+        let art = d.remove(NodeId(900)).unwrap();
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art, dynamic: false });
+        let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut stain = vectorcraft_doc::FillLayer::new(Paint::solid(BLACK));
+        stain.opacity = opacity;
+        instance.appearance.items.push(AppearanceItem::Fill(stain));
+        d.insert(d.default_layer(), 0, instance).unwrap();
+        assert_eq!(ink_warnings(&d, &set), expected, "a stain at {opacity}");
+    }
+}
+
 /// Only a separation keeps the inks of pieces, and only those that have a plate.
 #[test]
 fn mesh_pieces_keep_their_inks_only_in_separations_with_a_plate_for_them() {

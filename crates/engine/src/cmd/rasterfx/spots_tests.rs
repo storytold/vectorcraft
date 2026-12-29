@@ -597,9 +597,7 @@ fn an_image_without_the_requested_ink_is_whitened_without_replacing_the_cached_p
     let mut art = separated_image(&mut d, plates(128));
     let other = plates(64);
     let cached = other.separated().unwrap();
-    let inks = vec!["Absent".into()];
-    let (symbols, patterns) = (BTreeSet::new(), BTreeSet::new());
-    let found = Spots { inks, shared: BTreeMap::new(), symbols, patterns, needs_plates: false, overprints: None, image_plates: true };
+    let found = Spots { inks: vec!["Absent".into()], image_plates: true, ..Default::default() };
     let (_, process_art) = found.process(&d, &art);
     assert_eq!(process_art, art);
     assert!(Arc::ptr_eq(&cached, &other.separated().unwrap()));

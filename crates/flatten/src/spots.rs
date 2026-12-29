@@ -14,7 +14,7 @@ use vectorcraft_doc::inks::{StopPlates, spot_color, tree_blends_on_spot_ink, vis
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::placed_document::{MAX_PLACED_READS, ReadDocument};
-use vectorcraft_doc::separated::MAX_PLATES;
+use vectorcraft_doc::separated::{InkPlate, MAX_PLATES, Separated};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
@@ -70,7 +70,7 @@ impl FlattenedSpots {
         let look = &d.raster_effects;
         let kept = !found.raster_effects || (look.preserve_spot_colors && look.color_model == RasterColorModel::Document);
         let (symbols, patterns) = (found.symbols, found.patterns);
-        let spots = Spots { inks, shared, symbols, patterns, needs_plates: false, overprints: None, image_plates: true };
+        let spots = Spots { inks, shared, symbols, patterns, image_plates: true, ..Default::default() };
         if kept { FlattenedSpots::Kept(spots) } else { FlattenedSpots::Process(spots) }
     }
 }
@@ -173,6 +173,7 @@ impl<'a> Drawn<'a> {
 }
 
 /// The spot inks some art is painted with.
+#[derive(Default)]
 pub struct Spots {
     /// Their swatches' names: at least one, at most [`MAX_PLATES`].
     pub inks: Vec<String>,
@@ -190,6 +191,13 @@ pub struct Spots {
     pub overprints: Option<DiscardWhite>,
     /// Whether images print their own spot plates in these inks, or their composite colors.
     pub image_plates: bool,
+    /// The spot swatches in the art that are named like a process ink. Each prints its tint on the
+    /// plate of that ink.
+    pub process_plates: BTreeSet<String>,
+    /// Whether the art has Registration, which prints its tint on every plate.
+    pub registration: bool,
+    /// The job's spot plates that only Registration prints on: the art has none of these inks.
+    pub other_spots: Vec<String>,
 }
 
 impl Spots {
@@ -205,30 +213,44 @@ impl Spots {
     /// Art whose spot inks are all among them keeps them whatever its blending modes: the plates of
     /// spot inks are drawn with the modes that spot inks blend with ([`BlendMode::on_spot_ink`]), and
     /// the process colors with the art's. The images then also show the overprints of the art
-    /// ([`Self::overprints`]).
+    /// ([`Self::overprints`]). Registration and the spot swatches named like a process ink print on
+    /// their plates ([`Self::plates`]) when `separate` has them, also in art without another spot ink.
     pub fn for_plates(d: &Document, art: &Node, separate: Option<&BTreeSet<String>>) -> Option<Spots> {
         let look = &d.raster_effects;
         if !look.preserve_spot_colors || look.color_model != RasterColorModel::Document {
             return None;
         }
-        let mut found = Found { any_mode: separate.is_some_and(|s| !s.is_empty()), ..Default::default() };
+        let on_process_plates = separate.into_iter().flatten().filter(|name| spot_color(d, name).is_none()).cloned().collect();
+        let mut found = Found { any_mode: separate.is_some_and(|s| !s.is_empty()), on_process_plates, ..Default::default() };
         found.visit(d, art, true).then_some(())?;
+        let mut other_spots: Vec<String> = vec![];
+        if found.registration {
+            let unused = separate.into_iter().flatten().filter(|name| !found.inks.contains(*name) && spot_color(d, name).is_some());
+            other_spots.extend(unused.cloned());
+        }
         let separate = separate.filter(|s| found.inks.is_subset(s));
         if found.needs_plates && separate.is_none() {
             return None;
         }
         let overprints = separate.filter(|_| found.overprints).map(|s| DiscardWhite::printing(d, |name| s.contains(name)));
-        let Found { inks, symbols, patterns, needs_plates, .. } = found;
+        let Found { inks, symbols, patterns, needs_plates, process_plates, registration, .. } = found;
         let inks: Vec<String> = inks.into_iter().collect();
-        (1..=MAX_PLATES).contains(&inks.len()).then_some(Spots {
-            inks,
-            shared: BTreeMap::new(),
-            symbols,
-            patterns,
-            needs_plates,
-            overprints,
-            image_plates: false,
-        })
+        // One image holds the four process plates and those of the other spot inks.
+        let fits = inks.len() <= MAX_PLATES && other_spots.len() + cms::PROCESS_PLATES.len() <= MAX_PLATES;
+        let spots = Spots { inks, symbols, patterns, needs_plates, overprints, process_plates, registration, other_spots, ..Default::default() };
+        (fits && (!spots.inks.is_empty() || spots.fixes_process())).then_some(spots)
+    }
+
+    /// Whether the art prints amounts of its own on the process plates ([`Self::plates`]), so that its
+    /// process image has to hold ink amounts.
+    pub fn fixes_process(&self) -> bool {
+        self.registration || !self.process_plates.is_empty()
+    }
+
+    /// Whether `name` is Registration or a spot swatch named like a process ink, with amounts of its
+    /// own on the process plates.
+    fn on_process_plates(&self, name: &str) -> bool {
+        (self.registration && name == REGISTRATION) || self.process_plates.contains(name)
     }
 
     /// Whether the documents of [`Self::plate`] and [`Self::process`] are drawn as Overprint Preview
@@ -244,10 +266,10 @@ impl Spots {
         self.needs_plates || self.overprints()
     }
 
-    /// How many images the art's raster effects make at most: each ink's, the process colors' and
-    /// the opacity mask's.
+    /// How many images the art's raster effects make at most: each ink's, the process colors', the
+    /// opacity mask's, and that of Registration and the swatches named like a process ink.
     pub fn images(&self) -> u32 {
-        u32::try_from(self.inks.len()).unwrap_or(u32::MAX).saturating_add(2)
+        u32::try_from(self.inks.len()).unwrap_or(u32::MAX).saturating_add(2 + u32::from(self.fixes_process()))
     }
 
     pub fn inks(&self) -> impl Iterator<Item = &str> {
@@ -263,9 +285,40 @@ impl Spots {
         (out, art)
     }
 
-    /// `art` with `d`'s resources, in its process colors: white where it is in a spot ink.
+    /// `art` with `d`'s resources, in its process colors: white where it is in a spot ink. In a CMYK
+    /// document when the art prints amounts of its own on the process plates ([`Self::fixes_process`]).
     pub fn process(&self, d: &Document, art: &Node) -> (Document, Node) {
-        self.recolored(d, art, None)
+        let (mut out, art) = self.recolored(d, art, None);
+        if self.fixes_process() {
+            out.color_mode = ColorMode::Cmyk;
+        }
+        (out, art)
+    }
+
+    /// What `art` of `d` prints besides its process colors. `draw` gives the [`coverage`] of a plate
+    /// ([`Self::plate`]). `None` when it does, or when the job is canceled.
+    pub fn plates(&self, d: &Document, art: &Node, draw: &mut dyn FnMut((Document, Node)) -> Option<Vec<u8>>) -> Option<Plates> {
+        let mut amounts = |ink: &str| {
+            vectorcraft_doc::cancel::check().ok()?;
+            draw(self.plate(d, art, ink))
+        };
+        let mut spots = vec![];
+        for ink in self.inks() {
+            spots.push((ink.to_string(), amounts(ink)?));
+        }
+        if !self.fixes_process() {
+            return Some(Plates { spots, fixed: None });
+        }
+        let every_plate = if self.registration { amounts(REGISTRATION)? } else { vec![] };
+        let mut process: [Vec<u8>; 4] = Default::default();
+        for (plate, name) in process.iter_mut().zip(cms::PROCESS_PLATES) {
+            *plate = if self.process_plates.contains(name) { amounts(name)? } else { every_plate.clone() };
+        }
+        // Where such a swatch overprints the process ink of the same name, the plate has the larger
+        // amount.
+        let larger = cms::PROCESS_PLATES.map(|name| self.overprints() && self.process_plates.contains(name));
+        let others = self.other_spots.iter().map(|name| (name.clone(), every_plate.clone())).collect();
+        Some(Plates { spots, fixed: Some(FixedPlates { process, larger, others }) })
     }
 
     fn recolored(&self, d: &Document, art: &Node, ink: Option<&str>) -> (Document, Node) {
@@ -280,7 +333,7 @@ impl Spots {
                     !shown.iter().all(|p| discard_white.discards(p))
                         && match ink {
                             Some(ink) => place == Place::Image || !shown.iter().any(|p| solid_in_ink(p, ink)),
-                            None => shown.iter().all(|p| no_process_ink(d, p, discard_white)),
+                            None => shown.iter().all(|p| self.no_process_ink(d, p, discard_white)),
                         }
                 });
             }
@@ -318,7 +371,7 @@ impl Spots {
                     Color::Rgb { r, g, b }
                 }
                 None => {
-                    let Some(process) = self.process_for_spot(name, *plates) else { return };
+                    let Some(process) = self.process_for_spot(name, *tint, *plates) else { return };
                     process
                 }
             };
@@ -347,11 +400,39 @@ impl Spots {
         if prints && tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.0 }
     }
 
-    /// The process colors of a color linked to `name`, one of these spot inks: a gradient stop's
-    /// `plates`, which print with its tint, or none. `None` for another color, which stays as it is.
-    fn process_for_spot(&self, name: Option<&str>, plates: StopPlates) -> Option<Color> {
+    /// The process colors of a color linked to `name` at `tint`, one of these spot inks: a gradient
+    /// stop's `plates`, which print with its tint, or none. On a plate that the color has an amount of
+    /// its own on ([`Self::plates`]), what that amount leaves uncovered of them. `None` for another
+    /// color, which stays as it is.
+    fn process_for_spot(&self, name: Option<&str>, tint: f32, plates: StopPlates) -> Option<Color> {
         let name = self.ink_name(name)?;
-        self.inks.iter().any(|ink| ink == name).then(|| plates.map_or(Color::WHITE, |[c, m, y, k]| Color::cmyk(c, m, y, k)))
+        if !self.on_process_plates(name) && !self.inks.iter().any(|ink| ink == name) {
+            return None;
+        }
+        let Some(mut plates) = plates else { return Some(Color::WHITE) };
+        if self.on_process_plates(name) {
+            for (amount, plate) in plates.iter_mut().zip(cms::PROCESS_PLATES) {
+                *amount *= 1.0 - self.plate_amount(plate, Some(name), tint);
+            }
+        }
+        let [c, m, y, k] = plates;
+        Some(Color::cmyk(c, m, y, k))
+    }
+
+    /// Whether paint `p` puts down no process ink: a solid color or a gradient in spot inks of `d`, a
+    /// swatch named like a process ink, which prints on that plate apart, or paper white.
+    fn no_process_ink(&self, d: &Document, p: &Paint, discard_white: &DiscardWhite) -> bool {
+        match p {
+            Paint::Solid { swatch, .. } => {
+                swatch.as_deref().is_some_and(|name| spot_color(d, name).is_some() || self.process_plates.contains(name))
+                    || discard_white.paper_white(p)
+            }
+            Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform && !g.gradient.stops.is_empty() => g.gradient.stops.iter().all(|s| {
+                let solid = Paint::Solid { color: s.color, swatch: s.swatch.clone(), tint: s.tint };
+                s.plates.is_none_or(|p| p.iter().all(|v| *v <= 0.0)) && self.no_process_ink(d, &solid, discard_white)
+            }),
+            _ => false,
+        }
     }
 
     /// [`Self::recolor`] the pieces of `n` and its members that mix inks
@@ -370,7 +451,7 @@ impl Spots {
                 let no_ink = Color::cmyk(0.0, 0.0, 0.0, 0.0);
                 let colors = corners.each_ref().map(|(color, name, tint)| {
                     let name = name.as_deref();
-                    self.process_for_spot(name, None).map_or((*color, name, *tint), |_| (no_ink, None, 1.0))
+                    self.process_for_spot(name, *tint, None).map_or((*color, name, *tint), |_| (no_ink, None, 1.0))
                 });
                 Paint::solid(GradientMesh::mix_colors(colors, weights.map(f64::from)).0)
             };
@@ -420,7 +501,13 @@ impl Spots {
 struct Found<'a> {
     /// The inks that print in process inks, for art that flattening draws. `None` for raster effects.
     converted: Option<&'a BTreeSet<String>>,
+    /// Registration and the spot swatches named like a process ink, where the job prints them on their
+    /// plates.
+    on_process_plates: BTreeSet<String>,
     inks: BTreeSet<String>,
+    /// Those of `on_process_plates` in the art ([`Spots::process_plates`], [`Spots::registration`]).
+    process_plates: BTreeSet<String>,
+    registration: bool,
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
     /// Whether raster effects draw in the art.
@@ -434,6 +521,20 @@ struct Found<'a> {
 }
 
 impl Found<'_> {
+    /// Note swatch `name` of `d`, which colors some of the art, when it is a spot ink or prints on the
+    /// process plates.
+    fn ink(&mut self, d: &Document, name: &str) {
+        if spot_color(d, name).is_some() {
+            self.inks.insert(name.to_owned());
+        } else if self.on_process_plates.contains(name) {
+            if name == REGISTRATION {
+                self.registration = true;
+            } else {
+                self.process_plates.insert(name.to_owned());
+            }
+        }
+    }
+
     /// Can art that blends with `mode` be made ink by ink?
     fn takes(&mut self, mode: BlendMode) -> bool {
         let every_job = blends_inks(mode);
@@ -453,8 +554,8 @@ impl Found<'_> {
         if top {
             // Every color of the art, members included.
             visit_node_colors(&mut n.clone(), &mut |_, swatch, _, _| {
-                if let Some(name) = swatch.as_ref().filter(|s| spot_color(d, s).is_some()) {
-                    self.inks.insert(name.clone());
+                if let Some(name) = swatch.as_deref() {
+                    self.ink(d, name);
                 }
             });
             self.overprints |= n.has_overprint();
@@ -499,11 +600,9 @@ impl Found<'_> {
         let (blend, brushed) = match item {
             AppearanceItem::Fill(l) => {
                 if let Some((corners, _)) = l.mesh_inks.as_ref().and_then(|inks| inks.of(&l.paint)) {
-                    self.inks.extend(
-                        corners
-                            .iter()
-                            .filter_map(|(_, swatch, tint)| swatch.as_ref().filter(|name| *tint > 0.0 && spot_color(d, name).is_some()).cloned()),
-                    );
+                    for name in corners.iter().filter_map(|(_, swatch, tint)| swatch.as_deref().filter(|_| *tint > 0.0)) {
+                        self.ink(d, name);
+                    }
                 }
                 (l.blend, false)
             }
@@ -528,7 +627,8 @@ impl Found<'_> {
     /// the stop inks. Freeform gradients ignore the interpolation method.
     fn mixes_hues(&self, d: &Document, g: &Gradient) -> bool {
         let kept = |name: &str| spot_color(d, name).is_some() && self.converted.is_none_or(|converted| !converted.contains(name));
-        let linked = |s: &GradientStop| s.swatch.as_deref().is_some_and(|name| name == REGISTRATION || kept(name));
+        let linked =
+            |s: &GradientStop| s.swatch.as_deref().is_some_and(|name| name == REGISTRATION || kept(name) || self.on_process_plates.contains(name));
         g.method.is_hue()
             && g.kind != GradientKind::Freeform
             && g.stops.windows(2).any(|w| w.iter().any(linked) && stops_need_color_mix(g.method, &w[0], &w[1]))
@@ -606,19 +706,6 @@ fn keeps_inks(e: &Effect, takes: &mut dyn FnMut(BlendMode) -> bool) -> bool {
 /// Whether paint `p` is a solid tint of spot ink `ink` above 0%, which covers all it paints.
 fn solid_in_ink(p: &Paint, ink: &str) -> bool {
     matches!(p, Paint::Solid { swatch: Some(name), tint, .. } if (name == ink || name == REGISTRATION) && *tint > 0.0)
-}
-
-/// Whether paint `p` puts down no process ink: a solid color or a gradient in spot inks of `d`, or
-/// paper white.
-fn no_process_ink(d: &Document, p: &Paint, discard_white: &DiscardWhite) -> bool {
-    match p {
-        Paint::Solid { swatch, .. } => swatch.as_deref().is_some_and(|name| spot_color(d, name).is_some()) || discard_white.paper_white(p),
-        Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform && !g.gradient.stops.is_empty() => g.gradient.stops.iter().all(|s| {
-            let solid = Paint::Solid { color: s.color, swatch: s.swatch.clone(), tint: s.tint };
-            s.plates.is_none_or(|p| p.iter().all(|v| *v <= 0.0)) && no_process_ink(d, &solid, discard_white)
-        }),
-        _ => false,
-    }
 }
 
 /// Where [`keep_overprints`] finds a paint.
@@ -787,8 +874,51 @@ impl Process {
     }
 }
 
+/// What some art prints besides its process colors ([`Spots::plates`]).
+pub struct Plates {
+    /// Each spot ink with its [`coverage`].
+    spots: Vec<(String, Vec<u8>)>,
+    fixed: Option<FixedPlates>,
+}
+
+/// The amounts of Registration and of the spot swatches named like a process ink. An empty plate has
+/// none.
+struct FixedPlates {
+    /// The [`coverage`] of the cyan, magenta, yellow and black plates.
+    process: [Vec<u8>; 4],
+    /// The process plates that print the larger of this amount and the art's process ink, not the sum.
+    larger: [bool; 4],
+    /// The spot plates with nothing else of the art, by name.
+    others: Vec<(String, Vec<u8>)>,
+}
+
+impl FixedPlates {
+    /// The image that prints these amounts over the process colors `px` of the same art, which it
+    /// leaves only the rest of each process ink in. `None` when an image can't be made.
+    fn over(self, px: &mut InkPixels) -> Option<ImageBlob> {
+        let (width, height) = px.size();
+        let samples = px.alpha().len();
+        let within = |mut cover: Vec<u8>, alpha: &[u8]| {
+            cover.resize(samples, 0);
+            cover.iter_mut().zip(alpha).for_each(|(c, a)| *c = divided(*c, *a));
+            cover
+        };
+        let process = self.process.map(|cover| within(cover, px.alpha()));
+        px.leave_room(&process, self.larger);
+        let mut plates: Vec<InkPlate> =
+            cms::PROCESS_PLATES.into_iter().zip(process).map(|(name, data)| InkPlate { name: name.to_owned(), cmyk: [0.0; 4], data }).collect();
+        plates.extend(self.others.into_iter().map(|(name, cover)| InkPlate { name, cmyk: [0.0; 4], data: within(cover, px.alpha()) }));
+        ImageBlob::separated_tiff(&Separated::new(width, height, plates)?, None, &[])
+    }
+
+    fn is_blank(&self) -> bool {
+        self.process.iter().chain(self.others.iter().map(|(_, cover)| cover)).flatten().all(|c| *c == 0)
+    }
+}
+
 /// The images of raster effects that keep spot inks, as a group: the process colors at the bottom,
-/// then each ink of `plates` (its name and [`coverage`]) multiplied over them. Art in one solid ink
+/// then each ink of `plates` multiplied over them, and an image with plates of its own for what
+/// Registration and the swatches named like a process ink print. Art in one solid ink
 /// only needs that ink's image. Where the art is see-through, the images are opaque and an opacity
 /// mask holds the art's alpha: multiplied over the process colors alone, an ink leaves what is below
 /// the art as it is. `place` makes the image node of the pixels it is given. Where no plate holds any
@@ -796,12 +926,20 @@ impl Process {
 /// once ([`Spots::keeps_process`]), else `None`. `None` too when an image can't be made.
 pub fn group(
     d: &mut Document,
-    process: &Process,
-    mut plates: Vec<(String, Vec<u8>)>,
+    mut process: Process,
+    plates: Plates,
     keeps_process: bool,
     place: &dyn Fn(&mut Document, ImageBlob) -> Node,
 ) -> Option<Node> {
+    let Plates { spots: mut plates, fixed } = plates;
     plates.retain(|(_, cover)| cover.iter().any(|c| *c > 0));
+    let fixed = match fixed.filter(|fixed| !fixed.is_blank()) {
+        Some(fixed) => {
+            let Process::Inks(px) = &mut process else { return None };
+            Some(fixed.over(px)?)
+        }
+        None => None,
+    };
     let (width, height) = process.size()?;
     let alpha = process.alpha();
     let image = |layout: ChannelLayout, data: Vec<u8>| -> Option<ImageBlob> {
@@ -809,6 +947,7 @@ pub fn group(
         craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok().map(ImageBlob::png)
     };
     let alone = match &plates[..] {
+        _ if fixed.is_some() => false,
         [] if !keeps_process => return None,
         // Nothing but that ink, solid wherever the art is: no process ink, and no paper white to
         // knock out what is below.
@@ -819,7 +958,7 @@ pub fn group(
     if !alone {
         // Where there is no art the mask shows nothing; paper white there keeps the edges of a
         // smoothed image free of color.
-        let blob = match process {
+        let blob = match &process {
             Process::Rgba(px, _) => {
                 let opaque = px.as_chunks::<4>().0.iter().flat_map(|p| if p[3] == 0 { [255; 3] } else { [p[0], p[1], p[2]] }).collect();
                 image(ChannelLayout::Rgb, opaque)?
@@ -836,6 +975,11 @@ pub fn group(
         if !alone {
             node.blend = BlendMode::Multiply;
         }
+        children.push(Arc::new(node));
+    }
+    if let Some(blob) = fixed {
+        let mut node = place(d, blob);
+        node.blend = BlendMode::Multiply;
         children.push(Arc::new(node));
     }
     let mut images = Node::group(d.alloc_id(), children);

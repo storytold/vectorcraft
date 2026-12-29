@@ -965,6 +965,11 @@ pub fn with_source_inks<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Whether [`with_source_inks`] runs.
+pub(crate) fn tracks_source_inks() -> bool {
+    TRACK_INKS.with(std::cell::Cell::get)
+}
+
 /// Allocate attribution only in an export diagnostic scope. Generated copies can share it.
 pub fn source_inks(make: impl FnOnce() -> Vec<(Color, Option<String>)>) -> crate::PaintSources {
     TRACK_INKS.with(std::cell::Cell::get).then(|| Arc::new(make()))
@@ -1047,6 +1052,10 @@ fn tint_node_paint(
             AppearanceItem::Fill(f) => {
                 f.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
                 mix(&mut f.paint, &mut f.source_inks);
+                if amount >= 1.0 {
+                    // The stain covers every ink of a mesh piece.
+                    f.mesh_inks = None;
+                }
             }
             AppearanceItem::Stroke(s) => {
                 s.plate_source.as_deref_mut().into_iter().for_each(mix_plate);

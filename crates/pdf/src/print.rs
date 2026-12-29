@@ -29,6 +29,7 @@
 
 mod depth;
 mod layout;
+mod mesh_losses;
 mod plates;
 mod settings;
 mod tiling;
@@ -48,6 +49,8 @@ pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
 pub use plates::{InklessImages, document_inks, in_separation_spaces, print_inks, separate_flattened_images, with_own_mask_art};
 pub use settings::*;
 pub use tiling::{TilingPage, tiling};
+
+pub(crate) use mesh_losses::MESH_INKS_LOST;
 
 use crate::export::{Exporter, Sheet, Writer, grouping_masked_pages, leaving_out_undecodable};
 use crate::marks::PageBoxes;
@@ -234,21 +237,31 @@ struct SeparationLosses {
     /// Placement expanded a distorted Repeater that baking left live, so the PDF writer no longer
     /// sees it ([`vectorcraft_effects::REPEATER_UNDISTORTED`]).
     undistorted: bool,
+    /// Art made of gradient meshes prints without a spot ink that the meshes mix
+    /// ([`MESH_INKS_LOST`]).
+    mesh_inks: bool,
 }
 
 impl SeparationLosses {
     fn warnings(self) -> Vec<String> {
         let placement = self.placement_limited.then_some(SEPARATION_PLACEMENT_WARNING);
         let distortion = self.undistorted.then_some(vectorcraft_effects::REPEATER_UNDISTORTED);
-        placement.into_iter().chain(distortion).map(str::to_owned).collect()
+        let mesh_inks = self.mesh_inks.then_some(MESH_INKS_LOST);
+        placement.into_iter().chain(distortion).chain(mesh_inks).map(str::to_owned).collect()
     }
 }
 
 /// Run `run`, which bakes effects of `doc` for a print job with `set`. In separations, the pieces
 /// that it cuts gradient meshes into keep the inks they mix ([`vectorcraft_doc::with_mesh_inks`]),
-/// for the plates to print.
+/// for the plates and the images of raster effects to print. For In-RIP Separations they also name
+/// those inks for the writers, which warn about the pieces that they write without them
+/// ([`vectorcraft_doc::symbol_overrides::with_source_inks`]).
 pub fn keeping_mesh_inks<T>(doc: &Document, set: &PrintSettings, run: impl FnOnce() -> T) -> T {
-    if set.output.mode == OutputMode::Separations { plates::with_mesh_plates(doc, set, run) } else { run() }
+    match set.output.mode {
+        OutputMode::Composite => run(),
+        OutputMode::Separations => plates::with_mesh_plates(doc, set, run),
+        OutputMode::InRip => vectorcraft_doc::symbol_overrides::with_source_inks(|| plates::with_mesh_plates(doc, set, run)),
+    }
 }
 
 /// The printed document and what its separation art lost.
@@ -262,17 +275,14 @@ fn prepare_art<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>
     let mut kept = doc.with_open_fills_hidden().into_owned();
     keep_layers(&mut kept.layers, set.print_layers);
     let layers = vectorcraft_effects::WrittenLayers { non_printing: true, masks: true, tiles: true, ..Default::default() };
+    vectorcraft_brush::scope_placed_brushes(&mut kept);
+    let bake = || vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers);
     let separations = set.output.mode == OutputMode::Separations;
-    let bake = || {
-        vectorcraft_brush::scope_placed_brushes(&mut kept);
-        let bake = || vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers);
-        let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { bake() };
-        baked.unwrap_or(kept)
-    };
-    // Keep the source inks of baked mesh pieces when the output device makes the plates.
-    let mut d = if set.output.mode == OutputMode::InRip { vectorcraft_doc::symbol_overrides::with_source_inks(bake) } else { bake() };
+    let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { bake() };
+    let mut d = baked.unwrap_or(kept);
     composite_overprints(&mut d, set);
-    let losses = separation_overprint_black(&mut d, set);
+    let mut losses = separation_overprint_black(&mut d, set);
+    losses.mesh_inks = set.output.mode.separates() && mesh_losses::loses_mesh_inks(&d, set);
     (Cow::Owned(d), losses)
 }
 
@@ -407,7 +417,7 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
         }
     }
     let placement_limited = placing.limited || placing.heights.definition_roots().iter().any(|root| refused_definitions.contains(root));
-    SeparationLosses { placement_limited, undistorted: placing.undistorted }
+    SeparationLosses { placement_limited, undistorted: placing.undistorted, mesh_inks: false }
 }
 
 /// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with

@@ -328,8 +328,12 @@ impl PlateColors {
     /// Paint the mesh pieces of `n` that mix a color with a plate of its own
     /// ([`vectorcraft_doc::FillLayer::mesh_inks`]) with the amount of ink `plate` that their corners
     /// mix to, as a tint of Registration, which prints that amount on any plate. `last` holds the
-    /// corners of the last piece.
+    /// corners of the last piece. The notes of lost inks are left out of the plate: the printed
+    /// document has been searched for them ([`super::mesh_losses::loses_mesh_inks`]).
     fn mesh_pieces(&self, doc: &Document, plate: &str, n: &mut Node, last: &mut Option<PatchInks>) {
+        if let Some(extras) = n.extras_if_any() {
+            extras.mesh_ink_sources = None;
+        }
         for item in &mut n.appearance.items {
             let AppearanceItem::Fill(fill) = item else { continue };
             let Some(inks) = fill.mesh_inks.take() else { continue };
