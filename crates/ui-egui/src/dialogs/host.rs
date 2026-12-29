@@ -198,6 +198,8 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::mojikumi_sets::pump,
         super::composite_fonts::pump,
         super::compare_fonts::pump,
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::panels::fonts::sources::pump,
         crate::font_studio::add_art::pump,
         crate::canvas::font_comparison::pump,
         super::bullets_numbering::pump,

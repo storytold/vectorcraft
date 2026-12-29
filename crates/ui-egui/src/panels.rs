@@ -910,6 +910,8 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("character", character),
     menu!("paragraph", paragraph),
     menu!("glyphs", glyphs, run: |app, id, p| id.starts_with("ui.glyphs.").then(|| glyphs::run(app, id, p).map(|()| Value::Null))),
+    #[cfg(not(target_arch = "wasm32"))]
+    menu!(FONTS_ID, fonts),
     menu!("navigator", navigator, run: runs_none),
     menu!("brushes", brushes),
     menu!("symbols", symbols),
