@@ -10,6 +10,14 @@ use vectorcraft_effects::RasterFx;
 /// The primitives of an Inner Glow whose color `flood` paints, blurred by `blur` points. `gain`
 /// multiplies the object's alpha into the silhouette that the glow follows ([`Writer::glow_gain`]).
 pub(super) fn inner_glow_filter(blur: f64, center: bool, flood: &str, gain: Option<&str>) -> String {
+    format!("{}{GLOW_OVER_ART}", glow_paint(blur, center, flood, gain))
+}
+
+/// The last primitive of an Inner Glow, which puts what [`glow_paint`] made over the art.
+pub(crate) const GLOW_OVER_ART: &str = r#"<feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/></feMerge>"#;
+
+/// The primitives of [`inner_glow_filter`] that make the glow alone.
+pub(super) fn glow_paint(blur: f64, center: bool, flood: &str, gain: Option<&str>) -> String {
     let (silhouette, alpha) = match gain {
         Some(gain) => (
             format!(
@@ -28,9 +36,7 @@ pub(super) fn inner_glow_filter(blur: f64, center: bool, flood: &str, gain: Opti
             sd(blur)
         )
     };
-    format!(
-        "{silhouette}{source}{flood}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"{alpha}\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"paint\"/></feMerge>"
-    )
+    format!("{silhouette}{source}{flood}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"{alpha}\" operator=\"in\" result=\"paint\"/>")
 }
 
 /// `opacity` as the file has it.

@@ -3541,7 +3541,8 @@ symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual s
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
 filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, is kept as an
 `svg.filter` effect, or left out and listed in `warnings` when that effect can't hold it. In an SVG shown as an image no
-filter is kept as an `svg.filter` effect. There, and where that effect can't hold the filter, one of the usual filters
+filter is kept as an `svg.filter` effect, except those of an Inner Glow or a Feather that SVG export wrote from the path
+of a stroked object. There, and where that effect can't hold the filter, one of the usual filters
 with such a primitive becomes its live effect without the cut, and one whose blur differs by direction gets an even blur,
 both without a warning. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
 and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). When something drawn uses a gradient, pattern or filter
@@ -25094,9 +25095,9 @@ selected objects (or `ids`) with, one rule per object, as Window › Web and Scr
 fill as `background-color` or a `linear-gradient()`/`radial-gradient()`, its stroke as `border`, its corners as
 `border-radius`; type's font, `color`, spacing and alignment; opacity, blend mode, shadows and glows (`box-shadow`,
 `text-shadow`) and blur (`filter`, with `drop-shadow()` for a shadow or outer glow listed after a blur with a positive radius).
-The outer glow is approximate and marked `unsupported`. An inner glow after an effect that paints past the art or fades it is
-left out and marked `unsupported`. Layers and plain groups stand for what they hold. Properties SVG export writes too
-(font, spacing, opacity, blend mode, colours, gradient stops) read exactly as in its style sheets. Each rule in `rules`
+The outer glow is approximate and marked `unsupported`, and so is an inner glow on a shape with a stroke: it starts inside
+the border. An inner glow after an effect that paints past the art or fades it is left out and marked `unsupported`. Layers and plain groups stand for what they hold.
+Properties SVG export writes too (font, spacing, opacity, blend mode, colours, gradient stops) read exactly as in its style sheets. Each rule in `rules`
 says when CSS can't describe the art exactly (`unsupported`: other shapes, images, patterns, live effects…); it is then
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. A rule has
 `left` and `top` only with `position: true`, and no `width` and `height` with `dimensions: false`. A rule with such a

@@ -68,6 +68,7 @@ mod linked_uses;
 mod links;
 mod nesting;
 mod note_kind;
+mod outlined;
 mod scan;
 mod server_transform;
 mod symbol_units;

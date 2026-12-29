@@ -8,7 +8,7 @@
 //! our export writes, so export → import keeps the effects.
 
 use craft_svg::tree::usvg;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Vec2};
@@ -160,6 +160,25 @@ pub(super) fn sources(
     markers: &str,
     href: impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>,
 ) -> HashMap<String, Source> {
+    sources_matching(xml, markers, href, |_, _| true)
+}
+
+/// The filters `ids` of an SVG image, which its outlined effects need ([`super::outlined`]): without them
+/// the silhouettes would paint. The image's other filters are not kept.
+pub(super) fn outlined_sources(xml: &roxmltree::Document, ids: &HashSet<&str>) -> HashMap<String, Source> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    sources_matching(xml, xml.input_text(), |_| None, |n, id| ids.contains(id) && !n.children().any(|p| p.tag_name().name() == "feImage"))
+}
+
+/// Builds sources only for filters selected by `keep`.
+fn sources_matching(
+    xml: &roxmltree::Document,
+    markers: &str,
+    href: impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>,
+    keep: impl Fn(roxmltree::Node, &str) -> bool,
+) -> HashMap<String, Source> {
     if !markers.contains("<filter") && !markers.contains(":filter") {
         return HashMap::new();
     }
@@ -169,7 +188,7 @@ pub(super) fn sources(
         .filter(|n| n.has_tag_name((super::SVG_NS, "filter")))
         .enumerate()
         .filter_map(|(order, n)| {
-            let id = n.attribute("id")?.to_string();
+            let id = n.attribute("id").filter(|id| keep(n, id))?.to_string();
             let primitives = n.children().filter(roxmltree::Node::is_element).map(|p| p.tag_name().name().to_string()).collect();
             let (mut xml, held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
             // A filter of another file is under an id made up for it, with its own as its label.
@@ -598,7 +617,7 @@ pub(super) enum Blurs {
 
 /// Whether the linear part of `ts` scales every direction by the same amount (a turn, a flip and
 /// an even scale), so an even blur stays even in the document.
-fn even_space(ts: Affine) -> bool {
+pub(super) fn even_space(ts: Affine) -> bool {
     let [a, b, c, d, _, _] = ts.as_coeffs();
     let tol = 1e-9 * ts.determinant().abs().sqrt().max(1.0);
     let near = |p: f64, q: f64| (p - q).abs() <= tol;

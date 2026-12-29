@@ -583,7 +583,13 @@ pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom
 /// Create Clipping Mask to: after a Rasterize effect on white, the box of its image in each place it
 /// is drawn. Object › Rasterize's clipping mask follows it.
 pub fn drawn_outline(doc: &Document, n: &Node) -> Option<(BezPath, FillRule)> {
-    as_drawn(doc, n, fx::drawn_outline)
+    as_drawn(doc, n, drawn_outline_with)
+}
+
+/// [`drawn_outline`] with the symbols of instances found in `symbols` (made with
+/// [`Document::symbol_boxes`]).
+pub fn drawn_outline_with(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
+    fx::drawn_outline(symbols, n)
 }
 
 /// The outlines a drag draws for `nodes` with Real-time Drawing off: one for each object in them,

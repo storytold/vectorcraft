@@ -1,6 +1,7 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
 use super::glow::inner_glow_filter;
 use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width};
+use super::outlined::{EffectGroup, ListedFx};
 use super::output::sanitize_id;
 use super::text::extra_decimals;
 use super::{
@@ -1423,17 +1424,19 @@ impl Writer<'_> {
         if fade.is_none() {
             inner.opacity = 1.0;
             inner.blend = BlendMode::Normal;
-            // The filter's group isolates what is in it.
+        }
+        let isolates = opened.iter().any(|group| group.isolates);
+        if isolates {
             self.warn_lost_blends(n, isolated);
         }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
-        self.wrapped = isolated || fade.is_none();
+        self.wrapped = isolated || isolates;
         self.node_body(&inner);
         if let Some(context) = enclosing_filter {
             self.filter_context = context;
         }
-        self.close_filters(opened);
+        self.close_effects(opened);
         if moved || turned.is_some() {
             (self.xf, self.outer_xf, self.decimals) = (xf, outer_xf, decimals);
             self.depth -= 1;
@@ -1449,11 +1452,18 @@ impl Writer<'_> {
     }
 
     /// Open one `<g filter>` per visible raster effect of `n`, or of its fill or stroke `item`,
-    /// outermost last effect. The outermost one takes `fade`, the opacity and
-    /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Each has
-    /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns how many groups to close and whether a live
-    /// SVG filter was written.
-    pub(super) fn open_filters(&mut self, n: &Node, item: Option<&AppearanceItem>, fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
+    /// outermost last effect, or the groups of an effect that starts at the outline of `n`
+    /// ([`Self::open_outlined`]). The outermost one takes `fade`, the opacity and
+    /// blend mode of `n` ([`Self::open_effect`]); it is left when no effect is written. Each has
+    /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns the groups to close
+    /// ([`Self::close_effects`]) and whether a live SVG filter was written.
+    pub(super) fn open_filters(
+        &mut self,
+        n: &Node,
+        item: Option<&AppearanceItem>,
+        fade: &mut Option<Props>,
+        mixes: &str,
+    ) -> (Vec<EffectGroup>, bool) {
         use vectorcraft_effects::RasterFx;
         let effects = item.map_or(n.appearance.effects.as_slice(), |i| i.effects().as_slice());
         let fx = vectorcraft_effects::raster_effects_of(effects, n.id.0);
@@ -1461,7 +1471,7 @@ impl Writer<'_> {
             if !fx.is_empty() {
                 self.warn("SVG Tiny 1.2 has no filters: shadows, glows, blurs and feathers are left out");
             }
-            return (0, false);
+            return (vec![], false);
         }
         let bounds = self.filtered_bounds(n, effects);
         // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
@@ -1470,7 +1480,9 @@ impl Writer<'_> {
             fx.iter().map(|f| f.outset(bounds.unwrap_or_default()) + if matches!(f, RasterFx::OuterGlow { .. }) { grow } else { 0.0 }).sum::<f64>()
                 + 2.0;
         let region = bounds.map(|b| self.xf.transform_rect_bbox(b).inflate(reach, reach));
-        let mut opened = 0;
+        // Those of a fill or stroke follow what it paints, as on the canvas.
+        let silhouette = if item.is_none() { self.silhouette(n, &fx) } else { None };
+        let mut opened = vec![];
         let mut live_filter_written = false;
         // An SVG filter that is the object's last effect is written as it is ([`Self::filtered`]).
         let whole = item.is_none();
@@ -1515,16 +1527,16 @@ impl Writer<'_> {
                 let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
-                    self.open_filter(n, &fid, fade.take(), mixes);
+                    self.open_effect(n, &format!(" filter=\"url(#{fid})\""), fade.take(), mixes);
                     live_filter_written = true;
-                    opened += 1;
+                    opened.push(EffectGroup::isolated());
                 }
                 // Inside the group of a turned user space ([`Self::filtered`]), the object and its
                 // other effects are written as they are, in a group that maps them back to it.
                 if let Some(space) = turned {
                     self.line(&format!("<g transform=\"{}\">", exact_matrix(space.inverse())));
                     self.depth += 1;
-                    opened += 1;
+                    opened.push(EffectGroup::default());
                 }
                 if def.is_some() {
                     continue;
@@ -1547,18 +1559,16 @@ impl Writer<'_> {
                     self.warn("Some Darkness shadows require rendered images to preserve source colors, profiles and gradients");
                 }
             }
+            if let Some((shape, region)) = silhouette.as_ref().zip(region)
+                && let Some(groups) = self.open_outlined(n, ListedFx { fx: &fx, at: k }, shape, region, fade, mixes)
+            {
+                opened.extend(groups);
+                continue;
+            }
             let fid = self.fresh_id("filter");
             let around = blur_room(f);
-            let region_attr = match region.map(|r| r.inflate(around, around)) {
-                Some(r) => format!(
-                    " filterUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
-                    self.num(r.x0),
-                    self.num(r.y0),
-                    self.num(r.width()),
-                    self.num(r.height())
-                ),
-                None => String::new(),
-            };
+            let region_attr =
+                region.map(|r| format!(" filterUnits=\"userSpaceOnUse\"{}", self.rect_attrs(r.inflate(around, around)))).unwrap_or_default();
             if let RasterFx::DropShadow { color, darkness: None, .. } | RasterFx::OuterGlow { color, .. } | RasterFx::InnerGlow { color, .. } = f {
                 self.note_color(color, None);
             }
@@ -1615,8 +1625,8 @@ impl Writer<'_> {
                 _ => String::new(),
             };
             self.def(1, &format!("<filter id=\"{fid}\"{region_attr}{mode}{gain_attr} color-interpolation-filters=\"sRGB\">{body}</filter>"));
-            self.open_filter(n, &fid, fade.take(), mixes);
-            opened += 1;
+            self.open_effect(n, &format!(" filter=\"url(#{fid})\""), fade.take(), mixes);
+            opened.push(EffectGroup::isolated());
         }
         (opened, live_filter_written)
     }
@@ -1666,9 +1676,10 @@ impl Writer<'_> {
         Some(vectorcraft_effects::raster_effects(&n.appearance.effects).iter().fold(held, |b, f| f.spread(b, line)))
     }
 
-    /// Open the group of filter `fid` on `n`. `fade` is the opacity and blend mode of `n` when this
-    /// group holds them; SVG Source finds the object's opacity by the marker on it.
-    fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>, mixes: &str) {
+    /// Open a group for an effect of `n`, which `effect`, its attributes, each after a space, draws. `fade` is the opacity and
+    /// blend mode of `n` when this group holds them; SVG Source finds the object's opacity by the marker
+    /// on it.
+    pub(super) fn open_effect(&mut self, n: &Node, effect: &str, fade: Option<Props>, mixes: &str) {
         let mut attrs = String::new();
         if let Some(props) = fade {
             if self.opts.editor_markers && !self.identity_hidden(n) {
@@ -1676,15 +1687,8 @@ impl Writer<'_> {
             }
             attrs.push_str(&self.attrs(&props));
         }
-        self.line(&format!("<g filter=\"url(#{fid})\"{mixes}{attrs}>"));
+        self.line(&format!("<g{effect}{mixes}{attrs}>"));
         self.depth += 1;
-    }
-
-    pub(super) fn close_filters(&mut self, opened: usize) {
-        for _ in 0..opened {
-            self.depth -= 1;
-            self.line("</g>");
-        }
     }
 
     /// Whether the artwork entering an object or item filter draws an effect matching `found`.
@@ -1964,7 +1968,7 @@ pub(super) fn sd(blur: f64) -> String {
 }
 
 /// The primitive of a Gaussian Blur.
-fn blur_filter(radius: f64, linear: bool) -> String {
+pub(super) fn blur_filter(radius: f64, linear: bool) -> String {
     let space = if linear { " color-interpolation-filters=\"linearRGB\"" } else { "" };
     format!("<feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"{space}/>", sd(radius))
 }
@@ -1998,7 +2002,7 @@ pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
 /// The primitives of a Feather with the wide fade: a rise from the outline, from a blur that is half
 /// there, times the blurred silhouette over the part of its range that the canvas uses. The silhouette
 /// is solid (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
-fn wide_feather_filter(radius: f64) -> String {
+pub(super) fn wide_feather_filter(radius: f64) -> String {
     use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
     let levels = |sigma: f64, slope: f64, intercept: f64, name: &str| {
         format!(
@@ -2018,7 +2022,7 @@ fn wide_feather_filter(radius: f64) -> String {
 /// does. Neither paints there, but an Inner Glow from the edge blurs the area around the art inwards,
 /// and some renderers draw a blur that is cut at the region's edge differently inside the region too. A
 /// Feather with the wide fade has none: it opens as an SVG filter effect, whose reach is its region.
-fn blur_room(f: &vectorcraft_effects::RasterFx) -> f64 {
+pub(super) fn blur_room(f: &vectorcraft_effects::RasterFx) -> f64 {
     use vectorcraft_effects::RasterFx;
     match f {
         RasterFx::InnerGlow { blur, .. } | RasterFx::Feather { radius: blur, wide: false } => 1.5 * blur,
@@ -2048,6 +2052,11 @@ fn feather_filter(radius: f64, soft: bool) -> String {
             sd(radius)
         );
     }
+    format!("{}{}<feComposite in2=\"fade\" operator=\"in\"/>", feather_fade(radius), blur_filter(radius, false))
+}
+
+/// The primitives of [`feather_filter`] that make the `fade` of a solid silhouette.
+pub(super) fn feather_fade(radius: f64) -> String {
     let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"shape\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
     let mut xml = solid.to_string();
     let mut steps = String::new();
@@ -2060,10 +2069,7 @@ fn feather_filter(radius: f64, soft: bool) -> String {
         ));
         steps.push_str(&format!("<feMergeNode in=\"fade{i}\"/>"));
     }
-    xml.push_str(&format!(
-        "<feMerge result=\"steps\">{steps}</feMerge><feComposite in=\"steps\" in2=\"shape\" operator=\"in\" result=\"fade\"/><feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"/><feComposite in2=\"fade\" operator=\"in\"/>",
-        sd(radius)
-    ));
+    xml.push_str(&format!("<feMerge result=\"steps\">{steps}</feMerge><feComposite in=\"steps\" in2=\"shape\" operator=\"in\" result=\"fade\"/>"));
     xml
 }
 

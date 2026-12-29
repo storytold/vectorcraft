@@ -1657,8 +1657,8 @@ impl Files {
             self.count_text(self.text_with(text, most));
             return leave_out(&self.too_much_svg_read, true);
         };
-        let groups = Groups { mixing, clip_paths: clip_path_ids(&xml), filters: Arc::new(super::fx::filter_metadata(&xml, text)) };
         self.take_data_urls(&xml, &HashMap::new(), &mut edits);
+        let kept = super::outlined::reopen(text, &xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let (keyed, repeated) = edits.apply_counting(text);
         // What the edits add counts as text read, as above. What usvg makes of it is measured below.
@@ -1684,6 +1684,12 @@ impl Files {
             None => cost,
         };
         let read = edited.as_ref().unwrap_or(&xml);
+        let groups = Groups {
+            mixing,
+            clip_paths: clip_path_ids(&xml),
+            filters: Arc::new(super::fx::filter_metadata(read, text)),
+            filter_sources: super::fx::outlined_sources(read, &kept),
+        };
         let reuse = circles::measure(read);
         // As in the SVG holding it (`import`): found in the text usvg gets, whose rules decide what is drawn.
         let mut circles_opened = Edits::default();
@@ -1803,6 +1809,8 @@ pub(in crate::import) struct Groups {
     pub(in crate::import) clip_paths: HashSet<String>,
     /// What export recorded on its filters.
     pub(in crate::import) filters: Arc<super::fx::RecordedFilters>,
+    /// The filters needed by outlined effects that stay as SVG artwork.
+    pub(in crate::import) filter_sources: HashMap<String, super::fx::Source>,
 }
 
 /// Where the children of the root of `tree` are.
