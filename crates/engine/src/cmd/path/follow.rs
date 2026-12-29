@@ -28,33 +28,44 @@ impl SegmentMotion {
         Self { before: backward(&self.before), after: backward(&self.after) }
     }
 
-    /// Apply the same handle offsets to a nearby edge. Close any gap that exceeds the new tolerance.
-    pub(in crate::cmd) fn apply(self, sp: &mut SubPath, seg: usize, frame: Affine) -> bool {
+    /// The motion on a nearby edge, closing any gap that exceeds the new tolerance.
+    pub(super) fn on(self, own: CubicBez) -> Self {
+        if self.before == self.after {
+            return Self { before: own, after: own };
+        }
+        let shifted = CubicBez::new(own.p0, self.after.p1 + (own.p1 - self.before.p1), self.after.p2 + (own.p2 - self.before.p2), own.p3);
+        let after = if lies_along(&shifted, &self.after) { shifted } else { CubicBez::new(own.p0, self.after.p1, self.after.p2, own.p3) };
+        Self { before: own, after }
+    }
+
+    /// Apply the handle offsets to a nearby edge, including exact matches when requested.
+    pub(in crate::cmd) fn apply(self, sp: &mut SubPath, seg: usize, frame: Affine, include_exact: bool) -> bool {
         if seg >= sp.segment_count() {
             return false;
         }
-        let stored = sp.segment(seg);
-        let own = frame * stored;
-        if own == self.before || !lies_along(&own, &self.before) {
+        let own = frame * sp.segment(seg);
+        if (!include_exact && own == self.before) || !lies_along(&own, &self.before) {
             return false;
         }
         if self.before == self.after {
             return true;
         }
-        let shifted = CubicBez::new(own.p0, self.after.p1 + (own.p1 - self.before.p1), self.after.p2 + (own.p2 - self.before.p2), own.p3);
-        let (out, incoming) = if lies_along(&shifted, &self.after) { (shifted.p1, shifted.p2) } else { (self.after.p1, self.after.p2) };
+        let CubicBez { p1: out, p2: incoming, .. } = self.on(own).after;
         let back = frame.inverse();
-        let move_handle = |a: &mut Anchor, outgoing, from: Point, to: Point| {
+        let move_handle = |a: &mut Anchor, outgoing, to| {
+            let from = end(a, outgoing);
             if frame * from != to {
-                a.set_handle(outgoing, back * to, false);
+                let to = back * to;
+                let independent = (from - a.p).dot(to - a.p) <= 0.0;
+                a.set_handle(outgoing, to, independent);
             }
         };
         let next = (seg + 1) % sp.anchors.len();
         if let Some(a) = sp.anchors.get_mut(seg) {
-            move_handle(a, true, stored.p1, out);
+            move_handle(a, true, out);
         }
         if let Some(a) = sp.anchors.get_mut(next) {
-            move_handle(a, false, stored.p2, incoming);
+            move_handle(a, false, incoming);
         }
         true
     }

@@ -1716,6 +1716,26 @@ fn spine_marquee(t: &mut DirectSelectionTool, cx: &ToolContext, from: (f64, f64)
     t.pointer(cx, &PointerEvent::new(PointerKind::Up, to.0, to.1).with_mods(mods))
 }
 
+/// Dragging another object's fill moves the picked spine points of the only selected blend.
+#[test]
+fn a_shared_points_fill_drag_moves_the_picked_spine_points() {
+    let (d, blend) = blend_doc_with_three_spine_points();
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.set([blend]);
+    let c = cx(&d, &selection, &paint);
+    let mut t = DirectSelectionTool::shared_points();
+    spine_marquee(&mut t, &c, (230.0, 330.0), (160.0, 290.0), Mods::default());
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
+    let out = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 165.0));
+    assert_eq!(
+        out,
+        vec![
+            Action::Begin("Reshape Spine".into()),
+            Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": blend.0, "anchor": 2, "x": 230.0, "y": 325.0, "with": [1]})),
+        ]
+    );
+}
+
 /// A Direct Selection marquee picks the points of a selected blend's spine inside it, which then
 /// drag together, and keeps the blend selected; a marquee around none of them drops the picks.
 #[test]
@@ -2471,6 +2491,27 @@ fn frame_squares(t: &DirectSelectionTool, c: &ToolContext) -> (Vec<Point>, Vec<P
         }
     }
     out
+}
+
+/// Dragging another object's fill moves the picked anchors of the only selected type frame.
+#[test]
+fn a_shared_points_fill_drag_moves_the_picked_frame_anchors() {
+    let (d, text) = doc_with_area_type();
+    let (mut selection, paint) = (Selection::default(), paint());
+    let mut t = DirectSelectionTool::shared_points();
+    spine_marquee(&mut t, &cx(&d, &selection, &paint), (400.0, 280.0), (440.0, 360.0), Mods::default());
+    selection.set([text]);
+    let c = cx(&d, &selection, &paint);
+    t.notify(&c, FRAME_PICKED);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
+    let out = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 165.0));
+    assert_eq!(
+        out,
+        vec![
+            Action::Begin("Reshape Type Area".into()),
+            Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 1], [0, 2]], "dx": 20.0, "dy": 15.0})),
+        ]
+    );
 }
 
 /// A Direct Selection marquee selects the frame anchors of area type inside it, which show
@@ -5101,6 +5142,40 @@ fn alt_during_a_drag_by_an_anchor_toggles_the_copy() {
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, 300.0));
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 250.0, 260.0).with_mods(alt));
     assert!(matches!(a.last(), Some(Action::Preview(c, _)) if c == "path.moveAnchors"), "{a:?}");
+}
+
+/// A press on an image outline can drag the selection with or without Alt.
+#[test]
+fn a_shared_points_alt_drag_from_an_image_outline_moves_the_selection() {
+    let (mut d, picked, image) = two_squares();
+    let im = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 100,
+        height: 100,
+        xf: craft_geom::Affine::translate((300.0, 300.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.node_mut(image).unwrap().kind = NodeKind::Image(Box::new(im));
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.set([picked]);
+    let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+    let alt = Mods { alt: true, ..Mods::default() };
+    for mods in [Mods::default(), alt] {
+        let mut t = DirectSelectionTool::shared_points();
+        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 300.0).with_mods(mods)).is_empty());
+        let out = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 370.0, 315.0).with_mods(mods));
+        assert!(
+            matches!(out.as_slice(), [Action::Begin(label), Action::Preview(cmd, params)]
+            if label == "Move" && cmd == "object.transform" && params["copy"] == false),
+            "{out:?}"
+        );
+    }
+    // A path corner with no anchor to insert leaves the Alt press idle.
+    let mut t = DirectSelectionTool::shared_points();
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(alt)).is_empty());
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 120.0, 115.0).with_mods(alt)).is_empty());
 }
 
 /// A drag from the fill of a path selected whole, while another path has some anchors selected,

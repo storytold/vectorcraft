@@ -16709,7 +16709,8 @@ refuses them with `objects: false` or `typeAreas: true`, and with `copy: true` u
 `reversed: true`, or at the `t` of the item, from 0 to 1, which cannot go with `reversed`), each once, in the same undo step. With
 `matchCurve: true` (default false) a listed segment first takes the handles of the main segment. The command refuses the
 edit before changing anything unless the drawn endpoints coincide within 0.002 pt in the direction given by `reversed`.
-The handles can be any distance apart. The new anchors land at the same place within that tolerance when the listed
+The handles can be any distance apart. If matching changes a listed path's handles, its Live Corners expand to plain
+anchor points and the command returns a warning. The new anchors land at the same place within that tolerance when the listed
 `t` corresponds to the main one, as it does when omitted. The endpoints stay, and a smooth anchor whose handles are
 no longer in line becomes a corner. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
 the listed paths are direct-selected with its own. Otherwise every path keeps its own selection: a new anchor is selected

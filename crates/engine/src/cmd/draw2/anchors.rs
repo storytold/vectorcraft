@@ -565,7 +565,7 @@ fn reshape_segments(d: &mut Document, bends: &[ReshapeTarget], bend: SegmentBend
             }
             if let Some(motion) = primary {
                 let motion = if reversed { motion.reversed() } else { motion };
-                if motion.apply(sp, seg, frame) {
+                if motion.apply(sp, seg, frame, false) {
                     return Ok(());
                 }
             }

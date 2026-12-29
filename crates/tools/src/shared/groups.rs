@@ -83,10 +83,12 @@ pub fn handle_groups(spots: &[Spot]) -> Vec<[usize; 2]> {
     }
     // An anchor with both handles at one place takes part here only when no edge told the two apart.
     let ends = taking().filter(|&(i, s, _)| !(s.at_one_place() && by_edge[i]));
-    let ends = ends.map(|(i, s, side)| ((s.end(side), s.anchor.p, s.at_one_place().then_some(side)), (i, side)));
     let mut tips: Vec<(Point, Handle)> = vec![];
-    for both in [None, Some(0), Some(1)] {
-        let alike = ends.clone().filter(|((_, _, b), _)| *b == both).map(|((end, at, _), handle)| ([end, at], handle));
+    for (both, side) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let alike = ends
+            .clone()
+            .filter(|&(_, s, other)| s.at_one_place() == both && other == side)
+            .map(|(i, s, side)| ([s.end(side), s.anchor.p], (i, side)));
         let first = distinct(alike, |a, b| groups.join(a, b));
         tips.extend(first.into_iter().filter_map(|(i, side)| Some((spots.get(i)?.end(side), (i, side)))));
     }
@@ -212,6 +214,15 @@ mod tests {
             assert!(together(&spots, (at, 1), (1 - at, 1)));
             assert!(!together(&spots, (at, 1), (1 - at, 0)));
         }
+    }
+
+    /// Both sides of an equal tip are available to an anchor with two handles there.
+    #[test]
+    fn equal_tips_keep_a_representative_on_each_side() {
+        let tip = Point::new(30.0, 0.0);
+        let at = |h_in, h_out| Spot::alone(Anchor { p: O, h_in, h_out, kind: AnchorKind::Corner });
+        let spots = [at(tip, O), at(O, tip), at(tip, tip)];
+        assert!(together(&spots, (1, 1), (2, 1)));
     }
 
     /// Each of the first two ends is near one of the last two, and those are near each other.

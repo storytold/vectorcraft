@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::hit::{drawn_as_stored, drawn_transform, drawn_transforms};
 use vectorcraft_doc::{AnchorRef, AreaFit, Document, Node, NodeId, NodeKind, RepeaterExtent, Scaling, SegmentRef, Selection, TextKind, TextObject};
 use vectorcraft_tools::addons::box3d::CustomShape;
-use vectorcraft_tools::shared::{PointIndex, lies_along};
+use vectorcraft_tools::shared::{PointIndex, backward, lies_along};
 
 use super::create::anchor_from_json;
 use super::draw2::usize_opt;
@@ -168,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected), with?: [{id, subpath?, segment, reversed?: bool, t?: 0..1, matchCurve?: bool}] (segments of paths that get an anchor at t too, at 1 - t when reversed, or at a t of their own, which cannot go with reversed, each once; matchCurve (default false) first gives the segment the handles of the main one, from the other end when reversed, and requires the drawn ends to coincide within 0.002 pt in the requested direction; the handles can be any distance apart; their new anchors are direct-selected too with selectAnchor or when the path isn't selected, and otherwise each path keeps its own selection)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
+            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected), with?: [{id, subpath?, segment, reversed?: bool, t?: 0..1, matchCurve?: bool}] (segments of paths that get an anchor at t too, at 1 - t when reversed, or at a t of their own, which cannot go with reversed, each once; matchCurve (default false) first gives the segment the handles of the main one, from the other end when reversed, and requires the drawn ends to coincide within 0.002 pt in the requested direction; the handles can be any distance apart; changing them expands the listed path's Live Corners and returns a warning; their new anchors are direct-selected too with selectAnchor or when the path isn't selected, and otherwise each path keeps its own selection)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners) unless matchCurve changes the handles; an anchor added on a corner's arc makes the path plain and answers with a warning",
             has_doc,
             insert_anchor
         ),
@@ -697,7 +697,7 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
             let motion = shared_bends.get(&(id, si, seg));
             let frame = if drawn && motion.is_some() { drawn_transform(doc, id) } else { Affine::IDENTITY };
             if let Some(sp) = path_mut(doc, id)?.subpaths.get_mut(si)
-                && !motion.is_some_and(|motion| motion.apply(sp, seg, frame))
+                && !motion.is_some_and(|motion| motion.apply(sp, seg, frame, true))
             {
                 sp.nudge_segment(seg, by);
             }
@@ -801,46 +801,54 @@ fn shared_nudges(
         Some((frame * c, motion))
     };
     let curves: Vec<_> = bends.iter().map(curve).collect();
-    let rank = |id, si, seg, i| (!picked.contains(&(id, (si, seg))), i);
-    let mut candidates = HashMap::new();
-    for (i, (&(id, si, seg, _), c)) in bends.iter().zip(&curves).enumerate() {
-        let Some((curve, motion)) = *c else { continue };
-        let rank = rank(id, si, seg, i);
-        if rank.0 && motion.is_none() {
-            continue;
-        }
-        let motion = motion.unwrap_or(SegmentMotion { before: curve, after: curve });
-        // Keep the first candidate for each oriented curve.
+    let mut order: Vec<_> = bends.iter().enumerate().map(|(i, &(id, si, seg, _))| (!picked.contains(&(id, (si, seg))), i)).collect();
+    order.sort_unstable();
+    let candidates: HashMap<_, _> = curves.iter().flatten().flat_map(|(c, _)| [*c, backward(c)]).map(|curve| (curve_key(curve), curve.p0)).collect();
+    let nearby = PointIndex::new(candidates.into_iter().map(|(key, point)| (point, key)).collect());
+    let mut settled = HashMap::new();
+    let mut following = vec![None; bends.len()];
+    for (rank, (listed, i)) in order.into_iter().enumerate() {
+        let Some((curve, own)) = curves[i] else { continue };
+        let first = nudge_leader(&nearby, &settled, curve);
+        following[i] = first;
+        let still = (!listed).then_some(SegmentMotion { before: curve, after: curve });
+        let Some(motion) = first.map(|motion| motion.on(curve)).or(own).or(still) else { continue };
+        // One motion per oriented curve keeps identical stacks out of the search.
         for (reversed, motion) in [(false, motion), (true, motion.reversed())] {
-            let order = (rank, reversed);
-            let entry = candidates.entry(curve_key(motion.before)).or_insert((order, motion));
-            if order < entry.0 {
-                *entry = (order, motion);
-            }
+            settled.entry(curve_key(motion.before)).or_insert(((rank, reversed), motion));
         }
     }
-    let moving = PointIndex::new(candidates.into_values().map(|(order, motion)| (motion.before.p0, (order, motion))).collect());
-    let mut numbered = curves.iter().copied().enumerate();
+
+    let mut numbered = curves.into_iter().zip(following);
     let mut shared = HashMap::new();
     bends.retain(|&(id, si, seg, _)| {
-        let Some((i, Some((curve, own)))) = numbered.next() else { return false };
-        let mine = rank(id, si, seg, i);
-        let first = moving
-            .all_within(curve.p0, COINCIDENCE)
-            .filter(|((other, _), motion)| (*other < mine || mine.0 && own.is_none() && *other != mine) && lies_along(&curve, &motion.before))
-            .min_by_key(|(order, _)| *order);
-        if let Some((_, motion)) = first {
+        let Some((Some((curve, own)), first)) = numbered.next() else { return false };
+        // A listed curve with no motion of its own can still follow a later one.
+        let first = first.or_else(|| (own.is_none() && !picked.contains(&(id, (si, seg)))).then(|| nudge_leader(&nearby, &settled, curve)).flatten());
+        if let Some(motion) = first {
             if motion.before == motion.after {
                 return false;
             }
-            if curve != motion.before {
-                shared.insert((id, si, seg), *motion);
-                return true;
-            }
+            shared.insert((id, si, seg), motion);
+            return true;
         }
         own.is_some()
     });
     shared
+}
+
+/// The first settled motion on an edge near `curve`.
+fn nudge_leader(
+    nearby: &PointIndex<[u64; 8]>,
+    settled: &HashMap<[u64; 8], ((usize, bool), SegmentMotion)>,
+    curve: CubicBez,
+) -> Option<SegmentMotion> {
+    nearby
+        .all_within(curve.p0, COINCIDENCE)
+        .filter_map(|key| settled.get(key))
+        .filter(|(_, motion)| lies_along(&curve, &motion.before))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, motion)| *motion)
 }
 
 /// The coordinates of a curve, with both signs of zero treated alike.

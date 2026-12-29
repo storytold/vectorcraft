@@ -113,6 +113,60 @@ fn nudging_a_shared_curve_does_not_pull_it_apart() {
     assert_shared_bend(before, drifted_curves(&s, ids));
 }
 
+/// A smooth follower turns its opposite handle until its moving handle flips.
+#[test]
+fn nudging_a_smooth_follower_turns_or_keeps_its_opposite_handle() {
+    for dx in [20.0, -100.0] {
+        let (mut s, [above, right, ..]) = drifted();
+        let before = anchor(&s, above, 1);
+        run(&mut s, "select.segments", json!({"id": right, "segments": [[0, 0]], "mode": "set"}));
+        run(&mut s, "object.nudge", json!({"dx": dx, "with": [{"id": above, "segments": [[0, 1]]}]}));
+        let after = anchor(&s, above, 1);
+        let outgoing = after.h_out - after.p;
+        let forward = outgoing.dot(before.h_out - before.p) > 0.0;
+        assert_eq!(forward, dx > 0.0);
+        if forward {
+            let incoming = after.h_in - after.p;
+            assert_eq!(after.kind, AnchorKind::Smooth);
+            assert!(after.h_in.distance(before.h_in) > 0.01);
+            assert!(incoming.cross(outgoing).abs() < 1e-6 && incoming.dot(outgoing) < 0.0);
+        } else {
+            assert_eq!((after.h_in, after.kind), (before.h_in, AnchorKind::Corner));
+        }
+    }
+}
+
+/// The last curve takes its neighbor's settled motion, including when the picked curve holds it still.
+#[test]
+fn a_nudge_follows_a_chain_of_nearby_curves() {
+    for (dx, dy) in [(50, 0), (0, 50)] {
+        let mut s = session();
+        let curve = |y| json!([{"x": 100, "y": 100, "out": [160.0, y]}, {"x": 300, "y": 200, "in": [240, 200]}, {"x": 300, "y": 300}]);
+        let [middle, last, picked] = [101.0, 102.0, 100.0].map(|y| shape(&mut s, curve(y)));
+        let tips = |s: &Session| [picked, middle, last].map(|id| anchor(s, id, 0).h_out);
+        run(&mut s, "select.segments", json!({"id": picked, "segments": [[0, 0]], "mode": "set"}));
+        let before = tips(&s);
+        let undo = undo_len(&s);
+        run(
+            &mut s,
+            "object.nudge",
+            json!({"dx": dx, "dy": dy, "with": [
+                {"id": last, "segments": [[0, 0]]}, {"id": middle, "segments": [[0, 0]]}
+            ]}),
+        );
+        let after = tips(&s);
+        if dx == 0 {
+            assert_eq!((after, undo_len(&s)), (before, undo));
+        } else {
+            let by = after[0] - before[0];
+            assert!(by.hypot() > 1.0);
+            for i in [1, 2] {
+                near(after[i], (before[i] + by).into());
+            }
+        }
+    }
+}
+
 #[test]
 fn a_stationary_picked_curve_holds_its_listed_neighbor() {
     let mut s = session();
@@ -223,6 +277,73 @@ fn match_curve_refuses_wrong_ends_without_an_edit() {
             .unwrap_err()
             .to_string();
         assert!(error.contains("matchCurve requires coincident segment ends"), "{error}");
+        assert_eq!(snapshot(&s), before);
+    }
+}
+
+/// Matching a rounded path's side expands its Live Corners in the same undo step as the insertion.
+#[test]
+fn match_curve_warns_when_it_expands_live_corners_and_undo_restores_them() {
+    use vectorcraft_doc::NodeKind;
+
+    let mut s = session();
+    let listed =
+        NodeId(run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 200, "height": 100, "radius": 10}))["id"].as_u64().unwrap());
+    let (segment, side) = {
+        let path = s.doc().unwrap().doc.node(listed).unwrap().path_data().unwrap();
+        let sp = &path.subpaths[0];
+        let segment = (0..sp.segment_count()).find(|&seg| sp.segment_is_line(seg)).unwrap();
+        (segment, sp.segment(segment))
+    };
+    let along = side.p3 - side.p0;
+    let handle = side.p0 + craft_geom::Vec2::new(-along.y, along.x) * 0.1;
+    let main = shape(
+        &mut s,
+        json!([
+            {"x": side.p0.x, "y": side.p0.y, "out": [handle.x, handle.y]},
+            {"x": side.p3.x, "y": side.p3.y},
+            {"x": 400, "y": 400}
+        ]),
+    );
+    let live = |s: &Session| matches!(s.doc().unwrap().doc.node(listed).map(|n| &n.kind), Some(NodeKind::Path { live: Some(_), .. }));
+    let (before, undo) = (document(&s), undo_len(&s));
+    assert!(live(&s));
+    let result = run(
+        &mut s,
+        "path.insertAnchor",
+        json!({"id": main, "segment": 0, "t": 0.5,
+        "with": [{"id": listed, "segment": segment, "matchCurve": true}]}),
+    );
+    assert!(result["warning"].as_str().is_some_and(|warning| warning.contains("Live Corners were expanded")));
+    assert!(!live(&s));
+    assert_eq!(undo_len(&s), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(live(&s));
+    assert_eq!((document(&s), undo_len(&s)), (before, undo));
+}
+
+/// Invalid segment indices on either path leave the edit and redo history intact.
+#[test]
+fn match_curve_refuses_missing_segments_without_an_edit() {
+    let (mut s, [above, right, ..]) = drifted();
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.segments", json!({"id": right, "segments": [[0, 0]], "mode": "set"}));
+    let snapshot = |s: &Session| {
+        let st = s.doc().unwrap();
+        (document(s), st.selection.clone(), st.history.undo.len(), st.history.redo.len())
+    };
+    let before = snapshot(&s);
+    for (main, listed, message) in [(99, 1, "no such segment"), (0, 99, "no such listed segment")] {
+        let error = s
+            .execute(
+                "path.insertAnchor",
+                &json!({
+                    "id": right, "segment": main, "t": 0.5, "with": [{"id": above, "segment": listed, "matchCurve": true}]
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(message), "{error}");
         assert_eq!(snapshot(&s), before);
     }
 }

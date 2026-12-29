@@ -2482,9 +2482,9 @@ fn edge_at(cx: &ToolContext, p: Point) -> Option<(NodeId, usize, usize, f64)> {
     crate::draw2::segment_in(cx, [id], p, tol)
 }
 
-/// Whether `p` is on an object away from its edges, such as on the fill of a shape.
-fn on_fill(cx: &ToolContext, p: Point) -> bool {
-    hit_test(cx.doc, p, cx.selection_hit_options()).is_some_and(|h| !matches!(h.kind, HitKind::Stroke | HitKind::Outline))
+/// The editable segment under a stroke or outline hit.
+fn hit_segment(cx: &ToolContext, hit: &Hit, leaf: NodeId, p: Point) -> Option<SegmentHit> {
+    if matches!(hit.kind, HitKind::Stroke | HitKind::Outline) { segment_at(cx, leaf, p) } else { None }
 }
 
 impl Tool for DirectSelectionTool {
@@ -2857,7 +2857,7 @@ impl Tool for DirectSelectionTool {
                     let action = Self::press_point_edit(cx, p, edit);
                     if action.is_none() {
                         self.handles = picks;
-                        if edit == PointEdit::Add && (on_fill(cx, p) || Self::hidden_press_target(cx, ev, p).is_some()) {
+                        if edit == PointEdit::Add && Self::fill_press_target(cx, ev, p, tol) {
                             // It adds nothing there, and a drag moves the selection as one without Alt does.
                             self.press_fill(cx, true, p);
                             self.hold_spine_points(cx, p, held, more);
@@ -4041,6 +4041,15 @@ impl DirectSelectionTool {
         self.state = State::MoveObject { start: p, grab: None, hold: p, edge: false, began: false, deselect: None };
         Some((vec![], id))
     }
+
+    /// Whether the press hits an object without a segment, or selected art hidden by a mask.
+    fn fill_press_target(cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64) -> bool {
+        hit_test(cx.doc, p, cx.selection_hit_options()).is_some_and(|hit| {
+            let leaf = compound_part_hit(cx.doc, hit.leaf, p, tol).unwrap_or(hit.leaf);
+            hit_segment(cx, &hit, leaf, p).is_none()
+        }) || Self::hidden_press_target(cx, ev, p).is_some()
+    }
+
     /// Selected art that a clipping mask hides at a press without Shift.
     fn hidden_press_target(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<NodeId> {
         if ev.mods.shift {
@@ -4328,7 +4337,7 @@ impl DirectSelectionTool {
             h.ancestry.push(part);
             h.leaf = part;
         }
-        let edge = if matches!(h.kind, HitKind::Stroke | HitKind::Outline) { segment_at(cx, h.leaf, p) } else { None };
+        let edge = hit_segment(cx, &h, h.leaf, p);
         // On an instance of a dynamic symbol a click picks the object of its art under the pointer;
         // a drag from it moves nothing (`object.transform` refuses while it is selected).
         if !self.shared
