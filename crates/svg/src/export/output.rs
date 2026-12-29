@@ -228,15 +228,28 @@ impl Writer<'_> {
     }
 
     /// Number the layers of the saved guides that the file gives no name to find them by: unnamed
-    /// ones, ones whose name XML can't hold, and all with Minimal object ids. Called after the named objects' ids are taken.
+    /// ones, ones whose name XML can't hold or another layer has too, and all with Minimal object ids.
+    /// Called after the named objects' ids are taken.
     pub(super) fn assign_guide_marks(&mut self) {
+        let guides = self.saved_guides();
+        if guides.is_empty() {
+            return;
+        }
+        // How many layers have each name.
+        let mut names: HashMap<String, usize> = HashMap::new();
+        self.doc.walk(|n| {
+            if let Some(name) = n.name.as_ref().filter(|_| n.is_layer()) {
+                *names.entry(name.clone()).or_default() += 1;
+            }
+        });
+        let is_unique = |name: &str| valid_xml_value(name) && names.get(name) == Some(&1);
         let mut marks = HashMap::new();
-        for layer in self.saved_guides().into_iter().filter_map(|g| g.layer) {
+        for layer in guides.into_iter().filter_map(|g| g.layer) {
             if marks.contains_key(&layer) {
                 continue;
             }
-            let named = self.names.contains_key(&layer) && self.doc.node(layer).and_then(|n| n.name.as_deref()).is_some_and(valid_xml_value);
-            if !named {
+            let is_named = self.names.contains_key(&layer) && self.doc.node(layer).and_then(|n| n.name.as_deref()).is_some_and(is_unique);
+            if !is_named {
                 marks.insert(layer, marks.len() + 1);
             }
         }

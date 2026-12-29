@@ -364,7 +364,19 @@ fn a_layer_with_an_empty_clip_path_stays() {
 
 #[test]
 fn a_layer_with_a_degenerate_clip_shape_stays_empty() {
-    for shape in [r#"<path d="M1 1z"/>"#, r#"<rect width="0px" height="10px"/>"#, r#"<rect width="10" height="-1"/>"#, r#"<circle r="0"/>"#] {
+    for shape in [
+        r#"<path d="M1 1z"/>"#,
+        r#"<rect width="0px" height="10px"/>"#,
+        r#"<rect width="10" height="-1"/>"#,
+        r#"<rect height="10"/>"#,
+        r#"<circle r="0"/>"#,
+        r#"<circle cx="5"/>"#,
+        r#"<ellipse rx="0" ry="5"/>"#,
+        r#"<polygon points="1 1"/>"#,
+        r#"<line x2="9" y2="9"/>"#,
+        r#"<g><rect width="10" height="10"/></g>"#,
+        r#"<rect width="10" height="10" style="display:none"/>"#,
+    ] {
         let svg = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
                 <defs><clipPath id="Empty">{shape}</clipPath></defs>
@@ -374,6 +386,48 @@ fn a_layer_with_a_degenerate_clip_shape_stays_empty() {
         let doc = import(&svg).unwrap();
         assert_eq!(outline(&doc), "L[]", "{shape}");
         assert_eq!(doc.layers[0].name.as_deref(), Some("Clipped"), "{shape}");
+    }
+}
+
+/// A clip path that an empty one clips shows nothing either, and of the clip paths with one id the last
+/// one outside metadata counts.
+#[test]
+fn a_layer_is_empty_when_the_clip_path_it_links_to_shows_nothing() {
+    let shape = r#"<rect width="50" height="50"/>"#;
+    for (defs, expected) in [
+        (format!(r##"<clipPath id="Clip" clip-path="url(#Outer)">{shape}</clipPath><clipPath id="Outer"/>"##), "L[]"),
+        (format!(r#"<clipPath id="Clip">{shape}</clipPath><clipPath id="Clip"/>"#), "L[]"),
+        (format!(r#"<clipPath id="Clip"/><clipPath id="Clip">{shape}</clipPath>"#), "L[o o]"),
+        (format!(r#"<clipPath id="Clip">{shape}</clipPath><metadata><clipPath id="Clip"/></metadata>"#), "L[o o]"),
+    ] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs>{defs}</defs>
+                <g id="Art" clip-path="url(#Clip)"><rect width="90" height="90"/></g></svg>"##
+        );
+        let doc = import(&svg).unwrap();
+        assert_eq!(outline(&doc), expected, "{defs}");
+        assert_eq!(doc.layers[0].name.as_deref(), Some("Art"), "{defs}");
+    }
+}
+
+/// Beside a group that only wraps the layers, or in such a group beside a layer, a layer that shows
+/// nothing is left out: with it, import would find no layers there. The others stay layers.
+#[test]
+fn a_layer_that_shows_nothing_leaves_wrapped_layers_apart() {
+    let clipped = r##"<g id="Clip" clip-path="url(#Open)"><rect width="10" height="10"/></g>"##;
+    let filtered = r##"<g filter="url(#Blur)"><g id="Empty" data-vc-layer="layer"/></g>"##;
+    let layers = r#"<g id="A"><rect width="10" height="10"/></g><g id="B"><rect x="20" width="10" height="10"/></g>"#;
+    for beside in [clipped, filtered] {
+        for open in ["<g>", r#"<g transform="translate(5 5)">"#] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/>
+                    <filter id="Blur"><feGaussianBlur stdDeviation="2"/></filter></defs>{beside}{open}{layers}</g></svg>"##
+            );
+            let doc = import(&svg).unwrap();
+            assert_eq!(outline(&doc), "L[o] L[o]", "{svg}");
+            let named: Vec<Option<&str>> = doc.layers.iter().map(|l| l.name.as_deref()).collect();
+            assert_eq!(named, [Some("A"), Some("B")], "{svg}");
+        }
     }
 }
 

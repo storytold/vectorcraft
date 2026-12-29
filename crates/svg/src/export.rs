@@ -921,8 +921,8 @@ struct Writer<'a> {
     layer_nest: usize,
     /// The layer whose identity is being written inside a mask or filter.
     wrapped_layer: Option<NodeId>,
-    /// The layers that hold saved ruler guides and have no name in the file, each with the number that
-    /// marks it ([`crate::import::GUIDE_LAYER`]).
+    /// The layers that hold saved ruler guides and have no name of their own in the file, each with the
+    /// number that marks it ([`crate::import::GUIDE_LAYER`]).
     guide_marks: HashMap<NodeId, usize>,
     /// An emitted attribute name requires an encoding wider than Latin-1.
     non_latin1_names: bool,

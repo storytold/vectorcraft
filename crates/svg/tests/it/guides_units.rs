@@ -611,17 +611,20 @@ fn a_guide_finds_a_layer_that_filter_regions_clip() {
     assert_eq!(guides, [(12.0, Some(back.layers[0].id))]);
 }
 
-/// A number that marks an element import makes no layer of, or no element, sends its guide to the
-/// default layer.
+/// A number that marks an element import makes no layer of (one without a layer's mark, or one in a
+/// plain group), or no element, sends its guide to the default layer.
 #[test]
 fn a_guide_with_a_number_that_marks_no_layer_goes_to_the_default_layer() {
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
         <vc:guide orientation="vertical" position="12" layer-mark="1"/><vc:guide orientation="vertical" position="14" layer-mark="9"/>
-    </vc:settings></metadata><g id="Only"><g data-vc-guide-layer="1"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></g></g></svg>"#;
+        <vc:guide orientation="vertical" position="16" layer-mark="2"/>
+    </vc:settings></metadata><g id="Only"><g data-vc-guide-layer="1"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></g>
+        <g id="Group"><g data-vc-layer="sublayer" data-vc-guide-layer="2"><rect y="20" width="9" height="9"/><rect y="40" width="9" height="9"/></g>
+            <rect y="60" width="9" height="9"/></g></g></svg>"#;
     let back = import(svg).unwrap();
     let guides: Vec<_> = back.ruler_guides().iter().map(|g| (g.pos, g.layer)).collect();
     let only = Some(back.layers[0].id);
-    assert_eq!(guides, [(12.0, only), (14.0, only)]);
+    assert_eq!(guides, [(12.0, only), (14.0, only), (16.0, only)]);
 }
 
 #[test]
@@ -638,7 +641,7 @@ fn a_guide_mark_does_not_keep_an_empty_ordinary_group() {
 }
 
 #[test]
-fn named_hidden_locked_guides_keep_their_state_and_use_the_first_duplicate_layer() {
+fn named_hidden_locked_guides_keep_their_state_and_their_layer_among_namesakes() {
     let mut d = doc();
     std::sync::Arc::make_mut(&mut d.layers[0]).name = Some("Duplicate".into());
     let later = d.add_layer(Some("Duplicate"));
@@ -651,7 +654,7 @@ fn named_hidden_locked_guides_keep_their_state_and_use_the_first_duplicate_layer
     let guide = guides.iter().find(|g| g.name.as_deref() == Some("Trim & \"safe\"")).expect("named guide retained");
     // Rounded as in `units_and_guides_reopen_where_the_art_is`: the root's size is written at the export's precision.
     assert_eq!((guide.vertical, (guide.pos * 1000.0).round() / 1000.0, guide.hidden, guide.locked), (true, 42.0, true, true));
-    assert_eq!(guide.layer, Some(back.layers[0].id), "duplicate names choose the first depth-first layer");
+    assert_eq!(guide.layer, Some(back.layers[1].id), "the layer that held it, not the one of the same name below");
     assert_eq!(guides.len(), 4, "only the guide on the other artboard is omitted");
 }
 
