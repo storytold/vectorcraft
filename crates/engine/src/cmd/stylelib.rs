@@ -18,6 +18,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, ClippingPathAt, Document, Grap
 
 use super::clipboard::resources::same_wrapped_now;
 use super::menucmds::squash;
+use super::object::CopyCount;
 use super::swatchlib::{
     FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, names_param, shown_id, shown_library_id, stem,
 };
@@ -154,14 +155,23 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 /// Pattern `name` of `lib` in `d`, with the brushes its tile strokes use brought along and named as
 /// in `d` ([`Brushes::bring_tile`]): the document's own when it has the same pattern (under any
 /// name), else the library's added (under a free name), its type wrapped with `wrap`. Returns the name
-/// it has in `d`.
-fn bring_pattern(d: &mut Document, lib: &StyleLibrary, name: &str, brushes: &mut Brushes, wrap: &mut AddedWrap) -> String {
-    let Some(def) = lib.patterns.iter().find(|p| p.name == name) else { return name.to_string() };
+/// it has in `d`. `copied` counts the tiles the command copies: an error when they would copy the opacity
+/// masks their objects share into too many objects ([`CopyCount::add_shared`]).
+fn bring_pattern(
+    d: &mut Document,
+    lib: &StyleLibrary,
+    name: &str,
+    brushes: &mut Brushes,
+    wrap: &mut AddedWrap,
+    copied: &mut CopyCount,
+) -> Result<String> {
+    let Some(def) = lib.patterns.iter().find(|p| p.name == name) else { return Ok(name.to_string()) };
     if let Some(same) = matching_pattern(d, def, brushes) {
         let (name, art) = (same.name.clone(), same.art.clone());
         brushes.restore_tile(&art);
-        return name;
+        return Ok(name);
     }
+    copied.add_shared(&def.art)?;
     let mut def = def.clone();
     brushes.bring_tile(&mut def.art);
     let new = unique_name(name, |n| d.pattern(n).is_some() || d.swatch_name_taken(n));
@@ -170,7 +180,7 @@ fn bring_pattern(d: &mut Document, lib: &StyleLibrary, name: &str, brushes: &mut
     art.iter_mut().for_each(|n| super::typecmd::refresh_bounds_in(d, n));
     super::patterncmds::add_pattern(d, PatternDef { name: new.clone(), art, ..def });
     wrap.resolve(d, |d, art| d.patterns.iter_mut().filter(|p| p.name == new).flat_map(|p| p.art.iter_mut()).for_each(art));
-    new
+    Ok(new)
 }
 
 fn copy_tile_art(d: &mut Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
@@ -235,7 +245,7 @@ fn same_tile(p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
 
 /// Library style `g` as a document style: its patterns brought along (`renamed`: library pattern
 /// name → its name in `d`, filled in as they come), the `brushes` its strokes and pattern tiles use
-/// too, and a free name and id. `wrap` is as in [`bring_pattern`].
+/// too, and a free name and id. `wrap`, `copied` and the error are as in [`bring_pattern`].
 fn adopt(
     d: &mut Document,
     lib: &StyleLibrary,
@@ -243,17 +253,22 @@ fn adopt(
     renamed: &mut HashMap<String, String>,
     brushes: &mut Brushes,
     wrap: &mut AddedWrap,
-) -> GraphicStyle {
+    copied: &mut CopyCount,
+) -> Result<GraphicStyle> {
     let mut g = g.clone();
     for it in &mut g.appearance.items {
         if let Paint::Pattern { pattern, .. } = it.paint_mut() {
-            *pattern = renamed.entry(pattern.clone()).or_insert_with_key(|n| bring_pattern(d, lib, n, brushes, wrap)).clone();
+            let new = match renamed.get(pattern.as_str()) {
+                Some(new) => new.clone(),
+                None => bring_pattern(d, lib, pattern, brushes, wrap, copied)?,
+            };
+            renamed.insert(std::mem::replace(pattern, new.clone()), new);
         }
     }
     brushes.bring(&mut g);
     g.name = unique_name(&g.name, |n| d.graphic_style(n).is_some());
     g.id = d.next_graphic_style_id();
-    g
+    Ok(g)
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -322,6 +337,8 @@ type PlacedStyles = Vec<(String, bool)>;
 
 /// The names of the styles `picked` of `lib` in the document, with whether each was added, whether a
 /// style or a brush was added, and the warning when type in the patterns added keeps its wrap shapes.
+/// An error when the patterns added would copy the opacity masks that objects of their tiles share into
+/// too many objects ([`bring_pattern`]).
 fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<(PlacedStyles, bool, Option<&'static str>)> {
     let d = &s.doc()?.doc;
     let mut brushes = Brushes::new(d, lib);
@@ -364,20 +381,20 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
         return Ok((existing.into_iter().flatten().map(|name| (name, false)).collect(), false, None));
     }
     s.edit("Add to Graphic Styles", |d, _| {
-        let mut wrap = AddedWrap::new();
+        let (mut wrap, mut copied) = (AddedWrap::new(), CopyCount::default());
         let placed = picked
             .iter()
             .zip(existing)
             .map(|(g, existing)| {
                 if let Some(name) = existing {
-                    return (name, false);
+                    return Ok((name, false));
                 }
-                let new = adopt(d, lib, g, &mut renamed, &mut brushes, &mut wrap);
+                let new = adopt(d, lib, g, &mut renamed, &mut brushes, &mut wrap, &mut copied)?;
                 let name = new.name.clone();
                 d.graphic_styles.push(new);
-                (name, true)
+                Ok((name, true))
             })
-            .collect();
+            .collect::<Result<PlacedStyles>>()?;
         brushes.store(d);
         Ok((placed, true, wrap.note()))
     })
@@ -594,6 +611,46 @@ mod tests {
         let brushes = Brushes::new(&d, &lib);
         assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none());
         assert!(!matches_plain_style(&d, &lib, &brushes, &have, &wanted));
+    }
+
+    /// A style is not added when its pattern would copy an opacity mask that the tile's objects share into
+    /// too many objects. A smaller tile is added, with a mask of its own for each object.
+    #[test]
+    fn a_style_whose_pattern_shares_a_large_opacity_mask_is_not_added() {
+        let square = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default());
+        let group = Node::group(NodeId(1), (2..1001).map(|id| Arc::new(square(id))).collect());
+        let mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+        let tile = (1001..1253).map(|id| Arc::new(square(id).with_mask(mask.clone()))).collect();
+        let mut appearance = Appearance::default();
+        appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Marks"));
+        let mut lib = StyleLibrary {
+            styles: vec![GraphicStyle::new("Marked", appearance)],
+            patterns: vec![PatternDef::new("Marks", tile)],
+            ..Default::default()
+        };
+        let mut s = crate::Session::new();
+        s.execute("file.new", &serde_json::json!({"width": 200, "height": 100})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let steps = s.doc().unwrap().history.undo.len();
+
+        let error = super::add_plain(&mut s, &lib, &[&lib.styles[0]]).unwrap_err().to_string();
+        assert!(error.contains("would hold too many objects (at most 250000)"), "{error}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+
+        // The first pattern is within the limit, and the two together are over it.
+        let rest = lib.patterns[0].art.split_off(200);
+        lib.patterns.push(PatternDef::new("Rest", rest));
+        let mut appearance = Appearance::default();
+        appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Rest"));
+        lib.styles.push(GraphicStyle::new("Second", appearance));
+        super::add_plain(&mut s, &lib, &[&lib.styles[0], &lib.styles[1]]).unwrap_err();
+        assert_eq!(s.doc().unwrap().doc, before);
+
+        lib.patterns[0].art.truncate(3);
+        super::add_plain(&mut s, &lib, &[&lib.styles[0]]).unwrap();
+        let art = &s.doc().unwrap().doc.pattern("Marks").unwrap().art;
+        assert_eq!((art.len(), crate::cmd::object::shared_mask_objects(art.iter().map(|n| &**n))), (3, 0));
     }
 
     /// A tile that strokes with a brush the library doesn't hold stops only the save: the check a

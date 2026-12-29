@@ -257,9 +257,10 @@ const COPY_PNG_SIDE: f64 = 4096.0;
 const MIN_COPY_PNG_SCALE: f64 = 0.01;
 /// What Copy says when the art is too large for its PNG.
 const TOO_LARGE_FOR_PNG: &str = "The art is too large to copy as a picture: other apps get no PNG of it";
-/// What Copy says when the formats would hold the opacity mask that the objects share too many times
-/// ([`Clipboard::mask_note`]).
-const TOO_MANY_MASK_COPIES: &str = "The objects share an opacity mask that is too large to copy for each of them: other apps get no art";
+/// What Copy says when the formats would hold an opacity mask that the objects, or those in the art of the
+/// patterns and symbols they use, share too many times ([`Clipboard::mask_note`]).
+const TOO_MANY_MASK_COPIES: &str =
+    "The objects, or the patterns and symbols they use, share an opacity mask that is too large to copy for each object: other apps get no art";
 /// The note of a picture cut to the objects' visual bounds ([`Clipboard::cropped`]).
 const CUT_TO_VISUAL_BOUNDS: &str =
     "The copied art reaches past the largest canvas: its picture is cut to the objects' visual bounds, and any art outside them is left out";

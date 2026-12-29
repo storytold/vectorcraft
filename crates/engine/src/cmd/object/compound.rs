@@ -250,7 +250,7 @@ pub(crate) fn check_mask_copies(d: &Document, containers: impl IntoIterator<Item
 
 /// Counts what copies of objects with new ids hold, walking the art of each opacity mask once.
 #[derive(Default)]
-struct CopyCount {
+pub(crate) struct CopyCount {
     /// How many objects a copy of each mask's art makes, by the address of the art.
     sizes: std::collections::HashMap<*const Node, usize>,
     /// How many objects the copies of each mask after the first hold, for all the masks.
@@ -276,6 +276,15 @@ impl CopyCount {
             objects = objects.saturating_add(size);
         });
         objects
+    }
+
+    /// Counts a copy of `art` too, which stays in place while the count goes on. An error when the copies
+    /// counted would copy the opacity masks shared in them into too many objects ([`shared_mask_objects`]).
+    pub(crate) fn add_shared(&mut self, art: &[Arc<Node>]) -> Result<()> {
+        for n in art {
+            self.count(n);
+        }
+        check_mask_objects(self.shared)
     }
 }
 
@@ -1208,6 +1217,93 @@ mod tests {
         assert_eq!(shared_mask_objects([&*copy]), 0, "each path of the copy has a mask of its own");
     }
 
+    /// A recolor of an object painted with a pattern makes a new pattern, with a mask for each object of its
+    /// tile. Over the limit neither the object nor the patterns change.
+    #[test]
+    fn a_recolor_of_a_pattern_that_shares_a_large_opacity_mask_is_refused() {
+        let painted_with = |count: usize| {
+            let (mut s, ..) = masked_compound(1, 1000);
+            let [painted, _] = add_definitions_with_the_first_mask(&mut s, count);
+            s.edit("Fill", |d, _| {
+                let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                for n in d.patterns.iter_mut().find(|p| p.name == "Marks").unwrap().art.iter_mut() {
+                    Arc::make_mut(n).appearance = Appearance::basic(black.clone(), vectorcraft_color::Paint::None, 0.0).into();
+                }
+                Ok(())
+            })
+            .unwrap();
+            (s, json!({"ids": [painted]}))
+        };
+        let (mut s, ids) = painted_with(252);
+        assert_refused(&mut s, &[("edit.colors.invert", ids)]);
+
+        let (mut s, ids) = painted_with(3);
+        let had = s.doc().unwrap().doc.patterns.len();
+        s.execute("edit.colors.invert", &ids).unwrap();
+        let patterns = &s.doc().unwrap().doc.patterns;
+        assert_eq!(patterns.len(), had + 1);
+        let art = &patterns.last().unwrap().art;
+        assert_eq!((art.len(), shared_mask_objects(art.iter().map(|n| &**n))), (3, 0), "each path has a mask of its own");
+    }
+
+    /// Save a Copy counts the masks shared by the art on the pattern's editing layer.
+    #[test]
+    fn a_copy_of_an_edited_pattern_that_shares_a_large_opacity_mask_is_not_saved() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        add_definitions_with_the_first_mask(&mut s, 1);
+        s.execute("object.pattern.edit", &json!({"name": "Marks"})).unwrap();
+        s.edit("Paths", |d, _| {
+            let layer = d.pattern_edit.as_ref().unwrap().layer;
+            let mask = d.layers[0].children().unwrap()[0].extras().mask.clone();
+            assert!(mask.is_some());
+            for _ in 0..252 {
+                let n = Node::path(d.alloc_id(), PathData::default(), Appearance::default()).with_mask(mask.clone());
+                d.insert(Some(layer), usize::MAX, n)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_refused(&mut s, &[("object.pattern.saveCopy", json!({}))]);
+    }
+
+    /// A brush library counts the masks shared in the pattern that the art of a brush is painted with.
+    #[test]
+    fn a_brush_painted_with_a_pattern_that_shares_a_large_opacity_mask_is_not_saved() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        let [painted, _] = add_definitions_with_the_first_mask(&mut s, 252);
+        s.execute("select.set", &json!({"ids": [painted]})).unwrap();
+        let name = s.execute("brush.new", &json!({"type": "art"})).unwrap()["name"].clone();
+        assert_refused(&mut s, &[("brush.saveLibrary", json!({"names": [name]}))]);
+    }
+
+    /// Type painted with a pattern counts the masks shared in the pattern when its look goes into a library
+    /// and when its characters are pasted into another document.
+    #[test]
+    fn type_painted_with_a_pattern_that_shares_a_large_opacity_mask_is_refused() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        add_definitions_with_the_first_mask(&mut s, 252);
+        let type_in = |s: &mut Session| s.execute("text.create", &json!({"x": 20, "y": 60, "text": "Marks"})).unwrap()["id"].as_u64().unwrap();
+        let id = type_in(&mut s);
+        s.edit("Paint", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("not type") };
+            for r in &mut t.runs {
+                r.style.fill = vectorcraft_doc::pattern::pattern_paint("Marks");
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        assert_refused(&mut s, &[("library.add", json!({"kind": "charStyle"}))]);
+        assert!(s.libraries.current().is_none(), "no library is made for the style");
+
+        let copied = crate::cmd::clipboard::Clipboard::of_type(s.doc().unwrap(), NodeId(id), Some(0..usize::MAX)).unwrap();
+        s.clipboard = copied;
+        assert_eq!(s.clipboard.shared_definition_masks, 251_000);
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let into = type_in(&mut s);
+        assert_refused(&mut s, &[("text.paste", json!({"id": into, "start": 0, "end": 0}))]);
+    }
+
     /// Art made into a pattern, a symbol or a brush gets a mask for each object, so it has the same limit.
     #[test]
     fn definitions_of_objects_that_share_a_large_opacity_mask_are_refused() {
@@ -1220,6 +1316,7 @@ mod tests {
             ("object.pattern.replaceArt", json!({"name": "Marks"})),
             ("symbol.new", json!({})),
             ("symbol.new", json!({"keepArt": true})),
+            ("symbol.update", json!({"name": "Mark"})),
             ("symbol.duplicateLinked", json!({})),
             ("brush.new", json!({"type": "art"})),
             ("brush.selectionArt", json!({})),

@@ -3325,15 +3325,18 @@ fn designs_used(defs: &Defs<'_>, names: &[String]) -> Used {
 
 /// A document holding `src`'s graph designs and the swatches, patterns, symbols, styles, brushes
 /// and images their art uses, and nothing else: what a document opened as a library keeps for the
-/// Graph Column and Graph Marker dialogs. `None` when `src` has no graph designs.
-pub(crate) fn graph_design_library(src: &Document) -> Option<Document> {
+/// Graph Column and Graph Marker dialogs. `None` when `src` has no graph designs. An error when the
+/// document would copy the opacity masks shared in that art into too many objects
+/// ([`Clipboard::check_document_masks`]).
+pub(crate) fn graph_design_library(src: &Document) -> Result<Option<Document>> {
     if src.graph_designs.is_empty() {
-        return None;
+        return Ok(None);
     }
     let names: Vec<String> = src.graph_designs.iter().map(|g| g.name.clone()).collect();
     let library = OnceCell::new();
     let used = designs_used(&Defs::of(src, &library), &names);
     let clip = Clipboard::with_used(src, &used, &library, vec![]);
+    clip.check_document_masks()?;
     let mut d = clip.to_document();
     // A new document's default swatches and graphic styles give way to the source's of the same
     // name or id, so a design draws with the source's.
@@ -3358,7 +3361,7 @@ pub(crate) fn graph_design_library(src: &Document) -> Option<Document> {
         options.give(&mut d, name);
     }
     d.title = src.title.clone();
-    Some(d)
+    Ok(Some(d))
 }
 
 /// Add graph designs `names` of `src` to `d`, with the swatches, patterns, symbols, styles,
