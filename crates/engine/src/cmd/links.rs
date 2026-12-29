@@ -57,6 +57,11 @@ use super::{
     text_param,
 };
 
+mod relink_files;
+
+pub use relink_files::{RelinkCall, RelinkJob, RelinkLinks, RelinkRead};
+use relink_files::{RelinkFailure, RelinkFile, RelinkTarget};
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "view.showMissingLinks", "Show Missing Links", ["View"], None,
@@ -5175,18 +5180,8 @@ fn each_paths(p: &Value, cmd: &str) -> Result<Vec<(Vec<NodeId>, String)>> {
     Ok(out)
 }
 
-type RelinkImageGroups = BTreeMap<BTreeMap<String, String>, Vec<NodeId>>;
-
-fn read_relinked_images(link: &LinkInfo, img: Option<RasterImage>, images: RelinkImageGroups) -> Result<Vec<(Vec<NodeId>, FileRead)>> {
-    let Some(img) = img else { return Ok(vec![]) };
-    images
-        .into_iter()
-        .map(|(plate_names, ids)| {
-            let read = rename_link_image((LinkInfo { plate_names, ..link.clone() }, img.clone()))?;
-            Ok((ids, read))
-        })
-        .collect()
-}
+type PlateNames = BTreeMap<String, String>;
+type RelinkImageGroups = BTreeMap<PlateNames, Vec<NodeId>>;
 
 /// The other stored objects of `doc`, looking from `base`, linked to the same files as `ids`, each once.
 /// `there` tells whether a file is at a path. As in [`locate`], it is asked only about the [`places`] of
@@ -5235,14 +5230,32 @@ fn preserve_param(p: &Value, command: &str) -> Result<Option<Preserve>> {
     preserve.map(Some).ok_or_else(|| bad(command, format!("preserve `{v}` is not transforms|bounds|fileDimensions|fit|fill")))
 }
 
-fn relink(s: &mut Session, p: &Value) -> Result<Value> {
+/// What `links.relink` does, decided before it reads a file.
+struct RelinkPlan {
+    preserve: Option<Preserve>,
+    /// The folder the files are copied into, with copy.
+    copy_to: Option<PathBuf>,
+    /// The objects the call starts from, including those with no match in the folder.
+    ids: Vec<NodeId>,
+    /// The files to read, each with the objects that go to it.
+    files: Vec<(Vec<NodeId>, String)>,
+    /// The names of the files that aren't in the folder.
+    not_found: Vec<String>,
+    /// Whether each candidate path was found in the folder.
+    folder_files: BTreeMap<String, bool>,
+    /// Whether the files are the ones of the images' names in the folder that `folder` gives.
+    by_folder: bool,
+}
+
+/// What `links.relink` with `p` does in the document of `st`, whose art is `doc` ([`with_brush_art`]).
+/// Uses the folder results in `ahead` for paths it covers.
+fn relink_plan(st: &crate::DocState, doc: &Document, p: &Value, ahead: Option<&RelinkRead>) -> Result<RelinkPlan> {
     const C: &str = "links.relink";
     let preserve = preserve_param(p, C)?;
     let scope = match p.get("scope").filter(|v| !v.is_null()) {
         None => Scope::Selected,
         Some(v) => v.as_str().and_then(Scope::from_id).ok_or_else(|| bad(C, format!("scope {v} is not each|selected|all|missingInFolder")))?,
     };
-    let st = s.doc()?;
     // A null counts as left out.
     let text = |key: &str| if p[key].is_null() { Ok(None) } else { recorded_text(p, key, C) };
     let (path_param, folder_param) = (text("path")?, text("folder")?);
@@ -5266,10 +5279,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             Some(Path::new(&doc).parent().map(Path::to_path_buf).ok_or_else(no_folder)?)
         }
     };
-    let doc = with_brush_art(&st.doc);
     // An image or a placed document, with its link.
     let image = |id: &NodeId| {
-        stored(&doc, *id).and_then(|n| match &n.kind {
+        stored(doc, *id).and_then(|n| match &n.kind {
             NodeKind::Image(im) => Some(im.link.as_ref()),
             NodeKind::PlacedDocument(p) => Some(Some(&p.link)),
             _ => None,
@@ -5296,104 +5308,95 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select the images to relink, or pass ids"));
     }
     if scope == Scope::All {
-        let more = other_instances(&doc, LinkBase::of(st), &ids, |path| file_stamp(path).is_some());
+        let more = other_instances(doc, LinkBase::of(st), &ids, |path| file_stamp(path).is_some());
         ids.extend(more);
     }
-    if copy_to.is_some() && ids.iter().any(|id| matches!(stored(&doc, *id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_)))) {
+    if copy_to.is_some() && ids.iter().any(|id| matches!(stored(doc, *id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_)))) {
         return Err(bad(C, "copy takes images only: relink placed documents where their files are"));
     }
-    // (ids, the file) per file to read.
+    let by_folder = folder_param.is_some() && path_param.is_none();
     let mut files: Vec<(Vec<NodeId>, String)> = vec![];
     let mut not_found = vec![];
+    let mut folder_files = BTreeMap::new();
+    let mut in_folder = |path: &str| {
+        let look = || ahead.and_then(|read| read.folder_file(path)).unwrap_or_else(|| file_stamp(path).is_some());
+        *folder_files.entry(path.to_owned()).or_insert_with(look)
+    };
     match (each, path_param, folder_param) {
         (Some(each), _, _) => files = each,
         (None, Some(path), _) if scope == Scope::MissingInFolder => {
             let path = absolute_path(path);
             let given: BTreeSet<NodeId> = ids.iter().copied().collect();
-            files.push((ids, path));
-            missing_in_folder(st, &given, copy_to.is_some(), &mut files, &mut not_found);
+            files.push((ids.clone(), path));
+            missing_in_folder(st, &given, copy_to.is_some(), in_folder, &mut files, &mut not_found);
         }
-        (None, Some(path), _) => files.push((ids, absolute_path(path))),
+        (None, Some(path), _) => files.push((ids.clone(), absolute_path(path))),
         (None, None, Some(dir)) => {
             // Each file found is checked again as it is read: a script may be allowed the file and not the folder.
             let roots = crate::file_access::current();
             roots.map_or(Ok(()), |roots| roots.check(dir, crate::file_access::Access::Read)).map_err(EngineError::Other)?;
-            for id in ids {
+            for &id in &ids {
                 let Some(link) = image(&id).flatten() else { continue };
                 let path = absolute_path(&Path::new(dir).join(link.name()).to_string_lossy());
+                let found = in_folder(&path);
                 match files.iter_mut().find(|(_, p)| *p == path) {
                     Some((ids, _)) => ids.push(id),
-                    None if file_stamp(&path).is_some() => files.push((vec![id], path)),
+                    None if found => files.push((vec![id], path)),
                     None => not_found.push(link.name().to_string()),
                 }
             }
         }
         (None, None, None) => return Err(bad(C, "give path (a file) or folder")),
     }
+    Ok(RelinkPlan { preserve, copy_to, ids, files, not_found, folder_files, by_folder })
+}
+
+fn relink(s: &mut Session, p: &Value) -> Result<Value> {
+    // What was read ahead stays for the other calls of the same operation.
+    let ahead = s.relink_hand_off.take();
+    let done = relink_with(s, p, ahead.as_ref());
+    s.relink_hand_off = ahead;
+    done
+}
+
+/// `links.relink` with `p`, which reads the files that `ahead` does not hold.
+fn relink_with(s: &mut Session, p: &Value, ahead: Option<&RelinkRead>) -> Result<Value> {
+    const C: &str = "links.relink";
+    let st = s.doc()?;
+    let doc = with_brush_art(&st.doc);
+    let RelinkPlan { preserve, copy_to, files, mut not_found, .. } = relink_plan(st, &doc, p, ahead)?;
     // Every file is read and checked before any is copied. A linked image keeps its file's pixels;
     // the CMYK policy says which profile its inks show through.
     let policies = fileio::ImagePolicies::of(&st.doc);
+    let ahead = ahead.filter(|read| read.follows(&policies));
     let mut profile_notes = ProfileNotes::default();
     let mut checked = vec![];
     for (ids, path) in files {
-        let bytes = fileio::share_file(read_file(&path)?);
-        let mut dcs = None;
-        // Images show the file; placed documents each show their artboard or page of it.
-        let mut images = RelinkImageGroups::new();
-        let mut documents: Vec<((u32, bool, PageBox), Vec<NodeId>)> = vec![];
-        for id in ids {
-            match stored(&doc, id).map(|n| &n.kind) {
-                Some(NodeKind::PlacedDocument(pl))
-                    if is_unread(&doc, &pl.link, &pl.key, true) && *dcs.get_or_insert_with(|| super::place::dcs::is_dcs(&bytes)) =>
-                {
-                    images.entry(pl.link.plate_names.clone()).or_default().push(id);
-                }
-                Some(NodeKind::PlacedDocument(pl)) => {
-                    let k = (pl.page(), pl.bounding, pl.page_box);
-                    match documents.iter_mut().find(|(e, _)| *e == k) {
-                        Some((_, ids)) => ids.push(id),
-                        None => documents.push((k, vec![id])),
-                    }
-                }
-                Some(NodeKind::Image(im)) => {
-                    images.entry(im.link.as_ref().map(|link| link.plate_names.clone()).unwrap_or_default()).or_default().push(id)
-                }
-                _ => images.entry(BTreeMap::new()).or_default().push(id),
+        let target = RelinkTarget::new(&doc, &ids, &path, copy_to.is_some());
+        let read = ahead.and_then(|ahead| ahead.file(&target)).unwrap_or_else(|| target.read(&policies));
+        let report = |failed: RelinkFailure| {
+            if failed.not_an_image && s.image_only.get().is_some() {
+                s.image_only.set(Some(false));
             }
-        }
-        // Read before it is copied: a file that can't be shown isn't copied.
-        let img = if images.is_empty() {
-            None
-        } else {
-            let mut img = linked_image(&bytes, Some(&path), Some(&ShownInks::taken_in(&policies))).map_err(|e| {
-                if matches!(e, EngineError::Cancelled) {
-                    return e;
-                }
-                // A file in no image format; a damaged image keeps its own error.
-                if s.image_only.get().is_some() && !fileio::is_raster_image(&bytes) && !super::place::dcs::is_dcs(&bytes) {
-                    s.image_only.set(Some(false));
-                }
-                bad(C, format!("{path}: {e}"))
-            })?;
-            let note = policies.choose_linked_profile(&mut img);
-            if let Some(note) = note.filter(|note| fileio::keep_policy_note(note, img.note.as_slice())) {
-                profile_notes.add(&path, note);
-            }
-            Some(img)
+            failed.error
         };
-        // A copy beside the document would point at plate files it can't find there.
-        if copy_to.is_some() && img.as_ref().is_some_and(|img| !img.blob.plate_files().is_empty()) {
-            return Err(bad(C, format!("{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are")));
-        }
+        let mut file = read.map_err(report)?;
+        // Images show the file; placed documents each show their artboard or page of it.
+        let uses = file.uses(&doc, &ids);
+        file.check_image(&uses.images).map_err(report)?;
         let mut sources = vec![];
-        for ((page, bounding, page_box), ids) in documents {
-            sources.push((page, ids, super::place::document::source(&path, &bytes, Some(&path), page, bounding, page_box, C)?));
+        for (page, ids) in uses.documents {
+            let source = file.page(&page).cloned().ok_or_else(|| bad(C, format!("{path}: page {} was not read", page.0)))?;
+            sources.push((page.0, ids, source.map_err(|failed| failed.error)?));
         }
-        // The bytes are kept only to be copied, the file as it was checked.
-        let link = link_info(&path, &bytes);
-        let image_reads = read_relinked_images(&link, img, images)?;
-        let bytes = copy_to.is_some().then_some(bytes);
-        checked.push((path, link, bytes, image_reads, sources));
+        let image_reads = file.take_images(uses.images)?;
+        let RelinkFile { link, bytes, profile_note, .. } = file;
+        if !image_reads.is_empty()
+            && let Some(note) = profile_note
+        {
+            profile_notes.add(&path, note);
+        }
+        checked.push((path, link, bytes.filter(|_| copy_to.is_some()), image_reads, sources));
     }
     let mut reads = vec![];
     let (mut copied, mut kept): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
@@ -5478,11 +5481,13 @@ fn unpreserved_note(doc: &Document, reads: &[(Vec<NodeId>, Read)]) -> Option<Str
 
 /// `links.relink {scope: "missingInFolder"}`: the other missing links of `st` (not `given`; only
 /// images when `images_only`, as copy takes), each added to `files` with the file of its name in
-/// the folder of the first file there; names not there go to `not_found`.
+/// the folder of the first file there; names not there, as `in_folder` tells of a path, go to
+/// `not_found`.
 fn missing_in_folder(
     st: &crate::DocState,
     given: &BTreeSet<NodeId>,
     images_only: bool,
+    mut in_folder: impl FnMut(&str) -> bool,
     files: &mut Vec<(Vec<NodeId>, String)>,
     not_found: &mut Vec<String>,
 ) {
@@ -5495,7 +5500,7 @@ fn missing_in_folder(
         let found = absolute_path(&dir.join(g.link.name()).to_string_lossy());
         match files.iter_mut().find(|(_, p)| *p == found) {
             Some((ids, _)) => ids.extend(rest),
-            None if file_stamp(&found).is_some() => files.push((rest, found)),
+            None if in_folder(&found) => files.push((rest, found)),
             None => not_found.push(g.link.name().to_string()),
         }
     }
@@ -6128,7 +6133,8 @@ fn same_link(a: &LinkGiven, b: &LinkGiven) -> bool {
     }
 }
 
-/// The linked objects an [`EmbedJob`] embeds, each with the link it had when the job was made.
+/// Linked objects, such as those an [`EmbedJob`] embeds, each with the link it had when the job was made
+/// or when [`Session::links_of`] was asked.
 #[derive(Clone, Debug)]
 pub struct EmbedLinks(Vec<(NodeId, LinkGiven)>);
 
@@ -7091,10 +7097,6 @@ impl Session {
     pub fn prepare_embed(&self, p: &Value) -> Option<EmbedJob> {
         let st = self.active()?;
         let policies = fileio::ImagePolicies::of(&st.doc);
-        // Every image shows its file's own pixels, which the policies keep.
-        if policies.keep_all() && !st.doc.images.values().any(ImageBlob::is_proxy) {
-            return None;
-        }
         let doc = with_brush_art(&st.doc);
         let ids = embed_ids(st, &doc, p).ok()?;
         let images: Vec<Group> = groups_by_relative(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()).collect();
@@ -7127,6 +7129,20 @@ impl Session {
     /// counts again only when the relink is undone.
     pub fn still_linked(&self, links: &EmbedLinks) -> Vec<u64> {
         self.active().map_or_else(Vec::new, |st| ids_json(&links.left(&with_brush_art(&st.doc))))
+    }
+
+    /// The links that the objects `ids` of the active document have now.
+    pub fn links_of(&self, ids: &[Value]) -> EmbedLinks {
+        let Some(st) = self.active() else { return EmbedLinks(vec![]) };
+        let doc = with_brush_art(&st.doc);
+        let ids = ids.iter().filter_map(Value::as_u64).map(NodeId);
+        EmbedLinks(ids.filter_map(|id| Some((id, link_given(&doc, id)?))).collect())
+    }
+
+    /// The objects of `links` that were deleted or linked to other files since ([`Self::still_linked`]).
+    pub fn links_lost(&self, links: &EmbedLinks) -> BTreeSet<u64> {
+        let still: BTreeSet<u64> = self.still_linked(links).into_iter().collect();
+        links.0.iter().map(|(id, _)| id.0).filter(|id| !still.contains(id)).collect()
     }
 
     /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor

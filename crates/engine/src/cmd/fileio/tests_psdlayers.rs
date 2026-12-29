@@ -1690,6 +1690,30 @@ fn cmyk_layers_that_cant_be_converted_show_through_the_files_profile() {
     }
 }
 
+/// Under Convert to Working Space, CMYK layers whose profile has nothing to convert with keep their
+/// inks, opened and placed, and one warning says so for all of them.
+#[test]
+fn cmyk_layers_whose_profile_converts_nothing_are_warned_of_once() {
+    use vectorcraft_color::cms;
+    // The header of a CMYK profile, with no tags.
+    let mut empty = vec![0u8; 400];
+    for (at, bytes) in [(0, &400u32.to_be_bytes()), (8, &[4, 0, 0, 0]), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+        empty[at..at + 4].copy_from_slice(bytes);
+    }
+    assert!(!cms::IccProfile::from_bytes(None, &empty).unwrap().usable());
+    let ink = |name, x| L { inks: Some([191, 127, 63, 223]), ..layer(name, [0, x, 2, x + 2], [0, 0, 0, 255]) };
+    let f = cmyk_file(4, 4, &[ink("Left", 0), ink("Right", 2)], 8, &image_resource(&empty));
+    let settings = cms::ColorSettings { cmyk_policy: cms::Policy::Convert, ..Default::default() };
+    let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    let opened = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({"layers": true})).1);
+    let placed = cms::with_active(active, || place(&f, json!({"layers": true})).1.unwrap());
+    for (how, r) in [("opened", opened), ("placed", placed)] {
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{how}: {warnings:?}");
+        assert!(warnings[0].as_str().unwrap().contains("did not change the image"), "{how}: {warnings:?}");
+    }
+}
+
 /// Opened with its layers, a file's opaque CMYK layers follow Color Settings' CMYK policy too, with
 /// one warning that says what became of their profile, and the document opens with unsaved changes.
 #[test]

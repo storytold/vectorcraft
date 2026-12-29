@@ -1074,8 +1074,8 @@ results leave their pick as it is), `copy` (Copy into the document's folder, sho
 `searchFolder`. `ui.dialog.set {field: "searchFolder", value}` then `ui.dialog.confirm` searches that folder and keeps
 the dialog open. The fields change as frames draw the dialog; `links.findFiles {}` reports the search directly.
 `ui.dialog.confirm` without `searchFolder` is Relink: each row with a file runs `links.relink {ids, path, copy}`, one
-undo step each (`copy` for images only: a placed document is relinked where its file is), and it returns `{relinked,
-failed}`; the status line names the first file that failed. With `back` (opened from `missingLinks`), the rows left
+undo step each (`copy` for images only: a placed document is relinked where its file is); the status line counts the
+images relinked and names the first file that failed. With `back` (opened from `missingLinks`), the rows left
 without a file and those that failed go back to that dialog, then the modified files are offered for update.
 `ui.dialog.cancel` closes it and stops its search. `ui.findLinksInFolder {folder?, ids?}` (Find in Folder… in the Links
 panel menu) asks for a folder (or takes `folder`), then opens the dialog for the files of `ids`, else of the selected
@@ -1240,7 +1240,12 @@ and `ui.relinkDialog` fails. `ui.dialog.set {field: "path", value}` then `ui.dia
 `links.relink {ids, path, scope}` as one undo step; without `path` a file is picked. With `scope: "each"`, each confirm
 takes `path` (or picks a file) for the next row of `links`, adds it to `paths` and keeps the dialog open, returning
 `{next}` (the next row's name); the last row's confirm runs `links.relink {scope: "each", paths}` for every row as one
-undo step. The Links panel (`window.panel {panel: "links"}`) shows `links.list` and the first selected image's
+undo step. In the desktop app this dialog, `missingLinks`, `findLinks`, Relink to Folder and Replace Image read their
+files off the UI thread: the dialog closes, `ui.inspect` lists the files in `placing`, and the links change once they are
+read, for the objects that are still there. `file.cancelPlace` drops them, and ends the questions of
+`missingLinks` as its Cancel does. Otherwise the status bar says how many images were relinked or why a file can't be
+read. `engine.execute` `links.relink` reads its files at once.
+The Links panel (`window.panel {panel: "links"}`) shows `links.list` and the first selected image's
 `links.info`; `links.editOriginal` and `links.reveal` (Edit › Edit Original, Show in Folder) hand the linked file to
 the system and return `{path}`, the place where the file was found. Edit Original opens only a regular file whose extension is a format `document.open`
 reads. Both answer a control request with an error, except Edit Original of a placed document (which opens in a tab).

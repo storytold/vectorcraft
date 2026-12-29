@@ -4288,6 +4288,79 @@ fn images_converted_ahead_embed_as_at_once() {
     }
 }
 
+/// The file [`Session::prepare_relink`] read ahead is the one `links.relink` points its image at, shown
+/// as the command shows it at once. A hand-off decoded with older settings is used after it is decoded
+/// again with the current settings. Otherwise the command reads the file itself.
+#[test]
+fn a_file_read_ahead_of_a_relink_follows_the_color_settings_in_force() {
+    use vectorcraft_engine::cmd::fileio::ImagePolicies;
+    let _g = settings();
+    let dir = fresh_dir("relink-ahead");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let (first, second) = (dir.join("first.png"), dir.join("magenta.tif"));
+    std::fs::write(&first, untagged_green_png()).unwrap();
+    for (read_with, then) in [("preserveEmbedded", "preserveEmbedded"), ("preserveEmbedded", "off"), ("off", "convert")] {
+        let relinked = |ahead: bool, again: bool| {
+            std::fs::write(&second, magenta_cmyk_tiff(Some(&icc))).unwrap();
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": read_with}));
+            exec(&mut s, "file.place", json!({"path": first}));
+            let p = json!({"ids": [image_nodes(&s)[0].id.0], "path": second});
+            let read = ahead.then(|| s.prepare_relink(std::slice::from_ref(&p)).unwrap().read().unwrap());
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": then}));
+            let now = ImagePolicies::of(&s.doc().unwrap().doc);
+            let read = read.map(|read| {
+                assert_eq!(read.follows(&now), read_with == then, "{read_with}, then {then}");
+                if again { read.with_policies(now).unwrap() } else { read }
+            });
+            if again {
+                std::fs::write(&second, b"no picture").unwrap();
+            }
+            s.hand_in_relink(read);
+            let r = exec(&mut s, "links.relink", p);
+            assert_eq!(r["relinked"].as_array().map(Vec::len), Some(1), "{r}");
+            (shown_through_own(&s), drawn_image(&s), only_image(&s).0.cmyk_icc_profile())
+        };
+        let at_once = relinked(false, false);
+        assert_eq!((&at_once.0, at_once.2.as_deref()), (&vec![then != "off"], Some(&*icc)));
+        assert_eq!(relinked(true, false), at_once, "{read_with}, then {then}");
+        assert_eq!(relinked(true, true), at_once, "{read_with}, then {then}, read again");
+    }
+}
+
+#[test]
+fn a_relink_redecodes_the_original_bytes_after_color_settings_change() {
+    use vectorcraft_engine::cmd::fileio::ImagePolicies;
+    let _g = settings();
+    let dir = fresh_dir("relink-ahead-policy-bytes");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let (first, second) = (dir.join("first.png"), dir.join("magenta.tif"));
+    std::fs::write(&first, untagged_green_png()).unwrap();
+    for remove in [false, true] {
+        std::fs::write(&second, magenta_cmyk_tiff(Some(&icc))).unwrap();
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "off"}));
+        exec(&mut s, "file.place", json!({"path": first}));
+        let id = image_nodes(&s)[0].id.0;
+        let call = json!({"ids": [id], "path": second});
+        let read = s.prepare_relink(std::slice::from_ref(&call)).unwrap().read().unwrap();
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+        let now = ImagePolicies::of(&s.doc().unwrap().doc);
+        assert!(!read.follows(&now));
+        if remove {
+            std::fs::remove_file(&second).unwrap();
+        } else {
+            std::fs::write(&second, magenta_cmyk_tiff(None)).unwrap();
+        }
+        s.hand_in_relink(Some(read.with_policies(now).unwrap()));
+        assert_eq!(exec(&mut s, "links.relink", call)["relinked"], json!([id]));
+        assert_eq!(shown_through_own(&s), vec![true]);
+        assert_eq!(only_image(&s).0.cmyk_icc_profile().as_deref(), Some(&*icc));
+    }
+}
+
 /// Under policies that change no image, [`Session::prepare_embed`] still reads the file of an image that
 /// shows its saved preview. The image is embedded with the file's bytes, and the file is gone by then.
 #[test]
