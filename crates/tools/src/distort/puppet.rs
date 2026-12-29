@@ -20,34 +20,64 @@
 
 use std::sync::{Arc, Mutex};
 
-use craft_geom::{BezPath, Point, Rect};
+use craft_geom::{BezPath, Point, Rect, Shape};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, PuppetPin, PuppetPins};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, PuppetPins, SymbolBoxes, SymbolState};
 
 use super::arap::{self, Mesh, MeshOptions, default_pins};
-use super::{BLUE, collect_points, warp_node_with};
+use super::{BLUE, bounds_as_whole, collect_path, rect_corners, warp_node_with};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// Outlines and bounds of the given objects (what the mesh is built over).
 pub fn mesh_input(doc: &Document, ids: &[NodeId]) -> Option<(Vec<BezPath>, Rect)> {
     let nodes: Vec<&Node> = ids.iter().map(|id| doc.node(*id)).collect::<Option<_>>()?;
-    outlines_of(&nodes)
+    outlines_of(&nodes, &doc.symbol_boxes())
 }
 
-fn outlines_of(nodes: &[&Node]) -> Option<(Vec<BezPath>, Rect)> {
-    let mut outlines = vec![];
-    let mut pts = vec![];
-    for n in nodes {
-        collect_points(n, &mut pts);
-        n.walk(&mut |c| {
-            if let Some(p) = c.path_data() {
-                outlines.push(p.to_bezpath());
-            }
-        });
+/// The outlines and bounds of `nodes`. An object that [`warp_node_with`] moves as a whole counts by the
+/// box it is moved by ([`bounds_as_whole`]), and the paths it is made from do not. Without a path among
+/// the others there are no outlines, so the mesh covers the whole bounds.
+fn outlines_of(nodes: &[&Node], symbols: &SymbolBoxes) -> Option<(Vec<BezPath>, Rect)> {
+    let mut art = MeshArt { symbols, points: vec![], paths: vec![], boxes: vec![] };
+    nodes.iter().for_each(|n| art.add(n));
+    let MeshArt { points, mut paths, boxes, .. } = art;
+    let first = *points.first()?;
+    let b = points.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p));
+    if !paths.is_empty() {
+        paths.extend(boxes.iter().map(|b| b.to_path(0.1)));
     }
-    let first = *pts.first()?;
-    let b = pts.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p));
-    Some((outlines, b))
+    Some((paths, b))
+}
+
+/// What [`outlines_of`] gathers.
+struct MeshArt<'a, 'd> {
+    symbols: &'a SymbolBoxes<'d>,
+    /// The anchors and handles of the paths and the corners of the boxes.
+    points: Vec<Point>,
+    paths: Vec<BezPath>,
+    /// The boxes of the objects that move as a whole.
+    boxes: Vec<Rect>,
+}
+
+impl MeshArt<'_, '_> {
+    fn add(&mut self, n: &Node) {
+        match &n.kind {
+            NodeKind::Path { path, .. } => {
+                collect_path(path, &mut self.points);
+                self.paths.push(path.to_bezpath());
+            }
+            NodeKind::Layer { children, .. }
+            | NodeKind::Group { children, .. }
+            | NodeKind::Compound { children, .. }
+            | NodeKind::Blend { children, .. } => children.iter().for_each(|c| self.add(c)),
+            _ => {
+                if let Some(b) = bounds_as_whole(n, self.symbols) {
+                    self.points.extend(rect_corners(b));
+                    self.boxes.push(b);
+                }
+            }
+        }
+    }
 }
 
 /// The mesh the engine uses for `ids` (shared so tool overlays match the command).
@@ -56,10 +86,10 @@ pub fn mesh_for(doc: &Document, ids: &[NodeId], expand: f64) -> Option<Mesh> {
     Some(Mesh::build(&o, b, MeshOptions { expand, ..Default::default() }))
 }
 
-/// The mesh over `nodes` (a rest shape).
-fn mesh_of(nodes: &[Arc<Node>], expand: f64) -> Option<Mesh> {
+/// The mesh over `nodes` (a rest shape), with their symbol instances measured by `symbols`.
+fn mesh_of(nodes: &[Arc<Node>], symbols: &SymbolBoxes, expand: f64) -> Option<Mesh> {
     let refs: Vec<&Node> = nodes.iter().map(|n| n.as_ref()).collect();
-    let (o, b) = outlines_of(&refs)?;
+    let (o, b) = outlines_of(&refs, symbols)?;
     Some(Mesh::build(&o, b, MeshOptions { expand, ..Default::default() }))
 }
 
@@ -102,12 +132,17 @@ pub struct PinSet {
 }
 
 impl PinSet {
-    /// The pins on `ids` (see [`rest_and_pins`]) with the mesh built with Expand `expand`.
+    /// The pins on `ids` (see [`rest_and_pins`]) with the mesh built with Expand `expand`. Pins that the
+    /// mesh no longer covers, as after an edit of a symbol the art shows, are left out:
+    /// [`warp_from_rest`] refuses them.
     pub fn of(doc: &Document, ids: &[NodeId], expand: f64) -> Option<Self> {
         let (rest, pins) = rest_and_pins(doc, ids)?;
-        let mesh = mesh_of(&rest, expand)?;
+        let mesh = mesh_of(&rest, &doc.symbol_boxes(), expand)?;
         let auto = pins.is_none();
-        let pins = pins.unwrap_or_else(|| default_pins(&mesh).into_iter().map(|p| PuppetPin { rest: p, at: p, angle: None }).collect());
+        let mut pins = pins.unwrap_or_else(|| default_pins(&mesh).into_iter().map(|p| PuppetPin { rest: p, at: p, angle: None }).collect());
+        if !auto {
+            pins.retain(|q| mesh.contains(q.rest));
+        }
         let warped = !at_rest(&pins);
         let deformed = if warped { arap::deform(&mesh, &solver_pins(&pins)) } else { mesh.verts.clone() };
         Some(Self { ids: ids.to_vec(), pins, auto, mesh, deformed, warped })
@@ -153,15 +188,22 @@ pub fn warp_from_rest(doc: &mut Document, ids: &[NodeId], pins: Vec<PuppetPin>, 
     let rest = if pins.is_empty() {
         ids.iter().map(|id| doc.node_arc(*id).cloned()).collect::<Option<Vec<_>>>().ok_or("nothing to warp")?
     } else {
-        let mesh = mesh_of(&rest, expand).ok_or("nothing to warp")?;
-        if let Some(i) = pins.iter().position(|q| !mesh.contains(q.rest)) {
-            return Err(format!("pin {i} is off the artwork (outside its mesh)"));
-        }
-        let deformed = arap::deform(&mesh, &solver_pins(&pins));
-        let f = |q: Point| mesh.map(&deformed, q);
-        for (id, r) in ids.iter().zip(&rest) {
-            let mut n = Node::clone(r);
-            warp_node_with(&mut n, &f);
+        let warped: Vec<Node> = {
+            let symbols = doc.symbol_boxes();
+            let mesh = mesh_of(&rest, &symbols, expand).ok_or("nothing to warp")?;
+            if let Some(i) = pins.iter().position(|q| !mesh.contains(q.rest)) {
+                return Err(format!("pin {i} is off the artwork (outside its mesh)"));
+            }
+            let deformed = arap::deform(&mesh, &solver_pins(&pins));
+            let f = |q: Point| mesh.map(&deformed, q);
+            let warp = |r: &Arc<Node>| {
+                let mut n = Node::clone(r);
+                warp_node_with(&mut n, &f, &symbols);
+                n
+            };
+            rest.iter().map(warp).collect()
+        };
+        for (id, n) in ids.iter().zip(warped) {
             *doc.node_mut(*id).ok_or("the artwork is gone")? = n;
         }
         rest
@@ -215,6 +257,8 @@ impl Key {
 
 struct Cached {
     key: Key,
+    /// The document's symbols, when the objects hold instances: the mesh covers their art.
+    symbols: Option<SymbolState>,
     set: PinSet,
     mesh: BezPath,
 }
@@ -237,7 +281,7 @@ pub struct PuppetWarpTool {
     show_mesh: bool,
     /// Control bar: Expand Mesh (points, 0 allowed).
     expand: f64,
-    /// The pins and mesh of the selection, recomputed when the art, its pins or Expand change
+    /// The pins and mesh of the selection, recomputed when the art, its symbols, its pins or Expand change
     /// (overlays ask every frame).
     cache: Mutex<Option<Arc<Cached>>>,
 }
@@ -264,11 +308,13 @@ impl PuppetWarpTool {
     fn pins(&self, cx: &ToolContext) -> Option<Arc<Cached>> {
         let key = Key::of(cx, self.expand).filter(|k| !k.ids.is_empty())?;
         let mut cache = self.cache.lock().ok();
-        if let Some(c) = cache.as_deref().and_then(Option::as_ref).filter(|c| c.key.same(&key)) {
+        let current = |c: &&Arc<Cached>| c.key.same(&key) && c.symbols.as_ref().is_none_or(|s| s.is_of(cx.doc));
+        if let Some(c) = cache.as_deref().and_then(Option::as_ref).filter(current) {
             return Some(c.clone());
         }
         let set = PinSet::of(cx.doc, &key.ids, self.expand)?;
-        let c = Arc::new(Cached { mesh: set.mesh_path(), key, set });
+        let symbols = SymbolState::of(cx.doc, &key.nodes);
+        let c = Arc::new(Cached { mesh: set.mesh_path(), key, symbols, set });
         if let Some(slot) = cache.as_deref_mut() {
             *slot = Some(c.clone());
         }
@@ -824,5 +870,35 @@ mod tests {
         let ids = r.sel.objects.clone();
         let off = PuppetPin { rest: Point::new(400.0, 400.0), at: Point::new(400.0, 400.0), angle: None };
         assert!(warp_from_rest(&mut r.doc, &ids, vec![off], 3.0).unwrap_err().contains("off the artwork"));
+    }
+
+    /// The tool's mesh over a symbol instance covers the symbol's art and follows an edit of it. A pin
+    /// that the art no longer reaches is left out, and the others stay.
+    #[test]
+    fn the_mesh_over_an_instance_follows_its_symbols_art() {
+        let mut r = Rig::new();
+        let layer = r.doc.layers[0].id;
+        let art = |doc: &mut Document, width| {
+            let path = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 300.0 + width, 340.0));
+            Arc::new(Node::path(doc.alloc_id(), path, vectorcraft_doc::Appearance::default_art()))
+        };
+        let narrow = art(&mut r.doc, 100.0);
+        r.doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: narrow });
+        let id = r.doc.alloc_id();
+        let xf = craft_geom::Affine::IDENTITY;
+        r.doc.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf })).unwrap();
+        r.sel.objects = vec![id];
+        let covers = |r: &Rig, x: f64| r.tool.pins(&cx(&r.doc, &r.sel, &paint())).unwrap().set.mesh.contains(Point::new(x, 320.0));
+        assert_eq!([0.0, 350.0, 450.0].map(|x| covers(&r, x)), [false, true, false]);
+        let wide = art(&mut r.doc, 200.0);
+        r.doc.symbols[0].art = wide;
+        assert_eq!([350.0, 450.0].map(|x| covers(&r, x)), [true, true]);
+        let pins = [350.0, 450.0].map(|x| Point::new(x, 320.0)).map(|p| PuppetPin { rest: p, at: p, angle: None });
+        warp_from_rest(&mut r.doc, &[id], pins.to_vec(), 3.0).unwrap();
+        let shown = |r: &Rig| r.tool.pins(&cx(&r.doc, &r.sel, &paint())).unwrap().set.pins.clone();
+        assert_eq!(shown(&r), pins);
+        let narrow = art(&mut r.doc, 100.0);
+        r.doc.symbols[0].art = narrow;
+        assert_eq!(shown(&r), pins[..1]);
     }
 }

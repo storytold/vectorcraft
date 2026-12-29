@@ -43,14 +43,16 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
 
 /// Apply a point map to every anchor and handle of `n` and its descendants. Gradients (pinned
 /// first if unplaced) follow the map's affine approximation at their centre; objects without
-/// editable points (text, images, symbols, meshes, live objects) get the approximation at their
-/// centre. Live shapes become plain paths.
-pub fn warp_node_with(n: &mut Node, f: &dyn Fn(Point) -> Point) {
-    warp_node(n, f, None, None);
+/// editable points (text, images, symbols, meshes, live objects) get the approximation at the
+/// centre of what they draw, with the art of symbol instances from `symbols` ([`bounds_as_whole`]).
+/// Live shapes become plain paths.
+pub fn warp_node_with(n: &mut Node, f: &dyn Fn(Point) -> Point, symbols: &SymbolBoxes) {
+    warp_node(n, f, None, Some(symbols));
 }
 
 /// [`warp_node_with`] for the projective map `h` (perspective): type and symbol instances keep
-/// their flat art and are drawn through `h` (composed with the projection they had). Returns
+/// their flat art and are drawn through `h` (composed with the projection they had). Instances in
+/// other objects are measured as [`Node::geometric_bounds`] measures them. Returns
 /// `false`, and leaves `n` as it is, when the projection of a type or symbol instance in `n` would
 /// have an entry that is not finite.
 pub fn project_node(n: &mut Node, h: &Homography) -> bool {
@@ -172,6 +174,13 @@ pub fn bounds_where_drawn(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
     without_art(n, symbols, &|c| is_behind(c, symbols), |n| n.drawn_geometric_bounds_with(symbols))
 }
 
+/// The box of what `n` draws, for an object that a warp moves as a whole: [`bounds_where_drawn`] with
+/// the key objects of each blend in `n` where the blend draws them.
+fn bounds_as_whole(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    let placed = vectorcraft_doc::hit::placed_within(n);
+    bounds_where_drawn(placed.as_ref().unwrap_or(n), symbols)
+}
+
 /// The geometric bounds of `n` with each symbol instance in it measured by its art from `symbols`, or as
 /// [`Node::geometric_bounds`] measures it where `left_out` holds for it.
 fn bounds_without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
@@ -217,14 +226,18 @@ fn leave_out_art(n: &mut Node, left_out: &dyn Fn(&Node) -> bool, missing: &str, 
     }
 }
 
-/// [`bounds_in_perspective`] when `symbols` is given, else [`Node::geometric_bounds`].
-fn bounds_in(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+/// The bounds [`warp_node`] measures `n` by: [`bounds_in_perspective`] for a projection and
+/// [`bounds_as_whole`] for another map, or [`Node::geometric_bounds`] without `symbols`.
+fn bounds_to_warp(n: &Node, projects: bool, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
     match symbols {
-        Some(symbols) => bounds_in_perspective(n, symbols),
+        Some(symbols) if projects => bounds_in_perspective(n, symbols),
+        Some(symbols) => bounds_as_whole(n, symbols),
         None => n.geometric_bounds(),
     }
 }
 
+/// Apply the point map `f`, which is the projection `h` where one is given ([`warp_node_with`],
+/// [`project_node_with`]).
 fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, symbols: Option<&SymbolBoxes>) {
     if let Some(h) = h
         && matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
@@ -237,7 +250,7 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
         }
         return;
     }
-    let bounds = bounds_in(n, symbols);
+    let bounds = bounds_to_warp(n, h.is_some(), symbols);
     // Finite-difference step: 5% of the object (at least half a point).
     let eps = bounds.map_or(0.5, |b| (b.width().max(b.height()) * 0.05).max(0.5));
     // A step from a point in front of the viewer can reach past the horizon, so a projection gives
@@ -292,20 +305,6 @@ fn warp_path(path: &mut craft_geom::PathData, f: &dyn Fn(Point) -> Point) {
 }
 
 pub use vectorcraft_doc::live::affine_near;
-
-/// Every anchor and handle position in `n` (for meshes and bounds).
-pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
-    n.walk(&mut |c| match &c.kind {
-        NodeKind::Path { path, .. } => collect_path(path, out),
-        NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
-        NodeKind::Envelope { .. } => out.extend(c.geometric_bounds().into_iter().flat_map(rect_corners)),
-        _ => {
-            if let Some(b) = c.geometric_bounds() {
-                out.extend([Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]);
-            }
-        }
-    });
-}
 
 /// The points that [`project_node_with`] needs in front of the viewer. That is every anchor and handle
 /// it maps, those of blend spines, hidden objects and the clipped art of clip groups included: a point
@@ -423,7 +422,7 @@ mod tests {
         let before = Node::new(vectorcraft_doc::NodeId(2), kind);
         let mut turned = before.clone();
         let turn = Affine::new([-1.0, 0.0, 0.0, -1.0, 90.0, 80.0]);
-        warp_node_with(&mut turned, &|p| turn * p);
+        warp_node_with(&mut turned, &|p| turn * p, &Document::new(100.0, 100.0).symbol_boxes());
         let want = turn * EnvelopeMap::of(&before).unwrap().at(0.0, 0.0);
         let got = EnvelopeMap::of(&turned).unwrap().at(0.0, 0.0);
         assert!(got.distance(want) < 1e-6, "{got:?} should follow the corner to {want:?}");
@@ -515,7 +514,7 @@ mod tests {
     #[test]
     fn warp_node_maps_all_points_and_drops_live_shape() {
         let mut n = Node::path(vectorcraft_doc::NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
-        warp_node_with(&mut n, &|p| Point::new(p.x * 2.0, p.y + 1.0));
+        warp_node_with(&mut n, &|p| Point::new(p.x * 2.0, p.y + 1.0), &Document::new(100.0, 100.0).symbol_boxes());
         let b = n.geometric_bounds().unwrap();
         assert_eq!((b.x0, b.y0, b.x1, b.y1), (0.0, 1.0, 20.0, 11.0));
         if let NodeKind::Path { live, .. } = &n.kind {
@@ -529,7 +528,7 @@ mod tests {
         let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
         let mut n =
             Node::path(vectorcraft_doc::NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(grad, Paint::None, 0.0));
-        warp_node_with(&mut n, &|p| Point::new(p.x * 2.0, p.y + 1.0));
+        warp_node_with(&mut n, &|p| Point::new(p.x * 2.0, p.y + 1.0), &Document::new(100.0, 100.0).symbol_boxes());
         let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!() };
         let geom = g.geom.expect("pinned before the warp");
         assert!(geom.start.distance(Point::new(0.0, 6.0)) < 1e-9 && geom.end.distance(Point::new(20.0, 6.0)) < 1e-9, "{geom:?}");

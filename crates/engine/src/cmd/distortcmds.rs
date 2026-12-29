@@ -1142,10 +1142,12 @@ fn puppet_warp(s: &mut Session, p: &Value) -> Result<Value> {
     let pins: Vec<arap::Pin> = pins.iter().zip(&moved).zip(angles).map(|((a, b), angle)| arap::Pin { angle, ..arap::Pin::new(*a, *b) }).collect();
     let deformed = arap::deform(&mesh, &pins);
     let f = |q: Point| mesh.map(&deformed, q);
+    let doc = s.doc()?.doc.clone();
+    let symbols = doc.symbol_boxes();
     s.edit("Puppet Warp", |d, _| {
         for id in &ids {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
-            warp_node_with(n, &f);
+            warp_node_with(n, &f, &symbols);
         }
         Ok(())
     })?;

@@ -20848,6 +20848,11 @@ own yet, so its reply has the automatic ones. Edit `moved`, `angles` or the list
 `object.puppetWarp`: with `rest: true` the warp always starts from that rest shape, so warps don't stack and putting
 a pin back restores the original; every pin must be on the art's mesh, and empty lists remove the pins.
 
+Type, images, symbol instances, repeats, envelopes and other objects without points of their own each move as a whole,
+with the warp at the center of the art they draw. The mesh covers the box of that art, so pins can go anywhere in it. A
+symbol instance counts by its symbol's art. Pins that the mesh no longer covers, as after an edit of that symbol, are
+left out of the reply of `object.puppetWarp.pins` and of the tool's pins. This rule is VectorCraft's own.
+
 ```json
 {"name":"run_command","arguments":{"command":"object.puppetWarp.pins","params":{}}}
 {"name":"run_command","arguments":{"command":"object.puppetWarp","params":{"rest":true,"pins":[[250,150],[110,150],[390,150]],"moved":[[250,150],[110,150],[390,90]],"angles":[null,null,null]}}}
