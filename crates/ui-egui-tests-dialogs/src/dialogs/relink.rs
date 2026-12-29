@@ -102,6 +102,33 @@ mod tests {
     }
 
     #[test]
+    fn replacement_page_field_is_disabled_while_the_file_picker_is_open() {
+        use craft::ui::contract::Role;
+
+        let (mut app, original, _) = setup_relink_pages("replacement-page-pending-picker");
+        let picker = scripted(&mut app);
+        let placed = app.run("file.place", json!({"path": original, "page": 1, "link": true, "at": [100, 100]})).unwrap();
+        let id = placed["ids"][0].as_u64().unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 700.0));
+        panel.app().run("ui.relinkDialog", json!({"ids": [id]})).unwrap();
+        panel.frame();
+
+        let page = "Replacement Page or Artboard (optional):";
+        assert!(panel.enabled_role(page, Role::TEXT_INPUT));
+        panel.click("Relink…");
+        assert_eq!(picker.requests().len(), 1);
+        assert!(!panel.enabled_role(page, Role::TEXT_INPUT));
+
+        picker.cancel();
+        // The frame that consumes the answer still draws with the outstanding ticket.
+        panel.frame();
+        panel.frame();
+        assert!(panel.enabled_role(page, Role::TEXT_INPUT));
+        let _ = std::fs::remove_dir_all(original.parent().unwrap());
+    }
+
+    #[test]
     fn all_instances_refuses_a_page_override_before_relinking() {
         for pending_picker in [false, true] {
             let name = if pending_picker { "relink-page-pending-scope" } else { "relink-page-all-instances" };
