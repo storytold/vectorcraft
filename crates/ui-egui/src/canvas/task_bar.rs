@@ -274,11 +274,7 @@ fn text_selection_bounds(
         }
         if selection_spans_text_lines(layout, start, end)
             && let Some(active) = caret_character(&plain, start, end, caret)
-            && let Some(bounds) = text_bounds_on_page(
-                vectorcraft_text::selection_quads(layout, active.start, active.end),
-                text.xf,
-                projection,
-            )
+            && let Some(bounds) = text_bounds_on_page(vectorcraft_text::selection_quads(layout, active.start, active.end), text.xf, projection)
         {
             return Some(bounds);
         }
