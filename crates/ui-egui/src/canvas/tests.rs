@@ -42,6 +42,39 @@ fn held_canvas_modifiers_follow_the_window_platform() {
     }
 }
 
+/// Off macOS Ctrl is folded into Cmd, but a Ctrl-held Rotate press only keeps the axis lock when the preference and
+/// Smart Guides are on; with either off, Cmd stays and the press borrows the last-used selection tool, as it always
+/// did.
+#[test]
+fn a_ctrl_rotate_press_only_keeps_the_axis_lock_when_the_preference_is_on() {
+    use craft::keymap::Platform;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("directSelection");
+    app.select_tool("rotate");
+    app.ui.view.smart_guides = true;
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    ctx.run_ui(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL)], ..Default::default() }, |_| {});
+    let held = |app: &VectorcraftApp| held_mods_for(app, &ctx);
+
+    app.session.prefs.rotation_ctrl_axis_lock = false;
+    let off = held(&app);
+    assert!(off.cmd, "with the preference off Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&off), "directSelection", "Ctrl borrows the last-used selection tool");
+
+    app.session.prefs.rotation_ctrl_axis_lock = true;
+    let on = held(&app);
+    assert!(!on.cmd, "with the preference on, off macOS the folded Cmd is cleared");
+    assert_eq!(app.session.hover_tool_id(&on), "rotate", "Rotate keeps the gesture for the axis lock");
+
+    app.ui.view.smart_guides = false;
+    let no_guides = held(&app);
+    assert!(no_guides.cmd, "with Smart Guides off Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&no_guides), "directSelection", "Ctrl borrows the last-used selection tool");
+}
+
 #[test]
 fn the_perspective_hide_grid_button_is_a_named_button_that_keys_and_screen_readers_press() {
     let ctx = crate::testing::ui_context();

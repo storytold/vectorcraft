@@ -453,8 +453,8 @@ pub struct Prefs {
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
     /// Smart Guides › Ctrl Locks the Rotation Line to an Axis: with Smart Guides on and this on,
-    /// holding Ctrl while rotating locks the line from the pivot to the pointer to the nearest
-    /// horizontal or vertical direction. Off by default.
+    /// holding Ctrl with the Rotate tool locks the line from the reference point to the pointer to
+    /// the nearest horizontal or vertical direction. Off by default.
     pub rotation_ctrl_axis_lock: bool,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,

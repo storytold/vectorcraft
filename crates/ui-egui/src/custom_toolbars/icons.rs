@@ -758,6 +758,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("view.smartGuides.measurementLabels", "dc-measurement-labels"),
     ("view.smartGuides.transformTools", "dc-transform-tool-labels"),
     ("view.smartGuides.rotationAngleTicks", "dc-rotation-angle-ticks"),
+    ("view.smartGuides.rotationCtrlAxisLock", "dc-rotation-ctrl-axis-lock"),
     ("view.smartGuides.rotationLevelGuides", "dc-rotation-level-guides"),
     ("view.smartGuides.typePathAngleTicks", "dc-type-path-angle-ticks"),
     ("view.smartGuides.snapToLastLocation", "dc-snap-to-last-location"),

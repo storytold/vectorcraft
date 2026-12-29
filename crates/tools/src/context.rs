@@ -539,8 +539,8 @@ pub struct ToolContext<'a> {
     /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
     pub rotation_angle_ticks: bool,
     /// Smart Guides → Ctrl Locks the Rotation Line to an Axis: with Smart Guides on and this on,
-    /// holding Ctrl while rotating locks the line from the pivot to the pointer to the nearest
-    /// horizontal or vertical direction.
+    /// holding Ctrl with the Rotate tool locks the line from the reference point to the pointer to
+    /// the nearest horizontal or vertical direction.
     pub rotation_ctrl_axis_lock: bool,
     /// Smart Guides → Level Guides While Rotating: with Smart Guides on, a rotation drag of art (the
     /// bounding box, the Rotate tool, Free Transform) snaps its turn to one that lines two of the

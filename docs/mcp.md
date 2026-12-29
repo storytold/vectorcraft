@@ -20179,6 +20179,13 @@ first" and leaves the preference unchanged. Empty params still read the set, and
   rotation drag shows no ticks and does not snap to them. A value other than `true` or `false` (a boolean or that
   string) is refused. With the Selection tool, Cmd/Ctrl pressed during the drag turns the snapping off as it does
   for a scale.
+- `rotationCtrlAxisLock` (Ctrl Locks the Rotation Line to an Axis, off by default): with Smart Guides on and this on,
+  holding Ctrl while dragging with the Rotate tool locks the line from the reference point to the pointer to the
+  nearest horizontal or vertical direction, and the selection turns with it. It takes precedence over Shift and over
+  the angle ticks of `rotationAngleTicks` and the level guides of `rotationLevelGuides`. It applies to the Rotate
+  tool alone, not to a bounding-box rotation with the Selection tool or to Free Transform. With this off, Ctrl does
+  not change the rotation and Shift keeps its 45° steps. A value other than `true` or `false` (a boolean or that
+  string) is refused.
 - `rotationLevelGuides` (Level Guides While Rotating, off by default): with Smart Guides on, a rotation drag of art (the
   bounding box's rotate zone with the Selection tool or a shape tool, the Rotate tool, and Free Transform) snaps its
   turn to one that lines two of the turned anchors up horizontally or vertically, so a flat side, or two anchors on

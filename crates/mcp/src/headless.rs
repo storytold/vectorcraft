@@ -24,10 +24,6 @@ pub struct Headless {
     /// The folders its methods may read and write (`--automation-read-root`,
     /// `--automation-write-root`); `None`: anywhere.
     roots: Option<Arc<AutomationRoots>>,
-    /// The last drag of the gesture in progress, kept across pointer calls: the canvas sends a
-    /// final drag with the release's position and keys when they differ, which Rotate reads at
-    /// the release. Cleared when the gesture ends or is canceled.
-    last_drag: Option<PointerEvent>,
 }
 
 impl Default for Headless {
@@ -149,7 +145,7 @@ fn shortcut_matches(shortcut: &str, key: &str, mods: Mods) -> bool {
 impl Headless {
     /// A session with no document (the first `file.new` / `app.open` creates one).
     pub fn new() -> Self {
-        Self { session: Session::new(), renderer: Renderer::new(), view: ViewInfo::default(), roots: None, last_drag: None }
+        Self { session: Session::new(), renderer: Renderer::new(), view: ViewInfo::default(), roots: None }
     }
 
     /// Confine the files every method reads and writes to `roots` ([`file_access`]).
@@ -175,9 +171,6 @@ impl Headless {
     }
 
     fn exec(&mut self, id: &str, params: &Value) -> Result<Value, String> {
-        // A command can switch tools, change the document or cancel a gesture: the drag in
-        // progress no longer belongs to a release that follows.
-        self.last_drag = None;
         // A key the command's description doesn't name is an error, not a default (#1442).
         match HOST_COMMANDS.iter().find(|c| c.0 == id) {
             Some(&(_, _, doc)) => vectorcraft_engine::check_keys(id, doc, params)
@@ -246,7 +239,6 @@ impl Headless {
             return Err(format!("unknown tool `{t}` (see ui.tool.list)"));
         }
         self.session.select_tool(t, self.view).map_err(|e| e.to_string())?;
-        self.last_drag = None;
         Ok(json!({"tool": self.session.tool_id()}))
     }
 
@@ -255,7 +247,6 @@ impl Headless {
         let id = self.session.last_selection_tool();
         if self.session.tool_id() != id {
             self.session.select_tool(id, self.view).map_err(|e| e.to_string())?;
-            self.last_drag = None;
         }
         Ok(json!({"tool": self.session.tool_id()}))
     }
@@ -303,38 +294,21 @@ impl Headless {
             })
             .collect::<Result<Vec<_>, String>>()?;
         self.ensure_document();
-        let mut last_drag = self.last_drag;
         let result = (|| -> Result<Value, String> {
             let mut requests = vec![];
             for (e, kind, pos, mods, backquote) in read {
                 let ev = PointerEvent { kind, pos, mods, backquote, pressure: PointerEvent::json_pressure(e), pen: PointerEvent::json_pen(e) };
-                // The interactive canvas sends a final drag with the release's position and modifiers
-                // when they differ from the last drag's: Rotate commits that drag's matrix and Ctrl
-                // state, so pointer-up alone must not be the only event carrying them. Other tools
-                // keep their earlier headless behaviour, which the release from the last drag gave.
-                let events = if self.session.tool_id() == "rotate"
-                    && kind == PointerKind::Up
-                    && let Some(last) = last_drag
-                    && (last.pos, last.mods, last.backquote) != (ev.pos, ev.mods, ev.backquote)
-                {
-                    vec![PointerEvent { kind: PointerKind::Drag, ..ev }, ev]
-                } else {
-                    vec![ev]
-                };
-                last_drag = match kind {
-                    PointerKind::Drag => Some(ev),
-                    PointerKind::Down | PointerKind::Up => None,
-                    _ => last_drag,
-                };
-                for ev in events {
-                    let reqs = self.session.pointer(&ev, self.view).map_err(|e| e.to_string())?;
+                // Each event reaches the tool as it is: Rotate works out the turn it commits from the
+                // release's own position and Ctrl state, so a release sent on its own (as a split
+                // gesture does) still carries what the commit needs, and no other tool gets a final
+                // drag it did not send.
+                let reqs = self.session.pointer(&ev, self.view).map_err(|e| e.to_string())?;
+                self.apply_ui_requests(reqs, &mut requests)?;
+                // With no frames to show the highlight or apply an edit in later, each event waits for
+                // the work the tool runs on another thread (a hover's map, a release's merge).
+                if self.session.tool_waiting() {
+                    let reqs = self.session.tool_poll(self.view, true).map_err(|e| e.to_string())?;
                     self.apply_ui_requests(reqs, &mut requests)?;
-                    // With no frames to show the highlight or apply an edit in later, each event waits for
-                    // the work the tool runs on another thread (a hover's map, a release's merge).
-                    if self.session.tool_waiting() {
-                        let reqs = self.session.tool_poll(self.view, true).map_err(|e| e.to_string())?;
-                        self.apply_ui_requests(reqs, &mut requests)?;
-                    }
                 }
                 let hold = PointerEvent::json_hold(e);
                 if hold > 0.0 {
@@ -346,7 +320,6 @@ impl Headless {
             let key = self.session.active().and_then(|d| d.selection.key).map(|k| k.0);
             Ok(json!({"selection": sel, "key": key, "tool": self.session.tool_id(), "requests": requests}))
         })();
-        self.last_drag = if result.is_ok() { last_drag } else { None };
         result
     }
 
@@ -411,9 +384,7 @@ impl Headless {
         {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
-            if matches!(k, ToolKey::Escape | ToolKey::Enter) {
-                self.last_drag = None;
-            }
+
             self.apply_ui_requests(reqs, &mut out)?;
             return Ok(json!({"handledBy": "tool", "requests": out}));
         }
@@ -423,7 +394,6 @@ impl Headless {
         }
         if let Some(t) = TOOL_GROUPS.iter().flat_map(|g| g.iter()).find(|t| t.shortcut.is_some_and(|sc| shortcut_matches(sc, key, mods))) {
             self.session.select_tool(t.id, self.view).map_err(|e| e.to_string())?;
-            self.last_drag = None;
             return Ok(json!({"handledBy": "tool.select", "tool": t.id}));
         }
         // Backspace clears the selection as Delete does (as in the desktop app).
@@ -434,9 +404,7 @@ impl Headless {
         if let Some(k) = tk.filter(|_| !bracket_chord) {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
-            if matches!(k, ToolKey::Escape | ToolKey::Enter) {
-                self.last_drag = None;
-            }
+
             self.apply_ui_requests(reqs, &mut out)?;
             return Ok(json!({"handledBy": "tool", "requests": out}));
         }

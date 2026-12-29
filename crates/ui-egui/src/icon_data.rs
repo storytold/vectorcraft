@@ -216,6 +216,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-rotate", include_bytes!("../../../assets/icons/dc-rotate.svg")),
     ("dc-rotate-view", include_bytes!("../../../assets/icons/dc-rotate-view.svg")),
     ("dc-rotation-angle-ticks", include_bytes!("../../../assets/icons/dc-rotation-angle-ticks.svg")),
+    ("dc-rotation-ctrl-axis-lock", include_bytes!("../../../assets/icons/dc-rotation-ctrl-axis-lock.svg")),
     ("dc-rotation-level-guides", include_bytes!("../../../assets/icons/dc-rotation-level-guides.svg")),
     ("dc-rounded-rect", include_bytes!("../../../assets/icons/dc-rounded-rect.svg")),
     ("dc-rubber-band", include_bytes!("../../../assets/icons/dc-rubber-band.svg")),

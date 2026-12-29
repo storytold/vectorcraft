@@ -48,13 +48,19 @@ fn a_pointer_event_keeps_the_physical_control_key() {
     assert!(ev.mods.cmd && !ev.mods.ctrl, "{:?}", ev.mods);
 }
 
-/// The physical Control key is only propagated for Rotate; other tools keep the normalised modifier contract,
-/// so Selection's Ctrl+Shift pattern transform stays governed by its own preference.
+/// The physical Control key is only propagated for Rotate's axis lock, and only when the preference and Smart
+/// Guides are on; otherwise every tool keeps the normalised modifier contract, so Selection's Ctrl+Shift pattern
+/// transform stays governed by its own preference and a Ctrl-held Rotate press still borrows a selection tool.
 #[test]
 fn physical_control_is_scoped_to_rotate() {
-    assert!(uses_physical_ctrl("rotate"));
+    use vectorcraft_engine::Prefs;
+    let on = Prefs { rotation_ctrl_axis_lock: true, ..Prefs::default() };
+    let off = Prefs::default();
+    assert!(uses_physical_ctrl("rotate", &on, true), "Rotate's axis lock needs the preference and Smart Guides");
+    assert!(!uses_physical_ctrl("rotate", &off, true), "without the preference Ctrl lends a selection tool");
+    assert!(!uses_physical_ctrl("rotate", &on, false), "without Smart Guides Ctrl lends a selection tool");
     for tool in ["selection", "directSelection", "groupSelection", "rectangle", "scale"] {
-        assert!(!uses_physical_ctrl(tool), "{tool} keeps the normalised modifiers");
+        assert!(!uses_physical_ctrl(tool, &on, true), "{tool} keeps the normalised modifiers");
     }
 }
 

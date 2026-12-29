@@ -401,7 +401,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "rotationCtrlAxisLock",
-        "While you rotate art or guides by dragging, hold Ctrl to lock the line from the pivot to the pointer to the nearest horizontal or vertical axis. With this off, Ctrl does not change rotation.",
+        "While you drag with the Rotate tool, hold Ctrl to lock the line from the reference point to the pointer to the nearest horizontal or vertical direction. With this off, Ctrl does not change the rotation.",
     ),
     (
         "rotationLevelGuides",

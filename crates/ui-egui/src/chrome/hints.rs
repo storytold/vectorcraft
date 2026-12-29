@@ -929,7 +929,7 @@ fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, 
         None => {
             // While Cmd is held, the hints of the selection tool it lends. A Repeater's handles take no press with
             // Cmd, Ctrl or Alt held, so the Selection tool then keeps its own hint.
-            let held = crate::canvas::held_mods(ctx);
+            let held = crate::canvas::held_mods_for(app, ctx);
             let tool = app.session.shown_tool_id(&held);
             let modified = held.cmd || held.ctrl || held.alt;
             let hint = match tool {

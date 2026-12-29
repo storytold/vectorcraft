@@ -84,13 +84,10 @@ pub const ANGLE_TICKS: GuideOption =
 
 /// Ctrl Locks the Rotation Line to an Axis: hold Ctrl while rotating to snap the pointer line to
 /// the nearest horizontal or vertical axis.
-pub const CTRL_AXIS_LOCK: GuideOption = with_guides(
-    "view.smartGuides.rotationCtrlAxisLock",
-    "rotationCtrlAxisLock",
-    "Ctrl Locks the Rotation Line to an Axis",
-    Group::Angles,
-    |p| p.rotation_ctrl_axis_lock,
-);
+pub const CTRL_AXIS_LOCK: GuideOption =
+    with_guides("view.smartGuides.rotationCtrlAxisLock", "rotationCtrlAxisLock", "Ctrl Locks the Rotation Line to an Axis", Group::Angles, |p| {
+        p.rotation_ctrl_axis_lock
+    });
 
 /// Level Guides While Rotating, which the Rotate tool's Control bar also shows.
 pub const LEVEL_GUIDES: GuideOption =

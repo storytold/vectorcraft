@@ -820,20 +820,26 @@ impl Tool for TransformTool {
                     let level_changed = level.is_some() && !d.pulled && d.backquote != ev.backquote;
                     let levels = if copy && d.axes.anchors { copy_level.as_ref() } else { level.as_ref() };
                     let level = levels.filter(|_| !d.pulled && !ev.backquote);
-                    let m = if d.axes.anchors || level_changed || axis_end.is_some() {
+                    // The release works out the turn from its own position and modifier state (not just the last
+                    // drag's) when they differ, so a caller that sends only the release after the last drag still
+                    // gets the release's result: with the axis-lock preference on and Smart Guides, holding Ctrl
+                    // at the release locks the line, and letting go frees it again.
+                    let ctrl_now = self.kind == TransformKind::Rotate && cx.smart_guides && cx.rotation_ctrl_axis_lock && ev.mods.ctrl;
+                    let release_moved = self.kind == TransformKind::Rotate && (p != d.pointer || ctrl_now != d.ctrl);
+                    let m = if d.axes.anchors || level_changed || axis_end.is_some() || release_moved {
                         let angle = d.axes.angle_for(copy, ev.backquote);
                         self.solve(
                             angle,
                             d.origin,
                             SolveDrag {
                                 start: d.pick,
-                                p: d.pointer,
-                                moved: d.moved,
-                                shift: d.shift,
+                                p,
+                                moved: p - d.start,
+                                shift: ev.mods.shift,
                                 bounds: d.axes.bounds_for(angle, d.bounds),
                                 ticks: d.ticks,
                                 level: level.zip(d.level_settings).map(|(l, settings)| l.with_settings(settings)),
-                                ctrl: d.ctrl,
+                                ctrl: ctrl_now,
                             },
                         )
                         .0

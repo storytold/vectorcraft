@@ -145,10 +145,11 @@ fn pen_pose(pointer: &ToolPointer, view: &CanvasView) -> Option<PenPose> {
     (pose != PenPose::default()).then(|| pose_on_page(pose, view).sanitized())
 }
 
-/// Whether a tool reads the physical Control key that egui folds into Cmd off macOS. Only Rotate's axis lock does;
-/// other tools (notably Selection's Ctrl+Shift pattern transform) keep `Mods::from_egui`'s contract.
-pub(crate) fn uses_physical_ctrl(tool_id: &str) -> bool {
-    tool_id == "rotate"
+/// Whether the Rotate tool's physical-Ctrl axis lock is active now: only when Rotate is active,
+/// the preference is on, and Smart Guides are on. Other cases keep the normalised modifier contract
+/// so Ctrl can still borrow the last-used selection tool.
+pub(crate) fn uses_physical_ctrl(tool_id: &str, prefs: &vectorcraft_engine::Prefs, smart_guides: bool) -> bool {
+    tool_id == "rotate" && prefs.rotation_ctrl_axis_lock && smart_guides
 }
 
 /// The physical Control key held on the pass's button release, matching the release snapshot `frame.pick_mods` uses
@@ -179,8 +180,10 @@ pub(crate) fn pointer_event(kind: PointerKind, pointer: &ToolPointer, cx: &ToolC
     let Some(space) = cx.space() else { return PointerEvent::new(kind, 0.0, 0.0) };
     let mut mods = tool_mods(pointer.mods, cx.held(Key::Space));
     // Off macOS egui reports Ctrl as Cmd, which the normalised modifiers fold into `cmd` and leave `ctrl` false.
-    // Only Rotate reads `ctrl` for the physical Control key (as [`held_tool_mods`] keeps it for key events); other
-    // tools keep the normalised modifier contract, e.g. Selection's Ctrl+Shift pattern transform stays preference-led.
+    // Only Rotate's axis lock reads `ctrl` for the physical Control key (as [`held_tool_mods`] keeps it for key
+    // events), and only when the preference and Smart Guides are on; other cases keep the normalised modifier
+    // contract, e.g. Selection's Ctrl+Shift pattern transform stays preference-led and Ctrl can still borrow a
+    // selection tool.
     mods.ctrl |= rotate_ctrl;
     if rotate_ctrl && !crate::keymap::platform().is_mac() {
         // The folded `cmd` would lend a Ctrl-held Rotate press to temporary Selection before Rotate can
@@ -251,8 +254,8 @@ struct SessionTool<'a> {
     view: ViewInfo,
     /// The art of this gesture goes to a drag session (another tab or a panel): the view stays.
     carrying: Cell<bool>,
-    /// Whether the active tool is Rotate: only Rotate reads the physical Control key that the normalised
-    /// modifiers fold into Cmd off macOS.
+    /// Whether Rotate's physical-Ctrl axis lock is active (Rotate active, pref on, Smart Guides on).
+    /// Only then do we read and clear physical Ctrl; otherwise Ctrl keeps its normal lending meaning.
     rotate_active: Cell<bool>,
     /// The canvas's context and layer: a window over the canvas (a floating document's) hides it from the pointer.
     ctx: egui::Context,
@@ -275,7 +278,7 @@ impl<'a> SessionTool<'a> {
     fn new(app: &'a mut VectorcraftApp, view: ViewInfo, ui: &'a Ui, canvas: egui::Id) -> Self {
         let has_keys = canvas_has_keys(app, canvas);
         let typed = super::value_box::feed(app, ui, canvas, has_keys, view);
-        let rotate_active = uses_physical_ctrl(app.session.tool_id());
+        let rotate_active = uses_physical_ctrl(app.session.tool_id(), &app.session.prefs, view.smart_guides);
         Self {
             app: RefCell::new(app),
             view,
@@ -349,7 +352,7 @@ impl<'a> SessionTool<'a> {
         let frame = craft::ui::runtime::pointer::frame(&self.ctx);
         if frame.release == Some(pointer.button) {
             let mut mods = tool_mods(frame.pick_mods, ev.mods.space);
-            // Rotate alone reads physical Ctrl; take it from the release event, the same boundary as `pick_mods`,
+            // Rotate's axis lock alone reads physical Ctrl; take it from the release event, the same boundary as `pick_mods`,
             // so a Ctrl pressed after pointer-up in this pass cannot lock the final drag or release.
             let ctrl = self.rotate_active.get() && release_ctrl(&self.ctx, pointer.button);
             if ctrl && !crate::keymap::platform().is_mac() {
@@ -361,9 +364,9 @@ impl<'a> SessionTool<'a> {
         ev
     }
 
-    /// Whether the physical Control key is down now for Rotate: off macOS egui folds it into Cmd in the normalised
-    /// modifiers, so Rotate reads it from egui's own modifiers, as [`held_tool_mods`] does for keys. Other tools
-    /// keep the normalised modifier contract.
+    /// Whether the physical Control key is down now for Rotate's axis lock: off macOS egui folds it into Cmd in the
+    /// normalised modifiers, so Rotate reads it from egui's own modifiers, as [`held_tool_mods`] does for keys. Other
+    /// tools, and Rotate with the pref or Smart Guides off, keep the normalised modifier contract.
     fn rotate_ctrl(&self) -> bool {
         self.rotate_active.get() && self.ctx.input(|i| i.modifiers.ctrl)
     }
@@ -575,7 +578,9 @@ fn engine_key(chord: Chord) -> Option<(EngineKey, bool)> {
 
 impl CanvasTool for SessionTool<'_> {
     fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
-        self.rotate_active.set(uses_physical_ctrl(self.app().session.tool_id()));
+        let app = self.app();
+        self.rotate_active.set(uses_physical_ctrl(app.session.tool_id(), &app.session.prefs, app.ui.view.smart_guides));
+        drop(app);
         // The host supplies its latest pointer sample here, including the pen pose while the pen is still.
         self.rehover = cx.pointer.filter(|_| cx.space().is_some()).map(|pointer| pointer_event(PointerKind::Move, &pointer, cx, self.rotate_ctrl()));
     }
@@ -790,7 +795,7 @@ impl CanvasTool for SessionTool<'_> {
             self.ctx.request_repaint();
             return;
         }
-        app.canvas.tool_hover = ToolHover::picked(self.view, &app.session, tool_mods(pointer.mods, cx.held(Key::Space)));
+        app.canvas.tool_hover = ToolHover::picked(self.view, &app.session, super::held_mods_for(&app, &self.ctx));
         drop(app);
         self.send(PointerKind::Move, pointer, cx);
     }
@@ -1477,7 +1482,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         }
     } else if let Some(view) = view {
         let settled = app.view_info();
-        let picked = ToolHover::picked(settled, &app.session, super::held_mods(ui.ctx()));
+        let picked = ToolHover::picked(settled, &app.session, super::held_mods_for(app, ui.ctx()));
         if app.canvas.tool_hover != picked {
             app.canvas.tool_hover = ToolHover::Pending;
         }

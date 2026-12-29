@@ -181,7 +181,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
     if app.ui.status_bar_show == StatusBarShow::DateTime || message.as_ref().is_some_and(|message| message.crash_notice) {
         return None;
     }
-    let held = crate::canvas::held_mods(ctx);
+    let held = crate::canvas::held_mods_for(app, ctx);
     let lang = crate::i18n::current();
     let artboards = artboard_names_version(app, ctx);
     Some(crate::dock::inputs::generation(
@@ -268,7 +268,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !craft::ui::testing::in_audit_run(ui.ctx()) {
         tests::BAR_RUNS.with(|n| n.set(n.get() + 1));
     }
-    let held = crate::canvas::held_mods(ui.ctx());
+    let held = crate::canvas::held_mods_for(app, ui.ctx());
     let (info, next) = info_text(app, &held);
     if let Some(secs) = next {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
