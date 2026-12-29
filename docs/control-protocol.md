@@ -480,7 +480,7 @@ line. Alone in a dock column or a floating window, the strip narrows to one chip
 A click on a chip runs `paint.setFill {swatch}` (`{none: true}` for None) and a right-click, an Alt-click,
 Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action runs `paint.setStroke`, both
 with `focus: false`, so the active proxy stays as it was. While a Find or Replace color of the Find & Replace Art panel
-is active (its chip or text field was clicked or focused last), these actions and clicks in the dockable Swatches
+is active (its chip was clicked or focused last; each side also has a clear button that empties only that side), these actions and clicks in the dockable Swatches
 panel set the field without painting the art. The field accepts solid color swatches and None. Choosing a gradient
 or pattern swatch leaves the field as it is and shows a status message. The first Escape turns off an armed eyedropper,
 and the next Escape ends the active field.
