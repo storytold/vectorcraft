@@ -550,7 +550,7 @@ impl<'a> Writer<'a> {
             if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
                 own.push(needs::CLIP_PAINT);
             }
-            if c.clips_by_overlap() {
+            if c.holds_clip_overlap() {
                 own.push(needs::CLIP_OVERLAP);
             }
         }

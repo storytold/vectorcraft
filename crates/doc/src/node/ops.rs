@@ -920,7 +920,9 @@ impl Node {
     /// or for a group that clips by its members' overlap
     /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
     /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
-    /// the box all of its visible members' boxes share. Symbol instances, guides and the hidden
+    /// the box all of its visible members' boxes share. A group or layer that such a group is a member
+    /// of ([`Node::holds_clip_overlap`]) is measured in the same way, else by the boxes of all the
+    /// objects that shape its region. Symbol instances, guides and the hidden
     /// members of a group add nothing, also in a blend, envelope, Repeat or Intertwine group, unless
     /// it is too large to evaluate for its box. `None` when no object shapes the region or the
     /// members share no box: the clipped art is then hidden.
@@ -928,11 +930,14 @@ impl Node {
         let measure = |n: &Node| n.geometric(symbols);
         match &self.kind {
             NodeKind::Group { clip: true, .. } => return self.clipping_path()?.clip_box(symbols),
-            NodeKind::Group { clip: false, .. } if self.extras().clip_intersect => {}
+            _ if self.holds_clip_overlap() => {}
             _ => return self.clip_geometric_box(&measure),
         }
         if let Some(measured) = crate::hit::overlap_clip_box(self) {
             return measured;
+        }
+        if !self.clips_by_overlap() {
+            return self.clip_geometric_box(&measure);
         }
         let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.clip_geometric_box(&measure));
         let first = boxes.next()??;

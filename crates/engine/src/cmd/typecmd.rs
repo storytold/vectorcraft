@@ -1014,8 +1014,9 @@ pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
 }
 
 /// Whether the first ancestor with visible geometry effects reshapes the run paths of clipping type.
-/// An overlap in the clipping path is measured before its own effects. The group or layer that uses
-/// the clipping path and those around it evaluate their members, including the clipping path.
+/// The overlap of a plain group in the clipping path is measured before its own effects. The group or
+/// layer that uses the clipping path, also one that is in another clipping path, and those around it
+/// evaluate their members, including the clipping path.
 fn clipping_ancestor_reshapes_runs(d: &Document, id: NodeId) -> bool {
     let mut child = id;
     while let Some(parent) = d.parent_of(child) {
@@ -1025,7 +1026,7 @@ fn clipping_ancestor_reshapes_runs(d: &Document, id: NodeId) -> bool {
             break;
         }
         if vectorcraft_render::effects::has_geometry(&n.appearance.effects) {
-            return !(clipping && n.clips_by_overlap());
+            return !(clipping && !n.clips() && n.clips_by_overlap());
         }
         child = parent;
     }

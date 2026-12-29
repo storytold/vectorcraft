@@ -3334,9 +3334,9 @@ fn any_clipping(clip: &Node, test: impl Fn(&Node) -> bool) -> bool {
 
 /// Does the region `clip` clips to need the registered [`ClipRegion`]: a live effect in it
 /// ([`has_effects`]), a compound shape, or members whose overlap it clips to
-/// ([`Node::clips_by_overlap`]), which take booleans to measure?
+/// ([`Node::holds_clip_overlap`]), which take booleans to measure?
 fn needs_region(clip: &Node) -> bool {
-    clip.clips_by_overlap() || any_clipping(clip, |n| n.is_compound_shape() || has_own_effects(n))
+    clip.holds_clip_overlap() || any_clipping(clip, |n| n.is_compound_shape() || has_own_effects(n))
 }
 
 /// Does `n`, anything it holds, or the art of a symbol an instance in it shows have a visible
@@ -3518,13 +3518,13 @@ pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
     rect
 }
 
-/// The box of the overlap of the visible members of `clip`, a group that clips by that overlap
-/// ([`Node::clips_by_overlap`]), measured with the registered [`ClipRegion`]: `Some(None)` when the
-/// members do not overlap. `None` when no region is registered or `clip` has a live effect, whose
+/// The box of the overlap of the visible members of `clip`, a group that clips by that overlap or
+/// holds one that does ([`Node::holds_clip_overlap`]), measured with the registered [`ClipRegion`]:
+/// `Some(None)` when the members do not overlap. `None` when no region is registered or `clip` has a live effect, whose
 /// region is not its plain geometry.
 pub(crate) fn overlap_clip_box(clip: &Node) -> Option<Option<Rect>> {
     CLIP_REGION.get()?;
-    if !clip.clips_by_overlap() || has_effects(clip) {
+    if !clip.holds_clip_overlap() || has_effects(clip) {
         return None;
     }
     Some(reshaped_clip_box(clip))
