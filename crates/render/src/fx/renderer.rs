@@ -13,8 +13,8 @@ use super::bounds::{
     group_outline, holds_view_items, node_bezpath, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
 };
 use super::entries::{
-    Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, KeptMode, Letters, LettersGrid, Made, PaintedWith, PlacedImages, PlacedReach, Reads,
-    Shadow, ShadowEntry, StackPart, StagePlaces,
+    Content, Drawn, FxGeom, Inputs, Kept, KeptMode, Letters, LettersGrid, Made, PaintedWith, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry,
+    StackPart, StagePlaces, fx_raster_budget,
 };
 use super::pixels::{FilterReach, crop_budget, cuts_to_outline, pixel_content_budget};
 use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
@@ -514,7 +514,7 @@ impl Renderer {
                     && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
                 {
                     self.shadows.insert(key, entry);
-                    self.trim_fx_rasters(FX_RASTER_BUDGET);
+                    self.trim_fx_rasters(fx_raster_budget());
                 }
                 (image, x0, y0, scale, moved, cropped, nesting, band_work_fallback)
             }
@@ -531,7 +531,7 @@ impl Renderer {
     fn draw_shadow(&mut self, ctx: &mut RenderContext, s: &Shadow, to: Affine) {
         s.nesting.note();
         note_band_work_fallback(s.band_work_fallback);
-        let (w, h) = (s.image.width() as f64, s.image.height() as f64);
+        let rect = Rect::new(0.0, 0.0, f64::from(s.image.width()), f64::from(s.image.height()));
         let at = to * s.at;
         ctx.set_transform(at);
         ctx.set_blend_mode(blend_mode(s.mode));
@@ -541,7 +541,8 @@ impl Renderer {
         let sampler = peniko::ImageSampler { quality, ..Default::default() };
         ctx.reset_paint_transform();
         ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(s.image.clone()), sampler });
-        ctx.fill_rect(&Rect::new(0.0, 0.0, w, h));
+        ctx.fill_rect(&rect);
+        self.count_image(ctx, at, &rect);
         ctx.set_blend_mode(blend_mode(vectorcraft_doc::color::BlendMode::Normal));
         ctx.set_transform(Affine::IDENTITY);
     }
@@ -827,7 +828,8 @@ impl Renderer {
     /// Draw `stage`, the node an object's Rasterize image is made from ([`rasterize_stage`]), through
     /// each of `maps`, the Transform effects after that Rasterize effect, the lowest first: its art
     /// and its image, on the image's own pixel grid, move with each map. A map that flattens the
-    /// art leaves nothing to draw. `shape` is a path's own path with its fill rule, and `None` for
+    /// art leaves nothing to draw. What the context holds can be rendered between two of the maps
+    /// ([`Self::between_copies`]). `shape` is a path's own path with its fill rule, and `None` for
     /// type, images and symbol instances; with `kept`, `stage` is kept across frames and so are the geometry and
     /// rasters drawn for it. With more than one map, the image is made once for all of them
     /// ([`Kept::for_placements`]), and so are the images placed in it that charge no symbols and no
@@ -860,6 +862,9 @@ impl Renderer {
             let det = map.determinant();
             if !(det.is_finite() && det.abs() > 1e-12) {
                 continue;
+            }
+            if k > 0 && !self.between_copies(ctx) {
+                break;
             }
             // A pixel's size in document units through the view and the map, measured as a frame
             // measures it from its view.
