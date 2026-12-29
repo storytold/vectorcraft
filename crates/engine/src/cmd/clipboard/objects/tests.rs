@@ -3350,7 +3350,8 @@ fn the_picture_an_object_pastes_as_holds_its_brush_art() {
     }
 }
 
-/// The image that stands for a warped image reaches as far as the brush art of a piece's clipping path.
+/// The picture of a warped image includes the clipping path's brush art whether the path is below
+/// or above the image. If more art sits above the path, the lowest clipped object is still the image.
 #[test]
 fn the_picture_of_a_distorted_image_holds_the_brush_art_of_its_clip() {
     let (mut doc, stroke) = nib(20.0, 1.0);
@@ -3360,16 +3361,69 @@ fn the_picture_of_a_distorted_image_holds_the_brush_art_of_its_clip() {
     let mut piece = clipped_by_stroked_square(stroke);
     piece.extras_mut().warp_piece = true;
     piece.children_mut().unwrap()[1] = image;
-    let warped = Node::group(NodeId(4), vec![Arc::new(piece)]);
-    let clip = Clipboard::gather(&doc, vec![warped.clone()]);
+    let mut opened = piece.clone();
+    opened.children_mut().unwrap().reverse();
+    let mut opened_with_more_art = opened.clone();
+    opened_with_more_art.children_mut().unwrap().push(Arc::new(large_square(5)));
+    for (name, piece) in [("path below", piece), ("path above", opened), ("path between the image and more art", opened_with_more_art)] {
+        let warped = Node::group(NodeId(4), vec![Arc::new(piece)]);
+        let clip = Clipboard::gather(&doc, vec![warped.clone()]);
 
-    let mut writer = super::write::Writer::new(&clip, usize::MAX);
-    let mut art = [warped];
-    assert_eq!(writer.draw_distorted_images(&mut art, 1.0, None), Some(()));
-    assert!(matches!(art[0].kind, NodeKind::Image(_)));
-    // A 20 pt nib paints 10 pt past the square, whose sides the 1 pt stroke covers half a point past.
-    let bounds = art[0].geometric_bounds().unwrap();
-    assert!(bounds.inflate(0.5, 0.5).contains_rect(Rect::new(330.0, 330.0, 370.0, 370.0)), "{bounds:?}");
+        let mut writer = super::write::Writer::new(&clip, usize::MAX);
+        let mut art = [warped];
+        assert_eq!(writer.draw_distorted_images(&mut art, 1.0, None), Some(()), "{name}");
+        assert!(matches!(art[0].kind, NodeKind::Image(_)), "{name}: {:?}", art[0].kind);
+        // A 20 pt nib paints 10 pt past the square, whose sides the 1 pt stroke covers half a point past.
+        let bounds = art[0].geometric_bounds().unwrap();
+        assert!(bounds.inflate(0.5, 0.5).contains_rect(Rect::new(330.0, 330.0, 370.0, 370.0)), "{name}: {bounds:?}");
+    }
+}
+
+/// A group in which a piece of a warped image clips nothing keeps its members: only the distorted image
+/// in it becomes an image.
+#[test]
+fn a_warped_image_with_a_piece_that_clips_nothing_stays_a_group() {
+    let clip = group_with_distorted_images(&[Rect::new(280.0, 280.0, 420.0, 420.0)]);
+    let image = clip.nodes[0].children().unwrap().last().unwrap().clone();
+    let outline = |id| {
+        let mut n = path(id, shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), vec![]);
+        n.set_clipping_path(true);
+        n
+    };
+    let mut whole = clip_group(11, outline(10), (*image).clone());
+    whole.extras_mut().warp_piece = true;
+    for (name, members) in [("only a clipping path", vec![Arc::new(outline(12))]), ("empty", vec![])] {
+        let mut bare = Node::new(NodeId(13), NodeKind::Group { children: members, clip: true });
+        bare.extras_mut().warp_piece = true;
+        let group = Node::group(NodeId(14), vec![Arc::new(whole.clone()), Arc::new(bare)]);
+        let clip = Clipboard { nodes: vec![group.clone()], ..clip.clone() };
+
+        let mut writer = super::write::Writer::new(&clip, usize::MAX);
+        let mut art = [group];
+        assert_eq!(writer.draw_distorted_images(&mut art, 1.0, None), Some(()), "{name}");
+        let pieces = art[0].children().unwrap_or_else(|| panic!("{name}: {:?}", art[0].kind));
+        assert_eq!(pieces.iter().map(|c| c.id).collect::<Vec<_>>(), [NodeId(11), NodeId(13)], "{name}");
+        let drawn = &pieces[0].children().unwrap()[1];
+        assert!(matches!(drawn.kind, NodeKind::Image(_)) && !drawn.is_distorted_image(), "{name}: {:?}", drawn.kind);
+    }
+}
+
+/// The pieces that draw a distorted image become one image, with the path of its corners below them or
+/// above them.
+#[test]
+fn the_pieces_of_a_distorted_image_become_one_image_in_either_clip_order() {
+    let clip = group_with_distorted_images(&[Rect::new(280.0, 280.0, 420.0, 420.0)]);
+    let image = clip.nodes[0].children().unwrap().last().unwrap().clone();
+    let cut = vectorcraft_doc::image_quad::distorted_art(&image).unwrap();
+    let mut opened = cut.clone();
+    opened.children_mut().unwrap().reverse();
+    for (name, cut) in [("path below", cut), ("path above", opened)] {
+        let clip = Clipboard { nodes: vec![cut.clone()], ..clip.clone() };
+        let mut writer = super::write::Writer::new(&clip, usize::MAX);
+        let mut art = [cut];
+        assert_eq!(writer.draw_distorted_images(&mut art, 1.0, None), Some(()), "{name}");
+        assert!(matches!(art[0].kind, NodeKind::Image(_)), "{name}: {:?}", art[0].kind);
+    }
 }
 
 /// A picture holds all of the brush art of an object, however far that reaches past its strokes. When it
