@@ -1,6 +1,7 @@
 //! The images that raster effects were drawn as images without, as they failed to decode or the
 //! document doesn't hold their pixels, and whether the art that a print job or an export writes
-//! misses one of them. Also the objects that hold more turned images than an export makes.
+//! misses one of them. Also the images of raster effects that lose a blend mode, and the objects that
+//! hold more turned images than an export makes.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -9,12 +10,12 @@ use vectorcraft_doc::{Document, ImageBlob, NodeId};
 use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, unturned_warning};
-use super::{Result, UNDECODED, Which, imaged};
+use super::{BlendLosses, Result, UNDECODED, Which, imaged};
 use crate::cmd::fileio::HiddenArtwork;
 use crate::cmd::fonts::{PrintedImage, exported_art};
 
-/// The images left out while the raster effects of the document were rendered: those that
-/// [`vectorcraft_render::decode_failures`] counts.
+/// The images left out while the raster effects of the document were rendered, those that
+/// [`vectorcraft_render::decode_failures`] counts, and the images of effects that lose a blend mode.
 #[derive(Default)]
 pub(in crate::cmd) struct LostImages {
     /// Whether any image was left out.
@@ -26,6 +27,8 @@ pub(in crate::cmd) struct LostImages {
     by_object: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     staged_images: Vec<ImageBlob>,
+    /// The images of effects that lose a blend mode.
+    pub blends_lost: BlendLosses,
     /// The objects with more turned images than staging makes, listed as those of `by_object` are.
     unturned: BTreeSet<NodeId>,
 }
@@ -39,6 +42,7 @@ impl LostImages {
             which: Some(report.which),
             by_object: std::mem::take(&mut report.lost),
             staged_images: std::mem::take(&mut report.staged_images),
+            blends_lost: report.blends_lost.clone(),
             unturned: report.take_unturned(),
         }
     }
