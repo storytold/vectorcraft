@@ -4,6 +4,8 @@ use super::{
     face_at, finite, fit_to_old_edge, ids_json, is_live_paint, json, lp_too_many, number_or, object_param, paint_from, po, point_param, repaint_from,
     replace_roots, root_ids, source_nodes, source_shapes, switch_or, whole_root_ids,
 };
+use vectorcraft_doc::hit::{AncestorClips, HitOptions};
+
 use crate::cmd::edit::{check_editable, check_named_editable};
 use crate::cmd::intertwine::fit_freed_wraps;
 use crate::cmd::shaper::editing_layer;
@@ -924,14 +926,16 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let bucket = Bucket { fill: true, paint: &paint, swatch, params: p, width: 0.0 };
     let group = object_param(p, "group", C)?;
     let roots = if group.is_none() { whole_root_ids(s, p, C)? } else { vec![] };
+    let outline = switch_or(p, "outline", false, C)?;
     // The faces the click or drag paints in Live Paint group `gid`: the visible face at the point,
-    // the faces its scope adds, and every visible face the drag crosses; → (the face at the point,
-    // the faces).
+    // the faces its scope adds, and every visible face the drag crosses, at the point and along the
+    // drag only where `masks`, the clipping masks around the group, show it; → (the face at the
+    // point, the faces).
     let isolation = s.doc()?.isolation;
-    let targets_in = |d: &Document, gid: NodeId| -> Result<(NodeId, std::collections::BTreeSet<NodeId>)> {
+    let targets_in = |d: &Document, gid: NodeId, masks: &AncestorClips| -> Result<(NodeId, std::collections::BTreeSet<NodeId>)> {
         let fid = d
             .node(gid)
-            .and_then(|n| b::visible_face_at(n, pt))
+            .and_then(|n| b::shown_face_at(n, masks, pt))
             .map(|f| f.id)
             .ok_or_else(|| EngineError::Other("no Live Paint face at that point".into()))?;
         let mut targets = std::collections::BTreeSet::from([fid]);
@@ -963,7 +967,7 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             let map = b::BuilderMap { regions, ..Default::default() };
-            for chunk in chunks {
+            for chunk in b::shown_stretches(masks, chunks).iter() {
                 targets.extend(map.hits_along(chunk, None).regions.iter().filter_map(|i| face_ids.get(*i).copied()));
             }
         }
@@ -982,13 +986,18 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => {
                 let live_at = |face: fn(&Node, Point) -> Option<&Arc<Node>>| {
-                    roots.iter().copied().find(|r| d.node(*r).is_some_and(|n| is_live_paint(n) && face(n, pt).is_some()))
+                    let shows = |r: NodeId| b::live_paint_masks(d, r, isolation, outline).contains(pt);
+                    roots.iter().copied().find(|r| d.node(*r).is_some_and(|n| is_live_paint(n) && face(n, pt).is_some()) && shows(*r))
                 };
                 match (live_at(b::visible_face_at), live_at(face_at)) {
                     (Some(g), _) => Some(g),
                     // At a point on a hidden face of a Live Paint group among the objects, the command returns an error
                     // and does not merge the objects.
                     (None, Some(_)) => return Err(EngineError::Other("no Live Paint face at that point".into())),
+                    // The same goes for a point that a clipping mask hides.
+                    (None, None) if !b::made_face_shows(d, &roots, pt, HitOptions { scope: isolation, outline, ..Default::default() }) => {
+                        return Err(EngineError::Other("no Live Paint face at that point".into()));
+                    }
                     (None, None) => None,
                 }
             }
@@ -996,8 +1005,8 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ((g, face, count), wrap_dropped) = match live {
         Some(gid) => {
-            let (fid, mut targets) = targets_in(&s.doc()?.doc, gid)?;
             let d = &s.doc()?.doc;
+            let (fid, mut targets) = targets_in(d, gid, &b::live_paint_masks(d, gid, isolation, outline))?;
             targets.retain(|id| vectorcraft_tools::in_isolation(d, isolation, *id));
             let count = targets.len();
             // Faces that already have only the fill the bucket would leave ([`bucket_keeps`]) stay as
@@ -1015,7 +1024,8 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
         None => with_dropped(|| {
             s.edit("Live Paint Bucket", |d, sel| {
                 let gid = fitting_wraps(d, sel, |d, sel| make_live(d, sel, &roots))?.0;
-                let (fid, targets) = targets_in(d, gid)?;
+                let masks = b::live_paint_masks(d, gid, isolation, outline);
+                let (fid, targets) = targets_in(d, gid, &masks)?;
                 let count = targets.len();
                 let painted = bucket.painted(d, targets)?;
                 set_painted(d, painted)?;
@@ -1052,6 +1062,7 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
     let scope = scope_param(p, C)?;
     let like = match_param(p, C, scope != LpScope::One, "\"connected\" or \"samePaint\"")?;
     let path = path_param(p, C, pt, scope)?;
+    let outline = switch_or(p, "outline", false, C)?;
     let through: Vec<NodeId> = match p.get("through") {
         None => vec![],
         Some(_) if scope != LpScope::Connected => return Err(bad(C, "through applies to scope \"connected\"")),
@@ -1073,17 +1084,18 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(id) = through.iter().find(|id| !group_edges.contains(id) || !seen.insert(**id)) {
             return Err(bad(C, format!("through: {id} is not an edge of {g}, or is given twice")));
         }
-        let start = b::visible_edge_near_where(n, pt, tol, |id| vectorcraft_tools::in_isolation(d, isolation, id))
+        let masks = b::live_paint_masks(d, g, isolation, outline);
+        let (start, _) = b::shown_edge_near(n, &masks, pt, tol, |id| vectorcraft_tools::in_isolation(d, isolation, id))
             .ok_or_else(|| EngineError::Other("no Live Paint edge near that point".into()))?;
         let eid = start.id;
         let like = like.unwrap_or_else(|| b::lp_stroke_paint(start));
         let mut targets: Vec<NodeId> = match scope {
             // A drag also reaches every edge of the group that is not hidden and that its path
-            // crosses or touches.
+            // crosses or touches where the masks show the path.
             LpScope::One => std::iter::once(eid)
                 .chain(
                     path.as_deref()
-                        .map(|chunks| b::visible_edges_along(n, chunks))
+                        .map(|chunks| b::shown_edges_along(n, &masks, chunks))
                         .unwrap_or_default()
                         .into_iter()
                         .map(|e| e.id)
