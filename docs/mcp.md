@@ -30545,7 +30545,8 @@ as they are. The objects made this way in the art of one export, with the copies
 the envelope, blend or repeat is then made from the result. An envelope, blend or repeat used as a clipping path
 whose contents have geometry effects is written as the region that the canvas clips to. Separations keep a blend live when its keys have a spot color and any other
 paint, unless they have the same members in the same places with the same inks, and so an envelope or blend that holds it, and the steps blend on the plate of each ink. The art of an envelope,
-blend or repeat with such effects in one of its keys is written as a repeat of one copy, which the blend does not take apart. The steps of
+blend or repeat with such effects in one of its keys is written as a repeat of one copy, which the blend does not take
+apart. So is that of another object, such as a symbol instance, when the object it blends with is of another kind. The steps of
 such a blend, and an envelope around it, go by the art of the keys with its effects, so an effect that changes the
 bounds of an object in only one key can shift or scale the steps on the plates. Each pass that flattens transparency for a print job, a
 PDF or an EPS counts its own objects toward the limit. So does each pass that makes the editing data for other apps in
