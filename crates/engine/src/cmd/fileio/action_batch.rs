@@ -536,6 +536,10 @@ impl ExistingFile {
         let packages: Vec<PathBuf> = match params["name"].as_str() {
             Some(name) => vec![folder.join(name)],
             None => {
+                // The packages of a folder that can't be looked through are not known, and one may link to the file.
+                if crate::file_access::check_read(&folder.to_string_lossy()).is_err() {
+                    return true;
+                }
                 let names = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|entry| entry.file_name());
                 names.filter(|name| name.to_string_lossy().to_lowercase().ends_with(" folder")).map(|name| folder.join(name)).collect()
             }
@@ -2963,6 +2967,21 @@ mod tests {
             assert!(!exports_write(&s, std::iter::once(step), &file), "{name} is not there yet: {step}");
             std::fs::write(&file, "kept").unwrap();
             assert_eq!(exports_write(&s, std::iter::once(step), &file), written, "{name}: {step}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        // A folder that automation may write but not read is not looked through, so the step may write any file. The
+        // package that a step names is known.
+        let write_only = crate::file_access::AutomationRoots::new(&[], &[out.as_path()]).unwrap();
+        for (step, name, written) in [
+            (&packed, "Card Folder/Links/a1b2.raw", true),
+            (&packed, "errors.txt", true),
+            (&final_pack, "Final/Links/a1b2.png", true),
+            (&final_pack, "errors.txt", false),
+        ] {
+            let file = out.join(name);
+            std::fs::write(&file, "kept").unwrap();
+            let found = crate::file_access::confine(write_only.as_ref(), || exports_write(&s, std::iter::once(step), &file));
+            assert_eq!(found, written, "{name}: {step}");
             std::fs::remove_file(&file).unwrap();
         }
         // The export writes through a subfolder that is a link, and a link to a file it writes is that file.
