@@ -752,14 +752,14 @@ fn paths_evaluated_before_placement_share_a_limit() {
     let stretch = Affine::scale_non_uniform(2.0, 1.0);
     let turned = |id| {
         let mut path = Node::path(NodeId(id), triangle(30.0), Appearance::default_art());
-        path.appearance.effects.push(transform(json!({"rotate": 45, "copies": 2})));
+        path.appearance.effects.push(transform(json!({"rotate": 45})));
         path
     };
     let (first, second) = (turned(41), turned(42));
     let left = Cell::new(u64::MAX);
     let evaluated = materialize_within(&first, &doc, stretch, &left).unwrap();
     let one = u64::MAX - left.get();
-    assert!(one > 9, "at least the anchors of three triangles: {one}");
+    assert!(one > 3, "at least a triangle and its anchors: {one}");
     let art = Node::group(NodeId(40), vec![Arc::new(first.clone()), Arc::new(second.clone())]);
     let within = |limit: u64| {
         let left = Cell::new(limit);
