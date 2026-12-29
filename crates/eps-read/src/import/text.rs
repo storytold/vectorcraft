@@ -1241,6 +1241,7 @@ impl Interp<'_> {
         }
         // `kshow`'s procedure can change it, and the type keeps the paint it has now.
         let shading = self.g.shading.clone();
+        let paints = !self.g.paint.is_none() && !self.g.null;
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
         let natural = advances(text, &layout, &codes.codes, widths, size);
         // Not held while `kshow`'s procedure runs.
@@ -1282,7 +1283,7 @@ impl Interp<'_> {
         let across = moves.iter().any(|m| m.2.abs() > size * 1e-3);
         // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
         // `charpath` adds the outlines there too.
-        let mut painted = draw == Draw::Path || (!self.g.paint.is_none() && !self.g.null);
+        let mut painted = draw == Draw::Path || paints || (!self.g.paint.is_none() && !self.g.null);
         // What the copy of its paint that each run of a type object has takes.
         let paint_of_run = |t: &TextObject| t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill));
         // How many text objects this adds to the art.

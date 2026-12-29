@@ -2303,6 +2303,20 @@ fn characters_left_out_warn_of_a_loss_only_where_they_show() {
     }
 }
 
+/// A string whose `kshow` procedure sets a color that paints nothing has the paint it starts with: it shows, and
+/// warns of the characters left out.
+#[test]
+fn type_shows_when_its_kshow_procedure_sets_a_color_that_paints_nothing() {
+    let none = "[/Separation /None /DeviceGray {}] setcolorspace 1 setcolor";
+    // CID 34 is A in Adobe-Japan1.
+    let set = "/X /Identity-H [/Ryumin-Light] composefont 20 scalefont setfont 10 20 moveto";
+    for (hex, texts, warnings) in [("00220022", vec!["AA"], vec![]), ("ffffffff", vec![], vec![super::text::MISSING_CID_FONT])] {
+        let r = super::tests::read(&format!("0 0 5 5 rectfill {set} {{pop pop {none}}} <{hex}> kshow"));
+        assert_eq!(plain_texts(&r), texts, "{hex}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{hex}");
+    }
+}
+
 /// Spaces and control codes in a CMap that can't be read give no warning.
 #[test]
 fn spaces_in_a_cmap_that_cannot_be_read_are_not_left_out() {
