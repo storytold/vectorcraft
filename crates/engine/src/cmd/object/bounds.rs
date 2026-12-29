@@ -231,6 +231,23 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
     Ok(Some(("object.transform".into(), Value::Object(p), warns_on_snap(params), warning)))
 }
 
+impl Session {
+    /// Compares the geometric and visual boxes that a resize uses on each baseline.
+    pub(crate) fn resize_bounds_changed(&self, p: &Value, before: &Document, after: &Document, selection: &vectorcraft_doc::Selection) -> bool {
+        let how = self.bounds_measure();
+        let geometric = effects::preview::Measure { preview: false, ..how };
+        let page = p["basis"] == "page";
+        let measure = |doc: &Document| {
+            let ids = crate::cmd::edit::transform_roots(doc, selection);
+            let shown = if is_drawn(p) { vectorcraft_doc::hit::drawn_document(doc, ids.iter().copied()) } else { Cow::Borrowed(doc) };
+            let geometry = basis_box(&shown, &ids, geometric, page).ok();
+            let visual = how.preview.then(|| basis_box(&shown, &ids, how, page).ok());
+            (geometry, visual)
+        };
+        measure(before) != measure(after)
+    }
+}
+
 /// The transform that gives object `id` on its own the place and size `p` asks for, as
 /// `object.setBounds` measures them (Use Preview Bounds, `strokes`, `reference`, `proportional`, `basis`),
 /// whatever anchors are direct-selected. The art keeps at least 1e-4 of its width and height.

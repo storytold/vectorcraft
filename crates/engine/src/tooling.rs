@@ -3456,12 +3456,12 @@ impl Session {
     /// action of a drag the same gesture then starts over, or a cancel of a gesture that began no
     /// interaction (a marquee). A preview is not applied either when the drag's interaction has ended
     /// and none is open ([`Self::press_drag_ended`]). A commit or a cancel also ends the gesture's drag.
-    fn skips_for_ended_drag(&mut self, a: &Action) -> bool {
+    fn skips_for_ended_drag(&mut self, a: &mut Action) -> bool {
         let closes = matches!(a, Action::Commit | Action::CommitMeshClick { .. } | Action::Cancel);
         let ended = self.tool_drag_ended() || (self.ended_gesture && self.open_interaction().is_some());
         let skips = match a {
             Action::Begin(_) => self.ended_gesture && self.open_interaction().is_some(),
-            Action::Preview(..) => ended || self.press_drag_ended(),
+            Action::Preview(cmd, p) => ended || self.press_drag_ended() || !self.keep_tool_preview_targets(cmd, p),
             Action::Commit => ended,
             Action::CommitMeshClick { .. } => ended || self.tool_drag.is_none() || self.tool_drag != self.open_interaction(),
             Action::Cancel => ended || (self.tool_drag.is_none() && self.open_interaction().is_some() && !self.interaction_joined_by_tool()),
@@ -3516,13 +3516,13 @@ impl Session {
         // The frame a `text.paste` of these actions pasted into, and the byte of its story where the
         // pasted text ends.
         let mut pasted = None;
-        for a in acts {
+        for mut a in acts {
             if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held))
                 && let Err(error) = self.run_preview(&cmd, &p, &mut ui)
             {
                 failure = Some(error);
             }
-            if self.skips_for_ended_drag(&a) {
+            if self.skips_for_ended_drag(&mut a) {
                 continue;
             }
             match a {
@@ -3669,6 +3669,19 @@ impl Session {
             ui.push(UiRequest::Status(error.to_string()));
         }
         Ok(ui)
+    }
+
+    /// A later event can still name items captured before a layer was locked.
+    fn keep_tool_preview_targets(&self, cmd: &str, p: &mut Value) -> bool {
+        let Some(it) = self.shown_or_held_interaction() else { return true };
+        if it.tool_targets_lost || (cmd == "object.setBounds" && it.selection.objects.is_empty()) {
+            return false;
+        }
+        if cmd != "path.moveHandles" && !["items", "with", "meshPoints"].iter().any(|key| p.get(*key).is_some_and(Value::is_array)) {
+            return true;
+        }
+        let editable = it.doc.editable();
+        crate::session::retain_drag_items(p, |id| editable(id))
     }
 
     /// With Alt-Drag Keeps the Copy When Alt Is Released First on, whether a drag can show a copy decides

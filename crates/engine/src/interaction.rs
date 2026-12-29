@@ -66,6 +66,8 @@ pub struct Interaction {
     /// The latest preview is one of the tool's drag, applied or queued. In an interaction the drag only joined, a
     /// caller's preview can be the latest.
     pub(crate) tool_preview: bool,
+    /// The drag lost all its targets. Release can still close the interaction.
+    pub(crate) tool_targets_lost: bool,
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
