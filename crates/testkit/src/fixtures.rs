@@ -348,12 +348,14 @@ pub fn live_brush_art() -> Vec<(&'static str, Node)> {
 }
 
 /// The lines of `text`, a PDF or PostScript page, that draw a path: coordinates and an operator other
-/// than the ones that set a transform.
+/// than the ones that set a transform or a color.
 pub fn path_lines(text: &str) -> Vec<&str> {
     let draws = |line: &&str| {
         let mut words: Vec<&str> = line.split_whitespace().collect();
         let operator = words.pop().unwrap_or_default();
-        matches!(words.len(), 2 | 4 | 6) && !matches!(operator, "cm" | "concat") && words.iter().all(|w| w.parse::<f64>().is_ok())
+        matches!(words.len(), 2 | 4 | 6)
+            && !matches!(operator, "cm" | "concat" | "k" | "K" | "setcmykcolor")
+            && words.iter().all(|w| w.parse::<f64>().is_ok())
     };
     text.lines().filter(draws).collect()
 }

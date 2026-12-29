@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use super::{ArtAllowance, WrittenLayers, bake, drawn_symbols, needs_bake};
+use super::{ArtAllowance, WrittenLayers, bake, bake_art_for_export_within, drawn_symbols, needs_bake};
 
 /// Bakes the brush art of the strokes that a writer draws, one stroke after another. All of them share the
 /// limits on what effects may make.
@@ -22,7 +22,7 @@ pub struct BrushArtBaker {
 
 /// What the strokes baked so far leave for the next.
 struct State {
-    /// The document without its layers and brushes, to bake the pieces in.
+    /// The document without its layers and brushes, to bake the pieces in, with the images made so far.
     doc: Document,
     /// The symbols whose art needs baking, or shows one that does.
     symbols: HashSet<String>,
@@ -52,26 +52,18 @@ impl BrushArtBaker {
     /// the writer writes, the same one in each call. Pieces past the limits stay as they are and count
     /// for the export's warning ([`super::art_left_out`]).
     pub fn bake(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
-        if !pieces.iter().any(|piece| may_need_baking(piece)) {
+        if !pieces.iter().any(may_need_baking) {
             return pieces;
         }
         let mut state = self.state.borrow_mut();
         let state = state.get_or_insert_with(|| State::of(doc));
-        if !pieces.iter().any(|piece| state.needs_baking(piece)) {
-            return pieces;
-        }
-        let before: usize = pieces.iter().map(Node::count_with_masks).sum();
-        state.doc.layers = pieces.into_iter().map(Arc::new).collect();
-        let (scratch, most) = (&state.doc, state.symbol_nodes);
-        let baked = state.left.spend(|| bake(scratch, Some((self.clip_slices, most, WRITTEN))));
-        let pieces = std::mem::take(&mut state.doc.layers);
-        let Some(mut baked) = baked else { return pieces.into_iter().map(Arc::unwrap_or_clone).collect() };
-        // The next stroke's new objects get other ids.
-        state.doc.raise_next_id(baked.peek_next_id());
-        let mut pieces: Vec<Node> = std::mem::take(&mut baked.layers).into_iter().map(Arc::unwrap_or_clone).collect();
-        let after: usize = pieces.iter().map(Node::count_with_masks).sum();
-        state.symbol_nodes = state.symbol_nodes.saturating_sub(after.saturating_sub(before) as u64);
-        pieces.iter_mut().for_each(|piece| hold_new_images(piece, doc, &baked));
+        let mut pieces = if pieces.iter().any(|piece| state.places_art(piece)) {
+            state.bake_placing_symbols(pieces, self.clip_slices)
+        } else {
+            let State { doc, left, .. } = &mut *state;
+            pieces.into_iter().map(|piece| bake_art_for_export_within(doc, &piece, left).unwrap_or(piece)).collect()
+        };
+        pieces.iter_mut().for_each(|piece| hold_new_images(piece, doc, &state.doc));
         pieces
     }
 }
@@ -89,10 +81,33 @@ impl State {
         }
     }
 
-    fn needs_baking(&self, piece: &Node) -> bool {
-        any_with_masks(piece, &mut |n| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.contains(symbol)))
-            || any_with_masks(piece, &mut |n| n.extras().mask.as_ref().is_some_and(|mask| needs_bake(&mask.art)))
-            || needs_bake(piece)
+    /// Does `piece` show a symbol whose art needs baking, or have an opacity mask with such art? Only
+    /// [`super::bake_document_placing_symbols`] bakes those.
+    fn places_art(&self, piece: &Node) -> bool {
+        any_with_masks(piece, &mut |n| {
+            matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.contains(symbol))
+                || n.extras().mask.as_ref().is_some_and(|mask| needs_bake(&mask.art))
+        })
+    }
+
+    /// `pieces` baked as the layers of a copy of the document.
+    fn bake_placing_symbols(&mut self, pieces: Vec<Node>, clip_slices: bool) -> Vec<Node> {
+        let objects = |pieces: &[Arc<Node>]| pieces.iter().map(|piece| piece.count_with_masks()).sum::<usize>();
+        self.doc.layers = pieces.into_iter().map(Arc::new).collect();
+        let before = objects(&self.doc.layers);
+        let (scratch, most) = (&self.doc, self.symbol_nodes);
+        let baked = self.left.spend(|| bake(scratch, Some((clip_slices, most, WRITTEN))));
+        let mut pieces = std::mem::take(&mut self.doc.layers);
+        if let Some(baked) = baked {
+            // The next stroke's new objects get other ids, and it can use the images made here.
+            self.doc.raise_next_id(baked.peek_next_id());
+            for (key, image) in baked.images {
+                self.doc.images.entry(key).or_insert(image);
+            }
+            pieces = baked.layers;
+            self.symbol_nodes = self.symbol_nodes.saturating_sub(objects(&pieces).saturating_sub(before) as u64);
+        }
+        pieces.into_iter().map(Arc::unwrap_or_clone).collect()
     }
 }
 
