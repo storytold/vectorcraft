@@ -114,7 +114,8 @@ fn inline_offset_can_reach_text_that_reflows_into_the_editing_frame() {
     s.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": 4, "caret": 5}));
     s.tool_text("x", ViewInfo::default()).unwrap();
     assert!(s.typing_in_progress());
-    assert_eq!(obj(&s, first).plain_text(), "Aaaa\n");
+    // The typing takes the next line into the frame at once.
+    assert_eq!(obj(&s, first).plain_text(), "AaaaxBbbb\n");
     let placed = s.execute("text.insertInline", &json!({"id": first.0, "at": 7, "symbol": "Dot"})).unwrap();
     assert_eq!(placed["caret"], json!(7 + INLINE_CHAR.len_utf8()));
     assert_eq!(obj(&s, first).plain_text(), format!("AaaaxBb{INLINE_CHAR}bb\n"));
@@ -131,7 +132,7 @@ fn inline_offset_past_the_reflowed_frame_is_refused_after_typing() {
     s.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": 1, "caret": 1}));
     s.tool_key(ToolKey::Enter, Mods::default(), ViewInfo::default()).unwrap();
     assert!(s.typing_in_progress());
-    assert_eq!(obj(&s, first).plain_text(), "Aaaa\n");
+    assert_eq!(obj(&s, first).plain_text(), "A\n");
     let error = s.execute("text.insertInline", &json!({"id": first.0, "at": 4, "symbol": "Dot"})).unwrap_err().to_string();
     assert!(error.contains("`at` must be from 0 to 2, not 4"), "{error}");
     assert_eq!(obj(&s, first).plain_text(), "A\n");
@@ -148,11 +149,11 @@ fn inline_offset_can_reach_text_that_reflows_into_the_next_frame() {
     s.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": 1, "caret": 1}));
     s.tool_key(ToolKey::Enter, Mods::default(), ViewInfo::default()).unwrap();
     assert!(s.typing_in_progress());
-    assert!(at > obj(&s, second).plain_text().len());
+    assert_eq!(obj(&s, second).plain_text(), "aaa\nBbbb\nCccc");
     let placed = s.execute("text.insertInline", &json!({"id": second.0, "at": at, "symbol": "Dot"})).unwrap();
     assert_eq!(placed["caret"], json!(at + INLINE_CHAR.len_utf8()));
     assert_eq!(obj(&s, first).plain_text(), "A\n");
-    assert_eq!(obj(&s, second).plain_text(), format!("aaa\nBbbb\nCc{INLINE_CHAR}cc"));
+    assert_eq!(obj(&s, second).plain_text(), format!("aaa\nBbbb\nC{INLINE_CHAR}ccc"));
 }
 
 #[test]
@@ -163,9 +164,9 @@ fn inline_offset_can_fall_past_the_next_frame_after_reflow() {
     s.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": 4, "caret": 5}));
     s.tool_text("x", ViewInfo::default()).unwrap();
     assert!(s.typing_in_progress());
-    assert_eq!(obj(&s, second).plain_text().len(), at);
+    assert_eq!(obj(&s, second).plain_text(), "Cccc");
     let error = s.execute("text.insertInline", &json!({"id": second.0, "at": at, "symbol": "Dot"})).unwrap_err().to_string();
-    assert!(error.contains("`at` must be"), "{error}");
+    assert!(error.contains("`at` must be from 0 to 4, not 9"), "{error}");
     assert_eq!(obj(&s, first).plain_text(), "AaaaxBbbb\n");
     assert_eq!(obj(&s, second).plain_text(), "Cccc");
     let undo = &s.doc().unwrap().history.undo;

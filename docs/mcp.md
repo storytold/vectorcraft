@@ -5700,7 +5700,10 @@ grid dividers are still refused. A negative `width` or `height` in a saved `grap
 grid-repeat counts are cut to a whole number before applying the range during playback.
 
 In `object.transformEach`, `seed` ranges from 1 to 18446744073709551615. A larger seed in a saved step plays as
-18446744073709551615.
+18446744073709551615. `moveH` and `moveV` go up to 10000000 in either direction on a standard canvas and up to
+2000000000 on an infinite one. On a standard canvas, a live call that only moves the objects past that limit is refused
+with `Objects cannot be moved completely outside the drawing area`. With a scale, a rotation, a reflection,
+`random: true` or `objects: false`, the error names the range instead.
 
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
 were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for `columnWidth` and `clusterWidth`;

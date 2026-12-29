@@ -299,6 +299,35 @@ fn nested_limits_apply_to_live_calls_and_saved_steps() {
     }
 }
 
+/// A move past the limit of a standard canvas is refused as one that takes the objects off the drawing area.
+/// The error names the range where a move past it could keep them there, and on an infinite canvas.
+#[test]
+fn a_move_past_the_limit_names_the_drawing_area_or_the_range() {
+    let off_area = crate::OFF_DRAWING_AREA_ERR;
+    let range = "`moveH` must be from -10000000 to 10000000, not 11000000";
+    let infinite_range = "`moveH` must be from -2000000000 to 2000000000, not 2100000000";
+    let far = 11_000_000;
+    for (canvas, p, says) in [
+        ("standard", json!({"moveH": far}), off_area),
+        ("standard", json!({"moveV": -far, "scaleH": 100, "rotate": 0}), off_area),
+        ("standard", json!({"moveH": far, "relative": false}), off_area),
+        ("standard", json!({"moveH": far, "scaleV": "100"}), "`scaleV` must be a number, not \"100\""),
+        ("standard", json!({"moveH": far, "relative": false, "scaleV": 100}), range),
+        ("standard", json!({"moveH": far, "random": true}), range),
+        ("standard", json!({"moveH": far, "scaleH": 100_000}), range),
+        ("standard", json!({"moveH": far, "rotate": 90}), range),
+        ("standard", json!({"moveH": far, "reflectX": true}), range),
+        ("standard", json!({"moveH": far, "objects": false, "patterns": true}), range),
+        ("infinite", json!({"moveH": 2_100_000_000_u32}), infinite_range),
+    ] {
+        let (mut s, _) = square();
+        s.execute("document.setup", &json!({"canvas": canvas})).unwrap();
+        let before = state(&s);
+        assert_eq!(refusal(s.execute("object.transformEach", &p)), says, "{canvas} {p}");
+        assert!(state(&s) == before, "{canvas} {p}: refused without an edit");
+    }
+}
+
 /// Transform Again repeats the scale a saved Transform Each was run with, which is the limit.
 #[test]
 fn transform_again_repeats_a_saved_scale_past_the_limit_at_the_limit() {

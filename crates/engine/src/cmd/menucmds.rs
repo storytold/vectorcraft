@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, -100000..100000, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, up to 10000000, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +; moves up to twice the farthest coordinate of the canvas, at least 10000000; a scale or move past its limit is an error), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: whole number (1 to 18446744073709551615), reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, -100000..100000, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, up to 10000000, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +; moves up to twice the farthest coordinate of the canvas, at least 10000000: 10000000 on a standard canvas, 2000000000 on an infinite one; a scale or move past its limit is an error), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: whole number (1 to 18446744073709551615), reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
             has_selection,
             transform_each
         ),
@@ -691,6 +691,21 @@ fn each_numbers(p: &Value, relative: bool) -> Result<[Option<f64>; 4]> {
     Ok(out)
 }
 
+/// Whether a live Transform Each that only moves objects on a standard canvas gives a move past the
+/// limit, which is wider than the canvas: every object would leave the drawing area, and the error says
+/// so instead of naming the range. A scale, a turn, a reflection or a Random share could keep an object
+/// there, and without Transform Objects only pattern tiles move, so then the error names the range.
+fn moves_off_canvas(doc: &vectorcraft_doc::Document, p: &Value) -> bool {
+    let reach = transform_each_move_limit(doc.coord_limit());
+    let far = |key: &str| p.get(key).and_then(Value::as_f64).is_some_and(|v| v.abs() > reach);
+    // A scale left out keeps the size, and so does 100% with Relative.
+    let same = bool_or(p, "relative", true).then_some(100.0);
+    let full_size = ["scaleH", "scaleV"].iter().all(|key| p.get(key).and_then(Value::as_f64).is_none_or(|v| Some(v) == same));
+    let turned = f64_or(p, "rotate", 0.0) != 0.0 || ["reflectX", "reflectY", "random"].iter().any(|key| bool_or(p, key, false));
+    let only_moves = full_size && !turned && super::object::transforms_objects(p);
+    only_moves && !super::is_reading_saved_step() && !doc.canvas.is_infinite() && (far("moveH") || far("moveV"))
+}
+
 /// The last point of the 9-point grid that Transform Each's `reference` counts from 0.
 const LAST_REFERENCE: f64 = 8.0;
 
@@ -731,11 +746,14 @@ fn each_seed(p: &Value) -> Result<u64> {
 /// repeats; a dialog's preview records it as it commits (`Session::commit_interaction`).
 fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let roots = selected_roots(s)?;
-    check_numbers(p, &["rotate"], "object.transformEach")?;
+    check_numbers(p, &["scaleH", "scaleV", "moveH", "moveV", "rotate"], "object.transformEach")?;
     // Relative (the default) scales each object by a percentage of its own size; Absolute
     // (`relative: false`, the dialog's Absolute) takes each object to the width and height given,
     // a side left out staying as it is.
     let relative = switch_or(p, "relative", true, "object.transformEach")?;
+    if moves_off_canvas(&s.doc()?.doc, p) {
+        return Err(bad("object.transformEach", crate::OFF_DRAWING_AREA_ERR));
+    }
     let [sh, sv, mh, mv] = each_numbers(p, relative)?;
     let (sh, sv) = if relative { (sh.or(Some(100.0)), sv.or(Some(100.0))) } else { (sh, sv) };
     let (mh, mv) = (mh.unwrap_or(0.0), mv.unwrap_or(0.0));
