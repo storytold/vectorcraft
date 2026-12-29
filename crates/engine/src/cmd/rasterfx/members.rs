@@ -157,9 +157,11 @@ impl Members<'_> {
 }
 
 /// The runs of `t` that draw something. Spaces, tabs and line breaks draw only their underline or
-/// strikethrough.
+/// strikethrough, and a tab the leader of its tab stop in the paint of its run. When any tab stop of
+/// `t` has a leader, all its tabs count.
 pub(super) fn drawn_runs(t: &TextObject) -> impl Iterator<Item = &TextRun> {
-    let marks = |c: char| !c.is_whitespace() && !c.is_control();
+    let leaders = t.para_styles().any(|p| p.tabs.iter().any(|s| !s.leader.is_empty()));
+    let marks = move |c: char| (leaders && c == '\t') || (!c.is_whitespace() && !c.is_control());
     t.runs.iter().filter(move |r| r.style.underline || r.style.strikethrough || r.text.chars().any(marks))
 }
 

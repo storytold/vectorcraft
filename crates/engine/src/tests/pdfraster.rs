@@ -1258,7 +1258,7 @@ fn glow_loses_blend(mut d: Document, n: Node, mode: &str, in_group: bool) -> boo
 
 /// An Inner Glow with a blend mode blends with the art behind a mesh through its translucent points,
 /// and with the art behind type inside the characters that have a stroke and no fill. Spaces draw no
-/// such characters.
+/// such characters, and a tab only those of its leader.
 #[test]
 fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() {
     for in_group in [false, true] {
@@ -1272,16 +1272,21 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() 
             let mesh = Node::new(d.alloc_id(), NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points }));
             assert_eq!(glow_loses_blend(d, mesh, mode, in_group), warned, "a mesh point at {opacity}, {mode} glow, in a group {in_group}");
         }
-        // Whether the letter is filled, what follows it with a stroke and no fill, and the glow.
-        for (filled, after, mode, warned) in [
-            (true, "", "multiply", false),
-            (true, " \n", "multiply", false),
-            (true, "H", "multiply", true),
-            (false, "", "multiply", true),
-            (false, "", "normal", false),
+        // Whether the letter is filled, what follows it with a stroke and no fill, the leader of the
+        // tab stop, and the glow.
+        for (filled, after, leader, mode, warned) in [
+            (true, "", "", "multiply", false),
+            (true, " \n", "", "multiply", false),
+            (true, "\t", "", "multiply", false),
+            (true, "\t", ". ", "multiply", true),
+            (true, " \n", ". ", "multiply", false),
+            (true, "H", "", "multiply", true),
+            (false, "", "", "multiply", true),
+            (false, "", "", "normal", false),
         ] {
             let (d, mut n) = over_blue_square(true);
             let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.para.tabs = vec![vectorcraft_doc::TabStop { position: 60.0, align: Default::default(), leader: leader.into(), align_on: '.' }];
             let style = &mut t.runs[0].style;
             (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
             let stroked = style.clone();
@@ -1291,7 +1296,7 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() 
             if !after.is_empty() {
                 t.runs.push(vectorcraft_doc::TextRun::new(after, stroked));
             }
-            let what = format!("filled type {filled}, stroked {after:?} after it, {mode} glow, in a group {in_group}");
+            let what = format!("filled type {filled}, stroked {after:?} after it, leader {leader:?}, {mode} glow, in a group {in_group}");
             assert_eq!(glow_loses_blend(d, n, mode, in_group), warned, "{what}");
         }
     }
