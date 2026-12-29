@@ -14027,6 +14027,34 @@ saved), Save works as in any other document; scripts and plug-ins can't run the 
 document opened from the same graphic, and the document counts as not saved. A double click on a graphic in the panel,
 or Edit in its context menu, runs it; dragging the graphic to the canvas or Place places a copy
 ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
+With `place: "copy"` (the default) `library.use` places a graphic as a copy; any value but `copy` and `linked` is an error.
+`library.use {kind: "graphic", item, place: "linked", center?}`, Place Linked in the graphic's menu, places it as a placed
+document linked to a file instead (→ `{kind, ids, linked: true, warning?}`), one undo step. The file is written to
+`Linked Graphics` in the library folder the first time and is the graphic's from then on: a save of the graphic writes it
+again, and the Links panel shows the link as modified or updates it in its bounds, as Preferences › File Handling › Update Links says.
+When the graphic is saved but the file can't be written, `document.save` replies with a warning and the link keeps the
+art from before; the next save tries again, also when nothing changed since or after a restart.
+`links.*`, exports and Package treat the link as any other. It follows the graphic when the graphic or its library is
+renamed (the Links panel goes on showing the file's name, which starts with the graphic's first name) and when the graphic
+is moved to another library, also when that library has the same art already: the graphic there then has both files. A
+copy, an export or an import of the graphic has no linked file. A library file with linked graphics says which library their
+files belong to (`linksOwner`, that library's id), so a copy of it in the folder, whatever its name, leaves the links with the original. Deleting the graphic or its library deletes the file, and
+the link is then missing; the file stays while another library file in the folder names it, or the folder or any of them can't be read.
+`library.removeItem` and `library.delete`, which reply null, reply `{warnings: [text]}` when the file stays because a
+library file can't be read or the file can't be deleted: the links go on showing the art.
+`links.editOriginal` opens the library's graphic, as `library.editGraphic` does. When it isn't open already, its library is
+first read again from its file, so the graphic has the art that another window saved, in the library that window moved it to;
+a document open for another item that was changed or deleted there counts as not saved and has no item any more, which the
+reply says: `{path, warnings: [text]}`, with the warnings of opening the graphic, and `{path}` when there are none. A library
+file made since the libraries were read is found and added too; a linked file that no library names is an error. A linked file changed in another way is
+written from the library again by the next save of the graphic; placing the graphic linked writes only the file it places.
+When another window of the app saved the graphic since the library was read, its art from there is placed; when that
+window changed or deleted an item open for editing here, placing the graphic linked is an error, that item's document
+counts as not saved and has no item any more, and the next try places the graphic if the library still has it. When it deleted the graphic and another one has the id now,
+placing it linked is an error too that asks to pick the graphic again. The first linked placement of a graphic
+saves its library with everything another window changed in it. A placement that fails leaves no new file. Any change of a library that would drop
+the link of a graphic another window added or changed, or put a linked graphic's old art or name back, is an error instead: the library is read again, and the next try works on what it has now. Without a library folder (the web
+app, sessions without a window), when the library's file is gone (another window deleted the library), and where the automation roots do not let the file be read, it is an error that places nothing.
 `library.removeItem {library?, kind, item}` removes
 one. `library.addToCharacterStyles {library?, item}` adds a character style to the document's character styles without
 applying it, so no text needs to be selected: a document style of that name with the same attributes is reused
