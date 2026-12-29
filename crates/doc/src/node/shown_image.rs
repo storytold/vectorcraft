@@ -94,21 +94,6 @@ struct Place<'a> {
     file: Option<&'a PlacedDocument>,
     /// From the art to the object.
     xf: Affine,
-    /// Is the art in an envelope with Distort Appearance?
-    bends: bool,
-    /// Is it in a group that such an envelope makes plain art of before it bends that? Instances of
-    /// missing symbols are left out of that art, so the 3D effects do not refuse it.
-    baked: bool,
-}
-
-impl Place<'_> {
-    /// The place of the art in `n`, which is at this place.
-    fn within(self, n: &Node) -> Self {
-        let bends = self.bends || matches!(&n.kind, NodeKind::Envelope { options, .. } if options.distort_appearance);
-        let group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-        let bakes = self.bends && group && (has_visible_effects(n) || n.appearance.items.iter().any(paints));
-        Self { bends, baked: self.baked || bakes, ..self }
-    }
 }
 
 #[derive(Default)]
@@ -126,12 +111,13 @@ impl Node {
     /// image is compared by its box, so an image beside the path but inside its box counts. The art of
     /// symbols and placed documents counts as `doc` shows it, so a file that shows its saved preview is
     /// an image. Art past the limits and a missing symbol count as one, inside a clipping path or not: the
-    /// 3D effects refuse them too, but for a symbol in art that an envelope bakes (`Place::baked`). A file
-    /// that is not read yet is left out, because an export can ask before it reads the files. Without `doc`
-    /// all symbols and placed documents are left out.
+    /// 3D effects refuse them too. A missing symbol also counts in a group whose Pathfinder effect an
+    /// envelope with Distort Appearance runs first, and in such a compound shape, although that operation
+    /// leaves the instance out. A file that is not read yet is left out, because an export can ask before
+    /// it reads the files. Without `doc` all symbols and placed documents are left out.
     pub(crate) fn shows_image_in(&self, doc: Option<&Document>) -> ShownImage {
         let mut search = Search::default();
-        let place = doc.map(|d| Place { host: d, symbols: d, file: None, xf: Affine::IDENTITY, bends: false, baked: false });
+        let place = doc.map(|d| Place { host: d, symbols: d, file: None, xf: Affine::IDENTITY });
         let shows = search.shows(self, place, None, 0);
         ShownImage { shows, looked: search.looked }
     }
@@ -180,7 +166,6 @@ impl Search {
         // Effects and perspective can move the art into the clip.
         let shown = shown.filter(|_| !has_visible_effects(n) && n.projection().is_none());
         let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
-        let place = place.map(|place| place.within(n));
         match &n.kind {
             NodeKind::Image(_) => {
                 let inside = |clip: Rect| n.geometric_bounds().is_none_or(|b| xf.transform_rect_bbox(b).intersect(clip).area() > 0.0);
@@ -212,14 +197,14 @@ impl Search {
             return true;
         }
         match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, place).is_none() && !place.baked,
+            NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, place).is_none(),
             _ => n.editing_children().iter().filter(|c| c.visible).any(|c| self.misses_symbol(c, place, depth + 1)),
         }
     }
 
     /// [`Self::shows`] of the instance with matrix `xf` of the symbol `name`, at `place`.
     fn symbol_shows(&mut self, (name, xf): (&str, Affine), place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
-        let Some(def) = self.symbol(name, place) else { return !place.baked };
+        let Some(def) = self.symbol(name, place) else { return true };
         // 9-slice guides place the parts of the art apart.
         let shown = shown.filter(|_| place.symbols.symbol_nine_slice(name).is_none());
         // An instance draws the root of the art even when that is hidden.

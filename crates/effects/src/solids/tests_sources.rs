@@ -3764,6 +3764,38 @@ fn the_art_a_three_d_effect_takes_is_the_art_it_draws() {
     }
 }
 
+/// An envelope with Distort Appearance makes art of a group with paint or effects before it bends that.
+/// The instance of a missing symbol stays in that art, which the 3D effects refuse, unless a Pathfinder
+/// effect of the group replaces its members.
+#[test]
+fn a_missing_symbol_in_a_group_that_an_envelope_bends_refuses_a_three_d_effect() {
+    let d = document();
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let group = |symbol: &str| plain_group(2, vec![square(3), instance(4, symbol, Affine::IDENTITY)]);
+    let stroked = |symbol: &str| {
+        let mut n = group(symbol);
+        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+        n
+    };
+    let cases = [
+        ("a group", group("Gone"), false),
+        ("a group with a stroke", stroked("Gone"), false),
+        ("a group with a raster effect", with(group("Gone"), "stylize.dropShadow", json!({})), false),
+        ("a group with a 3D effect", with(group("Gone"), EXTRUDE, json!({})), false),
+        ("a group with a Pathfinder effect", with(group("Gone"), "pathfinder.add", json!({})), true),
+        ("a group with a stroke and a symbol that is there", stroked("Box"), true),
+    ];
+    for (what, member, takes) in cases {
+        for id in TYPES {
+            let mut n = with(arc(40, vec![square(1), member.clone()]), id, json!({}));
+            if let NodeKind::Envelope { options, .. } = &mut n.kind {
+                options.distort_appearance = true;
+            }
+            assert_eq!(takes_three_d_art(Some(&d), &n), takes, "{id}: {what}");
+        }
+    }
+}
+
 #[test]
 fn a_shaper_groups_original_shapes_do_not_refuse_a_three_d_effect() {
     let d = document();

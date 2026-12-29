@@ -1897,19 +1897,22 @@ mod tests {
         }
     }
 
-    /// An envelope with Distort Appearance makes plain art of a painted group before it bends that, without
-    /// the instances of missing symbols in it, so the 3D effect builds faces. Without the option, and from
-    /// an instance outside such a group, it does not.
+    /// An envelope keeps the instances of missing symbols in the art that it bends, those in a painted group
+    /// too, with and without Distort Appearance. The 3D effect refuses that art.
     #[test]
-    fn an_envelope_that_distorts_appearance_leaves_missing_symbols_out_of_painted_groups() {
-        let missing = || instance(22, "Gone", Affine::IDENTITY);
-        let mut painted = Node::group(NodeId(20), vec![Arc::new(path(21, &[true], filled())), Arc::new(missing())]);
-        painted.appearance = stroked().into();
-        let d = doc(vec![]);
+    fn a_missing_symbol_in_an_envelope_leaves_no_faces_to_join() {
+        let painted = |symbol: &str| {
+            let members = vec![Arc::new(path(21, &[true], filled())), Arc::new(instance(22, symbol, Affine::IDENTITY))];
+            let mut group = Node::group(NodeId(20), members);
+            group.appearance = stroked().into();
+            group
+        };
+        let d = with_symbols(doc(vec![]), vec![("Plain", path(31, &[true], filled()))]);
         for (what, member, distorts, joined) in [
-            ("a painted group", painted.clone(), true, true),
-            ("a painted group without Distort Appearance", painted, false, false),
-            ("an instance", missing(), true, false),
+            ("a missing symbol in a painted group", painted("Gone"), true, false),
+            ("a missing symbol in a painted group, without Distort Appearance", painted("Gone"), false, false),
+            ("a missing symbol", instance(22, "Gone", Affine::IDENTITY), true, false),
+            ("a symbol in a painted group", painted("Plain"), true, true),
         ] {
             let mut n = solid_blend(member);
             let members = n.children().unwrap().clone();
