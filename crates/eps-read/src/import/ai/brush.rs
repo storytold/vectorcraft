@@ -195,11 +195,11 @@ pub(super) struct BrushDraft {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum DraftKind {
     Calligraphic(Calligraphic),
-    /// The art is the section named `art`. `color_read`: the brush's colorization is one that is read
-    /// ([`brush_colorization`]).
+    /// The art is the section named `art`.
     Scatter {
         brush: Scatter,
         art: String,
+        /// Whether the colorization was read.
         color_read: bool,
     },
     /// The art is the section named `art`. `settings`: the brush's settings when [`art_definition`]
@@ -1584,6 +1584,9 @@ fn finished(d: BrushDraft, art: &HashMap<String, Node>) -> Option<Brush> {
     };
     let mut b = Brush { name: d.name, kind };
     b.sanitize();
+    if let BrushKind::Pattern(p) = &mut b.kind {
+        set_corner_sources(p);
+    }
     Some(b)
 }
 
@@ -1624,10 +1627,8 @@ pub(super) fn settings_unread_note(n: usize) -> String {
     format!("Pattern brushes came in without the settings VectorCraft can't read yet ({n})")
 }
 
-/// Do a Pattern brush's numbers `n` hold nothing past what is read, its colorization and its scale, one
-/// within [`PatternBrush::SCALE_RANGE`]? The others are then as a brush has them that sets no option: 1
-/// for the first and for `Adjustment` (5), the scale again (9, 10) and 0. Numbers past the 15th aren't
-/// known, whatever they are.
+/// Checks that the scale is in range and the other numeric settings use their defaults.
+/// The caller checks the colorization. Numbers past the 15th are unread.
 fn all_settings_read(n: &[f64]) -> bool {
     let [first, _, scale, rest @ ..] = n else { return false };
     let plain = [0.0, 1.0, 0.0, 0.0, 0.0, *scale, *scale, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -1662,8 +1663,6 @@ impl<'a> PatternTiles<'a> {
 
 /// Builds a Pattern brush from the named art sections at `scale` percent.
 /// Returns `None` if the side slot is empty or any named tile is missing.
-/// An empty corner stays bare if the other slot has art.
-/// An unplaceable corner stays bare if the other corner can be placed.
 fn pattern_brush(slots: &[Option<String>; 5], scale: f64, colorization: Colorization, art: &HashMap<String, Node>) -> Option<PatternBrush> {
     let tiles = PatternTiles::of(slots)?;
     // The tile's art without its frame, and the frame.
@@ -1693,7 +1692,7 @@ fn pattern_brush(slots: &[Option<String>; 5], scale: f64, colorization: Coloriza
     let (inner_corner, inner_corner_frame) = named(tiles.inner)?;
     let (start, start_frame) = named(tiles.start)?;
     let (end, end_frame) = named(tiles.end)?;
-    let mut brush = PatternBrush {
+    Some(PatternBrush {
         side_frame,
         outer_corner_frame,
         inner_corner_frame,
@@ -1707,18 +1706,23 @@ fn pattern_brush(slots: &[Option<String>; 5], scale: f64, colorization: Coloriza
         scale,
         colorization,
         ..PatternBrush::default()
-    };
-    match (tiles.outer, tiles.inner) {
+    })
+}
+
+/// Sets corner sources after sanitizing the tiles.
+/// An empty corner stays bare if the other slot has art.
+/// An unplaceable corner stays bare if the other corner can be placed.
+fn set_corner_sources(brush: &mut PatternBrush) {
+    match (&brush.outer_corner, &brush.inner_corner) {
         (None, Some(_)) => brush.outer_source = Some(CornerSource::None),
         (Some(_), None) => brush.inner_source = Some(CornerSource::None),
-        (Some(_), Some(_)) => match [true, false].map(|outer| pattern_corner_placeable(&brush, outer)) {
+        (Some(_), Some(_)) => match [true, false].map(|outer| pattern_corner_placeable(brush, outer)) {
             [false, true] => brush.outer_source = Some(CornerSource::None),
             [true, false] => brush.inner_source = Some(CornerSource::None),
             _ => {}
         },
         (None, None) => {}
     }
-    Some(brush)
 }
 
 /// The box a tile repeats at, that its frame gives: the unpainted rectangle behind the tile's art.

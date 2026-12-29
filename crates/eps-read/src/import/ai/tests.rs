@@ -26892,35 +26892,49 @@ fn a_brush_in_hue_shift_comes_in_with_its_key_color() {
     assert!(matches!(more.kind, DraftKind::Scatter { ref brush, .. } if brush.colorization == Colorization::None), "{more:?}");
 }
 
-/// Unread colorizations are noted even when another Art brush setting is unread.
+/// Counts unread colorizations only for brushes that come in.
 #[test]
 fn brushes_whose_colorization_isnt_read_are_noted() {
-    let file = |code: &str, key: &str, art_spacing: u8| {
-        let spray = format!("2 /Dot art/ {key} / {code} 1 1 0 1 1 0 0 0 0 0 0 0 0 0");
-        let ribbon = format!("2 / Dot art/ / / / / 0 0/ {key} /  1 {code} 1 {art_spacing} 1 0 0 0 1 1 0 0 0 0 1");
+    let file = |(scatter_code, scatter_key), (art_code, art_key), art_spacing, section| {
+        let spray = format!("2 /Dot art/ {scatter_key} / {scatter_code} 1 1 0 1 1 0 0 0 0 0 0 0 0 0");
+        let ribbon = format!("2 / {section}/ / / / / 0 0/ {art_key} /  1 {art_code} 1 {art_spacing} 1 0 0 0 1 1 0 0 0 0 1");
         let objects = [plugin_object(SCATTER, "Spray", &spray), plugin_object(ART_BRUSH, "Ribbon", &ribbon)].concat();
         read_ok(&format!("{}{objects}{}", brush_art("Dot art", 4.0), layer(""))).warnings
     };
-    let note = brush::colors_unread_note(2);
-    for (code, key, art_spacing, noted) in
-        [("3", "5 1 0 0", 0, false), ("0", "3 1", 0, false), ("3", "3 1", 0, true), ("4", "5 1 0 0", 0, true), ("4", "5 1 0 0", 1, true)]
-    {
-        let warnings = file(code, key, art_spacing);
-        assert_eq!(warnings.contains(&note), noted, "{code}, {key}, {art_spacing}: {warnings:?}");
+    let hue = ("3", "5 1 0 0");
+    let bad_key = ("3", "3 1");
+    let bad_code = ("4", "5 1 0 0");
+    for (scatter, art, spacing, section, count) in [
+        (hue, hue, 0, "Dot art", 0),
+        (("0", "3 1"), ("0", "3 1"), 0, "Dot art", 0),
+        (bad_key, bad_key, 0, "Dot art", 2),
+        (bad_code, bad_code, 0, "Dot art", 2),
+        (bad_code, bad_code, 1, "Dot art", 2),
+        (bad_key, hue, 0, "Dot art", 1),
+        (hue, bad_key, 0, "Dot art", 1),
+        (hue, bad_key, 0, "Missing art", 0),
+    ] {
+        let warnings = file(scatter, art, spacing, section);
+        let notes: Vec<_> = warnings.iter().filter(|w| w.contains("without their colorization")).cloned().collect();
+        let expected: Vec<_> = (count > 0).then(|| brush::colors_unread_note(count)).into_iter().collect();
+        assert_eq!(notes, expected, "{scatter:?}, {art:?}, {spacing}, {section}: {warnings:?}");
+        assert_eq!(warnings.contains(&brush::left_out_note(1)), section == "Missing art", "{warnings:?}");
     }
 }
 
 /// A corner with a tile that has no width stays bare beside a placeable tile.
 /// An empty corner stays bare beside a tile that has no width.
+/// A tile uses its art bounds when its frame is dropped.
 #[test]
 fn a_pattern_brushs_corner_tile_without_width_isnt_replaced() {
     use vectorcraft_brush::CornerSource;
     let line = "%AI8_BeginBrushPattern\n(Line art)\n0 A\n0 G\n1 w\n0 0 m\n0 4 L\nS\n%AI8_EndBrushPattern\n";
-    let art = [brush_art("Post art", 4.0), brush_art("Knot art", 6.0), line.to_string()].concat();
+    let art = [brush_art("Post art", 4.0), brush_art("Knot art", 6.0), line.to_string(), framed_art("Tiny frame", (0.0, 5e-10), "n", "")].concat();
     let bare = Some(CornerSource::None);
     for (outer, inner, sources) in [
         ("Line art", "Knot art", (bare, None)),
         ("Knot art", "Line art", (None, bare)),
+        ("Tiny frame", "Line art", (None, bare)),
         ("", "Line art", (bare, None)),
         ("Line art", "", (None, bare)),
     ] {
@@ -26929,6 +26943,12 @@ fn a_pattern_brushs_corner_tile_without_width_isnt_replaced() {
         let lib = vectorcraft_brush::library(&r.doc);
         let p = pattern_named(&lib, "Rail");
         assert_eq!((p.outer_corner.is_some(), p.inner_corner.is_some()), (!outer.is_empty(), !inner.is_empty()), "{outer}, {inner}");
+        if outer == "Tiny frame" {
+            let tile = p.outer_corner.as_ref().unwrap();
+            assert_eq!(p.outer_corner_frame, None);
+            assert!(matches!(tile.kind, NodeKind::Path { .. }), "{tile:#?}");
+            assert_eq!(tile_size(tile), (4.0, 4.0));
+        }
         assert_eq!((p.outer_source, p.inner_source), sources, "{outer}, {inner}");
     }
 }
@@ -28515,6 +28535,21 @@ fn brushed_as(def: &str, style: &str, look: &str) -> (Arc<Node>, usize) {
     let live = matches!(a[0].kind, NodeKind::Path { .. });
     assert_eq!(live, !r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
     (a[0].clone(), brush::BRUSH_CHECKS_MADE.get())
+}
+
+/// A path with Hue Shift settings keeps its drawn look.
+#[test]
+fn an_art_brushed_path_in_hue_shift_keeps_its_drawn_look() {
+    use vectorcraft_brush::Colorization;
+    let (_, style) = ribbon_with(&[(0, "3")]);
+    let own = serde_json::json!({"colorization": Colorization::HueShift { key: Color::rgb(0.0, 0.0, 0.0) }});
+    for colorization in ["1", "3"] {
+        let (def, _) = ribbon_with(&[(0, colorization)]);
+        let look = drawn_with(&def, "Ribbon", &own, None);
+        let (n, checks) = brushed_as(&def, &style, &look);
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+        assert_eq!(checks, 0);
+    }
 }
 
 /// A path that gives its Calligraphic brush a diameter, roundness, angle, variations or channels of

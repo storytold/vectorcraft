@@ -34552,6 +34552,13 @@ fn brushes_in_hue_shift_are_read_back_with_their_key_colors() {
         lib.iter().map(|b| (b.name.clone(), of(b))).collect()
     };
     assert_eq!(colorizations(&got), colorizations(&lib));
+    for (version, keeps_art) in [(AiVersion::V15, true), (AiVersion::V14, false)] {
+        let (_, back, warnings) = saved_as(&doc, version);
+        let got = vectorcraft_brush::library(&back);
+        let expected: Vec<_> = lib.iter().filter(|b| keeps_art || matches!(b.kind, BrushKind::Scatter(_))).cloned().collect();
+        assert_eq!(colorizations(&got), colorizations(&expected), "{version:?}");
+        assert_eq!(warnings.iter().any(|w| w == writer::BRUSHES), !keeps_art, "{version:?}: {warnings:?}");
+    }
     let drawn = back.layers[0].children().unwrap();
     assert_eq!(drawn.len(), 2);
     for n in drawn {

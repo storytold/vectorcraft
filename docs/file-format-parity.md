@@ -320,8 +320,9 @@ private editing data. VectorCraft:
   with their options, and an Art brush whose art holds one is written with its strokes as their drawn look. Other
   brushes,
   Pattern and Bristle brushes among them, and brushes past the number or the art VectorCraft's reader reads are left
-  out with a warning. Type on the layers (except on a large canvas) with a Calligraphic brush, or with an Art brush
-  whose art bends along the path and that doesn't scale its art proportionately, keeps the brush on its stroke (an Art
+  out with a warning. Version 14 files omit Art brush definitions. Type on the layers (except on a large canvas)
+  with a Calligraphic brush, or with an Art brush whose art bends along the path and that doesn't scale its art
+  proportionately, keeps the brush on its stroke (an Art
   brush where the type draws as its drawn look; the reader makes the same comparison, for at most 256 such strokes and
   250,000 objects and anchors of brush art in a file). A path or compound path with a Calligraphic brush, or
   with an Art brush whose art bends along the path, keeps the brush
@@ -331,7 +332,8 @@ private editing data. VectorCraft:
   style, but its drawn look, which VectorCraft opens, leaves both out, with a warning); a path whose own Calligraphic settings vary at random or
   whose stroke is too thin for that check, one with an Art brush whose recorded pen input changes the stroke's width,
   and other brushed strokes, are
-  written as their brush's art. A document that uses a new document's brushes writes none until a path or type keeps
+  written as their brush's art. Strokes with an Art brush in Hue Shift are written as their drawn look with the warning
+  for brushed strokes. A document that uses a new document's brushes writes none until a path or type keeps
   one on its stroke; then the brushes are written, and the file opens without the new document's Pattern and Bristle
   brushes. Blends are written live: their key objects, their spine when they have one of their own, their steps
   drawn, and their spacing (Smooth Color, Specified Steps, Specified Distance) and orientation (Align to Page, Align to
