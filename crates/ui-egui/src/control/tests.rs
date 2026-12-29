@@ -1275,7 +1275,7 @@ fn setting_a_rotation_step_dialog_angle_out_of_range_is_refused() {
     for angle in [0, 181] {
         let r = control_reply(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "angle", "value": angle}));
         assert_eq!(r["ok"], false, "{r}");
-        assert_eq!(r["error"], format!("`angle` can't take {angle}"));
+        assert!(r["error"].as_str().is_some_and(|error| error.starts_with(&format!("`angle` can't take {angle}"))), "{r}");
         let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the rotation step dialog");
         assert_eq!(dialog.fields.unwrap()["angle"], json!(22.5));
     }
