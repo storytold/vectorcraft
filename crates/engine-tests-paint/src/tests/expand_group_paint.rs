@@ -509,6 +509,7 @@ fn expand_keeps_the_solids_of_a_path_with_a_fill_and_a_stroke() {
     }
 }
 
+/// A contour gradient that stays for the solids does not stop Object › Expand from expanding another gradient.
 #[test]
 fn expand_keeps_a_contour_fill_for_the_solids_and_expands_another_gradient() {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
@@ -556,6 +557,34 @@ fn expand_keeps_type_whose_outlines_would_change_the_faces() {
     }
 }
 
+/// Under Rotate, Expand keeps type whose uneven scaling puts its stroke on a separate outline.
+/// Evenly scaled type keeps its stroke on the glyph path and expands.
+#[test]
+fn expand_keeps_unevenly_scaled_type_with_a_character_stroke() {
+    let _adding = vectorcraft_engine_test_support::adding_fonts();
+    let style = vectorcraft_doc::CharStyle {
+        size: 40.0,
+        fill: Paint::solid(Color::rgb8(255, 0, 0)),
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 3.0,
+        ..Default::default()
+    };
+    let mut text = vectorcraft_text::test_fonts::overlap_type(craft_geom::Point::new(60.0, 100.0), "H", style).unwrap();
+    text.xf *= Affine::scale_non_uniform(1.5, 1.0);
+    let n = Node::new(NodeId(100), NodeKind::Text(Box::new(text.clone())));
+    let mut s = in_3d_group(n, "threeD.rotate");
+    stays_for_the_faces(&mut s, "object.expand", json!({}), "uneven scaling");
+
+    text.xf *= Affine::scale_non_uniform(1.0, 1.5);
+    let n = Node::new(NodeId(100), NodeKind::Text(Box::new(text)));
+    let mut s = in_3d_group(n, "threeD.rotate");
+    let reply = run(&mut s, "object.expand", json!({}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert!(!s.doc().unwrap().doc.any_node(|n| matches!(n.kind, NodeKind::Text(_))), "the type becomes outlines");
+}
+
+/// Under Extrude & Bevel, Expand keeps type whose own paint lies below and above its characters, as each side
+/// would become a path. Type with its paint on one side becomes one path.
 #[test]
 fn expand_keeps_type_with_paint_on_both_sides_of_its_characters_for_the_solids() {
     let mut text = type_of_two_runs(100, Color::BLACK);

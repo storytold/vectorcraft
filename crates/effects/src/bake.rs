@@ -2941,10 +2941,9 @@ fn splits_solids(doc: &Document, n: &Node, made: MadeArt) -> bool {
     draws_own_path(n) && (made.splits_paths() || n.is_compound_shape() || !n.appearance.is_basic()) && paints_twice(doc, n)
 }
 
-/// Is `n` type with characters in more than one fill or stroke, or painted ones under fills and
-/// strokes of the type's own? The faces of a 3D effect draw all its characters in the type's own fills and
-/// strokes, or else in those of the first painted ones ([`crate::solids::solid_paints`]). Its outlines
-/// have a path for each character, in its own fill and stroke.
+/// Would outlining type `n` give the surrounding 3D effect different paints? Its faces use the type's
+/// own paints or those of the first painted outline ([`crate::solids::solid_paints`]). The outlines keep
+/// each character's paints, with a separate filled path for a stroke under uneven scaling.
 pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
     let own = n.appearance.items.iter().any(paints);
@@ -2953,7 +2952,17 @@ pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
         (stroke.is_some() || !run.style.fill.is_none()).then_some((&run.style.fill, stroke))
     });
     let Some(first) = looks.next() else { return false };
-    own || looks.any(|look| look != first)
+    if own || looks.any(|look| look != first) {
+        return true;
+    }
+    if first.1.is_none() || crate::reshape::is_similarity(t.xf) {
+        return false;
+    }
+    let _marked = crate::reshape::MarkedStrokes::enter();
+    let Some(outlined) = crate::outline_text(n) else { return false };
+    let mut separate_stroke = false;
+    outlined.walk(&mut |c| separate_stroke |= c.path_data().is_some() && c.extras().outlined_text_stroke);
+    separate_stroke
 }
 
 /// Has `n` a visible effect, with which Expand Appearance makes art of the symbol or the file `n`
@@ -2966,7 +2975,10 @@ fn places_more_than_faces(doc: &Document, n: &Node, solids: bool, only_shapes: b
             doc,
             n,
             (false, only_shapes),
-            &|c, _, shapes| shows_more_than_faces(doc, c, solids, MadeArt::Whole, shapes),
+            &|c, ap, shapes| {
+                let own: &Appearance = &c.appearance;
+                std::ptr::eq(ap, own) && shows_more_than_faces(doc, c, solids, MadeArt::Whole, shapes)
+            },
             0,
             &mut HashMap::new(),
         )

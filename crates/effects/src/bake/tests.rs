@@ -1916,6 +1916,23 @@ fn face_readers_ignore_guide_paint() {
     assert!(!reads(&d, &instance(802, "Guide", craft_geom::Affine::IDENTITY)));
 }
 
+/// A group's Outline Stroke effect reads character strokes even when only a later run has one.
+#[test]
+fn face_readers_find_the_stroke_of_a_later_text_run() {
+    let doc = Document::new(400.0, 400.0);
+    let group = |stroke| {
+        let mut text = TextObject::point(Point::new(0.0, 40.0), "A", CharStyle::default());
+        let style = CharStyle { stroke, stroke_width: 6.0, ..Default::default() };
+        text.runs.push(vectorcraft_doc::TextRun::new("B", style));
+        let text = Node::new(NodeId(800), NodeKind::Text(Box::new(text)));
+        let mut group = Node::group(NodeId(801), vec![Arc::new(text)]);
+        group.appearance.effects.push(fx("path.outlineStroke", json!({})));
+        group
+    };
+    assert!(!reads_other_paint(&doc, &group(Paint::None)));
+    assert!(reads_other_paint(&doc, &group(Paint::solid(Color::BLACK))));
+}
+
 #[test]
 fn face_readers_count_symbol_paint_only_within_the_instance_limit() {
     let deep = instance(900, &format!("s{MAX_DEPTH}"), Affine::IDENTITY);
@@ -2073,6 +2090,7 @@ fn face_readers_go_by_the_fills_and_members_that_draw() {
     }
 }
 
+/// A hidden group in a blend key counts when Expand Appearance is given the group itself.
 #[test]
 fn face_readers_include_hidden_members_of_a_group_inside_a_blend() {
     let mut blurred = moved_square(800);
