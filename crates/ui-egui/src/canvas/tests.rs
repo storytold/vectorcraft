@@ -7125,4 +7125,30 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
     let same_frame_hand = run(&mut app, &ctx, vec![button(start, false, none), egui::Event::PointerMoved(mid), button(mid, true, none)]);
     assert_eq!(red_cross_lines(&same_frame_hand, red).len(), 0, "same-frame release and Hand press must hide cross");
     run(&mut app, &ctx, vec![button(mid, false, none)]);
+
+    // Switching away from Rotate View mid-drag hides the cross immediately.
+    app.select_tool("rotateView");
+    run(&mut app, &ctx, vec![]);
+    let mid_rot = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+    assert_eq!(red_cross_lines(&mid_rot, red).len(), 2);
+    app.select_tool("selection");
+    let after_switch = run(&mut app, &ctx, vec![egui::Event::PointerMoved(mid)]);
+    assert_eq!(red_cross_lines(&after_switch, red).len(), 0, "switching tool mid-drag hides cross");
+    run(&mut app, &ctx, vec![button(mid, false, none)]);
+
+    // Eyedropper sampling with Rotate View selected must not show the cross.
+    app.select_tool("rotateView");
+    app.run("window.panel", json!({"panel": "findReplaceArt", "open": true})).unwrap();
+    run(&mut app, &ctx, vec![]);
+    let field = crate::color_fields::ColorField::FindReplaceArt { row: 1, replace: false };
+    crate::color_fields::activate(&mut app, field);
+    crate::color_fields::set_sampling(&mut app, field, true);
+    run(&mut app, &ctx, vec![]);
+    let rot_before_sample = app.canvas_view().unwrap().rotation;
+    let sampling_drag = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+    assert!(crate::color_fields::sampling(&app), "eyedropper remains armed during drag");
+    assert_eq!(app.canvas_view().unwrap().rotation, rot_before_sample, "eyedropper drag must not rotate view");
+    assert_eq!(red_cross_lines(&sampling_drag, red).len(), 0, "eyedropper sampling must not show cross");
+    run(&mut app, &ctx, vec![button(start, false, none)]);
+    crate::color_fields::set_sampling(&mut app, field, false);
 }

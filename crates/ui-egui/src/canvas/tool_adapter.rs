@@ -1213,6 +1213,11 @@ fn sample_for_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> ToolH
 }
 
 /// Runs the eyedropper of the open Color Picker or of the active color field; `None` when neither samples this canvas.
+/// Whether `sample_color` claims canvas drags ahead of the selected tool.
+pub(super) fn sampling_color(app: &VectorcraftApp, canvas_id: egui::Id) -> bool {
+    color_picker::canvas_picker(app, canvas_id).is_some() || color_fields::sampling(app)
+}
+
 fn sample_color(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> Option<ToolHostResponse> {
     if let Some(id) = color_picker::canvas_picker(app, pass.id) {
         return Some(sample_for_picker(app, ui, pass, id));
