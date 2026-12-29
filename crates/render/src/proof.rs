@@ -253,23 +253,30 @@ pub(crate) fn placed_inks_changed(old: &Document, new: &Document, opts: &RenderO
         && swatches(old) != swatches(new)
 }
 
-/// The swatches a placed file is separated with in the document that shows it.
+/// The swatches a placed file is separated with in the document that shows it, and that document's
+/// Discard White Overprint.
 #[derive(PartialEq)]
 pub(crate) struct HostInks {
     swatches: Shared<Vec<Swatch>>,
     groups: Shared<Vec<SwatchGroup>>,
     spot_use_lab: bool,
+    discard_white_overprint: bool,
 }
 
 impl HostInks {
     pub(crate) fn of(host: &Document) -> Self {
-        Self { swatches: host.swatches.clone(), groups: host.swatch_groups.clone(), spot_use_lab: host.spot_use_lab }
+        Self {
+            swatches: host.swatches.clone(),
+            groups: host.swatch_groups.clone(),
+            spot_use_lab: host.spot_use_lab,
+            discard_white_overprint: host.setup.discard_white_overprint,
+        }
     }
 
-    /// `file`, the document of a placed file, with these swatches and those of its own whose name
-    /// none of these has: a color linked to a name prints on the plate of the spot swatch that the
-    /// document showing the file has under that name. When that swatch is a process color, the color
-    /// separates as it is stored ([`inks`]), as in printed separations.
+    /// `file`, the document of a placed file, with this Discard White Overprint, these swatches and
+    /// those of its own whose name none of these has: a color linked to a name prints on the plate of
+    /// the spot swatch that the document showing the file has under that name. When that swatch is a
+    /// process color, the color separates as it is stored ([`inks`]), as in printed separations.
     pub(crate) fn applied_to(&self, file: &Document) -> Document {
         let own = {
             let held = self.swatches.iter().chain(self.groups.iter().flat_map(|g| &g.swatches));
@@ -283,6 +290,7 @@ impl HostInks {
         }
         doc.swatch_groups = self.groups.clone();
         doc.spot_use_lab = self.spot_use_lab;
+        doc.setup.discard_white_overprint = self.discard_white_overprint;
         doc
     }
 }

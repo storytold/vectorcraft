@@ -158,7 +158,7 @@ type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
 /// ([`vectorcraft_doc::placed_document::reads_revision`]) and the overprints that count
 /// ([`vectorcraft_doc::SymbolBoxes::darkened_overprints`]).
 type KeptBlend = (Arc<Node>, bool, u64, Option<NamedArtInputs>);
-type NamedArtInputs = (Arc<fx::DocInputs>, std::sync::Weak<BrushMap>, u64, (bool, bool));
+type NamedArtInputs = (Arc<fx::DocInputs>, std::sync::Weak<BrushMap>, u64, [bool; 3]);
 type BrushMap = vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>;
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY

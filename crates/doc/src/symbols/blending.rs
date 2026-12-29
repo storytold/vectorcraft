@@ -54,8 +54,9 @@ enum Asked {
 }
 
 /// Identifies a placed file answer by document address, nesting depth, what is asked, overprint
-/// settings, and the addresses of the brush check and of the tile filter, if any.
-type FileAnswerKey = (usize, usize, Asked, (bool, bool), [Option<usize>; 2]);
+/// settings (whether files are darkened, with Discard White Overprint, and on a brush plate), and the
+/// addresses of the brush check and of the tile filter, if any.
+type FileAnswerKey = (usize, usize, Asked, [bool; 3], [Option<usize>; 2]);
 
 /// What [`SymbolBoxes::in_file`] found. Each answer comes with the document, held weakly so that
 /// no other one takes its address, and with the [`reads_revision`] it holds for when it depends on
@@ -175,10 +176,10 @@ impl SymbolBoxes<'_> {
     }
 
     /// The overprints that [`Self::shown_art_blends`] counts as blending although the art is stored
-    /// without a blend mode: those in placed files ([`Self::with_darkened_files`]), and those of
-    /// brushed strokes, on a print plate.
-    pub fn darkened_overprints(&self) -> (bool, bool) {
-        (self.darkens_files, self.brush_plate)
+    /// without a blend mode: those in placed files ([`Self::with_darkened_files`]), whether Discard White
+    /// Overprint leaves the white ones there out, and those of brushed strokes, on a print plate.
+    pub fn darkened_overprints(&self) -> [bool; 3] {
+        [self.darkens_files, self.darkens_files && self.discards_white(), self.brush_plate]
     }
 
     /// Whether blending in the art that `n` shows by name reaches the art below `n` unless `n`
@@ -258,15 +259,21 @@ impl SymbolBoxes<'_> {
     }
 
     /// `art`, which this document holds, as it is drawn: in the boxes of a placed file that count
-    /// overprints ([`Self::with_darkened_files`]), with those that Discard White Overprint in the
-    /// file's Document Setup leaves drawn with Darken.
+    /// overprints ([`Self::with_darkened_files`]), with those that Discard White Overprint leaves
+    /// ([`Self::discards_white`]) drawn with Darken.
     fn darkened<'n>(&self, art: &'n Arc<Node>) -> Cow<'n, Arc<Node>> {
         if self.file_depth == 0 || !self.darkens_files || !art.has_overprint() {
             return Cow::Borrowed(art);
         }
         let mut art = art.clone();
-        darken_overprints(&mut art, &DiscardWhite::of(self.doc), &self.doc.images);
+        darken_overprints(&mut art, &DiscardWhite::in_file(self.discards_white(), self.doc), &self.doc.images);
         Cow::Owned(art)
+    }
+
+    /// Discard White Overprint (Document Setup) of the document that is drawn: this one, or the
+    /// outermost one it is placed in, whose output the setting is for.
+    fn discards_white(&self) -> bool {
+        self.host_discards_white.unwrap_or(self.doc.setup.discard_white_overprint)
     }
 
     /// `answer` in the boxes of `doc`, the document of a file placed in this one, or false for a file
@@ -290,6 +297,7 @@ impl SymbolBoxes<'_> {
         file.is_brush = self.is_brush;
         file.drawn_tile = self.drawn_tile;
         file.brush_plate |= self.brush_plate;
+        file.host_discards_white = Some(self.discards_white());
         file.file_depth = self.file_depth + 1;
         let blends = answer(&file);
         let at = file.reads_files.get().then_some(revision);
@@ -359,7 +367,10 @@ impl SymbolBoxes<'_> {
         match shown {
             Shown::Symbol(name) => self.symbol_art(name).is_some_and(|art| self.root_blends(&self.darkened(art), shows)),
             // A mounted file that could not be read draws nothing.
-            Shown::Mounted(key) => self.doc.mounted_file_art(key, self.darkens_files).is_some_and(|art| self.root_blends(&art, shows)),
+            Shown::Mounted(key) => {
+                let darkened = self.darkens_files.then(|| self.discards_white());
+                self.doc.mounted_file_art(key, darkened).is_some_and(|art| self.root_blends(&art, shows))
+            }
             Shown::Brush(name) => brush_art(self.doc, name, self.is_brush).iter().any(|art| self.tile_blends(art, shows)),
             Shown::FileBrush(key, name) => {
                 let Some(file) = self.doc.placed_brush_owner(key) else { return false };
@@ -920,8 +931,8 @@ mod tests {
     }
 
     /// The overprints in a file, those in its symbols included, count in boxes that draw them with
-    /// Darken, but for a white that the file's Discard White Overprint knocks out. The answers of
-    /// other boxes stay apart.
+    /// Darken, but for a white that Discard White Overprint of the document they are placed in knocks
+    /// out, whatever the file's own setting. The answers of other boxes stay apart.
     #[test]
     fn overprints_in_a_file_count_in_boxes_that_darken_them() {
         for (what, cyan, discards, blends) in [
@@ -933,7 +944,8 @@ mod tests {
         ] {
             let mut d = Document::new(100.0, 100.0);
             let mut file = Document::new(10.0, 10.0);
-            file.setup.discard_white_overprint = discards;
+            d.setup.discard_white_overprint = discards;
+            file.setup.discard_white_overprint = !discards;
             let mut art = square(&mut file, BlendMode::Normal);
             let paint = Paint::solid(Color::cmyk(cyan, 0.0, 0.0, 0.0));
             let from_override = what == "cyan from an override";
@@ -960,6 +972,26 @@ mod tests {
                 boxes = boxes.with_darkened_files(on);
                 assert_eq!(card.blends_through_in(&boxes), blends, "{what}, in a symbol, with the same boxes and {on}");
             }
+        }
+    }
+
+    /// A white overprint in a file that is placed in another file follows Discard White Overprint of
+    /// the outermost document, also right after another one answered for the same files.
+    #[test]
+    fn a_nested_files_white_overprint_follows_the_outermost_document() {
+        let mut inner = Document::new(10.0, 10.0);
+        let mut art = square(&mut inner, BlendMode::Normal);
+        let fill = art.appearance.fill_mut().unwrap();
+        (fill.paint, fill.overprint) = (Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), true);
+        let mut outer = Document::new(10.0, 10.0);
+        let (p, nested) = placed(&mut outer, "blending-overprint inner");
+        read_as(&mut outer, &p, inner, art);
+        let mut d = Document::new(100.0, 100.0);
+        let (p, card) = placed(&mut d, "blending-overprint outer");
+        read_as(&mut d, &p, outer, nested);
+        for discards in [true, false, true] {
+            d.setup.discard_white_overprint = discards;
+            assert_eq!(card.blends_through_in(&d.symbol_boxes().with_darkened_files(true)), !discards, "discards: {discards}");
         }
     }
 

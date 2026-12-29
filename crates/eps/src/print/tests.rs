@@ -1817,6 +1817,62 @@ fn an_overprinting_gradient_on_an_in_rip_page_paints_each_of_its_inks_alone() {
     assert!(art.contains("VCdn1") && art.contains("VCsp0") && !art.contains("VCdn0"), "{art}");
 }
 
+/// A contour gradient from magenta through white to black over cyan is an image in Magenta and one in
+/// Black. Each leaves out the pixels without its ink: as clear pixels at Level 3, outside a clip at Level 2.
+/// None is in DeviceCMYK, which would replace the cyan.
+#[test]
+fn an_overprinting_contour_gradient_on_an_in_rip_page_is_an_image_for_each_of_its_inks() {
+    let stops = vec![
+        GradientStop::new(0.0, Color::cmyk(0.0, 1.0, 0.0, 0.0)),
+        GradientStop::new(0.5, Color::cmyk(0.0, 0.0, 0.0, 0.0)),
+        GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 1.0)),
+    ];
+    let d = over_cyan(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops)))));
+    for (level, image) in [(Level::Three, "<< /ImageType 4 "), (Level::Two, "<< /ImageType 1 ")] {
+        let ps = text(&in_rip(&d, serde_json::json!({}), level));
+        assert!(ps.contains("/VCdn0 [/Separation /Magenta ") && ps.contains("/VCdn1 [/Separation /Black "), "{ps}");
+        let art = overprinted(&ps);
+        assert_eq!([art.matches("VCdn0 setcolorspace").count(), art.matches("VCdn1 setcolorspace").count()], [1, 1], "{art}");
+        assert_eq!(art.matches("setcolorspace").count(), 2, "{art}");
+        assert_eq!(art.matches(image).count(), 2, "{art}");
+        assert_eq!(art.matches("/MaskColor [0 0]").count(), if level == Level::Three { 2 } else { 0 }, "{art}");
+        if level == Level::Two {
+            let (before, _) = art.split_once("VCdn0 setcolorspace").unwrap();
+            assert!(before.contains(ps::clip_op(craft_geom::FillRule::NonZero)), "{art}");
+        }
+    }
+}
+
+/// A freeform gradient overprints in the inks it puts down, in a CMYK document and in an RGB one, whose
+/// colors are converted. One that overprints on nothing but white puts no ink down.
+#[test]
+fn an_overprinting_freeform_gradient_on_an_in_rip_page_keeps_the_inks_below() {
+    let freeform = |a: Color, b: Color| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        let points = vec![FreeformPoint::new(Point::new(40.0, 50.0), a), FreeformPoint::new(Point::new(160.0, 50.0), b)];
+        g.freeform = Some(Freeform { points, ..Default::default() });
+        over_cyan(Paint::Gradient(Box::new(g)))
+    };
+    let d = freeform(Color::cmyk(0.0, 1.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    for level in [Level::Three, Level::Two] {
+        let out = in_rip(&d, serde_json::json!({}), level);
+        let ps = text(&out);
+        assert!(ps.contains("/VCdn0 [/Separation /Magenta ") && ps.contains("/VCdn1 [/Separation /Yellow "), "{ps}");
+        let art = overprinted(&ps);
+        assert_eq!(art.matches("setcolorspace").count(), 2, "{art}");
+        assert!(art.contains("VCdn0 setcolorspace") && art.contains("VCdn1 setcolorspace"), "{art}");
+        assert!(!out.warnings.iter().any(|w| w.contains("knock out")), "{:?}", out.warnings);
+    }
+    let mut rgb = freeform(Color::rgb(1.0, 0.0, 0.0), Color::rgb(1.0, 1.0, 0.0));
+    rgb.color_mode = vectorcraft_doc::ColorMode::Rgb;
+    let ps = text(&in_rip(&rgb, serde_json::json!({}), Level::Three));
+    let art = overprinted(&ps);
+    assert!(art.contains("VCdn0 setcolorspace") && !art.contains("/DeviceCMYK setcolorspace"), "{art}");
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let ps = text(&in_rip(&freeform(white, white), serde_json::json!({}), Level::Three));
+    assert!(!ps.contains("VCdn"), "{ps}");
+}
+
 /// The samples of the one image of `out`, a page written at Level 3, as CMYK pixels.
 fn cmyk_pixels(out: &EpsOutput) -> Vec<[u8; 4]> {
     let ps = text(out);

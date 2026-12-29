@@ -12611,7 +12611,8 @@ default, whatever the other one shows. The legend labels a pie paints white on i
 have a fill that knocks out.
 PDF export writes them with `advanced.overprint: "preserve"` (the default): each overprinting fill and stroke sets a
 graphics state with `/OP true /op true /OPM 1` (`/OPM 0` in PDF/A). With `discardWhiteOverprint` (`document.setup`, on by
-default) paper white ones knock out instead; `"discard"` writes none. Paper white is solid white that is not a spot
+default) paper white ones knock out instead; `"discard"` writes none. The setting of the document being shown or written
+also decides for the art of files placed in it, on the canvas and in output. Paper white is solid white that is not a spot
 white. Spot white objects keep overprinting
 ([white overprint](https://helpx.adobe.com/illustrator/desktop/manage-colors/apply-transparency-and-blending/white-overprint.html),
 [reference, White Overprint](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=650)).
@@ -24048,8 +24049,9 @@ documents every field:
   request's entries other than `Separations` are from LanguageLevel 3 and a Level 2 device can lack them, so at Level 2 a
   note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
   composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
-  colors. A freeform or contour gradient set to overprint knocks out the process inks
-  below it, with a warning. An image with spot plates, such as a placed DCS file, is one image in the process inks and the spot inks of its plates (a DeviceN
+  colors. A freeform or contour gradient set to overprint is one image for each process
+  ink it puts down and leaves the inks below it where it has none of theirs. An image with spot plates, such as a
+  placed DCS file, is one image in the process inks and the spot inks of its plates (a DeviceN
   color space, section 4.8.4), so each plate prints on its own ink. A spot plate whose ink is converted, or that the
   document has no spot swatch of, prints in process colors, without a warning. When at least one plate has a spot swatch
   whose ink is not converted, every spot plate of the image prints in process colors, with a warning, in these cases: at

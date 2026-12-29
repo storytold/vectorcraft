@@ -2081,7 +2081,9 @@ pub(crate) struct PlacedProof {
 
 pub(crate) struct CompositeProof {
     read: Weak<ReadDocument>,
-    /// None when preparation uses the original art unchanged.
+    /// Discard White Overprint of the document that shows the file.
+    discard_white: bool,
+    /// None when preparation uses the original art unchanged and the file has that setting too.
     doc: Option<Arc<Document>>,
 }
 
@@ -2297,7 +2299,7 @@ impl Renderer {
             child_plates = crate::proof::plate_lut_kept(f.opts, source.as_deref().unwrap_or(&e.doc), kept.plates.as_ref());
             kept.plates.clone_from(&child_plates);
         } else if overprints {
-            proof_doc = self.composite_placed_proof(&e, f.opts);
+            proof_doc = self.composite_placed_proof(&e, f.doc.setup.discard_white_overprint, f.opts);
         }
         let doc = proof_doc.as_deref().unwrap_or(&e.doc);
         let art = proof_doc.as_ref().map_or(&e.art, |d| &d.layers[0]);
@@ -2344,24 +2346,29 @@ impl Renderer {
         }
     }
 
-    /// Prepare composite overprints with the file's own swatches, reusing unchanged node identities.
-    fn composite_placed_proof(&mut self, read: &Arc<ReadDocument>, opts: &RenderOptions) -> Option<Arc<Document>> {
+    /// Prepare composite overprints with the file's own swatches and the Discard White Overprint
+    /// `discard_white` of the document that shows the file, reusing unchanged node identities.
+    fn composite_placed_proof(&mut self, read: &Arc<ReadDocument>, discard_white: bool, opts: &RenderOptions) -> Option<Arc<Document>> {
         let key = Arc::as_ptr(read) as usize;
         let weak = Arc::downgrade(read);
-        if let Some(kept) = self.frame_placed_composite_proof.as_ref().filter(|kept| Weak::ptr_eq(&kept.read, &weak)) {
+        let current = |kept: &CompositeProof| Weak::ptr_eq(&kept.read, &weak) && kept.discard_white == discard_white;
+        if let Some(kept) = self.frame_placed_composite_proof.as_ref().filter(|kept| current(kept)) {
             return kept.doc.clone();
         }
-        if let Some(kept) = self.placed_composite_proof.get_if(&key, self.stamp, |kept| Weak::ptr_eq(&kept.read, &weak)) {
+        if let Some(kept) = self.placed_composite_proof.get_if(&key, self.stamp, current) {
             return kept.doc.clone();
         }
 
         let mut file = (*read.doc).clone();
         file.drop_editable_read();
+        file.setup.discard_white_overprint = discard_white;
         file.layers = vec![read.art.clone()];
-        let doc = match crate::proof::prepare(&file, opts, &mut None) {
-            std::borrow::Cow::Owned(prepared) => Some(Arc::new(prepared)),
+        let prepared = match crate::proof::prepare(&file, opts, &mut None) {
+            std::borrow::Cow::Owned(prepared) => Some(prepared),
             std::borrow::Cow::Borrowed(_) => None,
         };
+        // Characters and the files placed in this one read the setting as they are drawn.
+        let doc = prepared.or_else(|| (read.doc.setup.discard_white_overprint != discard_white).then_some(file)).map(Arc::new);
         // A weak reference keeps the read's allocation, even after its contents have been dropped.
         let overhead = size_of::<ReadDocument>() + size_of::<CompositeProof>() + size_of::<usize>();
         let bytes = doc.as_ref().map_or(Some(overhead), |doc| {
@@ -2382,12 +2389,12 @@ impl Renderer {
             )
         });
         if let Some(bytes) = bytes.filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET)
-            && self.placed_composite_proof.insert(key, CompositeProof { read: weak.clone(), doc: doc.clone() }, bytes, self.stamp)
+            && self.placed_composite_proof.insert(key, CompositeProof { read: weak.clone(), discard_white, doc: doc.clone() }, bytes, self.stamp)
         {
             return doc;
         }
         // Keep at most one proof outside the byte budget, even when this frame fills the cache.
-        self.frame_placed_composite_proof = Some(CompositeProof { read: weak, doc: doc.clone() });
+        self.frame_placed_composite_proof = Some(CompositeProof { read: weak, discard_white, doc: doc.clone() });
         doc
     }
 
