@@ -1225,14 +1225,19 @@ fn own_later_effects(n: &Node) -> Option<crate::raster::LaterGroups> {
     applies.then(|| crate::raster::LaterGroups::enter(n))
 }
 
-/// [`later_effects_of`] for the boundary's effects on the copies of distorted Repeater `n`.
-fn boundary_later_effects(n: &Node) -> Option<crate::raster::LaterGroups> {
+/// The effects of its boundary that distorted Repeater `n` applies to the group of its copies. `None` for
+/// other objects.
+pub(crate) fn boundary_effects(n: &Node) -> Option<&[Effect]> {
     let NodeKind::Repeat(r) = &n.kind else { return None };
     let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind else { return None };
-    let distortion = grid.boundary_distortion.as_deref().filter(|_| grid.distorted)?;
+    grid.boundary_distortion.as_deref().filter(|_| grid.distorted).map(|distortion| distortion.effects.as_slice())
+}
+
+/// [`later_effects_of`] for the boundary's effects on the copies of distorted Repeater `n`.
+fn boundary_later_effects(n: &Node) -> Option<crate::raster::LaterGroups> {
     // The group of the copies that takes these effects has the Repeater's id
     // ([`vectorcraft_doc::RepeatSpec::expands_to_one_group`]).
-    Some(crate::raster::LaterGroups::enter_effects(&distortion.effects, n.id.0))
+    boundary_effects(n).map(|effects| crate::raster::LaterGroups::enter_effects(effects, n.id.0))
 }
 
 thread_local! {

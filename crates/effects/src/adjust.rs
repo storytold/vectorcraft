@@ -508,11 +508,11 @@ fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
 /// members by their own colors. Transform effects alone move the recolored members, whose type can then stay
 /// type. They move evaluated art, which the adjustments then recolor, when `n` holds one of these at any
 /// depth: a group or layer with a Pathfinder or reshaping effect, a symbol instance that its own geometry
-/// effects turn into paths, or an instance in an envelope, in a live object with a reshaping effect or in an
-/// object with a 3D effect. The members are recolored all the same in a group with Crop Marks whose copies
-/// can keep type as type: the marks above such copies are not told apart from the art, and would take the
-/// adjustments. A 3D effect, a Vector Bevel and a Vector Halftone of `n` itself are made from the recolored
-/// members.
+/// effects turn into paths, or an instance in an envelope, in a live object with a reshaping effect, in a
+/// distorted Repeater whose boundary has one, or in an object with a 3D effect. The members are recolored
+/// all the same in a group whose copies carry Crop Marks and can keep type as type: the marks above such
+/// copies are not told apart from the art, and would take the adjustments. A 3D effect, a Vector Bevel and a
+/// Vector Halftone of `n` itself are made from the recolored members.
 pub fn adjusts_evaluated_art(n: &Node) -> bool {
     /// Is `n` a group or layer with an effect that combines its members or reshapes the instances in it?
     fn reshapes(n: &Node) -> bool {
@@ -530,7 +530,11 @@ pub fn adjusts_evaluated_art(n: &Node) -> bool {
     /// Is `n`, with symbol instances in it or an instance itself, drawn as a solid, or is it a live object
     /// that reshapes those instances?
     fn reshapes_shown(n: &Node) -> bool {
-        let reshapes_live = || matches!(n.kind, NodeKind::Envelope { .. }) || crate::reshape::reshapes_instance_art(&n.appearance.effects);
+        let reshapes_live = || {
+            matches!(n.kind, NodeKind::Envelope { .. })
+                || crate::reshape::reshapes_instance_art(&n.appearance.effects)
+                || crate::reshape::boundary_effects(n).is_some_and(crate::reshape::reshapes_instance_art)
+        };
         let solid = crate::has_solid(n) || crate::has_revolve(n);
         (solid || vectorcraft_doc::live::is_live(n) && reshapes_live()) && crate::placed::holds_instance(n)
     }
@@ -543,7 +547,7 @@ pub fn adjusts_evaluated_art(n: &Node) -> bool {
     let moves_reshaped = || {
         matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
             && crate::has_geometry(&n.appearance.effects)
-            && !(crate::has_crop_marks(n) && crate::bake::may_keep_moved_type(n))
+            && !(crate::marks::has_carried_crop_marks(n) && crate::bake::may_keep_moved_type(n))
             && holds_reshaped(n, Spread::ONE)
     };
     has_adjustment(n)

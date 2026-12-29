@@ -285,7 +285,8 @@ fn a_placed_image_of_an_instance_keeps_its_colors_beside_a_recolored_one() {
 
 /// In a group that Transform effects move, the adjustment recolors the evaluated art when a symbol instance
 /// becomes paths in it. An instance that stays one, as it does when its Transform effect places at most 64
-/// Rasterize images of it, does not count, and neither does a live object or a solid without instances.
+/// Rasterize images of it or when the boundary of a Repeater only moves its copies, does not count, and
+/// neither does a live object or a solid without instances.
 #[test]
 fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     let mark = instance(52, "Mark", craft_geom::Affine::IDENTITY);
@@ -308,8 +309,12 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         Node::new(NodeId(51), kind)
     };
     let blend = |n: Node| Node::new(NodeId(51), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+    let repeater = |n: Node, (id, params): &(&str, serde_json::Value)| distorted_repeater_of(60, n, 100.0, fx(id, params.clone()));
     let cases = [
         ("a plain instance", mark.clone(), false),
+        ("a Repeater of an instance with a reshaping boundary", repeater(mark.clone(), &offset), true),
+        ("a Repeater of an instance with a turning boundary", repeater(mark.clone(), &turn), false),
+        ("a Repeater of a path with a reshaping boundary", repeater(blue_square(53, 10.0), &offset), false),
         ("a turned instance", with_effects(mark.clone(), &[turn]), true),
         ("a turned image of an instance", image.clone(), false),
         ("65 images of an instance", with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), copies]), true),
@@ -328,6 +333,22 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         let group = with_effects(Node::group(NodeId(50), vec![Arc::new(member)]), &effects);
         assert_eq!(adjusts_evaluated_art(&group), art, "{what}");
     }
+}
+
+/// The adjustment of a moved group recolors the paths that the Offset Path of a Repeater's boundary makes of
+/// the instances in the copies.
+#[test]
+fn a_moving_groups_adjustment_recolors_the_instances_that_a_repeaters_boundary_reshapes() {
+    let mark = instance(61, "Mark", craft_geom::Affine::IDENTITY);
+    let repeater = distorted_repeater_of(60, mark, 100.0, fx("path.offsetPath", json!({"offset": 8.0})));
+    let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
+    let mut d = doc_with(with_effects(Node::group(NodeId(50), vec![Arc::new(repeater)]), &effects));
+    add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+    let baked = bake_document(&d).unwrap();
+    let fills: std::collections::BTreeSet<String> = path_fills(&baked).iter().map(Color::to_hex).collect();
+    let mut instances = 0;
+    baked.walk(|n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!((Vec::from_iter(fills), instances), (vec!["#ffff00".to_string()], 0));
 }
 
 /// The copies of a group that carry Crop Marks take the group's color adjustment with the instance that is
@@ -363,6 +384,44 @@ fn type_in_copies_with_crop_marks_has_the_members_recolored_first() {
         let members = vec![Arc::new(wide(instance(52, "Mark", craft_geom::Affine::IDENTITY))), Arc::new(text)];
         let group = with_effects(Node::group(NodeId(50), members), &effects);
         assert_eq!(adjusts_evaluated_art(&group), art, "{what}");
+    }
+}
+
+/// In a group of type and an instance that is reshaped, the type takes the group's adjustment and stays type,
+/// and the marks keep the Registration color. The paths of the instance keep the colors of the symbol when each
+/// copy carries the Crop Marks. They take the adjustment when the marks go around all the copies.
+#[test]
+fn crop_marks_around_the_copies_let_the_adjustment_reach_the_instance_beside_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let marks = (crate::CROP_MARKS, json!({}));
+    let copies = ("distort.transform", json!({"moveH": 400, "copies": 1}));
+    let invert = (crate::addons::color::INVERT, json!({}));
+    for (effects, art) in [([marks.clone(), copies.clone(), invert.clone()], "#0000ff"), ([copies, marks, invert], "#ffff00")] {
+        let mut text = type_node(53);
+        if let NodeKind::Text(t) = &mut text.kind {
+            for run in &mut t.runs {
+                run.style.fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+            }
+        }
+        let members = vec![Arc::new(wide(instance(52, "Mark", craft_geom::Affine::IDENTITY))), Arc::new(text)];
+        let mut d = doc_with(with_effects(Node::group(NodeId(50), members), &effects));
+        add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+        let baked = bake_document(&d).unwrap();
+        let (mut type_fills, mut strokes) = (vec![], vec![]);
+        baked.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                type_fills.extend(t.runs.iter().filter_map(|r| r.style.fill.color()).map(|c| c.to_hex()));
+            }
+            strokes.extend(n.appearance.stroke().map(|s| s.paint.clone()).filter(|p| !p.is_none()));
+        });
+        let mut path_colors: Vec<String> = path_fills(&baked).iter().map(Color::to_hex).collect();
+        path_colors.dedup();
+        type_fills.dedup();
+        strokes.dedup();
+        assert_eq!((type_fills, path_colors), (vec!["#ffff00".to_string()], vec![art.to_string()]), "{effects:?}");
+        assert_eq!(strokes, [Paint::registration()], "{effects:?}");
     }
 }
 
@@ -3909,11 +3968,17 @@ fn distorted_repeater(id: u64) -> Node {
 
 /// [`distorted_repeater`] with a square boundary of `side` pt.
 fn distorted_repeater_over(id: u64, side: f64) -> Node {
-    let square = |id, side| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
-    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square(id + 1, 10.0))], Arc::new(square(id + 2, side)));
+    let source = Node::path(NodeId(id + 1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    distorted_repeater_of(id, source, side, fx("distort.transform", json!({"moveH": 20})))
+}
+
+/// Repeater `id` of `source` in a square boundary of `side` pt, whose `effect` applies to the copies.
+fn distorted_repeater_of(id: u64, source: Node, side: f64, effect: Effect) -> Node {
+    let boundary = Node::path(NodeId(id + 2), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
     let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
     grid.distorted = true;
-    let effects = vec![fx("distort.transform", json!({"moveH": 20}))];
+    let effects = vec![effect];
     grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
     Node::new(NodeId(id), NodeKind::Repeat(spec))
 }
