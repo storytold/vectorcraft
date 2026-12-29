@@ -1719,6 +1719,7 @@ impl<'a> Printed<'a> {
             HiddenArtwork::Omitted => false,
             // The layers of symbols, patterns and placed files are not layers of a PDF.
             HiddenArtwork::PdfLayers => self.own && matches!(n.kind, NodeKind::Layer { .. }),
+            HiddenArtwork::Layers => matches!(n.kind, NodeKind::Layer { .. }),
             HiddenArtwork::Included => true,
         }
     }

@@ -1294,10 +1294,13 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
 }
 
 /// [`replace_with_image`], with the members that the image does not show ([`hidden::image_members`])
-/// beside it after `prepare` ([`hidden::put_beside`]).
+/// beside it after `prepare` ([`hidden::put_beside`]), and with what a hidden clipping path paints
+/// ([`hidden::clip_paint`]).
 fn replace_with_hidden_members(out: &mut Document, v: Node, mut image: Node, report: &mut FlattenReport, prepare: Prepare) -> Node {
     let hidden::ImageMembers { members, below, .. } = hidden::image_members(&v);
-    if members.is_empty() {
+    let paint = hidden::clip_paint(out, &v);
+    let paints = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
+    if members.is_empty() && !paints {
         return replace_with_image(v, image);
     }
     let enclosing = report.knocked_out;
@@ -1315,7 +1318,7 @@ fn replace_with_hidden_members(out: &mut Document, v: Node, mut image: Node, rep
     let members = members.into_iter().filter(|c| !kept.contains(&c.id));
     let mut members: Vec<_> = members.map(|c| prepare(out, &c, report).map_or(c, Arc::new)).collect();
     let above = members.split_off(below.min(members.len()));
-    hidden::put_beside(out, &mut replacement, members, above, clip.as_deref());
+    hidden::put_beside(out, &mut replacement, (members, above), clip.as_deref(), paint);
     report.knocked_out = enclosing;
     replacement
 }
@@ -2273,7 +2276,8 @@ fn holds_stage(n: &Node) -> bool {
     lists_stage(n) || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
 }
 
-/// [`holds_stage`] without hidden objects and template layers, which [`staged`] leaves as they are.
+/// [`holds_stage`] without template layers and without hidden objects, which the evaluation of the
+/// container leaves out ([`effects::drawn_container_before_raster`]).
 fn holds_shown_stage(n: &Node) -> bool {
     n.visible
         && !matches!(n.kind, NodeKind::Layer { template: true, .. })
