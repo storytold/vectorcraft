@@ -999,8 +999,9 @@ jobs:
           persist-credentials: false
 
       # `.rs` files that no workspace module reaches on purpose: fixture trees, the example panel
-      # plug-in, a Cargo project of its own that builds for wasm32 only, and the fuzz targets,
-      # Cargo projects of their own that `cargo fuzz` builds.
+      # plug-in, a Cargo project of its own that builds for wasm32 only, the fuzz targets, Cargo
+      # projects of their own that `cargo fuzz` builds, and the rustc wrapper that the packaging
+      # scripts compile with `rustc`.
       - name: Unreached Rust files
         uses: storytold/craft-common-actions/actions/unreached-rs@main
         with:
@@ -1009,6 +1010,7 @@ jobs:
             **/fixtures/**
             crates/*/fuzz/fuzz_targets/**
             crates/plugins/example-panel/**
+            packaging/stage-rustc.rs
 
       - name: Setup
         uses: storytold/craft-common-actions/actions/gate-setup@main
