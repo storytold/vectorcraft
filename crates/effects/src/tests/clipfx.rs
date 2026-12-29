@@ -1493,6 +1493,50 @@ fn a_plug_in_on_a_clipping_path_shapes_its_parts_as_its_region() {
     }
 }
 
+/// A live-effect plug-in that takes its shape from the color of the characters' fill or stroke gives the
+/// fill and the stroke of clipping type the shape of the region, and the outlines that print clips by
+/// hold both paints for it, hidden.
+#[test]
+fn a_plug_in_on_clipping_type_is_given_the_paints_of_the_characters_in_each_part() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let object = |b: Rect| json!({"objects": [{"path": shapes::rectangle(b)}]}).to_string();
+    let (reads, misses) = (Rect::new(60.0, 60.0, 180.0, 140.0), Rect::new(10.0, 10.0, 20.0, 20.0));
+    let (filled, stroked) = (Paint::solid(Color::rgb(0.375, 0.0, 0.0)), Paint::solid(Color::rgb(0.625, 0.0, 0.0)));
+    for (id, row, needle) in [("test.effects.type.fill", "the fill", "0.375"), ("test.effects.type.stroke", "the stroke", "0.625")] {
+        let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, needle, &object(reads), &object(misses));
+        registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+        let mut clip = text(3, vec![fx(&format!("plugin.{id}"), json!({}))]);
+        let NodeKind::Text(t) = &mut clip.kind else { panic!("not type") };
+        for run in &mut t.runs {
+            (run.style.fill, run.style.stroke, run.style.stroke_width) = (filled.clone(), stroked.clone(), 2.0);
+        }
+        let region = bounds(&clip);
+        let paint = clip.clip_paint();
+        let parts = [("fill", paint.fill), ("stroke", paint.stroke)].map(|(what, part)| {
+            let art = crate::reshape::as_art(None, &part.unwrap(), None).unwrap();
+            (what, art.geometric_bounds().unwrap())
+        });
+        // The type as an envelope takes it, with its fill and stroke beside it.
+        let separated = crate::reshape::separate_clipping_text_paint(&clip_group(2, clip.clone()), true).unwrap();
+        let beside: Vec<Rect> = clips_in([&separated]).iter().map(|clip| bounds(clip)).collect();
+        registry::remove(id);
+        assert!(same_box(region, reads), "given {row}: the region {region:?}");
+        assert!(matches!(beside[..], [b] if same_box(b, reads)), "given {row}: the region beside its paint {beside:?}");
+        for (what, shape) in parts {
+            assert!(same_box(region, shape), "given {row}: the {what} {shape:?}, the region {region:?}");
+        }
+
+        let doc = Document::new(400.0, 400.0);
+        let print = crate::clipping_type_art(&clip, &doc.inline_bounds(), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        let outlined = crate::reshape::unpainted_clipping_text_runs(&clip, false).unwrap();
+        let live = crate::reshape::clipping_glyph_region(&clip).unwrap();
+        for (what, art) in [("print", print), ("Create Outlines", outlined), ("live art", live)] {
+            let rows: Vec<_> = art.children().unwrap()[0].appearance.items.iter().map(|i| (i.visible(), i.paint().clone())).collect();
+            assert_eq!(rows, [(false, filled.clone()), (false, stroked.clone())], "{what}");
+        }
+    }
+}
+
 /// The fill that a plug-in on a clipping path is given with the stroke adds no outline to the region
 /// where Transform effects on the fill and on the stroke move both.
 #[test]

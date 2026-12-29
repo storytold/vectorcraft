@@ -2348,30 +2348,49 @@ pub fn paint_type_piece(piece: &mut Node, style: &vectorcraft_doc::CharStyle, bo
     try_paint_type_piece(piece, style, bounds, xf, &|_| Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
 }
 
-/// [`paint_type_piece`] for a run of type `n`. When `n` is the fills of clipping type, whose
-/// characters only keep the weights of their strokes
+/// [`paint_type_piece`] for run `run` of type `n`, with `style`. When `n` is the fills of clipping type,
+/// whose characters only keep the weights of their strokes
 /// ([`vectorcraft_doc::NodeExtras::hidden_text_strokes`]), `piece` gets the run's stroke as a
-/// [`hidden_stroke`], whose settings an Outline Stroke effect takes.
-pub fn paint_run_piece(n: &Node, piece: &mut Node, style: &vectorcraft_doc::CharStyle, bounds: Rect, xf: Affine) -> Option<Node> {
-    try_paint_run_piece(n, piece, style, bounds, xf, &|_| Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
+/// [`hidden_stroke`], whose settings an Outline Stroke effect takes. A live-effect plug-in of clipping
+/// type is given the paints that `n` does not paint
+/// ([`vectorcraft_doc::NodeExtras::hidden_text_paints`]): `piece` gets them on its hidden stroke and on a
+/// hidden fill.
+pub fn paint_run_piece(n: &Node, piece: &mut Node, (run, style): (usize, &vectorcraft_doc::CharStyle), bounds: Rect, xf: Affine) -> Option<Node> {
+    try_paint_run_piece(n, piece, (run, style), bounds, xf, &|_| Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
 }
 
 fn try_paint_run_piece<E>(
     n: &Node,
     piece: &mut Node,
-    style: &vectorcraft_doc::CharStyle,
+    (run, style): (usize, &vectorcraft_doc::CharStyle),
     bounds: Rect,
     xf: Affine,
     reserve: &impl Fn(usize) -> Result<(), E>,
 ) -> Result<Option<Node>, E> {
-    if !n.extras().hidden_text_strokes || !is_similarity(xf) {
+    use vectorcraft_doc::color::{Color, Paint};
+    let extras = n.extras();
+    let kept = extras.hidden_text_paints.get(run);
+    let fill = kept.map(|kept| &kept.fill).filter(|fill| style.fill.is_none() && !fill.is_none());
+    if (!extras.hidden_text_strokes && fill.is_none()) || !is_similarity(xf) {
         return try_paint_type_piece(piece, style, bounds, xf, reserve);
     }
-    // An effect takes the settings of a stroke only when the stroke has a paint.
-    let paint = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
-    let style = vectorcraft_doc::CharStyle { stroke: paint, ..style.clone() };
+    let mut style = style.clone();
+    if extras.hidden_text_strokes {
+        // An effect takes the settings of a stroke only when the stroke has a paint.
+        let stroke = kept.map(|kept| &kept.stroke).filter(|stroke| !stroke.is_none());
+        style.stroke = stroke.cloned().unwrap_or_else(|| Paint::solid(Color::BLACK));
+    }
+    let hides_fill = fill.is_some();
+    if let Some(fill) = fill {
+        style.fill = fill.clone();
+    }
     let stroke = try_paint_type_piece(piece, &style, bounds, xf, reserve)?;
-    hide_stroke_items(&mut piece.appearance.items);
+    if extras.hidden_text_strokes {
+        hide_stroke_items(&mut piece.appearance.items);
+    }
+    if hides_fill {
+        hide_fill_items(&mut piece.appearance.items);
+    }
     Ok(stroke)
 }
 
@@ -3471,7 +3490,9 @@ fn outline_text_art<E>(
     let mut colours = if drawn { outline_colour_glyphs(&layout, t.xf, &reserve)? } else { Default::default() };
     let object = ShapeSources::next_object();
     // An Outline Stroke effect takes a hidden stroke from the path that it reshapes.
-    let one_path = matches!(made, OutlineUse::Region | OutlineUse::Shapes) || n.extras().hidden_text_strokes || crate::outlines_as_one_path(n);
+    // A live-effect plug-in is given the fill and the stroke of a run on one path, as in the region.
+    let hides_rows = n.extras().hidden_text_strokes || !n.extras().hidden_text_paints.is_empty();
+    let one_path = matches!(made, OutlineUse::Region | OutlineUse::Shapes) || hides_rows || crate::outlines_as_one_path(n);
     let split = |piece: Node, paths: &TypePaths| if one_path { Ok(vec![Arc::new(piece)]) } else { row_pieces(piece, paths, t.xf, &reserve) };
     let mut children: Vec<Arc<Node>> = vec![];
     for (i, run) in t.runs.iter().enumerate() {
@@ -3483,7 +3504,7 @@ fn outline_text_art<E>(
         let Some(paths) = letters.run(i) else {
             continue;
         };
-        let (mut piece, mut stroke) = outlined_run(n, paths, &run.style, (bounds, t.xf), &reserve)?;
+        let (mut piece, mut stroke) = outlined_run(n, paths, (i, &run.style), (bounds, t.xf), &reserve)?;
         dress_run_piece((&mut piece, &mut stroke), rows, print);
         children.extend(split(piece, paths)?);
         children.extend(stroke.map(Arc::new));
@@ -3544,17 +3565,17 @@ fn outline_text_art<E>(
     Ok(Some(g))
 }
 
-/// The run `outlines` of type `n` on the path of its stroke, painted with `style`, and its stroke as a
-/// filled path of its own where a nonuniform placement needs one ([`try_paint_run_piece`]).
+/// Run `run` of type `n`, `outlines`, on the path of its stroke, painted with `style`, and its stroke as
+/// a filled path of its own where a nonuniform placement needs one ([`try_paint_run_piece`]).
 fn outlined_run<E>(
     n: &Node,
     outlines: &TypePaths,
-    style: &vectorcraft_doc::CharStyle,
+    (run, style): (usize, &vectorcraft_doc::CharStyle),
     (bounds, xf): (Rect, Affine),
     reserve: &impl Fn(usize) -> Result<(), E>,
 ) -> Result<(Node, Option<Node>), E> {
     let mut piece = Node::path(n.id, PathData::from_bezpath(outlines.stroke()), Appearance::default());
-    let stroke = try_paint_run_piece(n, &mut piece, style, bounds, xf, reserve)?;
+    let stroke = try_paint_run_piece(n, &mut piece, (run, style), bounds, xf, reserve)?;
     Ok((piece, stroke))
 }
 
@@ -5666,19 +5687,13 @@ pub fn clipping_text_runs(n: &Node) -> Option<Node> {
 /// `keep_ancestor_strokes` is set. A live-effect plug-in of the type is given the strokes and the fills,
 /// so both stay hidden for it.
 pub fn unpainted_clipping_text_runs(n: &Node, keep_ancestor_strokes: bool) -> Option<Node> {
-    let plugin = n.appearance.effects.iter().any(|e| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some());
+    let plugin = holds_plugin(&n.appearance.effects);
     let reads_strokes = plugin || keeps_strokes(&n.appearance.effects);
     let mut runs = if OutlinedMembers::on() || reads_strokes { clipping_text_runs(n) } else { clipping_text_runs(&n.only_fills()) }?;
     for_each_leaf(&mut runs, &mut |path| {
         path.appearance.items.retain(|i| if i.is_fill() { plugin } else { keep_ancestor_strokes || reads_strokes });
         hide_stroke_items(&mut path.appearance.items);
-        for item in &mut path.appearance.items {
-            if let AppearanceItem::Fill(fill) = item {
-                fill.visible = false;
-                fill.plate_source = None;
-                fill.effects.clear();
-            }
-        }
+        hide_fill_items(&mut path.appearance.items);
     });
     Some(runs)
 }
@@ -5686,11 +5701,15 @@ pub fn unpainted_clipping_text_runs(n: &Node, keep_ancestor_strokes: bool) -> Op
 /// [`clipping_text_runs`] for the clipping path of evaluated art. When an effect of the type reads its
 /// strokes ([`keeps_strokes`]), the paths keep them as hidden strokes: the effect takes their widths
 /// ([`GeomContext::stroke`]) or measures them, and a command that changes the strokes of the art leaves
-/// the region.
+/// the region. A live-effect plug-in is given the fills too, which stay hidden for it.
 pub(crate) fn clipping_text_region(n: &Node) -> Option<Node> {
     let mut runs = clipping_text_runs(n)?;
-    if keeps_strokes(&n.appearance.effects) {
+    let plugin = holds_plugin(&n.appearance.effects);
+    if plugin || keeps_strokes(&n.appearance.effects) {
         for_each_leaf(&mut runs, &mut |path| {
+            if plugin {
+                hide_fill_items(&mut path.appearance.items);
+            }
             for item in &mut path.appearance.items {
                 if let AppearanceItem::Stroke(stroke) = item {
                     stroke.measure_in_clip_fill |= stroke.visible;
@@ -5706,14 +5725,20 @@ pub(crate) fn clipping_text_region(n: &Node) -> Option<Node> {
 /// art. When an effect of the type reads its strokes ([`keeps_strokes`]), it is one path per run
 /// ([`crate::clip::glyph_runs`]) with the run's stroke as a [`hidden_stroke`], and one with those of
 /// the type's own strokes when it has any. The strokes of type placed unevenly are not measured, as
-/// [`clipping_text_runs`] drops them.
+/// [`clipping_text_runs`] drops them. A live-effect plug-in of type placed evenly is given the fills with
+/// the strokes, and both are hidden.
 pub(crate) fn clipping_glyph_region(n: &Node) -> Option<Node> {
-    if keeps_strokes(&n.appearance.effects)
+    let even = matches!(&n.kind, NodeKind::Text(t) if is_similarity(t.xf));
+    let plugin = even && holds_plugin(&n.appearance.effects);
+    if (plugin || keeps_strokes(&n.appearance.effects))
         && let Some(mut runs) = crate::clip::glyph_runs(n)
     {
-        let even = matches!(&n.kind, NodeKind::Text(t) if is_similarity(t.xf));
         for_each_leaf(&mut runs, &mut |path| {
-            hide_strokes(path);
+            if plugin {
+                hide_rows(path);
+            } else {
+                hide_strokes(path);
+            }
             for item in &mut path.appearance.items {
                 if let AppearanceItem::Stroke(stroke) = item {
                     stroke.measure_in_clip_fill &= even;
@@ -5730,7 +5755,8 @@ pub(crate) fn clipping_glyph_region(n: &Node) -> Option<Node> {
 /// Type with geometry effects gives a group with one unpainted path per run, as its painted
 /// outlines are grouped, so the effects reshape the region and the paint alike. When one of them reads
 /// the type's strokes ([`keeps_strokes`]), the paths have them as hidden strokes, as in
-/// [`clipping_text_region`]. Other type gives one path of its glyphs. `reserve` is charged for the
+/// [`clipping_text_region`]. A live-effect plug-in is given the fills and strokes of the type, so the
+/// paths have both hidden for it. Other type gives one path of its glyphs. `reserve` is charged for the
 /// outlines before they are made.
 pub fn clipping_type_art<E>(n: &Node, inline_bounds: &InlineBounds, reserve: impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
     let NodeKind::Text(t) = &n.kind else { return Ok(None) };
@@ -5740,15 +5766,18 @@ pub fn clipping_type_art<E>(n: &Node, inline_bounds: &InlineBounds, reserve: imp
     }
     let mut unpainted = Node { kind: NodeKind::Text(Box::new(inline_bounds.resolve(t).into_owned())), ..n.clone() };
     // Strokes on type placed unevenly become outlines of their own, which are no part of the region.
-    let strokes = is_similarity(t.xf) && keeps_strokes(&n.appearance.effects);
-    if !strokes {
+    let even = is_similarity(t.xf);
+    let (strokes, plugin) = (even && keeps_strokes(&n.appearance.effects), even && holds_plugin(&n.appearance.effects));
+    if !strokes && !plugin {
         clear_clipping_text_paint(&mut unpainted);
     }
     let NodeKind::Text(t) = &unpainted.kind else { return Ok(None) };
     let made = (OutlineUse::Region, OutlinePaint::Standard);
     let art = outline_text_art(None, &unpainted, t, made, &InstanceRowEffects::default(), reserve, |_, _| Ok(None))?;
     Ok(art.map(|mut art| {
-        if strokes {
+        if plugin {
+            for_each_leaf(&mut art, &mut hide_rows);
+        } else if strokes {
             for_each_leaf(&mut art, &mut hide_strokes);
         }
         if let Some(h) = n.projection() {
@@ -5846,6 +5875,12 @@ pub(crate) fn keeps_strokes(effects: &[Effect]) -> bool {
     outlines_stroke(effects) || effects.iter().any(|e| e.visible && crate::geometry::measures_strokes(&e.id, &e.params))
 }
 
+/// Is a visible live-effect plug-in among `effects`? It is given the fills and strokes of the object it
+/// is on.
+fn holds_plugin(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some())
+}
+
 /// `stroke` as a hidden stroke without effects, which paints nothing, gives an Outline Stroke effect its
 /// settings ([`GeomContext::stroke`]) and, when it showed, counts for a Warp or Twist that measures the
 /// strokes.
@@ -5861,11 +5896,29 @@ fn hide_strokes(n: &mut Node) {
     n.appearance.contents_index = None;
 }
 
+/// Hide the fills and strokes of path `n`, which a live-effect plug-in is given.
+fn hide_rows(n: &mut Node) {
+    hide_stroke_items(&mut n.appearance.items);
+    hide_fill_items(&mut n.appearance.items);
+}
+
 /// Turn the strokes among `items` into [`hidden_stroke`]s.
 fn hide_stroke_items(items: &mut [AppearanceItem]) {
     for item in items {
         if let AppearanceItem::Stroke(stroke) = item {
             *item = hidden_stroke(stroke);
+        }
+    }
+}
+
+/// Turn the fills among `items` into hidden fills without effects, which paint nothing and which a
+/// live-effect plug-in is given.
+fn hide_fill_items(items: &mut [AppearanceItem]) {
+    for item in items {
+        if let AppearanceItem::Fill(fill) = item {
+            fill.visible = false;
+            fill.plate_source = None;
+            fill.effects.clear();
         }
     }
 }
@@ -5958,9 +6011,9 @@ pub fn clear_clipping_text_paint(n: &mut Node) {
 /// with its effects live but for its visible Crop Marks, which are part of that paint. Type with an
 /// effect that reads its strokes keeps them ([`keeps_strokes`]), in a group: a group that is a
 /// clipping path paints nothing ([`Node::clip_paint`]), and [`clipping_text_region`] hides the strokes
-/// when it outlines the type. The strokes of type placed unevenly are dropped, as [`clipping_text_runs`] drops them.
-/// A group that clips as type does ([`Node::clips_as_type`]) loses its mark, and each member is
-/// taken this way.
+/// when it outlines the type. Type with a live-effect plug-in keeps its fills in the same way. The paint
+/// of type placed unevenly is dropped, as [`clipping_text_runs`] drops it. A group that clips as type
+/// does ([`Node::clips_as_type`]) loses its mark, and each member is taken this way.
 fn clipping_type_region(mut clip: Node) -> Node {
     if let NodeKind::Group { children, clip: false } = &mut clip.kind {
         for c in children {
@@ -5972,21 +6025,22 @@ fn clipping_type_region(mut clip: Node) -> Node {
     if crate::has_crop_marks(&clip) {
         clip.appearance.effects.retain(|e| !crate::marks::draws_marks(e));
     }
-    let keeps = matches!(&clip.kind, NodeKind::Text(t) if is_similarity(t.xf)) && keeps_strokes(&clip.appearance.effects);
+    let plugin = holds_plugin(&clip.appearance.effects);
+    let keeps = matches!(&clip.kind, NodeKind::Text(t) if is_similarity(t.xf)) && (plugin || keeps_strokes(&clip.appearance.effects));
     if !keeps {
         clear_clipping_text_paint(&mut clip);
         return clip;
     }
     if let NodeKind::Text(t) = &mut clip.kind {
         t.type_path_paint = None;
-        for r in &mut t.runs {
+        for r in t.runs.iter_mut().filter(|_| !plugin) {
             r.style.fill = vectorcraft_doc::color::Paint::None;
         }
     }
     for item in &mut clip.appearance.items {
         // The effects of a fill or stroke reshape what it paints, not the region.
         item.effects_mut().clear();
-        if item.is_fill() {
+        if item.is_fill() && !plugin {
             *item.paint_mut() = vectorcraft_doc::color::Paint::None;
         }
     }

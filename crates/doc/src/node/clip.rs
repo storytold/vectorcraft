@@ -603,8 +603,9 @@ impl Node {
     /// characters keep the weight of their strokes for it
     /// ([`crate::NodeExtras::hidden_text_strokes`]). Warps and Twists of the object that use stroke
     /// bounds keep the painted strokes and those weights for measurement in the same way. So do the
-    /// live-effect plug-ins of the object and of a fill, which are given the object's fills and strokes, and
-    /// of the characters' strokes the weights without the paints. Type placed
+    /// live-effect plug-ins of the object and of a fill, which are given the object's fills and strokes.
+    /// Those of the object are given the paints of the characters' strokes too
+    /// ([`crate::NodeExtras::hidden_text_paints`]). Type placed
     /// unevenly keeps neither: Outline Stroke outlines a 1 pt stroke there, stroke bounds take in
     /// no strokes, and plug-ins are given none, as for the region the type clips to.
     pub fn only_fills(&self) -> Node {
@@ -626,6 +627,9 @@ impl Node {
             } else {
                 n.appearance.remove_item(i);
             }
+        }
+        if even && reads_rows(&self.appearance.effects) {
+            n.keep_text_paints(false);
         }
         // The fills of type that has them already keep the weights they have.
         let kept = self.extras().hidden_text_strokes;
@@ -650,7 +654,8 @@ impl Node {
     /// This path, compound path or type with only its strokes: without its fills, its characters'
     /// fills and its type path. When a visible live-effect plug-in of the object or of a stroke is
     /// given the fills with the strokes, they stay as hidden fills without effects, but not on type
-    /// placed unevenly, as for the region it clips to.
+    /// placed unevenly, as for the region it clips to. A plug-in of the object is given the paints of the
+    /// characters' fills too ([`crate::NodeExtras::hidden_text_paints`]).
     pub fn only_strokes(&self) -> Node {
         use crate::appearance::AppearanceItem;
         let even = !matches!(&self.kind, NodeKind::Text(t) if !crate::text::is_similarity(t.xf));
@@ -669,6 +674,9 @@ impl Node {
                 n.appearance.remove_item(i);
             }
         }
+        if even && reads_rows(&self.appearance.effects) {
+            n.keep_text_paints(true);
+        }
         if let NodeKind::Text(t) = &mut n.kind {
             t.type_path_paint = None;
             for r in &mut t.runs {
@@ -677,6 +685,22 @@ impl Node {
             }
         }
         n
+    }
+
+    /// Keep the paints of the characters' fills (`fill`) or strokes for the plug-ins of this type
+    /// ([`crate::NodeExtras::hidden_text_paints`]), beside those it keeps already. Does nothing to other
+    /// objects.
+    fn keep_text_paints(&mut self, fill: bool) {
+        let NodeKind::Text(t) = &self.kind else { return };
+        let mut kept = self.extras().hidden_text_paints.clone();
+        kept.resize_with(t.runs.len(), Default::default);
+        for (run, kept) in t.runs.iter().zip(&mut kept) {
+            let (paint, kept) = if fill { (&run.style.fill, &mut kept.fill) } else { (&run.style.stroke, &mut kept.stroke) };
+            if !paint.is_none() {
+                kept.clone_from(paint);
+            }
+        }
+        self.extras_mut().hidden_text_paints = kept;
     }
 }
 

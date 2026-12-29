@@ -38,7 +38,7 @@ use crate::pattern::MaskScope;
 use crate::{Appearance, Document, MAX_SYMBOL_NODES, Node, NodeId, NodeKind, SymbolBoxes};
 
 mod instances;
-pub use instances::InstancePieces;
+pub use instances::{CornerPieces, InstancePieces, SliceCell};
 
 /// The boxes that 9-slice guides cut in a copy of a document, by symbol name
 /// ([`Document::keep_slice_boxes_of`]).
@@ -1053,7 +1053,23 @@ impl Document {
     /// The names of the symbols with 9-slice guides, and of those whose art shows one of them at any
     /// depth.
     pub fn symbols_with_slices(&self) -> HashSet<&str> {
-        let mut left: Vec<&str> = self.symbols.iter().map(|s| s.name.as_str()).filter(|name| self.symbol_nine_slice(name).is_some()).collect();
+        self.symbols_drawing(|s| self.symbol_nine_slice(&s.name).is_some())
+    }
+
+    /// The names of the symbols that draw live shapes with cut corners, in the art of the symbols they
+    /// show too.
+    pub fn symbols_with_cut_corners(&self) -> HashSet<&str> {
+        self.symbols_drawing(|s| {
+            let mut cuts = false;
+            crate::swatches::walk_with_masks(&s.art, &mut |n| cuts |= n.live_shape().is_some_and(crate::LiveShape::cuts_corners));
+            cuts
+        })
+    }
+
+    /// The names of the symbols that `own` holds for, and of those whose art shows one of them at any
+    /// depth.
+    fn symbols_drawing(&self, own: impl Fn(&crate::Symbol) -> bool) -> HashSet<&str> {
+        let mut left: Vec<&str> = self.symbols.iter().filter(|s| own(s)).map(|s| s.name.as_str()).collect();
         let mut found: HashSet<&str> = left.iter().copied().collect();
         if left.is_empty() {
             return found;

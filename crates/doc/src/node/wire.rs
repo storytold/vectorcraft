@@ -702,6 +702,7 @@ impl From<NodeWire> for Node {
             shape_source: None,
             woven: vec![],
             hidden_text_strokes: false,
+            hidden_text_paints: vec![],
             converted_type: false,
             repeater_copies: false,
             symbol_art: false,
