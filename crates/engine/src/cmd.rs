@@ -608,8 +608,8 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 /// Reads the params of a recorded step as playing it does, with a null as an omitted value.
 pub use vectorcraft_engine_base::params::reading_saved_step;
 pub(crate) use vectorcraft_engine_base::params::{
-    at_least, f64_req, finite_numbers, in_range, list_param, number_at_least, number_in, number_or, switch_or, text_or_null, text_param,
-    texts_param, trimmed_param,
+    at_least, f64_req, finite_numbers, in_range, list_param, number_at_least, number_in, number_or, switch_or, text_or_null, text_param, texts_param,
+    trimmed_param,
 };
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
