@@ -82,6 +82,11 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         id if let Some(option) = super::smart_guides::option(id) => option.is_on(&app.session.prefs),
         // With no set named, as on a toolbar button, the command asks for one and has no check.
         super::smart_guides::ANGLES if p.get("angles").is_some() => super::smart_guides::is_angle_set(&app.session.prefs, p),
+        id if p.get("angle").is_some()
+            && let Some(step) = super::smart_guides::step(id) =>
+        {
+            super::smart_guides::is_step(&app.session.prefs, step, p)
+        }
         "edit.autoSpellCheck" => v.auto_spell_check,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
@@ -655,7 +660,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),
         // The web saves by downloading: it makes no automatic saves.
         "file.saveToFileAutomatically" => !crate::io::is_web(app),
-        "type.addSessionFonts" => crate::io::is_web(app),
+        "type.addSessionFonts" | crate::dialogs::added_fonts::COMMAND => crate::io::is_web(app),
         "file.exportSelection" | "file.exportSelectionMultiple" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.collectForExport" => document_shown(),
         // On with no document open, as they were; off while the Home screen covers one.
