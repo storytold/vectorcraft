@@ -484,6 +484,11 @@ is active (its chip or text field was clicked or focused last), these actions an
 panel set the field without painting the art. The field accepts solid color swatches and None. Choosing a gradient
 or pattern swatch leaves the field as it is and shows a status message. The first Escape turns off an armed eyedropper,
 and the next Escape ends the active field.
+You can drag a color chip onto art, onto a Find or Replace color, or to another place in the Swatches panel. Dropping
+it on the canvas where there is no art places a rectangle filled with the swatch. The None chip takes the paint off
+the art it is dropped on and sets a Find or Replace color to None. The Swatches panel and the canvas where there is no
+art do not accept the None chip. A Find or Replace color takes a solid color or None dragged from any panel, whether
+or not the color is active, and records no undo step.
 
 The Fonts panel (`window.panel {panel: "fonts"}`, desktop only) has a Browse tab that searches the font list on this
 computer. The list starts as the one that ships with the app and reflects updates and sources added in Font Sources.
@@ -495,10 +500,10 @@ picked. Apply runs `text.setStyle` (`text.setRangeStyle` while the Type tool edi
 searching the panel makes no request unless the font store's settings name a preview service. A click the control channel
 injects cannot allow downloads, install fonts or remove them.
 Font Sources… in the panel menu (`ui.fonts.sources`) opens a dialog with the built-in font sources and the ones the
-person added. The person adds one by the `https` address of its index, removes one or updates the font list there, and
-the Fonts panel and the Missing Fonts dialog use the new list. The Retype panel looks its similar fonts up in it too, in
-the built-in sources only. The dialog has no fields for
-`ui.dialog.set`, and an injected click or key cannot add, remove or update a source.
+person added. A person can add a source by the `https` address of its index, edit the address of an added source,
+remove an added source, or update the font list. The Fonts panel and the Missing Fonts dialog use the new list.
+The Retype panel looks up similar fonts in that list too, in the built-in sources only. The dialog has no fields for
+`ui.dialog.set`, and injected input cannot add or remove a source, edit its address, or update the font list.
 
 Color Themes panel (`window.panel {panel: "colorThemes"}`): its Create tab makes a theme on a harmony wheel and its
 My Themes tab lists the saved themes; every action runs a command (`colorTheme.save`, `colorTheme.delete`,

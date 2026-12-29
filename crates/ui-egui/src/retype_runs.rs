@@ -122,13 +122,47 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
 }
 
 /// Runs Type › Retype's `command` with params `p`. The status bar says when a limit left shapes or
-/// parts of an image as they were, or kept a letter off its line.
+/// parts of an image as they were, or kept a letter off its line, and what else the command left out.
 fn run_command(app: &mut VectorcraftApp, command: &str, p: Value) -> Result<Value, String> {
     let r = app.run(command, p)?;
+    let mut notes = left_out(&r);
     if r["truncated"] == json!(true) {
         app.status("Retype reached a processing limit: some shapes or image parts may be left as they were, and some lines may be split");
+        notes.splice(0..0, app.status_parts());
+    }
+    if !notes.is_empty() {
+        app.status_with_command_warnings(&notes.iter().map(String::as_str).collect::<Vec<_>>());
     }
     Ok(r)
+}
+
+/// What the reply `r` of a Retype command counts as left out, a message for each kind: selected shapes,
+/// letters of images, images and installed fonts.
+pub(crate) fn left_out(r: &Value) -> Vec<String> {
+    let ids = |v: &Value| v.as_array().map_or(0, |ids| ids.len() as u64);
+    let mut notes = vec![];
+    let shapes = ids(&r["unmatched"]);
+    if shapes > 0 {
+        notes.push(crate::i18n::msg_n(shapes, "Retype left {n} shape as it was", "Retype left {n} shapes as they were", &[]));
+    }
+    let letters = r["imageLettersUnmatched"].as_u64().unwrap_or(0);
+    if letters > 0 {
+        notes.push(crate::i18n::msg_n(letters, "Retype did not match {n} image letter", "Retype did not match {n} image letters", &[]));
+    }
+    let images = ids(&r["imagesNotRead"]);
+    if images > 0 {
+        notes.push(crate::i18n::msg_n(images, "Retype did not read {n} image", "Retype did not read {n} images", &[]));
+    }
+    let fonts = r["installed"]["skipped"].as_u64().unwrap_or(0);
+    if fonts > 0 {
+        notes.push(crate::i18n::msg_n(
+            fonts,
+            "Retype did not fully compare {n} installed font",
+            "Retype did not fully compare {n} installed fonts",
+            &[],
+        ));
+    }
+    notes
 }
 
 /// Stops the search running, if any, without a word.

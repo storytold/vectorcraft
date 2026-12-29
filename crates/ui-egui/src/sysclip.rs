@@ -1501,29 +1501,35 @@ fn unless_busy<T>(read: Result<Option<T>, ClipboardError>) -> Result<Option<T>, 
     }
 }
 
-/// The command (and its params) that loads `f` into the internal clipboard, centred on `center`.
+/// `params` with `center`, or without one when there is no view to center on: the commands then use
+/// their default, and refuse a null.
+fn centered(mut params: Value, center: Option<[f64; 2]>) -> Value {
+    if let Some(center) = center {
+        params["center"] = json!(center);
+    }
+    params
+}
+
+/// The command (and its params) that loads `f` into the internal clipboard, centered on `center`.
 pub(crate) fn import_command(f: &Flavour, center: Option<[f64; 2]>) -> (&'static str, Value) {
     let b64 = || vectorcraft_format::base64_encode(&f.data);
     if let Some(cmd) = art_command(f.mime) {
-        return (cmd, json!({ "dataBase64": b64(), "center": center }));
+        return (cmd, centered(json!({ "dataBase64": b64() }), center));
     }
-    match f.mime {
+    let (cmd, params) = match f.mime {
         TEXT => {
             let text = String::from_utf8_lossy(&f.data);
-            if looks_like_svg(&text) {
-                ("clipboard.importSvg", json!({ "svg": text, "center": center }))
-            } else {
-                ("clipboard.importText", json!({ "text": text, "center": center }))
-            }
+            if looks_like_svg(&text) { ("clipboard.importSvg", json!({ "svg": text })) } else { ("clipboard.importText", json!({ "text": text })) }
         }
-        SVG => ("clipboard.importSvg", json!({ "dataBase64": b64(), "center": center })),
-        PDF => ("clipboard.importPdf", json!({ "dataBase64": b64(), "center": center })),
-        AI => ("clipboard.importPdf", json!({ "dataBase64": b64(), "editingData": true, "center": center })),
-        DXF => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dxf", "center": center })),
-        DWG => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dwg", "center": center })),
-        HPGL => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "hpgl", "center": center })),
-        mime => ("clipboard.importImage", json!({ "dataBase64": b64(), "mime": mime, "center": center })),
-    }
+        SVG => ("clipboard.importSvg", json!({ "dataBase64": b64() })),
+        PDF => ("clipboard.importPdf", json!({ "dataBase64": b64() })),
+        AI => ("clipboard.importPdf", json!({ "dataBase64": b64(), "editingData": true })),
+        DXF => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dxf" })),
+        DWG => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dwg" })),
+        HPGL => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "hpgl" })),
+        mime => ("clipboard.importImage", json!({ "dataBase64": b64(), "mime": mime })),
+    };
+    (cmd, centered(params, center))
 }
 
 impl VectorcraftApp {
@@ -1624,10 +1630,16 @@ impl VectorcraftApp {
         // Ruler guides copied alone stay in VectorCraft, but the Copy still replaces what the
         // system clipboard held: it is emptied, so the next Paste takes the guides rather than
         // what another app copied before, and what another app copies after still wins (#3226).
-        if !self.session.clipboard.has_art() {
+        // Objects that share too large an opacity mask have no formats either, but for the text of
+        // type, and the status bar says why.
+        let masks = self.session.clipboard.mask_note();
+        if !self.session.clipboard.has_art() || (masks.is_some() && self.session.clipboard.text().is_none()) {
+            self.clipboard_publishing.ran_with_status(&self.ui);
             self.clear_system_clipboard();
             // Guides have no formats, so this Copy or Cut has no notes.
-            show_copy_notes(self, cut, vec![]);
+            if masks.is_none() || self.clipboard_publishing.shows_status(&self.ui) {
+                show_copy_notes(self, cut, masks.into_iter().collect());
+            }
             return;
         }
         let snapshot = Arc::new(self.session.clipboard.clone());
@@ -1691,16 +1703,23 @@ impl VectorcraftApp {
     }
 
     /// [`Self::publish_clipboard_with`] where the host reads its clipboard only inside a paste event:
-    /// writes the SVG of `snapshot` as text, at once, and shows its notes. A failed or fenced write
-    /// leaves the clipboard and the status bar as they were.
+    /// writes the SVG of `snapshot` as text, at once, and shows its notes. Type that shares too large an
+    /// opacity mask ([`InternalClipboard::mask_note`]) is written as its text instead. A failed or fenced
+    /// write leaves the clipboard and the status bar as they were.
     fn publish_svg_text(&mut self, cut: bool, svg_refused: bool, snapshot: Arc<InternalClipboard>) {
-        let made = if self.session.prefs.copy_as_svg && !svg_refused { snapshot.quick_svg() } else { None };
-        let mut notes = vec![];
-        if let Some((svg, said)) = made {
-            if !matches!(self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot)), Ok(Written::Written)) {
+        let mut notes: Vec<String> = snapshot.mask_note().into_iter().collect();
+        let made = if !notes.is_empty() {
+            snapshot.text().map(|text| (text, vec![]))
+        } else if self.session.prefs.copy_as_svg && !svg_refused {
+            snapshot.quick_svg()
+        } else {
+            None
+        };
+        if let Some((text, said)) = made {
+            if !matches!(self.clipboard.copy(ClipCopy::new([Flavor::text(&text).into()]).local(snapshot)), Ok(Written::Written)) {
                 return;
             }
-            notes = said;
+            notes.extend(said);
         }
         self.clipboard_publishing.ran_with_status(&self.ui);
         if self.clipboard_publishing.shows_status(&self.ui) {
@@ -2125,7 +2144,7 @@ impl VectorcraftApp {
                 if self.take_own_copy() {
                     return Ok(None);
                 }
-                ("clipboard.importSvg", json!({ "svg": text, "center": center }))
+                ("clipboard.importSvg", centered(json!({ "svg": text }), center))
             }
         };
         self.session.execute(cmd, &params).map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?;
@@ -2166,7 +2185,7 @@ impl VectorcraftApp {
             // The paste's own warnings would replace the message that this is a picture.
             read.keep_notes_out_of_pastes();
         }
-        self.session.import_art_read(*read, &json!({ "center": center })).map_err(|e| failed(e.to_string()))?;
+        self.session.import_art_read(*read, &centered(json!({}), center)).map_err(|e| failed(e.to_string()))?;
         self.loaded_from_system();
         if picture_instead {
             self.show_picture_instead(notes);
@@ -2592,7 +2611,7 @@ impl VectorcraftApp {
     /// [`Self::adopt_flavour`] for a bitmap of type `mime` decoded off the UI thread: the image `read`
     /// replaces the internal clipboard, centered on `center`.
     pub(crate) fn adopt_image_read(&mut self, mime: &str, center: Option<[f64; 2]>, read: Result<ImageRead, String>) -> Result<(), String> {
-        let params = json!({ "mime": mime, "center": center });
+        let params = centered(json!({ "mime": mime }), center);
         read.and_then(|read| self.session.import_image_read(read, &params).map_err(|e| e.to_string()))
             .map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?;
         self.loaded_from_system();

@@ -15,22 +15,23 @@ use vectorcraft_doc::{
 };
 
 use crate::export::{KnockoutMark, Reuse};
-use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, SvgError, fnv1a};
+use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, SvgError, chunks, fnv1a};
 use css::XNode;
 use text::TextSlots;
 
+pub(crate) use budget::MAX_SVG_ELEMENTS;
 pub(crate) use depth::xml_too_deep;
 pub use depth::{DocumentType, MAX_ELEMENT_DEPTH, document_type, tag_len};
 pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
-pub(crate) use fx::{BLEND, FEATHER_STEPS, FROM_OUTLINE, GLOW_GAIN, feather_table};
+pub(crate) use fx::{BLEND, FEATHER_STEPS, FROM_OUTLINE, GLOW_GAIN, WIDE_FEATHER_STEPS, feather_table};
 pub(crate) use text::FACE;
 
-/// Most objects an imported SVG may expand to: a guard against `<use>` and nested-image
-/// expansion bombs (#3564).
+/// Most objects each chunk of an imported SVG ([`crate::chunks`]) may expand to: a guard against `<use>`
+/// and nested-image expansion bombs (#3564). In the web app the whole SVG is one chunk.
 pub const MAX_NODES: usize = if cfg!(target_arch = "wasm32") { 500_000 } else { 2_000_000 };
 
-/// Most elements an SVG may expand to on this machine, its memory considered (#10165).
+/// Most elements an SVG of one chunk may expand to on this machine, its memory considered (#10165).
 pub fn max_elements() -> usize {
     budget::max_elements() as usize
 }
@@ -43,7 +44,7 @@ mod prepass;
 pub(crate) use colors::{has_word, is_color, sheet_edits};
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
-use convert::{MaskFlags, aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
+use convert::{MaskFlags, aff, clip_path_ids, made_up, mask_flags, midpoint_stops};
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
@@ -51,16 +52,20 @@ pub(crate) use layers::SUBLAYER;
 use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub use note_kind::is_loss;
 pub(super) use prepass::Edits;
-use prepass::{Extras, Label, MAX_STYLES, labels, prepass};
+use prepass::{Extras, Label, labels, prepass, styles_room};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
+#[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
+mod chunk_limits;
 mod circles;
 mod colors;
 mod css;
 mod css_transform;
 mod depth;
 mod files;
+mod filter_budget;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
@@ -80,9 +85,14 @@ mod vector_effect;
 
 /// The XML of `svg`.
 fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
-    if crate::entities::expansion_too_large(svg) {
-        return Err(SvgError::Parse("the entities the document declares expand to too much text".into()));
+    match crate::entities::expansion_past(svg) {
+        None => {}
+        Some(chunks::Past::Memory) => return Err(SvgError::NoMemory),
+        Some(chunks::Past::Limit) => {
+            return Err(SvgError::Parse("the entities the document declares expand to too much text".into()));
+        }
     }
+    chunks::need_tree(svg)?;
     roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() })
         .map_err(|e| SvgError::Parse(e.to_string()))
 }
@@ -151,7 +161,7 @@ impl<'t> Source<'t> {
                 }
             }
         }
-        let mut room = MAX_STYLES;
+        let mut room = styles_room();
         *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml, &mut room);
         let Some(variables::Resolved { svg, warnings, unread, .. }) = resolved else { return Ok(source) };
         Ok(match Source::of(svg, refused) {
@@ -216,12 +226,14 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
 /// the limits on depth, entities, elements and styles that [`import`] reads documents with: up to
 /// `room`, leaving out the names `taken` says.
 pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
-    let mut texts = Texts::default();
-    let Source { svg, xml, .. } = Source::read(svg, &mut texts)?;
-    if depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_none() {
-        return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
-    }
-    Ok(vectorcraft_effects::svg_filter::filters_of(&xml, svg, room, taken))
+    chunks::reading(svg, || {
+        let mut texts = Texts::default();
+        let Source { svg, xml, .. } = Source::read(svg, &mut texts)?;
+        if depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_none() {
+            return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
+        }
+        Ok(vectorcraft_effects::svg_filter::filters_of(&xml, svg, room, taken))
+    })
 }
 
 /// The document SVG text `svg` holds, read with `opts`, and the warnings about what it couldn't keep.
@@ -241,7 +253,8 @@ fn height_as_read(src: &str, differs: bool, height: usize, most: usize) -> Resul
 
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
 /// object named after it), by element id, and the placeholders of the linked images not read. The
-/// art of other files comes in with it when the SVG can be imported with it ([`linked_uses`]).
+/// art of other files comes in with it when the SVG can be imported with it ([`linked_uses`]). The limits
+/// hold for each chunk of `svg` ([`chunks`]), and so does `max_nodes`.
 pub(crate) fn import_finding(
     svg: &str,
     opts: &ImportOptions,
@@ -249,12 +262,14 @@ pub(crate) fn import_finding(
     wanted: &HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<Imported, SvgError> {
-    if let Some((joined, before)) = linked_uses::joined(svg, opts)
-        && let Ok(imported) = import_after(before, &joined, opts, max_nodes, wanted, sizing)
-    {
-        return Ok(imported);
-    }
-    import_after(linked_uses::Before::default(), svg, opts, max_nodes, wanted, sizing)
+    chunks::reading(svg, || {
+        let most = chunks::count(max_nodes);
+        let attempt = |before, joined: &str| import_after(before, joined, opts, most, wanted, sizing).ok();
+        if let Some(imported) = linked_uses::imported(svg, opts, max_nodes, attempt) {
+            return Ok(imported);
+        }
+        import_after(linked_uses::Before::default(), svg, opts, most, wanted, sizing)
+    })
 }
 
 /// [`import_finding`] of SVG text `svg`, whose links to art in other files aren't read: `before` is what
@@ -344,11 +359,14 @@ fn import_after(
     files.note_stretching(read);
     files.spent_by_svg(spent, reuse.into_images(once));
     let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
+    // usvg reads the text into an XML tree of its own beside the one here.
+    chunks::need_tree(&src)?;
     let tree = {
         let opt = usvg::Options {
             dpi: units.dpi as f32,
             font_size: DEFAULT_FONT_SIZE as f32,
             image_href_resolver: files.resolver(height),
+            max_elements: budget::usvg_elements(),
             ..usvg::Options::default()
         };
         usvg::Tree::from_str(&src, &opt).map_err(|e| SvgError::Parse(e.to_string()))?
@@ -384,6 +402,7 @@ fn import_after(
         pattern_suffixes: HashMap::new(),
         filter_metadata: Arc::new(fx::filter_metadata(&xml, &scan.markers)),
         filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
+        filter_budget: filter_budget::FilterBudget::default(),
         files,
         image_keys: HashMap::new(),
         hidden_images: BTreeMap::new(),
@@ -444,7 +463,7 @@ fn import_after(
     // drawn by a `<use>`, which usvg makes a group too, but it is an object as an `<image>` is.
     // The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
     let shared_images = found.shared_images;
-    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && only_clips(g) && im.text_slot(g).is_none());
+    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && im.only_clips(g) && im.text_slot(g).is_none());
     // Joins a layer too: a hidden nested `<svg>` or `<switch>`.
     let hidden_wraps = found.hidden_wraps;
     let joins = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some() || hidden_wraps.contains(g.id()));
@@ -614,7 +633,7 @@ struct Importer {
     warnings: Vec<String>,
     /// What our export recorded on its masks, by mask id (see [`mask_flags`]).
     mask_flags: HashMap<String, MaskFlags>,
-    /// The URL of each `<a href>`'s group, by its id ([`prepass`]).
+    /// The URL of each `<a href>`'s group, by its id or that of the clip path or mask that marks it ([`prepass`]).
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).
     slots: TextSlots,
@@ -644,6 +663,8 @@ struct Importer {
     filter_metadata: Arc<fx::RecordedFilters>,
     /// Each `<filter>` element as written, by id ([`fx::sources`]).
     filter_sources: HashMap<String, fx::Source>,
+    /// What the filters that the objects made so far keep hold.
+    filter_budget: filter_budget::FilterBudget,
     /// The files `<image>` elements link to.
     files: files::Files,
     /// The image key of each raster image usvg got, by the address of its bytes, with the bytes

@@ -798,6 +798,11 @@ impl TextObject {
             }
         })
     }
+    /// Does this have a type path with visible Crop Marks, whatever
+    /// [`MarkedFramesLeftOut`](crate::marks::MarkedFramesLeftOut) leaves out?
+    pub(crate) fn has_marked_type_path(&self) -> bool {
+        !matches!(self.kind, TextKind::Point) && self.type_path_paint.as_deref().is_some_and(crate::Appearance::has_crop_marks)
+    }
     /// How far the type path's strokes paint past it, in document space (0 without any).
     pub fn type_path_outset(&self) -> f64 {
         self.type_path_appearance().map_or(0.0, crate::Appearance::outset)

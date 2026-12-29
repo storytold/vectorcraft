@@ -188,13 +188,13 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
         ctx,
         "status-slot",
         (
-            (Navigation::of(app), app.session.prefs.constrain_angle),
+            (Navigation::of(app), app.session.prefs.constrain_angle, crate::theme::panel_rules(&app.session.prefs)),
             artboards,
             // The readouts show in their own rooms (`status_readouts`), so a new time or pointer position replays the
             // bar. Language and number format changes can resize their reserved rooms.
             lang,
             readout_format(app).generation(),
-            (super::control_bar::SnapChecks::of(app), app.session.prefs.hide_status_bar_snapping),
+            (super::control_bar::SnapChecks::of(app), app.session.prefs.hide_status_bar_snapping, app.session.prefs.show_status_bar_timings),
             app.ui.status_bar_show,
             info_text(app, &held).0,
             app.session.script_running(),
@@ -259,9 +259,25 @@ fn constrain_angle_button(angle: f64, ui: &mut Ui) -> bool {
         .clicked()
 }
 
+/// The context menu on the bar's empty space, outside the rects in `occupied`: Hide Status Bar, and the check that
+/// shows or hides the timings (`showStatusBarTimings`), which this saves. Returns whether Hide Status Bar was chosen.
+fn empty_space_menu(app: &mut VectorcraftApp, ui: &mut Ui, bar: &egui::Response, occupied: &[egui::Rect]) -> bool {
+    let timings = app.session.prefs.show_status_bar_timings;
+    let ran = super::bar_menu(ui, bar, tl!("Status Bar"), occupied, |ui| {
+        let hide = MenuItem::new(tl!("Hide Status Bar")).show(ui).ran;
+        (hide, MenuItem::new(tl!("Show Render Times in the Status Bar")).check(timings).show(ui).ran)
+    });
+    let (hide, switch) = ran.unwrap_or_default();
+    if switch && let Err(e) = crate::prefs_dialog::save_switch(app, "showStatusBarTimings", !timings) {
+        app.status(e);
+    }
+    hide
+}
+
 /// Shows the status bar: zoom, rotation, Constrain Angle while it is not 0, artboard navigator, the info field with its
-/// Show menu, the readouts, Stop, the background-work progress and last the message, so a narrow bar elides the message
-/// before anything else. While work runs, the start's notices and any new message show after the progress.
+/// Show menu, Stop, the background-work progress and the message. While work runs, the start's notices and any new
+/// message show after the progress. The bar ends with the pointer position, the timings while Show Render Times in the
+/// Status Bar is on, and the snapping controls, which leave a narrow bar before the message is elided.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A replay audit's run of the body checks a replay: it is not a run of the pass.
     #[cfg(test)]
@@ -291,6 +307,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // timings change in nearly every frame: their rows leave a room each, which `status_readouts` fills after the
     // bar, so the bar replays while only they change.
     let shown: &VectorcraftApp = app;
+    let timings_shown = shown.session.prefs.show_status_bar_timings;
     let format = readout_format(shown);
     let mut occupied = Vec::new();
     let mut body_rect = None;
@@ -308,10 +325,13 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             let _ = pointer_room().reserve(ui, |ui| pointer_content(shown, &format, ui));
         });
         mark(row.output.rect);
-        let row = Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
-            let _ = timings_room().reserve(ui, |ui| timings_content(shown, &format, ui));
-        });
-        mark(row.output.rect);
+        // Preferences › User Interface › Show Render Times in the Status Bar.
+        if timings_shown {
+            let row = Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
+                let _ = timings_room().reserve(ui, |ui| timings_content(shown, &format, ui));
+            });
+            mark(row.output.rect);
+        }
         // Preferences › User Interface › Hide Snapping Controls in the Status Bar.
         if shown.session.prefs.hide_status_bar_snapping {
             return;
@@ -333,7 +353,9 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         mark(row.output.rect);
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
-    let bar = Bar::new(tl!("Status Bar"), BarKind::Status).background_press(BarBackgroundPress::Absorb).trailing(readouts).show(ui, |ui, _| {
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    let bar = Bar::new(tl!("Status Bar"), BarKind::Status).rules(rules).background_press(BarBackgroundPress::Absorb).trailing(readouts);
+    let bar = bar.show(ui, |ui, _| {
         let body_start = ui.cursor().min;
         nav.show_zoom("status-bar-zoom", false, &mut picks, ui);
         let rotation = Rotation { has_view: nav.has_view, turned: nav.turned, degrees: nav.degrees, lang, picked: Outbox::new(&mut picks) };
@@ -376,10 +398,10 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     });
     occupied.extend(body_rect);
-    let hide = super::bar_hide_menu(ui, &bar.output.response, tl!("Status Bar"), tl!("Hide Status Bar"), &occupied);
+    let hide = empty_space_menu(app, ui, &bar.output.response, &occupied);
     // Which groups the bar leaves out follows the sizes of these rooms, also in a run that keeps the groups' earlier
     // measures and runs none of them: the bar reads the sizes in every run.
-    for room in [pointer_room(), timings_room()] {
+    for room in [Some(pointer_room()), timings_shown.then(timings_room)].into_iter().flatten() {
         room.size(ui.ctx());
     }
 
@@ -1426,9 +1448,10 @@ mod tests {
         (POINTER_RUNS.with(std::cell::Cell::get), TIMING_RUNS.with(std::cell::Cell::get), SNAPPING_RUNS.with(std::cell::Cell::get))
     }
 
-    /// A status bar over a new 300 by 200 point document, settled.
+    /// A status bar with its timings over a new 300 by 200 point document, settled.
     fn settled_status_bar() -> Panel {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.prefs.show_status_bar_timings = true;
         test_readout_region(&mut app, "en-US");
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
@@ -1836,6 +1859,74 @@ mod tests {
 
         set(&mut panel, "hideStatusBarSnapping", false);
         assert_eq!(bar_read_out(&panel), shown, "the controls come back");
+    }
+
+    /// With Show Render Times in the Status Bar off, the bar leaves out the three timings alone, gives their room back and
+    /// runs nothing for a new time. The check in the menu of the bar's empty space brings them back and takes them out
+    /// again, and the preferences to save hold the choice.
+    #[test]
+    fn the_timings_show_only_while_their_setting_is_on() {
+        const SETTING: &str = "Show Render Times in the Status Bar";
+        const KEY: &str = "showStatusBarTimings";
+        const POINTER: &str = "X: 7.00 pt";
+        let right_click = |panel: &mut Panel, at: egui::Pos2| {
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+            panel.frame_with(vec![egui::Event::PointerMoved(at)]);
+            panel.frame_with(vec![button(true)]);
+            panel.frame_with(vec![button(false)]);
+            panel.frame();
+        };
+        let open_menu = |panel: &mut Panel| {
+            let at = egui::pos2(panel.rect(POINTER).left() - 100.0, panel.rect("Status Bar").center().y);
+            right_click(panel, at);
+        };
+        let pick = |panel: &mut Panel| {
+            panel.app().take_prefs_changed();
+            panel.click_menu_item(SETTING);
+            assert!(panel.app().take_prefs_changed(), "the app is asked to save the choice");
+            // The menu closes.
+            panel.advance(1.0);
+            panel.frame();
+            panel.frame();
+        };
+        let mut panel = settled_status_bar();
+        panel.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
+        panel.frame();
+        panel.frame();
+        let (shown, pointer) = (bar_read_out(&panel), panel.rect(POINTER));
+        let fps = panel.rect("\u{2013} fps").center();
+        right_click(&mut panel, fps);
+        assert_eq!(panel.count_named(SETTING), 0, "a right-click on a timing opens no menu");
+        // The pointer position moves to where the timings were. A readout under the mouse pointer runs in every frame, so
+        // the mouse leaves the bar first.
+        panel.frame_with(vec![egui::Event::PointerGone]);
+
+        panel.app().run("prefs.set", json!({"key": KEY, "value": false})).unwrap();
+        panel.frame();
+        panel.frame();
+        let timing = |entry: &&String| entry.contains(" render ") || entry.contains(" ui ") || entry.ends_with(" fps");
+        let rest: Vec<String> = shown.iter().filter(|entry| !timing(entry)).cloned().collect();
+        assert_eq!(rest.len() + 3, shown.len(), "each timing is one entry of the bar: {shown:?}");
+        assert_eq!(bar_read_out(&panel), rest, "only the timings leave the bar");
+        assert!(panel.rect(POINTER).left() > pointer.left(), "the pointer position takes the room they had");
+        let before = readout_runs();
+        panel.app().perf.frame_ms += 12.5;
+        panel.frame();
+        assert_eq!(readout_runs(), before, "a new time runs nothing");
+
+        open_menu(&mut panel);
+        assert_eq!(panel.toggled(SETTING), Some(craft::behavior::Mixed::Same(false)), "the menu shows that the timings are off");
+        pick(&mut panel);
+        assert_eq!(panel.app().ui.engine_prefs[KEY], json!(true));
+        assert!(panel.texts().iter().any(|(text, _)| text.ends_with(" fps")), "the timings come back: {:?}", panel.texts());
+
+        open_menu(&mut panel);
+        assert_eq!(panel.toggled(SETTING), Some(craft::behavior::Mixed::Same(true)), "the menu shows that the timings are on");
+        pick(&mut panel);
+        assert_eq!(panel.app().ui.engine_prefs[KEY], json!(false));
+        assert_eq!(bar_read_out(&panel), rest, "the timings leave the bar again");
+        assert!(panel.app().ui.status_bar, "the bar itself stays");
     }
 
     /// Frames that change nothing the zoom and navigation controls show replay them instead of laying them out again;

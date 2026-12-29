@@ -17,8 +17,8 @@ use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget,
     TextureReads, check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_screens, first_screen_folders, image_maps, lossy_source,
-    may_match_larger, mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings,
-    textures, with_screen_export_preset,
+    may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name, screen_file_names_of,
+    store_screen_settings, textures, with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -161,7 +161,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "select the art to collect (or give its ids)"));
     }
-    let name = str_param(p, "name").and_then(clean_name);
+    let name = text_param(p, "name", C)?.and_then(clean_name);
     let sets: Vec<Vec<NodeId>> = if bool_or(p, "multiple", true) { ids.iter().map(|id| vec![*id]).collect() } else { vec![ids] };
     if name.is_some() && sets.len() > 1 {
         return Err(bad(C, "a name names one asset: give multiple: false, or one object"));
@@ -719,7 +719,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// The shared export settings of the document (the [`SCREEN_SETTINGS_KEYS`] it has).
 fn shared_settings(s: &Session) -> Result<Map<String, Value>> {
-    let saved = &s.doc()?.doc.export_settings;
+    let saved = readable_screen_settings(s.doc()?.doc.export_settings.clone());
     Ok(SCREEN_SETTINGS_KEYS.iter().filter_map(|k| Some((k.to_string(), saved.get(*k).filter(|v| !v.is_null())?.clone()))).collect())
 }
 
@@ -795,7 +795,7 @@ fn settings_set(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, format!("`{k}` is true or false")));
         }
     }
-    let mut settings = s.doc()?.doc.export_settings.clone();
+    let mut settings = readable_screen_settings(s.doc()?.doc.export_settings.clone());
     let mut given = o.clone();
     // Open Location after Export set on its own in a document without settings leaves Create
     // Sub-folders as Export for Screens opens on it: as the last export left it, else on.
