@@ -1090,6 +1090,7 @@ class RerunGitHub(FakeGitHub):
         self.rerun_posts_check = rerun_posts_check
         self.rerun_answer = rerun_answer
         self.asked_at = None
+        self.newer_run = None
         self.late_check_minute = None
         self.broken_from = 0
         self.broken_reads = 0
@@ -1122,6 +1123,13 @@ class RerunGitHub(FakeGitHub):
             self.run = {**self.first, "run_attempt": 2, "conclusion": conclusion}
         else:
             self.run = {**self.first, "run_attempt": 2, "status": "queued", "conclusion": None}
+        if request.full_url.endswith("/actions/runs/9"):
+            self.requests.append((request.get_method(), request.full_url))
+            response = io.BytesIO(json.dumps(self.run).encode())
+            response.status = 200
+            return response
+        if minutes is not None and self.newer_run is not None:
+            self.run = self.newer_run
         return super().open(request, timeout)
 
 
@@ -1154,6 +1162,15 @@ class NightlyDispatchRerunsAFailedAnalysis(unittest.TestCase):
         github = RerunGitHub(rerun_posts_check=False)
         self.assert_stops(github, [self.RERUN])
         self.assertGreaterEqual(github.rerun_minutes(), RerunGitHub.RERUN_MINUTES + 20)
+
+    def test_a_newer_canceled_run_does_not_interrupt_an_accepted_rerun(self):
+        github = RerunGitHub()
+        github.newer_run = {**github.first, "id": 10, "conclusion": "cancelled"}
+        run_dispatch(github)
+        posts = self.posts(github)
+        self.assertEqual(posts[:-1], [self.RERUN])
+        self.assertTrue(posts[-1].endswith("/nightly-sign.yml/dispatches"))
+        self.assertGreaterEqual(github.rerun_minutes(), RerunGitHub.RERUN_MINUTES)
 
     def test_the_first_attempts_end_does_not_count_against_an_accepted_rerun(self):
         github = RerunGitHub()

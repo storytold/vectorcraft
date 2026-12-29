@@ -113,13 +113,14 @@ jobs:
 
           deadline = time.monotonic() + 340 * 60
           ended = ended_attempt = None
+          rerun_path = None
           rerun_asked = False
           while True:
               try:
                   checks = read(checks_path).get('check_runs', [])
                   if any(c.get('head_sha') == source and c.get('status') == 'completed' for c in checks):
                       break
-                  runs = read(runs_path).get('workflow_runs', [])
+                  runs = [read(rerun_path)] if rerun_path else read(runs_path).get('workflow_runs', [])
                   if not (runs and runs[0].get('status') == 'completed'):
                       ended = None
                   elif ended is None or runs[0].get('run_attempt') != ended_attempt:
@@ -129,6 +130,7 @@ jobs:
                   elif not rerun_asked and may_rerun(runs[0]) and time.monotonic() >= ended + 10 * 60:
                       rerun_asked = True
                       if rerun_failed_jobs(runs[0]):
+                          rerun_path = '/actions/runs/' + str(runs[0]['id'])
                           # Reads can still give the first attempt's end for a while, so the 20
                           # minutes start again; a queued or running attempt clears them.
                           ended = time.monotonic()
