@@ -1886,6 +1886,42 @@ fn add_stroke_to_new_float(h: &mut Harness) {
     assert_eq!(window_of(&h.layout(), "imageTrace").len(), 2);
 }
 
+/// A command that would open a panel with no content is an error and leaves the layout as it was: an id the app does not
+/// know, a toolbar or torn-off tool group that is gone, and a panel plug-in that is not installed. Every action that can
+/// open a panel is refused, and so are the other docking commands.
+#[test]
+fn a_command_does_not_open_a_panel_without_content() {
+    let mut h = Harness::new();
+    let before = h.layout();
+    let rect = Rect::from_min_size(pos2(200.0, 100.0), vec2(260.0, 300.0));
+    for (panel, error) in [
+        ("nope", "unknown panel `nope`"),
+        ("toolbar:99", "unknown panel `toolbar:99`"),
+        ("strip:99:pen", "unknown panel `strip:99:pen`"),
+        ("strip:tools:nope", "unknown panel `strip:tools:nope`"),
+        ("plugin:test.ui.missing", "no plug-in `test.ui.missing` (see plugin.list)"),
+    ] {
+        let id = || panel.to_owned();
+        for action in [
+            Action::open(id(), None),
+            Action::open(id(), Some("layers".to_owned())),
+            Action::open_at(id(), "layers".to_owned(), DockPlacement::tab(None)),
+            Action::float(id(), rect),
+        ] {
+            for command in ["window.panel.layout", "ui.dock"] {
+                assert_eq!(h.app.run(command, json!({"action": action})).unwrap_err(), error, "{command} {action:?}");
+                assert_eq!(h.layout(), before, "{command} {action:?} changed nothing");
+            }
+        }
+        for command in ["window.panel.activate", "window.panel.float", "window.panel.dock", "window.panel.move"] {
+            let refused = h.app.run(command, json!({"panel": panel, "anchor": "layers"})).unwrap_err();
+            let error = if panel == "nope" { "panel must name a registered panel" } else { error };
+            assert_eq!(refused, error, "{command} {panel}");
+            assert_eq!(h.layout(), before, "{command} {panel} changed nothing");
+        }
+    }
+}
+
 /// A new window that another panel joins before it is drawn keeps its height when that panel closes: a command can have
 /// given the shared window that height through either tab.
 #[test]

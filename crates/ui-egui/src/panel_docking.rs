@@ -958,6 +958,28 @@ fn ui_dock(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
     }
 }
 
+/// Refuses to open panel `panel` when it would show no content: the app does not know the id ([`registered`]), its
+/// toolbar or tool group is gone, or its panel plug-in is not installed. A panel the layout holds already is not opened,
+/// so it passes, and so does a library panel: [`crate::panels::library_panel::tidy`] closes one whose library is gone.
+fn check_opens(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
+    if layout_of(&app.ui).contains(&panel.to_owned()) {
+        return Ok(());
+    }
+    let rail_gone = || is_rail(panel) && !rail_owner(&app.ui, panel).is_some_and(|owner| crate::toolbar::has_rail(app, &owner));
+    if !registered(panel) || rail_gone() {
+        return Err(format!("unknown panel `{panel}`"));
+    }
+    crate::panels::plugin_panel::parse(panel).map_or(Ok(()), crate::panels::plugin_panel::check_panel_plugin)
+}
+
+/// The panel `action` puts in the layout when the layout does not hold it; every other action refuses such a panel.
+fn opened_by(action: &Action<String>) -> Option<&str> {
+    match action {
+        Action::Open { panel, .. } | Action::OpenAt { panel, .. } | Action::Float { panel, .. } => Some(panel),
+        _ => None,
+    }
+}
+
 /// `window.panel {panel}`: show a panel. One in an icon column opens (or puts away) its flyout;
 /// one in front of its floating window hides; one in a group comes to the front; one closed with a remembered place comes back there; a
 /// library panel or a panel the dock has no place for floats. A flyout or floating panel is put
@@ -1454,8 +1476,12 @@ fn shared_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<
     shared_command_with(app, id, params, Extra::default())
 }
 
-/// `window.panel.layout`: runs the layout `action` and shows the panel it opens or activates.
+/// `window.panel.layout`: runs the layout `action` and shows the panel it opens or activates. An action that opens a
+/// panel with no content to show is refused ([`check_opens`]).
 fn layout_command(app: &mut VectorcraftApp, action: Action<String>) -> Result<Value, String> {
+    if let Some(panel) = opened_by(&action) {
+        check_opens(app, panel)?;
+    }
     let reveal = match &action {
         Action::Activate { panel, .. } | Action::Open { panel, .. } => {
             check_panel_reveal(app, panel)?;
@@ -1496,6 +1522,7 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         check_panel_reveal(app, &panel)?;
     }
     if !matches!(id, "window.panel.close" | "window.panel.minimize") {
+        check_opens(app, &panel)?;
         show_alone(app, &panel);
     }
     let os_windows = float_host(app);

@@ -1636,8 +1636,9 @@ Parameters from VectorCraft's own docking, on `window.panel.float` and `window.p
 
 Give at most one of `onto`, `above`, `below`, `icon` and a column place, and none of them with `anchor`, `side`,
 `zone`, `before`, `x`, `y`, `width` or `height`. The commands return `{layout, closed, floating}`: the layout,
-the panels the command closed, and the floating panels. A hidden panel is shown first. Unknown panels, invalid
-geometry or destinations, and stale split paths return an error and leave the layout unchanged.
+the panels the command closed, and the floating panels. A hidden panel is shown first. Unknown panels, opening
+the panel of a toolbar or tool group that is gone or of a plug-in that is not installed, invalid geometry or
+destinations, and stale split paths return an error and leave the layout unchanged.
 
 `ui.docking` (a control method, read only) returns:
 
