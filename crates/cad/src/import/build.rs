@@ -2566,8 +2566,8 @@ mod tests {
         });
     }
 
-    /// Text that finds the memory short isn't drawn, nor is an instance whose name does, when the drawing has
-    /// all the objects of one chunk by then. Neither takes anything from the limits.
+    /// Text that finds the memory short isn't drawn, nor is an instance whose name does, when the drawing is
+    /// past the objects of one chunk by then. Neither takes anything from the limits.
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn an_object_whose_text_finds_the_memory_short_is_past_the_objects_of_one_chunk() {
@@ -2589,10 +2589,12 @@ mod tests {
             column: None,
         };
         let item = Item::new(&props(), Geom::Text(set));
+        // The memory is asked for only past the limits of one chunk, so the drawing has one object more. It was
+        // asked for with that object, and the next time is with the text.
         let full = || {
             let mut b = Build::new(&d, &o).in_chunks(Chunks::of(2, 1));
-            b.nodes = MAX_NODES;
-            b.memory_checks = MAX_NODES / (MAX_NODES / MEMORY_CHECKS);
+            b.nodes = MAX_NODES + 1;
+            b.memory_checks = b.nodes / (MAX_NODES / MEMORY_CHECKS);
             b
         };
         let made = |free: u64| {
@@ -2603,9 +2605,9 @@ mod tests {
                 [(drawn, texts), (placed, instances)].map(|(made, b)| (made, b.nodes, b.text_bytes / text.len(), b.warnings))
             })
         };
-        let refused = (false, MAX_NODES, 0, vec![TOO_MANY.to_string()]);
+        let refused = (false, MAX_NODES + 1, 0, vec![TOO_MANY.to_string()]);
         assert_eq!(made(0), [refused.clone(), refused]);
-        let kept = (true, MAX_NODES + 1, 1, Vec::<String>::new());
+        let kept = (true, MAX_NODES + 2, 1, Vec::<String>::new());
         assert_eq!(made(u64::MAX), [kept.clone(), kept]);
 
         // A clipped image is a group of two objects. One that isn't drawn doesn't widen its symbol's clips.
