@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_path, held, is_objects_on_path, place};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes};
 
-use super::edit::{editable_roots, not_editable, selected_roots};
+use super::edit::{check_editable, editable_roots, not_editable, selected_roots};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, checked_id, checked_ids_param, cmd, given, has_doc, has_selection,
     is_reading_saved_step,
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Objects on Path"],
             None,
-            "{ids?: Objects on Path groups or objects in them (default: the selection)} make the groups plain groups of the path and the objects where they are → {ids}",
+            "{ids?: Objects on Path groups or objects in them (default: the selection; a group that is hidden, locked or on a locked artboard is refused)} make the groups plain groups of the path and the objects where they are → {ids}",
             has_objects_on_path,
             expand
         ),
@@ -450,7 +450,11 @@ fn detach(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------- Expand ----------
 
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
-    let groups = target_groups(s, p, "object.objectsOnPath.expand")?;
+    const C: &str = "object.objectsOnPath.expand";
+    let groups = target_groups(s, p, C)?;
+    if p.get("ids").is_some_and(|ids| !ids.is_null()) {
+        check_editable(&s.doc()?.doc, &groups, C)?;
+    }
     s.edit("Expand Objects on Path", |d, sel| {
         for g in &groups {
             d.node_mut(*g).ok_or(EngineError::NoNode(*g))?.extras_mut().objects_on_path = None;

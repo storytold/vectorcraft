@@ -118,7 +118,7 @@ fn registration_param(p: &Value, cmd: &str) -> Result<Option<SymbolRegistration>
 }
 
 fn export_type_param(p: &Value, cmd: &str) -> Result<Option<SymbolExportType>> {
-    match crate::cmd::text_param(p, "exportType", cmd)? {
+    match crate::cmd::recorded_text(p, "exportType", cmd)? {
         None => Ok(None),
         Some(s) => SymbolExportType::from_id(s).map(Some).ok_or_else(|| bad(cmd, format!("exportType must be movieClip or graphic, not `{s}`"))),
     }
@@ -629,7 +629,7 @@ fn options_json(d: &Document, name: &str) -> Value {
 
 /// The symbol `name` names, else the current symbol. A variant's name stands for its base symbol.
 fn resolve_symbol(d: &Document, p: &Value, cmd: &str) -> Result<String> {
-    match crate::cmd::text_param(p, "name", cmd)? {
+    match crate::cmd::recorded_text(p, "name", cmd)? {
         Some(n) if d.symbols.iter().any(|s| s.name == n) => Ok(d.base_symbol(n).to_string()),
         Some(n) => Err(bad(cmd, format!("no symbol named `{n}`"))),
         None => current_symbol(d).ok_or_else(|| EngineError::Other("the document has no symbols".into())),
