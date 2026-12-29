@@ -9,7 +9,7 @@ use super::{
     str_param, switch_or, symbol_art_roots,
 };
 use crate::cmd::expand::{LEFT_AS_THEY_ARE, before_breaking, report_left_because};
-use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
+use crate::cmd::textwrap_results::{drop_unjoined_wraps, fit_made_wraps, note_dropped, warn_dropped, with_dropped};
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
 use vectorcraft_doc::{VariantBases, VariantLookup, live::max_generated};
 use vectorcraft_flatten::own_paint::{PAINTED_OVER, before_stored, before_targets_with_budget};
@@ -17,6 +17,7 @@ pub(crate) use vectorcraft_flatten::symbols::{
     InstanceClip, MAX_EXPAND_NODES, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, stored_natural_size,
 };
 use vectorcraft_flatten::symbols::{expand_in_place, expanded_bound, expanded_instance, take_instance_wrap};
+use vectorcraft_flatten::wraps::{runs_inside, stops_joining};
 
 // ---------- symbols ----------
 
@@ -718,16 +719,21 @@ fn break_links_within(d: &mut Document, ids: &[NodeId], left: &mut u64, cmd: &st
 /// by their art, as Break Link places it, each keeping the instance's id and place. The instances
 /// that art holds stay instances. A hidden or locked instance's art stays hidden or locked. When
 /// the instances together would make more than [`MAX_EXPAND_NODES`] objects, all of them stay
-/// instances, and so do those in `kept`. Returns whether any instance was expanded.
+/// instances, and so do those in `kept`. The text wraps of the art are fitted ([`fit_made_wraps`]).
+/// Returns whether any instance was expanded.
 pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &std::collections::HashSet<NodeId>) -> Result<bool> {
     let mut ids = expandable_instances(d, roots);
     ids.retain(|id| !kept.contains(id));
     if !instances_fit(d, &ids) {
         return Ok(false);
     }
+    let before = d.clone();
     let mut any = false;
-    for id in ids {
-        any |= if in_edited_dynamic_art(d, id) { break_link(d, id)?.is_some() } else { expand_in_place(d, id)? };
+    for id in &ids {
+        any |= if in_edited_dynamic_art(d, *id) { break_link(d, *id)?.is_some() } else { expand_in_place(d, *id)? };
+    }
+    if any {
+        fit_made_wraps(&before, d, ids)?;
     }
     Ok(any)
 }
@@ -794,10 +800,12 @@ pub(super) fn symbol_break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let iso = s.doc()?.isolation;
     let mut left = vec![];
     let break_all = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<Vec<NodeId>> {
+        let before = d.clone();
         let fresh = d.new_art.get();
         // The own fills and strokes of a group around an instance would paint its art.
         left = before_breaking(d, &mut ids)?;
         let made = d.keep_template_sources(&ids, |d| break_links(d, &ids, "symbol.breakLink"))?;
+        fit_made_wraps(&before, d, made.iter().map(|(_, art)| *art))?;
         // Art that is hidden or locked, or in a hidden or locked group or layer, is left out of the
         // selection, as is art on a locked artboard unless the instance it replaces was new art.
         let locks = d.locked_artboards();
@@ -1102,7 +1110,7 @@ impl Take<'_> {
 fn art_without_instances(d: &mut Document, art: &Node, take: &mut Take) -> Node {
     let mut art = art.clone();
     take.prepare_paint(d, &mut art);
-    without_instances(d, art, take).unwrap_or_else(|| Node::group(d.alloc_id(), vec![]))
+    without_instances(d, art, take, false).unwrap_or_else(|| Node::group(d.alloc_id(), vec![]))
 }
 
 /// The art `list` of a pattern with its instances of `names` expanded or taken out.
@@ -1110,13 +1118,21 @@ fn pattern_without_instances(d: &mut Document, mut list: Vec<Arc<Node>>, take: &
     for c in list.iter_mut().filter(|c| places_any(c, take.names)) {
         take.prepare_paint(d, Arc::make_mut(c));
     }
-    list_without_instances(d, list, take)
+    list_without_instances(d, list, take, None)
 }
 
 /// The objects `list` with their instances of `names` expanded or taken out ([`without_instances`]).
-fn list_without_instances(d: &mut Document, list: Vec<Arc<Node>>, take: &mut Take) -> Vec<Arc<Node>> {
+/// `clip` identifies the parent's clipping path among them.
+fn list_without_instances(d: &mut Document, list: Vec<Arc<Node>>, take: &mut Take, clip: Option<NodeId>) -> Vec<Arc<Node>> {
     list.into_iter()
-        .filter_map(|c| if places_any(&c, take.names) { without_instances(d, Arc::unwrap_or_clone(c), take).map(Arc::new) } else { Some(c) })
+        .filter_map(|c| {
+            if places_any(&c, take.names) {
+                let is_clip = clip == Some(c.id);
+                without_instances(d, Arc::unwrap_or_clone(c), take, is_clip).map(Arc::new)
+            } else {
+                Some(c)
+            }
+        })
         .collect()
 }
 
@@ -1148,8 +1164,10 @@ fn in_edited_dynamic_art(d: &Document, id: NodeId) -> bool {
 
 /// `n` with its instances of `names` expanded or taken out ([`take_from_stored_art`]); `None` when
 /// `n` itself goes. An instance whose art can't be placed stays. The art takes the instance's id, so
-/// what names the instance, such as an appearance change to it, follows to the art.
-fn without_instances(d: &mut Document, mut n: Node, take: &mut Take) -> Option<Node> {
+/// what names the instance, such as an appearance change to it, follows to the art. A group whose pieces are
+/// then too many to join for its text wrap options loses them ([`stops_joining`]), unless it is a
+/// clipping path that clips to where its members overlap.
+fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bool) -> Option<Node> {
     if let Some(art) = n.extras().mask.as_deref().filter(|m| places_any(&m.art, take.names)).map(|m| Arc::clone(&m.art)) {
         let art = Arc::new(art_without_instances(d, &art, take));
         if let Some(mask) = n.extras_mut().mask.as_mut() {
@@ -1171,9 +1189,16 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take) -> Option<N
         take.placed.push(art.id);
         return Some(art);
     }
+    let wrapped = n.extras().wrap.is_some_and(runs_inside).then(|| n.clone());
+    let clip = n.clipping_path().map(|c| c.id);
     if let Some(children) = n.children_mut() {
         let old = std::mem::take(children);
-        *children = list_without_instances(d, old, take);
+        *children = list_without_instances(d, old, take, clip);
+    }
+    let clips_overlap = is_clip && n.clips_by_overlap();
+    if !clips_overlap && wrapped.is_some_and(|from| stops_joining(&from, &n)) {
+        n.extras_mut().wrap = None;
+        note_dropped(true);
     }
     Some(n)
 }
@@ -1197,9 +1222,11 @@ fn layer_instances(d: &Document, names: &[String]) -> Vec<NodeId> {
 /// before any definition, whatever the order of `names`: expanding an instance of one symbol can bring
 /// out instances of another being deleted (nested in its art), which expand in turn while their
 /// definitions are still there. Each round expands one level of nesting, so the rounds are capped, and
-/// all of them together may make `left` objects. Returns whether the own paint of a group around an
-/// instance can't become paths, so that it paints the new art. An error leaves `d` part way.
-fn take_instances(d: &mut Document, names: &[String], expand: bool, mut left: u64, cmd: &str) -> Result<bool> {
+/// all of them together may make `left` objects. `made` gets the ids of the art made on the layers and
+/// of the groups that lose wrap options. A later round can replace some of that art. Returns whether
+/// the own paint of a group around an instance can't become paths, so that it paints the new art.
+/// An error leaves `d` part way.
+fn take_instances(d: &mut Document, names: &[String], expand: bool, mut left: u64, cmd: &str, made: &mut Vec<NodeId>) -> Result<bool> {
     let mut painted_over = false;
     for _ in 0..=MAX_DELETE_ROUNDS {
         let inst = layer_instances(d, names);
@@ -1214,7 +1241,12 @@ fn take_instances(d: &mut Document, names: &[String], expand: bool, mut left: u6
             let mut paint_left = limit;
             painted_over |= !before_targets_with_budget(d, &inst, &mut paint_left)?.is_empty();
             left -= (limit - paint_left) as u64;
-            break_links_within(d, &inst, &mut left, cmd)?;
+            let round = d.clone();
+            let art: Vec<NodeId> = break_links_within(d, &inst, &mut left, cmd)?.into_iter().map(|(_, art)| art).collect();
+            // A later round can put more pieces in a group that an earlier one made.
+            let unjoined = drop_unjoined_wraps(&round, d, &art);
+            made.extend(art);
+            made.extend(unjoined);
         } else {
             remove_each(d, &inst)?;
         }
@@ -1276,10 +1308,12 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let label = if several { "Delete Symbols" } else { "Delete Symbol" };
     let delete = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<bool> {
+        let before = d.clone();
         if editing {
             crate::cmd::symboledit::finish(d, sel);
         }
-        let clear = |d: &mut Document| take_instances(d, &names, expand, MAX_EXPAND_NODES as u64, C);
+        let mut made = vec![];
+        let mut clear = |d: &mut Document| take_instances(d, &names, expand, MAX_EXPAND_NODES as u64, C, &mut made);
         // Expanding an instance may not take a Template Repeater's last source, and deleting it may.
         let painted_over = if expand {
             let all = layer_instances(d, &names);
@@ -1288,6 +1322,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
             clear(d)?
         };
         remove_symbols(d, &names.iter().cloned().collect());
+        fit_made_wraps(&before, d, made)?;
         Ok(painted_over)
     };
     let (painted_over, wrap_dropped) = with_dropped(|| crate::cmd::symboledit::edit_out(s, editing, label, delete))?;
@@ -2079,8 +2114,8 @@ mod tests {
         each_stored_art(d, &names, &mut |n| n.walk(&mut |c| costs.extend(Some(expanded_bound(d, c)).filter(|c| *c > 0))));
         assert_eq!(costs.len(), 2, "one instance on the layer, one in the tile");
         let both: u64 = costs.iter().sum();
-        take_instances(&mut Document::clone(d), &names, true, both, "symbol.delete").unwrap();
-        let err = take_instances(&mut Document::clone(d), &names, true, both - 1, "symbol.delete").unwrap_err();
+        take_instances(&mut Document::clone(d), &names, true, both, "symbol.delete", &mut vec![]).unwrap();
+        let err = take_instances(&mut Document::clone(d), &names, true, both - 1, "symbol.delete", &mut vec![]).unwrap_err();
         assert!(err.to_string().contains("Too many pieces"), "{err}");
     }
 

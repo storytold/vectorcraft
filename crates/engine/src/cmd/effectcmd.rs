@@ -24,10 +24,9 @@ use super::appearance::{
     item_target_at, reference_of, with_reference,
 };
 use super::expand::has_seeded;
-use super::intertwine::fit_freed_wraps;
 use super::pathops::with_trim_param;
 use super::rasterfx;
-use super::textwrap_results::{WRAPS_DROPPED, edit_reporting_peer_losses, stops_joining, with_dropped};
+use super::textwrap_results::{WRAPS_DROPPED, edit_reporting_peer_losses, fit_made_wraps, take_joinable_wrap, with_dropped};
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or};
 
 /// The name of the `svg.filter` effect drawing `xml`: its `<filter>` id. An effect names the
@@ -2607,7 +2606,7 @@ pub(crate) fn expand_node(d: &mut Document, id: NodeId, brushes: &[vectorcraft_b
 /// Live Paint group, graph, dimension or Objects on Path group makes its art from stay as they are,
 /// and so do the members of a group or layer with fills, strokes or geometry effects of its own,
 /// clipping paths and type. An error when one of the objects can't be expanded in full. Returns
-/// whether an object lost its text wrap options to a limit ([`expanded_node`], [`fit_freed_wraps`]).
+/// whether an object lost its text wrap options to a limit ([`expanded_node`], [`fit_made_wraps`]).
 pub(super) fn expand_brush_strokes(d: &mut Document, names: &[String]) -> Result<bool> {
     let before = d.clone();
     let brushes = vectorcraft_brush::library(d);
@@ -2625,7 +2624,7 @@ pub(super) fn expand_brush_strokes(d: &mut Document, names: &[String]) -> Result
         "the images of raster effects would take too much memory"
     } else {
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Strokes", e))?;
-        let ((), fitted) = with_dropped(|| fit_freed_wraps(&before, d, expanded))?;
+        let ((), fitted) = with_dropped(|| fit_made_wraps(&before, d, expanded))?;
         return Ok(raster.wrap_dropped || fitted);
     };
     Err(EngineError::Other(format!("Expand Strokes: {reason}")))
@@ -3066,8 +3065,8 @@ fn holds_seeded(d: &Document, n: &Node) -> bool {
 /// stroke outline failure or an incomplete geometry effect. `raster` counts objects left for each of those reasons. `out` gets the
 /// objects whose appearance expands, by places in the walk of the expanded `n`, `n`'s first when
 /// its own does. The objects `skip` lists are not expanded. The art keeps `n`'s text wrap options
-/// ([`Node::take_text_wrap`]), or `raster` records that the outline limit drops them or that its pieces are too
-/// many to join for a negative offset or an inverted wrap ([`stops_joining`]).
+/// ([`take_joinable_wrap`]), or `raster` records that the outline limit drops them or that its pieces are too
+/// many to join for a negative offset or an inverted wrap.
 fn expanded_node(
     d: &mut Document,
     n: Node,
@@ -3083,11 +3082,7 @@ fn expanded_node(
         return None;
     };
     if let Some(from) = wrapped {
-        let mut dropped = m.take_text_wrap(&from);
-        if stops_joining(&from, &m) {
-            m.extras_mut().wrap = None;
-            dropped = true;
-        }
+        let dropped = take_joinable_wrap(&mut m, &from);
         // The parts of a group keep options of their own. Those of any other object hold copies of
         // its options, which go in either case.
         let of_parts = is_container(&from) && raster.wrap_dropped;
@@ -4219,7 +4214,7 @@ fn expand_appearance_of(
             return Err(EngineError::Other("Expand Appearance: the selection has a basic appearance".into()));
         }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Appearance", e))?;
-        let ((), fitted) = with_dropped(|| fit_freed_wraps(&before, d, out.iter().copied()))?;
+        let ((), fitted) = with_dropped(|| fit_made_wraps(&before, d, out.iter().copied()))?;
         raster.wrap_dropped |= fitted;
         Ok((out, skip.sampled_copies))
     });

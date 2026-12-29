@@ -645,8 +645,8 @@ pub(crate) fn joining_with_wraps_fitted(d: &mut Document, ids: &[NodeId], join: 
     Ok(joined)
 }
 
-/// [`fit_freed_wraps`] for the live objects of `before` in and under `roots` that the edit made plain
-/// groups of their art, each with the id it had.
+/// [`super::textwrap_results::fit_made_wraps`] for the live objects of `before` in and under `roots` that
+/// the edit made plain groups of their art, each with the id it had.
 pub(crate) fn fit_expanded_wraps(before: &Document, d: &mut Document, roots: &[NodeId]) -> Result<()> {
     use super::textwrap::stands_in_for_children;
 
@@ -658,7 +658,7 @@ pub(crate) fn fit_expanded_wraps(before: &Document, d: &mut Document, roots: &[N
             }
         });
     }
-    fit_freed_wraps(before, d, expanded)
+    super::textwrap_results::fit_made_wraps(before, d, expanded)
 }
 
 /// Put the member of each of `groups`, which have one or none, in the group's place without areas and

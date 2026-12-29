@@ -180,10 +180,31 @@ pub fn pieces_keep(wrap: TextWrap, pieces: &[Arc<Node>], source_units: usize) ->
 }
 
 /// Whether type runs into, or inside, the joined area of `source` as its options ask, and cannot do so
-/// with `art`, which has the same options and too many pieces to join.
+/// with `art`, which has the same options and too many pieces to join. A clipping path that clips to where
+/// its members overlap wraps type by that area, which is one piece.
 pub fn stops_joining(source: &Node, art: &Node) -> bool {
-    let joins = |n: &Node| wrap_outline_units(n) <= MAX_JOINED_UNITS || wrap_members(n).len() < 2;
-    art.extras().wrap.is_some_and(|w| w.invert || w.offset < 0.0) && !joins(art) && joins(source)
+    let joins = |n: &Node| {
+        let overlap = n.is_clipping_path() && n.clips_by_overlap();
+        overlap || wrap_outline_units(n) <= MAX_JOINED_UNITS || wrap_members(n).len() < 2
+    };
+    art.extras().wrap.is_some_and(runs_inside) && !joins(art) && joins(source)
+}
+
+/// Whether type runs into the objects that have these options, or inside them.
+pub fn runs_inside(wrap: TextWrap) -> bool {
+    wrap.invert || wrap.offset < 0.0
+}
+
+/// [`Node::take_text_wrap`] of `from` for `art`, which also goes without the options when its pieces are
+/// too many to join for them ([`stops_joining`]). Returns whether a limit drops the options.
+#[must_use = "a command warns when a limit drops the options"]
+pub fn take_joinable_wrap(art: &mut Node, from: &Node) -> bool {
+    let too_large = art.take_text_wrap(from);
+    let unjoined = from.extras().wrap.is_some() && stops_joining(from, art);
+    if unjoined {
+        art.extras_mut().wrap = None;
+    }
+    too_large || unjoined
 }
 
 pub fn holds_wrap(n: &Node) -> bool {

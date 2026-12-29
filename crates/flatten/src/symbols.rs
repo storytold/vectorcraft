@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
 use vectorcraft_engine_base::{EngineError, Result};
 
-use crate::wraps::note_dropped;
+use crate::wraps::{note_dropped, runs_inside, stops_joining};
 
 /// The natural size `d` records for symbol `name` (`None` when it records none).
 pub fn stored_natural_size(d: &Document, name: &str) -> Option<(f64, f64)> {
@@ -74,21 +74,50 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
 /// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
 /// ([`Node::take_text_wrap`]). When the art is a group whose objects share text wrap options, these
 /// objects take the instance's instead, unless they are too large together
-/// ([`Node::replace_shared_text_wrap`]). Art too large for the instance's options keeps those the
-/// symbol's art has, and the loss is noted ([`note_dropped`]) unless those are the same.
+/// ([`Node::replace_shared_text_wrap`]). Art too large for the instance's options, or art or an object in
+/// it with too many pieces to join for them ([`stops_joining`]), keeps those it has in the symbol, and the
+/// loss is noted ([`note_dropped`]). When those are the same, art that is too large keeps them without a
+/// note, and what has too many pieces has none.
 pub fn take_instance_wrap(art: &mut Node, inst: &Node) {
+    let found = art.found_text_wrap();
     if art.replace_shared_text_wrap(inst) {
+        if inst.extras().wrap.is_some_and(runs_inside) {
+            restore_unjoined(art, inst, found);
+        }
         return;
     }
     let own = art.extras().wrap;
-    let found = art.found_text_wrap();
     // Objects that share options keep them only when they are too large for the instance's.
     let members_too_large = own.is_none() && found.is_some();
-    let dropped = art.take_text_wrap(inst) || members_too_large;
-    if own.is_some() && art.extras().wrap.is_none() {
-        art.extras_mut().wrap = own;
+    let wrap = inst.extras().wrap;
+    let too_large = art.take_text_wrap(inst) || members_too_large;
+    let unjoined = wrap.is_some() && stops_joining(inst, art);
+    if unjoined || (own.is_some() && art.extras().wrap.is_none()) {
+        art.extras_mut().wrap = own.filter(|_| !unjoined || own != wrap);
     }
-    note_dropped(dropped && inst.extras().wrap.is_some() && found != inst.extras().wrap);
+    note_dropped(unjoined || (too_large && wrap.is_some() && found != wrap));
+}
+
+/// Give the shown objects in `art` that took the options of `inst` for the ones they shared, `found`, those
+/// back when their pieces are too many to join for the new ones ([`stops_joining`]), or none when `found`
+/// is the same. Notes the loss ([`note_dropped`]).
+fn restore_unjoined(art: &mut Node, inst: &Node, found: Option<TextWrap>) {
+    if art.extras().wrap.is_some() {
+        if stops_joining(inst, art) {
+            art.extras_mut().wrap = found.filter(|_| found != inst.extras().wrap);
+            note_dropped(true);
+        }
+        return;
+    }
+    let clip = art.clipping_path_index();
+    if !matches!(art.kind, NodeKind::Group { .. }) {
+        return;
+    }
+    for (i, c) in art.children_mut().into_iter().flatten().enumerate() {
+        if Some(i) != clip && c.visible && c.holds_text_wrap() {
+            restore_unjoined(Arc::make_mut(c), inst, found);
+        }
+    }
 }
 
 /// The placement estimate for instance `inst` in `d`: its

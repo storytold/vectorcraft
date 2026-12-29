@@ -14,6 +14,7 @@ pub(super) use vectorcraft_flatten::own_paint::{before_placed, is_placed};
 
 use super::super::brushsym::{expandable_instances, instances_fit, sampling_makes_art};
 use super::super::edit::selected_roots;
+use super::super::textwrap_results::fit_made_wraps;
 use super::super::{EngineError, Result, Session};
 use super::{Expandable, NOTHING_TO_EXPAND, append_warning};
 
@@ -112,7 +113,12 @@ impl Kept {
         };
         let painted = painted_roots(d, &roots, max_generated(), &replaced);
         if !painted.is_empty() {
-            s.edit("Expand", |d, _| put_painted(d, painted))?;
+            s.edit("Expand", |d, _| {
+                let before = d.clone();
+                let ids: Vec<NodeId> = painted.iter().map(|(id, _)| *id).collect();
+                put_painted(d, painted)?;
+                fit_made_wraps(&before, d, ids)
+            })?;
             // The art has strokes and fills to expand.
             let (placed, symbols) = (e.placed, e.symbols);
             *e = Expandable::of(&s.doc()?.doc, &roots);

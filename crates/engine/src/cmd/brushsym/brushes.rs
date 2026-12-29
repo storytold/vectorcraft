@@ -3,9 +3,8 @@ use super::{
     anchor, appearance_owner, bad, brush, check_numbers, find_command, given, given_objects, ids_json, json, name_param, names_param, ok,
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
-use crate::cmd::intertwine::fit_freed_wraps;
 use crate::cmd::newart::NewArt;
-use crate::cmd::textwrap_results::{note_dropped, pieces_keep, set_wrap_alone, warn_dropped, with_dropped};
+use crate::cmd::textwrap_results::{fit_made_wraps, note_dropped, pieces_keep, set_wrap_alone, warn_dropped, with_dropped};
 use crate::cmd::{is_reading_saved_step, stored_color_value, trimmed_param};
 use vectorcraft_doc::ClippingPathAt;
 use vectorcraft_doc::text::wrap_outline_units;
@@ -1425,7 +1424,7 @@ fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
         s.edit("Expand", |d, sel| {
             let before = d.clone();
             let out = replace_with_brush_art(d, &ids)?;
-            fit_freed_wraps(&before, d, out.iter().copied())?;
+            fit_made_wraps(&before, d, out.iter().copied())?;
             sel.set(out.iter().copied());
             Ok(out)
         })
