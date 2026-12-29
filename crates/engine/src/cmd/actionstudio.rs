@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio Lock",
             [],
             None,
-            "{id: an entry's or a group's id, lock: none|history|full} or {items: [entry or group id…] (at least one), lock} set the lock of the item or of all the listed items at once: none leaves it removable; history keeps it when the list is full, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing, manual deletion, moves, grouping and parameter edits. Unlocking applies the history limit, which can remove the item. An unknown id or lock is an error and changes nothing, and so is `id` together with `items` → {id, lock} or {items, lock}",
+            "{id: an entry's or a group's id, lock: none|history|full} or {items: [entry or group id…] (at least one), lock} set the lock of the item or of all the listed items at once: none leaves it removable; history keeps it when the list is full, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing, manual deletion, moves, grouping and parameter edits. A group's lock goes to all its entries; one of them unlocked on its own can be changed and deleted while the group stays locked. Unlocking applies the history limit, which can remove the item. An unknown id or lock is an error and changes nothing, and so is `id` together with `items` → {id, lock} or {items, lock}",
             has_doc,
             set_lock
         ),

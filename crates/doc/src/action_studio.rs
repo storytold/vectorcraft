@@ -621,9 +621,9 @@ impl ActionStudio {
                 self.drop_size(group.id);
                 GroupOutcome::Emptied { group }
             }
-            // A fully locked last child stays put: promoting it to the top level
+            // A fully locked group or last child stays put: promoting the child to the top level
             // would move a locked entry, so the group keeps it.
-            1 if !group.children[0].lock.survives_clear() => {
+            1 if !group.lock.survives_clear() && !group.children[0].lock.survives_clear() => {
                 self.drop_size(group.id);
                 let only = group.children.remove(0);
                 let last = only.id;
@@ -760,17 +760,10 @@ impl ActionStudio {
     }
 
     /// Replace an entry's recorded params (what playing it replays). Groups hold no
-    /// params, and a locked entry stays as it is, as does one in a locked group.
+    /// params, and a locked entry stays as it is.
     pub fn set_params(&mut self, id: u64, params: serde_json::Value) -> bool {
         self.revision = new_revision();
         if self.find_entry(id).is_none() {
-            return false;
-        }
-        let parent_locked = self.nodes.iter().any(|node| match node {
-            LiveNode::Group(g) if g.children.iter().any(|e| e.id == id) => g.lock.survives_clear(),
-            _ => false,
-        });
-        if parent_locked {
             return false;
         }
         match self.find_entry_mut(id) {
@@ -883,7 +876,7 @@ impl ActionStudio {
     }
 
     /// Delete an entry or a group. A locked item stays, and so does a group that
-    /// holds a locked entry.
+    /// holds a locked entry. An entry of a locked group goes once it is unlocked itself.
     pub fn delete(&mut self, id: u64) -> bool {
         self.revision = new_revision();
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
@@ -911,8 +904,7 @@ impl ActionStudio {
         let Some(parent) = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id))) else {
             return false;
         };
-        // A fully locked entry stays, and so does an entry in a fully locked group.
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) || self.nodes[parent].lock().survives_clear() {
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
             return false;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -949,7 +941,7 @@ impl ActionStudio {
     }
 
     /// Take a node or an entry out of the list, returning it. Locked items stay put,
-    /// and so does a group holding a locked entry or an entry in a locked group.
+    /// and so does a group holding a locked entry.
     fn take(&mut self, id: u64) -> Option<LiveNode> {
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
             let protected = match &self.nodes[index] {
@@ -962,7 +954,7 @@ impl ActionStudio {
             return Some(self.nodes.remove(index));
         }
         let parent = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id)))?;
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) || self.nodes[parent].lock().survives_clear() {
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
             return None;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -980,8 +972,8 @@ impl ActionStudio {
 
     /// Move an entry or a group to a new place: into the named group (or the top level with
     /// no group), at the given index among that level's children. A group with fewer than
-    /// two children left disbands. Locked items do not move, and nothing moves into a
-    /// locked group; a refused move leaves the list unchanged.
+    /// two children left disbands, unless it is locked. Locked items do not move, and nothing
+    /// moves into a locked group from outside; a refused move leaves the list unchanged.
     pub fn move_to(&mut self, id: u64, parent: Option<u64>, index: usize) -> bool {
         self.revision = new_revision();
         if parent == Some(id) {
@@ -992,7 +984,7 @@ impl ActionStudio {
             && let Some(group) = self.find_group(group_id)
             && let Some(child) = group.children.iter().position(|e| e.id == id)
         {
-            if group.lock.survives_clear() || self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
+            if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
                 return false;
             }
             let Some(at) = self.nodes.iter().position(|n| n.id() == group_id) else { return false };
@@ -1383,6 +1375,44 @@ mod tests {
         assert_eq!(commands(&live), ["a", "b", "d"], "the limit takes c, not the locked group's children");
         assert!(!live.delete(a), "a child of a locked group cannot be deleted");
         assert!(!live.move_to(a, None, 2), "a child of a locked group cannot be moved out");
+    }
+
+    /// #16541: in a locked group, the entry the user unlocks is free, and only that one.
+    #[test]
+    fn an_entry_unlocked_in_a_locked_group_can_be_deleted_moved_and_edited() {
+        type Change = fn(&mut ActionStudio, u64, u64) -> bool;
+        let changes: [(&str, Change); 4] = [
+            ("delete", |live, id, _| live.delete(id)),
+            ("move out", |live, id, _| live.move_to(id, None, 0)),
+            ("reorder", |live, id, group| live.move_to(id, Some(group), 1)),
+            ("edit", |live, id, _| live.set_params(id, serde_json::json!({ "x": 1 }))),
+        ];
+        for unlocked in [Lock::None, Lock::History] {
+            for (name, change) in changes {
+                let mut live = recorded(&["a", "b"]);
+                let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+                let group = live.group_onto(b, a).expect("grouped");
+                live.set_lock(group, Lock::Full);
+                live.set_lock(a, unlocked);
+                assert!(!change(&mut live, b, group), "{name}, {unlocked:?}: the other entry stays locked");
+                assert!(!live.delete(group), "{name}, {unlocked:?}: the group stays locked");
+                assert!(change(&mut live, a, group), "{name}, {unlocked:?}: the unlocked entry is free");
+                assert!(live.find_group(group).is_some_and(|g| g.children.iter().any(|e| e.id == b)), "{name}, {unlocked:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_group_keeps_its_last_unlocked_entry() {
+        let mut live = recorded(&["a", "b"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        let group = live.group_onto(b, a).expect("grouped");
+        live.set_lock(group, Lock::Full);
+        live.set_locks(&[a, b], Lock::None).expect("unlocked");
+        assert!(live.delete(a));
+        assert_eq!(live.find_group(group).map(|g| (g.lock, g.children.len())), Some((Lock::Full, 1)));
+        assert!(live.delete(b), "the last one can go too");
+        assert!(live.nodes.is_empty(), "with nothing left in it, the group goes");
     }
 
     #[test]

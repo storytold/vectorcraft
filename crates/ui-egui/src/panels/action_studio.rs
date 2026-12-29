@@ -1182,15 +1182,9 @@ fn ordered_selection(rows: &[Row], selection: &Selection<u64>) -> Vec<u64> {
     out
 }
 
-/// Whether entry `id` or its containing group has a full lock.
+/// Whether entry `id` has a full lock. In a locked group, an entry unlocked on its own has none.
 fn entry_is_full_locked(live: &ActionStudio, id: u64) -> bool {
-    live.nodes.iter().any(|node| match node {
-        LiveNode::Entry(e) if e.id == id => e.lock == Lock::Full,
-        LiveNode::Group(g) if g.children.iter().any(|e| e.id == id) => {
-            g.lock == Lock::Full || g.children.iter().any(|e| e.id == id && e.lock == Lock::Full)
-        }
-        _ => false,
-    })
+    live.find_entry(id).is_some_and(|e| e.lock == Lock::Full)
 }
 
 /// Play an entry or a group from the panel, which shows an error in the status bar.
