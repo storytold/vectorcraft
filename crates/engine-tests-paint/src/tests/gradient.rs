@@ -2480,6 +2480,27 @@ fn a_warp_moves_a_conic_by_its_center() {
     assert!(conic.start.distance(linear.start) > 0.1, "a linear gradient moves by its middle: {linear:?}");
 }
 
+#[test]
+fn a_placed_linear_gradient_follows_the_derivative_near_the_warps_horizon() {
+    let mut s = session();
+    let id = rect(&mut s, 198.0, 10.0, 1.75, 10.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear", "start": [199.25, 12], "end": [199.75, 12]}})).unwrap();
+    s.execute("object.distort", &json!({"from": [0, 0, 100, 100], "corners": [[0, 0], [200, 0], [200, 200], [0, 100]]})).unwrap();
+
+    // The warp is (x, y) / (1 - x / 200). The midpoint is 0.5 pt before the horizon.
+    let (x, y) = (199.5, 12.0);
+    let w = 1.0 - x / 200.0;
+    let center = Point::new(x / w, y / w);
+    let slope = craft_geom::Vec2::new(1.0, y / 200.0) / (w * w);
+    let start = center - slope * 0.25;
+    // The derivative keeps the isolines vertical, so the gradient vector stays horizontal.
+    let end = start + craft_geom::Vec2::new(slope.x * 0.5, 0.0);
+    let g = fill_geom(&s, id);
+    // The coordinates are near 80,000, so the solved warp gives them less exactly.
+    assert!(g.start.distance(start) < 1e-3, "{g:?}, not {start:?}");
+    assert!(g.end.distance(end) < 1e-3, "{g:?}, not {end:?}");
+}
+
 /// A negative aspect mirrors a conic's sweep where the gradient is given one, and a mirrored
 /// conic swatch lands mirrored on other art. Other kinds refuse a negative aspect, and a conic
 /// refuses a focal point.

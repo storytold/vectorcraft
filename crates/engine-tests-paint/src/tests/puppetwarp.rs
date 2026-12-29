@@ -301,6 +301,25 @@ fn far_instance(d: &mut vectorcraft_doc::Document) -> Node {
     Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Far".into(), xf })
 }
 
+#[test]
+fn pin_reply_counts_placed_pins_outside_the_mesh_after_a_symbol_edit() {
+    let mut s = far_art_session();
+    let id = add_node(&mut s, far_instance);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let placed = json!([[150, 130], [250, 130], [280, 130]]);
+    s.execute("object.puppetWarp", &json!({"id": id.0, "rest": true, "pins": placed, "moved": placed})).unwrap();
+    let params = json!({"id": id.0});
+    assert!(s.execute("object.puppetWarp.pins", &params).unwrap().get("leftOut").is_none());
+
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let narrow = craft_geom::shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 60.0));
+    d.symbols[0].art = std::sync::Arc::new(Node::path(d.alloc_id(), narrow, Appearance::default_art()));
+    let reply = s.execute("object.puppetWarp.pins", &params).unwrap();
+    assert_eq!(reply["leftOut"], json!(2));
+    assert_eq!(reply["pins"], json!([[150.0, 130.0]]));
+    assert_eq!(reply["auto"], json!(false));
+}
+
 /// Puts the object `make` builds on top of the first layer.
 fn add_node(s: &mut Session, make: impl FnOnce(&mut vectorcraft_doc::Document) -> Node) -> NodeId {
     let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);

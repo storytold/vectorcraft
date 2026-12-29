@@ -143,13 +143,14 @@ fn copies_to_measure(n: &Node, doc: &Document, room: &mut usize) -> Option<Vec<N
     Some(repeat.expand(Some(doc)))
 }
 
-/// How many objects and anchors `n` stores, with those of its members and opacity masks. A byte of type
-/// counts as an anchor.
+/// Count stored objects and anchors, including Intertwine areas, members, and opacity masks.
+/// A byte of text counts as an anchor.
 fn objects_and_anchors(n: &Node) -> usize {
     let text = if let NodeKind::Text(t) = &n.kind { vectorcraft_doc::live::type_size(t) } else { 0 };
+    let areas: usize = vectorcraft_doc::intertwine::tier_areas(n).map(|(_, path)| path.anchor_count()).sum();
     let mask = n.extras().mask.as_deref().map_or(0, |m| objects_and_anchors(&m.art));
     let members: usize = n.children().into_iter().flatten().map(|c| objects_and_anchors(c)).sum();
-    1 + n.own_anchors() + text + mask + members
+    1 + n.own_anchors() + text + areas + mask + members
 }
 
 /// The members whose drawn art is what `n` draws, for a group or layer without a clipping path, a
@@ -545,6 +546,41 @@ mod tests {
                 close(bounds_drawn(&n, &symbols, &is_past, &mut room), by_stored);
                 assert_eq!(room, left, "nothing is measured one by one");
             }
+        }
+    }
+
+    #[test]
+    fn a_repeat_with_large_type_or_intertwine_areas_uses_the_stored_instance_measure() {
+        let mut d = Document::new(400.0, 200.0);
+        let art = shapes::rectangle(Rect::new(-45.0, -10.0, 10.0, 10.0));
+        let art = Arc::new(Node::path(d.alloc_id(), art, Appearance::default_art()));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+        let instance = NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((100.0, 50.0)) };
+        let instance = Arc::new(Node::new(d.alloc_id(), instance));
+
+        let size = MEASURED_COPIES / 2;
+        let text = vectorcraft_doc::TextObject::point(Point::new(150.0, 50.0), &" ".repeat(size), Default::default());
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let points: Vec<_> = (0..size).map(|i| Point::new(140.0 + i as f64 / 1000.0, 45.0 + (i % 2) as f64)).collect();
+        let area = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let path = shapes::rectangle(Rect::new(140.0, 40.0, 160.0, 60.0));
+        let mut member = Node::path(d.alloc_id(), path, Appearance::default_art());
+        member.extras_mut().intertwine = Some(Box::new(area));
+        let intertwine = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(member)] });
+
+        for beside in [text, intertwine] {
+            let source = vec![instance.clone(), Arc::new(beside)];
+            let kind = vectorcraft_doc::RepeatKind::Mirror { angle: 90.0, center: Point::new(150.0, 50.0) };
+            let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { source, kind }));
+            let symbols = d.symbol_boxes();
+            // Only the mirrored instance's art reaches past x = 220.
+            let is_past = |n: &Node| {
+                matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.projected_corners(&symbols).is_some_and(|q| q.iter().any(|p| p.x > 220.0))
+            };
+            let mut room = MEASURED_COPIES;
+            let measured = bounds_drawn(&repeat, &symbols, &is_past, &mut room);
+            assert_eq!(measured, repeat.geometric_bounds_with(&symbols));
+            assert_eq!(room, MEASURED_COPIES);
         }
     }
 
