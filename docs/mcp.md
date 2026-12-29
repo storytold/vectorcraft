@@ -3568,7 +3568,7 @@ absolute paths) stay linked images (see Linked images); SVG files and `data:` SV
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
 A raster file in the SVG's folder or its subfolders that an `<feImage>` links to is embedded in the SVG filter effect as
 a data URL, and one of the `warnings` names the embedded files. A filter holds at most 64 KB, its images included, and
-the files in the filters of all objects take at most 64 MB. A filter whose files are elsewhere, can't be read, aren't
+the files in the filters of all objects take at most 64 MB for each chunk of the SVG (see the import limits below). A filter whose files are elsewhere, can't be read, aren't
 raster images, have more than 16,777,216 pixels or pass these limits is left out, with `warnings`.
 A `<use>` in the drawing or in a definition the drawing uses shows the element it links to in another SVG file
 (`icons.svg#leaf`). A link without a fragment (`icon.svg`) shows the whole file, in the `width` and `height` of the
@@ -3593,6 +3593,18 @@ does not count toward the limit below. An image with `visibility="hidden"` is no
 be read, and with the warning of a shown one when it or its pixels can't. Import checks a limited amount of pixels of these
 other images, the shown ones first. Past the limit it reads only the linked images it makes a smaller preview of, and the
 others give no warning.
+An import has limits of its own: 999,999 elements, 2,000,000 objects, 64 MB of copied styles, 50,000,000 selector tests, 256 SVG
+images, 256 MB of filters copied into the objects' effects, and 512 MB each for the text of its SVG images, for its data URLs and for what its SVGZ images unpack to. They hold for each chunk:
+64 MB of the SVG's text or 999,999 start and end tags in it, whichever gives the higher limit. An SVGZ file may unpack to 512 MB
+for each 4 MB of it. In the web app they hold for the whole file, with 500,000 elements and objects. The style
+sheets of an SVG may have 4,000,000 parts (selectors, declarations and values) in all, and as many declarations when each counts once
+for every selector of its rule: a rule with 2,001 selectors and 2,000 declarations is past that. Each `style` attribute may have
+4,000,000 parts too. These two limits hold for a whole SVG, and an SVG image is counted alone. Installed memory or a container's memory limit can lower the element limit.
+Beyond one chunk's limits, only elements, objects made by converting patterns, masks, clip paths, filters, and markers, copied styles,
+and text or bytes kept in memory require free memory. Selector tests, the count of imported objects, and image counts use the
+per-chunk limits alone. If the required memory is unavailable, the SVG is refused with
+`there isn't enough memory to read the file`, or an image or an object's filters are left out with a warning, or text shown through `<use>` elements comes in
+without the properties the `<use>` passes on, with a warning.
 A color import can't read
 (`color()`, `lab()`, `oklch()`) is passed over, as CSS does: the declaration or attribute before it applies
 (`fill:#f00;fill:color(display-p3 1 0 0)` is red), else the inherited or initial color, and then `warnings` names it.
