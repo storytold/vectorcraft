@@ -11,7 +11,8 @@
 //!   paragraph, and each note, text box, header and footer counts by itself.
 //! - The indents of the level replace the paragraph's, unless its `sprmPIlfo` is negative (§2.6.2,
 //!   <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/484822ee-a9d9-4af4-8423-29fda67a6a58>).
-//!   In a table they aren't applied, since a row is one paragraph.
+//!   In a table they aren't applied, since a row is one paragraph. A paragraph is in a table when its
+//!   properties say so or when the mark that ends its line ends a cell ([`Reader::line_in_cell`]).
 //!
 //! The markers are counted, written and placed as those of a `.docx` document are ([`Lists`]), and the same
 //! limits hold. These rules are VectorCraft's own: a level's picture bullet is placed as the character the
@@ -20,11 +21,15 @@
 //! can't be read has no marker, with a warning.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use vectorcraft_doc::text::LIST_LEVELS;
 
 use super::super::docx::{Format, Legal, Level, Lists, MAX_MARKER, Marker, RunProps, symbol_font};
-use super::{Align, Chars, CharsChange, Direct, Fib, Font, Para, Reader, Sheet, Toggle, bytes_at, each_prl, numbers, u16_at, u32_at};
+use super::{
+    Align, Char, Chars, CharsChange, Direct, Fib, Font, Formats, MAX_FIELDS, Para, Reader, Result, Sheet, Toggle, bytes_at, each_prl, numbers,
+    u16_at, u32_at,
+};
 
 /// The FibRgFcLcb97 pairs of the PlfLst and the PlfLfo.
 const PLF_LST: usize = 73;
@@ -87,6 +92,9 @@ pub(super) struct Items {
     marked: bool,
     /// The mark of the paragraph before was left out, so that its line goes on.
     joined: bool,
+    /// Where the last line that [`Reader::line_in_cell`] looked at ends in the text, and whether it ends a
+    /// table's cell.
+    line: (usize, bool),
     /// A paragraph was placed whose list or level can't be read.
     unread: bool,
     /// A picture bullet was placed as its character.
@@ -402,16 +410,81 @@ impl Reader<'_> {
         place.is_some()
     }
 
-    /// The paragraph being read, which is in a list, ends with the character `c` in formatting `mark`. Outside
-    /// a table it takes the indents of its list level.
-    pub(super) fn set_mark(&mut self, c: char, mark: Chars) {
+    /// The paragraph being read, which is in a list, ends with a mark in formatting `mark`. Outside a table it
+    /// takes the indents of its list level. `in_cell`: its line ends a table's cell, so it is in a table, also
+    /// when its properties don't say so.
+    pub(super) fn set_mark(&mut self, mark: Chars, in_cell: bool) {
         self.items.mark = mark;
-        // A paragraph that ends a cell is in a table, also when its properties don't say so. A mark that is
-        // left out ends no cell.
-        let ends_cell = (c == '\u{7}' || self.para.cell_end) && !mark.hidden && !mark.deleted;
-        self.para.in_table |= ends_cell;
+        self.para.in_table |= in_cell;
         if let Some(place) = self.items.numbered.filter(|_| !self.para.in_table) {
             self.items.indent(&mut self.para, place);
+        }
+    }
+
+    /// Does the line that the paragraph `paragraph` of `text` starts end with a cell's or a row's mark? `text`
+    /// ends with the story, and `para`, `base` and `mark` are the formatting of that paragraph, its text and its
+    /// mark. A mark that is hidden, deleted or in a field that is left out ends nothing: the line goes on in the
+    /// next paragraph. The line's paragraphs are looked at once, whichever of them asks. The pieces' properties
+    /// applied are taken from `prl_left`.
+    pub(super) fn line_in_cell(
+        &mut self,
+        text: &[Char],
+        mut paragraph: Range<usize>,
+        (mut para, mut base, mut mark): (Para, Chars, Chars),
+        formats: &mut Formats,
+        prl_left: &mut usize,
+        cmd: &str,
+    ) -> Result<bool> {
+        let (line_end, in_cell) = self.items.line;
+        if paragraph.start < line_end {
+            return Ok(in_cell);
+        }
+        // Nothing of the story is looked at again after an error.
+        self.items.line = (text.len(), false);
+        // The fields open, as `Reader::character` keeps them.
+        let (mut fields, mut overflow) = (self.fields.clone(), self.field_overflow);
+        loop {
+            let segment = text.get(paragraph.clone()).unwrap_or_default();
+            let mut read = None;
+            for ch in segment.iter().filter(|ch| matches!(ch.0, '\u{13}'..='\u{15}')) {
+                let key = formats.key(ch);
+                let deleted = match read {
+                    Some((of, deleted)) if of == key => deleted,
+                    _ => self.chars(key, &base, formats, prl_left, cmd)?.deleted,
+                };
+                read = Some((key, deleted));
+                if deleted {
+                    continue;
+                }
+                match ch.0 {
+                    '\u{13}' if fields.len() < MAX_FIELDS && overflow == 0 => fields.push(true),
+                    '\u{13}' => overflow += 1,
+                    '\u{14}' if overflow == 0 => {
+                        if let Some(instructions) = fields.last_mut() {
+                            *instructions = false;
+                        }
+                    }
+                    '\u{15}' if overflow > 0 => overflow -= 1,
+                    '\u{15}' => {
+                        fields.pop();
+                    }
+                    _ => {}
+                }
+            }
+            let Some(last) = segment.last() else { return Ok(false) };
+            let shown = !mark.hidden && !mark.deleted && overflow == 0 && !fields.contains(&true);
+            // Of the marks in a covered cell, only the last one is not left out with it.
+            let covered = self.cells.ends_after(paragraph.end - 1) == Some(false);
+            let ended = formats.ends(last) && shown && !covered;
+            if ended || paragraph.end >= text.len() {
+                let of_table = last.0 == '\u{7}' || (last.0 == '\r' && (para.cell_end || para.row_end));
+                self.items.line = (paragraph.end, ended && of_table);
+                return Ok(ended && of_table);
+            }
+            paragraph = paragraph.end..formats.paragraph_end(text, paragraph.end);
+            let Some(last) = text.get(paragraph.end - 1) else { return Ok(false) };
+            (para, base) = self.paragraph_with(last, formats, prl_left, cmd)?;
+            mark = self.chars(formats.key(last), &base, formats, prl_left, cmd)?;
         }
     }
 
