@@ -2826,6 +2826,16 @@ fn page_art_bounds_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> 
     })
 }
 
+/// Does the group `node` have an object, with paint or without, that isn't [`undrawn`] or one of `files`?
+/// `non_printing` as in [`Frame`] for a layer ([`non_printing_in`]).
+fn draws_besides(node: &Node, files: &BTreeSet<NodeId>, non_printing: bool) -> bool {
+    let non_printing = non_printing_in(node, non_printing);
+    node.children().into_iter().flatten().any(|child| {
+        let skipped = files.contains(&child.id) || child.is_clipping_path() || undrawn(child, non_printing);
+        !skipped && (child.children().is_none() || draws_besides(child, files, non_printing))
+    })
+}
+
 /// The other box of each placed file of a group ([`member_boxes`]) that has no page art in its own box and
 /// has some in the other outside the group's `bounds`. A box with an object in `live`, or with page art that
 /// can be a piece of one, is left out. `by_x`: the places of `art` in the order of their left edges.
@@ -2949,6 +2959,7 @@ fn replace_objects(
     let mut by_x: Vec<usize> = (0..art.len()).collect();
     by_x.sort_by(|a, b| art[*a].bounds.x0.total_cmp(&art[*b].bounds.x0));
     let members = member_boxes(doc, unread, elsewhere, frame.non_printing);
+    let placed: BTreeSet<NodeId> = elsewhere.iter().map(|(id, _)| *id).collect();
     let mut claimed = std::collections::BTreeMap::<usize, usize>::new();
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     let mut resources = PageResources::new(frame.page);
@@ -2967,7 +2978,10 @@ fn replace_objects(
         let mut moved = false;
         let mut first_rejection = None;
         let mut with_files = vec![bounds];
-        if let Some(boxes) = members.get(id) {
+        // Without page art in the group's own box, its other objects would be lost.
+        if let Some(boxes) = members.get(id)
+            && (page_art_bounds_in(bounds, &art, &by_x).next().is_some() || !draws_besides(&editing, &placed, frame.non_printing))
+        {
             let others = with_member_art(bounds, boxes, (art.as_slice(), by_x.as_slice()), &live, &mut checks_left);
             with_files.extend(others.into_iter().filter(|area| {
                 let taken = owners.iter().filter(|(owner, _)| *owner != *id).map(|(_, b)| *b);
