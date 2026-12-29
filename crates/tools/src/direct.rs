@@ -2276,7 +2276,7 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
     let lines = |subs: &[craft_geom::SubPath]| subs.iter().filter(|sp| sp.anchors.len() > usize::from(!sp.closed)).count();
     let index = paths[..before].iter().map(|(_, path)| lines(&path.subpaths)).sum::<usize>() + lines(&pd.subpaths[..si]);
     let count = paths.iter().map(|(_, path)| lines(&path.subpaths)).sum();
-    let closed = paths.iter().flat_map(|(_, path)| &path.subpaths).rfind(|sp| !sp.anchors.is_empty()).is_some_and(|sp| sp.closed);
+    let closed = vectorcraft_doc::stroke_geometry::ends_closed(paths.iter().map(|(_, path)| *path));
     // All of a closed subpath keeps the join where it closes.
     let round = sp.closed && len == segments;
     let own =
@@ -2328,8 +2328,12 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
             alone.end_arrow = None;
         }
         alone.end_arrow_subpath = None;
+        if !closed && s.brush.is_none() {
+            // Where the whole path ends open the stroke is centered along its closed subpaths too.
+            alone.align = StrokeAlign::Center;
+        }
         let mut on_own = along_part(&alone, s);
-        if !on_own && s.brush.is_none() && s.body(closed || sp.closed).1.is_some() {
+        if !on_own && s.brush.is_none() && s.body(closed).1.is_some() {
             // The body is drawn twice as wide and cut to one side by the fill of the whole path.
             (alone.start_arrow, alone.end_arrow) = (None, None);
             (alone.align, alone.width) = (StrokeAlign::Center, 2.0 * s.width);

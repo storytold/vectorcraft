@@ -423,6 +423,11 @@ pub(crate) fn lobe_outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f6
     })
 }
 
+/// Does the path a stroke follows along all of `paths`, one after another, end closed ([`is_closed`])?
+pub fn ends_closed<'a>(paths: impl DoubleEndedIterator<Item = &'a craft_geom::PathData>) -> bool {
+    paths.rev().flat_map(|path| path.subpaths.iter().rev()).find(|sp| !sp.anchors.is_empty()).is_some_and(|sp| sp.closed)
+}
+
 /// Does `bp` end with a `ClosePath`?
 pub fn is_closed(bp: &BezPath) -> bool {
     bp.elements().last().is_some_and(|e| matches!(e, PathEl::ClosePath))
