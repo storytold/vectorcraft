@@ -133,7 +133,8 @@ pub(in crate::ai_editing) struct ShapedSymbols {
     /// Those with another one, such as a Warp, which follows the art's box but not a turn, a mirror or
     /// a stretch of it, and those that show one of these or of [`Self::sized`] at any depth.
     pub(super) upright: HashSet<String>,
-    /// Those with one of either kind whose art can't be baked on its own ([`bakes_apart`]).
+    /// Those with one of either kind whose art can't be baked on its own ([`bakes_apart`]), and those that
+    /// show one of them at any depth.
     pub(super) kept: HashSet<String>,
 }
 
@@ -144,11 +145,14 @@ impl ShapedSymbols {
         let mut found = Self::default();
         let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
         for s in &doc.symbols {
-            let (mut shaped, mut sized) = (false, false);
             vectorcraft_doc::swatches::walk_with_masks(&s.art, &mut |n| {
                 if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
                     shown_by.entry(symbol).or_default().push(&s.name);
                 }
+            });
+            // The effects in opacity masks stay live in the definition, which leaves them to the instance.
+            let (mut shaped, mut sized) = (false, false);
+            s.art.walk(&mut |n| {
                 if !is_type(n) {
                     let (any, with_lengths) = shaping_effects(n);
                     (shaped, sized) = (shaped || any, sized || with_lengths);
@@ -171,6 +175,15 @@ impl ShapedSymbols {
                 }
             }
         }
+        // An instance of a symbol that shows one of those kept as they are scales it as well.
+        let mut todo: Vec<String> = found.kept.iter().cloned().collect();
+        while let Some(name) = todo.pop() {
+            for holder in shown_by.get(name.as_str()).into_iter().flatten() {
+                if found.kept.insert((*holder).to_string()) {
+                    todo.push((*holder).to_string());
+                }
+            }
+        }
         found
     }
 
@@ -180,7 +193,7 @@ impl ShapedSymbols {
     }
 
     /// The names of all of them that can be baked where they are placed.
-    pub(in crate::ai_editing) fn baked_where_placed(&self) -> impl Iterator<Item = &String> {
+    pub(in crate::ai_editing) fn bakeable(&self) -> impl Iterator<Item = &String> {
         self.sized.iter().chain(&self.upright)
     }
 }
@@ -204,12 +217,15 @@ fn shaping_effects(n: &Node) -> (bool, bool) {
     // Glyph outlines and the open or closed parts of a path are the same at any size and direction.
     let same = |e: &Effect| e.id == "path.outlineObject" || vectorcraft_doc::open_fills::is_part_effect(&e.id);
     let geometry = |e: &&Effect| vectorcraft_effects::is_geometry(&e.id) && !same(e);
-    let sized = own_size || solid || effects().filter(geometry).any(has_length);
+    // A Transform's bounds take in what a shadow or another raster effect before it paints.
+    let moves = |e: &Effect| e.id == "distort.transform";
+    let past_art = effects().any(moves) && effects().any(|e| vectorcraft_effects::is_raster(&e.id) || !e.params["_rasterEffects"].is_null());
+    let sized = own_size || solid || past_art || effects().filter(geometry).any(has_length);
     (sized || effects().any(|e| geometry(&e)), sized)
 }
 
 /// Has `e` a length other than 0 among the parameters it works with? Roughen has its points per inch,
-/// and Outline Stroke the stroke's weight.
+/// Outline Stroke the stroke's weight, and a Warp or Twist can measure the art with its strokes.
 fn has_length(e: &Effect) -> bool {
     if matches!(e.id.as_str(), "distort.roughen" | "path.outlineStroke") {
         return true;
@@ -217,7 +233,9 @@ fn has_length(e: &Effect) -> bool {
     let params = vectorcraft_effects::merged_params(&e.id, &e.params);
     let mut scaled = Effect { params: params.clone(), ..e.clone() };
     vectorcraft_effects::scale_effect(&mut scaled, 2.0);
-    scaled.params != params
+    let number = |params: &serde_json::Value, key: &str| params[key].as_f64();
+    params[vectorcraft_effects::STROKE_BOUNDS] == true
+        || scaled.params.as_object().is_some_and(|all| all.keys().any(|key| number(&scaled.params, key) != number(&params, key)))
 }
 
 /// Note in `kept`, by id, whether baking keeps the shape of each object of `n`, the art of its opacity
@@ -381,9 +399,12 @@ impl<'a> Writer<'a> {
 
     /// The art before baking of `symbol`, to bake where `xf` places it, when that changes what its effects
     /// give ([`ShapedSymbols::changed_by`]). On a large canvas it is placed at the document's own size
-    /// ([`Self::places_at_full_size`]), but in a pattern's tiles, which take the baked art with a warning.
+    /// ([`Self::places_at_full_size`]), but in a pattern's tiles and a symbol's definition, which take the
+    /// baked art with a warning.
     pub(super) fn live_shaped_art(&mut self, symbol: &str, xf: Affine) -> Option<&'a Arc<Node>> {
-        self.warn_kept_effects(symbol, xf);
+        // On a large canvas `xf` has the scale of the canvas in it, but for art placed at full size.
+        let reduced = self.writes_reduced_art() && !self.places_at_full_size(symbol);
+        self.warn_kept_effects(symbol, if reduced { Affine::scale(self.canvas_scale) * xf } else { xf });
         if !self.shaped_symbols.changed_by(symbol, xf) {
             return None;
         }

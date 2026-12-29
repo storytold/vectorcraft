@@ -134,7 +134,7 @@ pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
 pub(super) const SYMBOL_SLICE_EFFECTS: &str =
     "symbol artwork can look different in the editing data for other apps when 9-slice guides cut it after effects are applied";
-pub(super) const SYMBOL_SIZE_EFFECTS: &str = "effects that change the shape of symbol artwork can have another size or direction in the editing data for other apps, where the artwork has an opacity mask with effects, template layers or a color adjustment beside images, and in pattern tiles on a large canvas";
+pub(super) const SYMBOL_SIZE_EFFECTS: &str = "effects that change the shape of symbol artwork can have another size or direction in the editing data for other apps, where the artwork has an opacity mask with effects, template layers or a color adjustment beside images, and in pattern tiles and symbols on a large canvas";
 pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points, bytes of text and gradient stops in all, and the names of the objects in those copies past 4,000,000 bytes in all are left out of the editing data for other apps";
 /// The warnings of the limits a save has in all, which art is left out for.
 pub(super) const SAVE_LIMITS: [&str; 3] = [OBJECT_LIMIT, images::IMAGE_DATA, SYMBOL_LIMIT];
