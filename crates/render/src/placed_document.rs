@@ -2265,6 +2265,9 @@ impl Renderer {
             kept.plates.clone_from(&child_plates);
         } else if overprints {
             proof_doc = self.composite_placed_proof(&e, f.opts);
+        } else if crate::proof::overprints(f.opts) {
+            // The art of an opacity mask is not prepared, but reading its files can let other reads go.
+            self.frame_placed_composite_proofs.drop_unread();
         }
         let doc = proof_doc.as_deref().unwrap_or(&e.doc);
         let art = proof_doc.as_ref().map_or(&e.art, |d| &d.layers[0]);
@@ -2819,8 +2822,9 @@ mod tests {
         assert_eq!(renderer.frame_placed_composite_proofs.bytes, budget);
     }
 
+    /// Past the number of proofs that a frame keeps, one more is kept at a time.
     #[test]
-    fn overprint_proofs_past_the_frame_count_limit_use_last() {
+    fn overprint_proofs_past_the_most_of_a_frame_are_kept_one_at_a_time() {
         let file = large_file();
         let first = overprinting_read("overprint-first", file.clone());
         let second = overprinting_read("overprint-second", file);
@@ -2869,5 +2873,63 @@ mod tests {
         renderer.frame_placed_composite_proofs.drawn(&read);
         assert_eq!(proof.strong_count(), 0);
         assert_eq!(renderer.frame_placed_composite_proofs.bytes, 0);
+    }
+
+    /// A file drawn in the art of an opacity mask is not prepared, but reading it can let earlier reads go.
+    #[test]
+    fn drawing_a_placed_file_in_an_opacity_mask_drops_a_proof_without_its_read() {
+        use vectorcraft_color::{Color, Paint};
+
+        let mut doc = Document::new(40.0, 20.0);
+        let visible = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let placed = placed_file("overprint-mask");
+        let blob = ImageBlob::new("application/json", b"mask file".to_vec());
+        let white = vectorcraft_doc::Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let art = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(visible), white);
+        doc.keep_placed_read(&placed, blob.bytes.clone(), (Document::new(40.0, 20.0), art, visible));
+        doc.images.insert(placed.key.clone(), blob);
+        let shown = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed.clone())));
+
+        let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+        let symbols = doc.symbol_boxes().quick();
+        let frame = Frame {
+            mt: false,
+            exact_pans: true,
+            patch: None,
+            doc: &doc,
+            brush_plate: None,
+            unseparated: None,
+            bitmap_source: None,
+            mask_source: None,
+            symbols: &symbols,
+            view: Affine::IDENTITY,
+            visible,
+            px: 1.0,
+            coarser: 1.0,
+            opts: &opts,
+            hidden_inputs: Frame::hidden_inputs(&opts),
+            ink: Ink::Display,
+            output: Affine::IDENTITY,
+            plates: None,
+            neutral_editor_marks: false,
+            editor_reference: 255,
+            unseparated_art: None,
+            editor_marks: None,
+            blended_editor_marks: None,
+            blending_editor_marks: false,
+            editor_probe: None,
+        };
+        let mut renderer = Renderer::new();
+        renderer.begin_frame();
+        let read = overprinting_read("overprint-before-mask", large_file());
+        let proof = Arc::downgrade(&overprint_proof(&mut renderer, &read));
+        drop(read);
+        assert_eq!(proof.strong_count(), 1);
+
+        let _reads = doc.use_prepared_placed_reads();
+        let mut ctx = frame.offscreen_context(40, 20);
+        renderer.mask_art_depth = 1;
+        renderer.draw_placed(&mut ctx, &frame, &shown, &placed);
+        assert_eq!(proof.strong_count(), 0);
     }
 }
