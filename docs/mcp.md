@@ -22050,7 +22050,8 @@ draw at most 4,000,000 objects in all. A blend, repeat or Intertwine group past 
 way, and neither is one that draws more than 8,009 objects or has a clipping path with raster effects: the Transform
 effects move the art of its members, and only its own raster effects make an image. PDF export returns a warning with
 the number of objects past the limits. An object with a 3D effect, Vector Bevel or Vector Halftone keeps these effects:
-they are made of the art of its members and not of placed images. Crop Marks on an object that holds placed images stay
+they are made of the art of its members and not of placed images. An object that holds an instance of a symbol whose
+art becomes an image still loses a 3D effect or Vector Bevel in exports. Crop Marks on an object that holds placed images stay
 where the canvas draws them. A color adjustment on a group, layer, symbol instance, blend, repeat or
 Intertwine group recolors the art before these images are made, so the white background of Rasterize stays white. The
 images in a symbol instance past the limits are made of its moved and recolored art. In the art of a
