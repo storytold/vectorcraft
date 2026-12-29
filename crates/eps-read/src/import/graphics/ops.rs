@@ -460,6 +460,7 @@ impl Interp<'_> {
                 if xf.determinant().abs() < 1e-12 {
                     return ps_err("undefinedresult", "");
                 }
+                self.path_measured();
                 self.spend_elements(self.g.path.elements().len())?;
                 let b = xf.inverse().transform_rect_bbox(self.g.path.bounding_box());
                 for v in [b.x0, b.y0, b.x1, b.y1] {

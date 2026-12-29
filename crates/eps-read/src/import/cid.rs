@@ -146,13 +146,15 @@ pub(super) enum Known {
 }
 
 /// Which characters among some may differ from the file's, as VectorCraft doesn't have the
-/// predefined CMap they are in.
+/// predefined CMap they are in or can't draw their outlines.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Unsure {
     /// Some are read by a stand-in for the CMap ([`Known::Nearly`]).
     pub near: bool,
     /// Some are shown as missing glyphs ([`Known::Not`]).
     pub unmapped: bool,
+    /// Some have outlines that can't be drawn, added to a path ([`super::text::OTHER_OUTLINES`]).
+    pub undrawn: bool,
 }
 
 impl Unsure {
@@ -160,11 +162,14 @@ impl Unsure {
     pub fn include(&mut self, other: Self) {
         self.near |= other.near;
         self.unmapped |= other.unmapped;
+        self.undrawn |= other.undrawn;
     }
 
     /// The characters of `each` counted together.
     pub fn together(each: &[Self]) -> Self {
-        Self { near: each.iter().any(|u| u.near), unmapped: each.iter().any(|u| u.unmapped) }
+        let mut all = Self::default();
+        each.iter().for_each(|u| all.include(*u));
+        all
     }
 }
 

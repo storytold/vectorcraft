@@ -1501,8 +1501,8 @@ impl Interp<'_> {
 
     /// Glyph `gid` of font program `data`: its outline and advance width, in ems (y up), or `None`
     /// when it can't be read. Unsupported TrueType outlines are empty and warn when a nonzero
-    /// glyph needs its outline: for a path, or for a fill that puts art in the document
-    /// ([`Self::paints`]).
+    /// glyph needs its outline: for a fill that puts art in the document ([`Self::paints`]), or for
+    /// the current path once that is painted, measured or used ([`GState::path_unsure`]).
     /// What reading it goes through is counted against the operation budget:
     /// a TrueType glyph's components and points before it is drawn ([`super::type42::glyph_ops`]),
     /// since its outline doesn't show the components that draw nothing, and the bytes of a Type 1
@@ -1514,8 +1514,8 @@ impl Interp<'_> {
         {
             if font.drawn(gid) {
                 self.spend(super::type42::glyph_ops(&font.data, gid, self.ops_left()))?;
-            } else if draw == Draw::Path || (draw == Draw::Fill && self.paints()) {
-                self.out.warn(OTHER_OUTLINES);
+            } else {
+                self.note_drawn(Unsure { undrawn: true, ..Unsure::default() }, draw);
             }
         }
         let glyph = data.glyph(gid);
@@ -2122,7 +2122,7 @@ impl Interp<'_> {
             }
         };
         let mut glyphs = Vec::with_capacity(chars.len());
-        let mut all_unsure = Unsure { near: false, unmapped: chars.iter().any(|c| c.known == Known::Not) };
+        let mut all_unsure = Unsure { unmapped: chars.iter().any(|c| c.known == Known::Not), ..Unsure::default() };
         let notdef_name: Rc<str> = Rc::from(".notdef");
         for c in chars {
             // Set below, once the font its text is in is known.
@@ -2177,7 +2177,7 @@ impl Interp<'_> {
             self.resolve_cid_notdef(&mut g, c.notdef.and_then(|(number, _)| fonts.get(number)), &notdef_name)?;
             // Text from a notdef descendant still needs the stand-in warning.
             let own_unicode = c.unicode.is_some() && matches!(&g.text, Some((None, _)));
-            g.unsure = Unsure { near: c.known == Known::Nearly && !own_unicode, unmapped: c.known == Known::Not };
+            g.unsure = Unsure { near: c.known == Known::Nearly && !own_unicode, unmapped: c.known == Known::Not, undrawn: false };
             all_unsure.include(g.unsure);
             glyphs.push(g);
         }
@@ -2240,7 +2240,7 @@ impl Interp<'_> {
             named.codes.push(code, chars.by_ref().take(n).filter(|c| !c.is_control()));
             // Control codes are the same characters in the stand-in.
             let control = u8::try_from(code).is_ok_and(|b| b.is_ascii_control());
-            named.unsure.push(Unsure { near: near && !control, unmapped: false });
+            named.unsure.push(Unsure { near: near && !control, ..Unsure::default() });
         }
         self.note_read(Unsure::together(&named.unsure));
         if !read {

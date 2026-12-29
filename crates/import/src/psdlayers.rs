@@ -4006,9 +4006,11 @@ fn mask_at(mask: Option<&Gray>, x: i64, y: i64) -> u8 {
 }
 
 /// `after` faded back toward `before` (transparent where it has no pixels) by `opacity` times the
-/// value of `mask` ([`mask_at`]) at each pixel, in premultiplied color.
+/// value of `mask` ([`mask_at`]) at each pixel, in premultiplied color. The inks of each count where
+/// it shows.
 fn fade(after: &mut Canvas, before: Option<&Canvas>, opacity: f32, mask: Option<&Gray>) {
     let width = after.width.max(1);
+    let (drawn, mut inks) = (after.inks, None);
     for (k, p) in after.px.iter_mut().enumerate() {
         let (x, y) = (after.left + (k % width) as i64, after.top + (k / width) as i64);
         let t = opacity * f32::from(mask_at(mask, x, y)) / 255.0;
@@ -4018,9 +4020,14 @@ fn fade(after: &mut Canvas, before: Option<&Canvas>, opacity: f32, mask: Option<
             *p = [0.0; 4];
             continue;
         }
+        let shown = t * p[3] > 0.0 && drawn.is_some_and(|place| within(place, x, y));
+        if shown || ((1.0 - t) * b[3] > 0.0 && before.is_some_and(|c| c.inked(x, y))) {
+            reach(&mut inks, x, y);
+        }
         let mix = |i: usize| ((1.0 - t) * b[3] * b[i] + t * p[3] * p[i]) / alpha;
         *p = [mix(0), mix(1), mix(2), alpha];
     }
+    after.inks = inks;
 }
 
 /// `c` changed by adjustment `a` (of record `record`): at each pixel, the adjusted color is
@@ -4114,6 +4121,8 @@ fn knock_onto(
         let mix = |i: usize| ((1.0 - t) * below * p[i] + t * fill * s[i]) / alpha;
         *p = [mix(0), mix(1), mix(2), alpha];
     }
+    // Inks that were cleared don't show.
+    out.inks = out.painted_inks();
     Ok(true)
 }
 

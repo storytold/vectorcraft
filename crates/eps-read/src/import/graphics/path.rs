@@ -2,8 +2,8 @@ use super::paint::{Ends, Part, ends_key, shading_area};
 use super::state::{GState, ccw_turn, turn};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineJoin, MAX_GSAVE, MAX_NEST,
-    MAX_PATH, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Unsure, Vec2, deep_clips,
-    ps_err,
+    MAX_PATH, Node, NodeId, OTHER_OUTLINES, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Unsure,
+    Vec2, deep_clips, ps_err,
 };
 use vectorcraft_doc::miter_limit_in_range;
 use vectorcraft_doc::stroke_geometry::stretched::{FileLine, MEAN_WEIGHTS};
@@ -658,13 +658,23 @@ impl Interp<'_> {
         self.out.warn_unsure(self.g.path_unsure);
     }
 
+    /// The program can place art by the bounds of the path it receives, which leave out the outlines
+    /// that can't be drawn.
+    pub(super) fn path_measured(&mut self) {
+        self.out.warn_unsure(Unsure { undrawn: self.g.path_unsure.undrawn, ..Unsure::default() });
+    }
+
     pub(super) fn clip_with(&mut self, path: BezPath, rule: FillRule) {
         self.clip_with_outlines(path, rule, Unsure::default());
     }
 
     /// [`Self::clip_with`] of a path with the outlines of characters, which may differ from the file's
-    /// as `unsure` says.
+    /// as `unsure` says. Outlines that can't be drawn warn here: a clip without them can leave out art,
+    /// which doesn't warn then.
     pub(super) fn clip_with_outlines(&mut self, path: BezPath, rule: FillRule, unsure: Unsure) {
+        if unsure.undrawn && !self.g.null {
+            self.out.warn(OTHER_OUTLINES);
+        }
         if self.out.repeats_clip(&path, rule, self.saved.len(), &self.g.clips, unsure) {
             return;
         }
