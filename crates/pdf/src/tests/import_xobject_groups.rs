@@ -169,18 +169,35 @@ fn an_open_sequence_ends_with_its_form() {
     assert_eq!(rows, ["0 Notes withheld", "1 blue", "0 Page 1", "1 red"]);
 }
 
-/// The form leaves two sequences of a group that is off open. One ends with the form, and the other
-/// hides what follows up to its `EMC`.
+/// An `EMC` in a form does not end a sequence of the page.
 #[test]
-fn a_sequence_left_open_by_a_form_hides_art_up_to_its_end() {
+fn an_emc_of_a_form_ends_no_sequence_of_the_page() {
+    let xobjects = [form("", &format!("EMC {BLUE}"))];
+    let rows = opened(&file(&NOTES_AND_CHILD, &xobjects, &format!("/OC /G0 BDC {DRAWN} {RED} EMC {GREEN}"), ""));
+    assert_eq!(rows, ["0 Notes withheld", "1 blue", "1 red", "0 Page 1", "1 green"]);
+}
+
+/// A path that waits to become a clip cuts nothing beyond the form or the page part that began it.
+#[test]
+fn a_clip_left_unfinished_stays_in_its_content_stream() {
+    // With the red square as a clip, the last form would have no room and its mark would be passed over.
+    let after = format!("{RED} 70 70 20 20 re W n {DRAWN}");
+    for (form_end, page_start) in [("0 0 1 1 re W", ""), ("", "0 0 1 1 re W")] {
+        let xobjects = [form("/OC {0}", &format!("{BLUE} {form_end}"))];
+        let rows = opened(&file(&NOTES_AND_CHILD, &xobjects, &format!("{page_start} {DRAWN} {after}"), ""));
+        assert_eq!(rows.iter().filter(|row| row.as_str() == "1 red").count(), 1, "{rows:?}");
+        assert_eq!(rows.iter().filter(|row| row.ends_with("blue")).count(), 2, "{rows:?}");
+    }
+}
+
+/// The form leaves two sequences of a group that is off open. Both end with the form, and the `EMC` after it ends none.
+#[test]
+fn sequences_left_open_by_a_form_hide_no_art_after_it() {
     let groups = [("Draft", ""), ("Notes", NO_PRINT)];
     let xobjects = [form("/OC {1}", &format!("/OC /G0 BDC /OC /G0 BDC {BLUE}"))];
-    let bytes = file(&groups, &xobjects, &format!("{DRAWN} {RED} EMC {GREEN}"), "/OFF [{0}]");
-    let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), "{:?}", r.warnings);
-    let rows = rows(&r.document);
-    assert!(rows.windows(2).any(|pair| *pair == ["0 Page 1", "1 green"]), "{rows:?}");
-    assert!(!rows.iter().any(|row| row.ends_with("red") || row.ends_with("blue")), "{rows:?}");
+    let rows = opened(&file(&groups, &xobjects, &format!("{DRAWN} {RED} EMC {GREEN}"), "/OFF [{0}]"));
+    assert!(rows.windows(3).any(|art| *art == ["0 Page 1", "1 red", "1 green"]), "{rows:?}");
+    assert!(rows.windows(2).any(|art| *art == ["0 Draft hidden", "1 blue"]), "{rows:?}");
 }
 
 /// An image without a width draws nothing. The art of the tags after it keeps its layers.

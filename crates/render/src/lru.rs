@@ -23,6 +23,21 @@ use vectorcraft_doc::Node;
 
 use crate::PtrHasher;
 
+/// The bytes that a cache of the art that effects, brushes, symbols and live objects make may hold for
+/// each object of the limit on generated objects ([`vectorcraft_doc::live::max_generated`]). The app's
+/// limit allows more than the budget of each such cache.
+const OBJECT_BYTES: usize = 256;
+
+/// `budget`, or less when the limit on generated objects is lowered.
+pub(crate) fn made_budget(budget: usize) -> usize {
+    budget_within(budget, vectorcraft_doc::live::max_generated())
+}
+
+/// `budget`, or less when `objects` objects take less.
+fn budget_within(budget: usize, objects: usize) -> usize {
+    budget.min(objects.saturating_mul(OBJECT_BYTES))
+}
+
 /// Glyph outlines per text object (`Renderer::text_geom_of`).
 pub(crate) const TEXT_BUDGET: usize = 128 << 20;
 /// Expanded character strokes per run of the glyph outlines kept in `texts`
@@ -318,6 +333,17 @@ mod tests {
     use super::*;
 
     type Cache = FrameCache<usize, &'static str>;
+
+    /// The app's limit on generated objects leaves the budgets of the caches as they are, and a lower
+    /// one lowers them.
+    #[test]
+    fn a_lowered_limit_on_generated_objects_lowers_the_budgets() {
+        let most = vectorcraft_doc::live::MAX_GENERATED;
+        let budgets = [BRUSH_BUDGET, EFFECT_STROKE_BUDGET, FX_ART_BUDGET, FX_GEOM_BUDGET, LIVE_BUDGET, MEASURED_BUDGET, PLACED_ART_BUDGET];
+        assert_eq!(budgets.map(|b| budget_within(b, most)), budgets);
+        assert_eq!(budget_within(FX_GEOM_BUDGET, 1000), 256_000);
+        assert_eq!(budget_within(100, 1000), 100);
+    }
 
     #[test]
     fn over_budget_drops_the_least_recently_used_entries_of_past_frames() {
