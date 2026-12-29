@@ -1006,6 +1006,273 @@ fn mixed_gradient_stops_are_in_the_space_the_objects_were_copied_in() {
     }
 }
 
+/// Stops of different models are written in the space the canvas mixes them in, whichever comes first:
+/// a gray first stop takes no color from the others.
+#[test]
+fn stops_of_different_models_are_in_the_space_of_the_document() {
+    use vectorcraft_doc::ColorMode;
+
+    let red = Color::rgb(0.9, 0.2, 0.1);
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    for first in [Color::gray(0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0)] {
+        let blend = gradient(GradientKind::Linear, geom, vec![GradientStop::new(0.0, first), GradientStop::new(1.0, red)]);
+        let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(blend)]);
+        for (mode, space, want) in
+            [(ColorMode::Rgb, ColourSpace::Rgb, vec![0.9, 0.2, 0.1]), (ColorMode::Cmyk, ColourSpace::Cmyk, red.inks().to_vec())]
+        {
+            let mut clip = Clipboard { nodes: vec![n.clone()], ..Clipboard::default() };
+            clip.source_settings.color_mode = mode;
+            let out = to_objects(&clip);
+            let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
+            let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+            let [start, end] = g.stops.as_slice() else { panic!("{:?}", g.stops) };
+            assert_eq!((start.colour.space, end.colour.space), (space, space), "{first:?} in {mode:?}");
+            assert_eq!(end.colour.components.len(), want.len());
+            for (got, want) in end.colour.components.iter().zip(&want) {
+                assert!((got - f64::from(*want)).abs() < 1e-3, "{first:?} in {mode:?}: {:?}, not {want}", end.colour.components);
+            }
+        }
+    }
+}
+
+/// The moved midpoint between stops of different models is copied in a CMYK document with the inks of
+/// the display color the canvas has there, not with half the inks of each stop.
+#[test]
+fn a_moved_midpoint_between_different_models_keeps_its_color_in_a_cmyk_document() {
+    let (cyan, red) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(0.9, 0.2, 0.1));
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let start = GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, cyan) };
+    let blend = gradient(GradientKind::Linear, geom, vec![start, GradientStop::new(1.0, red)]);
+    let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(blend)]);
+    let mut clip = Clipboard { nodes: vec![n], ..Clipboard::default() };
+    clip.source_settings.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let out = to_objects(&clip);
+    let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
+    let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+    let middle = g.stops.iter().find(|s| (s.offset - 0.25).abs() < 1e-6).expect("a stop at the midpoint");
+    let want = cyan.lerp(&red, 0.5).inks();
+    assert_eq!(middle.colour.components.len(), want.len());
+    for (got, want) in middle.colour.components.iter().zip(want) {
+        assert!((got - f64::from(want)).abs() < 1e-3, "{:?}, not {want}", middle.colour.components);
+    }
+}
+
+/// A group with a mixed-model gradient uses a picture when its vector fallback has no room for
+/// the stop at the moved midpoint.
+#[test]
+fn a_mixed_model_gradient_without_room_in_a_vector_fallback_uses_a_picture() {
+    use super::write::Writer;
+
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let start = GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)) };
+    let end = GradientStop::new(1.0, Color::rgb(0.9, 0.2, 0.1));
+    let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::WHITE))]);
+    let mut group = Node::group(NodeId(2), vec![Arc::new(square)]);
+    group.appearance.items.push(fill(gradient(GradientKind::Linear, geom, vec![start, end])));
+    let mut clip = Clipboard { nodes: vec![group], ..Clipboard::default() };
+    clip.source_settings.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let payload = to_objects(&clip);
+    assert_eq!(payload.nodes[0].requires, ["vectorcraft_container_paint"]);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))));
+
+    let mut writer = Writer::new(&clip, usize::MAX);
+    writer.stop_room = 0;
+    let payload = writer.payload().expect("the group is copied");
+    assert_eq!(payload.nodes[0].requires, ["vectorcraft_container_paint"]);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Image { .. })));
+}
+
+/// Copies preserve the document's Spot Colors setting and write the gradient stops it shows
+/// between two partially tinted Lab spot inks.
+#[test]
+fn a_copy_keeps_how_its_document_shows_lab_spot_colors() {
+    let inks = [("Warm Ink", Color::lab(70.0, 40.0, 70.0), 0.6), ("Cool Ink", Color::lab(55.0, -20.0, -45.0), 0.4)];
+    for spot_use_lab in [true, false] {
+        let mut d = vectorcraft_doc::Document::new(100.0, 100.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d.spot_use_lab = spot_use_lab;
+        d.swatches.extend(inks.map(|(name, lab, _)| Swatch { name: name.into(), paint: Paint::solid(lab), global: true, spot: true }));
+        let stops = inks
+            .into_iter()
+            .zip([0.0, 1.0])
+            .map(|((name, lab, tint), at)| GradientStop {
+                swatch: Some(name.into()),
+                tint,
+                ..GradientStop::new(at, d.linked_color(lab, true).tinted(tint))
+            })
+            .collect();
+        let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+        let blend = gradient(GradientKind::Linear, geom, stops);
+        let Paint::Gradient(source) = &blend else { panic!("a gradient") };
+        let shown = vectorcraft_doc::inks::shown_gradient(&d, &source.gradient).expect("the inks mix");
+        let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(blend)]);
+        let clip = Clipboard::gather(&d, vec![square]);
+        assert_eq!(clip.shown_document().spot_use_lab, spot_use_lab);
+
+        let payload = to_objects(&clip);
+        let CoKind::Path(p) = &payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+        let [CoPaint::Gradient(copied)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+        assert_eq!(copied.stops.len(), shown.stops.len(), "spot_use_lab={spot_use_lab}");
+        for (got, want) in copied.stops.iter().zip(&shown.stops) {
+            let inks = want.color.inks();
+            assert_eq!((got.colour.space, got.colour.components.len()), (ColourSpace::Cmyk, inks.len()));
+            for (got, want) in got.colour.components.iter().zip(inks) {
+                assert!((got - f64::from(want)).abs() < 1e-3, "spot_use_lab={spot_use_lab}: {got} vs {want}");
+            }
+        }
+    }
+}
+
+/// The colors of spot swatches "Gold" and "Sky", and a square with a gradient from one to the other.
+fn gold_to_sky() -> (Vec<Swatch>, Node) {
+    let inks = [("Gold", Color::rgb(1.0, 0.2, 0.0)), ("Sky", Color::rgb(0.2, 0.6, 1.0))];
+    let stops = inks.iter().zip([0.0, 1.0]).map(|((name, c), at)| GradientStop { swatch: Some((*name).into()), ..GradientStop::new(at, *c) });
+    let geom = GradientGeom { start: Point::new(20.0, 20.0), end: Point::new(60.0, 20.0), aspect: 1.0, focal: None };
+    let blend = gradient(GradientKind::Linear, geom, stops.collect());
+    let square = path(1, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), vec![fill(blend)]);
+    let swatches = inks.map(|(name, c)| Swatch { name: name.into(), paint: Paint::solid(c), global: true, spot: true });
+    (swatches.into(), square)
+}
+
+/// Half of each ink of [`gold_to_sky`] printed over the other in display RGB: what half of one lets
+/// through times what half of the other does.
+const GOLD_OVER_SKY: [f32; 3] = [0.6, 0.6 * 0.8, 0.5];
+
+/// A gradient between two spot inks is copied with the stops that show the inks printed over each
+/// other, in the way the color mode of its document mixes them. It needs no fallback.
+#[test]
+fn a_gradient_between_two_spot_inks_is_copied_as_the_canvas_shows_it() {
+    use vectorcraft_doc::ColorMode;
+
+    let (swatches, square) = gold_to_sky();
+    let Paint::Gradient(own) = square.appearance.items[0].paint().clone() else { panic!("a gradient") };
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        let mut clip = Clipboard { nodes: vec![square.clone()], swatches: swatches.clone(), ..Clipboard::default() };
+        clip.source_settings.color_mode = mode;
+        let payload = to_objects(&clip);
+        assert!(payload.nodes[0].requires.is_empty() && payload.nodes[0].fallback.is_none(), "{mode:?}: {:?}", payload.nodes[0].requires);
+
+        let back = round_trip(&clip).0;
+        let Paint::Gradient(g) = back.nodes[0].appearance.items[0].paint() else { panic!("a gradient") };
+        let shown = vectorcraft_doc::inks::shown_gradient(&clip.shown_document(), &own.gradient).expect("the inks mix");
+        assert_eq!(g.gradient.stops.len(), shown.stops.len(), "{mode:?}");
+        let middle = g.gradient.sample_keep_model(0.5).0;
+        let want = shown.sample_keep_model(0.5).0;
+        assert_eq!(middle.model(), want.model(), "{mode:?}");
+        let apart = |a: [f32; 3], b: [f32; 3]| a.into_iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(apart(middle.to_rgb(), want.to_rgb()) < 0.005, "{mode:?}: {middle:?}, not {want:?}");
+        if mode == ColorMode::Rgb {
+            assert!(apart(middle.to_rgb(), GOLD_OVER_SKY) < 0.005, "{middle:?}");
+        }
+    }
+}
+
+/// Gradients share the stop budget. A square whose gradient exceeds it and a placed document whose
+/// expanded art exceeds it each get a picture fallback.
+#[test]
+fn a_copy_without_room_for_all_gradient_stops_gives_the_second_square_a_picture() {
+    use super::write::Writer;
+
+    let (swatches, square) = gold_to_sky();
+    let mut second = square.clone();
+    second.id = NodeId(2);
+    let clip = Clipboard { nodes: vec![square, second], swatches, ..Clipboard::default() };
+    let payload = to_objects(&clip);
+    let CoKind::Path(p) = &payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+    let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+    let added = g.stops.len() - 2;
+    assert!(added > 0, "{:?}", g.stops);
+    for room in [2 * added, 2 * added - 1] {
+        let mut writer = Writer::new(&clip, usize::MAX);
+        writer.stop_room = room;
+        let payload = writer.payload().expect("both squares are copied");
+        let [first, second] = payload.nodes.as_slice() else { panic!("{:?}", payload.nodes) };
+        let has_gradient = |node: &CoNode| matches!(&node.kind, CoKind::Path(p) if matches!(p.fills.as_slice(), [CoPaint::Gradient(_)]));
+        assert!(has_gradient(first));
+        assert!(first.requires.is_empty() && first.fallback.is_none());
+        if room == 2 * added {
+            assert!(has_gradient(second));
+            assert!(second.requires.is_empty() && second.fallback.is_none());
+        } else {
+            assert_eq!(second.requires, ["vectorcraft_gradient_method"]);
+            assert!(matches!(second.fallback, Some(Fallback::Image { .. })));
+        }
+    }
+
+    let (_dir, placed) = copy_placed_document("clipboard-placed-spot-gradient-room", &clip.to_document());
+    let mut writer = Writer::new(&placed, usize::MAX);
+    writer.stop_room = 2 * added - 1;
+    assert!(matches!(writer.fallback(&placed.nodes[0], 1.0), Some(Fallback::Image { .. })));
+    assert_eq!(writer.stop_room, 2 * added - 1, "the dropped objects give their room back");
+}
+
+/// Text frames keep their separate editable stories and vector fallbacks when the joined story
+/// would exceed the gradient stop budget.
+#[test]
+fn a_joined_story_without_room_for_its_gradient_stops_keeps_separate_stories() {
+    let (swatches, square) = gold_to_sky();
+    let mut style = styled(12.0, Color::BLACK);
+    style.fill = square.appearance.items[0].paint().clone();
+    let frame = |id: u64, y: f64, text: &str| {
+        let mut t = TextObject::point(Point::ZERO, text, style.clone());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, y, 90.0, y + 20.0)) };
+        text_node(id, t)
+    };
+    let apart = Clipboard { nodes: vec![frame(1, 0.0, "one two "), frame(2, 40.0, "three")], swatches, ..Clipboard::default() };
+    let threaded = Clipboard { text_threads: vec![vec![NodeId(1), NodeId(2)]], ..apart.clone() };
+    assert_eq!(to_objects(&threaded).stories.len(), 1, "the frames share a story");
+
+    let copy = |clip: &Clipboard, room: usize| {
+        let mut writer = super::write::Writer::new(clip, usize::MAX);
+        writer.stop_room = room;
+        writer.payload().expect("both frames are copied")
+    };
+    let editable_with_outlines = |payload: &Payload| {
+        payload.nodes.len() == 2 && payload.nodes.iter().all(|n| n.requires.is_empty() && matches!(n.fallback, Some(Fallback::Nodes(_))))
+    };
+    // The least room for the separate frames and their vector fallbacks.
+    let (mut short, mut room) = (0, 1 << 14);
+    assert!(!editable_with_outlines(&copy(&apart, short)) && editable_with_outlines(&copy(&apart, room)));
+    while room - short > 1 {
+        let middle = usize::midpoint(short, room);
+        *(if editable_with_outlines(&copy(&apart, middle)) { &mut room } else { &mut short }) = middle;
+    }
+    let payload = copy(&threaded, room);
+    assert_eq!(payload.stories.len(), 2, "room for {room} stops");
+    assert!(editable_with_outlines(&payload), "room for {room} stops");
+}
+
+/// The objects that a placed document is copied as show its own spot inks printed over each other,
+/// though the clipboard has no swatches of theirs.
+#[test]
+fn a_placed_documents_spot_ink_gradient_is_copied_as_the_canvas_shows_it() {
+    fn gradients(nodes: &[CoNode], found: &mut Vec<craft_objects::model::Gradient>) {
+        for n in nodes {
+            match &n.kind {
+                CoKind::Path(p) => found.extend(p.fills.iter().filter_map(|f| if let CoPaint::Gradient(g) = f { Some(g.clone()) } else { None })),
+                CoKind::Group(g) => gradients(&g.children, found),
+                _ => {}
+            }
+        }
+    }
+
+    let (swatches, square) = gold_to_sky();
+    let source = Clipboard { nodes: vec![square], swatches, ..Clipboard::default() }.to_document();
+    let (_dir, clip) = copy_placed_document("clipboard-placed-spot-gradient", &source);
+    assert!(clip.swatches.iter().all(|s| !["Gold", "Sky"].contains(&s.name.as_str())), "the swatches are in the placed file");
+
+    let payload = to_objects(&clip);
+    let Some(Fallback::Nodes(nodes)) = &payload.nodes[0].fallback else { panic!("{:?}", payload.nodes[0].fallback) };
+    let mut found = vec![];
+    gradients(nodes, &mut found);
+    let [g] = found.as_slice() else { panic!("one gradient: {found:?}") };
+    let middle = g.stops.iter().find(|s| (s.offset - 0.5).abs() < 1e-6).expect("a stop in the middle");
+    assert_eq!(middle.colour.components.len(), GOLD_OVER_SKY.len());
+    for (got, want) in middle.colour.components.iter().zip(GOLD_OVER_SKY) {
+        assert!((got - f64::from(want)).abs() < 0.005, "{:?}, not {GOLD_OVER_SKY:?}", middle.colour);
+    }
+}
+
 /// A session with a symbol instance and point type on the right plane of a two-point grid: the
 /// session, the instance's id and the type's id.
 fn in_perspective() -> (crate::Session, NodeId, NodeId) {

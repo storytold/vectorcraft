@@ -357,6 +357,7 @@ mod tests {
             source_settings: SourceSettings {
                 color_mode: vectorcraft_doc::ColorMode::Cmyk,
                 color_profiles: vectorcraft_doc::ColorProfiles { rgb: None, cmyk: Some("FOGRA39".into()) },
+                spot_use_lab: false,
                 raster_effects: vectorcraft_doc::RasterEffectsSettings { add_around: 12.0, ..Default::default() },
                 raster_effects_ppi: 150.0,
                 ..Default::default()
@@ -407,6 +408,14 @@ mod tests {
         // A Windows read may return zero bytes past the data.
         bytes.extend([0; 16]);
         assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    #[test]
+    fn older_source_settings_default_to_lab_spot_colors() {
+        let settings: SourceSettings = serde_json::from_str(r#"{"color_mode":"Cmyk","raster_effects_ppi":150.0}"#).unwrap();
+        assert!(settings.spot_use_lab);
+        assert_eq!(settings.color_mode, vectorcraft_doc::ColorMode::Cmyk);
+        assert_eq!(settings.raster_effects_ppi, 150.0);
     }
 
     /// A copy's raster effects settings are held to the limits a document's file is.
