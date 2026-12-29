@@ -104,6 +104,10 @@ pub struct Library {
     /// group at most, the others are ungrouped. Files written before groups have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<LibraryGroup>,
+    /// The id of the library that the linked files of its graphics belong to: its own when its file was
+    /// written. Another one in a library file says that the file is a copy ([`linked`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links_owner: Option<String>,
 }
 
 /// A user-named group of a library's items.
@@ -315,7 +319,7 @@ impl Libraries {
             }
         }
         self.changed();
-        // In name order, then by id: a library file copied in the folder comes after the one it was copied from.
+        // In name order, then by id, for the files that no library here owns.
         self.drop_shared_links();
     }
 
@@ -471,6 +475,7 @@ impl Libraries {
         let taken = |id: &str| self.libs.iter().any(|(i, _)| i.eq_ignore_ascii_case(id)) || self.file_exists(id);
         let id = std::iter::once(base.clone()).chain((2..).map(|n| format!("{base} {n}"))).find(|id| !taken(id)).unwrap_or_default();
         self.libs.push((id.clone(), lib));
+        self.own_links(&id);
         if let Err(e) = self.save(&id) {
             self.libs.retain(|(i, _)| i != &id);
             return Err(e.error);
@@ -550,6 +555,7 @@ impl Libraries {
             Some((_, lib)) => f(lib),
             None => return Err(EngineError::Other(format!("no library `{id}`")).into()),
         };
+        self.own_links(id);
         let r = r.map_err(WriteFailed::from).and_then(|r| self.save(id).map(|unflushed| (r, unflushed)));
         if let Err(e) = r {
             if let Some((_, lib)) = self.libs.get_mut(i) {
@@ -660,6 +666,7 @@ impl Library {
         Library {
             name: String::new(),
             groups: vec![],
+            links_owner: None,
             colors: self.colors.iter().filter(|c| has(ItemKind::Color, &c.name)).cloned().collect(),
             color_themes: self.color_themes.iter().filter(|t| has(ItemKind::ColorTheme, &t.name)).cloned().collect(),
             gradients: self.gradients.iter().filter(|g| has(ItemKind::Gradient, &g.name)).cloned().collect(),

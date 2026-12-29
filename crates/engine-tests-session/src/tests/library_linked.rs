@@ -319,6 +319,7 @@ fn a_first_linked_placement_keeps_what_another_session_changed() {
     let mut after = library_file(&dir, "Brand");
     let graphics = after["graphics"].as_array_mut().unwrap();
     assert_eq!(graphics.iter_mut().filter_map(|g| g.as_object_mut().unwrap().remove("linkedFiles")).count(), 1);
+    assert_eq!(after.as_object_mut().unwrap().remove("linksOwner"), Some(json!("Brand")));
     assert_eq!(after, before);
 
     // An item open for editing there that changed here is not written over either.
@@ -592,18 +593,65 @@ fn an_unrelated_change_in_another_session_keeps_the_new_art() {
 }
 
 /// A library file copied in the folder leaves the links to the graphics of the one it was copied from,
-/// also after a restart.
+/// also after a restart, whether its file name sorts after or before that one's.
 #[test]
 fn a_copied_library_file_leaves_the_links_with_the_original() {
-    let dir = TempDir::new("library-linked-file-copy");
-    let (mut s, g) = placed(&dir);
-    std::fs::copy(dir.join("Brand.vclibrary"), dir.join("Brand copy.vclibrary")).unwrap();
-    let mut next = session(&dir);
-    widen(&mut next, "Brand", &g);
-    assert_eq!(status(&mut s), "modified");
+    for copy in ["Brand copy", "Backup of Brand"] {
+        let dir = TempDir::new("library-linked-file-copy");
+        let mut early = session(&dir);
+        let (mut s, g) = placed(&dir);
+        std::fs::copy(dir.join("Brand.vclibrary"), dir.join(format!("{copy}.vclibrary"))).unwrap();
+        let file = files(&dir).remove(0).to_string_lossy().to_string();
+        // A window that read the folder before either file was there finds the original.
+        assert_eq!(early.linked_graphic(&file).unwrap().unwrap().library, "Brand", "{copy}");
 
-    let mut last = session(&dir);
-    let file = files(&dir).remove(0).to_string_lossy().to_string();
-    let at = last.linked_graphic(&file).unwrap().unwrap();
-    assert_eq!((at.library.as_str(), at.item), ("Brand", g));
+        let mut next = session(&dir);
+        let art = std::fs::read(&file).unwrap();
+        widen(&mut next, copy, &g);
+        assert_eq!(std::fs::read(&file).unwrap(), art, "{copy}: an edit of the copy");
+        let saved = library_file(&dir, copy);
+        assert!(saved["linksOwner"].is_null() && saved["graphics"][0]["linkedFiles"].is_null(), "{copy}");
+        widen(&mut next, "Brand", &g);
+        assert_eq!(status(&mut s), "modified", "{copy}");
+
+        let mut last = session(&dir);
+        let at = last.linked_graphic(&file).unwrap().unwrap();
+        assert_eq!((at.library.as_str(), at.item), ("Brand", g), "{copy}");
+    }
+}
+
+/// A library file with another name keeps its links, and the next save says that they are its own.
+#[test]
+fn a_renamed_library_file_keeps_its_links() {
+    let dir = TempDir::new("library-linked-file-renamed");
+    let (mut s, g) = placed(&dir);
+    std::fs::rename(dir.join("Brand.vclibrary"), dir.join("Client.vclibrary")).unwrap();
+    let mut next = session(&dir);
+    widen(&mut next, "Client", &g);
+    assert_eq!(status(&mut s), "modified");
+    assert_eq!(library_file(&dir, "Client")["linksOwner"], "Client");
+}
+
+/// Another window deleted the graphic and added a different one, which got its id: placing the first one
+/// linked places nothing, and the new one is placed once it is picked.
+#[test]
+fn a_graphic_replaced_in_another_session_is_not_placed_linked() {
+    let dir = TempDir::new("library-linked-replaced");
+    let mut s = session(&dir);
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let g = add(&mut s, "Logo", 20.0);
+    let mut other = session(&dir);
+    run(&mut s, "library.removeItem", json!({"library": "Brand", "kind": "graphic", "item": g}));
+    assert_eq!(add(&mut s, "Badge", 30.0), g, "a free id is used again");
+    let before = library_file(&dir, "Brand");
+
+    let place = json!({"kind": "graphic", "item": g, "place": "linked"});
+    let e = other.execute("library.use", &place).unwrap_err().to_string();
+    assert!(e.contains("pick the graphic again"), "{e}");
+    assert_eq!((objects(&other), files(&dir).len()), (0, 0));
+    assert_eq!(library_file(&dir, "Brand"), before);
+
+    // The library here has the new graphic by now.
+    run(&mut other, "library.use", place);
+    assert_eq!(other.doc().unwrap().doc.layers[0].children().unwrap()[0].name.as_deref(), Some("Badge"));
 }
