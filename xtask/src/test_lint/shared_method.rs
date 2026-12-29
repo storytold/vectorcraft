@@ -396,6 +396,11 @@ const ROWS: &[Row] = &[
                 why: "it spreads the entries of hash maps in memory, and nothing outside this run reads it",
             },
             Keep {
+                file: "crates/eps/src/ai_editing/writer/copies.rs",
+                function: "StandIns::default",
+                why: "it marks names that a save shortens in memory, and a save without random numbers must not fail",
+            },
+            Keep {
                 file: "crates/js/src/interp.rs",
                 function: "random_seed_from",
                 why: "`Math.random` cannot fail, so it still gets a seed when the system has no random numbers",
