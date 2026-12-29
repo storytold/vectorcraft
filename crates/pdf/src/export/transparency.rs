@@ -24,6 +24,12 @@ use super::{
     AppearanceItem, BezPath, BlendMode, Exporter, MAX_INLINE_DEPTH, Node, NodeKind, Paint, Rect, Shape, StrokeLayer, Surface, TextLayout, TextObject,
 };
 
+/// The warning for an object drawn in an isolated group where no mask can cover the page.
+pub(super) const BLENDING_STAYS_INSIDE: &str = concat!(
+    "blend modes inside some see-through or blended objects do not reach the art below them: ",
+    "the objects are placed so that a mask over the page is past PDF's number limits"
+);
+
 /// Which objects the file holds.
 #[derive(Clone, Copy)]
 pub(super) struct Written<'w> {
@@ -165,7 +171,11 @@ impl Exporter<'_> {
     /// below it. It also does when the search runs out of the objects it may visit.
     #[inline(never)]
     pub(super) fn mixes_below(&self, n: &Node) -> bool {
-        let mut search = Search::new(self, Sought::Mixing, self.symbol_limit.saturating_sub(self.symbol_nodes));
+        self.search_below(n, Sought::Mixing)
+    }
+
+    fn search_below(&self, n: &Node, sought: Sought) -> bool {
+        let mut search = Search::new(self, sought, self.symbol_limit.saturating_sub(self.symbol_nodes));
         search.pattern_depth = self.pattern_depth;
         search.node(n, Some(TILE_PAGE), At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
     }
@@ -181,6 +191,13 @@ impl Exporter<'_> {
         let marked = self.keeps_inks_below() && self.holds_groups() && n.blend == BlendMode::Normal && n.opacity > 0.0;
         let grouped = n.opacity < 1.0 || (whole == Whole::Isolated && (n.blend != BlendMode::Normal || (marked && n.isolate)));
         let masked = !n.isolate && covers(s, page);
+        if !n.isolate && !masked && (whole == Whole::Open || n.blends_through_in(&self.symbols)) {
+            let mut open = n.clone();
+            (open.opacity, open.blend, open.visible) = (1.0, BlendMode::Normal, true);
+            if self.search_below(&open, Sought::Blending) {
+                self.warn(BLENDING_STAYS_INSIDE);
+            }
+        }
         if (whole == Whole::Open && masked) || (whole != Whole::Open && !grouped) {
             return whole;
         }
@@ -191,7 +208,6 @@ impl Exporter<'_> {
         if overprints {
             self.warn(OPACITY_KNOCKS_OUT);
         }
-        // A mask that can't be written would hide the object.
         if whole == Whole::Open { Whole::Isolated } else { whole }
     }
 

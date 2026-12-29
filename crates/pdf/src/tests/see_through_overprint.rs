@@ -217,14 +217,18 @@ fn brush_art_below_full_opacity_keeps_the_inks_below_an_overprinting_stroke() {
 /// each other that they cover, instead of adding their inks there. Slices in one ink are left alone.
 #[test]
 fn slices_in_different_inks_along_an_overprinting_stroke_do_not_mix() {
-    for (case, spot, overprint, knockout) in [
-        ("a spot ink to magenta", true, true, true),
-        ("a spot ink to magenta, without overprint", true, false, false),
-        ("two process inks", false, true, false),
+    let magenta = || GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let spot = |plates: Option<[f32; 4]>, offset: f32| {
+        let mut stop = GradientStop::new(offset, gold());
+        (stop.swatch, stop.plates) = (Some("Gold".into()), plates);
+        stop
+    };
+    for (case, stops, overprint, knockout) in [
+        ("a spot ink to magenta", vec![spot(None, 0.0), magenta()], true, true),
+        ("a spot ink to magenta, without overprint", vec![spot(None, 0.0), magenta()], false, false),
+        ("two process inks", vec![GradientStop::new(0.0, gold()), magenta()], true, false),
+        ("a spot ink with magenta to the ink alone", vec![spot(Some([0.0, 1.0, 0.0, 0.0]), 0.0), spot(None, 0.4), spot(None, 1.0)], true, true),
     ] {
-        let mut start = GradientStop::new(0.0, gold());
-        start.swatch = spot.then(|| "Gold".into());
-        let stops = vec![start, GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))];
         let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
         let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::basic(Paint::None, paint, 8.0));
         let stroke = n.appearance.stroke_mut().unwrap();

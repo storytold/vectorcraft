@@ -2004,21 +2004,29 @@ impl Exporter<'_> {
     /// Whether `slices` of a gradient with a spot ink are written in different inks, so that one which
     /// overprints another adds its inks to those of the other. Slices in process inks alone set every process
     /// plate.
-    pub(super) fn slices_differ_in_inks(&self, slices: &[(BezPath, Paint)]) -> bool {
+    pub(super) fn slices_differ_in_inks(&mut self, slices: &[(BezPath, Paint)]) -> bool {
         let inks: Vec<_> = slices.iter().filter_map(|(_, slice)| self.slice_colorants(slice)).collect();
         inks.iter().any(|(spots, _)| !spots.is_empty()) && inks.windows(2).any(|w| w[0] != w[1])
     }
 
-    /// The spot swatches that gradient `slice` prints, and whether it prints process inks beside them.
-    fn slice_colorants<'g>(&self, slice: &'g Paint) -> Option<(std::collections::BTreeSet<&'g str>, bool)> {
+    /// The spot swatches that gradient `slice` prints, and the process inks (C, M, Y, K) beside them: all
+    /// four for a color that is written in RGB or Lab.
+    fn slice_colorants<'g>(&mut self, slice: &'g Paint) -> Option<(std::collections::BTreeSet<&'g str>, [bool; 4])> {
         let Paint::Gradient(g) = slice else { return None };
-        let (mut spots, mut process) = (std::collections::BTreeSet::new(), false);
+        let (mut spots, mut process) = (std::collections::BTreeSet::new(), [false; 4]);
         for (stop, _) in g.gradient.stops.iter().zip(g.gradient.drawn_stops()).filter(|(_, drawn)| *drawn) {
-            match self.printed_spot(stop, true) {
-                Some(name) => {
-                    spots.insert(name);
-                }
-                None => process |= !self.inkless_stop(stop),
+            let spot = self.printed_spot(stop, true);
+            let inks = if spot.is_some() {
+                let plates = self.written_plates(stop.plates.unwrap_or_default(), &mut InkedColors::default());
+                plates.map(|ink| clamp_tint(ink) > 0.0)
+            } else if self.inkless_stop(stop) {
+                [false; 4]
+            } else {
+                self.process_inks([stop.color]).unwrap_or([true; 4])
+            };
+            spots.extend(spot);
+            for (used, ink) in process.iter_mut().zip(inks) {
+                *used |= ink;
             }
         }
         Some((spots, process))

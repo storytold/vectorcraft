@@ -3423,8 +3423,8 @@ impl Exporter<'_> {
             }
             self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
             // Opaque slices overlap, in color spaces of their own, and would add their inks there.
-            let adds = |ex: &Self| ex.holds_groups() && opaque_paint(&st.paint) && ex.slices_differ_in_inks(&ws.slices);
-            let covers = ws.slices.len() > 1 && (masked || (overprints && !translucent && inks.is_none() && adds(self)));
+            let opaque = overprints && !translucent && inks.is_none() && self.holds_groups() && opaque_paint(&st.paint);
+            let covers = ws.slices.len() > 1 && (masked || (opaque && self.slices_differ_in_inks(&ws.slices)));
             if covers {
                 s.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
                 self.masked = true;
@@ -4238,6 +4238,7 @@ mod tests {
     use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
 
+    use super::super::transparency::BLENDING_STAYS_INSIDE;
     use super::*;
 
     #[test]
@@ -4768,9 +4769,25 @@ mod tests {
         object.opacity = 0.5;
         let mut tiled = square(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
         tiled.appearance.fill_mut().unwrap().opacity = 0.5;
+        let blending = |opacity: f32| {
+            let mut n = square(cyan());
+            n.opacity = 0.5;
+            let fill = n.appearance.fill_mut().unwrap();
+            (fill.overprint, fill.blend, fill.opacity) = (false, BlendMode::Multiply, opacity);
+            n
+        };
+        let mut stroked = blending(0.0);
+        let stroke = StrokeLayer { overprint: true, ..StrokeLayer::new(cyan(), 0.1) };
+        stroked.appearance.items.push(AppearanceItem::Stroke(stroke));
         let settings = crate::PdfSettings::default();
-        for (case, n) in [("the object", object), ("the pattern fill", tiled)] {
-            for (shear, warnings) in [(1.0, 0), (1e8, 1)] {
+        for (case, n, warning, sheared) in [
+            ("the object", object, OPACITY_KNOCKS_OUT, 1),
+            ("the pattern fill", tiled, OPACITY_KNOCKS_OUT, 1),
+            ("a fill that blends in an object", blending(1.0), BLENDING_STAYS_INSIDE, 1),
+            ("a fill that blends at 0%", blending(0.0), BLENDING_STAYS_INSIDE, 0),
+            ("a fill that blends at 0% with an overprinting stroke", stroked, BLENDING_STAYS_INSIDE, 0),
+        ] {
+            for (shear, warnings) in [(1.0, 0), (1e8, sheared)] {
                 let mut exporter = Exporter::new(&d, &settings);
                 exporter.overprint = true;
                 let mut pdf = krilla::Document::new();
@@ -4781,7 +4798,7 @@ mod tests {
                 surface.pop();
                 surface.finish();
                 written.finish();
-                let warned = exporter.warnings.iter().filter(|w| *w == OPACITY_KNOCKS_OUT).count();
+                let warned = exporter.warnings.iter().filter(|w| *w == warning).count();
                 assert_eq!(warned, warnings, "{case}, shear {shear}: {:?}", exporter.warnings);
             }
         }
