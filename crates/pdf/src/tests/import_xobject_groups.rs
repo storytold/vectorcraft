@@ -1,10 +1,11 @@
 //! Forms and images with an optional content group of their own (`/OC` in their dictionary): their art
 //! prints as that group and the content round it say.
 
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, source::Chunks};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with_catalog};
 
 use super::import_layer_nesting::{BLUE, GREEN, NESTED, RED, rows};
+use crate::import_scan::{FontNames, Ocgs, scan_page};
 use crate::tests_import_fidelity::stream;
 use crate::*;
 
@@ -123,6 +124,48 @@ fn a_membership_dictionary_puts_a_form_on_the_layer_of_a_group_that_is_on() {
 }
 
 #[test]
+fn a_membership_dictionary_uses_the_print_state_of_a_group_outside_the_catalog() {
+    let off = first_extra(1);
+    let (loose, member, xobject) = (off + 1, off + 2, off + 3);
+    let catalog = format!("/OCProperties << /OCGs [{off} 0 R] /D << /OFF [{off} 0 R] >> >>");
+    let loose_group = format!("<< /Type /OCG /Name (Loose) {NO_PRINT} >>");
+    let membership = format!("<< /Type /OCMD /OCGs [{off} 0 R {loose} 0 R] >>");
+    let blue = form(&format!("/OC {member} 0 R"), BLUE);
+    let objects = ["<< /Type /OCG /Name (Off) >>", &loose_group, &membership, &blue];
+    let resources = format!("/Properties << /M {member} 0 R >> /XObject << /X0 {xobject} 0 R >>");
+    for drawn in [format!("/OC /M BDC {BLUE} EMC"), DRAWN.to_owned()] {
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, &format!("{RED} {drawn}")) };
+        let bytes = pdf_with_catalog(&[page], &objects, &catalog, None);
+        assert_eq!(opened(&bytes), ["0 Page 1", "1 red", "0 Loose withheld", "1 blue"]);
+
+        // Check the first walk, when only the catalog groups are known.
+        let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
+        let mut groups = Ocgs::read(&pdf);
+        let most = pdf.decode_limits().max_decoded_stream();
+        let scan = scan_page(&pdf.pages()[0], &mut groups, false, &mut FontNames::new(), most, Chunks::default()).unwrap();
+        let layer = scan.tags.iter().find_map(|&(_, layer)| layer).unwrap();
+        assert_eq!(groups.list[layer].name, "Loose");
+        assert!(scan.withheld.contains(&layer));
+    }
+}
+
+/// The dictionary names its groups in a visibility expression alone.
+#[test]
+fn a_visibility_expression_puts_a_form_or_an_image_on_the_layer_of_its_group() {
+    let groups = [("Draft", ""), ("Notes", NO_PRINT)];
+    let member = "/OC << /Type /OCMD /VE [/And [/Not {0}] {1}] >>";
+    for (xobject, drawn, row) in [(form(member, BLUE), DRAWN, "1 blue"), (image(member), DRAWN_IMAGE, "1 other")] {
+        let rows = opened(&file(&groups, &[xobject], &format!("{RED} {drawn}"), "/OFF [{0}]"));
+        assert_eq!(rows, ["0 Page 1", "1 red", "0 Notes withheld", row]);
+    }
+    // The expression takes precedence over the group in `/OCGs`, which is on too.
+    let groups = [("Draft", ""), ("Off", ""), ("Notes", NO_PRINT)];
+    let member = "/OC << /Type /OCMD /OCGs [{0}] /VE [/Or [/And {0} {1}] {2}] >>";
+    let rows = opened(&file(&groups, &[form(member, BLUE)], &format!("{RED} {DRAWN}"), "/OFF [{1}]"));
+    assert_eq!(rows, ["0 Page 1", "1 red", "0 Notes withheld", "1 blue"]);
+}
+
+#[test]
 fn a_form_drawn_in_two_tags_has_a_layer_for_each() {
     let groups = [("Notes", NO_PRINT), ("Child", ""), ("Proof", NO_PRINT)];
     let content = format!("/OC /G1 BDC {RED} {DRAWN} EMC /OC /G2 BDC {DRAWN} EMC");
@@ -169,18 +212,35 @@ fn an_open_sequence_ends_with_its_form() {
     assert_eq!(rows, ["0 Notes withheld", "1 blue", "0 Page 1", "1 red"]);
 }
 
-/// The form leaves two sequences of a group that is off open. One ends with the form, and the other
-/// hides what follows up to its `EMC`.
+/// An `EMC` in a form does not end a sequence of the page.
 #[test]
-fn a_sequence_left_open_by_a_form_hides_art_up_to_its_end() {
+fn an_emc_of_a_form_ends_no_sequence_of_the_page() {
+    let xobjects = [form("", &format!("EMC {BLUE}"))];
+    let rows = opened(&file(&NOTES_AND_CHILD, &xobjects, &format!("/OC /G0 BDC {DRAWN} {RED} EMC {GREEN}"), ""));
+    assert_eq!(rows, ["0 Notes withheld", "1 blue", "1 red", "0 Page 1", "1 green"]);
+}
+
+/// A path that waits to become a clip cuts nothing beyond the form or the page part that began it.
+#[test]
+fn a_clip_left_unfinished_stays_in_its_content_stream() {
+    // With the red square as a clip, the last form would have no room and its mark would be passed over.
+    let after = format!("{RED} 70 70 20 20 re W n {DRAWN}");
+    for (form_end, page_start) in [("0 0 1 1 re W", ""), ("", "0 0 1 1 re W")] {
+        let xobjects = [form("/OC {0}", &format!("{BLUE} {form_end}"))];
+        let rows = opened(&file(&NOTES_AND_CHILD, &xobjects, &format!("{page_start} {DRAWN} {after}"), ""));
+        assert_eq!(rows.iter().filter(|row| row.as_str() == "1 red").count(), 1, "{rows:?}");
+        assert_eq!(rows.iter().filter(|row| row.ends_with("blue")).count(), 2, "{rows:?}");
+    }
+}
+
+/// The form leaves two sequences of a group that is off open. Both end with the form, and the `EMC` after it ends none.
+#[test]
+fn sequences_left_open_by_a_form_hide_no_art_after_it() {
     let groups = [("Draft", ""), ("Notes", NO_PRINT)];
     let xobjects = [form("/OC {1}", &format!("/OC /G0 BDC /OC /G0 BDC {BLUE}"))];
-    let bytes = file(&groups, &xobjects, &format!("{DRAWN} {RED} EMC {GREEN}"), "/OFF [{0}]");
-    let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), "{:?}", r.warnings);
-    let rows = rows(&r.document);
-    assert!(rows.windows(2).any(|pair| *pair == ["0 Page 1", "1 green"]), "{rows:?}");
-    assert!(!rows.iter().any(|row| row.ends_with("red") || row.ends_with("blue")), "{rows:?}");
+    let rows = opened(&file(&groups, &xobjects, &format!("{DRAWN} {RED} EMC {GREEN}"), "/OFF [{0}]"));
+    assert!(rows.windows(3).any(|art| *art == ["0 Page 1", "1 red", "1 green"]), "{rows:?}");
+    assert!(rows.windows(2).any(|art| *art == ["0 Draft hidden", "1 blue"]), "{rows:?}");
 }
 
 /// An image without a width draws nothing. The art of the tags after it keeps its layers.

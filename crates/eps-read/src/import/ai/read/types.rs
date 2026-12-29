@@ -200,6 +200,42 @@ impl SetFor {
     }
 }
 
+/// Consecutively created locked nodes that inherited the same directive, as inclusive ranges.
+#[derive(Default)]
+pub(super) struct LockOrigins {
+    ranges: Vec<(NodeId, NodeId, u64)>,
+    replacements: HashMap<NodeId, Option<u64>>,
+}
+
+impl LockOrigins {
+    pub(super) fn insert(&mut self, id: NodeId, origin: u64) {
+        if let Some((_, end, previous)) = self.ranges.last_mut()
+            && *previous == origin
+            && end.0.checked_add(1) == Some(id.0)
+        {
+            *end = id;
+        } else {
+            self.ranges.push((id, id, origin));
+        }
+    }
+
+    pub(super) fn origin(&self, id: NodeId) -> Option<u64> {
+        if let Some(origin) = self.replacements.get(&id) {
+            return *origin;
+        }
+        let after = self.ranges.partition_point(|(start, _, _)| *start <= id);
+        let (_, end, origin) = self.ranges.get(after.checked_sub(1)?)?;
+        (id <= *end).then_some(*origin)
+    }
+
+    pub(super) fn replace(&mut self, retained: NodeId, object: &Node) {
+        let source = object.locked.then(|| self.origin(object.id)).flatten();
+        if source != self.origin(retained) {
+            self.replacements.insert(retained, source);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct GState {
     pub(crate) fill: Paint,
@@ -224,6 +260,8 @@ pub(crate) struct GState {
     pub(crate) overprint_fill: bool,
     pub(crate) overprint_stroke: bool,
     pub(super) locked: bool,
+    /// The lock directive that set this state, shared by art that inherits that lock.
+    pub(super) lock_origin: Option<u64>,
     pub(super) hidden: bool,
     /// The note (`%AI3_Note:`) the paths that follow get, until another replaces it (`None`: no
     /// note comment yet; empty: none).
@@ -273,6 +311,7 @@ impl Default for GState {
             overprint_fill: false,
             overprint_stroke: false,
             locked: false,
+            lock_origin: None,
             hidden: false,
             note: None,
             show_center: None,
@@ -391,8 +430,19 @@ pub(super) struct AddedParts {
     pub(super) one_story: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
-    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask.
+    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask, until
+    /// the compound path around several ends ([`Reader::paths_masks`]).
     pub(super) only_paths: bool,
+}
+
+/// The opacity masks of groups in a compound path that hold several clipping paths alone, for the last of those paths
+/// ([`Reader::paths_masks`]).
+#[derive(Debug)]
+pub(super) struct PathsMasks {
+    /// The path's own opacity mask, which those of the groups took the place of on it.
+    pub(super) own: Option<Box<vectorcraft_doc::OpacityMask>>,
+    /// The masks from the innermost group out, each with the number of its paths.
+    pub(super) masks: Vec<(usize, vectorcraft_doc::OpacityMask)>,
 }
 
 #[derive(Debug)]

@@ -903,14 +903,14 @@ fn the_mask_of_an_image_is_not_copied_without_room() {
 }
 
 /// A 40 × 40 px image placed at (0, 0) at one point a pixel, with id `id`.
-fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
+pub(crate) fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
     use vectorcraft_doc::{ImageObject, NodeId};
     let im = ImageObject { key: "k".into(), width: 40, height: 40, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
     std::sync::Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(im))))
 }
 
 /// [`warp_test_image`] with its top right corner moved out.
-fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
+pub(crate) fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
     let mut image = (*warp_test_image(id)).clone();
     let corners = [(0.0, 0.0), (50.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
     image.extras_mut().image_quad = Some(Box::new(corners.map(|(x, y)| Point::new(x, y))));
@@ -3119,6 +3119,27 @@ fn scribble_produces_filled_outline_inside_bounds() {
     let b = out.bounds().unwrap();
     assert!(b.x0 > -10.0 && b.x1 < 110.0 && b.y0 > -10.0 && b.y1 < 110.0, "{b:?}");
     assert_eq!(out, run("stylize.scribble", json!({}), &square()));
+}
+
+/// A positive angle turns the lines counterclockwise from level: they rise to the right at 30, the
+/// default, and fall at -30.
+#[test]
+fn scribble_lines_turn_counterclockwise() {
+    // One straight line across the square.
+    let one = json!({"spacing": 200, "strokeWidth": 1, "curviness": 0, "overlapVariation": 0, "spacingVariation": 0});
+    for (angle, rises) in [(Some(30.0), true), (None, true), (Some(-30.0), false)] {
+        let mut params = one.clone();
+        if let Some(angle) = angle {
+            params["angle"] = json!(angle);
+        }
+        let line = run("stylize.scribble", params, &square());
+        let points: Vec<Point> = line.subpaths.iter().flat_map(|sp| &sp.anchors).map(|a| a.p).collect();
+        let left = points.iter().copied().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        let right = points.iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        assert!(right.x - left.x > 50.0, "{angle:?}: {left:?} to {right:?}");
+        // The page is y down.
+        assert_eq!(right.y < left.y, rises, "{angle:?}: {left:?} to {right:?}");
+    }
 }
 
 #[test]

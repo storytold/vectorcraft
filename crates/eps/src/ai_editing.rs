@@ -301,7 +301,7 @@
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
 //! own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a
 //! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose
-//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects,
+//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape,
 //! instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
 //! instances that scale their symbol or the part between its 9-slice guides more than 100 times,
 //! instances that stretch symbols painted with freeform gradients or turn them by other than quarter
@@ -376,7 +376,7 @@ mod writer;
 mod zstd;
 pub(crate) use vectorcraft_eps_read::ai_editing::{
     COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_DIM_ALL_ART_KEY, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS,
-    SCRIBBLE_ANGLES, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED, scribble_angle,
+    SCRIBBLE_ANGLES, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
 
 use program::Program;
@@ -552,6 +552,13 @@ struct Refused {
     names: HashSet<String>,
     past: HashSet<String>,
     times: usize,
+    pattern_links: Option<PatternLinkPlan>,
+}
+
+#[derive(Clone)]
+struct PatternLinkPlan {
+    ids: HashSet<u32>,
+    listed: Vec<usize>,
 }
 
 impl Refused {
@@ -560,7 +567,7 @@ impl Refused {
     /// ([`writer::Writer::patterned_panel_styles`]). Names already here change nothing, and the
     /// objects linked to the styles of those in [`Self::past`] stay without their links.
     fn again(&self, whole: bool, late: HashSet<String>, past: HashSet<String>) -> Option<Self> {
-        let mut again = Self { names: self.names.clone(), past: self.past.clone(), times: self.times + 1 };
+        let mut again = Self { names: self.names.clone(), past: self.past.clone(), times: self.times + 1, pattern_links: self.pattern_links.clone() };
         let (names, mut added) = if whole { (&mut again.names, late) } else { (&mut again.past, past) };
         added.retain(|name| !names.contains(name) && !self.past.contains(name));
         let any = !added.is_empty();
@@ -660,6 +667,7 @@ fn export_held_inner(
         Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
         _ => writer::ExpandedType::new(),
     };
+    let type_outlined = baked.as_ref().is_some_and(|baked| writer::outlines_instance_type(doc, baked, &expanded_type));
     if let Some(b) = &baked {
         let (copied, patterns) = writer::baked_copies_lose_warp(doc, b, &symbol_styled);
         unstyled_warps |= copied;
@@ -682,6 +690,13 @@ fn export_held_inner(
         symbol_styled.retain(|name, _| !left_out.contains(name));
         unbaked_type.retain(|name, _| !left_out.contains(name));
         unbaked.to_mut().symbols.retain(|s| !left_out.contains(&s.name));
+    }
+    // A definition's guides are told by the box of the art it holds, and an instance is placed, and
+    // measured, by the box that the canvas cuts: that of the art before baking.
+    let outlined = |n: &Node| writer::outlined_stroke(n, o.version);
+    let symbol_grids = crate::symbol_guides::grids(baked.as_ref().unwrap_or(doc), &symbol_cuts, &outlined);
+    if let Some(baked) = &mut baked {
+        baked.keep_slice_boxes_of(doc);
     }
     let links = writer::style_links(&unbaked);
     // The meshes the document holds, before baking copies them.
@@ -721,10 +736,11 @@ fn export_held_inner(
         }
         d
     });
+    let shaped_symbols = writer::ShapedSymbols::of(live);
     let mut file_blends = writer::FileBlends::default();
     let (mut full_size_symbols, mut full_size) = (HashSet::new(), HashMap::new());
     if scale != 1.0 {
-        full_size_symbols = writer::symbols_at_full_size(doc, &mut file_blends);
+        full_size_symbols = writer::symbols_at_full_size(doc, &shaped_symbols.bakeable().collect(), &mut file_blends);
         full_size = writer::counted_at_full_size(doc, &doc.layers, &full_size_symbols, &mut file_blends, 1.0 / scale);
     }
     // Symbols are defined at their own size, whatever the canvas.
@@ -762,7 +778,8 @@ fn export_held_inner(
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
     w.live = live;
-    w.symbol_grids = crate::symbol_guides::grids(symbol_doc, &symbol_cuts, &|n| writer::outlined_stroke(n, o.version));
+    w.shaped_symbols = shaped_symbols;
+    w.symbol_grids = symbol_grids;
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
@@ -772,6 +789,9 @@ fn export_held_inner(
     w.image_effects = image_effects;
     w.images_crowded = crowded;
     expanded.kinds.iter().for_each(|kind| w.warn(kind));
+    if type_outlined {
+        w.warn(writer::TYPE);
+    }
     w.expanded = expanded.contents;
     w.reserve_swatch_gradients();
     (w.applied_groups, w.defined_groups) = (applied_groups, defined_groups);
@@ -782,7 +802,7 @@ fn export_held_inner(
     (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
     (w.unbaked_type, w.expanded_type) = (unbaked_type, expanded_type);
     w.distorted_patterns = writer::distorted_patterns(doc);
-    w.panel_styles(own_styles, &refused.names, &refused.past);
+    w.panel_styles(own_styles, &refused.names, &refused.past, refused.pattern_links.as_ref().map(|plan| &plan.ids));
     weigh_warps(&mut w, unstyled_warps);
     if keep_wraps {
         // The document before baking, which leaves the wrap objects that may be written as they are
@@ -850,9 +870,22 @@ fn export_held_inner(
         return retry((keep_wraps, designs_live, fewer, crowded.after(image_effects, fewer, objects)));
     }
     let whole = !w.art_left_out();
-    // The panel's styles with pattern fills: their patterns add definitions.
+    // Styles that use patterns wait until the art and swatches have their resources.
     let (late, past) = w.patterned_panel_styles();
-    if let Some(refused) = refused.again(whole, late, past) {
+    let whole = whole && refused.pattern_links.as_ref().is_none_or(|plan| w.keeps_pattern_links(&plan.listed));
+    let again = refused.again(whole, late, past).or_else(|| {
+        if !whole || refused.pattern_links.is_some() || refused.times >= MAX_LINK_RETRIES {
+            return None;
+        }
+        let (ids, listed) = w.plan_pattern_links()?;
+        Some(Refused {
+            names: refused.names.clone(),
+            past: refused.past.clone(),
+            times: refused.times + 1,
+            pattern_links: Some(PatternLinkPlan { ids, listed }),
+        })
+    });
+    if let Some(refused) = again {
         let held = (keep_wraps, designs_live, image_effects, crowded);
         let (mut out, again_whole) = export_held_inner(source, o, max_objects, held, eps_page, &refused)?;
         if again_whole {
@@ -1302,12 +1335,29 @@ fn without_kept(n: &Arc<Node>, kept: &HashSet<NodeId>) -> Option<Arc<Node>> {
     Some(Arc::new(new))
 }
 
+/// `n`, a hidden member of a layer that baked to a group (Vector Halftone makes one of its dots), with
+/// each layer in it as a group, also those in groups, as Crop Marks put them. Template layers stay
+/// layers: a group would print, and [`Templates`] finds the emptied ones by their setting to put their
+/// art back.
+fn hidden_sublayer_as_group(mut n: Arc<Node>) -> Arc<Node> {
+    if n.is_template() || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+        return n;
+    }
+    let node = Arc::make_mut(&mut n);
+    if let NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } = &mut node.kind {
+        let children = std::mem::take(children).into_iter().map(hidden_sublayer_as_group).collect();
+        node.kind = NodeKind::Group { children, clip: *clip };
+    }
+    n
+}
+
 /// `n`, as baking left it, with the hidden members of the containers in `held` ([`hidden_members`])
 /// from `lost` in them again: beside the art of the operation, below it or above it as they were
 /// about the first shown member, all of them above a clipping path, and below a layer's ruler guides.
 /// With Crop Marks, they go in the object beside its marks. Members that baking kept (the
-/// container's art was past the operation's budget) are not added again, nor is a layer to a group.
-/// `None` when nothing in `n` changes.
+/// container's art was past the operation's budget) are not added again. The sublayers added to a
+/// layer that baked to a group become groups ([`hidden_sublayer_as_group`]). `None` when nothing in
+/// `n` changes.
 fn with_hidden_members(n: &Node, held: &mut HashMap<NodeId, HiddenMembers>, lost: &[Arc<Node>]) -> Option<Arc<Node>> {
     if held.is_empty() {
         return None;
@@ -1328,8 +1378,12 @@ fn with_hidden_members(n: &Node, held: &mut HashMap<NodeId, HiddenMembers>, lost
             kept.insert(c.id);
         });
         let from = |r: std::ops::Range<usize>| -> Vec<Arc<Node>> {
-            let lost = lost.get(r).unwrap_or_default().iter().filter(|c| n.is_layer() || !c.is_layer());
-            lost.filter_map(|c| without_kept(c, &kept)).collect()
+            lost.get(r)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|c| without_kept(c, &kept))
+                .map(|c| if n.is_layer() { c } else { hidden_sublayer_as_group(c) })
+                .collect()
         };
         let end = Node::guide_run_start(children);
         let at = if n.clips() { end } else { 0 };

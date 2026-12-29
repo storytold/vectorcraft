@@ -215,7 +215,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                         borrowed(ctx, "layer-rows", &st.layer_rows),
                         st.active_layer,
                         st.isolation,
-                        crate::canvas::shows_transparency_grid(st),
+                        crate::canvas::shows_transparency_grid(st, app.session.prefs.transparency_grid_by_default),
                         ui.layers_ui.art_anchors.get(&st.uid).copied(),
                     )
                 }),
@@ -234,7 +234,15 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             (
                 alignment(app),
                 transform(app),
-                (ui.view.snap_to_point, ui.view.snap_to_grid, ui.view.rulers, ui.view.grid, ui.view.guides, ui.view.smart_guides),
+                (
+                    ui.view.snap_to_point,
+                    ui.view.snap_to_grid,
+                    ui.view.rulers,
+                    ui.view.grid,
+                    ui.view.guides,
+                    ui.view.smart_guides,
+                    crate::menus::toggle_on(app, "view.transparencyGrid", &Value::Null) == Some(true),
+                ),
                 (prefs.keyboard_increment, prefs.constrain_angle, prefs.hide_properties_snap_options, ui.properties_panel.grid_options_open),
                 ui.open_panel.clone(),
                 ui.paint_popover,
@@ -248,7 +256,16 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     prefs.artboard_update_while_dragging,
                     prefs.convert_to_artboards_offset,
                     prefs.move_locked_with_artboard,
-                    (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
+                    // The preferences that the Tool Options section shows.
+                    (
+                        (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
+                        prefs.paintbrush_click_draws_dot,
+                        prefs.measure_curve_normal_divisions,
+                        prefs.ease_arc_ends,
+                        prefs.keep_ellipse_anchors_live,
+                        prefs.blend_options,
+                        prefs.perspective_widget,
+                    ),
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),
                 (file_capabilities(app), crate::place::selection_can_edit_original(app)),

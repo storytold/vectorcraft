@@ -46,6 +46,8 @@ mod tile_inks;
 mod transparency;
 mod writer;
 
+#[cfg(test)]
+pub(crate) use entry::too_many_resources;
 pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, page_art_areas, writes_hidden_layers};
 pub(crate) use entry::{RgbInCmyk, grouping_masked_pages, leaving_out_undecodable};
 #[cfg(test)]
@@ -56,14 +58,14 @@ use images::png_16_bit;
 pub(crate) use links::{TOO_MANY_LINKS, TOO_MANY_TAGGED_LINKS};
 #[cfg(test)]
 pub(crate) use nodes::{
-    GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_FILL, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES,
-    OPACITY_KNOCKS_OUT,
+    GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_FILL, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, KNOCKOUT_WARP_PIECES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS,
+    MEASURES, OPACITY_KNOCKS_OUT,
 };
 #[cfg(test)]
-pub(crate) use paint::{GRADIENTS_KNOCK_OUT, INK_COVERAGE, PDFA_KNOCKS_OUT};
+pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, GRADIENTS_KNOCK_OUT, INK_COVERAGE, INK_SPACES, PDFA_KNOCKS_OUT};
 #[cfg(test)]
 pub(crate) use tile_inks::TILES_KNOCK_OUT;
-pub(crate) use writer::{Sheet, Writer};
+pub(crate) use writer::{Sheet, Writer, luminosity_mask_groups, mask_art};
 
 /// Layout against the document's current inline symbol dimensions.
 pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, TextObject>, TextLayout) {
@@ -247,6 +249,8 @@ pub(crate) struct Exporter<'a> {
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
     /// draws its objects in a knockout group, or in an isolated transparency group.
     inkless_covers: bool,
+    /// Whether this export is retrying with separate forms for streams with too many resources.
+    split_resources: bool,
     /// Whether what is drawn is brush art or pattern tiles in the group of an opacity: the group knocks out
     /// what is below it, so gradients and meshes there warn and are not written in their inks alone.
     gradients_in_group: bool,
@@ -258,8 +262,8 @@ pub(crate) struct Exporter<'a> {
     /// being drawn in flat pieces, uses: a slice or piece that lacks one of them knocks it out, as the
     /// gradient does where the ink is 0%.
     slice_inks: [bool; 4],
-    /// The plates that every flat piece of the overprinting gradient mesh being drawn sets.
-    mesh_plates: Option<paint::MeshPlates>,
+    /// The overprinting gradient mesh whose flat pieces were drawn last, on their own or in other live art.
+    drawn_mesh: Option<paint::DrawnMesh>,
     /// Whether the art is inside a fallback cell whose nested patterns must explicitly knock out
     /// unless they can overprint.
     tiles_knock_out: bool,

@@ -321,6 +321,24 @@ pub(crate) fn with_readable_settings_folder(doc: &vectorcraft_doc::Document) -> 
     std::borrow::Cow::Owned(kept)
 }
 
+/// `doc` as a native file holds it: [`with_readable_settings_folder`] and, unless the file keeps its
+/// linked images whole (`include_linked`), with a preview for each way its objects show a linked image
+/// ([`crate::cmd::links::with_previews_apart`]).
+pub(super) fn for_native_file(doc: &vectorcraft_doc::Document, include_linked: bool) -> std::borrow::Cow<'_, vectorcraft_doc::Document> {
+    use std::borrow::Cow;
+    match with_readable_settings_folder(doc) {
+        kept if include_linked => kept,
+        Cow::Borrowed(doc) => crate::cmd::links::with_previews_apart(doc),
+        Cow::Owned(kept) => {
+            let apart = match crate::cmd::links::with_previews_apart(&kept) {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(apart) => Some(apart),
+            };
+            Cow::Owned(apart.unwrap_or(kept))
+        }
+    }
+}
+
 /// `path` checked for writing against the automation roots in force.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn may_write(path: &str) -> Result<()> {
@@ -1095,6 +1113,16 @@ pub(crate) fn create_dir(path: &str) -> Result<()> {
     std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
+/// [`create_dir`], and whether this call made the folder itself in an existing one. `false` for a
+/// folder that was there already or whose parent folder was missing too.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
+    may_write(path)?;
+    let made = std::fs::create_dir(path).is_ok();
+    create_dir(path)?;
+    Ok(made)
+}
+
 /// Write `bytes` to a new file at `path`. A file already at `path` is an error and is never
 /// replaced. When the write fails part way, the file it started is removed.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1471,6 +1499,11 @@ pub fn write_file_with(path: &str, _: &mut dyn FnMut(&mut dyn std::io::Write) ->
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn create_dir(path: &str) -> Result<()> {
+    Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
     Err(no_fs(path))
 }
 

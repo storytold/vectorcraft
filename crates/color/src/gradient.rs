@@ -10,12 +10,13 @@ use crate::{Color, ContourGradient};
 
 mod image;
 pub use image::{image_area, shown_area};
+mod inks;
 mod midpoints;
 pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
 mod spot;
 pub use spot::SpotMix;
 mod spread;
-pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded};
+pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded, RunColors};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GradientKind {
@@ -449,18 +450,40 @@ pub struct GradientStop {
     /// looks; separations print the spot ink at `tint` and these plates. `None`: the ink alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plates: Option<[f32; 4]>,
+    /// What the tints of the linked spot ink are mixed from, when that isn't the ink's color
+    /// ([`Self::tint_source`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tints: Option<TintSource>,
+}
+
+/// The RGB color of a spot ink that a CMYK document shows in other CMYK values at 100%, as `.ai` files
+/// define one. Its tints are the RGB color mixed with white. A gradient stop keeps one
+/// ([`GradientStop::tints`]), and so does the document for each such spot swatch.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TintSource {
+    /// The color of the stop or swatch that the source goes with. One given another color has no source.
+    pub shown: Color,
+    /// The RGB color of the ink at 100%.
+    pub ink: Color,
 }
 
 impl GradientStop {
     /// An opaque, unlinked stop of `color` at `offset` with a centred midpoint.
     pub fn new(offset: f32, color: Color) -> Self {
-        Self { offset, color, opacity: 1.0, midpoint: 0.5, swatch: None, tint: 1.0, plates: None }
+        Self { offset, color, opacity: 1.0, midpoint: 0.5, swatch: None, tint: 1.0, plates: None, tints: None }
+    }
+    /// The color at 100% that the tints of the linked spot ink are mixed from, for a linked stop that
+    /// still has the color it was given one with ([`TintSource`]). A change of [`Self::swatch`] alone
+    /// keeps the source: [`Self::set_color`] takes it off.
+    pub fn tint_source(&self) -> Option<Color> {
+        self.tints.filter(|t| self.swatch.is_some() && t.shown == self.color && matches!(t.ink, Color::Rgb { .. })).map(|t| t.ink)
     }
     /// Give the stop `color`, linked to `link` (a global swatch and tint) or unlinked, without
-    /// process plates.
+    /// process plates or a [`TintSource`].
     pub fn set_color(&mut self, color: Color, link: Option<(String, f32)>) {
         self.color = color;
         self.plates = None;
+        self.tints = None;
         (self.swatch, self.tint) = match link {
             Some((n, t)) => (Some(n), t),
             None => (None, 1.0),
@@ -764,22 +787,19 @@ impl Gradient {
     pub fn expanded_stops(&self) -> Vec<(f32, Color, f32)> {
         self.expanded().map(|(t, c, o, _)| (t, c, o)).collect()
     }
-    /// A Classic gradient that moves a midpoint between two different amounts of black ink alone
-    /// ([`Color::black_ink`]: grays, or CMYK colors without cyan, magenta and yellow), for output
-    /// in inks: the midpoints as stops of their own, as [`Self::expanded_stops`] gives them, except
-    /// that the ones between two such colors mix the two amounts of black ink (half of each at the
-    /// midpoint) rather than a display color, which would separate into all four inks. The
-    /// gradient's own stops keep their links.
+    /// A Classic gradient that moves a midpoint between two different colors given in inks (CMYK
+    /// or gray), for output in inks: the midpoints as stops of their own, as
+    /// [`Self::expanded_stops`] gives them, except that the ones between two such colors mix their
+    /// inks (half of each at the midpoint), as the gradient does with its midpoint in the center.
+    /// A display color would separate into other amounts. The gradient's own stops keep their links.
     /// `None` for any other gradient, which [`Self::expanded_stops`] gives as it is.
-    pub fn with_black_midpoints(&self) -> Option<Gradient> {
-        let moved = |w: &[GradientStop]| {
-            w[0].color != w[1].color && w[0].has_moved_midpoint() && w[0].color.black_ink().is_some() && w[1].color.black_ink().is_some()
-        };
+    pub fn with_ink_midpoints(&self) -> Option<Gradient> {
+        let moved = |w: &[GradientStop]| w[0].color != w[1].color && w[0].has_moved_midpoint() && w[0].color.lerp_inks(&w[1].color, 0.5).is_some();
         if self.kind == GradientKind::Freeform || !self.method.is_classic() || !self.stops.windows(2).any(moved) {
             return None;
         }
         let method = self.method;
-        let mix = move |a: &Color, b: &Color, v: f32| a.lerp_black(b, v).unwrap_or_else(|| method.mix(a, b, v));
+        let mix = move |a: &Color, b: &Color, v: f32| a.lerp_inks(b, v).unwrap_or_else(|| method.mix(a, b, v));
         let stops = self
             .expanded_mixed(mix)
             .map(|(t, color, opacity, _, source, _)| {
@@ -792,7 +812,7 @@ impl Gradient {
     }
     /// Whether [`Self::sample_keep_model`] already mixes the stops as ink planes draw them,
     /// linearly in their inks: a Classic gradient whose expanded stops (including generated
-    /// midpoint colors, [`Self::with_black_midpoints`]) are all CMYK or all gray, and a gradient
+    /// midpoint colors, [`Self::with_ink_midpoints`]) are all CMYK or all gray, and a gradient
     /// without stops.
     pub fn mixes_as_inks(&self) -> bool {
         use crate::cms::Model;
@@ -801,19 +821,19 @@ impl Gradient {
         if !self.method.is_classic() || !matches!(model, Model::Cmyk | Model::Gray) {
             return false;
         }
-        let black = self.with_black_midpoints();
-        black.as_ref().unwrap_or(self).expanded().all(|(_, color, _, _)| color.model() == model)
+        let inked = self.with_ink_midpoints();
+        inked.as_ref().unwrap_or(self).expanded().all(|(_, color, _, _)| color.model() == model)
     }
-    /// The gradient as ink planes draw it: [`Self::as_classic_curve`], its midpoints between black
-    /// inks as [`Self::with_black_midpoints`] gives them, with each stop separated into CMYK inks
+    /// The gradient as ink planes draw it: [`Self::as_classic_curve`], its midpoints between colors in
+    /// inks as [`Self::with_ink_midpoints`] gives them, with each stop separated into CMYK inks
     /// by `inks`, so [`Self::sample_keep_model`] mixes the inks linearly between them. `None` when
     /// its stops already mix that way ([`Self::mixes_as_inks`]).
     pub fn in_inks(&self, inks: impl Fn(&Color) -> [f32; 4]) -> Option<Gradient> {
         if self.mixes_as_inks() {
             return None;
         }
-        let black = self.with_black_midpoints();
-        let mut g = black.as_ref().unwrap_or(self).as_classic_curve();
+        let inked = self.with_ink_midpoints();
+        let mut g = inked.as_ref().unwrap_or(self).as_classic_curve();
         for s in &mut g.stops {
             let [c, m, y, k] = inks(&s.color);
             s.color = Color::cmyk(c, m, y, k);
@@ -1522,8 +1542,24 @@ impl GradientGeom {
         self.keep_focal_from(&before);
     }
 
+    /// The shorter turn from gradient angle `from` to `to`, with angles in counterclockwise degrees.
+    /// Within a thousandth of a degree of a half turn, it takes the way whose halfway direction
+    /// points upward, or rightward when both halfway directions are level (a sine of at most 1e-4),
+    /// even if that way is slightly longer.
+    pub fn shorter_turn(from: f64, to: f64) -> f64 {
+        const HALF_TURN: f64 = 180.0 - 1e-3;
+        let turn = (to - from + 180.0).rem_euclid(360.0) - 180.0;
+        if turn.abs() < HALF_TURN {
+            return turn;
+        }
+        // The direction halfway. The other way round passes through the opposite one.
+        let (rise, run) = (from + turn / 2.0).to_radians().sin_cos();
+        let keep = if rise.abs() > 1e-4 { rise > 0.0 } else { run > 0.0 };
+        if keep { turn } else { turn - 360.0_f64.copysign(turn) }
+    }
+
     /// The placement of a `kind` gradient at `t` between this one (0) and `other` (1): the middle,
-    /// length and aspect between theirs, the vector turned the shorter way round, and the focal
+    /// length and aspect between theirs, the vector turned by [`Self::shorter_turn`], and the focal
     /// point between their places in the extent ellipses. A vector without length takes the other's
     /// direction. Between a conic and a mirrored one, the sweep turns over halfway.
     pub fn lerp(&self, other: &Self, kind: GradientKind, t: f64) -> Self {
@@ -1537,8 +1573,8 @@ impl GradientGeom {
             (false, true) => (v.atan2(), v.atan2()),
             _ => (u.atan2(), v.atan2()),
         };
-        let half = std::f64::consts::PI;
-        let turn = (to - from + half).rem_euclid(2.0 * half) - half;
+        // Vector angles run clockwise on the page, gradient angles counterclockwise.
+        let turn = -Self::shorter_turn(-from.to_degrees(), -to.to_degrees()).to_radians();
         let vector = Vec2::from_angle(from + turn * t) * mix(u.hypot(), v.hypot());
         let mut out = self.with_vector(kind, self.middle(kind).lerp(other.middle(kind), t), vector);
         out.aspect = mix(self.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { self.aspect } else { other.aspect });

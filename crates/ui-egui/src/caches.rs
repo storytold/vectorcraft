@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -152,7 +152,7 @@ pub struct CanvasCache {
     pub slices: Option<SliceCache>,
     /// The art the auto slices of [`Self::slices`] cover, brush art and effects included.
     pub slice_reach: Option<SliceReach>,
-    /// The print tiling's pages for the document revision, PPD file stamp and stroke trimming key (View → Show Print Tiling).
+    /// The print tiling's pages for the document revision, PPD file stamp and live art inputs (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
     /// When the cached tiling last failed, for bounded retries of an unchanged PPD.
     pub print_tiling_failed: Option<crate::print::PpdInstant>,
@@ -359,6 +359,8 @@ pub struct CanvasCache {
     pub images_with_other_art: Option<((u64, u64), bool)>,
     /// Whether the Smooth tool can work on the selection's paths, for (document uid, revision).
     pub smooth_paths: Option<((u64, u64), bool)>,
+    /// Whether a selected object shows an outline for Live Paint: the Quick Actions read it on each frame.
+    pub(crate) live_paint_outline: Cell<Option<LivePaintOutlineCache>>,
     /// What the Contextual Task Bar keeps of its members between passes.
     pub task_bar_members: crate::canvas::task_bar::members::MemberState,
     /// Whether the selection mixes colours, for (document uid, revision): the Properties panel's
@@ -619,8 +621,22 @@ pub struct SymbolInstances {
     pub shared: Option<Option<String>>,
 }
 
-/// [`CanvasCache::print_tiling`]: pages for (document uid, revision), the PPD file stamp and stroke trimming.
-pub type PrintTilingCache = (((u64, u64), Option<crate::print::PpdStamp>, u64), std::sync::Arc<Vec<vectorcraft_pdf::TilingPage>>);
+/// [`CanvasCache::print_tiling`]: pages and the inputs of the completed layout.
+pub type PrintTilingCache = (PrintTilingInputs, Arc<Vec<vectorcraft_pdf::TilingPage>>);
+
+/// Layout inputs and the last comparison of the document's held placed files.
+pub struct PrintTilingInputs {
+    /// The document uid and revision, PPD stamp, stroke trimming, plug-ins and font layout.
+    pub(crate) key: ((u64, u64), Option<crate::print::PpdStamp>, [u64; 3]),
+    /// The process-wide read revision at which the document's placed reads were last checked.
+    pub(crate) checked_reads: u64,
+    /// The document's full parsed files, including the files that they place.
+    pub(crate) placed_reads: Vec<u64>,
+}
+
+/// [`CanvasCache::live_paint_outline`]: whether a selected object shows an outline, for (document uid,
+/// revision, plug-ins, type layout inputs).
+pub(crate) type LivePaintOutlineCache = ((u64, u64, u64, u64), bool);
 
 /// [`CanvasCache::shape_angle`]: the selected live shape's angle, for (document uid, revision, kind
 /// of shape).
@@ -710,6 +726,9 @@ pub struct CacheKey {
     /// General › Show Clipped Art in Isolation Mode, while something is isolated
     /// ([`vectorcraft_render::RenderOptions::clipped_art_in_isolation`]).
     pub clipped_art: bool,
+    /// Tenths of a percent (`0..=1000`) for non-isolated artwork opacity in isolation mode
+    /// ([`vectorcraft_render::RenderOptions::isolation_dim`]).
+    pub isolation_dim: u16,
     /// Appearance of Black › On Screen › Display All Blacks as Rich Black
     /// ([`vectorcraft_render::RenderOptions::rich_black`]).
     pub rich_black: bool,

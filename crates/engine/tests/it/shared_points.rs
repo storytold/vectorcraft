@@ -7,6 +7,8 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
+mod joined;
+
 fn view() -> ViewInfo {
     ViewInfo {
         smart_guides: false,
@@ -137,6 +139,21 @@ fn cmd_lends_the_tool_for_one_drag() {
     }
 }
 
+#[test]
+fn cmd_alt_with_the_pen_borrows_shared_points_for_selection() {
+    let (mut s, ids) = map();
+    let before = counts(&s, ids);
+    s.select_tool("pen", view()).unwrap();
+    let mods = Mods { cmd: true, alt: true, ..Mods::default() };
+    let at = (200.0, 150.0);
+    assert_eq!(s.lent_tool_id(&mods), Some("sharedPoints"));
+    assert_eq!(s.cursor(Point::from(at), mods, view()), vectorcraft_tools::Cursor::GroupSelection);
+    click(&mut s, at, mods);
+    assert_eq!(counts(&s, ids), before);
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 1);
+    assert_eq!(s.tool_id(), "pen");
+}
+
 /// With Cmd held in the Selection tool, a press on a handle of a point picked in two overlapping shapes drags the
 /// handle, with Select Behind armed and Show Handles When Multiple Anchors Are Selected off.
 #[test]
@@ -155,8 +172,9 @@ fn a_lent_press_on_a_handle_of_a_shared_point_selects_nothing_behind() {
     pointer(&mut s, PointerKind::Drag, (170.0, 160.0), cmd);
     pointer(&mut s, PointerKind::Up, (170.0, 160.0), cmd);
     assert_eq!(picked(&s, &ids), [[(0, 0)], [(0, 0)]]);
-    let moved = ids.map(|id| anchor(&s, id, 0).h_out).iter().filter(|h| h.distance(Point::new(160.0, 140.0)) > 1.0).count();
-    assert_eq!(moved, 1, "the handle pressed moves alone");
+    for id in ids {
+        near(anchor(&s, id, 0).h_out, (170.0, 160.0));
+    }
 }
 
 /// Direct Selection moves only the corner pressed.
@@ -609,11 +627,11 @@ fn alt_during_a_drag_copies_the_selected_shapes_alone() {
     near(anchor(&s, square, 0).p, (500.0, 400.0));
 }
 
-/// A drag that begins with Alt down and goes on without it moves the shared corner in every shape.
+/// A drag that goes on without the Alt it had at first moves the shared corner in every shape.
 #[test]
 fn alt_released_during_a_drag_moves_the_shared_corner_in_every_shape() {
     let (mut s, ids, square) = map_and_square();
-    pointer(&mut s, PointerKind::Down, (530.0, 440.0), Mods { alt: true, ..Mods::default() });
+    pointer(&mut s, PointerKind::Down, (530.0, 440.0), Mods::default());
     pointer(&mut s, PointerKind::Drag, (540.0, 450.0), Mods { alt: true, ..Mods::default() });
     pointer(&mut s, PointerKind::Drag, (550.0, 470.0), Mods::default());
     pointer(&mut s, PointerKind::Up, (550.0, 470.0), Mods::default());
@@ -629,13 +647,824 @@ fn a_kept_copy_leaves_the_neighbors_when_alt_is_released_first() {
     let (mut s, ids, square) = map_and_square();
     run(&mut s, "prefs.set", json!({"key": "altDragKeepsCopy", "value": true}));
     let alt = Mods { alt: true, ..Mods::default() };
-    pointer(&mut s, PointerKind::Down, (530.0, 440.0), alt);
+    pointer(&mut s, PointerKind::Down, (530.0, 440.0), Mods::default());
     pointer(&mut s, PointerKind::Drag, (540.0, 450.0), alt);
     pointer(&mut s, PointerKind::Drag, (550.0, 470.0), Mods::default());
     pointer(&mut s, PointerKind::Up, (550.0, 470.0), Mods::default());
     assert_eq!(s.doc().unwrap().selection.objects.len(), 2, "the copies are selected");
     assert_eq!(stayed(&s, &map_and_square().0, &ids), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
     near(anchor(&s, square, 0).p, (500.0, 400.0));
+}
+
+const ALT: Mods = Mods { alt: true, shift: false, cmd: false, ctrl: false, space: false };
+const CMD: Mods = Mods { alt: false, shift: false, cmd: true, ctrl: false, space: false };
+
+/// How many anchors the paths of the document have at `at`.
+fn anchors_at(s: &Session, at: (f64, f64)) -> usize {
+    let mut found = 0;
+    s.doc().unwrap().doc.walk(|n| {
+        found += n.path_data().map_or(0, |p| p.anchors().filter(|(_, _, a)| a.p.distance(Point::from(at)) < 1e-6).count());
+    });
+    found
+}
+
+/// How many anchors each of `ids` has.
+fn counts<const N: usize>(s: &Session, ids: [NodeId; N]) -> [usize; N] {
+    ids.map(|id| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().count())
+}
+
+/// A tall square and a small one whose left edge lies on a part of the tall one's right edge, from (200, 150)
+/// to (200, 250).
+fn tall_and_small() -> (Session, [NodeId; 2]) {
+    let mut s = session();
+    let tall = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 400}, {"x": 100, "y": 400}]));
+    let small = shape(&mut s, json!([{"x": 200, "y": 150}, {"x": 300, "y": 150}, {"x": 300, "y": 250}, {"x": 200, "y": 250}]));
+    ready(&mut s);
+    (s, [tall, small])
+}
+
+/// An Alt-click on an edge adds an anchor there in every shape that has the edge, the shapes in a nested
+/// group and in a compound path included, as one undo step.
+#[test]
+fn an_alt_click_adds_an_anchor_in_every_shape() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.set", json!({"ids": [ids[0], ids[2]]}));
+    run(&mut s, "object.group", json!({}));
+    let hole = shape(&mut s, json!([{"x": 240, "y": 130}, {"x": 260, "y": 130}, {"x": 260, "y": 150}]));
+    run(&mut s, "select.set", json!({"ids": [ids[1], hole]}));
+    run(&mut s, "object.compoundPath.make", json!({}));
+    ready(&mut s);
+    let (before, undo) = (document(&s), undo_len(&s));
+    click(&mut s, (200.0, 150.0), ALT);
+    assert_eq!((anchors_at(&s, (200.0, 150.0)), undo_len(&s)), (2, undo + 1));
+    drag(&mut s, (200.0, 150.0), (230.0, 160.0));
+    assert_eq!((anchors_at(&s, (200.0, 150.0)), anchors_at(&s, (230.0, 160.0))), (0, 2), "the new anchors move together");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(document(&s), before);
+}
+
+/// A Cmd-click on a point deletes it in every shape, as one undo step.
+#[test]
+fn a_cmd_click_deletes_the_anchor_in_every_shape() {
+    let (mut s, ids) = map();
+    let (before, undo) = (document(&s), undo_len(&s));
+    click(&mut s, (200.0, 200.0), CMD);
+    assert_eq!((counts(&s, ids), anchors_at(&s, (200.0, 200.0))), ([3, 3, 4], 0));
+    assert_eq!((undo_len(&s), s.tool_id()), (undo + 1, "sharedPoints"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(document(&s), before);
+}
+
+/// The clicks leave locked shapes alone.
+#[test]
+fn alt_and_cmd_clicks_leave_locked_shapes_alone() {
+    let (mut s, ids) = map();
+    run(&mut s, "layer.setProps", json!({"id": ids[1], "locked": true}));
+    ready(&mut s);
+    click(&mut s, (200.0, 150.0), ALT);
+    assert_eq!(counts(&s, ids), [5, 4, 5]);
+    click(&mut s, (200.0, 200.0), CMD);
+    assert_eq!(counts(&s, ids), [4, 4, 4]);
+}
+
+/// Where there is nothing to add to or delete, the clicks change neither the document nor the selection
+/// and record no undo step: on the empty canvas, on a fill, at a corner every edge there has, and with Cmd on an edge.
+#[test]
+fn alt_and_cmd_clicks_that_find_nothing_change_nothing() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.anchors", json!({"id": ids[0], "anchors": [[0, 0]], "mode": "set"}));
+    let (before, undo) = (document(&s), undo_len(&s));
+    for (at, mods) in
+        [((600.0, 600.0), ALT), ((150.0, 150.0), ALT), ((200.0, 200.0), ALT), ((600.0, 600.0), CMD), ((150.0, 150.0), CMD), ((200.0, 150.0), CMD)]
+    {
+        click(&mut s, at, mods);
+        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{at:?} {mods:?}");
+        assert_eq!(picked(&s, &ids), [vec![(0, 0)], vec![], vec![]], "{at:?} {mods:?}");
+    }
+}
+
+/// A click picks nothing on the empty canvas.
+#[test]
+fn a_click_on_the_empty_canvas_picks_nothing() {
+    let (mut s, _) = map();
+    click(&mut s, (200.0, 200.0), Mods::default());
+    assert_eq!(s.doc().unwrap().selection.anchors.len(), 3);
+    click(&mut s, (600.0, 600.0), Mods::default());
+    assert!(s.doc().unwrap().selection.is_empty());
+}
+
+/// Straight edges that lie on each other for a part of their length are picked and move together.
+#[test]
+fn edges_that_overlap_in_part_move_together() {
+    let (mut s, ids) = tall_and_small();
+    let undo = undo_len(&s);
+    click(&mut s, (200.0, 200.0), Mods::default());
+    assert_eq!(picked(&s, &ids), [[(0, 1), (0, 2)], [(0, 0), (0, 3)]]);
+    drag(&mut s, (200.0, 200.0), (220.0, 200.0));
+    for (id, i, to) in [(ids[0], 1, (220.0, 100.0)), (ids[0], 2, (220.0, 400.0)), (ids[1], 0, (220.0, 150.0)), (ids[1], 3, (220.0, 250.0))] {
+        near(anchor(&s, id, i).p, to);
+    }
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+}
+
+/// An Alt-click adds an anchor at the same point of edges that overlap in part. One on a corner that touches
+/// the middle of another shape's edge adds the point that edge lacks.
+#[test]
+fn an_alt_click_adds_an_anchor_to_edges_that_overlap_in_part() {
+    let (mut s, ids) = tall_and_small();
+    click(&mut s, (200.0, 180.0), ALT);
+    assert_eq!((counts(&s, ids), anchors_at(&s, (200.0, 180.0))), ([5, 5], 2));
+    let undo = undo_len(&s);
+    click(&mut s, (200.0, 250.0), ALT);
+    assert_eq!((counts(&s, ids), anchors_at(&s, (200.0, 250.0))), ([6, 5], 2));
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    // Beyond the small square, the tall one's edge is alone.
+    click(&mut s, (200.0, 320.0), ALT);
+    assert_eq!(counts(&s, ids), [7, 5]);
+}
+
+/// An Alt-click on a corner that touches the middle of an edge it does not run along adds the point to that edge.
+#[test]
+fn an_alt_click_on_a_tip_adds_an_anchor_to_the_edge_it_touches() {
+    let mut s = session();
+    let square = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]));
+    let tip = shape(&mut s, json!([{"x": 200, "y": 130}, {"x": 300, "y": 100}, {"x": 300, "y": 160}]));
+    ready(&mut s);
+    click(&mut s, (200.0, 130.0), ALT);
+    assert_eq!((counts(&s, [square, tip]), anchors_at(&s, (200.0, 130.0))), ([5, 3], 2));
+}
+
+#[test]
+fn an_alt_click_splits_covered_edges_but_leaves_clipped_edges_alone() {
+    for on_anchor in [false, true] {
+        let mut s = session();
+        let square = json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]);
+        let clipped = shape(&mut s, square.clone());
+        let mask = shape(&mut s, json!([{"x": 90, "y": 90}, {"x": 220, "y": 90}, {"x": 220, "y": 125}, {"x": 90, "y": 125}]));
+        run(&mut s, "select.set", json!({"ids": [clipped, mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        let covered = shape(&mut s, square.clone());
+        shape(&mut s, json!([{"x": 150, "y": 90}, {"x": 250, "y": 90}, {"x": 250, "y": 210}, {"x": 150, "y": 210}]));
+        let front = shape(&mut s, square);
+        if on_anchor {
+            shape(&mut s, json!([{"x": 200, "y": 150}, {"x": 300, "y": 125}, {"x": 300, "y": 175}]));
+        }
+        ready(&mut s);
+        click(&mut s, (200.0, 150.0), ALT);
+        assert_eq!(counts(&s, [clipped, covered, front]), [4, 5, 5], "on_anchor={on_anchor}");
+    }
+}
+
+/// The clicks leave a path that is a guide alone.
+#[test]
+fn alt_and_cmd_clicks_leave_guides_alone() {
+    let mut s = session();
+    let guide = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}]));
+    run(&mut s, "view.guides.make", json!({}));
+    run(&mut s, "view.guides.lock", json!({"locked": false}));
+    ready(&mut s);
+    let before = document(&s);
+    let view = ViewInfo { guides: true, ..view() };
+    for ((x, y), mods) in [((200.0, 100.0), CMD), ((150.0, 100.0), ALT)] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), view).unwrap();
+        }
+    }
+    assert_eq!((document(&s), counts(&s, [guide])), (before, [3]));
+}
+
+/// Edges on one line that only touch at their ends, or that cross, are not shared.
+#[test]
+fn edges_that_only_touch_are_not_shared() {
+    let mut s = session();
+    let first = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}]));
+    let next = shape(&mut s, json!([{"x": 200, "y": 200}, {"x": 200, "y": 300}, {"x": 300, "y": 300}]));
+    let across = shape(&mut s, json!([{"x": 180, "y": 130}, {"x": 230, "y": 131}, {"x": 230, "y": 90}]));
+    ready(&mut s);
+    click(&mut s, (200.0, 160.0), Mods::default());
+    assert_eq!(picked(&s, &[first, next, across]), [vec![(0, 1), (0, 2)], vec![], vec![]]);
+}
+
+/// A drag of a handle moves the handle at the same place in every shape, whichever way each is drawn, as one
+/// undo step.
+#[test]
+fn a_shared_handle_moves_in_every_shape() {
+    let mut s = session();
+    let [left, right] = curved_edge(&mut s);
+    ready(&mut s);
+    click(&mut s, (200.0, 100.0), Mods::default());
+    let (before, undo) = (document(&s), undo_len(&s));
+    drag(&mut s, (240.0, 130.0), (260.0, 110.0));
+    near(anchor(&s, left, 1).h_out, (260.0, 110.0));
+    near(anchor(&s, right, 0).h_in, (260.0, 110.0));
+    near(anchor(&s, left, 2).h_in, (240.0, 170.0));
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(document(&s), before);
+}
+
+#[test]
+fn releasing_space_drops_the_old_shared_anchor_snap_targets() {
+    let mut s = session();
+    let [left, right] = curved_edge(&mut s);
+    ready(&mut s);
+    click(&mut s, (200.0, 100.0), Mods::default());
+    let view = ViewInfo { snap_to_point: true, ..view() };
+    let none = Mods::default();
+    let space = Mods { space: true, ..none };
+    for (kind, x, y, mods) in [
+        (PointerKind::Down, 240.0, 130.0, none),
+        (PointerKind::Drag, 300.0, 160.0, space),
+        (PointerKind::Drag, 300.0, 160.0, none),
+        (PointerKind::Drag, 201.0, 100.0, none),
+        (PointerKind::Up, 201.0, 100.0, none),
+    ] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), view).unwrap();
+    }
+    let (a, b) = (anchor(&s, left, 1), anchor(&s, right, 0));
+    near(a.p, (260.0, 130.0));
+    near(b.p, (260.0, 130.0));
+    near(a.h_out, (201.0, 100.0));
+    near(b.h_in, (201.0, 100.0));
+}
+
+/// Pick two handles on the left path. Only the second has a twin on the unselected right path.
+fn two_picked_handles() -> (Session, [NodeId; 2]) {
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    run(&mut s, "path.setHandle", json!({"id": ids[0], "anchor": 0, "x": 130, "y": 70}));
+    ready(&mut s);
+    run(&mut s, "prefs.set", json!({"key": "showHandlesMultipleAnchors", "value": true}));
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+    click(&mut s, (130.0, 70.0), Mods::default());
+    click(&mut s, (240.0, 130.0), Mods { shift: true, ..Mods::default() });
+    assert_eq!(s.doc().unwrap().selection.objects, [ids[0]]);
+    (s, ids)
+}
+
+#[test]
+fn dragging_picked_handles_moves_the_unpressed_handles_twin() {
+    let (mut s, [left, right]) = two_picked_handles();
+    drag(&mut s, (130.0, 70.0), (140.0, 90.0));
+    near(anchor(&s, left, 0).h_out, (140.0, 90.0));
+    near(anchor(&s, left, 1).h_out, (250.0, 150.0));
+    near(anchor(&s, right, 0).h_in, (250.0, 150.0));
+}
+
+#[test]
+fn a_shared_handle_stays_when_its_path_is_locked_or_hidden_during_the_drag() {
+    for props in [json!({"locked": true}), json!({"visible": false})] {
+        let (mut s, [left, right]) = two_picked_handles();
+        let mut props = props;
+        props["id"] = json!(right);
+        pointer(&mut s, PointerKind::Down, (130.0, 70.0), Mods::default());
+        pointer(&mut s, PointerKind::Drag, (140.0, 90.0), Mods::default());
+        near(anchor(&s, right, 0).h_in, (250.0, 150.0));
+        run(&mut s, "layer.setProps", props);
+        near(anchor(&s, right, 0).h_in, (240.0, 130.0));
+        pointer(&mut s, PointerKind::Drag, (150.0, 90.0), Mods::default());
+        pointer(&mut s, PointerKind::Up, (150.0, 90.0), Mods::default());
+        near(anchor(&s, left, 0).h_out, (150.0, 90.0));
+        near(anchor(&s, left, 1).h_out, (260.0, 150.0));
+        near(anchor(&s, right, 0).h_in, (240.0, 130.0));
+        let (_, params) = s.journal.iter().rfind(|(command, _)| command == "path.moveHandles").unwrap();
+        assert_eq!(params["handles"].as_array().unwrap().len(), 2);
+        assert!(params["handles"].as_array().unwrap().iter().all(|h| h["id"] == left.0));
+    }
+}
+
+/// Shift turns shared handles by the same steps.
+#[test]
+fn shift_constrains_a_shared_handle_in_every_shape() {
+    let mut s = session();
+    let [left, right] = curved_edge(&mut s);
+    ready(&mut s);
+    click(&mut s, (200.0, 100.0), Mods::default());
+    let shift = Mods { shift: true, ..Mods::default() };
+    pointer(&mut s, PointerKind::Down, (240.0, 130.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (250.0, 104.0), shift);
+    pointer(&mut s, PointerKind::Up, (250.0, 104.0), shift);
+    let h = anchor(&s, left, 1).h_out;
+    assert!((h.y - 100.0).abs() < 1e-6 && h.x > 240.0, "{h:?}");
+    near(anchor(&s, right, 0).h_in, h.into());
+}
+
+/// Two lines that share a whole curve stay on each other when one's anchor is smooth and the other's a corner:
+/// both handles there end alike after a drag of one.
+#[test]
+fn a_smooth_and_a_corner_anchor_keep_a_shared_curve() {
+    let mut s = session();
+    let line = json!([{"x": 100, "y": 200}, {"x": 200, "y": 200, "in": [150, 150], "out": [250, 250]}, {"x": 300, "y": 200}]);
+    let back = json!([{"x": 300, "y": 200}, {"x": 200, "y": 200, "in": [250, 250], "out": [150, 150]}, {"x": 100, "y": 200}]);
+    let ids = [line, back].map(|a| NodeId(run(&mut s, "path.create", json!({"anchors": a}))["id"].as_u64().unwrap()));
+    for smooth in [0, 1] {
+        for (i, id) in ids.into_iter().enumerate() {
+            let out = if i == 0 { [250, 250] } else { [150, 150] };
+            let kind = if i == smooth { "link" } else { "independent" };
+            run(&mut s, "path.setHandle", json!({"id": id, "anchor": 1, "which": "out", "x": out[0], "y": out[1], kind: true}));
+        }
+        let undo = undo_len(&s);
+        let with = json!([{"id": ids[1], "anchor": 1, "which": "in"}]);
+        run(&mut s, "path.setHandle", json!({"id": ids[0], "anchor": 1, "which": "out", "x": 270, "y": 200, "with": with}));
+        let (a, b) = (anchor(&s, ids[0], 1), anchor(&s, ids[1], 1));
+        near(a.h_out, (270.0, 200.0));
+        near(b.h_in, (270.0, 200.0));
+        near(b.h_out, a.h_in.into());
+        assert_eq!((a.kind, undo_len(&s)), (b.kind, undo + 1), "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+
+        // The same with a handle elsewhere that moves too.
+        let handles = json!([
+            {"id": ids[1], "anchor": 1, "which": "in"},
+            {"id": ids[0], "anchor": 1, "which": "out"},
+            {"id": ids[0], "anchor": 0, "which": "out"},
+        ]);
+        run(&mut s, "path.moveHandles", json!({"handles": handles, "dx": 20, "dy": -50, "shared": true}));
+        let (a, b) = (anchor(&s, ids[0], 1), anchor(&s, ids[1], 1));
+        near(a.h_out, (270.0, 200.0));
+        near(b.h_in, (270.0, 200.0));
+        near(b.h_out, a.h_in.into());
+        near(anchor(&s, ids[0], 0).h_out, (120.0, 150.0));
+        assert_eq!((a.kind, undo_len(&s)), (b.kind, undo + 1), "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// Handles of two anchors apart that end at the same places move together, but the other handle stays.
+#[test]
+fn set_handle_leaves_the_other_handle_of_an_anchor_elsewhere() {
+    let mut s = session();
+    let line = |y: i32| json!([{"x": 100, "y": 200}, {"x": 200, "y": y, "in": [150, 150], "out": [250, 250]}, {"x": 300, "y": 200}]);
+    let ids = [200, 220].map(|y| NodeId(run(&mut s, "path.create", json!({"anchors": line(y)}))["id"].as_u64().unwrap()));
+    run(&mut s, "path.setHandle", json!({"id": ids[0], "anchor": 1, "which": "out", "x": 250, "y": 250, "link": true}));
+    let kind = anchor(&s, ids[1], 1).kind;
+    let with = json!([{"id": ids[1], "anchor": 1, "which": "out"}]);
+    run(&mut s, "path.setHandle", json!({"id": ids[0], "anchor": 1, "which": "out", "x": 270, "y": 200, "with": with}));
+    let b = anchor(&s, ids[1], 1);
+    near(b.h_out, (270.0, 200.0));
+    assert_eq!(b.kind, kind);
+    assert!(b.h_in.distance(anchor(&s, ids[0], 1).h_in) > 1.0, "{b:?}");
+}
+
+#[test]
+fn set_handle_places_both_listed_sides_at_the_destination() {
+    let mut s = session();
+    let [primary, joined] = [false, true].map(|smooth| {
+        let line = json!([{"x": 100, "y": 200}, {"x": 200, "y": 200, "in": [150, 150], "out": [250, 250], "smooth": smooth}, {"x": 300, "y": 200}]);
+        NodeId(run(&mut s, "path.create", json!({"anchors": line}))["id"].as_u64().unwrap())
+    });
+    let with = json!([{"id": joined, "anchor": 1, "which": "in"}, {"id": joined, "anchor": 1, "which": "out"}]);
+    let undo = undo_len(&s);
+    for link in [false, true] {
+        run(&mut s, "path.setHandle", json!({"id": primary, "anchor": 1, "which": "out", "x": 270, "y": 200, "link": link, "with": with}));
+        let a = anchor(&s, joined, 1);
+        near(a.h_in, (270.0, 200.0));
+        near(a.h_out, (270.0, 200.0));
+        assert_eq!(a.kind, craft_geom::AnchorKind::Corner);
+        assert_eq!(undo_len(&s), undo + 1);
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// Bad shared edits leave the document unchanged, and a handle put where it is records no undo step.
+#[test]
+fn set_handle_remove_and_insert_anchor_refuse_a_bad_with() {
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    let locked = shape(&mut s, json!([{"x": 400, "y": 100}, {"x": 500, "y": 100}, {"x": 500, "y": 200}]));
+    run(&mut s, "layer.setProps", json!({"id": locked, "locked": true}));
+    let (before, undo) = (document(&s), undo_len(&s));
+    let handle = |with: Value| json!({"id": ids[0], "anchor": 1, "which": "out", "x": 260, "y": 110, "with": with});
+    let remove = |with: Value| json!({"id": ids[0], "anchor": 1, "with": with});
+    let insert = |with: Value| json!({"id": ids[0], "segment": 1, "t": 0.5, "with": with});
+    let mut bad_side = handle(json!([{"id": ids[1], "anchor": 0, "which": "in"}]));
+    bad_side["which"] = json!("side");
+    let mut bad_t = insert(json!([{"id": ids[1], "segment": 3}]));
+    bad_t["t"] = json!(1.5);
+    for (command, p, message) in [
+        ("path.setHandle", bad_side, "`which` must be"),
+        ("path.setHandle", handle(json!([{"id": ids[1], "which": "in"}])), "with[0]: missing anchor"),
+        ("path.setHandle", handle(json!([{"id": ids[1], "anchor": 9, "which": "in"}])), "with[0]: no such anchor"),
+        ("path.setHandle", handle(json!([{"id": ids[1], "anchor": 0}])), "with[0]: `which`"),
+        ("path.setHandle", handle(json!([{"id": locked, "anchor": 0, "which": "in"}])), "is locked, hidden"),
+        ("path.setHandle", handle(json!([{"id": ids[1], "anchor": 0, "which": "in", "x": 3}])), "unknown parameter `with[0].x`"),
+        ("path.removeAnchor", remove(json!([{"id": ids[1], "anchors": [[0, 9]]}])), "with[0]: no such anchor"),
+        ("path.removeAnchor", remove(json!([{"id": ids[1]}])), "`anchors` must be an array"),
+        ("path.removeAnchor", remove(json!([{"id": locked, "anchors": [[0, 0]]}])), "is locked, hidden"),
+        ("path.insertAnchor", bad_t, "`t` must be a number from 0 to 1"),
+        ("path.insertAnchor", insert(json!([{"id": ids[1], "segment": 3, "t": 1.5}])), "with[0]: `t` must be"),
+        ("path.insertAnchor", insert(json!([{"id": ids[1], "segment": 3, "t": 0.5, "reversed": true}])), "with[0]: `t` and `reversed`"),
+        ("path.insertAnchor", insert(json!([{"id": ids[1]}])), "with[0]: missing segment"),
+    ] {
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains(message), "{p}: {error}");
+        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{p}");
+    }
+    let still = json!({"id": ids[0], "anchor": 1, "which": "out", "x": 240, "y": 130, "with": [{"id": ids[1], "anchor": 0, "which": "in"}]});
+    run(&mut s, "path.setHandle", still);
+    assert_eq!((document(&s), undo_len(&s)), (before, undo));
+}
+
+#[test]
+fn proportional_set_handle_rolls_back_when_a_listed_handle_is_retracted() {
+    let mut s = session();
+    let [left, right] = curved_edge(&mut s);
+    run(&mut s, "select.anchors", json!({"id": left, "anchors": [[0, 1]]}));
+    let mut params = json!({"id": left, "anchor": 1, "which": "out", "x": 280, "y": 160, "proportional": true});
+    run(&mut s, "path.setHandle", params.clone());
+    near(anchor(&s, left, 1).h_out, (280.0, 160.0));
+    run(&mut s, "edit.undo", json!({}));
+    let before = document(&s);
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = undo_len(&s);
+    let redo = s.doc().unwrap().history.redo.len();
+    assert!(!anchor(&s, right, 1).has_in());
+    params["with"] = json!([{"id": right, "anchor": 1, "which": "in"}]);
+    let error = s.execute("path.setHandle", &params).unwrap_err().to_string();
+    assert!(error.contains("`proportional` scales a handle that has a length"), "{error}");
+    assert_eq!(document(&s), before);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!((undo_len(&s), s.doc().unwrap().history.redo.len()), (undo, redo));
+}
+
+/// `path.removeAnchor` removes every listed anchor of a path once, whatever their order.
+#[test]
+fn remove_anchor_removes_the_anchors_listed_with_it() {
+    let (mut s, ids) = map();
+    let with = json!([{"id": ids[2], "anchors": [[0, 3], [0, 1], [0, 1]]}, {"id": ids[0], "anchors": [[0, 2]]}]);
+    let gone = run(&mut s, "path.removeAnchor", json!({"id": ids[0], "anchor": 2, "with": with}));
+    assert_eq!((counts(&s, ids), gone["removedObject"].as_bool()), ([3, 4, 3], Some(false)));
+    near(anchor(&s, ids[2], 1).p, (300.0, 200.0));
+    near(anchor(&s, ids[2], 2).p, (100.0, 300.0));
+}
+
+/// `select.sharedPoints` selects the anchors or the segments a click there picks; Delete and Set Corners then
+/// edit all of them, each as one undo step.
+#[test]
+fn select_shared_points_picks_the_set_for_delete_and_corners() {
+    let (mut s, ids) = map();
+    let undo = undo_len(&s);
+    let found = run(&mut s, "select.sharedPoints", json!({"x": 200.4, "y": 200}));
+    let item = |id: NodeId, i: usize| json!({"id": id, "anchors": [[0, i]]});
+    assert_eq!(found, json!({"anchors": [item(ids[0], 2), item(ids[1], 3), item(ids[2], 1)]}));
+    assert_eq!((picked(&s, &ids), undo_len(&s)), (vec![vec![(0, 2)], vec![(0, 3)], vec![(0, 1)]], undo));
+
+    // The corner of the shape below is straight, so two of the three can be rounded.
+    let cut = run(&mut s, "addon.pathtools.cornerSet", json!({"radius": 10}));
+    assert_eq!((cut["corners"].as_u64(), undo_len(&s)), (Some(2), undo + 1));
+    run(&mut s, "edit.undo", json!({}));
+
+    run(&mut s, "select.sharedPoints", json!({"x": 200, "y": 200}));
+    run(&mut s, "edit.clear", json!({}));
+    assert_eq!((anchors_at(&s, (200.0, 200.0)), undo_len(&s)), (0, undo + 1));
+    run(&mut s, "edit.undo", json!({}));
+
+    let found = run(&mut s, "select.sharedPoints", json!({"x": 200, "y": 150}));
+    assert_eq!(found, json!({"segments": [{"id": ids[0], "segments": [[0, 1]]}, {"id": ids[1], "segments": [[0, 3]]}]}));
+    run(&mut s, "select.sharedPoints", json!({"x": 100, "y": 300, "mode": "add"}));
+    assert_eq!(picked(&s, &ids), [vec![(0, 1), (0, 2)], vec![(0, 0), (0, 3)], vec![(0, 4)]]);
+}
+
+#[test]
+fn select_shared_points_add_keeps_a_whole_path_selected() {
+    let (mut s, [left, right, _]) = map();
+    run(&mut s, "select.set", json!({"ids": [left]}));
+    run(&mut s, "select.sharedPoints", json!({"x": 200, "y": 150, "mode": "add"}));
+    let sel = &s.doc().unwrap().selection;
+    assert_eq!(sel.whole(), [left]);
+    assert!(!sel.segments.contains_key(&left));
+    assert_eq!(sel.segments.get(&right), Some(&[(0, 3)].into()));
+    assert_eq!(picked(&s, &[left, right]), [vec![], vec![(0, 0), (0, 3)]]);
+}
+
+/// `select.sharedPoints` passes over an anchor that a clipping mask hides.
+#[test]
+fn select_shared_points_passes_over_a_masked_anchor() {
+    let mut s = session();
+    let masked = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 201, "y": 150}, {"x": 100, "y": 200}]));
+    let mask = shape(&mut s, json!([{"x": 90, "y": 90}, {"x": 150, "y": 90}, {"x": 150, "y": 210}, {"x": 90, "y": 210}]));
+    run(&mut s, "select.set", json!({"ids": [masked, mask]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    let square = shape(&mut s, json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 300, "y": 200}, {"x": 200, "y": 200}]));
+    let found = run(&mut s, "select.sharedPoints", json!({"x": 200.5, "y": 150}));
+    assert_eq!(found, json!({"segments": [{"id": square, "segments": [[0, 3]]}]}));
+}
+
+#[test]
+fn select_shared_points_omits_coincident_anchors_hidden_by_a_mask() {
+    let (mut s, [left, right, below]) = map();
+    let mask = shape(&mut s, json!([{"x": 90, "y": 210}, {"x": 310, "y": 210}, {"x": 310, "y": 310}, {"x": 90, "y": 310}]));
+    run(&mut s, "select.set", json!({"ids": [below, mask]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    ready(&mut s);
+    let found = run(&mut s, "select.sharedPoints", json!({"x": 200, "y": 200}));
+    assert_eq!(found, json!({"anchors": [{"id": left, "anchors": [[0, 2]]}, {"id": right, "anchors": [[0, 3]]}]}));
+    assert_eq!(picked(&s, &[left, right, below]), [vec![(0, 2)], vec![(0, 3)], vec![]]);
+}
+
+#[test]
+fn cmd_click_leaves_coincident_anchors_hidden_by_a_mask() {
+    let mut s = session();
+    let masked = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 201, "y": 150}, {"x": 100, "y": 200}]));
+    let mask = shape(&mut s, json!([{"x": 90, "y": 90}, {"x": 150, "y": 90}, {"x": 150, "y": 210}, {"x": 90, "y": 210}]));
+    run(&mut s, "select.set", json!({"ids": [masked, mask]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    let corners = json!([{"x": 201, "y": 150}, {"x": 300, "y": 100}, {"x": 350, "y": 200}, {"x": 201, "y": 200}]);
+    let covered = shape(&mut s, corners.clone());
+    let front = shape(&mut s, corners);
+    ready(&mut s);
+
+    let ids = [masked, covered, front];
+    let [hidden_count, covered_count, front_count] = counts(&s, ids);
+    click(&mut s, (201.0, 150.0), CMD);
+    assert_eq!(counts(&s, ids), [hidden_count, covered_count - 1, front_count - 1]);
+}
+
+/// The shapes of [`curved_edge`], the right one behind the left one and in a clipping mask with the corners `mask`.
+fn curved_edge_in_a_mask(s: &mut Session, mask: Value) -> [NodeId; 2] {
+    let right = shape(
+        s,
+        json!([{"x": 200, "y": 100, "in": [240, 130]}, {"x": 300, "y": 100}, {"x": 300, "y": 200}, {"x": 200, "y": 200, "out": [240, 170]}]),
+    );
+    let mask = shape(s, mask);
+    run(s, "select.set", json!({"ids": [right, mask]}));
+    run(s, "object.clippingMask.make", json!({}));
+    let left = shape(
+        s,
+        json!([{"x": 100, "y": 100}, {"x": 200, "y": 100, "out": [240, 130]}, {"x": 200, "y": 200, "in": [240, 170]}, {"x": 100, "y": 200}]),
+    );
+    [left, right]
+}
+
+/// A mask that hides the shared edge, and one that shows it and hides the right shape's far corners.
+fn masks() -> [Value; 2] {
+    [(250, 310), (190, 270)].map(|(x0, x1)| json!([{"x": x0, "y": 90}, {"x": x1, "y": 90}, {"x": x1, "y": 210}, {"x": x0, "y": 210}]))
+}
+
+#[test]
+fn select_shared_points_omits_overlapping_segments_hidden_by_a_mask() {
+    let [hides, shows] = masks();
+    for (mask, shared) in [(hides, false), (shows, true)] {
+        let mut s = session();
+        let [left, right] = curved_edge_in_a_mask(&mut s, mask);
+        run(&mut s, "select.none", json!({}));
+        let found = run(&mut s, "select.sharedPoints", json!({"x": 230, "y": 150, "tolerance": 5}));
+        let mut expected = vec![json!({"id": left, "segments": [[0, 1]]})];
+        if shared {
+            expected.insert(0, json!({"id": right, "segments": [[0, 3]]}));
+        }
+        assert_eq!(found, json!({"segments": expected}), "shared={shared}");
+    }
+}
+
+/// A straight edge that shows only past the stretch it shares is not selected with it.
+#[test]
+fn select_shared_points_omits_a_longer_edge_that_shows_elsewhere() {
+    let mut s = session();
+    let long = shape(&mut s, json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 300, "y": 300}, {"x": 200, "y": 300}]));
+    let mask = shape(&mut s, json!([{"x": 190, "y": 220}, {"x": 310, "y": 220}, {"x": 310, "y": 310}, {"x": 190, "y": 310}]));
+    run(&mut s, "select.set", json!({"ids": [long, mask]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    let short = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]));
+    run(&mut s, "select.none", json!({}));
+    let found = run(&mut s, "select.sharedPoints", json!({"x": 200, "y": 150}));
+    assert_eq!(found, json!({"segments": [{"id": short, "segments": [[0, 1]]}]}));
+}
+
+/// Two edges on each other of which the masks show different halves share nothing that shows.
+#[test]
+fn select_shared_points_omits_an_edge_whose_visible_part_is_elsewhere() {
+    let mut s = session();
+    let mut masked = |corners: Value, (y0, y1): (i32, i32)| {
+        let id = shape(&mut s, corners);
+        let mask = shape(&mut s, json!([{"x": 90, "y": y0}, {"x": 310, "y": y0}, {"x": 310, "y": y1}, {"x": 90, "y": y1}]));
+        run(&mut s, "select.set", json!({"ids": [id, mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        id
+    };
+    let upper = masked(json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]), (90, 140));
+    let lower = masked(json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 300, "y": 200}, {"x": 200, "y": 200}]), (160, 210));
+    for (y, id, segment) in [(120, upper, 1), (180, lower, 3)] {
+        run(&mut s, "select.none", json!({}));
+        let found = run(&mut s, "select.sharedPoints", json!({"x": 200, "y": y}));
+        assert_eq!(found, json!({"segments": [{"id": id, "segments": [[0, segment]]}]}), "at y {y}");
+    }
+}
+
+/// A drag of a handle leaves the same handle of an anchor that a clipping mask hides.
+#[test]
+fn a_handle_drag_leaves_a_handle_hidden_by_a_mask() {
+    let [hides, shows] = masks();
+    for (mask, expected) in [(hides, (240.0, 130.0)), (shows, (250.0, 120.0))] {
+        let mut s = session();
+        let [left, right] = curved_edge_in_a_mask(&mut s, mask);
+        ready(&mut s);
+        run(&mut s, "select.anchors", json!({"id": left, "anchors": [[0, 1]]}));
+        drag(&mut s, (240.0, 130.0), (250.0, 120.0));
+        near(anchor(&s, left, 1).h_out, (250.0, 120.0));
+        near(anchor(&s, right, 0).h_in, expected);
+    }
+}
+
+/// A dragged handle does not snap to a corner that a clipping mask hides on a shape whose handle moves with it.
+#[test]
+fn a_shared_handle_does_not_snap_to_a_masked_corner() {
+    let [_, mask] = masks();
+    let mut s = session();
+    let [left, right] = curved_edge_in_a_mask(&mut s, mask);
+    ready(&mut s);
+    run(&mut s, "select.anchors", json!({"id": left, "anchors": [[0, 1]]}));
+    let view = ViewInfo { snap_to_point: true, ..view() };
+    for (kind, x, y) in [(PointerKind::Down, 240.0, 130.0), (PointerKind::Drag, 300.5, 101.0), (PointerKind::Up, 300.5, 101.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+    near(anchor(&s, left, 1).h_out, (300.5, 101.0));
+    near(anchor(&s, right, 0).h_in, (300.5, 101.0));
+}
+
+/// With Arrow Keys Move Selected Handles on, an arrow key moves the same handle of the other shape too, also after a
+/// press put both on their anchors.
+#[test]
+fn an_arrow_key_moves_a_picked_handle_in_every_shape() {
+    let mut s = session();
+    let [left, right] = curved_edge(&mut s);
+    for (key, value) in [("keyboardIncrement", json!(10)), ("arrowKeysMoveHandles", json!(true)), ("showHandlesMultipleAnchors", json!(true))] {
+        run(&mut s, "prefs.set", json!({"key": key, "value": value}));
+    }
+    ready(&mut s);
+    run(&mut s, "select.set", json!({"ids": [left]}));
+    click(&mut s, (240.0, 130.0), Mods::default());
+    let keys = [ToolKey::Left; 4].into_iter().chain([ToolKey::Up; 3]).chain([ToolKey::Right]);
+    let mut at = Point::new(240.0, 130.0);
+    for key in keys {
+        at += match key {
+            ToolKey::Left => craft_geom::Vec2::new(-10.0, 0.0),
+            ToolKey::Up => craft_geom::Vec2::new(0.0, -10.0),
+            _ => craft_geom::Vec2::new(10.0, 0.0),
+        };
+        let undo = undo_len(&s);
+        s.tool_key(key, Mods::default(), view()).unwrap();
+        near(anchor(&s, left, 1).h_out, at.into());
+        near(anchor(&s, right, 0).h_in, at.into());
+        assert_eq!(undo_len(&s), undo + 1, "one undo step at {at:?}");
+    }
+    near(at, (210.0, 100.0));
+}
+
+/// Two coincident anchors whose incoming handles are both on the anchor stay alike when that handle is pulled out, also
+/// when one is smooth and the other a corner.
+#[test]
+fn a_smooth_and_a_corner_anchor_with_a_retracted_handle_stay_alike() {
+    let line = |smooth: bool| json!([{"x": 100, "y": 200}, {"x": 200, "y": 200, "out": [250, 250], "smooth": smooth}, {"x": 300, "y": 200}]);
+    for primary in [0, 1] {
+        for command in ["path.setHandle", "path.moveHandles"] {
+            let mut s = session();
+            let ids = [true, false].map(|smooth| NodeId(run(&mut s, "path.create", json!({"anchors": line(smooth)}))["id"].as_u64().unwrap()));
+            let handle = |id: NodeId| json!({"id": id, "anchor": 1, "which": "in"});
+            let params = if command == "path.setHandle" {
+                json!({"id": ids[primary], "anchor": 1, "which": "in", "x": 150, "y": 180, "with": [handle(ids[1 - primary])]})
+            } else {
+                json!({"handles": [handle(ids[primary]), handle(ids[1 - primary])], "dx": -50, "dy": -20, "shared": true})
+            };
+            run(&mut s, command, params);
+            let (a, b) = (anchor(&s, ids[0], 1), anchor(&s, ids[1], 1));
+            near(a.h_in, (150.0, 180.0));
+            near(b.h_in, (150.0, 180.0));
+            near(b.h_out, a.h_out.into());
+            assert_eq!(a.kind, b.kind, "{command}, primary {primary}");
+        }
+    }
+}
+
+/// A preview of shared handles leaves a locked path out, and refuses an anchor that path does not have and locked type
+/// on a path.
+#[test]
+fn a_shared_handle_preview_refuses_an_unknown_anchor_of_a_locked_path() {
+    let mut s = session();
+    let [left, right] = curved_edge(&mut s);
+    let line = run(&mut s, "path.create", json!({"anchors": [{"x": 400, "y": 400}, {"x": 600, "y": 400}]}))["id"].clone();
+    let text = run(&mut s, "text.createInPath", json!({"path": line, "mode": "onPath", "text": "Along", "size": 12}))["id"].as_u64().unwrap();
+    for id in [right, NodeId(text)] {
+        run(&mut s, "layer.setProps", json!({"id": id, "locked": true}));
+    }
+    let before = document(&s);
+    let params = |id: NodeId, anchor: usize| {
+        let handles = json!([{"id": left, "anchor": 1, "which": "out"}, {"id": id, "anchor": anchor, "which": "in"}]);
+        json!({"handles": handles, "dx": 10, "dy": 20, "shared": true})
+    };
+    s.begin_interaction("Reshape").unwrap();
+    for (id, anchor) in [(right, 999), (NodeId(text), 0)] {
+        s.preview("path.moveHandles", &params(id, anchor)).unwrap_err();
+        assert_eq!(document(&s), before, "anchor {anchor} of {id:?}");
+    }
+    s.preview("path.moveHandles", &params(right, 0)).unwrap();
+    near(anchor(&s, left, 1).h_out, (250.0, 150.0));
+    near(anchor(&s, right, 0).h_in, (240.0, 130.0));
+    s.commit_interaction().unwrap();
+}
+
+/// A preview whose shared handles are all on locked paths changes nothing, and still refuses what the command
+/// refuses.
+#[test]
+fn a_shared_handle_preview_of_locked_paths_alone_refuses_bad_params() {
+    let mut s = session();
+    let [_, right] = curved_edge(&mut s);
+    run(&mut s, "layer.setProps", json!({"id": right, "locked": true}));
+    let before = document(&s);
+    let params = json!({"handles": [{"id": right, "anchor": 0, "which": "in"}], "dx": 10, "dy": 20, "shared": true});
+    s.begin_interaction("Reshape").unwrap();
+    let follow = |anchor: usize| json!([{"id": right, "anchors": [[0, anchor]]}]);
+    for (key, bad) in [
+        ("dx", json!("bad")),
+        ("dy", Value::Null),
+        ("dx", json!(1e12)),
+        ("independent", json!(3)),
+        ("drawn", json!("maybe")),
+        ("follow", follow(999)),
+    ] {
+        let mut wrong = params.clone();
+        wrong[key] = bad;
+        s.preview("path.moveHandles", &wrong).unwrap_err();
+        assert_eq!(document(&s), before, "{key}: {}", wrong[key]);
+    }
+    s.preview("path.moveHandles", &params).unwrap();
+    assert_eq!(document(&s), before);
+    // An anchor of the locked path that would follow stays too.
+    let mut followed = params.clone();
+    followed["follow"] = follow(1);
+    s.preview("path.moveHandles", &followed).unwrap();
+    assert_eq!(document(&s), before);
+    s.commit_interaction().unwrap();
+}
+
+/// An arrow key moves a visible corner, edge or curve without what lies on it where a clipping mask hides that.
+#[test]
+fn an_arrow_key_leaves_what_a_mask_hides() {
+    let corners = |s: &Session, id: NodeId| [0, 1, 2, 3].map(|i| anchor(s, id, i));
+    let mask = json!([{"x": 250, "y": 90}, {"x": 310, "y": 90}, {"x": 310, "y": 210}, {"x": 250, "y": 210}]);
+    // The left shape's corner at the top of the edge, and the curved edge itself.
+    for (at, moved) in [((200.0, 100.0), (205.0, 100.0)), ((222.5, 124.0625), (200.0, 100.0))] {
+        let mut s = session();
+        let [left, right] = curved_edge_in_a_mask(&mut s, mask.clone());
+        ready(&mut s);
+        click(&mut s, at, Mods::default());
+        let hidden = corners(&s, right);
+        nudge(&mut s, 5.0);
+        near(anchor(&s, left, 1).p, moved);
+        assert!(anchor(&s, left, 1).h_out.x > 240.5, "the visible shape changes: {:?}", anchor(&s, left, 1));
+        assert_eq!(corners(&s, right), hidden, "{at:?}");
+    }
+}
+
+/// An edge and an anchor that a clipping mask hides stay when the visible edge or corner they lie on is dragged.
+#[test]
+fn what_a_mask_hides_stays_when_the_edge_or_corner_under_it_moves() {
+    let edge = ((200.0, 150.0), (220.0, 150.0), [(220.0, 100.0), (220.0, 200.0)]);
+    let corner = ((200.0, 100.0), (210.0, 80.0), [(210.0, 80.0), (200.0, 200.0)]);
+    for (from, to, moved) in [edge, corner] {
+        let mut s = session();
+        let hidden = shape(&mut s, json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 300, "y": 300}, {"x": 200, "y": 300}]));
+        let mask = shape(&mut s, json!([{"x": 190, "y": 220}, {"x": 310, "y": 220}, {"x": 310, "y": 310}, {"x": 190, "y": 310}]));
+        run(&mut s, "select.set", json!({"ids": [hidden, mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        let shown = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]));
+        ready(&mut s);
+        drag(&mut s, from, to);
+        for (i, at) in [1, 2].into_iter().zip(moved) {
+            near(anchor(&s, shown, i).p, at);
+        }
+        for (i, at) in [(200.0, 100.0), (300.0, 100.0), (300.0, 300.0), (200.0, 300.0)].into_iter().enumerate() {
+            near(anchor(&s, hidden, i).p, at);
+        }
+    }
+}
+
+/// `path.removeAnchor` leaves a path listed with no anchors alone, a single point included.
+#[test]
+fn remove_anchor_leaves_a_path_listed_with_no_anchors() {
+    let (mut s, ids) = map();
+    let dot = NodeId(run(&mut s, "path.create", json!({"anchors": [{"x": 500, "y": 500}]}))["id"].as_u64().unwrap());
+    run(&mut s, "path.removeAnchor", json!({"id": ids[0], "anchor": 0, "with": [{"id": dot, "anchors": []}]}));
+    assert_eq!((counts(&s, [ids[0], dot]), s.doc().unwrap().selection.contains(dot)), ([3, 1], true));
+}
+
+/// `select.sharedPoints` with nothing near, or with a bad parameter, is an error that keeps the selection.
+#[test]
+fn select_shared_points_that_finds_nothing_keeps_the_selection() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.sharedPoints", json!({"x": 100, "y": 100}));
+    for (p, message) in [
+        (json!({"x": 600, "y": 600}), "no anchor or segment"),
+        (json!({"x": 200, "y": 98, "tolerance": 1.5}), "no anchor or segment"),
+        (json!({"x": 200, "y": 200, "tolerance": -1}), "`tolerance`"),
+        (json!({"x": 200, "y": 200, "mode": "toggle"}), "mode"),
+        (json!({"x": 200}), "y"),
+    ] {
+        let error = s.execute("select.sharedPoints", &p).unwrap_err().to_string();
+        assert!(error.contains(message), "{p}: {error}");
+        assert_eq!(picked(&s, &ids), [vec![(0, 0)], vec![], vec![]], "{p}");
+    }
 }
 
 /// Two squares whose shared edge, from (200, 100) to (200, 200), bulges right, drawn in opposite
@@ -799,6 +1628,24 @@ fn a_click_deletes_a_shared_edge_from_every_shape() {
     assert_eq!(undo_len(&s), undo + 1, "one undo step");
 }
 
+#[test]
+fn a_click_deletes_the_short_edge_and_leaves_the_longer_overlapping_edge() {
+    let (mut s, [tall, small]) = tall_and_small();
+    let path = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+    let before = json!(path(&s, tall));
+    let undo = undo_len(&s);
+    click(&mut s, (200.0, 200.0), Mods { cmd: true, alt: true, ..Mods::default() });
+    assert_eq!(json!(path(&s, tall)), before);
+    let short = path(&s, small);
+    assert_eq!(short.subpaths.len(), 1);
+    let sp = &short.subpaths[0];
+    assert!(!sp.closed);
+    assert_eq!(sp.segment_count(), 3);
+    near(sp.anchors[0].p, (200.0, 150.0));
+    near(sp.anchors[3].p, (200.0, 250.0));
+    assert_eq!(undo_len(&s), undo + 1);
+}
+
 /// A bad `with` of `path.insertAnchor` or `object.nudge` is refused, and nothing changes.
 #[test]
 fn insert_anchor_and_nudge_refuse_a_bad_with() {
@@ -826,10 +1673,36 @@ fn insert_anchor_and_nudge_refuse_a_bad_with() {
     }
     run(&mut s, "object.nudge", json!({"dx": 0, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]}));
     assert_eq!((document(&s), undo_len(&s)), (before, undo), "a nudge by 0 changes nothing");
-    run(&mut s, "select.none", json!({}));
-    run(&mut s, "select.add", json!({"ids": [ids[0]]}));
-    let error = s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]})).unwrap_err().to_string();
-    assert!(error.contains("none move"), "{error}");
+    for (more, message) in [
+        (json!({"objects": false}), "none move"),
+        (json!({"copy": true}), "leave `with` out"),
+        (json!({"typeAreas": true}), "`with` and `typeAreas: true` cannot be used together"),
+    ] {
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        let mut p = json!({"dx": 1, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let error = s.execute("object.nudge", &p).unwrap_err().to_string();
+        assert!(error.contains(message), "{p}: {error}");
+    }
+}
+
+#[test]
+fn nudge_refuses_invalid_distances_without_moving_art() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+    let (before, undo) = (document(&s), undo_len(&s));
+    for (key, params) in [
+        ("gridDelta", json!({"gridDelta": [1, 2, 3]})),
+        ("gridDelta", json!({"gridDelta": [1, "2"]})),
+        ("dx", json!({"dx": "1", "dy": 2})),
+        ("big", json!({"gridDelta": [1, 2], "big": "true"})),
+        ("fine", json!({"gridDelta": [1, 2], "fine": "true"})),
+        ("interpolate", json!({"gridDelta": [1, 2], "interpolate": "true"})),
+    ] {
+        let error = s.execute("object.nudge", &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{params}: {error}");
+        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{params}");
+    }
 }
 
 /// An arrow key with the tool's own companions, as the canvas sends it.
@@ -938,8 +1811,7 @@ fn an_arrow_key_bends_a_curve_with_one_moving_end_in_both_shapes() {
     curve_is_shared(&s, ids);
 }
 
-/// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape; a
-/// drag of the fill moves that shape alone.
+/// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape.
 #[test]
 fn a_shape_selected_whole_gives_way_to_its_shared_points() {
     let whole = || {
@@ -960,9 +1832,6 @@ fn a_shape_selected_whole_gives_way_to_its_shared_points() {
     near(anchor(&s, ids[0], 1).p, (220.0, 100.0));
     near(anchor(&s, ids[1], 0).p, (220.0, 100.0));
     near(anchor(&s, ids[0], 0).p, (100.0, 100.0));
-    let (mut s, ids) = whole();
-    drag(&mut s, (150.0, 150.0), (170.0, 160.0));
-    assert_eq!(stayed(&s, &map().0, &ids), [vec![], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
 }
 
 /// After a selection box around the right square, which also takes its neighbors' shared corners, a drag

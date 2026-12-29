@@ -313,6 +313,7 @@ impl Renderer {
 
     /// Draw a stroke on the geometry of a live effect. Reuse an immutable path's exact outline
     /// when available, or use the visible band when the effected path reaches far past the view.
+    /// `made`: the stroke counts as made art.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_effect_stroke(
         &mut self,
@@ -323,10 +324,11 @@ impl Renderer {
         st: &StrokeLayer,
         bounds: Rect,
         geometry: Option<&Arc<BezPath>>,
+        made: bool,
     ) {
         let contour = matches!(&st.paint, vectorcraft_color::Paint::Gradient(g) if g.contour().is_some());
         if contour || !guard::needs_cut(bp.control_box(), f.view) {
-            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry, true);
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry, made);
             return;
         }
         #[cfg(test)]
@@ -338,10 +340,10 @@ impl Renderer {
             let stroke_band = guard::band(f.visible, crop_reach(st, width * 2.0, 0.0, 0.0));
             let cut = guard::clip_stroke(bp, stroke_band, tol);
             let cur = self.cur.take();
-            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, &cut, rule, st, None, bounds, None, true);
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, &cut, rule, st, None, bounds, None, made);
             self.cur = cur;
         } else {
-            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry, true);
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry, made);
         }
         self.band = kept;
     }

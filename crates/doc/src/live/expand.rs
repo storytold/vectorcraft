@@ -185,6 +185,10 @@ pub struct Hooks<'a> {
     /// than the live objects in the copies, such as the symbol instances. Without this hook, the live
     /// objects alone are evaluated to count them ([`copy_anchors`]).
     pub copy_anchors: Option<&'a dyn Fn(&Node) -> usize>,
+    /// Do the distorted images inside the art that [`expand_deep_hooks`] evaluates stay images, for
+    /// a caller that takes shapes from paths and none from images? One that supplies a clipping
+    /// region is expanded all the same.
+    pub keep_distorted_images: bool,
 }
 
 impl Hooks<'_> {
@@ -221,7 +225,7 @@ impl Hooks<'_> {
 
     /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
     fn mask_art(self) -> Self {
-        Self { mark_pattern_tiles: false, keep_unread: false, ..self.child().painted_art() }
+        Self { mark_pattern_tiles: false, keep_unread: false, keep_distorted_images: false, ..self.child().painted_art() }
     }
 
     /// The hooks for painted art, in a clipping path too: those that [`Self::painted_hooks`] keeps.
@@ -604,6 +608,9 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
     to.extras_mut().design_mask_link = from.extras().design_mask_link;
+    if from.extras().clip_type_paint {
+        to.extras_mut().clip_type_paint = true;
+    }
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
@@ -957,6 +964,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         });
         if let Some(mut o) = bake(flat.as_ref().unwrap_or(n)) {
             o.appearance.effects.append(&mut after);
+            if n.extras().clip_type_paint {
+                o.extras_mut().clip_type_paint = true;
+            }
             if is_live(n) {
                 o.stand_in_for(n);
             }
@@ -1279,6 +1289,83 @@ pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
     (triangle.closed && straight).then_some([a.p, b.p, c.p])
 }
 
+/// Triangle `outline` on the page as fractions of the width and height of image `im`, which `xf` places
+/// ([`crate::NodeExtras::warp_outline`]). `None` for another shape and for an image without an area.
+fn outline_in_image(im: &ImageObject, xf: Affine, outline: &[Point]) -> Option<[[f32; 2]; 3]> {
+    let [a, b, c] = *outline else { return None };
+    let inverse = xf.inverse();
+    let corners = [a, b, c].map(|p| {
+        let p = inverse * p;
+        [(p.x / f64::from(im.width)) as f32, (p.y / f64::from(im.height)) as f32]
+    });
+    corners.as_flattened().iter().all(|v| v.is_finite()).then_some(corners)
+}
+
+/// Returns the stored cut triangle in document space using the current placement of `im`.
+/// The current clip may differ from this triangle. Returns `None` if the stored cut is missing or
+/// its mapped points are nonfinite.
+pub fn cut_outline(piece: &Node, im: &ImageObject) -> Option<[Point; 3]> {
+    let e = piece.extras();
+    let corners = e.warp_outline.filter(|_| e.warp_piece)?;
+    let placed = corners.map(|[x, y]| im.xf * Point::new(f64::from(x) * f64::from(im.width), f64::from(y) * f64::from(im.height)));
+    placed.iter().all(|p| p.is_finite()).then_some(placed)
+}
+
+/// Whether triangle `clipped` is the outline that [`mesh_warp_image`] gives a piece of a cell inside
+/// image `im`. The image covers the cell, and the outline can extend past it. The outline of a piece
+/// of a distorted image's mesh is matched by [`grown_cell_overlap`].
+pub fn is_warp_cell(im: &ImageObject, clipped: [Point; 3]) -> bool {
+    /// How far past the image, in pixels, rounding can put a corner.
+    const OFF: f64 = 1e-6;
+    let inside = |v: f64, size: u32| (-OFF..=f64::from(size) + OFF).contains(&v);
+    piece_pixels(im, clipped).is_some_and(|cell| cell.iter().all(|p| inside(p.x, im.width) && inside(p.y, im.height)))
+}
+
+/// The least overlap, on the page, that makes triangle `clipped` out of a cell triangle inside image
+/// `im`, as [`crate::image_quad::distorted_art`] grows the cells of its mesh about their incenters.
+/// `None` when no cell inside the image has its incenter where `clipped` has it. The pieces of
+/// one mesh all give the same overlap, also after they were scaled in proportion. A piece whose image
+/// was shrunk about the incenter gives a larger one.
+pub fn grown_cell_overlap(im: &ImageObject, clipped: [Point; 3]) -> Option<f64> {
+    /// How far, in cells, rounding can move a point.
+    const OFF: f64 = 1e-4;
+    let inverse = im.xf.inverse();
+    let at = clipped.map(|p| {
+        let p = inverse * p;
+        Point::new(p.x / f64::from(im.width), p.y / f64::from(im.height))
+    });
+    let sides = [0, 1, 2].map(|i: usize| clipped[(i + 1) % 3].distance(clipped[(i + 2) % 3]));
+    let perimeter: f64 = sides.iter().sum();
+    let incenter = |t: [Point; 3]| t.iter().zip(sides).fold(Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
+    [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)]].into_iter().find_map(|corners| {
+        let corners = corners.map(Point::from);
+        let edge = corners[1] - corners[0];
+        let size = (at[1] - at[0]).dot(edge) / edge.hypot2();
+        let off = [1, 2].map(|i: usize| ((at[i] - at[0]) - (corners[i] - corners[0]) * size).hypot());
+        if !(size.is_finite() && size > 0.0 && off.iter().all(|o| *o <= OFF * size)) {
+            return None;
+        }
+        let (center, own) = (incenter(at), incenter(corners));
+        let fewest = ((1.0 - OFF) / size).ceil() as usize;
+        let cells = (fewest.max(1)..=crate::image_quad::MAX_CELLS).find(|cells| {
+            let k = *cells as f64;
+            let place = center * k - own;
+            let cell = Vec2::new(place.x.round(), place.y.round());
+            (place - cell).hypot() <= OFF && (0.0..k).contains(&cell.x) && (0.0..k).contains(&cell.y)
+        })?;
+        // The part of the outline's size that the growth added, and the outline's incircle and farthest corner.
+        let added = (1.0 - 1.0 / (size * cells as f64)).max(0.0);
+        let radius = (clipped[1] - clipped[0]).cross(clipped[2] - clipped[0]).abs() / perimeter;
+        let center = incenter(clipped);
+        let far = clipped.iter().map(|p| (p.to_vec2() - center).hypot()).fold(0.0, f64::max);
+        Some(added * radius.max(far / MAX_CORNER_REACH))
+    })
+}
+
+/// How far the triangle of an image piece can reach past a corner of its cell, as a multiple of how
+/// far it reaches past the sides.
+pub const MAX_CORNER_REACH: f64 = 8.0;
+
 /// Move piece `n` of an image that [`mesh_warp_image`] cut into cells ([`warp_piece_corners`])
 /// through point map `f`, as that function places a piece: the image takes the affine map from the
 /// corners of the piece in its pixels to where `f` takes them, so pieces that share a corner still
@@ -1292,22 +1379,27 @@ pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point) {
     let Some(clipped) = warp_piece_corners(n) else { return };
     let Some([clip, image]) = n.children_mut().map(Vec::as_mut_slice) else { return };
     let NodeKind::Image(im) = &image.kind else { return };
-    let (triangle, xf) = match piece_pixels(im, clipped) {
+    let (triangle, xf, cell) = match piece_pixels(im, clipped) {
         Some(pixels) => {
             let to = pixels.map(|p| f(im.xf * p));
-            (overlapped_triangle(to), affine_between(pixels, to))
+            (overlapped_triangle(to), affine_between(pixels, to), true)
         }
         None => {
             let to = clipped.map(f);
-            (to, affine_between(clipped, to).map(|m| m * im.xf))
+            (to, affine_between(clipped, to).map(|m| m * im.xf), false)
         }
     };
     let Some(xf) = xf.filter(|xf| xf.is_finite() && triangle.iter().all(|p| p.is_finite())) else { return };
+    // A piece of a cell reaches past it by another part of its size than before.
+    let outline = cell.then(|| outline_in_image(im, xf, &triangle));
     if let NodeKind::Path { path, .. } = &mut Arc::make_mut(clip).kind {
         *path = PathData::single(SubPath::polyline(&triangle, true));
     }
     if let NodeKind::Image(im) = &mut Arc::make_mut(image).kind {
         im.xf = xf;
+    }
+    if let Some(outline) = outline {
+        n.extras_mut().warp_outline = outline;
     }
 }
 
@@ -1478,6 +1570,7 @@ pub(crate) fn warp_image_pieces(
                     Some(g) => grown_triangle(dt, g),
                     None => overlapped_triangle(dt).to_vec(),
                 };
+                let outline = outline_in_image(im, xf, &tri);
                 let shape = PathData::single(SubPath::polyline(&tri, true));
                 let mut image = Node::new(n.id, NodeKind::Image(Box::new(ImageObject { xf, ..im.clone() })));
                 image.extras_mut().pixelated = pixelated;
@@ -1493,6 +1586,7 @@ pub(crate) fn warp_image_pieces(
                     let white = Node::path(n.id, shape, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
                     let mut piece = image.with_mask(Some(Box::new(crate::OpacityMask::new(white, true))));
                     piece.extras_mut().warp_piece = true;
+                    piece.extras_mut().warp_outline = outline;
                     pieces.push(Arc::new(piece));
                     continue;
                 }
@@ -1502,6 +1596,7 @@ pub(crate) fn warp_image_pieces(
                 }
                 let mut piece = Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true });
                 piece.extras_mut().warp_piece = true;
+                piece.extras_mut().warp_outline = outline;
                 pieces.push(Arc::new(piece));
             }
         }
@@ -1511,7 +1606,7 @@ pub(crate) fn warp_image_pieces(
 }
 
 /// Triangle `t` with each side moved `g` outward: `t` scaled about its incenter. A corner moves
-/// at most 8 `g`, so a very thin triangle's sides move less than `g`.
+/// at most [`MAX_CORNER_REACH`] times `g`, so a very thin triangle's sides move less than `g`.
 fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
     let side = |i: usize| t[(i + 1) % 3].distance(t[(i + 2) % 3]);
     let (a, b, c) = (side(0), side(1), side(2));
@@ -1523,7 +1618,7 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
     let center = Point::new((a * t[0].x + b * t[1].x + c * t[2].x) / perimeter, (a * t[0].y + b * t[1].y + c * t[2].y) / perimeter);
     let r = 2.0 * area / perimeter;
     let far = t.iter().map(|p| p.distance(center)).fold(0.0, f64::max);
-    let grow = (g / r).min(8.0 * g / far.max(1e-12));
+    let grow = (g / r).min(MAX_CORNER_REACH * g / far.max(1e-12));
     t.iter().map(|p| center + (*p - center) * (1.0 + grow)).collect()
 }
 
@@ -1658,8 +1753,16 @@ pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
     mesh_piece_nodes(m, m.pieces(n))
 }
 
-/// Turn the mesh pieces into filled paths and carry over their source inks.
+/// Turn all the pieces of a mesh into filled paths and carry over their source inks and mesh.
 pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
+    let mut cutting = crate::appearance::Cutting::new(m);
+    let art = cut_piece_nodes(m, pieces, &mut cutting);
+    cutting.finish();
+    art
+}
+
+/// [`mesh_piece_nodes`] for some of the pieces, those that `cutting` has not seen.
+fn cut_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>, cutting: &mut crate::appearance::Cutting) -> Vec<Node> {
     let mut patch = None;
     let mut sources = None;
     let mut corner_inks = None;
@@ -1692,10 +1795,11 @@ pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
                 .filter(|s| matches!(q.paint, Paint::Solid { swatch: None, .. }) && s.iter().any(|(_, name)| name.is_some()))
                 .cloned();
             let mesh_inks = corner_inks.as_ref().and_then(|corners| crate::MeshInks::new(&q.paint, corners, q.uv)).map(Arc::new);
+            let mesh_source = cutting.piece(&q.paint, q.opacity);
             let mut ap = Appearance::default();
             let mut fl = FillLayer::new(q.paint);
             fl.source_inks = sources.clone();
-            fl.mesh_inks = mesh_inks;
+            (fl.mesh_inks, fl.mesh_source) = (mesh_inks, mesh_source);
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
             let mut node = Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap);
@@ -1754,7 +1858,9 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             const SUBDIVISION: usize = 8;
             if let Some(reserve) = hooks.reserve {
                 let mut art = Vec::new();
-                let complete = m.try_piece_patches(SUBDIVISION, reserve, |pieces| art.extend(mesh_piece_nodes(m, pieces)));
+                let mut cutting = crate::appearance::Cutting::new(m);
+                let complete = m.try_piece_patches(SUBDIVISION, reserve, |pieces| art.extend(cut_piece_nodes(m, pieces, &mut cutting)));
+                cutting.finish();
                 return if complete { art } else { vec![] };
             }
             mesh_quad_nodes(m, SUBDIVISION)
@@ -1933,11 +2039,57 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
     (used <= limit).then_some((art, used))
 }
 
+/// The copies that effects make in paths hold at most this many times the objects that a
+/// [`with_placement_work_limiting_copies`] may make. An evaluation can make a copy more than once: to
+/// measure it, to draw it, and for an effect after it.
+const COPY_WORK: usize = 4;
+
+/// What the copies that effects make in paths may hold ([`with_placement_work_limiting_copies`]).
+#[derive(Clone, Copy)]
+struct CopyWork {
+    /// The most subpaths that one path with its copies has.
+    path: usize,
+    /// The subpaths that all copies may still have.
+    left: usize,
+}
+
+std::thread_local! {
+    /// The limit on copies in paths, `None` when none runs. Placement limits inside the one that it
+    /// belongs to share it.
+    static COPY_WORK_LEFT: std::cell::Cell<Option<CopyWork>> = const { std::cell::Cell::new(None) };
+}
+
+/// Puts [`COPY_WORK_LEFT`] back when it is dropped.
+struct RestoreCopyWork(Option<CopyWork>);
+
+impl RestoreCopyWork {
+    /// Run `work` in place of the limit running here until this is dropped.
+    fn replacing(work: Option<CopyWork>) -> Self {
+        Self(COPY_WORK_LEFT.replace(work))
+    }
+}
+
+impl Drop for RestoreCopyWork {
+    fn drop(&mut self) {
+        COPY_WORK_LEFT.set(self.0);
+    }
+}
+
+/// [`with_placement_work`] that also limits the copies that effects make in paths, before they are
+/// made. They take nothing from `left`, which counts the objects of the result. The art is refused when
+/// a path with its copies has more subpaths than `left`, also when a later effect or the outline of a
+/// stroke would join them, and when all copies have more than [`COPY_WORK`] times as many.
+pub fn with_placement_work_limiting_copies<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
+    let _outer = RestoreCopyWork::replacing(Some(CopyWork { path: *left, left: left.saturating_mul(COPY_WORK) }));
+    with_placement_work(left, build)
+}
+
 /// `n` with every live object in it replaced by plain geometry ([`expand_deep`]), to measure it.
 /// `None` when that makes more than `limit` objects and anchors. An evaluation running on this
 /// thread keeps its own budgets and its count of refusals, and its room for copies
 /// ([`super::with_copy_room`]) neither limits the measured art nor is taken by it.
 pub(crate) fn expanded_for_measuring(n: &Node, outline: Outliner, limit: usize) -> Option<Node> {
+    let _copies = RestoreCopyWork::replacing(None);
     let (left, refusals, left_out) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get(), LEFT_OUT.get());
     let budget = PlacementBudget::enter(limit, true);
     let art = super::without_copy_room(|| expand_deep(n, outline));
@@ -2115,7 +2267,8 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// region they clip to. When `n` itself [`draws_as_one_element`], its group has Knockout Group Off
 /// whatever its own setting, so its parts do not knock each other out in a knockout group either.
 /// The art of a live object inside `n` has its attributes and its mode in a compound shape
-/// ([`Node::stand_in_for`]); those of `n` itself are left to the caller.
+/// ([`Node::stand_in_for`]), and that of a distorted image also has its text wrap options; those of
+/// `n` itself are left to the caller.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false, true)
 }
@@ -2185,6 +2338,10 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool, enclosing: bo
             if c.is_distorted_image() && !(c.appearance.items.is_empty() && c.appearance.effects.is_empty()) {
                 continue;
             }
+            let supplies_region = hooks.clipping || Some(index) == clip_at;
+            if hooks.keep_distorted_images && c.is_distorted_image() && !supplies_region {
+                continue;
+            }
             if subtree_has_drawn_live(c) {
                 if draws_as_one_element(c) && c.knockout != group_knockout(c, knocks_out) {
                     Arc::make_mut(c).knockout = group_knockout(c, knocks_out);
@@ -2202,6 +2359,9 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool, enclosing: bo
                     expand_deep_drawing(c, hooks, keep_mounted, knocks_out)
                 });
                 art.stand_in_for(c);
+                if c.is_distorted_image() {
+                    let _ = art.take_text_wrap(c);
+                }
                 *c = Arc::new(art);
             }
         }
@@ -2836,6 +2996,25 @@ impl PlacementCharges {
             PLACEMENT_BUDGET.set(self.0);
         }
     }
+
+    /// [`Self::take_back`] for art that something else than the limit turned down. A limit that has
+    /// refused art keeps its charges and its refusal.
+    pub fn take_back_unrefused(self) {
+        if PlacementBudget::active() && !PlacementBudget::refused() {
+            self.take_back();
+        }
+    }
+}
+
+/// Set how many objects the placement limit running here still takes, to put some aside for later art
+/// or to give back those of art that was not kept. A limit that has refused art goes on refusing it.
+pub fn set_placement_left(left: usize) {
+    if let Some(work) = PLACEMENT_BUDGET.get() {
+        if left > work.left {
+            note_budget_restored();
+        }
+        PLACEMENT_BUDGET.set(Some(PlacementWork { left, ..work }));
+    }
 }
 
 /// Reserve the nodes a live-expansion hook will generate before it allocates them.
@@ -2962,9 +3141,34 @@ pub fn work_left() -> Option<usize> {
 }
 
 /// Reserve `subpaths` for one more copy that an effect makes of a path in the path itself, when the
-/// placement limit running here limits the work ([`counts_work`]).
+/// placement limit running here limits the work ([`counts_work`]) or the copies
+/// ([`with_placement_work_limiting_copies`]).
 pub fn reserve_copy_work(subpaths: usize) -> bool {
-    !counts_work() || PlacementBudget::reserve(subpaths)
+    if counts_work() {
+        return PlacementBudget::reserve(subpaths);
+    }
+    let Some(work) = running_copy_work() else { return true };
+    let left = work.left.checked_sub(subpaths).filter(|_| !PlacementBudget::refused());
+    match left {
+        Some(left) => COPY_WORK_LEFT.set(Some(CopyWork { left, ..work })),
+        None => PlacementBudget::refuse(),
+    }
+    left.is_some()
+}
+
+/// The limit on copies in paths of the placement limit running here.
+fn running_copy_work() -> Option<CopyWork> {
+    COPY_WORK_LEFT.get().filter(|_| PlacementBudget::active() && !counts_work())
+}
+
+/// May an effect make copies in a path until it has `subpaths` in all? More than a
+/// [`with_placement_work_limiting_copies`] allows refuses the art.
+pub fn fits_copied_path(subpaths: usize) -> bool {
+    let fits = running_copy_work().is_none_or(|work| subpaths <= work.path);
+    if !fits {
+        PlacementBudget::refuse();
+    }
+    fits
 }
 
 /// Does the placement limit running here have room for `count` more objects, when it limits the work
@@ -2979,6 +3183,12 @@ pub(crate) fn placement_left() -> usize {
         return usize::MAX;
     }
     if PlacementBudget::refused() { 0 } else { PlacementBudget::left() }
+}
+
+/// The objects that the placement limit running here has not spent, also once it has refused art and
+/// takes no more. None when no limit runs.
+pub fn placement_unspent() -> usize {
+    PlacementBudget::left()
 }
 
 /// While it lives, a live object is being made whose finished art is charged afterwards, so what is
@@ -3129,7 +3339,8 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         let inner = outset_of(art, symbols, art_turned, if container { own } else { 0.0 }, art_around);
         let mut reach = own.max(inner).max(content_outset(c, symbols, turned, around));
         if let NodeKind::Blend { children, .. } = &c.kind {
-            reach = reach.max(crate::blend::steps_outset(children, inner));
+            let paint = |n: &Arc<Node>| outset_of(std::slice::from_ref(n), symbols, art_turned, 0.0, art_around);
+            reach = reach.max(crate::blend::steps_outset(children, inner, &paint));
         }
         o = o.max(match c.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => reach.max(outer),
@@ -3366,6 +3577,35 @@ mod placement_tests {
         assert_eq!(left, 10, "a limit on the objects of the result");
         assert!(with_inner_placement_work(&mut left, || (reserve_copy_work(4), 0)).is_some());
         assert_eq!(left, 6, "a limit on the work");
+    }
+
+    #[test]
+    fn a_limit_on_copies_takes_nothing_from_the_objects_of_the_result() {
+        let mut left = 10;
+        let copies = |times: usize, subpaths: usize| (0..times).filter(|_| reserve_copy_work(subpaths)).count();
+        assert_eq!(with_placement_work_limiting_copies(&mut left, || (copies(4, 10), 0)), Some((4, 0)), "four times the objects");
+        let mut made = 0;
+        let nested = with_placement_work_limiting_copies(&mut left, || {
+            // A placement limit inside shares the limit on copies.
+            let inner = with_placement_work(&mut 100, || {
+                made = copies(6, 10);
+                ((), 0)
+            });
+            (assert!(inner.is_none()), 0)
+        });
+        assert_eq!((nested.is_some(), made), (true, 4), "the inner limit refuses");
+        assert!(with_placement_work_limiting_copies(&mut left, || (copies(5, 10), 0)).is_none(), "past four times the objects");
+        assert_eq!(left, 10, "nothing is taken, by refused art either");
+        assert!(reserve_copy_work(usize::MAX), "no limit runs any more");
+    }
+
+    #[test]
+    fn a_path_with_more_copies_than_the_objects_of_the_result_is_refused() {
+        let mut left = 10;
+        assert_eq!(with_placement_work_limiting_copies(&mut left, || (fits_copied_path(10), 0)), Some((true, 0)));
+        assert!(with_placement_work_limiting_copies(&mut left, || (assert!(!fits_copied_path(11)), 0)).is_none());
+        assert_eq!(left, 10, "nothing is taken");
+        assert_eq!(with_placement_work(&mut left, || (fits_copied_path(11), 0)), Some((true, 0)), "another limit");
     }
 
     #[test]

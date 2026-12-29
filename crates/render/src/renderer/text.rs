@@ -542,7 +542,8 @@ impl Renderer {
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());
-        let inputs = own.then(|| self.on_own_pixels(|r| r.raster_inputs(f, n, fx::Reads::of(n))));
+        // The pixels count as made art where they are drawn in it.
+        let inputs = own.then(|| self.on_own_pixels(|r| r.raster_inputs(f, n, fx::Reads::of(n))).with(self.in_made_art));
         let whole = |v: f64| (v - v.round()).abs() < 1e-6;
         let kept = inputs.as_ref().and_then(|inputs| {
             let e = self.type_edges.get(&key, self.stamp)?;
@@ -557,17 +558,18 @@ impl Renderer {
                 }
                 e.nesting.note();
                 e.warnings.replay();
-                (e.image.clone(), ox, oy, e.contours, e.band_pixels.clone())
+                (e.image.clone(), ox, oy, (e.contours, e.made), e.band_pixels.clone())
             })
         });
         let (image, ox, oy) = match kept {
-            Some((image, x, y, contours, band_pixels)) => {
+            Some((image, x, y, (contours, made), band_pixels)) => {
                 self.stats.add_contours(contours);
+                self.made_drawn = self.made_drawn.saturating_add(made);
                 self.replay_band_pixels(&band_pixels);
                 (image, x, y)
             }
             None => {
-                let before = self.stats.contours();
+                let (before, made_before) = (self.stats.contours(), self.made_drawn);
                 let sized = (self.stats.drafted, self.stats.view_sized);
                 let (warnings, work_fallbacks) = (crate::paint::DrawMark::now(), fx::band_work_fallbacks());
                 let (((pm, lobe_fallback), nesting), band_pixels) = self.record_band_pixels(|r| {
@@ -594,6 +596,7 @@ impl Renderer {
                         lobe_fallback,
                         nesting,
                         image: image.clone(),
+                        made: self.made_drawn.saturating_sub(made_before),
                         contours,
                         warnings: warnings.warnings(),
                         band_pixels,
@@ -603,13 +606,15 @@ impl Renderer {
                 (image, x0, y0)
             }
         };
-        ctx.set_transform(grid.inverse() * Affine::translate((ox, oy)));
+        let place = grid.inverse() * Affine::translate((ox, oy));
+        ctx.set_transform(place);
         // The pixmap maps onto the rect pixel for pixel, each one on a pixel of the output.
         ctx.reset_paint_transform();
         let sampler = peniko::ImageSampler { quality: peniko::ImageQuality::Low, ..Default::default() };
-        let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
+        let rect = Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height()));
         ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(image), sampler });
-        ctx.fill_rect(&Rect::new(0.0, 0.0, iw, ih));
+        ctx.fill_rect(&rect);
+        self.count_image(ctx, place, &rect);
         ctx.set_transform(Affine::IDENTITY);
         true
     }
@@ -801,6 +806,7 @@ impl Renderer {
         ctx.set_transform(f.view * xf);
         ctx.set_paint_transform(Affine::scale_non_uniform(sx, sy));
         ctx.fill_rect(&image.rect());
+        self.count_image(ctx, f.view * xf, &image.rect());
         ctx.reset_paint_transform();
     }
 }

@@ -1277,11 +1277,18 @@ pub(crate) fn paint_from(s: &Session, p: &Value) -> Result<Option<Paint>> {
     Ok(None)
 }
 
-/// The `tint` param (a percentage) as 0..1.
+/// The `tint` param (a percentage) as 0..1. A number outside 0 to 100 is an error, except in a saved
+/// step, where the nearest end is used as when it was recorded.
 pub(crate) fn tint_param(p: &Value, cmd: &str) -> Result<Option<f32>> {
-    super::given(p, "tint")
-        .map(|v| v.as_f64().map(|t| (t / 100.0).clamp(0.0, 1.0) as f32).ok_or_else(|| bad(cmd, "`tint` must be a number (%)")))
-        .transpose()
+    let Some(v) = super::given(p, "tint") else { return Ok(None) };
+    let tint = v.as_f64().ok_or_else(|| bad(cmd, "`tint` must be a number (%)"))?;
+    tint_percent(tint).map(Some).ok_or_else(|| bad(cmd, format!("`tint` must be from 0 to 100, not {tint}")))
+}
+
+/// The tint `percent` as 0..1; `None` when it is outside 0 to 100, except in a saved step, where the
+/// nearest end is used.
+pub(crate) fn tint_percent(percent: f64) -> Option<f32> {
+    ((0.0..=100.0).contains(&percent) || super::is_reading_saved_step()).then(|| (percent / 100.0).clamp(0.0, 1.0) as f32)
 }
 
 /// The solid paint colour swatch `name` applies at `tint` (0..1): a global or spot colour links to
@@ -1293,8 +1300,14 @@ pub(crate) fn swatch_solid(d: &Document, name: &str, tint: Option<f32>) -> std::
         return Err(format!("`{name}` isn't a colour swatch"));
     }
     match (d.swatch_link(name), tint) {
-        // A tint swatch whose base is gone keeps its colour.
-        (Some((base, own)), _) => Ok(d.tint_paint(&base, tint.unwrap_or(own)).unwrap_or_else(|| sw.paint.clone())),
+        (Some((base, own)), _) => match d.tint_paint(&base, tint.unwrap_or(own)) {
+            Some(paint) => Ok(paint),
+            None if tint.is_some() && !super::is_reading_saved_step() => {
+                Err(format!("`{name}` takes no tint: its base swatch `{base}` is not in the document"))
+            }
+            // A tint swatch whose base is gone keeps its colour.
+            None => Ok(sw.paint.clone()),
+        },
         (None, None) => Ok(sw.paint.clone()),
         (None, Some(_)) => Err(format!("`{name}` is a process colour: tints apply to global and spot colours")),
     }
@@ -3045,7 +3058,7 @@ fn set_part_and_props(s: &mut Session, command: &str, params: &Value, props: ser
 /// edit or changes nothing. During an interaction, whose edits record no step, a refusal puts back
 /// the document and selection `f` started from, and the interaction's step names its objects as it
 /// did before `f`.
-fn edits_as_one(s: &mut Session, f: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
+pub(super) fn edits_as_one(s: &mut Session, f: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
     if !s.previewing && super::typing_in_progress(s) {
         let mut unchanged = false;
         s.check_before_edit(|s| {

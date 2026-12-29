@@ -17,10 +17,12 @@ use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget,
     TextureReads, check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_screens, first_screen_folders, image_maps, lossy_source,
-    may_match_larger, mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings,
-    textures, with_screen_export_preset,
+    may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name, screen_file_names_of,
+    store_screen_settings, textures, with_screen_export_preset,
 };
-use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
+use super::{
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, ok, recorded_switch_or, str_param, switch_or, text_param,
+};
 
 /// The longest asset name kept (characters).
 const MAX_NAME: usize = 255;
@@ -60,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Assets",
             [],
             None,
-            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, folders? (as document.exportForScreens takes it), antiAlias?, acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it, in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false every file goes into the folder itself, mobile and density rows too → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
+            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, folders? (as document.exportForScreens takes it), antiAlias?, acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it, in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false and no folders given every file goes into the folder itself, mobile and density rows too (a saved subfolders false keeps a saved folder per format or item) → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
             has_doc,
             export
         ),
@@ -161,8 +163,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "select the art to collect (or give its ids)"));
     }
-    let name = str_param(p, "name").and_then(clean_name);
-    let sets: Vec<Vec<NodeId>> = if bool_or(p, "multiple", true) { ids.iter().map(|id| vec![*id]).collect() } else { vec![ids] };
+    let name = super::recorded_text(p, "name", C)?.and_then(clean_name);
+    let multiple = recorded_switch_or(p, "multiple", true, C)?;
+    let sets: Vec<Vec<NodeId>> = if multiple { ids.iter().map(|id| vec![*id]).collect() } else { vec![ids] };
     if name.is_some() && sets.len() > 1 {
         return Err(bad(C, "a name names one asset: give multiple: false, or one object"));
     }
@@ -699,6 +702,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
         return Ok(json!({ "assets": [] }));
     }
     let nodes: Vec<NodeId> = d.assets.iter().flat_map(|a| a.nodes.iter().copied()).collect();
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let crops = OutputCrops::of(d, &nodes);
     let rows: Vec<Value> = d
         .assets
@@ -719,7 +723,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// The shared export settings of the document (the [`SCREEN_SETTINGS_KEYS`] it has).
 fn shared_settings(s: &Session) -> Result<Map<String, Value>> {
-    let saved = &s.doc()?.doc.export_settings;
+    let saved = readable_screen_settings(s.doc()?.doc.export_settings.clone());
     Ok(SCREEN_SETTINGS_KEYS.iter().filter_map(|k| Some((k.to_string(), saved.get(*k).filter(|v| !v.is_null())?.clone()))).collect())
 }
 
@@ -747,9 +751,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     export_screens(s, &q, p).map_err(|e| of_cmd(EXPORT, e))
 }
 
-/// The path, relative to the export folder, of every file `assets.export` with params `p` writes,
-/// in the order it writes them: rows that make the same file write it once. It encodes and writes
-/// nothing. The Asset Export panel's web build downloads one file as itself and several as one ZIP.
+/// The paths, relative to the export folder, of the row files `assets.export` with params `p` writes,
+/// in the order it writes them. Rows that make the same file write it once. The export reply also
+/// lists the images linked by DXF and DWG drawings. This function encodes and writes nothing.
+/// The Asset Export panel's web build downloads one file as itself and several as one ZIP.
 pub fn export_file_names(s: &Session, p: &Value) -> Result<Vec<String>> {
     screen_file_names_of(s, &export_params(s, p)?).map_err(|e| of_cmd(EXPORT, e))
 }
@@ -763,11 +768,15 @@ fn export_params(s: &Session, p: &Value) -> Result<Value> {
     if let Some(o) = p.as_object() {
         overlay(&mut q, o);
     }
-    // Create Sub-folders off puts every file in the folder itself, mobile and density rows too.
-    if q.get("subfolders").and_then(Value::as_bool) == Some(false) && p.get("folders").is_none() {
-        q.insert("folders".into(), json!("none"));
-    }
     let d = &s.doc()?.doc;
+    // Create Sub-folders off puts every file in the folder itself, mobile and density rows too. A saved folder per
+    // format or item is kept with it off, and stays unless `p` itself turns it off. The shared settings leave
+    // `folders` out, so it is read from the document.
+    if q.get("subfolders").and_then(Value::as_bool) == Some(false) && p.get("folders").is_none() {
+        let saved = d.export_settings.get("folders").and_then(Value::as_str);
+        let sorted = saved.filter(|folders| p["subfolders"] != false && *folders != "rows");
+        q.insert("folders".into(), json!(sorted.unwrap_or("none")));
+    }
     // 3D assets are written as mesh files, by assets.export3D: the export refuses one it is given.
     if !q.contains_key("assets") {
         let all: Vec<u64> = d.assets.iter().filter(|a| a.format_3d.is_none()).map(|a| a.id).collect();
@@ -790,7 +799,7 @@ fn settings_set(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, format!("`{k}` is true or false")));
         }
     }
-    let mut settings = s.doc()?.doc.export_settings.clone();
+    let mut settings = readable_screen_settings(s.doc()?.doc.export_settings.clone());
     let mut given = o.clone();
     // Open Location after Export set on its own in a document without settings leaves Create
     // Sub-folders as Export for Screens opens on it: as the last export left it, else on.

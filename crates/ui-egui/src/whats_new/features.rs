@@ -35,11 +35,6 @@ pub(super) enum Shows {
 pub(super) enum When {
     /// Shows in every window.
     Always,
-    /// Image Trace offers AI Enlarge.
-    #[cfg(not(target_arch = "wasm32"))]
-    AiEnlarge,
-    /// Image Trace does not offer AI Enlarge.
-    NoAiEnlarge,
     /// The Eyedropper can pick a color outside the window.
     #[cfg(not(target_arch = "wasm32"))]
     ScreenColors,
@@ -309,25 +304,12 @@ const TYPE_AND_COLOR: &[Feature] = &[
         shows: Shows::Panel("swatches"),
         ..FEATURE
     },
-    #[cfg(not(target_arch = "wasm32"))]
-    Feature {
-        id: "0.28.cleanerTrace",
-        name: tl_later!("Cleaner Image Trace"),
-        line: tl_later!(
-            "AI Enlarge makes a small picture larger before the trace, with an ArtCraft sign-in and no credits. Turn on Variable Width to keep the widths of lines you trace as strokes."
-        ),
-        pictures: pictures!("image-trace"),
-        shows: Shows::Panel("imageTrace"),
-        when: When::AiEnlarge,
-        ..FEATURE
-    },
     Feature {
         id: "0.28.cleanerTrace",
         name: tl_later!("Cleaner Image Trace"),
         line: tl_later!("Turn on Variable Width in the Image Trace panel to keep the widths of lines you trace as strokes."),
         pictures: pictures!("image-trace"),
         shows: Shows::Panel("imageTrace"),
-        when: When::NoAiEnlarge,
         ..FEATURE
     },
 ];

@@ -19,7 +19,7 @@ use super::texts::TextMark;
 use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
 use crate::ai_ops::{self, average, tile_flip, unit, written_inverts, written_placement};
 use crate::gradient_key::gradient_key;
-use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_runs};
+use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors, written_runs};
 use crate::ps;
 
 pub(in crate::ai_editing) const GRADIENTS: &str = "freeform gradients on a large canvas, in art cut to a clipping object and on brushed strokes, those that overprint, those with a see-through point in version 14 files and those past 262,144 mesh patches, gradients along or across brushed strokes or strokes whose pieces are too many or show too many stops, and both kinds on clipping paths with an opacity mask and in pattern tiles, live envelopes and blends are written as their average color in the editing data for other apps";
@@ -31,6 +31,7 @@ pub(in crate::ai_editing) const GRADIENT_HUE: &str = "gradients mixed around the
 pub(in crate::ai_editing) const GRADIENT_MIDPOINTS: &str = "Straight midpoints between a spot color and another ink, and those that would take a gradient past 256 stops, are written as midpoints, which the editing data for other apps mixes along a smooth curve";
 pub(in crate::ai_editing) const CONIC: &str =
     "conic gradients are written as linear gradients along their vector, with the same stops, in the editing data for other apps";
+pub(in crate::ai_editing) const MASK_SWATCH: &str = "gradients between a gray and a CMYK color with a moved midpoint are written without their link to a swatch in opacity masks, where they mix in screen colors, in the editing data for other apps";
 pub(in crate::ai_editing) const STOP_LINKS: &str =
     "gradient stops linked to global process colors are written as their colors in the editing data for other apps";
 pub(in crate::ai_editing) const STOP_MIXES: &str = "gradient stops that mix a spot ink with process inks are written in process colors as they look, without their spot ink, in the editing data for other apps";
@@ -180,7 +181,7 @@ impl GradientDefs {
     /// Are placed gradients `a` and `b` written with one definition ([`Writer::define_gradient`]): the
     /// same stops, by the name of the same swatch or of none?
     pub(super) fn one_definition(&self, a: &GradientPaint, b: &GradientPaint, doc: &Document) -> bool {
-        let (x, y) = (curve_as_stops(&a.gradient, doc), curve_as_stops(&b.gradient, doc));
+        let (x, y) = (curve_as_stops(&a.gradient, doc, false), curve_as_stops(&b.gradient, doc, false));
         x == y && (a.swatch == b.swatch || self.find(&x, a.swatch.as_deref()) == self.find(&y, b.swatch.as_deref()))
     }
 
@@ -409,14 +410,15 @@ pub(super) fn writable_gradient(g: &Gradient) -> bool {
 /// reads when it pads ([`GRADIENT_PERCEPTUAL`], [`GRADIENT_HUE`]); a classic one with the
 /// midpoints the data draws alike ([`written_midpoints`]; one that repeats or reflects gets them
 /// once its runs are written out, [`written_runs`]), and one the data can't hold as a
-/// gradient ([`writable_gradient`]) as it is. `doc` has the swatches its stops link to.
-pub(super) fn curve_as_stops<'a>(g: &'a Gradient, doc: &Document) -> std::borrow::Cow<'a, Gradient> {
+/// gradient ([`writable_gradient`]) as it is. `doc` has the swatches its stops link to, and `on_screen`
+/// is as in [`written_midpoints`].
+pub(super) fn curve_as_stops<'a>(g: &'a Gradient, doc: &Document, on_screen: bool) -> std::borrow::Cow<'a, Gradient> {
     use std::borrow::Cow;
     if !writable_gradient(g) {
         return Cow::Borrowed(g);
     }
     if g.method.is_classic() {
-        return written_midpoints(g, doc);
+        return written_midpoints(g, doc, on_screen);
     }
     let curve = g.as_classic_curve();
     Cow::Owned(if curve.is_spread() { curve } else { curve.fitted(crate::import::MAX_GRADIENT_STOPS).into_owned() })
@@ -429,7 +431,7 @@ pub(super) fn curve_as_stops<'a>(g: &'a Gradient, doc: &Document) -> std::borrow
 /// the data can't hold it as a gradient ([`writable_gradient`]). `doc` has the swatches its stops
 /// link to.
 pub(super) fn unplaced_gradient(g: &Gradient, doc: &Document) -> Option<Gradient> {
-    let held = written_runs(&curve_as_stops(g, doc), doc).into_owned();
+    let held = written_runs(&curve_as_stops(g, doc, false), doc, false).into_owned();
     writable_gradient(&held).then_some(held)
 }
 
@@ -437,9 +439,9 @@ pub(super) fn unplaced_gradient(g: &Gradient, doc: &Document) -> Option<Gradient
 /// ([`ai_ops::without_mixed_inks`]) and then the midpoints the data draws alike
 /// ([`written_midpoints`]): beside a stop without its spot ink, a midpoint can be a stop of its own.
 /// The flag is that of the stops left out. `None` when it has no such stop.
-fn process_ramp(ramps: &mut ai_ops::MixedInkRamps, doc: &Document, g: &Gradient) -> Option<(Gradient, bool)> {
+fn process_ramp(ramps: &mut ai_ops::MixedInkRamps, doc: &Document, g: &Gradient, on_screen: bool) -> Option<(Gradient, bool)> {
     let (process, left_out) = ramps.get(doc, g)?;
-    Some((written_midpoints(&process, doc).into_owned(), left_out))
+    Some((written_midpoints(&process, doc, on_screen).into_owned(), left_out))
 }
 
 /// Is each midpoint of `g` between two of its stops one the reader keeps
@@ -527,7 +529,7 @@ impl Writer<'_> {
                 && !self.gradients.has_name(&sw.name)
                 && let Some(gradient) = unplaced_gradient(&g.gradient, doc)
             {
-                let gradient = process_ramp(&mut self.mixed_ink_ramps, doc, &gradient).map_or(gradient, |(process, _)| process);
+                let gradient = process_ramp(&mut self.mixed_ink_ramps, doc, &gradient, false).map_or(gradient, |(process, _)| process);
                 self.gradients.push(GradientDef { name: sw.name.clone(), gradient, swatch: true, used: false });
             }
         }
@@ -662,6 +664,7 @@ impl Writer<'_> {
     /// written with its stops repeated over `area`.
     pub(super) fn placed_over(&mut self, p: &Paint, bounds: Rect, area: Rect) -> Paint {
         let Paint::Gradient(g) = p else { return p.clone() };
+        let in_mask = self.mask_level.is_some();
         let mut geom = g.resolve(bounds);
         // The data has no spread: a gradient that repeats or reflects is written with its stops
         // repeated over `area` (a conic one, written linear, around its turn).
@@ -672,18 +675,28 @@ impl Writer<'_> {
             if !g.gradient.method.is_classic() {
                 self.warn_curve(&g.gradient);
             }
-            g.gradient = curve_as_stops(&g.gradient, self.doc).into_owned();
+            let written = curve_as_stops(&g.gradient, self.doc, in_mask).into_owned();
+            // The swatch's definition mixes a gray and a CMYK color in inks, as the page does.
+            if in_mask && g.swatch.is_some() && !g.gradient.is_spread() {
+                let on_page = curve_as_stops(&g.gradient, self.doc, false);
+                let named = |ramp: &Gradient| self.gradients.find(ramp, g.swatch.as_deref()).is_some_and(|i| self.gradients.list[i].swatch);
+                if named(&on_page) && !named(&written) {
+                    self.warn(MASK_SWATCH);
+                }
+            }
+            g.gradient = written;
         }
         if g.gradient.is_spread() {
             self.warn(SPREAD);
-            match g.gradient.padded_within(&geom, area, crate::import::MAX_GRADIENT_STOPS) {
+            let colors = written_run_colors(self.doc, in_mask);
+            match g.gradient.padded_in(&geom, area, crate::import::MAX_GRADIENT_STOPS, colors) {
                 Some(padded) => {
                     g.gradient = padded.gradient;
                     geom = padded.geom;
                 }
-                None => g.gradient = g.gradient.unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned(),
+                None => g.gradient = g.gradient.unrolled_in(crate::import::MAX_GRADIENT_STOPS, colors).into_owned(),
             }
-            g.gradient = written_midpoints(&g.gradient, self.doc).into_owned();
+            g.gradient = written_midpoints(&g.gradient, self.doc, in_mask).into_owned();
         }
         let finite = [geom.start.x, geom.start.y, geom.end.x, geom.end.y, geom.aspect].iter().all(|v| v.is_finite());
         let radial = written_radial(g.gradient.kind);
@@ -709,7 +722,7 @@ impl Writer<'_> {
     /// ([`process_ramp`]), with a warning ([`STOP_MIXES`]), and another
     /// ([`MIXES_PAST_LIMIT`]) when the stops it needs don't all fit. `None` when it has no such stop.
     pub(super) fn without_mixed_inks(&mut self, g: &Gradient) -> Option<Gradient> {
-        let (process, left_out) = process_ramp(&mut self.mixed_ink_ramps, self.doc, g)?;
+        let (process, left_out) = process_ramp(&mut self.mixed_ink_ramps, self.doc, g, self.mask_level.is_some())?;
         self.warn(STOP_MIXES);
         if left_out {
             self.warn(MIXES_PAST_LIMIT);
@@ -956,7 +969,8 @@ impl Writer<'_> {
     /// A stop's color, in the document's color model ([`ai_ops::in_mode`]), and its style: gray
     /// `lightness 0`, CMYK `c m y k 1`, RGB (and Lab, as RGB) in an RGB document
     /// `c m y k r g b 2` with its CMYK equivalent; a spot color its full color's CMYK equivalent,
-    /// then its RGB values when it isn't CMYK, its name and how much lighter than the full color,
+    /// then its RGB values when it isn't CMYK or the stop's tints are mixed from an RGB color
+    /// ([`GradientStop::tint_source`]), its name and how much lighter than the full color,
     /// then `3` (CMYK), or `1 4` (RGB, and Lab as RGB). RGB values are in the working RGB space: an
     /// RGB color's own and a Lab color's converted ([`ai_ops::rgb_values`]). An RGB color's CMYK
     /// equivalent is converted from its values as written ([`ai_ops::as_written`]), a Lab color's
@@ -973,9 +987,10 @@ impl Writer<'_> {
                 let full = ai_ops::as_written(full);
                 let cmyk = self.cms.to_cmyk(&doc.linked_color(full, true), intent).map(unit);
                 ps::push_nums(s, &cmyk.map(f64::from));
-                let rgb = !matches!(full, Color::Cmyk { .. });
+                let mixed_from = stop.tint_source().filter(|_| doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).unwrap_or(full);
+                let rgb = !matches!(mixed_from, Color::Cmyk { .. });
                 if rgb {
-                    ps::push_nums(s, &ai_ops::rgb_values(full).map(f64::from));
+                    ps::push_nums(s, &ai_ops::rgb_values(mixed_from).map(f64::from));
                 }
                 s.push_str(&ps::bytes(name.as_bytes()));
                 s.push(' ');
@@ -1358,9 +1373,9 @@ impl Writer<'_> {
 
     /// The instance of a gradient `g` without a placement of its own, at `angle` degrees, naming its
     /// definition ([`unplaced_gradient`]; the swatch `swatch` names, when it holds the same
-    /// gradient): `Bb`, a radial gradient's `0 0 0 0 Bh`, `2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`,
+    /// gradient): `Bb` for a fill or `1 Bb` for a stroke, a radial gradient's `0 0 0 0 Bh`, `2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`,
     /// `0 BB`. `None` when the data can't hold it as a gradient.
-    pub(super) fn unplaced_instance(&mut self, g: &Gradient, angle: f64, swatch: Option<&str>) -> Option<String> {
+    pub(super) fn unplaced_instance(&mut self, g: &Gradient, angle: f64, swatch: Option<&str>, stroke: bool) -> Option<String> {
         let held = unplaced_gradient(g, self.doc)?;
         if !g.method.is_classic() {
             self.warn_curve(g);
@@ -1372,7 +1387,8 @@ impl Writer<'_> {
         let held = self.without_mixed_inks(&held).unwrap_or(held);
         let name = self.define_gradient(&held, swatch);
         let focal = if written_radial(g.kind) { "0 0 0 0 Bh\n" } else { "" };
-        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), ai_ops::precise(angle)))
+        let begin = if stroke { "1 Bb" } else { "Bb" };
+        Some(format!("{begin}\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), ai_ops::precise(angle)))
     }
 
     /// A gradient swatch's or pattern swatch's paint in the palette: a gradient's instance
@@ -1384,7 +1400,7 @@ impl Writer<'_> {
     pub(super) fn swatch_paint(&mut self, s: &mut String, sw: &vectorcraft_color::swatch::Swatch) -> bool {
         match &sw.paint {
             Paint::Gradient(g) => {
-                let instance = self.unplaced_instance(&g.gradient, 0.0, Some(&sw.name));
+                let instance = self.unplaced_instance(&g.gradient, 0.0, Some(&sw.name), false);
                 s.push_str(instance.as_deref().unwrap_or_default());
                 instance.is_some()
             }

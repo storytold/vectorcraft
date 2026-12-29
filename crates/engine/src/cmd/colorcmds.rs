@@ -388,6 +388,8 @@ pub(crate) struct Recolor<'a> {
     f: &'a dyn Fn(Color) -> Color,
     /// Maps solid colours and gradient stops with their link and tint in place of `f`.
     links: Option<&'a LinkMap<'a>>,
+    /// Refresh tint sources of gradients changed by a tint adjustment.
+    source_stops: bool,
     scope: Scope,
     /// Recolored images are stored with one gray channel ([`ImageBlob::map_gray`]).
     gray_images: bool,
@@ -423,6 +425,7 @@ impl<'a> Recolor<'a> {
         Self {
             f,
             links: None,
+            source_stops: false,
             scope,
             gray_images: false,
             to_cmyk: None,
@@ -443,7 +446,7 @@ impl<'a> Recolor<'a> {
     /// A pass that maps only solid colours and gradient stops, with their swatch link and tint
     /// (`links`); meshes and images keep their colours.
     pub(crate) fn links(scope: Scope, links: &'a LinkMap<'a>) -> Self {
-        Self { links: Some(links), ..Self::new(Scope { images: false, ..scope }, &same) }
+        Self { links: Some(links), source_stops: true, ..Self::new(Scope { images: false, ..scope }, &same) }
     }
 
     /// A pass that maps solid colours and gradient stops with their swatch link and tint
@@ -456,6 +459,7 @@ impl<'a> Recolor<'a> {
     fn again(&self) -> Self {
         Self {
             links: self.links,
+            source_stops: self.source_stops,
             gray_images: self.gray_images,
             to_cmyk: self.to_cmyk,
             remake: self.remake,
@@ -564,7 +568,16 @@ impl<'a> Recolor<'a> {
         match p {
             Paint::Pattern { pattern, .. } if self.scope.patterns => self.pattern(d, pattern).map(|new| *pattern = new).is_some(),
             _ => match self.links {
-                Some(f) => map_links(p, f),
+                Some(f) => {
+                    let changed = map_links(p, f);
+                    if changed
+                        && self.source_stops
+                        && let Paint::Gradient(g) = p
+                    {
+                        d.source_stops(&mut g.gradient);
+                    }
+                    changed
+                }
                 None => map_paint(p, self.f),
             },
         }
@@ -1248,7 +1261,7 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
         "global" => {
             // Each linked colour moves to the shifted tint of its global swatch's current colour.
             let d = &s.doc()?.doc;
-            let bases: HashMap<String, Color> = d.swatches_iter().filter_map(|w| Some((w.name.clone(), d.global_color(&w.name)?))).collect();
+            let bases: HashMap<String, swatch::InkColor> = d.swatches_iter().filter_map(|w| Some((w.name.clone(), d.ink_color(&w.name)?))).collect();
             let dt = g("tint");
             let shift = move |c: &mut Color, link: &mut Option<String>, tint: &mut f32| {
                 let Some(base) = link.as_ref().and_then(|l| bases.get(l)) else { return false };
@@ -2906,7 +2919,7 @@ impl Stack {
                     out.art_clip_strokes.push(path);
                 }
                 let picked_clip = clip_at == Some(at);
-                let clip_stroke = stroke && picked_clip && n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some());
+                let clip_stroke = stroke && picked_clip && n.clipping_path().is_some_and(|c| c.strokes_as_clip());
                 for j in 0..children.len() {
                     let Ok(j32) = u32::try_from(j) else { break };
                     if j32 == at {
@@ -2953,7 +2966,7 @@ impl Stack {
                         if let Some(path) = path {
                             // A clipping path paints its fill before all layer rows and its stroke after them.
                             out.push((path.id, *seen, Drawing::Object));
-                            if path.clip_paint().stroke.is_some() {
+                            if path.strokes_as_clip() {
                                 out.push((path.id, *seen + 1, Drawing::ClipStroke));
                             }
                         }
@@ -2975,8 +2988,7 @@ impl Stack {
                         let clip = std::slice::from_ref(mask);
                         let (before, after) = (children.get(..index).unwrap_or_default(), children.get(index + 1..).unwrap_or_default());
                         // A measured clipping stroke draws after the clipped art; a fill draws before it.
-                        let measured_stroke =
-                            stroke && (targets.contains(&mask.id) || around.contains(&mask.id)) && mask.clip_paint().stroke.is_some();
+                        let measured_stroke = stroke && (targets.contains(&mask.id) || around.contains(&mask.id)) && mask.strokes_as_clip();
                         if !measured_stroke {
                             Self::walk(clip, targets, around, stroke, layer_row, seen, out);
                         }

@@ -160,7 +160,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} opens the Compare Fonts dialog for the selected text object. {fonts, id?} starts a comparison with 2 to 6 {font, style?} entries and shows copies beside the text on the canvas until one is clicked or the comparison is canceled. If id is omitted, the comparison uses the selected text object. Passing id alone is an error. See text.compareFonts and text.keepFont.",
     ),
-    ("type.addSessionFonts", "Add Font Files…", "", "{} choose document font files for this browser session"),
+    (
+        "type.addSessionFonts",
+        "Add Font Files…",
+        "",
+        "{} choose document font files (TTF, OTF, TTC or OTC) in the web app. They are kept in this browser for the next visit and are not sent anywhere; the status line says when the browser could not keep one, which then lasts until the page reloads",
+    ),
+    (
+        "type.addedFonts",
+        "Added Fonts…",
+        "",
+        "{remove?: string} open the list of the font files the browser keeps from Type → Add Font Files and return null. With `remove`, a font's `id` or `all`, start removal without the dialog and return `{background: true, status}`. The status line reports success or failure. In the web app's `addedFonts` dialog, `selected` is a font's `id` or null. Read-only fields are `fonts` (`[{id, name, size}]`), `state` (`reading`, `ready` or `failed`), and `error`. Use Remove for the selected font or Remove All. A removed font stays in use until the page reloads",
+    ),
     (
         "ui.missingFontsDialog",
         "Missing Fonts Dialog",
@@ -528,7 +539,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.curvatureComb",
         "Show Curvature Comb",
         "",
-        "{} toggle drawing the curvature comb of the selected paths and compound paths while edges show: 16 teeth per segment along the normal, on the outer side of the bend, each as long as the curvature there (a radius of 100 screen points gives a 20-point tooth at any zoom), with a line through their tips in the layer color that starts again where the path turns back on itself at a cusp, a straight segment included; about 20,000 teeth at most, fewer per segment on a large selection; a view setting, not saved in the document and not an undo step → true when on",
+        "{} toggle drawing the curvature comb of the selected paths and compound paths while edges show: 16 teeth per segment along the normal, on the outer side of the bend, longer where the curvature is greater (on a large path a radius of 100 screen points gives a 20-point tooth; no tooth is longer than 60 screen points or 15% of the longer side of the box round its subpath's anchors and handles at the current zoom), with a line through their tips in the layer color that starts again where the path turns back on itself at a cusp, a straight segment included; about 20,000 teeth at most, so on a large selection a subpath can have 2 teeth per segment, teeth on some of its segments only, or no comb; a view setting, not saved in the document and not an undo step → true when on",
     ),
     (
         "view.fontMetricGuides",
@@ -912,6 +923,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Angle Ticks While Rotating",
         "",
         "{} toggle Smart Guides › Angle Ticks While Rotating (the rotationAngleTicks preference); it has no effect while view.smartGuides is off → true when on",
+    ),
+    (
+        "view.smartGuides.rotationTickStep",
+        "Other Angle Tick Step…",
+        "",
+        "{angle?: 1–180} set the degrees between two ticks of Smart Guides › Angle Ticks While Rotating (the rotationTickStep preference, 5 by default); it has no effect while Angle Ticks While Rotating or view.smartGuides is off; omitted reads the step in use → {angle}",
+    ),
+    (
+        "view.smartGuides.rotationShiftStep",
+        "Other Shift Step While Rotating…",
+        "",
+        "{angle?: 1–180} set the degrees a rotation drag with Shift held turns in (the rotationShiftStep preference, 45 by default), with view.smartGuides on or off; omitted reads the step in use → {angle}",
     ),
     (
         "view.smartGuides.rotationLevelGuides",
@@ -1709,7 +1732,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.colorPicker",
         "Color Picker…",
         "",
-        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: color, mode, webColors, swatches, library); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. In CMYK drawings, out-of-gamut RGB and Lab swatch tiles preview through the opening drawing's CMYK profile. Picking a tile uses the swatch's display RGB value before CMYK preview adjustments. Artboard preview and OK require the opening document to be active; an error with no document open",
+        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: color, mode, webColors, swatches, library); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. In CMYK drawings, out-of-gamut RGB and Lab swatch tiles preview through the opening drawing's CMYK profile. Picking a tile takes the swatch's color in its own values (CMYK, gray, Lab or RGB), without a link to the swatch; an RGB color becomes CMYK in a CMYK drawing.Artboard preview and OK require the opening document to be active; an error with no document open",
     ),
     (
         "ui.sampleScreenColor",
@@ -1918,6 +1941,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Panel Options…",
         "",
         "{color?: #rrggbb or a preset name (Light Red, the default, then the layer colors such as \"Light Blue\"), solidDashes?: bool (Draw Dashed Lines as Solid Lines, off by default: the Navigator's thumbnail draws dashed strokes without their dashes; the canvas, printing and exports keep them), viewArtboardContentsOnly?: bool (View Artboard Contents Only in the panel menu, on by default and for UI state saved without it: the thumbnail fits the artboards and draws only the art inside them, cut at each artboard's edges; off, it also shows the art on the pasteboard)} set the Navigator panel's options, the color its view box is drawn in, solid dashes and artboard contents only (kept with the UI state) → {color, solidDashes, viewArtboardContentsOnly}; with none, open its Panel Options (dialog `ui.navigatorPanelOptions`, fields color, solidDashes; OK sets them); an error for a value that is not a color or not true or false, which changes nothing",
+    ),
+    (
+        crate::panels::action_studio::REPLAY,
+        "Replay Recorded Operation",
+        "",
+        "{} play an entry or group of the active document's Action Studio list on the selection, as playing it in the panel does: the one selected in the panel while the panel shows, else the entry recorded last; one undo step with Accelerated playback, never recorded; off while the list is empty, while the first step needs a selection there is not and while a playback that runs the entries one by one goes on → the reply of actionStudio.play, or null when Playback Options runs the entries one by one",
+    ),
+    (
+        crate::panels::action_studio::TOGGLE_RECORDING,
+        "Resume Recording",
+        "",
+        "{} resume recording commands in the active document's Action Studio list, or pause it while it records → {recordingPaused}",
+    ),
+    (
+        crate::panels::action_studio::LIMIT,
+        "History Limit…",
+        "",
+        "{} open the dialog that sets how many entries the active document's Action Studio list keeps, which Edit › Recorded Operations lists too",
+    ),
+    (
+        crate::panels::action_studio::OPEN_PANEL,
+        "Open Action Studio",
+        "",
+        "{} show the Action Studio panel, expanded when its group is minimized; a panel that shows already stays as it is",
     ),
     (
         "ui.attributesPanelOptions",
@@ -2700,7 +2747,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "imageTrace.cancelRuns",
         "Cancel Image Trace",
         "",
-        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing, but one that downloads AI Enlarge's file stops the download only and traces the image at its own size → {cancelled: n}",
+        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing → {cancelled: n}",
     ),
     (
         "imageTrace.hideRuns",

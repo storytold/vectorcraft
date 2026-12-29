@@ -2297,8 +2297,7 @@ fn tool_options_section_follows_the_active_tool_and_the_selection() {
     let mut app = new_app();
     app.select_tool("paintbrush");
     let mut panel = Panel::new(app, show);
-    // A tool whose options are a dialog: the button alone.
-    assert!(panel.shows("Tool Options…") && !panel.shows("Intensity"));
+    assert!(panel.shows("Tool Options…") && panel.shows("Fidelity") && !panel.shows("Intensity"));
     panel.app().select_tool("pen");
     panel.frame();
     assert!(!panel.shows("Tool Options…"), "the Pen tool has no Tool Options");

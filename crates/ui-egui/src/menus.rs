@@ -58,6 +58,7 @@ pub(crate) mod model;
 pub mod native;
 pub(crate) mod new_type_options;
 pub(crate) mod point_options;
+mod recorded;
 pub(crate) mod run;
 pub(crate) use run::TRIM_VIEW_HIDES;
 pub(crate) mod selection_options;

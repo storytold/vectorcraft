@@ -872,6 +872,75 @@ fn placed_art_keeps_the_look_of_its_layer() {
     }
 }
 
+/// A gradient mesh in the CMYK tints of an ink is still that mesh in the saved editing data beside a file
+/// that defines the ink in RGB, whichever of the two is placed first, also when the other file has the ink
+/// in the tints of a gradient alone. Those keep their RGB tints.
+#[test]
+fn a_placed_rgb_ink_leaves_a_mesh_in_its_cmyk_tints_editable() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::{GradientMesh, MeshPoint};
+    let dir = Folder::new("placed-rgb-ink-beside-mesh");
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    let file = |name: &str, source: Option<Color>, art: &dyn Fn(&Document) -> Node| {
+        let mut d = Document::new_with_mode(200.0, 200.0, vectorcraft_doc::ColorMode::Cmyk);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Quay Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+        assert!(source.is_none_or(|rgb| d.set_tint_source("Quay Ink", rgb)));
+        let mut n = art(&d);
+        n.id = d.alloc_id();
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let path = dir.file(name);
+        write(&path, &vectorcraft_format::save_file(&d));
+        path
+    };
+    let tints = [1.0, 0.5, 0.25, 0.75];
+    let mesh = file("mesh.vectorcraft", None, &|d| {
+        let corners = [(20.0, 20.0), (120.0, 20.0), (20.0, 120.0), (120.0, 120.0)];
+        let points = corners.iter().zip(tints).map(|(&(x, y), tint)| {
+            let mut p = MeshPoint::new(craft_geom::Point::new(x, y), Color::WHITE, 1.0, Default::default());
+            p.set_paint(&d.tint_paint("Quay Ink", tint).unwrap());
+            p
+        });
+        Node::new(NodeId(0), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points: points.collect() }))
+    });
+    let filled = |fill: Paint| Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(fill, Paint::None, 0.0));
+    let full = file("full.vectorcraft", Some(rgb), &|d| filled(d.tint_paint("Quay Ink", 1.0).unwrap()));
+    let fade = file("fade.vectorcraft", Some(rgb), &|d| {
+        let stop = |at, tint| GradientStop { swatch: Some("Quay Ink".into()), tint, ..GradientStop::new(at, rgb.tinted(tint)) };
+        let mut g = Gradient::new(GradientKind::Linear, vec![stop(0.0, 0.8), stop(1.0, 0.2)]);
+        assert!(d.source_stops(&mut g));
+        filled(Paint::Gradient(Box::new(GradientPaint::new(g))))
+    });
+    for (what, first, second) in
+        [("mesh, full ink", &mesh, &full), ("full ink, mesh", &full, &mesh), ("mesh, gradient", &mesh, &fade), ("gradient, mesh", &fade, &mesh)]
+    {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        for path in [first, second] {
+            s.execute("file.place", &json!({"path": path, "link": false})).unwrap();
+        }
+        let saved = vectorcraft_eps::export_ai_editing(&s.doc().unwrap().doc, &Default::default()).unwrap();
+        let back = vectorcraft_eps::ai_alone(&saved.program).unwrap().0;
+        let (mut meshes, mut stops) = (vec![], vec![]);
+        back.walk(|n| match &n.kind {
+            NodeKind::Mesh(m) => meshes.push(m.points.iter().map(|p| p.color.to_rgb()).collect::<Vec<_>>()),
+            _ => {
+                if let Paint::Gradient(g) = n.appearance.fill_paint() {
+                    stops.extend(g.gradient.stops.iter().map(|s| s.color.to_rgb()));
+                }
+            }
+        });
+        let alike = |got: &[[f32; 3]], want: &[Color]| {
+            got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.iter().zip(b.to_rgb()).all(|(a, b)| (a - b).abs() < 0.01))
+        };
+        assert_eq!(meshes.len(), 1, "{what}: {:?}", saved.warnings);
+        assert!(alike(&meshes[0], &tints.map(|t| ink.tinted(t))), "{what}: {meshes:?}");
+        if what.contains("gradient") {
+            assert!(alike(&stops, &[0.8, 0.2].map(|t| rgb.tinted(t))), "{what}: {stops:?}");
+        }
+        assert_eq!(back.tint_paint("Quay Ink", 0.3).and_then(|p| p.color()), Some(rgb.tinted(0.3)), "{what}: a new tint");
+    }
+}
+
 /// The objects of a layer without a look of its own are placed without a group for the layer.
 #[test]
 fn a_layer_without_a_look_places_as_its_objects() {
@@ -3695,6 +3764,44 @@ fn saved_for_older_apps_the_placed_art_keeps_its_resources_in_later_saves() {
     }
 }
 
+/// A file placed in a document that has the resources of an earlier placement of it, from a save for
+/// an older version, is saved with its own symbol, also after the document's was edited.
+#[test]
+fn a_file_placed_again_after_a_save_for_older_apps_is_saved_with_its_own_symbol() {
+    let dir = Folder::new("placed-older-placed-again");
+    let (src, older) = (dir.file("star.vectorcraft"), dir.file("older.vectorcraft"));
+    star_source(&src, "star");
+    let mut s = session();
+    // The saved art keeps its ids: keep the document's apart from the file's.
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(5000);
+    place(&mut s, &src);
+    let old = vectorcraft_format::PLACED_SINCE - 1;
+    s.execute("file.saveCopy", &json!({"path": older, "version": old})).unwrap();
+
+    open(&mut s, &older);
+    let symbols = &mut Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols;
+    assert_eq!(symbols.len(), 1);
+    let own = symbols[0].name.clone();
+    symbols[0].art = Arc::new(rect(901, 0.0, 100.0, look(RED)));
+    let id = place(&mut s, &src);
+    assert_eq!(own, format!("{}{}/Star", vectorcraft_doc::placed_document::RESOURCE_PREFIX, placed(&s, id).key));
+
+    // The second placement covers the first.
+    assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE), "the canvas draws the file");
+    let saved = decode(&s.execute("document.serialize", &json!({"format": "vectorcraft", "version": old})).unwrap());
+    let mut saved = vectorcraft_format::load(&saved).unwrap();
+    assert!(!saved.has_placed());
+    assert!(near(centre_colour(&saved), BLUE), "the art of the second placement");
+    let names: Vec<&str> = saved.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[0], own);
+    // Without it, the first shows the document's edited symbol.
+    let layer = saved.layers[0].id;
+    let top = saved.node(layer).unwrap().children().unwrap().last().unwrap().id;
+    saved.remove(top).unwrap();
+    assert!(near(centre_colour(&saved), RED), "the art of the first placement");
+}
+
 /// Checks that every stored object of the active document has an id of its own, then sets the
 /// opacity of object `id`, the last one in the first layer, by its id.
 fn fade_last_object(s: &mut Session, id: u64) {
@@ -4046,6 +4153,97 @@ fn expanding_an_envelope_brings_in_the_resources_of_a_placed_document() {
     let doc = &s.doc().unwrap().doc;
     assert!(matches!(doc.node(envelope).unwrap().kind, NodeKind::Envelope { .. }));
     assert_eq!((doc.symbols.len(), doc.swatch("Plate")), (1, None), "one undo step");
+}
+
+/// Expand Envelope and Expand leave the art of a placed file in an envelope where Transform effects
+/// with Random on put it on the canvas, on an object of the file, in the art of a symbol and in a
+/// pattern tile: the shares come from the ids in the file, also when an object beside the placed one
+/// has the same id.
+#[test]
+fn expanding_a_placed_document_keeps_the_results_of_random_effects() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-random-effects");
+    let left = |s: &Session| {
+        let shown = picture(s);
+        (0..400).find(|x| near(picture_at(&shown, *x, 150), RED)).unwrap()
+    };
+    for holder in ["path", "symbol", "pattern"] {
+        let mut art = rect(502, 0.0, 10.0, look(RED));
+        let params = json!({"moveH": 80, "random": true});
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let mut d = Document::new(100.0, 50.0);
+        if holder == "symbol" {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bar".into(), art: Arc::new(art) });
+            art = Node::new(NodeId(503), NodeKind::SymbolInstance { symbol: "Bar".into(), xf: craft_geom::Affine::IDENTITY });
+        } else if holder == "pattern" {
+            let tile = Rect::new(0.0, 0.0, 100.0, 50.0);
+            d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Bar", vec![Arc::new(art)]) });
+            art = rect(503, 0.0, 100.0, Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Bar"), Paint::None, 0.0));
+        }
+        d.insert(Some(d.layers[0].id), 0, art).unwrap();
+        d.raise_next_id(1000);
+        let src = dir.file(&format!("{holder}.vectorcraft"));
+        write(&src, &vectorcraft_format::save_file(&d));
+        for (command, distort) in ["object.envelope.expand", "object.expand"].into_iter().flat_map(|command| [(command, false), (command, true)]) {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            host.raise_next_id(1000);
+            let beside = Node::path(NodeId(502), shapes::rectangle(Rect::new(110.0, 110.0, 120.0, 120.0)), look(BLUE));
+            host.insert(Some(host.layers[0].id), usize::MAX, beside).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0, 502]})).unwrap();
+            s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.execute("object.envelope.options", &json!({"distortAppearance": distort})).unwrap();
+            let before = left(&s);
+            s.execute(command, &json!({})).unwrap();
+            assert!(!s.doc().unwrap().doc.has_placed());
+            let after = left(&s);
+            assert!(before.abs_diff(after) <= 1, "{command}, {holder}, distort {distort}: from {before} to {after}");
+        }
+    }
+}
+
+/// New values for a Transform effect whose random results an expansion kept make it a plain one, also
+/// when the values it had, `randomSettled` included, are given with them. Hiding it, or giving it the
+/// values it has, does not.
+#[test]
+fn an_edited_transform_effect_no_longer_keeps_random_results() {
+    let mut s = session();
+    let mut art = rect(502, 0.0, 10.0, look(RED));
+    let map = json!([0.0, 1.0, -1.0, 0.0]);
+    let params = json!({"moveH": 25, "random": false, "randomSettled": true, "referenceMap": map, "moveMap": map});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.raise_next_id(1000);
+    host.insert(Some(host.layers[0].id), usize::MAX, art).unwrap();
+    for (edit, kept) in [
+        (json!({"visible": false}), true),
+        (json!({"params": {"moveH": 25.0, "scaleH": 100, "random": false, "randomSettled": true}}), true),
+        (json!({"params": {"moveH": 25, "referenceMap": [0, 1, -1, 0], "moveMap": [0, 1, -1, 0], "randomSettled": true}}), true),
+        (json!({"params": {"moveH": 25, "rotate": 90, "randomSettled": true}}), false),
+    ] {
+        let mut p = json!({"ids": [502], "index": 0, "item": null});
+        p.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
+        s.execute("effect.setParams", &p).unwrap();
+        let effect = &s.doc().unwrap().doc.node(NodeId(502)).unwrap().appearance.effects[0];
+        assert_eq!((effect.params["moveH"].as_f64(), effect.params.get("randomSettled").is_some()), (Some(25.0), kept), "{edit}");
+    }
+}
+
+/// An effect of another kind keeps a stored `randomSettled` parameter when other values change: only
+/// a Transform effect gives it a meaning.
+#[test]
+fn an_edited_effect_of_another_kind_keeps_a_stored_random_settled() {
+    let mut s = session();
+    let mut art = rect(502, 0.0, 10.0, look(RED));
+    let params = json!({"size": 5, "randomSettled": true});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.roughen".into(), params, visible: true });
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.raise_next_id(1000);
+    host.insert(Some(host.layers[0].id), usize::MAX, art).unwrap();
+    s.execute("effect.setParams", &json!({"ids": [502], "index": 0, "item": null, "params": {"size": 8}})).unwrap();
+    let effect = &s.doc().unwrap().doc.node(NodeId(502)).unwrap().appearance.effects[0];
+    assert_eq!((effect.params["size"].as_f64(), effect.params.get("randomSettled")), (Some(8.0), Some(&json!(true))));
 }
 
 /// A rectangle from `x0` to `x1`, 50 pt high.
@@ -5131,6 +5329,36 @@ fn expanded_symbol_art_keeps_the_opacity_of_its_pieces_in_a_saved_file() {
     assert_eq!(pieces(&saved), [0.5], "saved and opened again");
 }
 
+/// The document after Expand Envelope on a placed file, scaled to 200% and turned by `angle`, that holds
+/// a red 10 × 50 pt rectangle with a Transform effect of `params`.
+fn expanded_transform_effect(dir: &Folder, params: &Value, angle: f64) -> Arc<Document> {
+    let mut d = Document::new(100.0, 50.0);
+    let mut art = rect(502, 0.0, 10.0, look(RED));
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: params.clone(), visible: true });
+    d.raise_next_id(1000);
+    let src = dir.file("transform.vectorcraft");
+    write_with_effect(&src, d, art, "path");
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200})).unwrap();
+    s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+    s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    s.execute("object.envelope.expand", &json!({})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    assert!(!doc.has_placed());
+    doc
+}
+
+/// The params of every effect on the objects of `doc`.
+fn effect_params(doc: &Document) -> Vec<Value> {
+    let mut effects = vec![];
+    doc.walk(|n| effects.extend(n.appearance.effects.iter().map(|e| e.params.clone())));
+    effects
+}
+
 /// A Transform effect that Expand Envelope leaves live on the art of a turned placed document shows
 /// its move in the values that can be edited, with Random on and for a move over the longest one.
 #[test]
@@ -5138,41 +5366,55 @@ fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Folder::new("placed-expanded-transform");
     // Placing takes only the art that draws on the artboard. With a copy, the object stays there and
-    // the copy takes the long move.
-    let (random, long) = (json!({"moveH": 80, "scaleH": 150, "random": true}), json!({"moveH": 1.0e7, "copies": 1}));
-    for (i, params) in [random, long].into_iter().enumerate() {
-        for (angle, scale) in [(30.0_f64, 200), (90.0, 200)] {
-            let mut d = Document::new(100.0, 50.0);
-            let mut art = rect(502, 0.0, 10.0, look(RED));
-            art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: params.clone(), visible: true });
-            d.raise_next_id(1000);
-            let src = dir.file(&format!("move{i}.vectorcraft"));
-            write_with_effect(&src, d, art, "path");
-
-            let mut s = session();
-            let id = place(&mut s, &src);
-            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-            s.execute("object.scale", &json!({"sx": scale})).unwrap();
-            s.execute("object.rotate", &json!({"angle": angle})).unwrap();
-            s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
-            s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
-            s.execute("object.envelope.expand", &json!({})).unwrap();
-            let doc = &s.doc().unwrap().doc;
-            assert!(!doc.has_placed());
-            let mut effects = vec![];
-            doc.walk(|n| effects.extend(n.appearance.effects.iter().map(|e| e.params.clone())));
+    // the copy takes the long move. A scale of one axis stays live only at quarter turns.
+    let scaled = json!({"moveH": 80, "scaleH": 150, "random": true});
+    let (turned, long) = (json!({"moveH": 80, "rotate": 40, "random": true}), json!({"moveH": 1.0e7, "copies": 1}));
+    for (params, angles) in [(scaled, &[90.0_f64][..]), (turned, &[30.0, 90.0]), (long, &[30.0, 90.0])] {
+        for &angle in angles {
+            let effects = effect_params(&expanded_transform_effect(&dir, &params, angle));
             let [e] = effects.as_slice() else { panic!("{params}, turned by {angle}: one effect stays: {effects:?}") };
             for hidden in ["moveMap", "scaleSharesSwapped"] {
                 assert!(e.get(hidden).is_none(), "turned by {angle}: {e} has {hidden}");
             }
-            // The scale of the random effect has a reference point, which the bounds of turned art miss.
-            assert_eq!(e.get("referenceMap").is_some(), i == 0 && angle == 30.0, "turned by {angle}: {e}");
+            // The turn of the random effect has a reference point, which the bounds of turned art miss.
+            assert_eq!(e.get("referenceMap").is_some(), params["random"] == true && angle == 30.0, "turned by {angle}: {e}");
             let (h, v) = (e["moveH"].as_f64().unwrap().abs(), e["moveV"].as_f64().unwrap().abs());
             let (sin, cos) = angle.to_radians().sin_cos();
             let across = (h * sin - v * cos).abs();
             assert!(h.max(v) > 0.0 && across < 1e-6 * h.max(v), "turned by {angle}: {e} does not move along the turned axis");
+            // Enlarged, the long move is past the longest one: its longer part becomes that long.
+            assert!(params["random"] == true || (h.max(v) - 1.0e7).abs() < 1.0, "turned by {angle}: {e} is not shortened to the longest move");
         }
     }
+}
+
+/// A Transform effect that scales one axis needs a skew on art turned by 30°, which the effect does
+/// not have: Expand Envelope gives the shape that the effect draws in the file, turned.
+#[test]
+fn expanded_placed_art_keeps_the_shape_of_a_scale_that_a_turn_would_skew() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-expanded-scale");
+    let doc = expanded_transform_effect(&dir, &json!({"scaleH": 150}), 30.0);
+    assert_eq!(effect_params(&doc), Vec::<Value>::new());
+    let mut paths = vec![];
+    doc.walk(|n| paths.extend(n.path_data().filter(|_| n.appearance.fill().is_some_and(|f| !f.paint.is_none())).cloned()));
+    let [path] = paths.as_slice() else { panic!("one filled path: {paths:?}") };
+    let [outline] = path.subpaths.as_slice() else { panic!("one outline: {path:?}") };
+    let (sin, cos) = 30.0_f64.to_radians().sin_cos();
+    // The lengths of the sides along and across the turned axis.
+    let (mut along, mut across) = (0.0, 0.0);
+    for (i, a) in outline.anchors.iter().enumerate() {
+        let side = outline.anchors[(i + 1) % outline.anchors.len()].p - a.p;
+        let (x, y) = (side.x.abs(), side.y.abs());
+        if (x * sin - y * cos).abs() < 1e-6 {
+            along += side.hypot();
+        } else {
+            assert!((x * cos - y * sin).abs() < 1e-6, "a side is skewed: {side:?}");
+            across += side.hypot();
+        }
+    }
+    // Twice the size of the file's rectangle, 10 pt wide before the effect and 50 pt high.
+    assert!((along - 60.0).abs() < 1e-6 && (across - 200.0).abs() < 1e-6, "{along} along, {across} across");
 }
 
 /// The effects on the path of type, and on that path's fill, take the scale of the placement.

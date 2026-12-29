@@ -21,10 +21,13 @@ use craft::ui::fonts::FontRef;
 use craft::ui::primitives::{DataWidth, DocRun, DocText, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole, UiTokens};
-use craft_geom::{BezPath, Point, Rect};
+use craft_geom::curvature::{CombTooth, MAX_COMB_TEETH, comb_closes, curvature_comb};
+use craft_geom::{BezPath, Point, Rect, SubPath};
 use egui::{Color32, CornerRadius, Pos2, Response, Vec2};
+use vectorcraft_doc::placed_document::reads_revision;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::printtiling;
 use vectorcraft_engine::font_metric_guides::{GuideSettings, MetricGuides};
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_plugins::overlay::Overlay as PluginOverlay;
@@ -34,6 +37,7 @@ use super::artboards;
 use super::grid::pref_color;
 use super::outline::OVERLAY_MAX_ANCHORS;
 use crate::VectorcraftApp;
+use crate::caches::PrintTilingInputs;
 use crate::doc_windows::Win;
 
 #[cfg(test)]
@@ -357,11 +361,39 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
         if crate::print::ppd_retry_due(app.canvas.print_tiling_failed, now) {
             app.canvas.print_tiling = None;
         }
-        let trim = vectorcraft_render::effects::stroke::trim_key();
-        let pages = cached(&mut app.canvas.print_tiling, (key, stamp, trim), || {
-            let result = vectorcraft_engine::cmd::printtiling::pages(&st.doc);
+        let inputs = [
+            vectorcraft_render::effects::stroke::trim_key(),
+            super::raster::plugin_key(&mut app.canvas.plugin_keys, &app.session, st),
+            vectorcraft_text::shared_layout_inputs(),
+        ];
+        let key = (key, stamp, inputs);
+        let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| kept.key == key).and_then(|(kept, pages)| {
+            let reads = reads_revision();
+            // A process-wide change only prompts a comparison of this document's held reads.
+            if reads != kept.checked_reads && printtiling::held_reads(&st.doc) != kept.placed_reads {
+                return None;
+            }
+            kept.checked_reads = reads;
+            Some(Arc::clone(pages))
+        });
+        let pages = kept.unwrap_or_else(|| {
+            // Sample before scanning so changes during a scan still prompt a later comparison.
+            let mut checked_reads = reads_revision();
+            let placed_reads = printtiling::held_reads(&st.doc);
+            let result = printtiling::pages(&st.doc);
             app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
-            result.unwrap_or_default()
+            let after = reads_revision();
+            if after != checked_reads {
+                if printtiling::held_reads(&st.doc) == placed_reads {
+                    checked_reads = after;
+                } else if let Some(ctx) = &app.ui_ctx {
+                    // The layout may have missed the new read. Keep the earlier snapshot for the retry.
+                    ctx.request_repaint();
+                }
+            }
+            let pages = Arc::new(result.unwrap_or_default());
+            app.canvas.print_tiling = Some((PrintTilingInputs { key, checked_reads, placed_reads }, Arc::clone(&pages)));
+            pages
         });
         if ppd.is_some()
             && let Some(ctx) = &app.ui_ctx
@@ -1289,16 +1321,47 @@ pub(in crate::canvas) fn live_paint_gap_overlays(app: &mut VectorcraftApp) -> Ve
 /// Teeth View → Show Curvature Comb draws on each segment.
 const COMB_SAMPLES: usize = 16;
 /// The comb's length at zoom 1, in screen points squared: a curve that bends with a radius of
-/// 100 screen points has teeth 20 screen points long at any zoom. VectorCraft's own value.
+/// 100 screen points has teeth 20 screen points long at any zoom, before [`limited_tooth`].
+/// VectorCraft's own value.
 const COMB_SCALE: f64 = 2000.0;
+/// The length in screen points that no tooth passes.
+const COMB_LONGEST: f64 = 60.0;
+/// The same limit as a share of the longer side of the subpath's bounds.
+const COMB_LONGEST_SHARE: f64 = 0.15;
+
+/// The length of a tooth that the curvature alone would make `length` long, where no tooth passes
+/// `longest`: unchanged up to a third of `longest`, then nearer and nearer to `longest`, so a
+/// tighter bend still has a longer tooth.
+fn limited_tooth(length: f64, longest: f64) -> f64 {
+    let knee = longest / 3.0;
+    if length <= knee {
+        return length;
+    }
+    let room = longest - knee;
+    knee + room / (1.0 + room / (length - knee))
+}
+
+/// Shortens `teeth`, the comb of `sp`, to [`limited_tooth`] at `zoom`, so that they do not cover a
+/// path that is small on screen. The bounds are the box round the subpath's anchors and handles,
+/// which the anchor list keeps. They are the document's, so turning the canvas keeps the lengths.
+fn limit_comb(sp: &SubPath, teeth: &mut [CombTooth], zoom: f64) {
+    let Some(bounds) = sp.anchors.control_bounds() else { return };
+    let longest = COMB_LONGEST.min(COMB_LONGEST_SHARE * bounds.width().max(bounds.height()) * zoom);
+    for t in teeth {
+        let tooth = t.tip - t.at;
+        let length = tooth.hypot() * zoom;
+        if length > 0.0 {
+            t.tip = t.at + tooth * (limited_tooth(length, longest) / length);
+        }
+    }
+}
 
 /// View → Show Curvature Comb: on each selected path, and each path of a selected compound path, a
-/// tooth along the normal at evenly spaced points of every segment, as long as the curvature there,
-/// and a line through the teeth's tips, in the path's layer color. At most
-/// [`craft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
+/// tooth along the normal at evenly spaced points of every segment, longer where the curvature is
+/// greater ([`COMB_SCALE`], [`limit_comb`]), and a line through the teeth's tips, in the path's
+/// layer color. At most [`MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
 /// number of segments, so a large selection gets fewer teeth everywhere.
 pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64) -> Vec<Overlay> {
-    use craft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
     let Some(st) = app.session.active() else { return vec![] };
     if !(zoom.is_finite() && zoom > 0.0) {
         return vec![];
@@ -1325,7 +1388,8 @@ pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64
     for (sp, color) in chosen {
         let extra = (spare as u128) * (sp.segment_count() as u128) / (total.max(1) as u128);
         let share = 2usize.saturating_add(usize::try_from(extra).unwrap_or(usize::MAX));
-        let teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        let mut teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        limit_comb(sp, &mut teeth, zoom);
         let mut envelope = BezPath::new();
         for t in &teeth {
             o.push(Overlay::Line { a: t.at, b: t.tip, color, dashed: false });

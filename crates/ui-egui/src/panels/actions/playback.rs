@@ -10,6 +10,7 @@ pub use vectorcraft_ui_dialogs::panels::actions::playback::{
 use craft::automation::actions::{Action, ActionList, ActionPlayer, ActionRunner, ActionStep, PlaybackBudget, StepOutcome};
 use craft::ui::dialog::DialogId;
 use serde_json::{Value, json};
+use vectorcraft_engine::action_art::ActionArt;
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::model::{self, recording_room};
@@ -209,6 +210,7 @@ pub fn play(app: &mut VectorcraftApp, set: usize, idx: usize) -> Result<Value, S
         list,
         rows,
         commands,
+        art: ActionArt::default(),
         from: 0,
         budget: PlaybackBudget::new(),
         options: app.ui.action_playback,
@@ -235,6 +237,8 @@ struct Runner<'a> {
     rows: &'a [usize],
     /// The snapshot's complete batch steps, including execution options.
     commands: &'a [Value],
+    /// The art the action's steps have made ([`Playing::art`]).
+    art: &'a mut ActionArt,
     /// At Accelerated, the end of the steps the last batch ran: the player reaches them after the
     /// batch, and they answer `Done` without running again.
     ran_to: usize,
@@ -279,7 +283,8 @@ impl ActionRunner for Runner<'_> {
                 PlaybackSpeed::Step | PlaybackSpeed::Pause => index + 1,
             };
             self.ran_to = end;
-            run_batch(self.app, &action.name, self.rows.get(index..end).unwrap_or_default(), self.commands.get(index..end).unwrap_or_default())
+            let (rows, commands) = (self.rows.get(index..end).unwrap_or_default(), self.commands.get(index..end).unwrap_or_default());
+            run_batch(self.app, &action.name, rows, commands, self.art)
         };
         match ran {
             Err(e) => StepOutcome::Failed(e),
@@ -308,7 +313,8 @@ impl ActionRunner for Runner<'_> {
 /// `label`, which is one undo step → their results. A step that fails ends the batch with its
 /// error, which names the step's place in the action ([`step_error`]). The batch rolls back
 /// document changes. Files written by earlier steps stay on disk.
-fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], commands: &[Value]) -> Result<Vec<Value>, String> {
+/// A step that names art of an earlier step finds it in `art`, which gets the art these steps make.
+fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], commands: &[Value], art: &mut ActionArt) -> Result<Vec<Value>, String> {
     // Each step remembers its paint, as it does when the action plays step by step.
     let mut batch = json!({"label": label, "commands": commands, "requireSavePath": true, "remembersEachPaint": true});
     // So does each step of a recorded Batch run, which an action keeps without the mark.
@@ -319,7 +325,10 @@ fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], commands: &[
             params.insert("remembersEachPaint".into(), json!(true));
         }
     }
-    let r = match app.replay("command.batch", batch) {
+    app.session.set_action_art(art.clone());
+    let ran = app.replay("command.batch", batch);
+    let made = app.session.take_action_art();
+    let r = match ran {
         Ok(r) => r,
         Err(e) => {
             // The batch numbers its steps from 0 within this run of them, not within the action.
@@ -331,6 +340,7 @@ fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], commands: &[
             return Err(e);
         }
     };
+    *art = made.unwrap_or_default();
     Ok(r.get("results").and_then(Value::as_array).cloned().unwrap_or_default())
 }
 
@@ -370,6 +380,7 @@ fn advance(app: &mut VectorcraftApp, mut playing: Playing) -> Result<Vec<Value>,
             speed: playing.options.speed,
             rows: &playing.rows,
             commands: &playing.commands,
+            art: &mut playing.art,
             ran_to: 0,
             results: vec![],
             stop: None,
@@ -598,7 +609,8 @@ fn run_asked_step(app: &mut VectorcraftApp, token: &Arc<()>, step: ActionStep) -
         command["params"] = step.params;
     }
     let ran = if playing.doc == active_doc(app) {
-        as_asked(app, &playing.asked, |app| run_batch(app, playing.name(), &[row], command.as_slice()).map(drop))
+        let (asked, name, art) = (playing.asked.clone(), playing.name().to_owned(), &mut playing.art);
+        as_asked(app, &asked, |app| run_batch(app, &name, &[row], command.as_slice(), art).map(drop))
     } else {
         Err(OTHER_DOCUMENT.into())
     };
@@ -691,6 +703,8 @@ pub struct Playing {
     rows: Vec<usize>,
     /// Complete batch wrappers for each snapshot step, preserving execution restrictions.
     commands: Vec<Value>,
+    /// The art the steps played so far have made, which a later step can name.
+    art: ActionArt,
     /// The index in [`Playing::list`] of the next step to play.
     from: usize,
     /// The steps the playback has run, counted against the player's limit.
@@ -727,10 +741,12 @@ pub struct Playing {
 }
 
 /// Runs steps of a playback with the file access and as the automation, or the person, that it was `asked` with,
-/// narrowed to what the caller may reach as well.
+/// narrowed to what the caller may reach as well. A step writes the paths recorded in it, and a name that an open dialog
+/// holds stays noted as free.
 fn as_asked<T>(app: &mut VectorcraftApp, asked: &(ScopeHandle, bool), run: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
     let (scope, automated) = asked.clone();
     let automated = automated || app.file_asks.automated();
+    let run = |app: &mut VectorcraftApp| vectorcraft_engine::cmd::fileio::NewNames::apart(|| run(app));
     scope.within_current().run(|| crate::file_asks::as_automated(app, automated, run))
 }
 

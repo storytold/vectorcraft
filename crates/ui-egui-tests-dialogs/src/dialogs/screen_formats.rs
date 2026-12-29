@@ -95,6 +95,210 @@ mod tests {
         }
     }
 
+    /// PLT is chosen from a row's format list, the gear opens on the options of a plot, and the file that
+    /// is written has them.
+    #[test]
+    fn a_plot_is_chosen_from_the_format_list_with_its_own_settings() {
+        let mut panel = export_panel();
+        panel.app().run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+        set(&panel, "formats", json!([{"format": "dxf", "scale": "1x", "suffix": ""}]));
+        panel.frame();
+        panel.click_role("Format", Role::COMBO_BOX);
+        // The list shows its first rows, and End scrolls it to the last ones.
+        panel.key(egui::Key::End, egui::Modifiers::NONE);
+        panel.click_role("PLT", Role::LIST_BOX_OPTION);
+        assert_eq!(fields(&panel)["formats"], json!([{"format": "hpgl", "scale": "1x", "suffix": ""}]));
+        assert_eq!(panel.value_role("Format", Role::COMBO_BOX).as_deref(), Some("PLT"));
+
+        panel.click_role("Format Settings", Role::BUTTON);
+        panel.frame();
+        assert_eq!(fields(&panel)["__settings"], "hpgl");
+        assert_eq!(panel.value_role("Origin", Role::COMBO_BOX).as_deref(), Some("Bottom Left"));
+        panel.click_role("Draw Inner Paths First", Role::CHECK_BOX);
+        panel.frame();
+        let settings = fields(&panel)["settings"].clone();
+        assert_eq!((&settings["hpgl"]["insideFirst"], &settings["hpgl"]["sortPaths"]), (&json!(true), &json!(false)));
+
+        let params = json!({"formats": fields(&panel)["formats"], "settings": settings});
+        let r = panel.app().run("document.exportForScreens", params).unwrap();
+        assert_eq!((&r["files"][0]["name"], &r["warnings"]), (&json!("Artboard-1.plt"), &json!([])));
+    }
+
+    #[test]
+    fn editing_plot_settings_keeps_the_pen_table() {
+        let mut panel = export_panel();
+        let pens = json!(["#0000ff", "#ff0000"]);
+        set(&panel, "settings", json!({"hpgl": {"pens": pens}}));
+        show_settings(&mut panel, "hpgl", &[]);
+        panel.click_role("Draw Inner Paths First", Role::CHECK_BOX);
+        panel.frame();
+        let settings = fields(&panel)["settings"]["hpgl"].clone();
+        assert_eq!(settings["insideFirst"], true);
+        assert_eq!(settings["pens"], pens);
+    }
+
+    /// A value of another type than its row takes stays while other options change, so the export refuses it. A change
+    /// of its own row replaces it.
+    #[test]
+    fn an_option_of_the_wrong_type_stays_until_its_own_row_changes() {
+        let mut panel = export_panel();
+        panel.app().run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+        set(&panel, "settings", json!({"hpgl": {"curveTolerance": "bad"}}));
+        show_settings(&mut panel, "hpgl", &[]);
+        panel.click_role("Draw Inner Paths First", Role::CHECK_BOX);
+        panel.frame();
+        let settings = fields(&panel)["settings"].clone();
+        assert_eq!((&settings["hpgl"]["insideFirst"], &settings["hpgl"]["curveTolerance"]), (&json!(true), &json!("bad")));
+        let params = json!({"formats": [{"format": "hpgl"}], "settings": settings});
+        let refusal = panel.app().run("document.exportForScreens", params).unwrap_err().to_string();
+        assert!(refusal.contains("`curveTolerance`"), "{refusal}");
+
+        // The row shows blank, so its default is an edit too.
+        panel.click_role("Curve Tolerance", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(&crate::tests::regional_text("0.1"));
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        let hpgl = fields(&panel)["settings"]["hpgl"].clone();
+        assert_eq!((&hpgl["insideFirst"], hpgl["curveTolerance"].as_f64()), (&json!(true), Some(0.1)));
+    }
+
+    /// The Scale row of a drawing keeps a scale and a unit of another type when it is shown and when another option
+    /// changes. An edit of the scale leaves the unit, which the export refuses. A `null` shows the default.
+    #[test]
+    fn a_drawing_scale_of_the_wrong_type_stays_until_its_own_control_changes() {
+        let mut panel = export_panel();
+        set(&panel, "settings", json!({"dxf": {"scale": "5mm", "unit": 5}}));
+        show_settings(&mut panel, "dxf", &[]);
+        let scale = |panel: &Panel| {
+            let dxf = fields(panel)["settings"]["dxf"].clone();
+            [dxf["scale"].clone(), dxf["unit"].clone()]
+        };
+        assert_eq!(scale(&panel), [json!("5mm"), json!(5)]);
+        panel.click_role("Include Placed Images", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(fields(&panel)["settings"]["dxf"]["includeImages"], true);
+        assert_eq!(scale(&panel), [json!("5mm"), json!(5)]);
+
+        let edit_scale = |panel: &mut Panel| {
+            panel.click_role("Scale", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("2");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+        };
+        edit_scale(&mut panel);
+        assert_eq!(scale(&panel), [json!(2), json!(5)]);
+        let refusal = fileio::dxf::options(&fields(&panel)["settings"]["dxf"]).unwrap_err();
+        assert!(refusal.contains("DXF options"), "{refusal}");
+
+        set(&panel, "settings", json!({"dxf": {"scale": "5mm", "unit": 5}}));
+        panel.frame();
+        panel.click_role("Unit", Role::COMBO_BOX);
+        panel.click_role("Inches", Role::LIST_BOX_OPTION);
+        panel.frame();
+        assert_eq!(scale(&panel), [json!("5mm"), json!("Inches")]);
+
+        set(&panel, "settings", json!({"dxf": {"scale": null, "unit": null}}));
+        panel.frame();
+        assert_eq!(panel.value_role("Unit", Role::COMBO_BOX).as_deref(), Some("Millimeters"));
+        assert_eq!(scale(&panel), [Value::Null, Value::Null]);
+        edit_scale(&mut panel);
+        assert_eq!(scale(&panel), [json!(2), Value::Null]);
+    }
+
+    /// The text of a flag stays text while another option changes, and a choice in its own row writes the flag.
+    #[test]
+    fn the_text_of_a_flag_stays_until_its_own_row_changes() {
+        let mut panel = export_panel();
+        set(&panel, "settings", json!({"webp": {"lossless": "false"}}));
+        show_settings(&mut panel, "webp", &[]);
+        panel.click_role("Embed ICC Profile", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(fields(&panel)["settings"]["webp"]["lossless"], "false");
+        panel.click_role("Lossy", Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(fields(&panel)["settings"]["webp"]["lossless"], false);
+    }
+
+    /// The preset of a drawing sets its options, and an option changed shows Custom, as DXF Options do.
+    #[test]
+    fn the_preset_of_a_drawing_sets_its_format_settings() {
+        let mut panel = export_panel();
+        show_settings(&mut panel, "dxf", &[]);
+        let start = fields(&panel)["settings"]["dxf"].clone();
+        assert_eq!((&start["dxfPreset"], &start["version"], &start["includeImages"]), (&json!("custom"), &json!("2018"), &json!(true)));
+        let mut settings = fields(&panel)["settings"].clone();
+        settings["dxf"]["unit"] = json!("Inches");
+        settings["dxf"]["selectedOnly"] = json!(true);
+        set(&panel, "settings", settings);
+        panel.frame();
+        panel.click_role("Preset", Role::COMBO_BOX);
+        panel.click_role("CNC / CAM", Role::LIST_BOX_OPTION);
+        panel.frame();
+        let cnc = fields(&panel)["settings"]["dxf"].clone();
+        assert_eq!((&cnc["dxfPreset"], &cnc["version"], &cnc["includeImages"]), (&json!("cnc"), &json!("2000"), &json!(false)));
+        assert_eq!(cnc["unit"], "Millimeters");
+        assert_eq!(cnc["selectedOnly"], true);
+        assert_eq!(cnc.as_object().unwrap().len(), start.as_object().unwrap().len() + 1);
+        panel.click_role("Include Placed Images", Role::CHECK_BOX);
+        panel.frame();
+        let changed = fields(&panel)["settings"]["dxf"].clone();
+        assert_eq!((&changed["dxfPreset"], &changed["version"], &changed["includeImages"]), (&json!("custom"), &json!("2000"), &json!(true)));
+    }
+
+    /// An option of a drawing that its row can't read stays while another option changes, although the preset sets it.
+    /// Another preset replaces it.
+    #[test]
+    fn a_drawing_option_of_the_wrong_type_stays_until_a_preset_is_picked() {
+        let mut panel = export_panel();
+        set(&panel, "settings", json!({"dxf": {"dxfPreset": "custom", "includeHatches": [1, 0, 0]}}));
+        show_settings(&mut panel, "dxf", &[]);
+        panel.click_role("Include Placed Images", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(fields(&panel)["settings"]["dxf"]["includeHatches"], json!([1, 0, 0]));
+        panel.click_role("Preset", Role::COMBO_BOX);
+        panel.click_role("CNC / CAM", Role::LIST_BOX_OPTION);
+        panel.frame();
+        assert_eq!(fields(&panel)["settings"]["dxf"]["includeHatches"], false);
+    }
+
+    /// A preset replaces a scale and a unit of another type, and a cleared scale is 1 in the same unit.
+    #[test]
+    fn a_drawing_preset_resets_scale_and_unit_and_clearing_scale_keeps_unit() {
+        let mut panel = export_panel();
+        set(&panel, "settings", json!({"dxf": {"dxfPreset": "custom", "scale": "5mm", "unit": 5}}));
+        show_settings(&mut panel, "dxf", &[]);
+        panel.click_role("Preset", Role::COMBO_BOX);
+        panel.click_role("CNC / CAM", Role::LIST_BOX_OPTION);
+        panel.frame();
+        let cnc = fields(&panel)["settings"]["dxf"].clone();
+        assert_eq!((&cnc["scale"], &cnc["unit"]), (&json!(1), &json!("Millimeters")));
+
+        set(&panel, "settings", json!({"dxf": {"dxfPreset": "custom", "scale": 5, "unit": "Inches"}}));
+        panel.frame();
+        panel.click_role("Scale", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.key(Key::Backspace, Modifiers::NONE);
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        let cleared = fields(&panel)["settings"]["dxf"].clone();
+        assert_eq!((&cleared["scale"], &cleared["unit"]), (&json!(1), &json!("Inches")));
+    }
+
+    /// Settings a script saved with a preset alone open on the options of that preset, and a saved scale is the drawing's.
+    #[test]
+    fn saved_settings_of_a_drawing_open_on_their_preset_and_scale() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let settings = json!({"dxf": {"dxfPreset": "cnc", "scale": 5, "suffix": "-x"}});
+        app.run("document.exportForScreens", json!({"formats": [{"format": "dxf"}], "settings": settings})).unwrap();
+        app.run("file.exportForScreens", json!({})).unwrap();
+        let dxf = super::super::tests_export::fields(&app)["settings"]["dxf"].as_object().unwrap().clone();
+        assert!(!dxf.contains_key("suffix"), "a row's own key is not a setting");
+        assert_eq!((&dxf["version"], &dxf["includeHatches"], dxf["scale"].as_f64()), (&json!("2000"), &json!(false), Some(5.0)));
+    }
+
     /// Either word for no color shows as the row's own word for it, without a swatch.
     #[test]
     fn transparent_format_settings_have_no_color_swatches() {

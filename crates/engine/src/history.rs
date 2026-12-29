@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use vectorcraft_doc::{Node, NodeKind, RepeatSpec};
 
@@ -85,6 +85,14 @@ pub struct HistoryEntry {
 /// The [`crate::LastTransform::Matrix`] option that holds the `[dx, dy]` the selected ruler guides
 /// move by when it is not the matrix's own move (a nudge along a turned Constrain Angle).
 pub(crate) const GUIDE_STEP: &str = "guideStep";
+
+/// The [`crate::LastTransform::Matrix`] option that says a move took points of neighboring shapes along
+/// (an entry of its `with` has `select` false), so that Transform Again does too.
+pub(crate) const NEIGHBORS: &str = "neighbors";
+
+/// With [`NEIGHBORS`], the option that says those points were found in Outline view (`outline` in the entry), which
+/// shows points that clipping masks hide in the other views, so that Transform Again finds them in the same way.
+pub(crate) const NEIGHBORS_IN_OUTLINE: &str = "neighborsInOutline";
 
 /// What Object › Transform › Transform Again repeats ([`crate::DocState::last_transform`] and
 /// [`crate::DocState::last_perspective`]) on one side of an undo step. Steps with the same repeat
@@ -832,9 +840,9 @@ pub struct History {
     pub byte_budget: usize,
     /// Counts the changes made in place to steps below the newest ([`History::put_back`]).
     pub(crate) rewrites: u64,
-    /// The highest [`HistoryEntry::origin`] of the undo steps let go while the document kept what
-    /// they did (trimmed, or removed by Clear History); 0 with none.
-    pub(crate) kept_through: u64,
+    /// The undo steps let go while the document kept what they did (trimmed, or removed by Clear
+    /// History).
+    pub(crate) kept: KeptSteps,
     /// Between [`History::mark`] and [`History::release`] or [`History::put_back`].
     pub(crate) held: bool,
     /// The redo steps a new step cleared while held ([`History::clear_redo`]).
@@ -850,6 +858,28 @@ pub struct History {
     pub(crate) next_bookmark: u64,
     /// The last tracked current state, adjusted when old steps are trimmed.
     pub(crate) seen_now: Option<SeenNow>,
+}
+
+/// The [`HistoryEntry::origin`] of steps, as runs of numbers that follow one another: the last of each run
+/// by its first. A step undone and then replaced leaves a gap between two runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeptSteps(BTreeMap<u64, u64>);
+
+impl KeptSteps {
+    /// Adds `origin`, to the run it follows when there is one.
+    fn add(&mut self, origin: u64) {
+        let before = self.0.range(..=origin).next_back().map(|(first, last)| (*first, *last));
+        let first = match before {
+            Some((_, last)) if last >= origin => return,
+            Some((first, last)) if last + 1 == origin => first,
+            _ => origin,
+        };
+        self.0.insert(first, origin);
+    }
+
+    fn holds(&self, origin: u64) -> bool {
+        self.0.range(..=origin).next_back().is_some_and(|(_, last)| *last >= origin)
+    }
 }
 
 /// The current document, the number of undo and redo steps, and the last undo step's serial.
@@ -896,7 +926,7 @@ impl Default for History {
             limit: 0,
             byte_budget: default_history_budget(),
             rewrites: 0,
-            kept_through: 0,
+            kept: KeptSteps::default(),
             held: false,
             set_aside: None,
             symbol_edit_return: Default::default(),
@@ -1224,14 +1254,16 @@ impl History {
 
     /// Notes that the `n` oldest undo steps go while the document keeps what they did.
     fn note_kept(&mut self, n: usize) {
-        let newest = self.undo.iter().take(n).map(HistoryEntry::origin).max();
-        self.kept_through = self.kept_through.max(newest.unwrap_or(0));
+        for step in self.undo.iter().take(n) {
+            self.kept.add(step.origin);
+        }
     }
 
     /// Whether Undo took back the step made with number `origin` ([`HistoryEntry::origin`]). A step
-    /// that was trimmed or cleared is still in effect.
+    /// that was trimmed or cleared is still in effect, and one that Undo took back before that is not.
+    /// 0 is no step.
     pub(crate) fn undone(&self, origin: u64) -> bool {
-        origin > self.kept_through && !self.undo.iter().any(|e| e.origin == origin)
+        origin != 0 && !self.kept.holds(origin) && !self.undo.iter().any(|e| e.origin == origin)
     }
 
     /// Start collecting trimmed script edits with an empty allocation and byte count.

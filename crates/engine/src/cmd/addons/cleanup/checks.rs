@@ -1,7 +1,6 @@
 //! Document Health Check: the kinds of issue Artwork Cleanup looks for, and how each is fixed. A
 //! check runs a kind's fix on a copy of the document, so what a check finds is what Fix changes.
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -210,6 +209,8 @@ fn off_artboards(cx: &Context, n: &Node) -> bool {
         && n.visual_bounds_with(&cx.symbols).is_some_and(off)
         && drawn_box(cx, n).is_none_or(off)
         && !holds_unmeasured_clip(cx, n)
+        // A painted clipping path's brush can reach past its plain stroke, onto an artboard.
+        && !vectorcraft_render::brush_art_meets_with(&cx.symbols, n, |b| !off(b) && cx.clip_brush_box(n, b).is_some_and(|clipped| !off(clipped)))
         && !refused_since(cx, refusals, n)
 }
 
@@ -226,7 +227,7 @@ fn restructure(d: &mut Document, scope: &mut Scope, kind: Kind) -> Result<Outcom
     for _ in 0..MAX_PASSES {
         let found: Vec<(NodeId, Vec<Node>)> = {
             let d: &Document = d;
-            let cx = Context { d, symbols: d.symbol_boxes(), unmeasured: RefCell::default(), refusals: generation_refusals() };
+            let cx = Context::new(d);
             let all: Vec<(NodeId, Vec<Node>)> =
                 objects(d, scope).into_iter().filter_map(|(n, pl)| Some((n.id, kind.replacement(&cx, n, pl)?))).collect();
             let keep: HashSet<NodeId> = outermost(d, all.iter().map(|(id, _)| *id).collect()).into_iter().collect();

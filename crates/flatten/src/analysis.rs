@@ -1358,8 +1358,8 @@ impl Scratch {
         if decorated && !self.preparing {
             return None;
         }
-        // Resource preparation supplies the cached read.
-        let read = vectorcraft_doc::placed_document::read_cached(p)?;
+        // Resource preparation supplies the read.
+        let read = p.art_read(Some(&self.doc)).0?;
         let placed_xf = p.art_xf(read.frame)?;
         // Expand at the file's size and origin so the art stays in file coordinates.
         let copy = Node {
@@ -1371,7 +1371,8 @@ impl Scratch {
             })),
             ..n.clone()
         };
-        let mut g = carry(&self.doc, n, vectorcraft_doc::live::expanded_group(&copy, None), false);
+        let hooks = vectorcraft_doc::live::Hooks { symbols: Some(&self.doc), ..Default::default() };
+        let mut g = carry(&self.doc, n, vectorcraft_doc::live::expanded_group_hooks(&copy, hooks), false);
         g.children().filter(|c| !c.is_empty())?;
         // Own paint follows the placement's frame, not the bounds of its source artwork.
         // Prepare it in the parent's resources before borrowing the placed file's brushes.
@@ -1385,7 +1386,7 @@ impl Scratch {
         // brushes.
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
         let brushes = std::mem::replace(&mut self.brushes, vectorcraft_brush::library(&read.doc));
-        let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, p.key);
+        let prefix = self.doc.placed_prefix_of(&p.key, &read);
         for b in &mut self.brushes {
             for a in b.art_mut() {
                 vectorcraft_doc::placed_document::rename(a, &prefix);
@@ -1586,6 +1587,8 @@ impl Scratch {
         // Each shape is found by an id of its own.
         let n = self.doc.reid(n);
         let tmp = expand_transparent_tile_images(&isolated_doc(&self.doc, vec![n]), &self.o).ok()??;
+        // The tiles can paint with copies of the patterns that the expansion added.
+        self.doc.patterns.clone_from(&tmp.patterns);
         tmp.layers.first()?.children()?.first().map(|n| (**n).clone())
     }
 }
@@ -2310,6 +2313,12 @@ impl LiveClipWork {
         self.visible(d, id) && !type_unpainted(d, id) && reaches()
     }
 
+    /// Whether visible copies of what a clipping group paints stayed type for their inline graphics, when
+    /// the last [`outline_text_in_place`] moved that paint out of the clipping path.
+    pub fn separated_graphics_stay(&self) -> Option<bool> {
+        self.separated_graphics_stay
+    }
+
     /// Whether type `id` of `d`, which [`outline_text_in_place`] made `out` of, still paints as type: no
     /// objects are left for its inline graphics, which its shape effect would miss as instances.
     /// For separated paint, check all the copies. Otherwise, `showed` tells whether `id` showed
@@ -2468,6 +2477,10 @@ fn outline_text_as(
         }
     };
     let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
+    // A clip finds the object that replaces its clipping path by the mark.
+    if d.parent_of(from.id).and_then(|parent| d.node(parent)).is_some_and(|parent| parent.clips_by(&from)) {
+        outlines.set_clipping_path(true);
+    }
     let painted = if region { vec![] } else { vec![outlines.clone()] };
     finish(&mut outlines);
     let out = OutlinedInPlace { wrap_dropped, id: outlines.id, painted, moved: None };
@@ -2733,11 +2746,13 @@ fn bake_shown(d: &mut Document, n: &Node, clear: ClearShape) -> Option<Node> {
 
 /// Whether `id` is in a clipping group marked to paint as its type does.
 pub fn painted_clipping_piece(d: &Document, id: NodeId) -> bool {
-    if let Clips::Part { holder, live: None } = clips_by(d, id) {
-        d.node(holder).and_then(Node::clipping_path).is_some_and(|clip| clip.extras().clip_pieces)
-    } else {
-        false
-    }
+    painted_piece_holder(d, id).is_some()
+}
+
+/// The group or layer that clips to the marked group that `id` is in ([`painted_clipping_piece`]).
+pub fn painted_piece_holder(d: &Document, id: NodeId) -> Option<NodeId> {
+    let Clips::Part { holder, live: None } = clips_by(d, id) else { return None };
+    d.node(holder)?.clipping_path()?.extras().clip_pieces.then_some(holder)
 }
 
 /// What [`separate_clipping_pieces`] put in a document for a group of clipping type.
@@ -3369,8 +3384,8 @@ pub fn painted(n: &Node) -> Option<Rect> {
     let no_symbols = Document::new(0.0, 0.0);
     let symbols = no_symbols.symbol_boxes();
     let brushed = vectorcraft_brush::reach_within(&symbols, n) > 0.0;
-    let reshaped = if brushed { vectorcraft_render::painted_bounds_with(&symbols, n) } else { vectorcraft_render::effect_bounds(&symbols, n) };
-    craft_geom::union_opt(Some(b), reshaped)
+    let measure = if brushed { vectorcraft_render::painted_bounds_with } else { vectorcraft_render::effect_bounds };
+    craft_geom::union_opt(Some(b), vectorcraft_render::bounds_within_limit(&symbols, n, measure))
 }
 
 /// Where the effects `fx` on art over `bounds` paint: each around what the ones before it painted.
@@ -3440,7 +3455,7 @@ pub(super) fn container_carry(symbols: &SymbolBoxes, n: &Node, grid: effects::Pi
 /// effects of its members and those of its fills and strokes paint past them. Those of a fill or
 /// stroke run on `bounds`.
 pub(super) fn effects_bounds(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, bounds: Rect) -> Rect {
-    vectorcraft_render::effect_source_bounds(symbols, n).filter(finite).map_or(bounds, |b| bounds.union(b))
+    vectorcraft_render::bounds_within_limit(symbols, n, vectorcraft_render::effect_source_bounds).filter(finite).map_or(bounds, |b| bounds.union(b))
 }
 
 /// Where art in `n` can lie that `n` or its effects and those of its fills and strokes paint on
@@ -3789,7 +3804,7 @@ impl Blocks {
 }
 
 /// Objects (in paint order) grouped for flattening, each group in paint order and the groups by
-/// their first object; a group takes the place of its topmost object. `reach` is where each
+/// their first object, as if a group took the place of its topmost object. `reach` is where each
 /// object can paint ([`reach`]), `painted` where it paints ([`painted`]), and `see_through` whether
 /// it has transparency. An object whose box is missing or not finite is a group of its own.
 ///
@@ -4506,6 +4521,43 @@ mod tests {
             n.appearance.items[row].effects_mut()[0].visible = false;
             assert_eq!(without_transparent_strokes(&n).appearance.items.len(), 2);
         }
+    }
+
+    #[test]
+    fn expanded_tiles_keep_their_pattern_definitions() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+        let mut d = Document::new(40.0, 40.0);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut path = black_square(&mut d, tile);
+        for level in 1..=5 {
+            let name = format!("Level {level}");
+            let mut art = vec![Arc::new(path)];
+            if level == 5 {
+                let mut strip = black_square(&mut d, Rect::new(0.0, 0.0, 10.0, 2.0));
+                strip.opacity = 0.5;
+                art.push(Arc::new(strip));
+            }
+            d.patterns.push(PatternDef { tile, ..PatternDef::new(&name, art) });
+            path = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(pattern_paint(&name), Paint::None, 0.0));
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, path.clone()).unwrap();
+        let mut sc = Scratch::new(d, Default::default());
+
+        let expanded = sc.tiles_expanded(&path).unwrap();
+
+        let mut names = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&expanded, &mut |n| {
+            for i in &n.appearance.items {
+                if let Paint::Pattern { pattern, .. } = i.paint() {
+                    names.push(pattern.as_str());
+                }
+            }
+        });
+        assert!(!names.is_empty());
+        assert!(names.iter().all(|name| sc.doc.pattern(name).is_some()), "tile patterns: {names:?}");
     }
 
     #[test]

@@ -588,6 +588,7 @@ pub(super) const TRANSFORM_SWITCHES: [&str; 13] = [
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
 pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool) -> bool {
+    let sc = sc.for_edit();
     if objects {
         n.transform(xf, sc);
         return super::pixelgrid::keep_pixel_aligned(n, sc);
@@ -675,6 +676,7 @@ pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affi
     if !objects || frame == Affine::IDENTITY {
         return transform_node(n, stored, sc, objects);
     }
+    let sc = sc.for_edit();
     if sc.repeater_extent != RepeaterExtent::Whole && sc.patterns {
         n.transform(stored, Scaling { pattern_frame: Some(frame), ..sc });
     } else {
@@ -1110,6 +1112,12 @@ fn apply_transform_moving_guides(
         if drawn {
             options["drawn"] = json!(true);
         }
+        // Repeated on shapes without neighbors, a move that takes them along does so for the next repeat.
+        for key in [crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE] {
+            if bool_or(p, key, false) {
+                options[key] = json!(true);
+            }
+        }
         crate::history::TransformAgain::record(st, edited, Some(LastTransform::Matrix(xf, options)), None);
     }
     let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
@@ -1323,29 +1331,37 @@ pub(crate) fn along_constrain_angle(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
 
 pub(crate) use vectorcraft_tools::nudge_step;
 
-/// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the ruler
-/// guides selected with either), else the selected ruler guides move by [`nudge_step`] in the arrow's
-/// direction, in one undo step.
-pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
+/// Returns the page offsets for art and anchors, then for ruler guides, with y down.
+/// Uses the keyboard increment and constrain angle unless `gridDelta` gives the offsets.
+/// Returns an error for a nonnumeric `dx` or `dy`, a non-boolean `big` or `fine`,
+/// or a `gridDelta` other than an array of two finite numbers.
+pub fn nudge_distance(prefs: &crate::Prefs, p: &Value) -> Result<(Vec2, Vec2)> {
     check_numbers(p, &["dx", "dy"], "object.nudge")?;
-    check_switches(p, &TRANSFORM_SWITCHES, "object.nudge")?;
-    check_switches(p, &["big", "fine", "interpolate"], "object.nudge")?;
-    let k = nudge_step(s.prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
-    let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
+    check_switches(p, &["big", "fine"], "object.nudge")?;
     // The canvas records its resolved grid displacement so actions replay the move independently
     // of the current snapping preference and Transform panel reference point. It is an offset on the
     // page, which guides and art both move by.
-    let ((dx, dy), (gx, gy)) = if crate::cmd::given(p, "gridDelta").is_some() {
+    if crate::cmd::given(p, "gridDelta").is_some() {
         let delta = point_param(p, "gridDelta")
             .filter(|delta| p["gridDelta"].as_array().is_some_and(|a| a.len() == 2) && delta.x.is_finite() && delta.y.is_finite())
             .ok_or_else(|| bad("object.nudge", "gridDelta must be [dx, dy] with finite numbers"))?;
-        ((delta.x, delta.y), (delta.x, delta.y))
-    } else {
-        // Guides keep to the page's axes; art and anchors move along the constrain angle's.
-        (along_constrain_angle(dx, dy, s.prefs.constrain_angle), (dx, dy))
-    };
+        return Ok((delta.to_vec2(), delta.to_vec2()));
+    }
+    let k = nudge_step(prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
+    let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
+    // Guides keep to the page's axes; art and anchors move along the constrain angle's.
+    let (ax, ay) = along_constrain_angle(dx, dy, prefs.constrain_angle);
+    Ok((Vec2::new(ax, ay), Vec2::new(dx, dy)))
+}
+
+/// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the ruler
+/// guides selected with either), else the selected ruler guides move by [`nudge_distance`], in one undo step.
+pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
+    check_switches(p, &TRANSFORM_SWITCHES, "object.nudge")?;
+    check_switches(p, &["interpolate"], "object.nudge")?;
+    let (Vec2 { x: dx, y: dy }, Vec2 { x: gx, y: gy }) = nudge_distance(&s.prefs, p)?;
     let objects = transforms_objects(p);
-    let with = p.get("with").is_some_and(|v| !v.is_null());
+    let with = p.get("with").is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
     let mesh_points = crate::cmd::given(p, "meshPoints").is_some();
     let anchors = !s.doc()?.selection.anchors.is_empty();
     if mesh_points && !objects {
@@ -1357,10 +1373,16 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     if mesh_points && !anchors && bool_or(p, "copy", false) {
         return Err(bad("object.nudge", "`copy` copies whole objects: leave `meshPoints` out"));
     }
-    if with && !(objects && anchors) {
-        return Err(bad("object.nudge", "`with` moves with direct-selected anchors, and none move"));
+    if with && !anchors && bool_or(p, "typeAreas", false) {
+        return Err(bad("object.nudge", "`with` and `typeAreas: true` cannot be used together without selected anchors"));
     }
-    if objects && (anchors || mesh_points) {
+    if with && !anchors && bool_or(p, "copy", false) {
+        return Err(bad("object.nudge", "`copy` copies whole objects: leave `with` out"));
+    }
+    if with && !(objects && !s.doc()?.selection.objects.is_empty()) {
+        return Err(bad("object.nudge", "`with` moves with the selected anchors or objects, and none move"));
+    }
+    if objects && (anchors || mesh_points || with) {
         // When the anchors move by 0, the document and its undo history stay as they are. The anchors
         // `with` lists and the points `meshPoints` lists are checked all the same.
         if dx == 0.0 && dy == 0.0 && !with && !mesh_points {
@@ -1368,8 +1390,8 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate", "with", "meshPoints", "drawn"]);
         (q["dx"], q["dy"]) = (json!(dx), json!(dy));
-        // Selected anchors always move by the step on the canvas.
-        if anchors {
+        // Selected anchors move on the canvas. With neighbors, whole-object moves default to canvas offsets.
+        if anchors || (with && crate::cmd::given(&q, "drawn").is_none()) {
             q["drawn"] = json!(true);
         }
         return crate::cmd::path::nudge_anchors(s, &q, Vec2::new(gx, gy));
@@ -1528,6 +1550,28 @@ pub fn shear_tangent(angle: f64) -> std::result::Result<f64, String> {
     Ok(if flat < SHEAR_ANGLE_TOLERANCE || 180.0 - flat < SHEAR_ANGLE_TOLERANCE { 0.0 } else { angle.to_radians().tan() })
 }
 
+/// The shear `object.shear` applies for its `axis` param and the slant `t` ([`shear_tangent`]): along a named axis
+/// (`"horizontal"`, the default, or `"vertical"`), or along a line on the page at an angle in degrees from -359 to 359,
+/// counter-clockwise from horizontal. Any other axis is an error.
+pub fn shear_matrix(axis: Option<&Value>, t: f64) -> std::result::Result<Affine, String> {
+    let horizontal = Affine::new([1.0, 0.0, -t, 1.0, 0.0, 0.0]);
+    match axis {
+        None | Some(Value::Null) => Ok(horizontal),
+        Some(Value::String(a)) if a == "horizontal" => Ok(horizontal),
+        Some(Value::String(a)) if a == "vertical" => Ok(Affine::new([1.0, t, 0.0, 1.0, 0.0, 0.0])),
+        Some(Value::Number(n)) if n.as_f64().is_some_and(|a| (-SHEAR_AXIS_MAX..=SHEAR_AXIS_MAX).contains(&a)) => {
+            // y is down, so the page's counter-clockwise angle turns the other way on screen.
+            let turn = craft_geom::rotate_deg(-n.as_f64().unwrap_or(0.0));
+            Ok(turn * horizontal * turn.inverse())
+        }
+        Some(v) => {
+            let given = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            let range = format!("from -{SHEAR_AXIS_MAX} to {SHEAR_AXIS_MAX}");
+            Err(format!("axis must be \"horizontal\", \"vertical\" or an angle in degrees {range}, not `{given}`"))
+        }
+    }
+}
+
 pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     if !p.is_object() {
         return Err(bad("object.shear", "params must be an object"));
@@ -1546,23 +1590,7 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     if s.depth == s.note_depth {
         s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
     }
-    let horizontal = Affine::new([1.0, 0.0, -t, 1.0, 0.0, 0.0]);
-    // A named axis, or a line on the page at an angle in degrees, counter-clockwise from horizontal.
-    let m = match p.get("axis") {
-        None | Some(Value::Null) => horizontal,
-        Some(Value::String(a)) if a == "horizontal" => horizontal,
-        Some(Value::String(a)) if a == "vertical" => Affine::new([1.0, t, 0.0, 1.0, 0.0, 0.0]),
-        Some(Value::Number(n)) if n.as_f64().is_some_and(|a| (-SHEAR_AXIS_MAX..=SHEAR_AXIS_MAX).contains(&a)) => {
-            // y is down, so the page's counter-clockwise angle turns the other way on screen.
-            let r = -n.as_f64().unwrap_or(0.0).to_radians();
-            Affine::rotate(r) * horizontal * Affine::rotate(-r)
-        }
-        Some(v) => {
-            let given = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-            let range = format!("from -{SHEAR_AXIS_MAX} to {SHEAR_AXIS_MAX}");
-            return Err(bad("object.shear", format!("axis must be \"horizontal\", \"vertical\" or an angle in degrees {range}, not `{given}`")));
-        }
-    };
+    let m = shear_matrix(p.get("axis"), t).map_err(|e| bad("object.shear", e))?;
     // A shear slants the axes instead of turning them: the boxes keep their angles. The flag is
     // recorded in the journal, and a saved step without it (recorded before shears kept the
     // angles) replays with the old tracking, so a later absolute rotation turns as far as when
@@ -1629,13 +1657,26 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             let guides = point_param(&options, crate::history::GUIDE_STEP).map(Point::to_vec2);
             // A move by canvas offset repeats on the canvas, also in a key that its blend turns.
             let moves = m.with_translation(Vec2::ZERO) == Affine::IDENTITY;
-            let on_canvas = moves && is_drawn(&options) && !bool_or(&options, "copy", false) && transforms_objects(&options);
+            let moves_art = moves && !bool_or(&options, "copy", false) && transforms_objects(&options);
+            let on_canvas = moves_art && is_drawn(&options);
+            // A move that took the neighbors of the shapes along takes those of the shapes selected now.
+            let neighbors = if moves_art && bool_or(&options, crate::history::NEIGHBORS, false) {
+                // Clipping masks hide the points that they hid for the move.
+                let outline = bool_or(&options, crate::history::NEIGHBORS_IN_OUTLINE, false);
+                s.with_tool_cx(crate::ViewInfo { outline, ..Default::default() }, |_, cx| vectorcraft_tools::shared::moved_along(cx))
+            } else {
+                vec![]
+            };
             let st = s.doc()?;
             let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
-            if on_canvas && !st.selection.anchors.is_empty() && st.selection.objects.iter().any(turned) {
-                let mut q = crate::cmd::passed_on(&options, &["patterns", "interpolate", "drawn"]);
+            if !neighbors.is_empty() || on_canvas && !st.selection.anchors.is_empty() && st.selection.objects.iter().any(turned) {
+                let neighbor_keys = [crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE];
+                let mut q = crate::cmd::passed_on(&options, &[&["patterns", "interpolate", "drawn"][..], &neighbor_keys].concat());
                 let by = m.translation();
                 (q["dx"], q["dy"]) = (json!(by.x), json!(by.y));
+                if !neighbors.is_empty() {
+                    q["with"] = neighbors.into();
+                }
                 return crate::cmd::path::move_anchors_again(s, &q, guides);
             }
             let ids = selected_roots_to_transform(s)?;

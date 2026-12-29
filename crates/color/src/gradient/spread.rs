@@ -64,6 +64,18 @@ struct Run {
     thinned: bool,
 }
 
+/// The colors of the stops that the runs of a repeated Classic gradient get on the curves of its midpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunColors {
+    /// As [`Gradient::sample`] shows them.
+    Shown,
+    /// As [`Gradient::sample_keep_model`] gives them: in the color model that the two stops share.
+    Model,
+    /// [`Self::Model`], and in inks between a gray and a CMYK color too, as [`Gradient::with_ink_midpoints`]
+    /// mixes them: for output that shows a CMYK document as its canvas does.
+    Inks,
+}
+
 impl Gradient {
     /// A linear, radial or diamond gradient that repeats or reflects, placed at `geom`, as a
     /// gradient that pads and paints `area` the same way: its stops repeated, each run's
@@ -73,19 +85,19 @@ impl Gradient {
     /// freeform one, one without stops, and a placement whose levels at the corners are not
     /// finite. Stops it adds on the curves of midpoints have the colors [`Self::sample`] shows.
     pub fn padded_over(&self, geom: &GradientGeom, area: Rect) -> Option<Padded> {
-        self.padded_runs(geom, area, MAX_SPREAD_STOPS, false)
+        self.padded_in(geom, area, MAX_SPREAD_STOPS, RunColors::Shown)
     }
 
     /// [`Self::padded_over`] for a file that shows `page` of the space `area` is in, and the area
     /// the runs cover: all of `area` when the limits on runs and stops leave none of them out, else
     /// what `page` shows of it (all of it when that is nothing, or when its runs reach farther).
     pub fn padded_on_page(&self, geom: &GradientGeom, area: Rect, page: Rect) -> Option<(Padded, Rect)> {
-        self.runs_on_page(geom, area, page, false)
+        self.runs_on_page(geom, area, page, RunColors::Shown)
     }
 
-    /// [`Self::padded_on_page`] or, with `keep_model`, with the colors of [`Self::padded_within`].
-    pub fn runs_on_page(&self, geom: &GradientGeom, area: Rect, page: Rect, keep_model: bool) -> Option<(Padded, Rect)> {
-        let runs = |area: Rect| self.padded_runs(geom, area, MAX_SPREAD_STOPS, keep_model);
+    /// [`Self::padded_on_page`] with `colors` on the curves of its midpoints.
+    pub fn runs_on_page(&self, geom: &GradientGeom, area: Rect, page: Rect, colors: RunColors) -> Option<(Padded, Rect)> {
+        let runs = |area: Rect| self.padded_in(geom, area, MAX_SPREAD_STOPS, colors);
         let whole = runs(area)?;
         let part = page.abs().intersect(area);
         let complete = !whole.capped && !whole.thinned;
@@ -106,20 +118,20 @@ impl Gradient {
     /// only the page's part, or when its runs differ in placement from this gradient's over the area
     /// `mixed` covers.
     pub fn padded_as(&self, mixed: &Gradient, geom: &GradientGeom, area: Rect, page: Rect) -> Option<Padded> {
-        self.runs_as(mixed, geom, area, page, false)
+        self.runs_as(mixed, geom, area, page, RunColors::Shown)
     }
 
-    /// [`Self::padded_as`] or, with `keep_model`, with the colors of [`Self::padded_within`].
-    pub fn runs_as(&self, mixed: &Gradient, geom: &GradientGeom, area: Rect, page: Rect, keep_model: bool) -> Option<Padded> {
-        let (shown, covered) = mixed.runs_on_page(geom, area, page, keep_model)?;
+    /// [`Self::padded_as`] with `colors` on the curves of its midpoints.
+    pub fn runs_as(&self, mixed: &Gradient, geom: &GradientGeom, area: Rect, page: Rect, colors: RunColors) -> Option<Padded> {
+        let (shown, covered) = mixed.runs_on_page(geom, area, page, colors)?;
         let own = if covered == area {
-            let (own, own_covered) = self.runs_on_page(geom, area, page, keep_model)?;
+            let (own, own_covered) = self.runs_on_page(geom, area, page, colors)?;
             if own_covered != area {
                 return None;
             }
             own
         } else {
-            self.padded_runs(geom, covered, MAX_SPREAD_STOPS, keep_model)?
+            self.padded_in(geom, covered, MAX_SPREAD_STOPS, colors)?
         };
         (shown.geom == own.geom && shown.first == own.first && shown.runs == own.runs).then_some(shown)
     }
@@ -129,18 +141,18 @@ impl Gradient {
     /// least ([`fit_run`]), so every run is still written. Stops it adds on the curves of
     /// midpoints keep the inks, in the colors [`Self::sample_keep_model`] gives.
     pub fn padded_within(&self, geom: &GradientGeom, area: Rect, max_stops: usize) -> Option<Padded> {
-        self.padded_runs(geom, area, max_stops, true)
+        self.padded_in(geom, area, max_stops, RunColors::Model)
     }
 
-    /// [`Self::padded_within`] or, unless `keep_model`, with the colors of [`Self::padded_over`].
-    fn padded_runs(&self, geom: &GradientGeom, area: Rect, max_stops: usize, keep_model: bool) -> Option<Padded> {
+    /// [`Self::padded_within`] with `colors` on the curves of its midpoints.
+    pub fn padded_in(&self, geom: &GradientGeom, area: Rect, max_stops: usize, colors: RunColors) -> Option<Padded> {
         let kind = self.kind;
         if !self.is_spread() || matches!(kind, GradientKind::Conic | GradientKind::Freeform) || self.stops.is_empty() {
             return None;
         }
         if self.mirrors_a_hue_turn() {
             let curve = self.as_classic_curve();
-            let mut padded = curve.padded_runs(geom, area, max_stops, keep_model)?;
+            let mut padded = curve.padded_in(geom, area, max_stops, colors)?;
             let fewer = padded.gradient.stops.len() < whole_run(&curve.stops).len().saturating_mul(padded.runs);
             padded.simplified |= fewer && !self.painted_midpoints().is_straight();
             return Some(padded);
@@ -168,7 +180,7 @@ impl Gradient {
             _ => lo,
         };
         let n = (hi - lo).min(most as f64).max(1.0);
-        let Run { stops: one, midpoints, simplified, thinned } = self.one_run(n as usize, budget / n as usize, keep_model);
+        let Run { stops: one, midpoints, simplified, thinned } = self.one_run(n as usize, budget / n as usize, colors);
         // A radial or diamond writes its runs among the levels from 0, which its stops' offsets
         // (single-precision fractions of the outermost level) tell apart only so far out, the
         // nearer the closer its stops lie: past that, the runs end there and the gradient pads.
@@ -200,14 +212,13 @@ impl Gradient {
     /// stretch (a gradient along or across a stroke, a swatch's preview). Others as they are.
     /// Stops it adds on the curves of midpoints have the colors [`Self::sample`] shows.
     pub fn unrolled(&self) -> std::borrow::Cow<'_, Gradient> {
-        self.unrolled_runs(MAX_SPREAD_STOPS, false).0
+        self.unrolled_runs(MAX_SPREAD_STOPS, RunColors::Shown).0
     }
 
-    /// [`Self::unrolled`] or, with `keep_model`, [`Self::unrolled_within`] of
-    /// [`MAX_SPREAD_STOPS`], and whether its runs left out some of the stops along the curves of
+    /// [`Self::unrolled`] with `colors` on the curves of its midpoints, and whether its runs left out some of the stops along the curves of
     /// Smooth midpoints to fit that many ([`Padded::simplified`]).
-    pub fn unrolled_simplified(&self, keep_model: bool) -> (std::borrow::Cow<'_, Gradient>, bool) {
-        self.unrolled_runs(MAX_SPREAD_STOPS, keep_model)
+    pub fn unrolled_simplified(&self, colors: RunColors) -> (std::borrow::Cow<'_, Gradient>, bool) {
+        self.unrolled_runs(MAX_SPREAD_STOPS, colors)
     }
 
     /// [`Self::unrolled`] with at most `max_stops` stops: every run, each run without the stops
@@ -216,12 +227,16 @@ impl Gradient {
     /// Stops it adds on the curves of midpoints keep the inks, in the colors
     /// [`Self::sample_keep_model`] gives.
     pub fn unrolled_within(&self, max_stops: usize) -> std::borrow::Cow<'_, Gradient> {
-        self.unrolled_runs(max_stops, true).0
+        self.unrolled_in(max_stops, RunColors::Model)
     }
 
-    /// [`Self::unrolled_within`] or, unless `keep_model`, with the colors of [`Self::unrolled`],
-    /// and whether the runs left out some of the stops along the curves of Smooth midpoints.
-    fn unrolled_runs(&self, max_stops: usize, keep_model: bool) -> (std::borrow::Cow<'_, Gradient>, bool) {
+    /// [`Self::unrolled_within`] with `colors` on the curves of its midpoints.
+    pub fn unrolled_in(&self, max_stops: usize, colors: RunColors) -> std::borrow::Cow<'_, Gradient> {
+        self.unrolled_runs(max_stops, colors).0
+    }
+
+    /// [`Self::unrolled_in`], and whether the runs left out some of the stops along the curves of Smooth midpoints.
+    fn unrolled_runs(&self, max_stops: usize, colors: RunColors) -> (std::borrow::Cow<'_, Gradient>, bool) {
         use std::borrow::Cow;
         if !self.is_spread() {
             return (Cow::Borrowed(self), false);
@@ -235,11 +250,11 @@ impl Gradient {
         let kept = n.min(budget / 2).max(1);
         if self.mirrors_a_hue_turn() {
             let curve = self.as_classic_curve();
-            let unrolled = curve.unrolled_runs(max_stops, keep_model).0.into_owned();
+            let unrolled = curve.unrolled_runs(max_stops, colors).0.into_owned();
             let fewer = unrolled.stops.len() < whole_run(&curve.stops).len().saturating_mul(kept);
             return (Cow::Owned(unrolled), fewer && !self.painted_midpoints().is_straight());
         }
-        let Run { stops: one, midpoints, simplified, .. } = self.one_run(kept, budget / kept, keep_model);
+        let Run { stops: one, midpoints, simplified, .. } = self.one_run(kept, budget / kept, colors);
         let stops = self.runs(&one, false, 0.0, kept, n as f64);
         (Cow::Owned(Gradient { stops, spread: GradientSpread::Pad, repeats: 1, midpoints, ..self.clone() }), simplified)
     }
@@ -256,7 +271,7 @@ impl Gradient {
         if self.stops.len() <= max_stops.max(2) {
             return Cow::Borrowed(self);
         }
-        let Run { stops, midpoints, .. } = self.one_run(1, max_stops, true);
+        let Run { stops, midpoints, .. } = self.one_run(1, max_stops, RunColors::Model);
         Cow::Owned(Gradient { stops, midpoints, ..self.clone() })
     }
 
@@ -270,7 +285,7 @@ impl Gradient {
     pub fn without_links(&self) -> Gradient {
         let mut g = self.clone();
         for s in &mut g.stops {
-            (s.swatch, s.tint, s.plates) = (None, 1.0, None);
+            (s.swatch, s.tint, s.plates, s.tints) = (None, 1.0, None, None);
         }
         g
     }
@@ -287,16 +302,16 @@ impl Gradient {
     /// midpoints than one gradient draws ([`MAX_SMOOTH_MIDPOINTS`]), the run has stops on their
     /// curves instead, so every run still looks the same, except between two inks that one stop
     /// can't hold: those keep their inks and their midpoint, drawn Straight. A Classic gradient's
-    /// stops on the curves have the colors [`Self::sample_keep_model`] gives with `keep_model`,
-    /// else those of [`Self::sample`]. Also gives whether the run left out stops, and some of those
+    /// stops on the curves have `colors`. Also gives whether the run left out stops, and some of those
     /// along the curves, to fit `budget`.
-    fn one_run(&self, runs: usize, budget: usize, keep_model: bool) -> Run {
+    fn one_run(&self, runs: usize, budget: usize, colors: RunColors) -> Run {
         let midpoints = self.painted_midpoints();
         let whole = whole_run(&self.stops);
         if !midpoints.is_straight() && moved_midpoints(&whole).saturating_mul(runs) > MAX_SMOOTH_MIDPOINTS {
             let own = whole.len();
             let run = Gradient { stops: whole, ..self.clone() };
-            let stops = run.midpoint_stops_on(midpoints, keep_model, |a, b| !a.shares_ink(b)).into_owned().stops;
+            let stops =
+                run.midpoint_stops_on(midpoints, (colors != RunColors::Shown, colors == RunColors::Inks), |a, b| !a.shares_ink(b)).into_owned().stops;
             let thinned = stops.len() > budget.max(2);
             let simplified = stops.len() > own && thinned;
             return Run { stops: fit_run(stops, budget, self.method), midpoints: MidpointCurve::Straight, simplified, thinned };
@@ -317,7 +332,7 @@ impl Gradient {
             return self.as_classic_curve().cycle();
         }
         let runs = if self.spread == GradientSpread::Reflect { 2 } else { 1 };
-        let Run { stops: one, midpoints, .. } = self.one_run(runs, usize::MAX, false);
+        let Run { stops: one, midpoints, .. } = self.one_run(runs, usize::MAX, RunColors::Shown);
         let stops = self.runs(&one, false, 0.0, runs, runs as f64);
         Some((Gradient { stops, spread: GradientSpread::Pad, repeats: 1, midpoints, ..self.clone() }, runs as u32))
     }

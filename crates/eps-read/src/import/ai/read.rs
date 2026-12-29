@@ -206,7 +206,7 @@ mod types;
 
 use art::{included_document, preview_png};
 pub(crate) use art::{join_and, linked_content_key};
-pub(crate) use containers::with_parts;
+pub(crate) use containers::{GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, PATH_EFFECTS_LEFT_OUT, with_parts};
 #[cfg(test)]
 pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP};
 pub use document::{
@@ -242,8 +242,8 @@ pub(crate) use types::default_black;
 pub(crate) use types::{APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
-    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place,
-    PlacedTail, Raster, SymbolHead, UnreadMarks,
+    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, LockOrigins, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope,
+    Place, PlacedTail, Raster, SymbolHead, UnreadMarks,
 };
 #[cfg(test)]
 pub use types::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
@@ -1179,6 +1179,10 @@ struct Reader<'a> {
     /// hidden beside the envelope's drawn art, and the art of text that was never updated, which is
     /// read with a state of its own ([`ops::show_look_members`]).
     own_states: HashMap<NodeId, bool>,
+    /// Which lock directive each locked object inherited. A drawn look can carry one lock on many
+    /// objects even though only the outer replacement group should keep it.
+    lock_origins: LockOrigins,
+    lock_serial: u64,
     /// The objects the reader makes where the file has none ([`Reader::joined`]) that hold nothing
     /// shown: that they show says nothing of the `Xw` state around them.
     joined_hidden: HashSet<NodeId>,
@@ -1206,9 +1210,12 @@ struct Reader<'a> {
     /// How much more work this import may do comparing colors with drawn looks
     /// ([`super::brush::MAX_LOOK_COMPARISONS`]).
     look_comparisons: usize,
-    /// How much more work this import may do on finding the areas that compound paths with type clip to
-    /// ([`containers::MAX_TYPE_CUT_WORK`]).
+    /// How much more work this import may do on finding the areas that compound paths with type and several clipping paths
+    /// in compound paths clip to ([`containers::MAX_TYPE_CUT_WORK`]).
     type_cut_work: usize,
+    /// How many more points the effects on single paths of compound paths may take or make in this import
+    /// ([`containers::MAX_RESHAPED_POINTS`]).
+    reshaped_points: usize,
     /// The drawn looks of the objects read live in the object on `%_` lines being read
     /// ([`member_looks`]).
     member_looks: member_looks::MemberLooks,
@@ -1292,6 +1299,12 @@ struct Reader<'a> {
     /// The fills of compound clipping paths whose subpaths paint differently, as compound paths of their own (drawn
     /// under what they clip).
     clip_fills: HashSet<NodeId>,
+    /// Clipping flags cleared when a clipping group's paths join a compound path that does not clip.
+    cleared_group_clips: HashSet<NodeId>,
+    /// The clipping groups in compound paths that hold several clipping paths and nothing that those clip.
+    clip_stacks: HashSet<NodeId>,
+    /// The opacity masks of compound paths, and of the fills read apart from them, that were over all their paths in them.
+    whole_masks: HashMap<NodeId, OpacityMask>,
     /// Groups closed as an object's drawn look (`9 () XW`).
     looks: HashSet<NodeId>,
     /// How many times, so far, the art had something that didn't come in with its own outline:
@@ -1452,6 +1465,9 @@ struct Reader<'a> {
     /// container's last part, from the innermost container out, each with the number of its parts
     /// ([`Self::parts_take_mask`]).
     masked_parts: HashMap<NodeId, Vec<(usize, vectorcraft_doc::OpacityMask)>>,
+    /// The opacity masks of groups of several clipping paths in a compound path, by the last path, which has the outermost
+    /// one until the compound path ends ([`Self::settle_paths_masks`]).
+    paths_masks: HashMap<NodeId, types::PathsMasks>,
     /// The groups (`u` … `U`) whose only object is a text object, or another such group.
     type_groups: HashSet<NodeId>,
     /// The groups whose type took their place, each with that type's slot id
@@ -1672,14 +1688,15 @@ impl<'a> Reader<'a> {
         if r.names.cmyk
             && let Some(mut header) = header
         {
-            let of_type: Vec<_> =
-                r.type_colors().into_iter().filter_map(|(_, (_, named))| named.as_ref()).map(|n| (n.name.clone(), n.color)).collect();
-            r.names.add_inks(of_type.into_iter());
+            let of_type: Vec<_> = r.type_colors().into_iter().filter_map(|(_, (_, named))| named.clone()).collect();
+            r.names.type_before_mesh(&of_type);
+            r.names.add_inks(of_type.iter().map(|n| (n.name.clone(), n.color)));
             header.extend_custom_colors(program_colors.iter().cloned());
             // An RGB one keeps its place, as its swatch does: [`obj::Names::ink`] gives only CMYK colors.
             r.names.add_inks(header.custom_colors.into_iter().map(|n| (n.name, n.color)));
-            let inks: Vec<_> = r.style_colors().map(|n| (n.name.clone(), n.color)).collect();
-            r.names.add_inks(inks.into_iter());
+            let styles: Vec<_> = r.style_colors().cloned().collect();
+            r.names.add_inks(styles.iter().map(|n| (n.name.clone(), n.color)));
+            r.names.add_sources(of_type.into_iter().chain(styles).filter_map(|n| Some((n.name, n.color, n.rgb?))));
         }
         r
     }
@@ -1802,6 +1819,8 @@ impl<'a> Reader<'a> {
             blend_art: BlendArt::default(),
             envelope_art: None,
             own_states: HashMap::new(),
+            lock_origins: LockOrigins::default(),
+            lock_serial: 0,
             joined_hidden: HashSet::new(),
             envelope_blocks: Vec::new(),
             envelopes: Vec::new(),
@@ -1813,6 +1832,7 @@ impl<'a> Reader<'a> {
             outlines: ops::OutlineChecks::new(),
             look_comparisons: super::brush::max_look_comparisons(),
             type_cut_work: containers::MAX_TYPE_CUT_WORK,
+            reshaped_points: containers::MAX_RESHAPED_POINTS,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::in_chunks(node_room.chunks),
             placed_parts: Some(placed_pdf::PlacedParts::default()),
@@ -1836,6 +1856,9 @@ impl<'a> Reader<'a> {
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),
+            cleared_group_clips: HashSet::new(),
+            clip_stacks: HashSet::new(),
+            whole_masks: HashMap::new(),
             looks: HashSet::new(),
             skipped: 0,
             left_out: 0,
@@ -1900,6 +1923,7 @@ impl<'a> Reader<'a> {
             paths_beside_type: HashMap::new(),
             paths_undo: None,
             masked_parts: HashMap::new(),
+            paths_masks: HashMap::new(),
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),
             ungrouped_hidden: HashMap::new(),

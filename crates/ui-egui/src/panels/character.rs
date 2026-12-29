@@ -22,7 +22,7 @@ use craft::text::ui::character::{
 use craft::text::ui::type_options::TextAntiAlias;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Lazy, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, Entry, Lazy, LeastWidth, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field as FormField;
 use craft::ui::layout_components::{Row, Stack};
@@ -1143,7 +1143,7 @@ pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(Node
     }
     font_menu::dismiss_preview(app);
     let gesture = text_field_preview_gesture(app);
-    if gesture.is_some() || app.session.active().and_then(gesture_base).is_some() {
+    if shows_field_preview(app) {
         let kept = commit_panel_preview(app, gesture).map_err(|e| e.to_string());
         app.sync_views();
         match kept {
@@ -1160,6 +1160,31 @@ pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(Node
         return Err(e.into());
     }
     command_text_editing(app).inspect_err(|e| app.status(e.clone()))
+}
+
+/// [`text_editing_kept`] for an edit that puts text at the caret or in place of the selection. A field's preview can
+/// move the selected characters of threaded type to another frame; once it is kept, the Type tool edits the frame that
+/// holds them. When the preview shows them in more than one frame, that is an error, also in the status bar, and the
+/// preview stays open.
+pub(crate) fn text_editing_kept_in_story(app: &mut VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
+    let refuse = |app: &mut VectorcraftApp| {
+        let message = vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME.to_owned();
+        app.status(message.clone());
+        Err(message)
+    };
+    font_menu::dismiss_preview(app);
+    let story = app.session.preview_text_place();
+    if story.is_some_and(|story| shows_field_preview(app) && app.session.text_place_on_show(story).is_none()) {
+        return refuse(app);
+    }
+    let editing = text_editing_kept(app)?;
+    let Some(story) = story.filter(|_| editing.is_some() && !app.session.in_interaction()) else { return Ok(editing) };
+    if app.session.move_text_place_to_story(story) { Ok(text_editing(app)) } else { refuse(app) }
+}
+
+/// Whether a field's gesture previews on the open interaction, which [`text_editing_kept`] keeps as an undo step.
+fn shows_field_preview(app: &VectorcraftApp) -> bool {
+    text_field_preview_gesture(app).is_some() || app.session.active().and_then(gesture_base).is_some()
 }
 
 /// Lay out type measured before the fonts changed ([`vectorcraft_engine::Session::poll_fonts`]). In a
@@ -2571,9 +2596,9 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     }
     Divider::vertical().show(ui);
     let link = crate::panels::option_link(tl!("Character:")).show(ui).response;
-    Popover::new(tl!("Character options"), Bind::kept())
-        .overlay(|overlay| overlay.opened_by(&link, Trigger::Click))
-        .show(ui, |ui, _| super::popup_view::show(app, ui, show));
+    Popover::new(tl!("Character options"), Bind::kept()).overlay(|overlay| overlay.opened_by(&link, Trigger::Click)).show(ui, |ui, _| {
+        Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
+    });
     Row::new().show(ui, |ui, _| {
         font_menu::font_fields(app, ui);
         size_field(app, ui, tl!("Font Size"));

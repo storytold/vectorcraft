@@ -157,7 +157,12 @@ pub(crate) fn locate_tool(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
         crate::toolbar::set_shown(app, true);
     }
     if let Some(panel) = &found.panel {
-        panel_docking::reveal_tool_panel(app, panel)?;
+        if found.location != "strip" && !panel_docking::panels_shown(app) {
+            // Shift+Tab leaves the toolbar on the screen. Revealing it as a panel would bring back the hidden panels.
+            panel_docking::expand_group(app, panel)?;
+        } else {
+            panel_docking::reveal_tool_panel(app, panel)?;
+        }
     } else if found.target == Target::Tools {
         if tools_showed {
             panel_docking::reveal_tool_panel(app, crate::toolbar::TOOLS)?;

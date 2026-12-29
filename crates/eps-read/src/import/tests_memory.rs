@@ -11,6 +11,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use super::graphics::{GState, NO_MEMORY_FOR_ART, Out, TOO_MUCH};
 use super::interp::{Interp, NO_MEMORY, max_ops, with_live_limit, with_ops_limit};
 use super::obj::{Obj, PsError, Res, live_bytes};
+use super::text::KernAppearances;
 
 /// An interpreter that ran `src`, and how that ended.
 fn ran(src: &str) -> (Interp<'_>, Res) {
@@ -28,6 +29,23 @@ fn spent(src: &str, failed: bool) -> u64 {
     assert_eq!(end, Ok(()), "{:.200}", src);
     assert!(matches!(it.stack.last(), Some(Obj::Bool(b)) if *b == failed), "{:.200}", src);
     max_ops() + 64 * src.len() as u64 - it.ops_left()
+}
+
+/// The circles that bound a round gradient count against the operation budget whole, as a clip does:
+/// also the pieces of a large one that lie far from the page.
+#[test]
+fn the_circles_of_a_round_gradient_count_whole() {
+    for paint in ["shfill", "/sh exch def << /PatternType 2 /Shading sh >> matrix makepattern setpattern 0 0 100 100 rectfill"] {
+        let ops = |extend: &str| {
+            let function = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>";
+            let circles = "/Coords [-100000000000 50 100000000020 -100000000000 50 100000000050]";
+            spent(&format!("<< /ShadingType 3 /ColorSpace /DeviceGray {circles} /Extend [{extend}] /Function {function} >> {paint} false"), false)
+        };
+        // Extended at both ends, nothing bounds it. Each of the circles has 102 pieces, a few of
+        // them near the page.
+        let (whole, ring) = (ops("true true"), ops("false false"));
+        assert!(ring >= whole + 200, "{paint}: {whole}, {ring}");
+    }
 }
 
 /// Type drawn before the budget ends in the middle of its string stays in the document, so it warns
@@ -140,6 +158,26 @@ fn what_a_program_holds_is_limited() {
         assert_eq!(end, Err(PsError::Limit("the program uses too much memory")), "{program}");
         it.release();
     }
+}
+
+/// The room for the states that `kshow` keeps for its letters counts for as long as it is there, also
+/// once the letters are placed and their states are gone.
+#[test]
+fn the_room_for_the_states_of_kshow_letters_counts_until_it_is_free() {
+    let (mut it, end) = ran("0 setgray");
+    assert_eq!(end, Ok(()));
+    let before = live_bytes();
+    let mut kept = KernAppearances::new();
+    for _ in 0..100 {
+        assert_eq!(kept.capture(&mut it), Ok(()));
+    }
+    assert_eq!(kept.take_all(), 100);
+    // A state holds more than its matrix of 48 bytes.
+    let held = live_bytes() - before;
+    assert!(held > 100 * std::mem::size_of::<Affine>(), "{held}");
+    drop(kept);
+    assert_eq!(live_bytes(), before);
+    it.release();
 }
 
 /// Each object drawn in a gradient, and each run of its type, holds a copy of the gradient, which

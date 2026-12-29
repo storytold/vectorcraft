@@ -19,7 +19,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::live::{MAX_GENERATED, max_generated, with_max_generated};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
@@ -27,8 +27,9 @@ use vectorcraft_doc::{
     StrokeLayer, Symbol,
 };
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::{APPEARANCE_INCOMPLETE, fileio};
 use vectorcraft_flatten::testing::EFFECT_INCOMPLETE;
+use vectorcraft_render::effects::TILES_TOO_DETAILED;
 
 use crate::counting::Counts;
 use crate::{measuring, set_up};
@@ -46,6 +47,10 @@ const MOST_GROWTH: f64 = 2.0;
 
 /// The memory that [`LIMIT`] objects take, with room to spare: work that holds less is not too much.
 const LIMIT_BYTES: usize = LIMIT * 2048;
+
+/// The memory that drawing the most copies of one image takes, with room to spare. The copies past the
+/// limit are drawn into one image for each object.
+const DRAWN_BYTES: usize = 16 << 20;
 
 /// Save to a native file, and the commands that make plain art of the selection.
 const COMMANDS: [&str; 4] = ["document.save", "object.expand", "effect.expandAppearance", "object.flattenTransparency"];
@@ -88,34 +93,64 @@ fn write(doc: Document, writer: &str) -> Work {
     Work { objects: counts.objects(), peak: counts.peak(), refused: done.err().map(|e| e.to_string()) }
 }
 
-/// Whether `writer` makes more than the limit of the documents that `doc` gives, and what it took.
-fn passes_the_limit(doc: fn(usize) -> Document, writer: &str) -> (bool, String) {
+/// Whether `writer` makes more than the limit of the documents that `doc` gives, or holds more than
+/// `most_bytes` for them, and what it took.
+fn passes_the_limit(doc: fn(usize) -> Document, writer: &str, most_bytes: usize) -> (bool, String) {
     // What the process makes once is made here, by a document that fits.
     let fits = write(doc(FITS), writer);
     assert_eq!(fits.refused, None, "{writer} with {FITS} copies");
     let [small, large] = PAST.map(|copies| {
         let work = write(doc(copies), writer);
-        // Flatten Transparency refuses art past the limit. The others leave its effects out.
-        let expected = |e: &str| writer == "object.flattenTransparency" && e.contains(EFFECT_INCOMPLETE);
+        // These commands refuse art past the limit when they can change nothing else. The others leave
+        // its effects out.
+        let expected = |e: &str| match writer {
+            "object.flattenTransparency" => e.contains(EFFECT_INCOMPLETE),
+            "object.expand" | "effect.expandAppearance" => e.contains(APPEARANCE_INCOMPLETE),
+            _ => false,
+        };
         assert!(work.refused.as_deref().is_none_or(expected), "{writer} with {copies} copies: {:?}", work.refused);
         work
     });
     let grows = |small: usize, large: usize, most: usize| large > most && large as f64 > MOST_GROWTH * small as f64;
-    let over = grows(small.objects, large.objects, LIMIT) || grows(small.peak, large.peak, LIMIT_BYTES);
+    let over = grows(small.objects, large.objects, LIMIT) || grows(small.peak, large.peak, most_bytes);
     let took = |w: &Work| format!("{} objects and {} KiB", w.objects, w.peak >> 10);
     (over, format!("{writer}: {} for {} copies, {} for {}", took(&small), PAST[0], took(&large), PAST[1]))
+}
+
+/// Draws on the calling thread alone until dropped: each drawing thread keeps memory of its own, so
+/// their number would change what is measured.
+struct OneThread(Option<u16>);
+
+impl OneThread {
+    fn start() -> Self {
+        let before = vectorcraft_render::default_threads_override();
+        vectorcraft_render::set_default_threads(Some(0));
+        Self(before)
+    }
+}
+
+impl Drop for OneThread {
+    fn drop(&mut self) {
+        vectorcraft_render::set_default_threads(self.0);
+    }
 }
 
 /// Writes the documents that `doc` gives with every writer: those named in `over` pass the limit on
 /// generated objects, and the others stay within it.
 fn check(doc: fn(usize) -> Document, over: &[&str]) {
+    check_with_memory(doc, over, LIMIT_BYTES);
+}
+
+/// [`check`] where work that holds less than `most_bytes` is not too much.
+fn check_with_memory(doc: fn(usize) -> Document, over: &[&str], most_bytes: usize) {
     let _one = measuring();
     set_up();
+    let _drawing = OneThread::start();
     let known: Vec<&str> = writers().filter(|w| over.contains(w)).collect();
     assert_eq!(known.len(), over.len(), "{over:?} names something that writes no art");
     let mut wrong = vec![];
     for writer in writers() {
-        let (passes, took) = passes_the_limit(doc, writer);
+        let (passes, took) = passes_the_limit(doc, writer, most_bytes);
         match (passes, over.contains(&writer)) {
             (true, false) => wrong.push(format!("past the limit: {took}")),
             (false, true) => wrong.push(format!("within the limit now, so remove its name: {took}")),
@@ -125,38 +160,196 @@ fn check(doc: fn(usize) -> Document, over: &[&str]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The commands and the flattening before EPS export expand the Repeater without counting its copies.
+/// Flattening before EPS export holds the paths of the Repeater's copies, which are not counted.
 #[test]
 fn a_distorted_repeater_is_written_within_the_limit() {
-    check(distorted_repeater, &["eps", "object.expand", "effect.expandAppearance", "object.flattenTransparency"]);
+    check(distorted_repeater, &["eps"]);
 }
 
-/// Expand Appearance does not count the copies in the cells. EPS export holds their paths, which are
-/// not counted.
 #[test]
 fn a_grid_repeat_is_written_within_the_limit() {
-    check(grid_repeat, &["eps", "effect.expandAppearance"]);
+    check(grid_repeat, &[]);
 }
 
-/// Flattening holds the paths of the instances, which are not counted.
 #[test]
 fn nested_symbols_are_written_within_the_limit() {
-    check(nested_symbols, &["eps", "object.flattenTransparency"]);
+    check(nested_symbols, &[]);
 }
 
-/// Expand Appearance does not count the copies in the steps. EPS export holds their paths, which are
-/// not counted.
 #[test]
 fn a_blend_of_blends_is_written_within_the_limit() {
-    check(nested_blends, &["eps", "effect.expandAppearance"]);
+    check(nested_blends, &[]);
 }
 
-/// The copies that effects make of objects outside live art and symbols have no limit together.
+/// EPS export draws all the copies of the group's members as one path, which no limit counts.
 #[test]
 fn copies_of_copies_are_written_within_the_limit() {
-    let formats = ["vectorcraft", "svg", "pdf", "ai", "dxf", "eps", "emf", "wmf", "hpgl", "cmx", "pict", "dwg"];
-    let commands = ["document.save", "object.expand", "effect.expandAppearance", "object.flattenTransparency"];
-    check(copies_of_copies, &[formats.as_slice(), &commands].concat());
+    check(copies_of_copies, &["eps"]);
+}
+
+/// An export that leaves the copies of clipping paths out does not make them again for the regions. The
+/// formats named here first measure what each clip group shows, with the effects of its clipping path,
+/// and the editing data of `ai` holds the region with them too. No limit counts either.
+#[test]
+fn copied_clipping_paths_are_written_within_the_limit() {
+    check(copied_clips, &["vectorcraft", "svg", "pdf", "ai", "eps", "emf", "wmf", "hpgl", "cmx", "pict", "document.save"]);
+}
+
+#[test]
+fn copied_images_are_written_within_the_limit() {
+    check_with_memory(copied_images, &[], DRAWN_BYTES);
+}
+
+#[test]
+fn expand_appearance_leaves_art_that_exceeds_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let d = holding(|d| square(d, 400));
+    let layer = d.default_layer().unwrap();
+    let large = d.node(layer).unwrap().children().unwrap()[0].clone();
+    let mut s = Session::new();
+    s.add_document(d, None);
+    let before = s.doc().unwrap().doc.clone();
+    let err = with_max_generated(300, || s.execute("effect.expandAppearance", &json!({"ids": [large.id.0]}))).unwrap_err();
+    assert!(err.to_string().contains(APPEARANCE_INCOMPLETE), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    let small = s
+        .edit("Add a small square", |d, _| {
+            let n = square(d, 2);
+            let id = n.id;
+            d.insert(Some(layer), 1, n).unwrap();
+            Ok(id)
+        })
+        .unwrap();
+    let result = with_max_generated(300, || s.execute("effect.expandAppearance", &json!({"ids": [large.id.0, small.0]}))).unwrap();
+    assert!(result["warning"].is_string(), "{result}");
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.node(large.id), Some(large.as_ref()));
+    d.node(small).unwrap().walk(&mut |n| {
+        assert!(n.appearance.effects.is_empty());
+        assert!(n.appearance.items.iter().all(|item| item.effects().is_empty()));
+    });
+}
+
+#[test]
+fn expand_appearance_leaves_raster_placements_that_exceed_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let d = holding(|d| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+        n.appearance.effects = vec![Effect { id: "rasterize".into(), params, visible: true }, copying(12)];
+        n
+    });
+    let id = d.layers[0].children().unwrap()[0].id;
+    let mut s = Session::new();
+    s.add_document(d, None);
+    let before = s.doc().unwrap().doc.clone();
+    let params = json!({"ids": [id.0]});
+    let err = with_max_generated(10, || s.execute("effect.expandAppearance", &params)).unwrap_err();
+    assert!(err.to_string().contains(APPEARANCE_INCOMPLETE), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    with_max_generated(100, || s.execute("effect.expandAppearance", &params)).unwrap();
+    let mut images = 0;
+    s.doc().unwrap().doc.walk(|n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    assert_eq!(images, 13);
+}
+
+/// Expand also leaves the gradient and pattern fills of art whose effects are past the object limit, with
+/// Object on, where Expand Appearance left the art before, and off. Fills whose effects fit expand.
+/// With Object on, it leaves a stroke whose effect makes the copies, and the gradient fill beside it.
+#[test]
+fn expand_keeps_the_fills_and_strokes_of_art_that_exceeds_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    // The fill, whether the stroke makes the copies in place of the fill, and Object.
+    let cases = [
+        (&gradient, false, true),
+        (&gradient, false, false),
+        (&pattern, false, true),
+        (&pattern, false, false),
+        (&gradient, true, true),
+        (&Paint::None, true, true),
+    ];
+    for (paint, stroked, object) in cases {
+        let expand = |copies: &[usize]| {
+            let mut d = Document::new(200.0, 200.0);
+            let tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            let layer = d.default_layer().unwrap();
+            let squares: Vec<Node> = copies.iter().map(|copies| square(&mut d, *copies)).collect();
+            let squares: Vec<Node> = squares
+                .into_iter()
+                .map(|mut n| {
+                    let fill = n.appearance.fill_mut().unwrap();
+                    fill.paint = paint.clone();
+                    if stroked {
+                        let effects = std::mem::take(&mut fill.effects);
+                        let stroke = StrokeLayer { effects, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+                        n.appearance.items.push(AppearanceItem::Stroke(stroke));
+                    }
+                    d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+                    n
+                })
+                .collect();
+            let mut s = Session::new();
+            s.add_document(d, None);
+            s.execute("select.all", &json!({})).unwrap();
+            let result = with_max_generated(300, || s.execute("object.expand", &json!({"object": object})));
+            let d = &s.doc().unwrap().doc;
+            let stays: Vec<bool> = squares.iter().map(|n| d.node(n.id) == Some(n)).collect();
+            (result, stays)
+        };
+        let (result, stays) = expand(&[400]);
+        let case = format!("{paint:?}, stroked {stroked}, object {object}");
+        assert!(result.is_err(), "{case}: {result:?}");
+        assert_eq!(stays, [true], "{case}");
+        let (result, stays) = expand(&[400, 2]);
+        assert!(result.unwrap()["warning"].is_string(), "{case}");
+        assert_eq!(stays, [true, false], "{case}");
+    }
+}
+
+/// Expand also leaves the strokes and gradient fills of a path whose Crop Marks are past the object limit,
+/// alone or in a group with them. The path after it, whose effects fit, still expands.
+#[test]
+fn expand_keeps_the_fills_and_strokes_of_art_whose_crop_marks_exceed_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let marks = || vec![Effect { id: "cropMarks".into(), params: json!({}), visible: true }];
+    for (fill, grouped) in [(Paint::solid(Color::BLACK), false), (gradient.clone(), false), (gradient, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let black = Paint::solid(Color::BLACK);
+        let mut path = |fill: &Paint| {
+            let look = Appearance::basic(fill.clone(), black.clone(), 1.0);
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look)
+        };
+        let (mut marked, plain) = (path(&fill), path(&black));
+        if grouped {
+            marked = group(&mut d, vec![marked]);
+        }
+        marked.appearance.effects = marks();
+        let layer = d.default_layer().unwrap();
+        for n in [&marked, &plain] {
+            d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+        }
+        let mut s = Session::new();
+        s.add_document(d, None);
+        s.execute("select.all", &json!({})).unwrap();
+        // The marks alone are eight lines.
+        let result = with_max_generated(5, || s.execute("object.expand", &json!({"object": true})));
+        let d = &s.doc().unwrap().doc;
+        let case = format!("{fill:?}, grouped {grouped}");
+        assert!(result.unwrap()["warning"].is_string(), "{case}");
+        assert_eq!([&marked, &plain].map(|n| d.node(n.id) == Some(n)), [true, false], "{case}");
+    }
 }
 
 /// The limit is lowered in every thread, and back to what it was also after a panic.
@@ -170,22 +363,29 @@ fn a_panic_restores_the_limit() {
     assert_eq!(max_generated(), MAX_GENERATED);
 }
 
-/// EPS and EMF export write the art of each tile again, and do not count it.
+/// EPS and EMF export write the art of each tile again. A fill whose tiles hold too much is written as
+/// one color.
 #[test]
 fn a_pattern_fill_is_written_within_the_limit() {
-    check(pattern_fill, &["eps", "emf"]);
+    check(pattern_fill, &[]);
+    let _one = measuring();
+    for format in ["eps", "emf"] {
+        for (copies, one_color) in [(FITS, false), (PAST[0], true)] {
+            let written = with_max_generated(LIMIT, || fileio::encode_with_warnings(&pattern_fill(copies), format, &json!({})));
+            let (_, warnings) = written.unwrap();
+            assert_eq!(warnings.iter().any(|w| w == TILES_TOO_DETAILED), one_color, "{format} with {copies} copies");
+        }
+    }
 }
 
-/// Flattening holds the paths of all the lines' art, which are not counted.
 #[test]
 fn an_art_brush_is_written_within_the_limit() {
-    check(art_brush, &["eps", "object.flattenTransparency"]);
+    check(art_brush, &[]);
 }
 
-/// Flattening holds the paths of all the lines' art, which are not counted.
 #[test]
 fn a_scatter_brush_is_written_within_the_limit() {
-    check(scatter_brush, &["eps", "object.flattenTransparency"]);
+    check(scatter_brush, &[]);
 }
 
 fn node(d: &mut Document, kind: NodeKind) -> Node {
@@ -279,6 +479,37 @@ fn copies_of_copies(copies: usize) -> Document {
         let mut art = group(d, vec![square]);
         art.appearance.effects.push(copying(63));
         art
+    })
+}
+
+/// 64 clip groups, whose clipping paths are groups that make `copies` copies of a square.
+fn copied_clips(copies: usize) -> Document {
+    holding(|d| {
+        let clipped = |d: &mut Document| {
+            let member = square(d, 0);
+            let mut clip = group(d, vec![member]);
+            clip.appearance.effects.push(copying(copies));
+            let art = square(d, 0);
+            let mut clipped = group(d, vec![clip, art]);
+            clipped.set_clips(true);
+            clipped
+        };
+        let groups = (0..64).map(|_| clipped(d)).collect();
+        group(d, groups)
+    })
+}
+
+/// 32 squares, each an image that a Transform effect makes `copies` copies of.
+fn copied_images(copies: usize) -> Document {
+    holding(|d| {
+        let image = |d: &mut Document| {
+            let mut n = square(d, 0);
+            let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+            n.appearance.effects = vec![Effect { id: "rasterize".into(), params, visible: true }, copying(copies)];
+            n
+        };
+        let images = (0..32).map(|_| image(d)).collect();
+        group(d, images)
     })
 }
 

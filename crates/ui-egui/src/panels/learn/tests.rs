@@ -100,6 +100,8 @@ fn learn_locate_tool_finds_a_toolbar_that_shift_tab_leaves() {
         let reply = app.run("learn.locateTool", json!({"tool": "artboard"})).unwrap();
         assert_eq!(reply, json!({"tool": "artboard", "location": "toolbar", "toolbar": "Mine"}), "minimized: {minimized}");
         assert!(!crate::panel_docking::group_minimized(crate::panel_docking::layout_of(&app.ui), &mine));
+        shell_frame(&mut app, &ctx, vec![]);
+        assert!(!crate::panel_docking::panels_shown(&app), "the panels stay hidden, minimized: {minimized}");
     }
 }
 

@@ -1,5 +1,6 @@
 //! What's New: where it opens from, the dot, and what the buttons of its entries do.
 
+use craft::color_ui::ui::StillCapture;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::Role;
 use craft::ui::patterns::whats_new::{WhatsNewCommand, set_dot_enabled};
@@ -36,16 +37,10 @@ fn list_of(mut app: VectorcraftApp) -> Panel {
 /// The entry that shows the setting `rotationLevelGuides`, and the setting's row in Preferences.
 const GUIDES: [&str; 2] = ["Smarter Guides", "Level Guides While Rotating"];
 
-/// What the list has in a window that offers `ai_enlarge` and picks no color outside itself.
-fn features(ai_enlarge: bool) -> Vec<&'static Feature> {
+/// What the list has in a window that picks no color outside itself.
+fn features() -> Vec<&'static Feature> {
     let avif = vectorcraft_engine::cmd::fileio::readable_format("avif").is_some();
-    shown(MadeFor { lang: Lang::EN, ai_enlarge, screen_colors: false, avif }).map(|(_, feature)| feature).collect()
-}
-
-/// The window uses ArtCraft with nobody signed in, and has the model of AI Enlarge. Nothing is sent.
-fn offer_everything(app: &mut VectorcraftApp) {
-    crate::artcraft_account::stand_in::person(app, false);
-    ai_enlarge::tests::stand(app, ai_enlarge::tests::Does::Enlarges);
+    shown(MadeFor { lang: Lang::EN, screen_colors: false, avif }).map(|(_, feature)| feature).collect()
 }
 
 /// The entries name panels, commands, settings and tools by their ids, and one that no longer exists opens nothing.
@@ -54,7 +49,6 @@ fn every_entry_opens_what_it_names() {
     crate::i18n::set_current(Lang::EN);
     for Feature { id: entry, shows, .. } in SECTIONS.iter().flat_map(|section| section.features) {
         let mut app = crate::testing::windowed(app());
-        offer_everything(&mut app);
         let shown = show_me(&mut app, *shows);
         assert!(shown.is_ok(), "{entry}: {shown:?}");
         let dialog = app.dialogs().is_some_and(|host| host.with(|h| !h.open_dialogs().is_empty()));
@@ -128,7 +122,7 @@ fn every_entry_has_two_decodable_pictures_at_the_expected_size() {
 #[test]
 fn the_turn_on_switches_set_settings_that_start_off() {
     let mut app = app();
-    let switches: Vec<&str> = features(true).iter().filter_map(|feature| feature.turn_on).collect();
+    let switches: Vec<&str> = features().iter().filter_map(|feature| feature.turn_on).collect();
     assert!(!switches.is_empty());
     for key in switches {
         assert_eq!(app.session.prefs.to_json().get(key), Some(&json!(false)), "{key}");
@@ -140,17 +134,16 @@ fn the_turn_on_switches_set_settings_that_start_off() {
 /// What a window does not offer leaves its entry out, or the entry tells of the other features in it. An id shows once.
 #[test]
 fn the_entries_are_of_what_the_window_offers() {
-    for ai_enlarge in [false, true] {
-        let list = features(ai_enlarge);
-        let ids: std::collections::HashSet<&str> = list.iter().map(|feature| feature.id).collect();
-        assert_eq!(ids.len(), list.len());
-        assert_eq!(list.len(), features(true).len());
-        let trace = list.iter().find(|feature| feature.id == "0.28.cleanerTrace").expect("Image Trace has an entry");
-        assert_eq!(trace.line.contains("AI Enlarge"), ai_enlarge);
+    for screen_colors in [false, true] {
+        for avif in [false, true] {
+            let list: Vec<&str> = shown(MadeFor { lang: Lang::EN, screen_colors, avif }).map(|(_, feature)| feature.id).collect();
+            let ids: std::collections::HashSet<&str> = list.iter().copied().collect();
+            assert_eq!(ids.len(), list.len());
+            assert_eq!(list.len(), features().len());
+        }
     }
     for screen_colors in [false, true] {
-        let mut colors = shown(MadeFor { lang: Lang::EN, ai_enlarge: true, screen_colors, avif: false })
-            .filter(|(_, feature)| feature.name == "Colors Close at Hand");
+        let mut colors = shown(MadeFor { lang: Lang::EN, screen_colors, avif: false }).filter(|(_, feature)| feature.name == "Colors Close at Hand");
         let (_, feature) = colors.next().expect("the colors have an entry");
         assert_eq!(feature.line.contains("Eyedropper"), screen_colors);
         // A drawn picture is kept under the entry's id, so each of the two has its own.
@@ -158,8 +151,7 @@ fn the_entries_are_of_what_the_window_offers() {
         assert!(colors.next().is_none(), "there is one entry about the colors");
     }
     for avif in [false, true] {
-        let mut images =
-            shown(MadeFor { lang: Lang::EN, ai_enlarge: true, screen_colors: false, avif }).filter(|(_, feature)| feature.id == "0.28.avifAndJpegXl");
+        let mut images = shown(MadeFor { lang: Lang::EN, screen_colors: false, avif }).filter(|(_, feature)| feature.id == "0.28.avifAndJpegXl");
         let (_, feature) = images.next().expect("the image formats have an entry");
         assert_eq!(feature.name.contains("AVIF"), avif);
         assert!(images.next().is_none(), "there is one entry about the image formats");
@@ -227,7 +219,7 @@ fn a_dialog_that_opens_beside_the_list_leaves_its_scroll_position() {
         panel.frame();
     }
     // Its name depends on whether the build reads AVIF.
-    let last = &format!("Show Me: {}", features(false).last().expect("the list has entries").name);
+    let last = &format!("Show Me: {}", features().last().expect("the list has entries").name);
     assert!(!panel.in_view(last));
     panel.key(egui::Key::End, egui::Modifiers::NONE);
     for _ in 0..60 {
@@ -265,16 +257,29 @@ fn show_me_closes_a_flyout_that_hides_the_floating_help_panel() {
     assert_eq!(app.ui.open_panel, None);
 }
 
-/// AI Enlarge is not in the app while Use ArtCraft in This App is off, and the list is made again without it.
+/// A capture that says the screen cannot be read takes picking outside the window from the Eyedropper, and the list is
+/// made again without it. A list the user has read stays read.
 #[test]
 fn the_list_follows_what_the_window_offers() {
-    let mut app = app();
-    offer_everything(&mut app);
-    for on in [true, false] {
-        app.ui.artcraft.on = on;
-        listed(&mut app);
-        let (made, _) = app.whats_new.listed.as_ref().expect("the list was made");
-        assert_eq!(made.ai_enlarge, on);
+    let screen_colors = |app: &mut VectorcraftApp| {
+        listed(app);
+        app.whats_new.listed.as_ref().map(|(made, _)| made.screen_colors)
+    };
+    for read in [false, true] {
+        let mut app = crate::testing::windowed(app());
+        let ctx = app.ui_ctx.clone().expect("the app is in a window");
+        assert_eq!(screen_colors(&mut app), Some(true));
+        if read {
+            listed(&mut app).mark_seen(&ctx);
+        }
+        app.run("ui.sampleScreenColor", json!({})).expect("the pick starts");
+        for _ in 0..2 {
+            app.screen_pick
+                .tick_with(&ctx, screen_color::target(&ctx), &|| Box::new(StillCapture::new(Err(craft::platform::screen::ScreenError::Unsupported))));
+        }
+        assert_eq!(screen_colors(&mut app), Some(false));
+        let entries = listed(&mut app);
+        assert_eq!(entries.unread(&ctx), if read { 0 } else { entries.entries().len() }, "read before: {read}");
     }
 }
 
@@ -505,6 +510,6 @@ fn the_entries_follow_the_language() {
 #[test]
 fn a_picture_that_does_not_decode_is_replaced() {
     assert!(Arc::ptr_eq(&pixels(b"not a picture"), &brand::image()));
-    let [light, _] = features(true).first().expect("the list has entries").pictures;
+    let [light, _] = features().first().expect("the list has entries").pictures;
     assert!(!Arc::ptr_eq(&pixels(light), &brand::image()));
 }

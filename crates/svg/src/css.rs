@@ -483,6 +483,21 @@ fn period_decimals(period: f64, reach: f64, least: u8) -> u8 {
     if d.is_nan() || d == f64::INFINITY { 12 } else { d.clamp(f64::from(least), 12.0) as u8 }
 }
 
+/// Preserve distinct positions of an ink mix in CSS percentages.
+fn mix_decimals<I: Iterator<Item = f64>>(mixes: bool, positions: impl Fn() -> I, decimals: u8) -> u8 {
+    if mixes { crate::stop_decimals(positions, decimals, 12) } else { decimals }
+}
+
+/// A conic stop's percentage clockwise from the seam.
+fn conic_percent(t: f32, mirrored: bool, mixes: bool) -> f64 {
+    let turn = match (mirrored, mixes) {
+        (true, true) => 1.0 - f64::from(t),
+        (true, false) => f64::from(1.0 - t),
+        _ => f64::from(t),
+    };
+    turn * 100.0
+}
+
 /// A colour at `opacity`: `#rrggbb` when opaque, else `rgba()`.
 fn color_css(c: &Color, opacity: f32) -> String {
     if opacity >= 1.0 {
@@ -638,7 +653,16 @@ pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet 
 /// artboard the rule is positioned from. Art for which it gives `None` has no picture: its rule is
 /// its visual bounds, a symbol instance's those of its symbol's art, and a warning says so.
 pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<(Rect, Rect)>) -> CssSheet {
-    let mut w = Rules { doc, opts, picture, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
+    let mut w = Rules {
+        doc,
+        opts,
+        picture,
+        sheet: CssSheet::default(),
+        seen: HashSet::new(),
+        names: HashSet::new(),
+        next_suffix: HashMap::new(),
+        in_mask: false,
+    };
     for n in ids.iter().filter_map(|id| doc.node(*id)) {
         w.object(n);
     }
@@ -656,6 +680,8 @@ struct Rules<'a> {
     names: HashSet<String>,
     /// The next suffix to try for each base class name, lower case.
     next_suffix: HashMap<String, usize>,
+    /// Whether the current object's art is on the opacity mask editing layer.
+    in_mask: bool,
 }
 
 /// The CSS of one object's art, and why it is approximate.
@@ -675,6 +701,13 @@ impl Art {
 impl Rules<'_> {
     fn len(&self, points: f64) -> String {
         self.opts.units.len(points)
+    }
+
+    /// Solid color `c` at `opacity` ([`color_css`]), as the canvas shows it
+    /// ([`vectorcraft_doc::inks::shown_solid`]).
+    fn solid(&self, c: &Color, opacity: f32) -> String {
+        let shown = if self.in_mask { *c } else { vectorcraft_doc::inks::shown_solid(self.doc, c) };
+        color_css(&shown, opacity)
     }
 
     fn warn(&mut self, w: &str) {
@@ -727,6 +760,7 @@ impl Rules<'_> {
             }
         };
         let class = self.class_name(&name);
+        self.in_mask = self.doc.mask_edit.is_some_and(|edit| self.doc.ancestry(n.id).is_some_and(|ids| ids.contains(&edit.layer)));
         let art = self.art(n);
         let rasterized = self.opts.rasterize && art.unsupported.is_some();
         let picture = if rasterized { (self.picture)(n) } else { None };
@@ -830,7 +864,7 @@ impl Rules<'_> {
         // The topmost of each, as the canvas shows it on top.
         if let Some(f) = fills.last() {
             match &f.paint {
-                Paint::Solid { color, .. } => art.props.push(("background-color", color_css(color, f.opacity))),
+                Paint::Solid { color, .. } => art.props.push(("background-color", self.solid(color, f.opacity))),
                 Paint::Gradient(g) => match self.gradient(g, bounds, f.opacity) {
                     Some(css) => art.props.push(("background-image", css)),
                     None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
@@ -860,7 +894,7 @@ impl Rules<'_> {
         };
         let width = self.len(s.width);
         match &s.paint {
-            Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", color_css(color, s.opacity)))),
+            Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", self.solid(color, s.opacity)))),
             Paint::Gradient(g) => match self.gradient(g, s.paint_bounds(bounds), s.opacity) {
                 Some(css) => {
                     // A border image takes the place of the border's style
@@ -887,7 +921,9 @@ impl Rules<'_> {
         // (https://www.w3.org/TR/css-images-3/#repeating-gradients). A conic one: its stops
         // repeated around the turn. CSS holds no swatches, so the stops need no links.
         let kind = g.gradient.kind;
-        let shown = g.gradient.without_links();
+        let shown = crate::export::shown_gradient(self.doc, &g.gradient, self.in_mask);
+        let mixes = matches!(shown, std::borrow::Cow::Owned(_));
+        let shown = shown.without_links();
         let cycle = if kind == GradientKind::Conic { None } else { shown.cycle() };
         let (gradient, geom, repeating) = match cycle {
             Some((cycle, runs)) => {
@@ -912,8 +948,10 @@ impl Rules<'_> {
             _ => 2,
         };
         let stops = |pos: &dyn Fn(f32) -> f64, decimals: u8| {
+            let percent = |t| pos(t) * 100.0;
+            let decimals = mix_decimals(mixes, || gradient.expanded().map(|s| percent(s.0)), decimals);
             let stops: Vec<String> =
-                gradient.expanded().map(|(t, c, o, _)| format!("{} {}%", color_css(&c, o * opacity), fmt_num(pos(t) * 100.0, decimals))).collect();
+                gradient.expanded().map(|(t, c, o, _)| format!("{} {}%", color_css(&c, o * opacity), fmt_num(percent(t), decimals))).collect();
             stops.join(", ")
         };
         match g.gradient.kind {
@@ -976,13 +1014,15 @@ impl Rules<'_> {
                 if (geom.aspect.abs() - 1.0).abs() > 1e-9 && geom.unit_frame().is_some() {
                     self.warn("conic gradients are written circular (an elliptical sweep is left out)");
                 }
-                let mut stops: Vec<(f32, Color, f32)> = gradient.expanded().map(|(t, c, o, _)| (t, c, o)).collect();
-                if geom.is_mirrored() {
+                let mut stops: Vec<_> = gradient.expanded().collect();
+                let mirrored = geom.is_mirrored();
+                if mirrored {
                     stops.reverse();
-                    stops.iter_mut().for_each(|s| s.0 = 1.0 - s.0);
                 }
+                let percent = |t| conic_percent(t, mirrored, mixes);
+                let decimals = mix_decimals(mixes, || stops.iter().map(|s| percent(s.0)), 2);
                 let stops: Vec<String> =
-                    stops.iter().map(|(t, c, o)| format!("{} {}%", color_css(c, o * opacity), fmt_num(f64::from(*t) * 100.0, 2))).collect();
+                    stops.iter().map(|(t, c, o, _)| format!("{} {}%", color_css(c, o * opacity), fmt_num(percent(*t), decimals))).collect();
                 let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
                 Some(format!("conic-gradient(from {}deg {at}, {})", fmt_num(from, 2), stops.join(", ")))
             }
@@ -1018,13 +1058,15 @@ impl Rules<'_> {
         let len = |v: f64| self.len(v);
         art.props.extend(font_props(&st, &face, &len));
         match &st.fill {
-            Paint::Solid { color, .. } => art.props.push(("color", color.to_hex())),
+            Paint::Solid { color, .. } => art.props.push(("color", self.solid(color, 1.0))),
             Paint::None => art.props.push(("color", "transparent".into())),
             _ => art.unsupported("type painted with a gradient or a pattern"),
         }
         if st.has_stroke() {
             match &st.stroke {
-                Paint::Solid { color, .. } => art.props.push(("-webkit-text-stroke", format!("{} {}", self.len(st.stroke_width), color.to_hex()))),
+                Paint::Solid { color, .. } => {
+                    art.props.push(("-webkit-text-stroke", format!("{} {}", self.len(st.stroke_width), self.solid(color, 1.0))))
+                }
                 _ => art.unsupported("type painted with a gradient or a pattern"),
             }
         }
@@ -1074,16 +1116,16 @@ impl Rules<'_> {
                     continue;
                 }
                 RasterFx::DropShadow { opacity, dx, dy, blur, color, .. } => {
-                    (format!("{} {}", self.len(dx), self.len(dy)), blur, color_css(&color, opacity))
+                    (format!("{} {}", self.len(dx), self.len(dy)), blur, self.solid(&color, opacity))
                 }
                 RasterFx::OuterGlow { opacity, blur, color, .. } => {
                     if blurred && opacity > 0.0 {
                         art.unsupported("an outer glow on blurred art");
                     }
-                    ("0 0".into(), blur, color_css(&color, opacity))
+                    ("0 0".into(), blur, self.solid(&color, opacity))
                 }
                 RasterFx::InnerGlow { opacity, blur, color, center: false, .. } if !text && !follows_paint => {
-                    shadows.push(format!("inset 0 0 {} {}", self.len(blur), color_css(&color, opacity)));
+                    shadows.push(format!("inset 0 0 {} {}", self.len(blur), self.solid(&color, opacity)));
                     continue;
                 }
                 RasterFx::GaussianBlur { radius, .. } => {
@@ -1334,6 +1376,7 @@ mod tests {
             seen: HashSet::new(),
             names: HashSet::new(),
             next_suffix: HashMap::new(),
+            in_mask: false,
         };
         assert_eq!(w.class_name("a-3"), "a-3");
         let names: Vec<String> = (0..4).map(|_| w.class_name("A")).collect();

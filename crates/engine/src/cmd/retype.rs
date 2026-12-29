@@ -35,7 +35,8 @@ use std::sync::Arc;
 use craft_geom::FillRule;
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextObject, TextRun};
 use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, NEAR_SHAPE_WORK, NearKey, RetypeIndex, Script, near_key};
 use vectorcraft_text::{FontDb, TextLayout};
 
@@ -1200,6 +1201,38 @@ impl Made {
     }
 }
 
+/// Set distinct sampled fills on one already verified image text line. Spaces keep the preceding
+/// glyph's fill. Minor color differences from antialiasing or compression leave the pooled color.
+fn apply_image_ink(text: &mut TextObject, fills: &[Option<Paint>]) {
+    let [original] = text.runs.as_slice() else { return };
+    let same_ink = |a: &Paint, b: &Paint| {
+        a.color().zip(b.color()).map_or(a == b, |(a, b)| a.to_rgb().into_iter().zip(b.to_rgb()).all(|(a, b)| (a - b).abs() <= 6.0 / 255.0))
+    };
+    let Some(first) = fills.iter().flatten().next() else { return };
+    if fills.iter().flatten().all(|fill| same_ink(fill, &original.style.fill)) {
+        return;
+    }
+    let mut fills = fills.iter();
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut fill = first;
+    for ch in original.text.chars() {
+        if ch != ' ' {
+            let Some(next) = fills.next() else { return };
+            fill = next.as_ref().unwrap_or(&original.style.fill);
+        }
+        if let Some(last) = runs.last_mut().filter(|last| same_ink(&last.style.fill, fill)) {
+            last.text.push(ch);
+        } else {
+            let mut style = original.style.clone();
+            style.fill = fill.clone();
+            runs.push(TextRun::new(ch.to_string(), style));
+        }
+    }
+    if fills.next().is_none() && !runs.is_empty() {
+        text.runs = runs;
+    }
+}
+
 /// The alignments lines can share, in the order one is chosen: their starts, their ends, their
 /// centers.
 const ALIGNS: [vectorcraft_doc::Justify; 3] = [vectorcraft_doc::Justify::Left, vectorcraft_doc::Justify::Right, vectorcraft_doc::Justify::Center];
@@ -2212,8 +2245,9 @@ fn is_spent(index: &RetypeIndex) -> bool {
 }
 
 /// Takes a nonempty retry when the old result is empty or every index still has comparisons.
-/// With a spent index, adds missing candidates to corresponding parts when the part counts
-/// match, in the order of [`sort_near`]. Returns whether it replaces the result or adds a candidate.
+/// With a spent index and a nonempty result, adds missing candidates only when both results split
+/// the outline at the same contour boundaries, then orders them with [`sort_near`].
+/// Returns whether it replaces the result or adds a candidate.
 fn apply_retry(parts: &mut Vec<Vec<GlyphMatch>>, matched: Vec<Vec<GlyphMatch>>, spent: bool) -> bool {
     if matched.is_empty() {
         return false;
@@ -2222,7 +2256,10 @@ fn apply_retry(parts: &mut Vec<Vec<GlyphMatch>>, matched: Vec<Vec<GlyphMatch>>, 
         *parts = matched;
         return true;
     }
-    if parts.len() != matched.len() {
+    // Parts are contiguous runs in order, so matching contour counts give the same boundaries.
+    if parts.len() != matched.len()
+        || !parts.iter().zip(&matched).all(|(old, new)| old.first().zip(new.first()).is_some_and(|(a, b)| a.contours == b.contours))
+    {
         return false;
     }
     let mut changed = false;
@@ -2371,6 +2408,51 @@ fn match_pieces(
     let mut own = image_indexes.unwrap_or_default().iter().filter(|ix| !indexes.iter().any(|k| std::ptr::eq(*k, **ix)));
     ran_out.limited |= own.any(|ix| is_spent(ix));
     (found, ran_out)
+}
+
+/// The numbers of outlines and the parts found for each.
+type MatchedAgain = Vec<(usize, Vec<Vec<GlyphMatch>>)>;
+
+/// Compares the outlines `cut`, numbers in `pieces`, that `found` holds no part for again, with the
+/// comparisons `index` has left, adds their parts to `found` and returns them too. The search of
+/// other fonts then looks only for the outlines that no glyph of `index` matches. The comparisons go
+/// back to `index`, for the letters in the images' other ink and [`retry_cut`]. A cancel stops it
+/// between the outlines.
+fn match_cut_again(
+    pieces: &[Piece],
+    groups: &[Vec<BezPath>],
+    found: &mut [Vec<Vec<GlyphMatch>>],
+    cut: &[usize],
+    index: &RetypeIndex,
+    tolerance: f64,
+) -> Result<MatchedAgain> {
+    let before = index.near_work_left();
+    let mut matched = vec![];
+    for &i in cut {
+        vectorcraft_doc::cancel::check()?;
+        if index.near_work_is_spent() {
+            break;
+        }
+        let (Some(pc), Some(groups), Some(parts)) = (pieces.get(i), groups.get(i), found.get_mut(i)) else { continue };
+        if parts.is_empty() {
+            *parts = outline_parts(pc, groups, &[index], tolerance);
+            if !parts.is_empty() {
+                matched.push((i, parts.clone()));
+            }
+        }
+    }
+    index.give_back_near_work(before.saturating_sub(index.near_work_left()));
+    Ok(matched)
+}
+
+/// Keeps the candidates from [`match_cut_again`] when a later pass finds nothing or splits the outline into parts at the
+/// same contours.
+fn keep_matched_again(found: &mut [Vec<Vec<GlyphMatch>>], matched: MatchedAgain) {
+    for (i, earlier) in matched {
+        if let Some(parts) = found.get_mut(i) {
+            apply_retry(parts, earlier, true);
+        }
+    }
 }
 
 /// The outlines [`retry_cut`] compares again, each a number in `pieces` and its contour groups. `cut`
@@ -2679,6 +2761,8 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
                             None => image::letters(d, n, img, threshold, (room, others.len()), &mut next_letter, &mut truncated)?,
                         };
                         pieces.extend(first);
+                        let (other, removed) = inks::with_room(other, pieces.len(), &mut others, &mut places, area);
+                        truncated |= removed;
                         // One past the limit tells that it left some out.
                         let before = others.len();
                         others.extend(other.into_iter().take((MAX_PIECES + 1).saturating_sub(before)));
@@ -2700,6 +2784,9 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
             "Retype: images that are locked, hidden, distorted, clipped, or have an opacity mask or effects are not read".into()
         }));
     }
+    // Outlines collected after the images take slots too.
+    let (_, removed) = inks::with_room(vec![], pieces.len(), &mut others, &mut places, area);
+    truncated |= removed;
     truncated |= inks::add(&mut pieces, others, &places, next_letter);
     Ok((pieces, truncated, not_read))
 }
@@ -2876,6 +2963,8 @@ fn match_shapes(
     vectorcraft_doc::cancel::check()?;
     // Shapes no face matched are compared with the other loaded faces, then with the installed
     // fonts not loaded yet; or with what a search made off the UI thread found for them.
+    // Outlines that only ran out of comparisons are compared again first, and keep what they match.
+    let matched_again = match_cut_again(&pieces, &groups, &mut found, &cut, &index, tolerance)?;
     let left = left_shapes(&pieces, &groups, &found);
     // Handed-in faces supply their matches below. The loaded scan covers letters at the same tolerance.
     compared.extend(handed.iter().flat_map(|found| found.faces.iter().map(|f| f.id()).chain(found.scanned.iter().copied())));
@@ -2939,6 +3028,7 @@ fn match_shapes(
         let every: Vec<&RetypeIndex> = all.iter().collect();
         let (matched, ran_out) = match_pieces(&pieces, &groups, &every, tolerance, image_tolerance, Some(&raster), !others.is_empty());
         found = matched;
+        keep_matched_again(&mut found, matched_again);
         spent |= ran_out.limited;
         cut = ran_out.cut;
         vectorcraft_doc::cancel::check()?;
@@ -3172,7 +3262,11 @@ impl Matched {
         // Joining lines takes at most four tries' work per glyph (see [`Block::made`]), with room
         // for small blocks.
         let mut budget = lines.iter().map(|l| l.pieces.len()).fold(0usize, usize::saturating_add).saturating_mul(24).saturating_add(256);
-        let lines = blocks(lines, follows, system_layout, &mut budget);
+        let mut lines = blocks(lines, follows, system_layout, &mut budget);
+        for line in lines.iter_mut().filter(|line| line.image.is_some()) {
+            let fills: Vec<_> = line.pieces.iter().map(|id| at.get(id).and_then(|&i| pieces.get(i)?.sampled.as_ref()?.fill())).collect();
+            apply_image_ink(&mut line.t, &fills);
+        }
         Retyped { lines, unmatched, letters_unmatched: letters_unmatched.len(), not_read, truncated, installed }
     }
 }

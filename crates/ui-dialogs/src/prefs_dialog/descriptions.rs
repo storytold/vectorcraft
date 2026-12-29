@@ -47,7 +47,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showHomeScreen", "Shows the Home screen when no document is open; off, the window stays empty until you click Home."),
     (
         "usePreviewBounds",
-        "Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.",
+        "Includes strokes and visible effects such as shadows, glows and blurs when measuring objects for size, position and alignment. Text measured by glyph bounds excludes raster effects.",
     ),
     ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
     (
@@ -291,6 +291,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.",
     ),
     (
+        "arrowKeysMoveHandles",
+        "The arrow keys move direction handles picked with the Direct Selection or Shared Points tool by the Keyboard Increment. Shift moves ten times as far and Cmd/Ctrl moves a tenth as far. With this preference off, with no handle picked, or with Alt/Option held, the arrow keys work on the selection.",
+    ),
+    (
         "altDragKeepsCopy",
         "Once an Alt/Option-drag on the canvas shows a copy, letting go of Alt/Option before the mouse button keeps the copy; Escape still cancels the drag. When off, the drag copies only if Alt/Option is down when you release the mouse button. On or off, an Alt/Option-drag that starts on one of several selected width points stays a copy.",
     ),
@@ -369,6 +373,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("gridsInBack", "Draws the grid behind the artwork; off, the grid is drawn over it."),
     ("showPixelGrid", "In Pixel Preview at 600% zoom or more, the active view shows a line at the edge of every document pixel over the artwork."),
     ("patternTileEdgeColor", "The color of the tile edge and the dashed swatch bounds shown while you edit a pattern."),
+    ("transparencyGridByDefault", "Show the transparency grid in documents without their own View menu setting."),
     ("transparencyGridOverride", "Use these colors and size in every document that shows the transparency grid."),
     ("transparencyGridSize", "The size of each transparency grid square on screen."),
     ("transparencyGridColor1", "The first transparency grid color. Set both colors the same for a solid background."),
@@ -393,8 +398,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "rotationAngleTicks",
-        "While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.",
+        "While you rotate art or guides by dragging, shows angle ticks around the pivot and snaps the turn to a tick the pointer comes near.",
     ),
+    ("rotationTickStep", "This angle spaces ticks in both directions from the drag start. The gap opposite the start can be uneven."),
+    ("rotationShiftStep", "Shift uses this step from the drag start. The Parametric Shape rotation handle counts from upright."),
     (
         "rotationLevelGuides",
         "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",
@@ -483,7 +490,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
     (
         "panelDividers",
-        "The lines between the sections of panels. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
+        "The lines between the sections of panels and between the groups of the toolbars, the Control bar, the Document Bar and the status bar. In these bars Accent Glow is a plain line. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
     ),
     (
         "autoCollapseIconPanels",
@@ -496,6 +503,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "hideStatusBarSnapping",
         "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus; the View menu and the shortcuts still change snapping.",
+    ),
+    (
+        "showStatusBarTimings",
+        "The status bar shows how long the last canvas render and the last interface frame took, and the frame rate, when it has room for them. You can also turn this on or off in the menu you get by right-clicking an empty part of the status bar.",
     ),
     (
         "hidePropertiesSnapOptions",

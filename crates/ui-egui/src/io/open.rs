@@ -233,7 +233,18 @@ pub(crate) fn open_document_then(
 
 /// [`open_document`] of `file`, opened at `path` and left on disk for a reader that takes parts of it.
 pub(crate) fn open_document_on_disk(app: &mut VectorcraftApp, path: &str, file: &OpenFile, p: &Value) -> Result<Value, String> {
-    open_document_read(app, Some(path.to_string()), p, None, |from, p, update_links, low_res_proxy_eps| {
+    open_document_on_disk_then(app, path, file, p, None)
+}
+
+/// [`open_document_on_disk`] with a completion that runs only after the document opens successfully.
+pub(crate) fn open_document_on_disk_then(
+    app: &mut VectorcraftApp,
+    path: &str,
+    file: &OpenFile,
+    p: &Value,
+    then: Option<crate::opening::Then>,
+) -> Result<Value, String> {
+    open_document_read(app, Some(path.to_string()), p, then, |from, p, update_links, low_res_proxy_eps| {
         fileio::read_open_file_for_open(path, file, from, p, update_links, low_res_proxy_eps, true)
     })
 }
@@ -741,7 +752,8 @@ pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     ask_open_many(app, request, Owner::Free, open_each_reporting)
 }
 
-/// Type › Add Font Files: choose font bytes using the browser's normal file picker.
+/// Type › Add Font Files: choose font bytes using the browser's normal file picker. The browser
+/// keeps them for the next visit ([`crate::kept_fonts`]).
 pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, String> {
     if !crate::io::is_web(app) {
         return Err("Session font files are available in the web app.".into());
@@ -749,7 +761,7 @@ pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, Strin
     if app.file_dialog_open() {
         return Err(file_asks::busy().into());
     }
-    let limit = crate::session_fonts::picker_read_limit();
+    let limit = crate::session_fonts::picker_read_limit(app.services.kept_fonts.is_some());
     if limit == 0 {
         return Err("The session font byte limit has been reached.".into());
     }
@@ -761,26 +773,7 @@ pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, Strin
             Picked::Failed(error) => return Err(error),
             _ => return Err("The browser picker must supply font bytes.".into()),
         };
-        let mut added = 0usize;
-        let mut skipped = Vec::new();
-        for (name, bytes) in files {
-            match crate::session_fonts::add(&name, bytes) {
-                Ok(count) => added += count,
-                Err(error) => skipped.push((name, error)),
-            }
-        }
-        let status = match skipped.first() {
-            None => crate::i18n::msg_n(added as u64, "{n} font face added for this session", "{n} font faces added for this session", &[]),
-            Some((name, reason)) => crate::i18n::msg_n(
-                added as u64,
-                "{n} font face added for this session. Files skipped: {count}. {name}: {e}",
-                "{n} font faces added for this session. Files skipped: {count}. {name}: {e}",
-                &[("count", &skipped.len().to_string()), ("name", name), ("e", reason)],
-            ),
-        };
-        app.status(status);
-        let skipped: Vec<_> = skipped.into_iter().map(|(name, reason)| format!("{name}: {reason}")).collect();
-        Ok(json!({"added": added, "skipped": skipped}))
+        Ok(crate::kept_fonts::add_picked(app, files))
     }))
 }
 

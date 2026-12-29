@@ -62,6 +62,41 @@ fn shared_points_are_searched_for_on_the_press_and_as_the_drag_begins() {
     let before = shared::SEARCHES.get();
     DirectSelectionTool::shared_points().pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
     assert_eq!(shared::SEARCHES.get(), before + 1, "a press that picks an anchor");
+    let before = shared::SEARCHES.get();
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    DirectSelectionTool::shared_points().pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(cmd));
+    assert_eq!(shared::SEARCHES.get(), before + 1, "a press that deletes anchors");
+}
+
+/// The search for a handle's twins compares only what is near it: with many shapes, one walk of the document finds
+/// them, and a drag that goes on searches no more.
+#[test]
+fn a_handle_drag_searches_for_its_twins_once() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let mut sel = Selection::default();
+    let mut ids = vec![];
+    for i in 0..40 {
+        let id = d.alloc_id();
+        let x = if i < 2 { 100.0 } else { 100.0 + 10.0 * f64::from(i) };
+        let mut sp = craft_geom::SubPath::polyline(&[Point::new(x, 100.0), Point::new(x, 300.0)], false);
+        sp.anchors[0].h_out = Point::new(x + 50.0, 150.0);
+        d.insert(Some(layer), 0, Node::path(id, PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
+        ids.push(id);
+    }
+    sel.add(ids[1]);
+    sel.anchors.insert(ids[1], [(0, 0)].into());
+    let p = paint();
+    let c = cx(&d, &sel, &p);
+    let mut t = DirectSelectionTool::shared_points();
+    let before = shared::SEARCHES.get();
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
+    let first = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 160.0));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 180.0, 170.0));
+    assert_eq!(shared::SEARCHES.get(), before + 1);
+    let [Action::Preview(command, params)] = first.as_slice() else { panic!("{first:?}") };
+    assert_eq!(command, "path.setHandle");
+    assert_eq!(params["with"], json!([{"id": ids[0].0, "subpath": 0, "anchor": 0, "which": "out"}]));
 }
 
 /// With Show Handles When Multiple Anchors Are Selected off, anchors picked together at one place
@@ -121,9 +156,22 @@ fn the_shared_points_pointers_follow_what_is_under_them() {
     let c = cx(&d, &whole, &p);
     let alt = Mods { alt: true, ..Mods::default() };
     let mut t = DirectSelectionTool::shared_points();
-    t.pointer(&c, &PointerEvent::new(PointerKind::Down, edge.x, edge.y).with_mods(alt));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, edge.x, edge.y));
     t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y).with_mods(alt));
     assert_eq!(t.cursor(&c, to, alt), Cursor::SharedPointsCopy);
+
+    // Alt adds anchors and Cmd deletes them, whatever is under the pointer; the other modifiers go with neither.
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let t = DirectSelectionTool::shared_points();
+    let before = shared::SEARCHES.get();
+    for at in [corner, edge, Point::new(-500.0, -500.0)] {
+        assert_eq!(t.cursor(&c, at, alt), Cursor::SharedPointsAdd);
+        assert_eq!(t.cursor(&c, at, cmd), Cursor::SharedPointsDelete);
+        assert!(t.keeps_cmd_press(&c, at, cmd) && !DirectSelectionTool::new(false).keeps_cmd_press(&c, at, cmd));
+    }
+    assert_eq!(shared::SEARCHES.get(), before, "the pointers search for no shared points");
+    let away = Point::new(-500.0, -500.0);
+    assert_eq!(t.cursor(&c, away, Mods { shift: true, ..alt }), Cursor::GroupSelection);
 
     let (d, blend) = blend_doc_with_three_spine_points();
     whole.set([blend]);
@@ -1677,6 +1725,26 @@ fn marquee_picks_selected_blend_spine_points_which_drag_together() {
     // A marquee around none of the points drops them.
     spine_marquee(&mut t, &cx, (300.0, 330.0), (240.0, 290.0), Mods::default());
     assert_eq!((t.spine, filled(&t)), (None, 0));
+}
+
+#[test]
+fn an_empty_shared_point_edit_keeps_picked_spine_points() {
+    let (d, g) = blend_doc_with_three_spine_points();
+    let mut s = Selection::default();
+    s.set([g]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::shared_points();
+    spine_marquee(&mut t, &cx, (230.0, 330.0), (150.0, 290.0), Mods::default());
+    let before = (t.spine, t.spine_more.clone());
+    assert_eq!(before.1.len(), 1);
+    for mods in [Mods { alt: true, ..Mods::default() }, Mods { cmd: true, ..Mods::default() }] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            assert!(t.pointer(&cx, &PointerEvent::new(kind, 300.0, 330.0).with_mods(mods)).is_empty());
+        }
+        assert_eq!((t.spine, &t.spine_more), (before.0, &before.1));
+        assert!(t.spine_numbers.as_ref().is_some_and(|numbers| numbers.hold(&SpineNumbers::of(&d, g).unwrap())));
+    }
 }
 
 /// With Shift, a Direct Selection marquee toggles the spine points inside it: a picked one leaves,
@@ -4187,6 +4255,42 @@ fn turned_bar() -> (vectorcraft_doc::Document, NodeId, Affine) {
     (d, id, m)
 }
 
+#[test]
+fn releasing_alt_moves_the_turned_original_with_its_neighbor() {
+    let (mut doc, bar, transform) = turned_bar();
+    let neighbor = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    let at = transform * Point::new(70.0, 90.0);
+    let path = polyline(&[(at.x, at.y), (150.0, 50.0)], false);
+    doc.insert(Some(layer), 0, Node::path(neighbor, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut selection = Selection::default();
+    selection.set([bar]);
+    let paint = paint();
+    let c = ToolContext { smart_guides: false, snap_to_point: false, allow_snapping: false, ..cx(&doc, &selection, &paint) };
+    let mut tool = DirectSelectionTool::shared_points();
+    let start = Point::new(100.0, 100.0);
+    let drag = PointerEvent::new(PointerKind::Drag, 120.0, 100.0).with_mods(Mods { alt: true, ..Mods::default() });
+    let out = tool.drag_move_object(&c, &drag, drag.pos, (start, None, start, false, false));
+    let Some(Action::Preview(command, params)) = out.last() else { panic!("{out:?}") };
+    assert_eq!((command.as_str(), &params["copy"], &params["drawn"]), ("object.transform", &json!(true), &json!(true)));
+
+    let mut previewed = doc.clone();
+    let copy = previewed.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(110.0, 70.0, 130.0, 130.0));
+    previewed.insert(Some(layer), 0, Node::path(copy, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut copies = Selection::default();
+    copies.set([copy]);
+    let c = ToolContext { doc: &previewed, selection: &copies, interaction_doc: Some(&doc), interaction_base: Some((&selection, 0)), ..c };
+    let out = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 110.0));
+    assert_eq!(
+        out,
+        [Action::Preview(
+            "path.moveAnchors".into(),
+            json!({"dx": 30.0, "dy": 10.0, "drawn": true, "with": [{"id": neighbor, "anchors": [[0, 0]], "select": false}]}),
+        )]
+    );
+}
+
 /// With a blend and anchors of its turned key selected, Snap to Grid goes by the box round both where
 /// they are drawn, (-210, -110)–(110, 130), and not by the anchors' stored place, 20 pt to the right.
 #[test]
@@ -5180,6 +5284,33 @@ fn a_handle_dragged_with_cmd_mirrors_and_snaps() {
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 120.0, 240.0).with_mods(Mods { cmd: true, ..Mods::default() }));
     let Some(Action::Preview(command, v)) = a.last() else { panic!("{a:?}") };
     assert_eq!((command.as_str(), &v["x"], &v["symmetric"]), ("path.setHandle", &json!(121.0), &json!(true)), "{v}");
+}
+
+/// A dragged direction handle and a dragged anchor land on a ruler guide, locked or not, with Smart
+/// Guides on or off, and follow the pointer once the guides are hidden.
+#[test]
+fn a_dragged_handle_and_anchor_land_on_a_locked_ruler_guide() {
+    let (mut arch_d, arch) = arch_doc();
+    arch_d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 121.0));
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let (mut squares, _, b) = two_squares();
+    // Clear of the artboard's center line, which Smart Guides line the anchor up with too.
+    squares.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 260.0));
+    let (p, corner, none) = (paint(), anchors_of(b, &[(0, 0)]), Mods::default());
+    for smart_guides in [true, false] {
+        // Whether the guides can be picked and whether they show, where the handle dragged to x = 120
+        // goes, and how far the anchor dragged from x = 300 to 261 moves.
+        for (guides, guides_visible, handle_x, anchor_dx) in [(true, true, 121.0, -40.0), (false, true, 121.0, -40.0), (false, false, 120.0, -39.0)] {
+            let state = format!("smart guides {smart_guides}, unlocked {guides}, shown {guides_visible}");
+            let c = ToolContext { smart_guides, guides, guides_visible, ..cx(&arch_d, &whole, &p) };
+            let (v, _) = drag(&mut DirectSelectionTool::new(false), &c, (100.0, 250.0), (120.0, 240.0), none);
+            assert_eq!(v["x"], json!(handle_x), "{state}: {v}");
+            let c = ToolContext { smart_guides, guides, guides_visible, ..cx(&squares, &corner, &p) };
+            let (v, _) = drag(&mut DirectSelectionTool::new(false), &c, (300.0, 300.0), (261.0, 240.0), none);
+            assert_eq!(v["dx"], json!(anchor_dx), "{state}: {v}");
+        }
+    }
 }
 
 /// With Cmd/Ctrl-Drag Scales Both Handles in Proportion on, the same drag passes the pointer on as

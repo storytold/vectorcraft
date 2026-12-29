@@ -6,8 +6,8 @@
 use crate::cmd::bad;
 use crate::font_design::Letters;
 use crate::font_export::{
-    Features, GLYPH_ADVANCE_RANGE, GlyphIdentity, KEY, OutlineSource, artboard_to_font, audit_outlines, default_baseline, default_margin,
-    glyph_artboards, named_glyph_artboards, outline_path, outline_sources, resolved_fill, rounded_advance,
+    Features, GLYPH_ADVANCE_RANGE, GlyphIdentity, KEY, OutlineSource, artboard_to_font, audit_outlines, check_saved_option_shape, default_baseline,
+    default_margin, glyph_artboards, named_glyph_artboards, outline_path, outline_sources, resolved_fill, rounded_advance,
 };
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
@@ -88,7 +88,7 @@ pub struct OutlineAudit {
 }
 
 /// Readiness and OpenType roles used to narrow the mapped glyph list in Create Font.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GlyphFilter {
     #[default]
     All,
@@ -1034,6 +1034,7 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
     };
     let doc = &session.doc()?.doc;
     let saved = doc.unknown.get(KEY);
+    check_saved_option_shape(saved, CMD)?;
     let option = |key| p.get(key).or_else(|| saved.and_then(|saved| saved.get(key)));
     let sequence = option("sequence").map(|value| value.as_str().ok_or_else(|| bad(CMD, "The character sequence must be text."))).transpose()?;
     let bounded = |key, limit: u64, error| {
@@ -1045,15 +1046,7 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
     let margin = bounded("margin", 500, "Use an integer margin from 0 to 500.")?.unwrap_or_else(default_margin);
     let auto_space =
         option("autoSpace").map(|value| value.as_bool().ok_or_else(|| bad(CMD, "autoSpace must be a boolean."))).transpose()?.unwrap_or_default();
-    let saved_features = saved.and_then(|saved| saved.get("features"));
-    let source = match explicit {
-        Some(features) => Some(features),
-        None => match saved_features {
-            None => None,
-            Some(Value::Object(features)) => Some(features),
-            Some(_) => return Err(bad(CMD, "Use an object for the saved font features.")),
-        },
-    };
+    let source = explicit.or_else(|| saved.and_then(|saved| saved.get("features")).and_then(Value::as_object));
     let mut features = Features::default();
     if let Some(source) = source {
         for (key, error) in TEXT_FEATURES {

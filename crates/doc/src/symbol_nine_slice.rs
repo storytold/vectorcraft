@@ -28,7 +28,7 @@
 //! the exporters ([`Document::place_symbol_art`]).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
@@ -39,6 +39,35 @@ use crate::{Appearance, Document, MAX_SYMBOL_NODES, Node, NodeId, NodeKind, Symb
 
 mod instances;
 pub use instances::InstancePieces;
+
+/// The boxes that 9-slice guides cut in a copy of a document, by symbol name
+/// ([`Document::keep_slice_boxes_of`]).
+#[derive(Clone, Default)]
+pub(crate) struct KeptSliceBoxes(Arc<HashMap<String, Rect>>);
+
+impl KeptSliceBoxes {
+    pub(crate) fn get(&self, name: &str) -> Option<Rect> {
+        self.0.get(name).copied()
+    }
+
+    /// Whether these are the same boxes as `other`.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+/// How output places symbol art, not document content: two documents are equal whatever boxes they keep.
+impl PartialEq for KeptSliceBoxes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for KeptSliceBoxes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeptSliceBoxes")
+    }
+}
 
 /// Document unknown key: `{ symbolName: [left, top, right, bottom] }`.
 pub const SYMBOL_NINE_SLICE: &str = "symbolNineSlice";
@@ -531,8 +560,9 @@ impl NineSliceMap {
     ///   cells cover its frame, so it is drawn in them as above. The same goes for what a group used
     ///   as a clipping path holds.
     /// - An object otherwise drawn in each cell that draws symbol art ([`draws_symbol_art_with`]: a
-    ///   symbol instance, type with an inline graphic, a placed document, a brushed stroke, or a
-    ///   pattern whose tile draws any of these, in it or in its opacity masks) is placed by the map
+    ///   symbol instance, type with an inline graphic, a placed document, a brushed stroke, a 3D
+    ///   effect that draws a symbol on a face the viewer sees, or a pattern whose tile draws any of
+    ///   these, in it or in its opacity masks) is placed by the map
     ///   of the cell its center is in, and is not copied into each cell. So is art nested more than
     ///   64 levels deep that draws symbol art; other such art is clipped to the cells as above. A
     ///   path with solid or no paint is cut at the guides whatever its strokes' brushes, and stays
@@ -885,22 +915,82 @@ pub(crate) fn plain_paint(n: &Node) -> bool {
     n.appearance.items.iter().all(|i| matches!(i.paint(), Paint::None | Paint::Solid { .. }))
 }
 
+/// Whether the type path of `n` draws symbol art when the type draws: `n` is type whose path has a
+/// visible brushed stroke, or a visible fill or stroke with a pattern that `tile` says draws symbol
+/// art. Type in perspective draws no paint of its path.
+pub(crate) fn type_path_draws_symbols(n: &Node, mut tile: impl FnMut(&str) -> bool) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    if n.extras().perspective.is_some() {
+        return false;
+    }
+    let draws = |i: &crate::AppearanceItem| {
+        if !i.visible() || i.opacity() <= 0.0 {
+            return false;
+        }
+        if let crate::AppearanceItem::Stroke(s) = i {
+            if s.width <= 0.0 || s.paint.is_none() {
+                return false;
+            }
+            if s.brush.is_some() {
+                return true;
+            }
+        }
+        if let Paint::Pattern { pattern, .. } = i.paint() { tile(pattern) } else { false }
+    };
+    t.type_path_appearance().is_some_and(|a| a.items.iter().any(draws))
+}
+
+/// Does a 3D effect of an object, or of its fills, strokes or type path, draw the art of a symbol of the
+/// document on a face the viewer sees? Effects are evaluated above this crate, so the engine registers
+/// one with [`set_draws_mapped_symbols`].
+pub type DrawsMappedSymbols = fn(&Document, &Node) -> bool;
+
+static DRAWS_MAPPED_SYMBOLS: OnceLock<DrawsMappedSymbols> = OnceLock::new();
+
+/// Register how 9-slice guides tell whether an object's 3D effects draw symbol art (the first
+/// registration stays).
+pub fn set_draws_mapped_symbols(f: DrawsMappedSymbols) {
+    // Already set: the same engine, registered by another session.
+    let _ = DRAWS_MAPPED_SYMBOLS.set(f);
+}
+
+/// Whether the 3D effects of `n` draw symbol art ([`DrawsMappedSymbols`]). `false` for an object
+/// without effects, and when nothing is registered.
+pub(crate) fn draws_mapped_symbols(doc: &Document, n: &Node) -> bool {
+    has_visible_effects(n) && DRAWS_MAPPED_SYMBOLS.get().is_some_and(|draws| draws(doc, n))
+}
+
+/// Whether an object, its paint layers, or its type path has any visible effect.
+pub(crate) fn has_visible_effects(n: &Node) -> bool {
+    let has_effects = |a: &Appearance| a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.visible);
+    let on_path = || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(has_effects));
+    has_effects(&n.appearance) || on_path()
+}
+
+/// Whether opacity mask `mask` draws its art. An enabled mask draws its root whatever the stored
+/// visibility of the root.
+pub(crate) fn mask_draws(mask: &crate::OpacityMask) -> bool {
+    !(mask.disabled || mask.art.is_template() || mask.art.opacity <= 0.0)
+}
+
 /// Whether drawing `n` draws the art of a symbol: `n`, a member of it (the members and sources of
 /// live objects included) or the art of an opacity mask in it is a symbol instance, type with an
 /// inline graphic, a placed document (whose art may hold instances), an object with a visible
 /// brushed stroke (whose brush art may hold instances), or is painted (by a visible fill or stroke,
-/// or by its characters) with a pattern that `tile` says draws symbol art
-/// ([`SymbolBoxes::draws_symbol_art`]).
-pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool) -> bool {
-    let mut stack = vec![n];
-    while let Some(n) = stack.pop() {
+/// characters or a type path) with a pattern that `tile` says draws symbol art
+/// ([`SymbolBoxes::draws_symbol_art`]), or has a 3D effect that `mapped` says draws a symbol
+/// ([`draws_mapped_symbols`]).
+pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool, mapped: impl Fn(&Node) -> bool) -> bool {
+    // Only type-path paint and 3D effects use the inherited visibility in this scan.
+    let mut stack = vec![(n, !n.draws_nothing())];
+    while let Some((n, draws_here)) = stack.pop() {
         let draws = match &n.kind {
             NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
             NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
             _ => false,
         };
         let brushed = n.appearance.items.iter().any(|i| matches!(i, crate::AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()));
-        if draws || brushed {
+        if draws || brushed || (draws_here && (type_path_draws_symbols(n, &mut tile) || mapped(n))) {
             return true;
         }
         let runs = match &n.kind {
@@ -915,8 +1005,10 @@ pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool
                 return true;
             }
         }
-        stack.extend(n.children().into_iter().flatten().map(|c| &**c));
-        stack.extend(n.extras().mask.as_ref().map(|m| &*m.art));
+        stack.extend(n.children().into_iter().flatten().map(|c| (&**c, draws_here && !c.draws_nothing())));
+        if let Some(mask) = &n.extras().mask {
+            stack.push((&mask.art, draws_here && mask_draws(mask)));
+        }
     }
     false
 }
@@ -976,9 +1068,27 @@ impl Document {
         found
     }
 
+    /// Cut the art of `source`'s symbols by the boxes that it has in `source`, also after this document,
+    /// a copy of it for output, gets other art for those symbols (art with its live effects applied,
+    /// which the canvas applies after cutting the art). The symbols of the files that `source` places
+    /// count too, by the names they have in [`Document::with_placed_art`]. Nothing is kept when no symbol
+    /// that this document holds has 9-slice guides. Not saved.
+    pub fn keep_slice_boxes_of(&mut self, source: &Document) {
+        let mut kept = HashMap::new();
+        if self.symbols.iter().any(|s| self.symbol_nine_slice(&s.name).is_some()) {
+            let source = source.with_placed_art();
+            // The guides place an instance in the art they cut by the box of its own symbol's art, so
+            // the boxes of all the symbols are kept.
+            let boxes = source.symbol_boxes().quick();
+            kept.extend(source.symbols.iter().filter_map(|s| Some((s.name.clone(), boxes.art_bounds(&s.name)?))));
+        }
+        self.kept_slice_boxes = KeptSliceBoxes(Arc::new(kept));
+    }
+
     /// The 9-slice map for an instance of symbol `name` placed by `xf` (see [`NineSliceMap::new`]):
     /// `None` when the symbol has no guides or the instance is at its natural size. The guides cut
-    /// the art's box with the instances in it measured by their own art.
+    /// the art's box with the instances in it measured by their own art, or the box that this document
+    /// keeps ([`Self::keep_slice_boxes_of`]).
     pub fn symbol_slice_map(&self, name: &str, xf: Affine) -> Option<NineSliceMap> {
         self.symbol_boxes().quick().slice_map(name, xf)
     }
@@ -1135,6 +1245,66 @@ mod tests {
         for (g, w) in got.iter().zip(want) {
             assert!(near(*g, *w), "{g:?} vs {w:?} in {got:?}");
         }
+    }
+
+    /// A copy of a document whose symbol art reaches farther places it by the box that the guides cut
+    /// in the document, and measures its instances as it places them.
+    #[test]
+    fn a_copy_that_keeps_slice_boxes_cuts_other_art_where_the_document_does() {
+        let d = markers(Some(SymbolNineSlice::default()));
+        let mut out = d.clone();
+        let grown = square(&mut out, Rect::new(-10.0, -10.0, 110.0, 110.0), 0.0);
+        Arc::make_mut(&mut out.symbols[0].art).children_mut().unwrap()[0] = Arc::new(grown);
+        let xf = Affine::scale_non_uniform(2.0, 1.5);
+        let marks = |d: &Document| boxes(d, xf)[1..].to_vec();
+        assert!(!near(marks(&out)[0], marks(&d)[0]), "the box of the copy's own art is another one");
+        out.keep_slice_boxes_of(&d);
+        assert_boxes(&marks(&out), &marks(&d));
+        let one = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "S".into(), xf });
+        let measured = one.geometric_bounds_with(&out.symbol_boxes()).unwrap();
+        // The parts past the box keep their size, as the corners do.
+        assert!(near(measured, Rect::new(-10.0, -10.0, 210.0, 160.0)), "{measured:?}");
+        assert!(near(measured, boxes(&out, xf)[0]), "{measured:?}");
+    }
+
+    /// The same for a symbol of a placed file, which the document itself does not hold.
+    #[test]
+    fn a_copy_that_keeps_slice_boxes_keeps_those_of_placed_files() {
+        let file = markers(Some(SymbolNineSlice::default()));
+        let frame = file.artboards[0].rect;
+        let shown = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let p = PlacedDocument {
+            link: crate::LinkInfo::new("markers.vectorcraft"),
+            key: "nine-slice-kept-boxes".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = crate::ImageBlob::new("application/json", b"nine slice kept boxes".to_vec());
+        crate::placed_document::prime(&p, blob.bytes.clone(), (file, shown, frame));
+        let mut d = Document::new(400.0, 400.0);
+        d.images.insert(p.key.clone(), blob);
+        let node = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        d.insert(Some(d.layers[0].id), 0, node).unwrap();
+
+        let name = "placed:nine-slice-kept-boxes/S";
+        let xf = Affine::scale_non_uniform(2.0, 1.5);
+        let marks = |d: &Document| -> Vec<Rect> {
+            let symbol = d.symbols.iter().find(|s| s.name == name).unwrap();
+            let art = d.place_symbol_art(name, &symbol.art, xf).unwrap();
+            art.children().unwrap()[1..].iter().filter_map(|c| c.geometric_bounds()).collect()
+        };
+        let mounted = d.with_placed_art().into_owned();
+        let mut out = mounted.clone();
+        let grown = square(&mut out, Rect::new(-10.0, -10.0, 110.0, 110.0), 0.0);
+        let symbol = out.symbols.iter_mut().find(|s| s.name == name).unwrap();
+        Arc::make_mut(&mut symbol.art).children_mut().unwrap()[0] = Arc::new(grown);
+        assert!(!near(marks(&out)[0], marks(&mounted)[0]), "the box of the copy's own art is another one");
+        out.keep_slice_boxes_of(&d);
+        assert_boxes(&marks(&out), &marks(&mounted));
     }
 
     #[test]
@@ -1856,9 +2026,82 @@ mod tests {
             let bar = Node::path(d.alloc_id(), shapes::rectangle(across), Appearance::basic(fill, Paint::None, 0.0));
             if holds { one_piece(&d, &bar) } else { in_cells(&d, &bar) }
         }
+        // Paint on the type path belongs to the visible frame, separately from the letters.
+        let NodeKind::Text(mut framed) = plain.kind.clone() else { panic!() };
+        for (name, holds) in [("Plain", false), ("Outer", true)] {
+            let fill = Paint::Pattern { pattern: name.into(), xf: Default::default() };
+            framed.type_path_paint = Some(Box::new(Appearance::basic(fill, Paint::None, 0.0)));
+            let node = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+            if holds { one_piece(&d, &node) } else { in_cells(&d, &node) }
+        }
+        let outer = Paint::Pattern { pattern: "Outer".into(), xf: Default::default() };
+        framed.type_path_paint = Some(Box::new(Appearance::basic(outer.clone(), Paint::None, 0.0)));
+        let framed_text = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        let mut hidden_text = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        hidden_text.visible = false;
+        let mut masked = plain.clone();
+        for disabled in [false, true] {
+            let mut mask = OpacityMask::new(hidden_text.clone(), true);
+            mask.disabled = disabled;
+            masked.extras_mut().mask = Some(Box::new(mask));
+            assert_eq!(d.symbol_boxes().draws_symbol_art(&masked), !disabled, "hidden mask root, disabled: {disabled}");
+        }
+        let mut mask_group = Node::group(d.alloc_id(), vec![Arc::new(hidden_text.clone())]);
+        mask_group.visible = false;
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask_group, true)));
+        assert!(!d.symbol_boxes().draws_symbol_art(&masked), "hidden mask descendant");
+
+        // The selection box follows placement of the visible symbol root.
+        let name = "Hidden root";
+        let art = Arc::new(hidden_text.clone());
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::clone(&art) });
+        d.set_symbol_nine_slice(name, Some(SymbolNineSlice::default()));
+        let xf = Affine::scale_non_uniform(2.0, 1.5);
+        let shown = crate::symbol_overrides::root_shown(&art);
+        let placed = d.place_symbol_art(name, &shown, xf).unwrap();
+        assert!(matches!(placed.kind, NodeKind::Text(_)));
+        let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf });
+        let [a, _, c, _] = inst.drawn_corners(&d.symbol_boxes().quick()).unwrap();
+        let bounds = Rect::from_points(a, c);
+        let drawn = placed.geometric_bounds().unwrap();
+        assert!(near(bounds, drawn), "selection {bounds:?}, placement {drawn:?}");
+
+        // A tile's frame paint affects placement only when the framed text draws.
+        let grouped_text = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        let mut hidden_group = Node::group(d.alloc_id(), vec![Arc::new(grouped_text)]);
+        hidden_group.visible = false;
+        let tile_background = Arc::new(square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        for (name, text_art, holds) in
+            [("Framed text", framed_text, true), ("Hidden framed text", hidden_text, false), ("Framed text in a hidden group", hidden_group, false)]
+        {
+            d.patterns.push(PatternDef::new(name, vec![Arc::clone(&tile_background), Arc::new(text_art)]));
+            let fill = Paint::Pattern { pattern: name.into(), xf: Default::default() };
+            let bar = Node::path(d.alloc_id(), shapes::rectangle(across), Appearance::basic(fill, Paint::None, 0.0));
+            if holds { one_piece(&d, &bar) } else { in_cells(&d, &bar) }
+        }
+        let mut transparent = Appearance::basic(outer.clone(), Paint::None, 0.0);
+        transparent.fill_mut().unwrap().opacity = 0.0;
+        framed.type_path_paint = Some(Box::new(transparent));
+        let node = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        in_cells(&d, &node);
+        let mut brush = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        brush.stroke_mut().unwrap().brush = Some("Brush".into());
+        framed.type_path_paint = Some(Box::new(brush.clone()));
+        let node = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        one_piece(&d, &node);
+        let mut weightless = brush.clone();
+        let stroke = weightless.stroke_mut().unwrap();
+        stroke.paint = outer.clone();
+        stroke.width = 0.0;
+        framed.type_path_paint = Some(Box::new(weightless));
+        let node = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        in_cells(&d, &node);
+        brush.stroke_mut().unwrap().visible = false;
+        framed.type_path_paint = Some(Box::new(brush));
+        let hidden_frame = Node::new(d.alloc_id(), NodeKind::Text(framed));
+        in_cells(&d, &hidden_frame);
         // A hidden stroke painted with that pattern draws nothing: the gradient bar is drawn in
         // each cell.
-        let outer = Paint::Pattern { pattern: "Outer".into(), xf: Default::default() };
         let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
         let mut hidden = Node::path(d.alloc_id(), shapes::rectangle(across), Appearance::basic(gradient, outer, 1.0));
         hidden.appearance.stroke_mut().unwrap().visible = false;

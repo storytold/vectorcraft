@@ -197,7 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Line Segment",
             [],
             None,
-            "{x1, y1, x2, y2, fill?: bool (Fill Line: the current fill, else none), join?: bool (default false), joinStart?: {id, end: \"start\"|\"end\", subpath?: index (default: the last open subpath)}, joinEnd?: {id, end, subpath?}, select?: bool = true (false keeps the prior selection)} → {id, joined?}. With `join`, an end of the line on an end of an editable open path (inside the isolated group in isolation mode) joins the line to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). `joinStart` and `joinEnd` (only with `join`) name the path ends that (x1, y1) and (x2, y2) are on, and then only the ends named join; one that is not an end of an editable open path at that point is an error. With `join`, a line whose ends are the same point is an error, and nothing is drawn",
+            "{x1, y1, x2, y2, fill?: bool (Fill Line: the current fill, else none), join?: bool (default false), joinStart?: {id, end: \"start\"|\"end\", subpath?: index (default: the last open subpath)}, joinEnd?: {id, end, subpath?}, select?: bool = true (false keeps the prior selection)} → {id, joined?}. With `join`, an end of the line on an end of an editable open path (inside the isolated group in isolation mode, and not one that a blend draws turned or elsewhere) joins the line to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). `joinStart` and `joinEnd` (only with `join`) name the path ends that (x1, y1) and (x2, y2) are on, and then only the ends named join; one that is not an end of an editable open path at that point is an error. With `join`, a line whose ends are the same point is an error, and nothing is drawn",
             has_doc,
             line
         ),
@@ -224,7 +224,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Three-Point Arc",
             [],
             None,
-            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
+            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode, and not one that a blend draws turned or elsewhere) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
             has_doc,
             three_point_arc
         ),
@@ -515,7 +515,7 @@ fn inside_target(st: &crate::DocState) -> Option<NodeId> {
 }
 
 fn draw_mode(s: &mut Session, p: &Value) -> Result<Value> {
-    let mode = match str_param(p, "mode") {
+    let mode = match super::recorded_text(p, "mode", "view.drawMode")? {
         Some("behind") => crate::DrawMode::Behind,
         Some("inside") => crate::DrawMode::Inside,
         Some("normal") => crate::DrawMode::Normal,
@@ -1003,10 +1003,15 @@ fn join_ends(s: &Session, p: &Value, a: Point, b: Point, cmd: &str) -> Result<(O
     if named.0.is_none() && named.1.is_none() {
         return open_ends_at(s, a, b);
     }
-    if named.0 == named.1 {
+    let doc = &s.doc()?.doc;
+    // Both ends of a subpath of one anchor are that anchor.
+    let anchor = |(id, si, at_first): OpenEnd| {
+        let count = doc.node(id).and_then(|n| n.path_data()?.subpaths.get(si)).map_or(0, |sp| sp.anchors.len());
+        (id, si, if at_first { 0 } else { count.saturating_sub(1) })
+    };
+    if named.0.map(anchor) == named.1.map(anchor) {
         return Err(bad(cmd, "joinStart and joinEnd must name different path ends"));
     }
-    let doc = &s.doc()?.doc;
     if named.1.is_some_and(|end| takes_clipping_path(doc, named.0, end)) {
         return Err(bad(cmd, "joinEnd is an end of a clipping path, which is not joined on to another path"));
     }
@@ -1538,13 +1543,12 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     let x = f64_req(p, "x", "text.create")?;
     let y = f64_req(p, "y", "text.create")?;
     super::paint::check_keep_model(p, "text.create")?;
-    check_numbers(p, &["size"], "text.create")?;
     check_switches(p, &["vertical", "placeholder"], "text.create")?;
     super::color_param(p, "color", "text.create")?;
     if let Some(a) = p.get("area") {
         check_numbers(a, &["width", "height"], "text.create")?;
     }
-    let text = str_param(p, "text").unwrap_or("");
+    let text = super::recorded_text(p, "text", "text.create")?.unwrap_or("");
     let mut t = TextObject::point(Point::new(x, y), text, new_type_style(s, p, "text.create")?);
     // Turned about the point (the first baseline's start, an area's top-left corner): type set
     // along a Constrain Angle.
@@ -1648,7 +1652,7 @@ fn preferred_language(s: &Session) -> Option<&'static str> {
 /// at its default, that follows a style whoever set it.
 pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut TextObject) -> Result<()> {
     use vectorcraft_doc::LeadingModel;
-    if let Some(j) = str_param(p, "justify") {
+    if let Some(j) = super::recorded_text(p, "justify", cmd)? {
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
     let japanese = s.japanese_interface();
@@ -1724,6 +1728,11 @@ fn new_type_attrs<'a>(p: &'a Value, cmd: &str) -> Result<Option<&'a serde_json::
 /// [`super::typecmd::TYPE_SIZES`] is an error.
 pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharStyle> {
     let mut style = s.doc().map_or_else(|_| CharStyle::default(), |d| super::textstyles::normal_char_style(&d.doc));
+    // A saved step with a size of another type plays with the size new type has.
+    if !super::is_reading_saved_step() {
+        check_numbers(p, &["size"], cmd)?;
+    }
+    let (family, face) = (super::recorded_text(p, "font", cmd)?, super::recorded_text(p, "style", cmd)?);
     let attrs = new_type_attrs(p, cmd)?;
     if let Some(attrs) = attrs {
         let st = s.doc()?;
@@ -1736,21 +1745,21 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
     if let Some(sz) = p.get("size").and_then(Value::as_f64) {
         style.size = super::typecmd::given_type_size(sz, cmd)?;
     }
-    if str_param(p, "font").is_some() || str_param(p, "style").is_some() {
+    if family.is_some() || face.is_some() {
         // A face given to the command takes its own version and axis settings, as a font change
         // does, not those `attrs` or [Normal Character Style] gave another face.
         style.font_version = None;
         style.font_postscript = None;
         style.font_axes.clear();
     }
-    if let Some(f) = str_param(p, "font") {
+    if let Some(f) = family {
         style.font_family = f.to_string();
         // A family alone starts in Regular, whatever style `attrs` or [Normal Character Style] has.
         style.font_style = CharStyle::default().font_style;
     }
-    if let Some(f) = str_param(p, "style") {
+    if let Some(f) = face {
         style.font_style = f.to_string();
-    } else if str_param(p, "font").is_some() {
+    } else if family.is_some() {
         // A family without a Regular (#4128): its closest style, as text.setRangeStyle takes.
         super::textedit::fit_font_style(&mut style);
     }

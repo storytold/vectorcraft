@@ -8,6 +8,7 @@
 //! which this dialog does not use: it has a detail column and buttons under the list.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft::behavior::{ColumnWidth, DisplayOrder, ItemSource, Selection};
@@ -545,13 +546,21 @@ fn pump_source(app: &mut VectorcraftApp, ctx: &egui::Context, source: &'static S
     };
     // A refused event leaves the details as typed; rebuilding puts the stored values back.
     let mut refused = false;
+    // The names now of the presets renamed or deleted below, by the names the list had when the events were queued.
+    let mut names = HashMap::new();
     for event in events {
         if let ManagerEvent::Select(name) = event {
-            selected = name;
+            selected = names.get(&name).cloned().unwrap_or(name);
             continue;
         }
         match (source.run)(app, &event, &selected) {
             Ok(next) => {
+                match (&event, &next) {
+                    (ManagerEvent::Rename(_), Some(now)) => note_name(&mut names, &selected, now),
+                    // No preset has an empty name, so what follows for the deleted one is refused.
+                    (ManagerEvent::Action(ManagerAction::Delete), _) => note_name(&mut names, &selected, ""),
+                    _ => {}
+                }
                 selected = next.unwrap_or(selected);
                 if source.editor
                     && matches!(event, ManagerEvent::Action(ManagerAction::New | ManagerAction::Edit))
@@ -567,6 +576,15 @@ fn pump_source(app: &mut VectorcraftApp, ctx: &egui::Context, source: &'static S
         }
     }
     refresh(app, source, &selected, refused);
+}
+
+/// Notes in `names`, which gives the name now for a name in the list, that the preset `old` is called `now`.
+fn note_name(names: &mut HashMap<String, String>, old: &str, now: &str) {
+    if let Some(name) = names.values_mut().find(|name| name.as_str() == old) {
+        now.clone_into(name);
+        return;
+    }
+    names.entry(old.to_owned()).or_insert_with(|| now.to_owned());
 }
 
 /// Gives each open manager the presets as they are now, before a control request sets one of its fields. A manager with

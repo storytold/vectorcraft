@@ -35,14 +35,15 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
+use vectorcraft_engine::cmd::params::screen_formats;
 
 use super::export_for_screens::{NAMING_KEYS, drop_unread_screen_settings, editable_row, folders};
-use super::{form, png_options, svg_options};
+use super::{drawing_options, form, png_options, svg_options};
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
 
 /// The format choices of a row: (label, format, JPEG quality, with printer's marks).
-pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 15] = [
+pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 22] = [
     ("PNG", "png", None, false),
     ("PNG 8", "png8", None, false),
     ("JPG 100", "jpg", Some(100), false),
@@ -58,6 +59,13 @@ pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 15] = [
     ("EPS", "eps", None, false),
     ("AI", "ai", None, false),
     ("VectorCraft", "vectorcraft", None, false),
+    ("DXF", "dxf", None, false),
+    ("DWG", "dwg", None, false),
+    ("PLT", "hpgl", None, false),
+    ("EMF", "emf", None, false),
+    ("WMF", "wmf", None, false),
+    ("PICT", "pict", None, false),
+    ("CMX", "cmx", None, false),
 ];
 /// The printer's marks a PDF Print row writes: trim marks, registration targets, colour bars and
 /// page information.
@@ -65,8 +73,9 @@ pub(crate) fn print_marks() -> Value {
     json!({"trim": true, "registration": true, "colorBars": true, "pageInfo": true})
 }
 
-/// The formats Format Settings has options for: (format, label).
-pub(crate) const SETTINGS: [(&str, &str); 9] = [
+/// The formats with options that Format Settings shows: (format, label). [`settings_formats`] gives those
+/// this build writes.
+const SETTINGS: [(&str, &str); 12] = [
     ("png", "PNG"),
     ("png8", "PNG 8"),
     ("jpg", "JPG"),
@@ -76,9 +85,16 @@ pub(crate) const SETTINGS: [(&str, &str); 9] = [
     ("tiff", "TIFF"),
     ("svg", "SVG"),
     ("pdf", "PDF"),
+    ("dxf", "DXF"),
+    ("dwg", "DWG"),
+    ("hpgl", "PLT"),
 ];
-/// The labels of [`SETTINGS`], in order.
-pub(crate) const SETTINGS_LABELS: [&str; 9] = ["PNG", "PNG 8", "JPG", "WebP", "JPEG XL", "GIF", "TIFF", "SVG", "PDF"];
+
+/// The formats Format Settings has options for in this build, which may not write DWG: (format, label).
+pub(crate) fn settings_formats() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let written = screen_formats();
+    SETTINGS.into_iter().filter(move |(id, _)| written.contains(id))
+}
 
 /// The sizes a row's scale list offers (any can be typed).
 pub(crate) const SIZES: [&str; 12] = ["0.5x", "0.75x", "1x", "1.5x", "2x", "3x", "4x", "512w", "512h", "72ppi", "150ppi", "300ppi"];
@@ -351,7 +367,9 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
     if let (Some(all), Some(given)) = (fields.get_mut("settings").and_then(Value::as_object_mut), given.get("settings").and_then(Value::as_object)) {
         for (id, o) in given {
             match (all.get_mut(id).and_then(Value::as_object_mut), o.as_object()) {
-                (Some(mine), Some(o)) => mine.extend(o.iter().map(|(k, v)| (k.clone(), v.clone()))),
+                (Some(mine), Some(o)) => fileio::dxf::merge_format_settings(id, mine, o),
+                // Null leaves the format's settings as they are.
+                _ if o.is_null() => {}
                 _ => _ = all.insert(id.clone(), o.clone()),
             }
         }
@@ -407,9 +425,11 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
     let mut rows: Vec<Value> = fields.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
     let preset = text(fields, "preset").to_string();
     let sizes: Vec<Entry<String>> = SIZES.iter().map(|s| Entry::new((*s).to_string(), *s)).collect();
+    let written = screen_formats();
     let formats: Vec<Entry<usize>> = FORMATS
         .iter()
         .enumerate()
+        .filter(|(_, (_, id, ..))| written.contains(id))
         .map(|(i, (label, _, _, print))| {
             if *print {
                 // This describes the choice. A saved PDF row can have its own marks.
@@ -558,14 +578,14 @@ pub fn settings_format(rows: &[Value]) -> &'static str {
         .and_then(|r| r["format"].as_str())
         .and_then(fileio::format)
         .map(|f| f.id)
-        .filter(|f| SETTINGS.iter().any(|(id, _)| id == f))
+        .filter(|f| settings_formats().any(|(id, _)| id == *f))
         .unwrap_or("png")
 }
 
 /// The format Format Settings shows: the one `__settings` names, else PNG.
 fn shown_format(fields: &Map<String, Value>) -> &'static str {
     let wanted = text(fields, "__settings");
-    SETTINGS.iter().map(|(id, _)| *id).find(|id| *id == wanted).unwrap_or("png")
+    settings_formats().map(|(id, _)| id).find(|id| *id == wanted).unwrap_or("png")
 }
 
 /// Format Settings shows the format `__settings` names (a format list switches it), its shared options,
@@ -598,12 +618,29 @@ pub(crate) fn settings(
         }
     }
     let tiny = mine.get("profile").and_then(Value::as_str) == Some("tiny12");
-    let params = match id {
+    let dwg = id == "dwg";
+    let drawing = dwg || id == "dxf";
+    let mut params = match id {
         "svg" => svg_options::svg_params(svg_options::Mode::Export, true, tiny),
         "pdf" => Vec::new(),
+        "dxf" | "dwg" => drawing_options::dxf_rows(true, true, false, dwg),
+        "hpgl" => drawing_options::hpgl_rows(),
         _ => png_options::raster_params(id, true, None),
     };
-    let formats: Vec<Entry<&'static str>> = SETTINGS.iter().zip(SETTINGS_LABELS).map(|((f, _), label)| Entry::new(*f, label)).collect();
+    let mut given = form::fields_of(&params, &mine);
+    let unread = form::unread_of(&params, &mine);
+    if drawing {
+        drawing_options::settle_dxf(&mut given);
+        if drawing_options::needs_color_note(&given) {
+            params = drawing_options::dxf_rows(true, true, true, dwg);
+        }
+    }
+    // A value its row can't read shows blank and stays until the row or a drawing's preset is edited, for the export
+    // to refuse.
+    for key in unread.keys() {
+        given.set_mixed(key.as_str());
+    }
+    let formats: Vec<Entry<&'static str>> = settings_formats().map(|(f, label)| Entry::new(f, label)).collect();
     let pdf_presets: Vec<Entry<String>> =
         presets.iter().map(|n| Entry::new(n.clone(), (if is_builtin_preset(n) { tl!(n) } else { n.as_str() }).to_string())).collect();
     let mut switch = None;
@@ -629,16 +666,31 @@ pub(crate) fn settings(
                 }
             });
         } else {
-            let rows = ParamRows::new(tl!("Format Settings"), &params, Bind::given(form::fields_of(&params, &mine))).joined(true);
+            let rows = ParamRows::new(tl!("Format Settings"), &params, Bind::given(given.clone())).joined(true);
             let shown = match drawn {
                 Some(drawn) => rows.drawn_colors(drawn),
                 None => rows,
             }
             .show(ui);
             if shown.changed
-                && let Some(values) = shown.values
+                && let Some(mut values) = shown.values
             {
+                if drawing {
+                    // A preset picked sets its options; an option changed shows Custom.
+                    drawing_options::settle_dxf(&mut values);
+                }
                 let mut next = form::json_of(&params, &values);
+                if drawing || id == "hpgl" {
+                    // Keep settings without a row. The drawing's Scale row also owns `unit`.
+                    next.extend(
+                        mine.iter()
+                            .filter(|(key, _)| {
+                                let key = key.as_str();
+                                !(drawing && key == "unit") && !params.iter().any(|row| row.key == key)
+                            })
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
+                }
                 for (key, color) in &stored {
                     if let (Some(color), Some(value)) = (color, next.get_mut(*key))
                         && mine.get(*key) == Some(value)
@@ -646,6 +698,9 @@ pub(crate) fn settings(
                         *value = color.clone();
                     }
                 }
+                let is_edited = |key: &str| shown.edited.iter().any(|row| row == key);
+                let preset_picked = drawing && is_edited(drawing_options::DXF_PRESET);
+                next.extend(unread.iter().filter(|(key, _)| !preset_picked && !is_edited(key)).map(|(key, value)| (key.clone(), value.clone())));
                 changed = Some(next);
             }
             picking = shown.pick_color.map(|request| (id, request));

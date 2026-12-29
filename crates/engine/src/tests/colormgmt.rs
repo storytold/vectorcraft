@@ -33,7 +33,7 @@ fn brush_key_conversion_handles_styles_unmatched_and_unreadable_keys() {
         st.brush_options.insert("colorization".into(), json!({"method": "hueShift", "key": key}));
         let appearance = (*n.appearance).clone();
         d.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Brushed", appearance));
-        cmd::colormgmt::convert_art_and_style_colors(&mut d, &|c| to_cmyk(*c), false);
+        cmd::colormgmt::convert_art_and_style_colors(&mut d, &|c| to_cmyk(*c), &|c| *c, false);
         for appearance in [&d.node(stroke).unwrap().appearance, &d.graphic_styles.last().unwrap().appearance] {
             let actual = &appearance.stroke().unwrap().brush_options["colorization"]["key"];
             if key.is_string() {
@@ -43,6 +43,46 @@ fn brush_key_conversion_handles_styles_unmatched_and_unreadable_keys() {
                 assert_eq!(serde_json::from_value::<Color>(actual.clone()).unwrap(), want, "brush: {brush:?}");
             }
         }
+    }
+}
+
+/// The stops of character and paragraph styles and of gradient swatches keep the source of their
+/// converted ink, and their tints are mixed from it.
+#[test]
+fn style_and_swatch_gradient_stops_follow_the_converted_tint_source() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+    use vectorcraft_doc::{ColorMode, Document, TextStyleDef};
+
+    let (old, new) = (Color::cmyk(0.2, 0.9, 0.4, 0.1), Color::cmyk(0.1, 0.8, 0.4, 0.0));
+    let (rgb, converted) = (Color::rgb(0.7, 0.2, 0.5), Color::rgb(0.6, 0.3, 0.5));
+    let mut d = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+    d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(old), global: true, spot: true });
+    d.set_tint_source("Ink", rgb);
+    let mut g = Gradient::new(
+        GradientKind::Linear,
+        vec![
+            GradientStop { swatch: Some("Ink".into()), tint: 0.5, ..GradientStop::new(0.0, rgb.tinted(0.5)) },
+            GradientStop { swatch: Some("Ink".into()), ..GradientStop::new(1.0, old) },
+        ],
+    );
+    assert!(d.source_stops(&mut g));
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    d.swatches.push(Swatch { name: "Ink Fade".into(), paint: paint.clone(), global: false, spot: false });
+    let paint = serde_json::to_value(paint).unwrap();
+    let mut character = TextStyleDef::new("Ink Fill", Default::default());
+    character.attrs.insert("fill".into(), paint.clone());
+    d.char_styles.push(character);
+    let mut paragraph = TextStyleDef::new("Ink Stroke", Default::default());
+    paragraph.char_attrs.insert("stroke".into(), paint);
+    d.para_styles.push(paragraph);
+
+    cmd::colormgmt::convert_art_and_style_colors(&mut d, &|c| if *c == old { new } else { *c }, &|_| converted, false);
+    let in_styles = [&d.char_styles[0].attrs["fill"], &d.para_styles[0].char_attrs["stroke"]].map(|v| serde_json::from_value(v.clone()).unwrap());
+    for paint in in_styles.into_iter().chain([d.swatch("Ink Fade").unwrap().paint.clone()]) {
+        let Paint::Gradient(g) = paint else { panic!("a gradient") };
+        assert_eq!(g.gradient.stops[0].color, converted.tinted(0.5));
+        assert_eq!(g.gradient.stops[1].color, new);
+        assert!(g.gradient.stops.iter().all(|s| s.tint_source() == Some(converted)));
     }
 }
 

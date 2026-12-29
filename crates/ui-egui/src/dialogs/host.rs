@@ -144,14 +144,15 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::closed_docs::pump,
         super::safe_mode::pump,
         crate::updates_ui::pump,
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::artcraft_generate::pump,
         super::profile_mismatch::pump,
         crate::recovery::pump,
         super::missing_links::pump,
         super::find_links::pump,
     );
+    crate::kept_fonts::pump(app, ctx);
+    super::added_fonts::pump(app, ctx);
     super::missing_fonts::open_next(app);
+    super::missing_fonts::follow_notice(app);
     super::import_opens::open_next(app);
     pumps!(app, ctx;
         super::dxf_import::pump,
@@ -198,6 +199,8 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::mojikumi_sets::pump,
         super::composite_fonts::pump,
         super::compare_fonts::pump,
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::panels::fonts::sources::pump,
         crate::font_studio::add_art::pump,
         crate::canvas::font_comparison::pump,
         super::bullets_numbering::pump,

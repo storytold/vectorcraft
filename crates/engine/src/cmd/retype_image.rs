@@ -339,7 +339,18 @@ pub(super) fn letters(
     };
     let space = ImageSampleSpace::from_working(profile.uses_working_rgb());
     let paint = |ink: Ink| InkPaint { ink, colorize: colorize.cloned(), space };
-    let appearance = paint(ink).appearance(&samples(ink, &letters)?);
+    // Keep the pooled paint for matching, and retain each letter's sampled color for the editable line.
+    let primary = Arc::new(paint(ink));
+    let (appearance, primary_samples) = if colorize.is_none() {
+        let samples = letters
+            .iter()
+            .map(|letter| Ok(Sampled { sum: samples(ink, std::slice::from_ref(letter))?, paint: primary.clone() }))
+            .collect::<Result<Vec<_>>>()?;
+        (Sampled::appearance(&samples).unwrap_or_default(), Some(samples.into_iter()))
+    } else {
+        (primary.appearance(&samples(ink, &letters)?), None)
+    };
+    let mut primary_samples = primary_samples.into_iter().flatten();
     let parent = d.parent_of(n.id);
     let mut other = vec![];
     // The letters of a group share its color. Each keeps its own samples, since the shapes after the image
@@ -371,7 +382,7 @@ pub(super) fn letters(
             keeps_outline: false,
             image: Some(n.id),
             other: None,
-            sampled: None,
+            sampled: primary_samples.next(),
         });
         *next = next.saturating_add(1);
     }
@@ -386,11 +397,79 @@ pub(super) fn outlines(traced: Vec<tr::TracedPath>) -> Vec<BezPath> {
 /// The letters the ink `parts` make, in the pixels they were traced from: rows from the top,
 /// each from the left. Only the parts whose box `keep` takes count, and `truncated` is set when
 /// those past [`MAX_PARTS`] were left out.
-fn letters_of(parts: Vec<BezPath>, keep: impl Fn(Rect) -> bool, truncated: &mut bool) -> Result<Vec<BezPath>> {
-    let parts = parts.into_iter().filter(|p| keep(p.bounding_box())).collect();
+pub(super) fn letters_of(parts: Vec<BezPath>, keep: impl Fn(Rect) -> bool, truncated: &mut bool) -> Result<Vec<BezPath>> {
+    let mut parts: Vec<_> = parts.into_iter().filter(|p| keep(p.bounding_box())).collect();
+    if let Some(frame) = around_rows(&parts)? {
+        parts.remove(frame);
+    }
     let (parts, cut) = kept_parts(parts, MAX_PARTS)?;
     *truncated |= cut;
     Ok(reading_order(without_specks(grouped(parts))))
+}
+
+/// The largest ink part is a frame when its single rectangular opening contains two separated
+/// rows of smaller parts, each with side-by-side parts. A counter with isolated marks stays in the matcher.
+fn around_rows(parts: &[BezPath]) -> Result<Option<usize>> {
+    let mut frame = None;
+    let mut area = 0.0;
+    for (index, part) in parts.iter().enumerate() {
+        if index % 256 == 0 {
+            vectorcraft_doc::cancel::check()?;
+        }
+        let bounds = part.bounding_box();
+        if bounds.area() > area {
+            frame = Some((index, bounds));
+            area = bounds.area();
+        }
+    }
+    let Some((frame, outer)) = frame else { return Ok(None) };
+    let mut contours = parts[frame].subpaths();
+    let (Some(a), Some(b)) = (contours.next(), contours.next()) else { return Ok(None) };
+    if contours.next().is_some() {
+        return Ok(None);
+    }
+    let (outer_area, hole) = if a.area().abs() >= b.area().abs() { (a.area().abs(), b) } else { (b.area().abs(), a) };
+    let opening = hole.bounding_box();
+    if !usable_box(opening) || outer_area < 0.9 * outer.area() || hole.area().abs() < 0.9 * opening.area() {
+        return Ok(None);
+    }
+    let inside = |b: Rect| b.x0 > opening.x0 && b.y0 > opening.y0 && b.x1 < opening.x1 && b.y1 < opening.y1;
+    let min_height = (opening.height() * 0.06).clamp(1.0, 6.0);
+    let mut inside_parts = Vec::new();
+    // Check at most a trace's worth of outline elements. Without enough evidence the frame remains available for matching.
+    let mut left = MAX_ANCHORS;
+    let work = hole.len().saturating_mul(4);
+    for (index, part) in parts.iter().enumerate().filter(|(index, _)| *index != frame) {
+        if index % 256 == 0 {
+            vectorcraft_doc::cancel::check()?;
+        }
+        let b = part.bounding_box();
+        if b.height() < min_height || b.height() * 2.0 >= opening.height() || !inside(b) {
+            continue;
+        }
+        let Some(remaining) = left.checked_sub(work) else { break };
+        left = remaining;
+        let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)];
+        if corners.into_iter().all(|(x, y)| hole.winding(kurbo::Point::new(x, y)) != 0) {
+            inside_parts.push((b, ()));
+            // As many as are read of an image are evidence enough: their rows tell.
+            if inside_parts.len() == MAX_PARTS {
+                break;
+            }
+        }
+    }
+    let mut top_row_bottom = f64::INFINITY;
+    for (bounds, row) in reading_rows(inside_parts) {
+        let left_edge = row.iter().map(|(b, ())| b.x1).fold(f64::INFINITY, f64::min);
+        let right_edge = row.iter().map(|(b, ())| b.x0).fold(f64::NEG_INFINITY, f64::max);
+        if left_edge < right_edge {
+            if top_row_bottom < bounds.y0 {
+                return Ok(Some(frame));
+            }
+            top_row_bottom = top_row_bottom.min(bounds.y1);
+        }
+    }
+    Ok(None)
 }
 
 /// The letters of image `img` (object `n` of `d`) whose middle lies in `area` (document space), as
@@ -403,7 +482,9 @@ fn letters_of(parts: Vec<BezPath>, keep: impl Fn(Rect) -> bool, truncated: &mut 
 /// traced. Once the first ink stops, wider rounds update only the other ink's groups and stop if
 /// the crop swaps the tones assigned to the two inks or switches between silhouettes and two tones.
 /// When the first margin holds too much and no letter in the area is read, the area is traced alone.
-/// Ink that still goes on past it, or that lies all around the area, is no letter.
+/// The second list, the letters in the other ink, also has the letters outside the area that tell whether
+/// those in it are lettering ([`inks::in_area`]). Ink that still goes on past it, or that lies all around
+/// the area, is no letter.
 pub(super) fn letters_in_area(
     d: &Document,
     n: &Node,
@@ -516,8 +597,8 @@ pub(super) fn letters_in_area(
     }
     let mut other = vec![];
     for (k, group) in others.groups.into_iter().enumerate() {
-        let inside = group.into_iter().map(|path| xf * path).filter(|p| area.contains(p.bounding_box().center()));
-        other.extend(inks::pieces_of(n, parent, k, inside, &Appearance::default()));
+        let group = inks::in_area(group.into_iter().map(|path| xf * path).collect(), area);
+        other.extend(inks::pieces_of(n, parent, k, group.into_iter(), &Appearance::default()));
     }
     Ok((out, other))
 }
@@ -633,11 +714,11 @@ pub(super) struct AreaInk {
     pub(super) ink: Ink,
     /// Every opaque pixel was turned into black ink.
     pub(super) silhouettes: bool,
-    /// Both tones contain a lettered plate overlapping the seen area.
+    /// Given when lettered plates overlapping the seen area told the ink ([`lettered_plates`]).
     pub(super) plates: Option<PlateOutlines>,
 }
 
-/// The outlines of both tones in the whole crop, in crop raster pixels.
+/// The outlines of both tones of the raster as it is now, in the whole crop and in its pixels.
 pub(super) struct PlateOutlines {
     dark: Vec<BezPath>,
     light: Vec<BezPath>,
@@ -648,12 +729,12 @@ pub(super) struct PlateOutlines {
 /// ([`ground_is_dark`]), `raster` turns into its gray negative ([`negate`]). When most of the edge
 /// is transparent and the opaque pixels beside transparent ones are nearly all of one tone, that tone is the
 /// ground, of a plate with lettering on it or of letters with an outline; but when the plate has a
-/// rim around another ground ([`clear_rim`]), that one is. Else, when a lettered plate of each tone
-/// overlaps `seen` ([`has_two_plates`]), the darker tone is the ink. Else, or when the two tones are
+/// rim around another ground ([`clear_rim`]), that one is. Else the lettered plates that overlap `seen`
+/// tell the ink ([`lettered_plates`]). Without them, or when the two tones are
 /// nearly one, every opaque pixel is ink and turns black. The result marks this silhouette
 /// case. `None` when an opaque `seen` shows one tone only, or two less than [`LEAST_APART`] apart.
 /// The ink given back is light when `raster` is the negative now, with the threshold of the negative.
-/// `limited` is set when a limit leaves the check for plates of both tones open.
+/// `limited` is set when a limit leaves the check for lettered plates open.
 pub(super) fn ink_apart(raster: &mut tr::Raster, seen: Rect, limited: &mut bool) -> Result<Option<AreaInk>> {
     let (x0, y0, x1, y1) = (seen.x0 as u32, seen.y0 as u32, (seen.x1 as u32).min(raster.width), (seen.y1 as u32).min(raster.height));
     let (right, bottom) = (x1.saturating_sub(1), y1.saturating_sub(1));
@@ -699,14 +780,19 @@ pub(super) fn ink_apart(raster: &mut tr::Raster, seen: Rect, limited: &mut bool)
 }
 
 /// The ink of `raster` when no one tone is the ground of what lies in its box `seen`, whose tones the
-/// threshold `parted` parts when they are far enough apart. The darker pixels are ink when a lettered
-/// plate of each tone overlaps `seen`. Else every opaque pixel turns black and is ink.
-/// `limited` is set when a limit leaves the check for both plates open.
+/// threshold `parted` parts when they are far enough apart. The ink is the one that lettered plates tell
+/// ([`lettered_plates`]), and light ink turns `raster` into its negative. Without such plates every opaque
+/// pixel turns black and is ink. `limited` is set when a limit leaves the check for the plates open.
 fn ink_without_plate(raster: &mut tr::Raster, seen: [u32; 4], parted: Option<u8>, limited: &mut bool) -> Result<AreaInk> {
     if let Some(threshold) = parted
-        && let Some(plates) = has_two_plates(raster, seen, threshold, limited)?
+        && let Some((ink, PlateOutlines { dark, light })) = lettered_plates(raster, seen, threshold, limited)?
     {
-        return Ok(AreaInk { ink: Ink::dark(threshold), silhouettes: false, plates: Some(plates) });
+        if !ink.light {
+            return Ok(AreaInk { ink, silhouettes: false, plates: Some(PlateOutlines { dark, light }) });
+        }
+        negate(raster);
+        let plates = Some(PlateOutlines { dark: light, light: dark });
+        return Ok(AreaInk { ink: Ink::light(negative_threshold(threshold)), silhouettes: false, plates });
     }
     for px in raster.rgba.as_chunks_mut::<4>().0 {
         *px = [0, 0, 0, px[3]];
@@ -714,20 +800,75 @@ fn ink_without_plate(raster: &mut tr::Raster, seen: [u32; 4], parted: Option<u8>
     Ok(AreaInk { ink: Ink::dark(DEFAULT_THRESHOLD), silhouettes: true, plates: None })
 }
 
-/// The outlines of both tones when a plate of each tone overlaps `seen`, with lighter lettering on the darker
-/// plate and darker lettering on the lighter plate. The lettering can extend outside `seen` into the rest of `raster`.
-/// It consists of two or more shapes as high as letters, apart from the transparent pixels and inside
-/// one part of the other tone ([`inks::has_lettered_ground`]). `limited` is set when a limit leaves that open.
-fn has_two_plates(raster: &tr::Raster, seen: [u32; 4], threshold: u8, limited: &mut bool) -> Result<Option<PlateOutlines>> {
+/// Which tones can be the ground of every part of `raster` that has pixels in its box `seen`: the lighter one,
+/// and the darker one. A part is opaque pixels joined side by side. A tone can be the ground of a part when
+/// it holds nearly all of the part's pixels beside transparent ones, as on a plate, and also when the
+/// part is nearly all of the other tone, as a free-standing letter is. A letter of two tones
+/// that both lie beside the transparent pixels leaves neither. A speck, a part less than
+/// [`inks::LEAST_HEIGHT`] both wide and high, does not count.
+fn grounds_of_parts(raster: &tr::Raster, seen: [u32; 4], threshold: u8) -> Result<[bool; 2]> {
+    let [x0, y0, x1, y1] = seen;
+    let clear = |x: u32, y: u32| x < raster.width && y < raster.height && !is_opaque(raster.pixel(x, y));
+    let few = |count: u64, other: u64| count * 10 <= count + other;
+    let mut grounds = [true; 2];
+    let mut reached = Reached::new([0, 0, raster.width, raster.height]);
+    for y in y0..y1 {
+        vectorcraft_doc::cancel::check()?;
+        for x in x0..x1 {
+            let opaque = |x: u32, y: u32| is_opaque(raster.pixel(x, y));
+            if reached.done[reached.at(x, y)] || !opaque(x, y) {
+                continue;
+            }
+            // How many pixels of the lighter and of the darker tone the part has, and has beside transparent ones.
+            let (mut all, mut beside) = ([0u64; 2], [0u64; 2]);
+            let (mut left, mut top, mut right, mut bottom) = (x, y, x, y);
+            reached.spread((x, y), opaque, |first, last, y| {
+                (left, top, right, bottom) = (left.min(first), top.min(y), right.max(last), bottom.max(y));
+                for x in first..=last {
+                    let tone = usize::from(luma(raster.pixel(x, y)) < u32::from(threshold));
+                    all[tone] += 1;
+                    if clear(x.wrapping_sub(1), y) || clear(x + 1, y) || clear(x, y.wrapping_sub(1)) || clear(x, y + 1) {
+                        beside[tone] += 1;
+                    }
+                }
+            })?;
+            if f64::from((right - left).max(bottom - top) + 1) < inks::LEAST_HEIGHT {
+                continue;
+            }
+            for (tone, ground) in grounds.iter_mut().enumerate() {
+                let other = 1 - tone;
+                *ground &= few(beside[other], beside[tone]) || few(all[tone], all[other]);
+            }
+        }
+    }
+    Ok(grounds)
+}
+
+/// The ink that the lettered plates overlapping `seen` tell, and the outlines of both tones. A plate is a part
+/// of one tone with lettering of the other tone on it, which can extend outside `seen` into the rest of
+/// `raster`: two or more shapes as high as letters, apart from the transparent pixels and inside
+/// one part of the other tone ([`inks::has_lettered_ground`]). With plates of both tones the darker pixels are the
+/// ink. With plates of one tone the other tone is, when the first can be the ground of all there is
+/// in `seen` ([`grounds_of_parts`]): free-standing letters beside the plate are then read with those on
+/// it. `limited` is set when a limit leaves that open.
+fn lettered_plates(raster: &tr::Raster, seen: [u32; 4], threshold: u8, limited: &mut bool) -> Result<Option<(Ink, PlateOutlines)>> {
     let crop = [0, 0, raster.width, raster.height];
     let (mut reached, light_all, light_clear) = beside_clear(raster, crop, threshold, false)?;
-    if light_clear == light_all {
-        return Ok(None);
-    }
     let (dark_reached, dark_all, dark_clear) = beside_clear(raster, crop, threshold, true)?;
-    if dark_clear == dark_all {
+    // Lettering on a plate lies apart from the transparent pixels.
+    let (light_apart, dark_apart) = (light_clear < light_all, dark_clear < dark_all);
+    if !light_apart && !dark_apart {
         return Ok(None);
     }
+    let grounds = if light_apart && dark_apart {
+        None
+    } else {
+        let [light_ground, dark_ground] = grounds_of_parts(raster, seen, threshold)?;
+        if !(light_apart && dark_ground || dark_apart && light_ground) {
+            return Ok(None);
+        }
+        Some([light_ground, dark_ground])
+    };
     reached.join(dark_reached);
     let Some(dark) = other_parts(raster, Ink::light(threshold), MAX_ANCHORS)? else {
         *limited = true;
@@ -739,17 +880,36 @@ fn has_two_plates(raster: &tr::Raster, seen: [u32; 4], threshold: u8, limited: &
     };
     let (dark, light) = (outlines(dark), outlines(light));
     let [x0, y0, x1, y1] = seen.map(f64::from);
-    let seen = Rect::new(x0, y0, x1, y1);
-    for (letters, grounds) in [(&light, &dark), (&dark, &light)] {
+    let seen_rect = Rect::new(x0, y0, x1, y1);
+    let lettered = |letters: &[BezPath], grounds: &[BezPath]| {
         let letters = letters.iter().filter(|p| inks::ink_point(p).is_some_and(|at| !reached.contains(at))).cloned().collect();
-        let grounds = grounds.iter().filter(|p| p.bounding_box().overlaps(seen)).cloned().collect();
-        let lettered = inks::has_lettered_ground(letters, grounds)?;
-        if lettered != Some(true) {
-            *limited |= lettered.is_none();
-            return Ok(None);
-        }
+        let grounds = grounds.iter().filter(|p| p.bounding_box().overlaps(seen_rect)).cloned().collect();
+        inks::has_lettered_ground(letters, grounds)
+    };
+    let (Some(on_dark), Some(on_light)) = (lettered(&light, &dark)?, lettered(&dark, &light)?) else {
+        *limited = true;
+        return Ok(None);
+    };
+    let plates = PlateOutlines { dark, light };
+    match (on_dark, on_light) {
+        (true, true) => return Ok(Some((Ink::dark(threshold), plates))),
+        (false, false) => return Ok(None),
+        _ => {}
     }
-    Ok(Some(PlateOutlines { dark, light }))
+
+    drop(reached);
+    let [light_ground, dark_ground] = match grounds {
+        Some(grounds) => grounds,
+        None => grounds_of_parts(raster, seen, threshold)?,
+    };
+    let ink = if on_dark && light_apart && dark_ground {
+        Ink::light(threshold)
+    } else if on_light && dark_apart && light_ground {
+        Ink::dark(threshold)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((ink, plates)))
 }
 
 /// Is the ground of what lies in the box `seen` of `raster`, most of whose edge is transparent, below
@@ -987,10 +1147,11 @@ impl InkSum {
         }
     }
 
-    /// The mean color of the samples of `ink`, preferring the solid ones to exclude the blended edges.
-    /// Black, or white for light ink, when there are none.
+    /// The mean color of the samples of `ink`. Use solid samples alone when they make up at least
+    /// half of the ink. A few isolated highlights or dark pixels should not set the whole color.
+    /// Black, or white for light ink, when there are no samples.
     fn color(&self, ink: Ink, space: ImageSampleSpace) -> Color {
-        let [r, g, b, count] = if self.solid[3] > 0 { self.solid } else { self.all };
+        let [r, g, b, count] = if self.solid[3] >= self.all[3].div_ceil(2) { self.solid } else { self.all };
         if count == 0 {
             return if ink.light { Color::rgb8(255, 255, 255) } else { Color::rgb8(0, 0, 0) };
         }
@@ -1027,7 +1188,7 @@ impl InkPaint {
     }
 }
 
-/// What a letter in the other ink of an image adds to the color of its group.
+/// What a letter in an image adds to the color of its group.
 #[derive(Clone)]
 pub(super) struct Sampled {
     sum: InkSum,
@@ -1035,6 +1196,11 @@ pub(super) struct Sampled {
 }
 
 impl Sampled {
+    /// The fill of an uncolorized letter with opaque ink to sample.
+    pub(super) fn fill(&self) -> Option<Paint> {
+        (self.paint.colorize.is_none() && self.sum.all[3] > 0).then(|| Paint::solid(self.sum.color(self.paint.ink, self.paint.space)))
+    }
+
     /// The paint `letters`, those of one group, share. `None` for no letter.
     pub(super) fn appearance<'a>(letters: impl IntoIterator<Item = &'a Self>) -> Option<Appearance> {
         let mut letters = letters.into_iter();

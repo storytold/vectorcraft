@@ -36,13 +36,10 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
-pub mod ai_enlarge;
 /// Apple events from other programs, for the macOS app (AppleScript).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_events;
 pub mod application_frame;
-pub mod artcraft_account;
-pub mod artcraft_generate;
 pub mod autosave;
 pub mod background;
 mod brand;
@@ -50,6 +47,7 @@ pub mod canvas;
 mod caught;
 pub mod chrome;
 mod closed_docs;
+pub(crate) mod color_fields;
 pub mod community;
 pub mod control;
 pub mod credits;
@@ -85,6 +83,7 @@ pub mod icon_data;
 pub mod icons;
 mod ink_retry;
 pub mod io;
+pub mod kept_fonts;
 pub mod keymap;
 pub mod language_packs;
 pub mod layout_migration;
@@ -347,6 +346,12 @@ pub struct VectorcraftApp {
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// [`session_fonts::changes`] when the documents last took up the fonts added in the browser.
+    pub(crate) session_fonts_seen: u64,
+    /// Web: the fonts the browser keeps between visits.
+    pub(crate) kept_fonts: kept_fonts::KeptFonts,
+    /// Web: the line about missing fonts in the status bar, while it is up to date.
+    pub(crate) missing_fonts_notice: Option<dialogs::missing_fonts::Notice>,
     /// When to scan the installed fonts again after a first scan that failed.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) scan_retry: app::fonts::ScanRetry,
@@ -362,8 +367,6 @@ pub struct VectorcraftApp {
     pub placing: placing::Placing,
     /// Image Traces running off the UI thread ([`trace_runs`]).
     pub trace_runs: trace_runs::TraceRuns,
-    /// What Image Trace enlarges small pictures with ([`ai_enlarge`]).
-    pub(crate) ai_enlarge: ai_enlarge::Runtime,
     /// The Concept to Vector panel's settings and its run off the UI thread ([`panels::concept_vector`]).
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
@@ -377,12 +380,6 @@ pub struct VectorcraftApp {
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
-    /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) artcraft_account: artcraft_account::Runtime,
-    /// The Generate Image panel ([`artcraft_generate`]). The web has none.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) artcraft_generate: artcraft_generate::Runtime,
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,

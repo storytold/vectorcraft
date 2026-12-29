@@ -286,7 +286,7 @@ fn mixed<T>(shown: Option<T>) -> Mixed<T> {
 /// A labelled select over `names` that shows entry `shown` (mixed for `None`) → the entry chosen
 /// in this pass.
 fn choose(ui: &mut Ui, label: &'static str, names: &[&'static str], shown: Option<usize>) -> Option<usize> {
-    let entries: Vec<Entry<u8>> = names.iter().zip(0u8..).map(|(name, i)| Entry::new(i, *name)).collect();
+    let entries: Vec<Entry<u8>> = names.iter().zip(0u8..).map(|(name, i)| Entry::new(i, tl!(*name))).collect();
     let shown = shown.and_then(|i| u8::try_from(i).ok());
     Field::new(label)
         .show(ui, |ui, _| Select::new(label, Bind::given(mixed(shown)), &entries).show(ui))

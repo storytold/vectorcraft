@@ -1,6 +1,7 @@
 //! Downloads of fonts into the font store the Craft apps share (craft-libs `craft-font-store`), one download at a time
-//! on a thread of its own. A font is looked up in the font list built into the app, without a request, by its exact
-//! family and style or by a PostScript name, including one split into family and style ([`find`]).
+//! on a thread of its own. A font is looked up in the store's font list, without a request, by its exact family and
+//! style or by a PostScript name, including one split into family and style ([`find`]). The list is the one the Fonts
+//! panel shows: the built-in one or a newer signed one, with the sources the person added.
 //!
 //! The store requests nothing until the person using a Craft app allowed downloads. [`Runtime::start`] allows them for
 //! the person's own click ([`Caller::User`]) while no choice was made yet; once the person turned them off, only
@@ -13,8 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 pub(crate) use craft::font_store::Caller;
-use craft::font_store::{Cancel, Error, Face, Family, FontFile, FontStore, Index, IndexError, Network, parse_style};
+use craft::font_store::{Cancel, Error, Face, Family, FontFile, FontStore, Index, Network, Trust, parse_style};
 
+/// Why a download did not start: the font list now gives the font another file than the one that was asked for.
+pub(crate) const OFFER_CHANGED: &str = "The font list changed. Check where the font comes from now, then download it again";
 /// Why an agent can't turn downloads on.
 pub(crate) const ONLY_THE_PERSON: &str =
     "Only you can turn on font downloads: click the button yourself. Agents can download fonts once they are on.";
@@ -59,8 +62,8 @@ pub(crate) trait Store: Send + Sync {
     fn access(&self) -> Access;
     /// Allows downloads, for every Craft app. Fails for an agent.
     fn turn_on(&self, caller: Caller) -> Result<(), Error>;
-    /// The fonts that can be downloaded, with no request.
-    fn index(&self) -> Result<Index, IndexError>;
+    /// The fonts that can be downloaded, with no request, or why there are none, in English.
+    fn index(&self) -> Result<Index, String>;
     /// Downloads, checks and installs the file of `face`, calling `progress` with the bytes done. A file that is
     /// installed already is not requested.
     fn install(&self, caller: Caller, index: &Index, face: Face<'_>, cancel: &Cancel, progress: &mut dyn FnMut(u64)) -> Result<(), Error>;
@@ -107,8 +110,13 @@ impl Store for SharedStore {
         self.of(caller).enable_network()
     }
 
-    fn index(&self) -> Result<Index, IndexError> {
-        Index::bundled()
+    fn index(&self) -> Result<Index, String> {
+        // A source that can't be read is one of the index's problems, and the other sources are still there.
+        let index = self.person.current_indexes(&Trust::compiled());
+        match index.problems().first() {
+            Some(problem) if index.families().is_empty() => Err(problem.error.clone()),
+            _ => Ok(index),
+        }
     }
 
     fn install(&self, caller: Caller, index: &Index, face: Face<'_>, cancel: &Cancel, progress: &mut dyn FnMut(u64)) -> Result<(), Error> {
@@ -117,17 +125,30 @@ impl Store for SharedStore {
 }
 
 /// A font as a document names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Font {
     pub family: String,
     pub style: String,
 }
 
+/// A file of the font list ([`file_key`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct FileKey {
+    /// The source's ID.
+    source: String,
+    family: String,
+    sha256: String,
+}
+
 /// What the font list says about a font that can be downloaded.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Offer {
+    /// Identifies the file by source, family, and SHA-256 digest.
+    pub file: FileKey,
     /// The source's name.
     pub source: String,
+    /// The person added the source: nobody reviewed its fonts, and it chose its name itself.
+    pub added: bool,
     /// The license's SPDX identifier, or the list's own one when it has none.
     pub license: String,
     /// The file's size in bytes.
@@ -137,15 +158,25 @@ pub(crate) struct Offer {
 /// The font index with a lookup table for normalized PostScript names.
 pub(crate) struct FontList {
     index: Index,
-    /// The first family and file positions for each name, or `None` if different families share it.
+    /// The first family and file positions for each name, or `None` if different families share it. A source the person
+    /// added only gives names that no built-in source has.
     postscript: HashMap<String, Option<(usize, usize)>>,
 }
 
 impl FontList {
     fn new(index: Index) -> Self {
+        let mut postscript = Self::names(&index, false);
+        for (name, hit) in Self::names(&index, true) {
+            postscript.entry(name).or_insert(hit);
+        }
+        Self { index, postscript }
+    }
+
+    /// The PostScript names in the sources the person `added`, or else in the built-in ones.
+    fn names(index: &Index, added: bool) -> HashMap<String, Option<(usize, usize)>> {
         let mut postscript = HashMap::new();
         let families = index.families();
-        for (family_pos, family) in families.iter().enumerate() {
+        for (family_pos, family) in families.iter().enumerate().filter(|(_, family)| is_added(index, family) == added) {
             for (file_pos, file) in family.files.iter().enumerate() {
                 for name in &file.postscript {
                     let hit = postscript.entry(plain(name)).or_insert(Some((family_pos, file_pos)));
@@ -158,7 +189,7 @@ impl FontList {
                 }
             }
         }
-        Self { index, postscript }
+        postscript
     }
 
     /// Looks up a normalized PostScript name shared by at most one family name.
@@ -168,6 +199,11 @@ impl FontList {
         let file = family.files.get(file_pos)?;
         Some(Face { family, file })
     }
+}
+
+/// Is `family` from a source the person added?
+fn is_added(index: &Index, family: &Family) -> bool {
+    index.source_of(family).is_some_and(|source| source.user_url.is_some())
 }
 
 /// Letters and digits only, in lowercase.
@@ -260,14 +296,26 @@ fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
     name == wanted && file.weight == weight && file.is_italic() == italic
 }
 
-/// Finds the exact family and style, preferring a static file over a variable file in that family.
+/// Finds `font` in the built-in sources, and in those the person added only when no built-in one has it.
+fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
+    [false, true].into_iter().find_map(|added| find_in(list, font, added))
+}
+
+/// Finds the exact family and style in the sources the person `added` or else in the built-in ones, preferring a static
+/// file over a variable file in that family. Of sources that have the family under the same name, the first in the
+/// list's order with the style gives it.
 /// Then tries the family and style joined as in `FontDb::canonical_alias`. If the family was
 /// found, the joined name must belong to that same family. Only unknown families can use the
 /// family alone as a PostScript name.
-fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
+fn find_in<'a>(list: &'a FontList, font: &Font, added: bool) -> Option<Face<'a>> {
     let mut family_found = false;
     for family in list.index.families_named(&font.family) {
-        family_found = true;
+        let here = is_added(&list.index, family) == added;
+        // A family of a built-in source is known to the added ones.
+        family_found |= here || added;
+        if !here {
+            continue;
+        }
         let mut named = family.files.iter().filter(|file| names_style(family, file, &font.style));
         let first = named.next();
         if let Some(file) = first.filter(|file| !file.is_variable()).or_else(|| named.find(|file| !file.is_variable())).or(first) {
@@ -276,8 +324,9 @@ fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
     }
     let family = plain(&font.family);
     let style = plain(&font.style);
+    let by_postscript = |name: &str| list.by_postscript(name).filter(|face| is_added(&list.index, face.family) == added);
     if !style.is_empty()
-        && let Some(face) = list.by_postscript(&format!("{family}{style}"))
+        && let Some(face) = by_postscript(&format!("{family}{style}"))
         && (!family_found || face.family.family.eq_ignore_ascii_case(&font.family))
     {
         return Some(face);
@@ -286,7 +335,7 @@ fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
         return None;
     }
     // A PostScript name that is also its family's name, written another way, gives only the style asked for.
-    list.by_postscript(&family).filter(|face| plain(&face.family.family) != family || names_style(face.family, face.file, &font.style))
+    by_postscript(&family).filter(|face| plain(&face.family.family) != family || names_style(face.family, face.file, &font.style))
 }
 
 /// What the font list offers for `font`.
@@ -299,7 +348,7 @@ pub(crate) fn offer(list: &FontList, font: &Font) -> Option<Offer> {
         (None, other) => other.to_string(),
     };
     let source = list.index.source_of(family).map_or_else(|| family.source.clone(), |source| source.name.clone());
-    Some(Offer { source, license, size: file.size })
+    Some(Offer { file: file_key(Face { family, file }), source, added: is_added(&list.index, family), license, size: file.size })
 }
 
 /// Why a font did not download, in English.
@@ -410,6 +459,8 @@ pub struct Runtime {
     store: Option<Option<Arc<dyn Store>>>,
     last_access: Option<Access>,
     list: List,
+    /// How many times the font list changed ([`Runtime::list_changed`]).
+    list_version: u64,
     job: Option<Job>,
     last_id: u64,
 }
@@ -445,7 +496,7 @@ impl Runtime {
     pub(crate) fn index(&mut self) -> Result<Option<Arc<FontList>>, String> {
         if matches!(self.list, List::NotRead) {
             let Some(store) = self.store() else { return Ok(None) };
-            self.list = match Worker::spawn("font-list", move || store.index().map(FontList::new).map_err(|e| e.to_string())) {
+            self.list = match Worker::spawn("font-list", move || store.index().map(FontList::new)) {
                 Ok(worker) => List::Reading(worker),
                 Err(e) => List::Failed(e),
             };
@@ -475,6 +526,18 @@ impl Runtime {
         if !matches!(&self.list, List::Reading(worker) if !worker.is_finished()) {
             self.list = List::NotRead;
         }
+    }
+
+    /// The Fonts panel updated the font list, or a source was added or removed: the list is read again when next asked
+    /// for, also when it is being read now.
+    pub(crate) fn list_changed(&mut self) {
+        self.list = List::NotRead;
+        self.list_version += 1;
+    }
+
+    /// Which font list [`Self::index`] gives: another number once the list changed, so what was looked up before is old.
+    pub(crate) fn list_version(&self) -> u64 {
+        self.list_version
     }
 
     /// Allows downloads, for every Craft app.
@@ -511,15 +574,19 @@ impl Runtime {
         }
     }
 
-    /// Downloads `fonts`, off the UI thread → the download's id. Every refusal comes before the first request. The
+    /// Downloads the fonts `asked` for, each with the offer it was chosen by, off the UI thread → the download's id.
+    /// Every refusal comes before the first request, also the one of a font the list now offers otherwise. The
     /// person's own click allows downloads when no choice was made yet and `shown`, the access the person saw as they
     /// clicked, said so.
-    pub(crate) fn start(&mut self, caller: Caller, shown: Option<Access>, asked: Vec<Font>) -> Result<u64, String> {
+    pub(crate) fn start(&mut self, caller: Caller, shown: Option<Access>, asked: Vec<(Font, Offer)>) -> Result<u64, String> {
         self.init_store();
         let store = self.ready_store()?.clone();
         let list = self.index()?.ok_or(NOT_READ)?;
         let mut fonts: Vec<Font> = Vec::with_capacity(asked.len());
-        for font in asked {
+        for (font, chosen) in asked {
+            if offer(&list, &font).is_some_and(|now| now != chosen) {
+                return Err(OFFER_CHANGED.to_string());
+            }
             if !fonts.contains(&font) {
                 fonts.push(font);
             }
@@ -609,9 +676,9 @@ impl Drop for Runtime {
     }
 }
 
-/// Identifies a file as installed in the store, where each family has its own copy.
-fn file_key(face: Face<'_>) -> (&str, &str) {
-    (face.family.family.as_str(), face.file.sha256.as_str())
+/// Identifies a file as installed in the store, where each source's family has its own copy.
+fn file_key(face: Face<'_>) -> FileKey {
+    FileKey { source: face.family.source.clone(), family: face.family.family.clone(), sha256: face.file.sha256.clone() }
 }
 
 /// Attempts each family's file once and records its outcome for each requested font in order.

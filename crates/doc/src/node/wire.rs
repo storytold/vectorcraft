@@ -82,6 +82,7 @@ impl Serialize for Node {
             is_default(&e.pixel_aligned),
             e.color_mask.is_none(),
             is_default(&e.warp_piece),
+            e.warp_outline.is_none(),
             is_default(&e.clip_pieces),
             is_default(&e.clip_intersect),
             is_default(&e.clip_wrapper),
@@ -161,6 +162,7 @@ impl Serialize for Node {
         field!("pixel_aligned", &e.pixel_aligned);
         field!("color_mask", &e.color_mask);
         field!("warp_piece", &e.warp_piece);
+        field!("warp_outline", &e.warp_outline);
         field!("clip_pieces", &e.clip_pieces);
         field!("clip_intersect", &e.clip_intersect);
         field!("clip_wrapper", &e.clip_wrapper);
@@ -178,6 +180,13 @@ impl Serialize for Node {
 /// 4M (about 1 GB of the smallest objects), 512K in the web build. Paths have their own anchor budget
 /// ([`craft_geom::path::MAX_READ_ANCHORS`]); this one bounds the objects themselves.
 pub const MAX_READ_NODES: usize = if cfg!(target_arch = "wasm32") { 512 << 10 } else { 4 << 20 };
+
+/// The most objects and path anchors a document may have to be saved as a native file. The web app
+/// reads every file as one chunk, so it has the limits of one: [`MAX_READ_NODES`] and
+/// [`craft_geom::path::MAX_READ_ANCHORS`]. On the desktop they are `None`: a longer file may hold more,
+/// and what a save writes takes enough bytes to stay within the limits for its length ([`Chunks`]).
+pub const SAVE_LIMITS: Option<(usize, usize)> =
+    if cfg!(target_family = "wasm") { Some((MAX_READ_NODES, craft_geom::path::MAX_READ_ANCHORS)) } else { None };
 
 /// How many times the free memory is checked while as many objects as one chunk may hold are read, past
 /// the first chunk's.
@@ -398,6 +407,8 @@ pub(super) struct NodeWire {
     #[serde(default)]
     warp_piece: bool,
     #[serde(default)]
+    warp_outline: Option<[[f32; 2]; 3]>,
+    #[serde(default)]
     clip_pieces: bool,
     #[serde(default)]
     clip_intersect: bool,
@@ -406,7 +417,7 @@ pub(super) struct NodeWire {
     #[serde(default)]
     clip_paint_bounds: Option<Box<ClipPaintBounds>>,
     #[serde(default, deserialize_with = "image_corners")]
-    image_quad: Option<Box<[craft_geom::Point; 4]>>,
+    image_quad: Option<SavedCorners>,
     /// Kept for images only.
     #[serde(default)]
     embedded_profile: bool,
@@ -426,12 +437,31 @@ fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_
     serde_json::Value::deserialize(d).map(Some)
 }
 
-/// A distorted image's corners as a file holds them: a list of exactly four points, else none (the
-/// image is then placed by its transform). A point is `[x, y]` or `{"x": x, "y": y}`. A value that
-/// is not a list, or a list with an entry that is not a point, is none too. Values that are not
+/// A value saved as an image's corners that is not four points.
+struct NoCorners;
+
+/// The corners that a file holds for an image.
+type SavedCorners = Result<Box<[craft_geom::Point; 4]>, NoCorners>;
+
+/// The distortion of image `im` from the corners a file holds. `None` without any, and for corners the
+/// image cannot take, so that a later transform cannot make them its own: the image is then placed by
+/// its transform, and [`crate::lost::counting`] counts it.
+fn usable_corners(im: &super::ImageObject, saved: Option<SavedCorners>) -> Option<Box<[craft_geom::Point; 4]>> {
+    match saved? {
+        Ok(q) if crate::image_quad::check_for(im, &q).is_ok() => Some(q),
+        _ => {
+            crate::lost::count(|lost| lost.distortions += 1);
+            None
+        }
+    }
+}
+
+/// A distorted image's corners as a file holds them: a list of exactly four points, else
+/// [`NoCorners`]. A null is none. A point is `[x, y]` or `{"x": x, "y": y}`. A value that is not a
+/// list, or a list with an entry that is not a point, is [`NoCorners`] too. Values that are not
 /// taken are skipped as they are read, without being kept in memory, and at most four entries of a
 /// longer list are decoded.
-fn image_corners<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<[craft_geom::Point; 4]>>, D::Error> {
+fn image_corners<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SavedCorners>, D::Error> {
     use craft_geom::Point;
     use serde::de::{Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
     use std::fmt::{Formatter, Result as FmtResult};
@@ -589,9 +619,6 @@ fn image_corners<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<[c
         fn expecting(&self, f: &mut Formatter) -> FmtResult {
             f.write_str("a list of points")
         }
-        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            d.deserialize_any(Corners)
-        }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut points = Vec::with_capacity(4);
             let mut malformed = false;
@@ -604,20 +631,40 @@ fn image_corners<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<[c
             }
             // A malformed or fifth entry drops the field, so the rest is skipped without decoding it.
             let extra = rest_of_list(seq)?;
-            Ok(if extra || malformed { None } else { <[Point; 4]>::try_from(points).ok().map(Box::new) })
+            Ok(match <[Point; 4]>::try_from(points) {
+                Ok(q) if !extra && !malformed => Some(Box::new(q)),
+                _ => None,
+            })
         }
         none_for!(scalars);
         none_for!(numbers);
         none_for!(maps 'de);
     }
-    d.deserialize_option(Corners)
+
+    /// The field: a null, or the corners.
+    struct Field;
+    impl<'de> Visitor<'de> for Field {
+        type Value = Option<SavedCorners>;
+        fn expecting(&self, f: &mut Formatter) -> FmtResult {
+            f.write_str("a list of points")
+        }
+        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(Corners).map(|corners| Some(corners.ok_or(NoCorners)))
+        }
+    }
+    d.deserialize_option(Field)
 }
 
 impl From<NodeWire> for Node {
     fn from(mut w: NodeWire) -> Self {
-        // Corners an image cannot take are dropped, so a later transform cannot make them its own.
         let image_quad = match &w.kind {
-            NodeKind::Image(im) => w.image_quad.filter(|q| crate::image_quad::check_for(im, q).is_ok()),
+            NodeKind::Image(im) => usable_corners(im, w.image_quad),
             _ => None,
         };
         let extras = NodeExtras {
@@ -651,6 +698,7 @@ impl From<NodeWire> for Node {
             inline_art: false,
             operand_instance: false,
             outlined_text_stroke: false,
+            clip_type_paint: false,
             shape_source: None,
             woven: vec![],
             hidden_text_strokes: false,
@@ -700,10 +748,11 @@ impl From<NodeWire> for Node {
             mounted_stroke_path: None,
             mounted_source_xf: None,
             mounted_live_source: None,
-            envelope_edit_margin: w.envelope_edit_margin,
+            envelope_edit_margin: w.envelope_edit_margin.filter(|m| !m.iter().any(|v| !v.is_finite())),
             pixel_aligned: w.pixel_aligned,
             color_mask: w.color_mask,
             warp_piece: w.warp_piece,
+            warp_outline: w.warp_outline.filter(|t| !t.as_flattened().iter().any(|v| !v.is_finite())),
             clip_pieces: w.clip_pieces,
             // Marks another kind of node holds are cleared below ([`Node::drop_marks_of_other_kinds`]).
             clip_intersect: w.clip_intersect,

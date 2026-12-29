@@ -3,13 +3,18 @@ use crate::closed_docs;
 use crate::doc_windows::{self, GRAB, Win};
 use crate::panel_drag::PanelDrag;
 use craft::host::target::{Caps, Os};
+use craft::theme::ControlSize;
 use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, SideLabel};
+use craft::ui::form::Field;
+use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::windows::{WindowAction, WindowHost, shell_of};
 use craft::ui::tabs::{DocumentTab, DocumentTabs, DocumentTabsEvent};
+use craft::ui::text::NumberField;
+use craft::ui::value_drag::Slider;
 
 /// [`view_tab_title`] for a document with one view.
 #[cfg(test)]
@@ -361,11 +366,44 @@ pub(crate) fn canvas_bars(app: &mut VectorcraftApp, ui: &mut Ui) {
     crate::language_packs::bar(app, ui, view.rect);
 }
 
+/// Forgets an edit of Dim others that has not ended when the pass that ends did not draw the isolation bar: its
+/// control is gone, and the edit with it. The canvas goes back to the saved opacity in the next pass.
+pub(crate) fn drop_unshown_dim(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if !std::mem::take(&mut app.ui.isolation_dim_shown) && app.ui.isolation_dim_drag.take().is_some() {
+        ctx.request_repaint();
+    }
+}
+
+fn read_dim_events<T: Copy>(
+    events: &craft::behavior::EditEvents<T>,
+    to_f64: impl Fn(T) -> Option<f64>,
+    dim_update: &mut Option<(f64, bool)>,
+    dim_canceled: &mut bool,
+    dim_interacted: &mut bool,
+) {
+    if let Some(x) = events.committed().and_then(|v| to_f64(*v)) {
+        *dim_update = Some((x.clamp(0.0, 100.0), true));
+        *dim_interacted = true;
+    } else if events.iter().any(|e| matches!(e, craft::behavior::EditEvent::Cancel { .. })) {
+        *dim_canceled = true;
+    } else if let Some(x) = events.value().and_then(|v| to_f64(*v)) {
+        *dim_update = Some((x.clamp(0.0, 100.0), false));
+        *dim_interacted = true;
+    }
+}
+
 /// The isolation mode breadcrumb bar. It is drawn over the top of `area` (the canvas), after the
 /// canvas, so entering isolation mode does not change the canvas's size (#3126).
 pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
-    let Some(st) = app.session.active() else { return };
-    let Some(iso) = st.isolation else { return };
+    let Some(st) = app.session.active() else {
+        app.ui.isolation_dim_drag = None;
+        return;
+    };
+    let Some(iso) = st.isolation else {
+        app.ui.isolation_dim_drag = None;
+        return;
+    };
+    app.ui.isolation_dim_shown = true;
     let ancestry = st.doc.ancestry(iso).unwrap_or_default();
     // Each crumb's node, whether it is a layer, and its name; a crumb's value in the bar is its index.
     let mut crumbs: Vec<(Option<vectorcraft_doc::NodeId>, bool, String)> =
@@ -400,14 +438,23 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
     } else {
         tl!("Exit Isolation Mode")
     };
+    let mask_editing = st.doc.mask_edit.is_some();
+    let pattern_tile_isolated = st.doc.pattern_edit.as_ref().is_some_and(|e| e.layer == iso);
+    let hide_dim = mask_editing || pattern_tile_isolated;
     let entries: Vec<Entry<usize>> = crumbs.iter().enumerate().map(|(i, (_, _, name))| Entry::new(i, name.clone())).collect();
     let mut nav: Option<(&str, serde_json::Value)> = None;
     let mut pattern_cmd: Option<&str> = None;
+    let dim_now = app.ui.isolation_dim_drag.unwrap_or(app.session.prefs.isolation_dim_opacity).clamp(0.0, 100.0);
+    let mut dim_update: Option<(f64, bool)> = None;
+    let mut dim_canceled = false;
+    let mut dim_interacted = false;
     // A child of `ui` that allocates nothing in it, so the bar takes no layout space from the canvas.
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
     // The bar must own empty-space presses ahead of the canvas beneath it.
-    let bar = Bar::new(tl!("Isolation mode"), BarKind::Options).background_press(BarBackgroundPress::Absorb).show(&mut bar_ui, |ui, _| {
-        Row::new().fill().show(ui, |ui, _| {
+    // In a canvas too narrow for one line, the controls go under the path, and on more lines when they need them.
+    let bar = Bar::new(tl!("Isolation mode"), BarKind::Options).wrap().align(RowAlign::SpaceBetween).background_press(BarBackgroundPress::Absorb);
+    let bar = bar.show(&mut bar_ui, |ui, _| {
+        Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
             if IconButton::new(craft::behavior::IconId::new("chevron_left")).label(back_name).show(ui).clicked() {
                 if pattern_edit.is_some() {
                     pattern_cmd = Some("object.pattern.done");
@@ -426,6 +473,40 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                     ("object.isolate", json!({ "id": target.0 }))
                 });
             }
+        });
+        if hide_dim && pattern_edit.is_none() {
+            return;
+        }
+        Row::new().wrap(true).show(ui, |ui, _| {
+            if !hide_dim {
+                let dim_row = Field::new(tl!("Dim others")).side(SideLabel::new()).show(ui, |ui, _| {
+                    Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+                        let slid = Slider::new(Bind::given(dim_now), 0.0..=100.0)
+                            .short(true)
+                            .step(1.0)
+                            .label(tl!("Dim others"))
+                            .id_salt("isolation-dim-slider")
+                            .show(ui);
+                        read_dim_events(&slid.events, Some, &mut dim_update, &mut dim_canceled, &mut dim_interacted);
+                        if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
+                            dim_interacted = true;
+                        }
+                        let pct = NumberField::new(tl!("Dim others"), Bind::given(Some(dim_now)))
+                            .size(ControlSize::Sm)
+                            .range(0.0..=100.0)
+                            .unit("%")
+                            .id_salt("isolation-dim-pct")
+                            .show(ui);
+                        read_dim_events(&pct.edit.events, |v| v, &mut dim_update, &mut dim_canceled, &mut dim_interacted);
+                        if pct.response.clicked() || pct.response.dragged() || pct.response.hovered() {
+                            dim_interacted = true;
+                        }
+                    });
+                });
+                if dim_row.output.hovered() || dim_row.output.clicked() || dim_row.output.dragged() {
+                    dim_interacted = true;
+                }
+            }
             if pattern_edit.is_some() {
                 for (label, cmd) in [("Save a Copy", "object.pattern.saveCopy"), ("Done", "object.pattern.done"), ("Cancel", "object.pattern.cancel")]
                 {
@@ -436,9 +517,20 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
             }
         });
     });
+    if hide_dim || dim_canceled {
+        app.ui.isolation_dim_drag = None;
+    } else if let Some((val, save)) = dim_update {
+        if save {
+            app.ui.isolation_dim_drag = None;
+            app.run("prefs.set", json!({ "key": "isolationDimOpacity", "value": val })).ok();
+            app.prefs_changed = true;
+        } else {
+            app.ui.isolation_dim_drag = Some(val);
+        }
+    }
     // A click on the background leaves isolation mode altogether, symbol editing mode included.
     // While a pattern is edited it does nothing: Save a Copy, Done and Cancel end pattern editing.
-    let leave = bar.output.response.clicked() && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none();
+    let leave = bar.output.response.clicked() && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none() && !dim_interacted;
     if let Some((cmd, params)) = nav {
         app.run(cmd, params).ok();
     }
@@ -467,5 +559,283 @@ fn leave_isolation(app: &mut VectorcraftApp) {
         if before.0.is_none() || before.3 || app.run("object.exitIsolation", json!({})).is_err() || state(app) == Some(before) {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers, vec2};
+
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+
+    fn isolated_app() -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 300, "height": 200 })).unwrap();
+        let rect_id = app.run("shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+        let group_id = app.run("object.group", json!({ "ids": [rect_id] })).unwrap()["id"].as_u64().unwrap();
+        app.run("object.isolate", json!({ "id": group_id })).unwrap();
+        assert!(app.session.active().unwrap().isolation.is_some());
+        app.prefs_changed = false;
+        app
+    }
+
+    fn draw_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 600.0));
+        isolation_bar(app, ui, area);
+    }
+
+    /// Pattern editing mode, with a group in the tile isolated when `in_group`.
+    fn pattern_app(in_group: bool) -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 400, "height": 200 })).unwrap();
+        let art = app.run("shape.rectangle", json!({ "x": 10, "y": 10, "width": 30, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({ "ids": [art] })).unwrap();
+        app.run("object.pattern.make", json!({ "name": "Dots", "width": 40, "height": 40 })).unwrap();
+        if in_group {
+            let member = app.run("shape.rectangle", json!({ "x": 12, "y": 12, "width": 8, "height": 8 })).unwrap()["id"].as_u64().unwrap();
+            let group = app.run("object.group", json!({ "ids": [member] })).unwrap()["id"].as_u64().unwrap();
+            app.run("object.isolate", json!({ "id": group })).unwrap();
+        }
+        assert!(app.session.active().unwrap().doc.pattern_edit.is_some());
+        app
+    }
+
+    /// Every control of the bar lies whole and apart from the others inside the canvas, whatever the canvas's width.
+    #[test]
+    fn every_control_of_the_bar_is_in_reach_in_a_narrow_canvas() {
+        for in_group in [false, true] {
+            for width in [260.0, 300.0, 360.0, 420.0, 500.0, 640.0, 1200.0] {
+                let case = format!("{width} wide, in a group: {in_group}");
+                let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.0));
+                let mut panel = Panel::showing(pattern_app(in_group), move |app, ui| isolation_bar(app, ui, area));
+                panel.room(area.size());
+                panel.frame();
+                panel.frame();
+                // The back arrow is Done too while a pattern is edited.
+                let mut controls: Vec<(&str, egui::Rect)> =
+                    ["Save a Copy", "Done", "Cancel"].into_iter().flat_map(|name| panel.rects(name).into_iter().map(move |r| (name, r))).collect();
+                assert_eq!(controls.len(), 4, "{case}: {controls:?}");
+                if in_group {
+                    controls.push(("slider", panel.rect_role("Dim others", Role::SLIDER)));
+                    controls.push(("percentage", panel.rect_role("Dim others", Role::SPIN_BUTTON)));
+                }
+                for (i, (name, rect)) in controls.iter().enumerate() {
+                    assert!(rect.is_positive() && area.contains_rect(*rect), "{case}: {name} at {rect:?}");
+                    for (other, at) in &controls[..i] {
+                        assert!(!rect.shrink(1.0).intersects(at.shrink(1.0)), "{case}: {name} at {rect:?} and {other} at {at:?}");
+                    }
+                }
+                panel.click_role("Cancel", Role::BUTTON);
+                assert!(panel.app().session.active().unwrap().doc.pattern_edit.is_none(), "{case}: Cancel ends pattern editing");
+            }
+        }
+    }
+
+    /// With room for the whole bar, the path and the buttons share one line, the buttons at its end.
+    #[test]
+    fn a_wide_bar_keeps_its_controls_on_one_line() {
+        let mut panel = Panel::new(pattern_app(true), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+        let cancel = panel.rect_role("Cancel", Role::BUTTON);
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        let path = panel.rect("Isolation path");
+        assert!(path.y_range().contains(cancel.center().y) && path.y_range().contains(slider.center().y), "{path:?}, {slider:?}, {cancel:?}");
+        assert!(path.right() <= slider.left() && slider.right() < cancel.left() && cancel.right() > 1100.0, "{path:?}, {slider:?}, {cancel:?}");
+    }
+
+    /// When the bar stops showing during a wheel edit of Dim others, as in Presentation Mode, the canvas goes back to
+    /// the saved opacity.
+    #[test]
+    fn dim_others_clears_pending_wheel_preview_when_the_bar_is_not_drawn() {
+        let mut panel = Panel::new(isolated_app(), VectorcraftApp::ui);
+        panel.exact_window(vec2(1400.0, 900.0)).room(vec2(1400.0, 900.0));
+        panel.frame();
+        panel.frame();
+        let saved = panel.app().session.prefs.isolation_dim_opacity;
+        panel.focus_role("Dim others", Role::SLIDER);
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.frame_with(vec![egui::Event::PointerMoved(slider.center()), craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_some(), "the wheel edit is pending");
+
+        panel.app().run("view.presentation", json!({})).unwrap();
+        panel.frame();
+        assert!(!panel.shows_role("Dim others", Role::SLIDER), "Presentation Mode hides the bar");
+        assert!(panel.app().session.active().unwrap().isolation.is_some(), "the group stays isolated");
+        assert_eq!(panel.app().ui.isolation_dim_drag, None, "the canvas shows the saved opacity");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved).abs() < 1e-6, "the preference keeps its value");
+    }
+
+    #[test]
+    fn dim_others_control_saves_preference_and_stays_in_isolation_mode() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        assert!(panel.shows_role("Dim others", Role::SLIDER));
+        assert!(panel.shows_role("Dim others", Role::SPIN_BUTTON));
+
+        // Clicking the slider stays in isolation mode and updates the preference.
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.click_at(egui::pos2(slider.left() + slider.width() * 0.2, slider.center().y));
+        {
+            let app = panel.app();
+            assert!(app.session.active().unwrap().isolation.is_some(), "clicking the slider stays in isolation mode");
+            assert!(app.session.prefs.isolation_dim_opacity < 45.0, "slider click updates isolationDimOpacity");
+        }
+
+        // Clicking and editing the percentage field stays in isolation mode and saves the preference.
+        panel.app().prefs_changed = false;
+        panel.click_role("Dim others", Role::SPIN_BUTTON);
+        assert!(panel.app().session.active().unwrap().isolation.is_some(), "clicking the field stays in isolation mode");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("25");
+        panel.key(Key::Enter, Modifiers::NONE);
+        let app = panel.app();
+        assert!(app.session.active().unwrap().isolation.is_some(), "committing the field stays in isolation mode");
+        assert!((app.session.prefs.isolation_dim_opacity - 25.0).abs() < 1e-6, "got {}", app.session.prefs.isolation_dim_opacity);
+        assert!(app.prefs_changed, "committing the field marks prefs_changed");
+    }
+
+    #[test]
+    fn dim_others_drag_stays_out_of_prefs_until_released() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        let from = egui::pos2(slider.center().x, slider.center().y);
+        let to = egui::pos2(slider.left() + slider.width() * 0.2, slider.center().y);
+        panel.drag_hold_between(from, to);
+        {
+            let app = panel.app();
+            assert!(app.ui.isolation_dim_drag.is_some_and(|v| v < 45.0), "drag updates preview state: {:?}", app.ui.isolation_dim_drag);
+            assert!((app.session.prefs.isolation_dim_opacity - 50.0).abs() < 1e-6, "drag must not mutate session.prefs");
+            assert!(!app.prefs_changed, "drag must not mark prefs_changed");
+        }
+
+        panel.release();
+        let app = panel.app();
+        assert!(app.ui.isolation_dim_drag.is_none(), "release clears drag preview");
+        assert!(app.session.prefs.isolation_dim_opacity < 45.0, "release commits to session.prefs");
+        assert!(app.prefs_changed, "release marks prefs_changed");
+    }
+
+    #[test]
+    fn bar_background_click_exits_isolation_even_when_pct_field_has_focus() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.click_role("Dim others", Role::SPIN_BUTTON);
+        assert!(panel.app().session.active().unwrap().isolation.is_some(), "clicking field stays in isolation mode");
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        // Click empty bar space well to the left of the controls.
+        panel.click_at(egui::pos2(slider.left() - 250.0, slider.center().y));
+        assert!(panel.app().session.active().unwrap().isolation.is_none(), "clicking empty bar exits isolation mode");
+    }
+
+    #[test]
+    fn dim_others_hidden_while_editing_opacity_mask() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 300, "height": 200 })).unwrap();
+        let art = app.run("shape.rectangle", json!({ "x": 10, "y": 10, "width": 50, "height": 50 })).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({ "ids": [art] })).unwrap();
+        app.run("transparency.makeOpacityMask", json!({})).unwrap();
+        assert!(app.session.active().unwrap().doc.mask_edit.is_some());
+
+        let mut panel = Panel::new(app, draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+        assert!(!panel.shows_role("Dim others", Role::SLIDER), "hidden during opacity mask editing");
+        assert!(!panel.shows_role("Dim others", Role::SPIN_BUTTON), "hidden during opacity mask editing");
+    }
+
+    #[test]
+    fn dim_others_wheel_keeps_preview_between_frames_until_commit() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.focus_role("Dim others", Role::SLIDER);
+        panel.app().prefs_changed = false;
+        let saved_before = panel.app().session.prefs.isolation_dim_opacity;
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.frame_with(vec![egui::Event::PointerMoved(slider.center()), craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
+        let preview = panel.app().ui.isolation_dim_drag;
+        assert!(preview.is_some(), "wheel turn opens drag preview instead of committing immediately");
+        panel.frame();
+        assert_eq!(panel.app().ui.isolation_dim_drag, preview, "idle frame must not clear pending wheel preview");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved_before).abs() < 1e-6, "wheel preview stays out of prefs until commit");
+
+        panel.end_wheel();
+        assert!(panel.app().ui.isolation_dim_drag.is_none(), "ending wheel gesture clears preview");
+        assert_eq!(Some(panel.app().session.prefs.isolation_dim_opacity), preview, "ending wheel gesture commits preview to prefs");
+    }
+
+    #[test]
+    fn dim_others_pct_field_drag_stays_out_of_prefs_until_released() {
+        use craft::ui::runtime::env::{ScrubDrags, with_env};
+        fn draw_bar_with_field_scrub(app: &mut VectorcraftApp, ui: &mut Ui) {
+            with_env(
+                ui,
+                |env| {
+                    env.values.set(ScrubDrags::FieldAndLabel);
+                },
+                |ui| draw_bar(app, ui),
+            );
+        }
+        let mut panel = Panel::new(isolated_app(), draw_bar_with_field_scrub);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.drag_hold_role("Dim others", Role::SPIN_BUTTON, egui::vec2(-40.0, 0.0));
+        {
+            let app = panel.app();
+            assert!(app.ui.isolation_dim_drag.is_some_and(|v| v < 50.0), "field drag updates preview state: {:?}", app.ui.isolation_dim_drag);
+            assert!((app.session.prefs.isolation_dim_opacity - 50.0).abs() < 1e-6, "field drag must not mutate session.prefs");
+            assert!(!app.prefs_changed, "field drag must not mark prefs_changed");
+        }
+
+        panel.release();
+        let app = panel.app();
+        assert!(app.ui.isolation_dim_drag.is_none(), "release clears field drag preview");
+        assert!(app.session.prefs.isolation_dim_opacity < 50.0, "release commits field drag to session.prefs");
+        assert!(app.prefs_changed, "release marks prefs_changed");
+    }
+
+    #[test]
+    fn dim_others_clears_pending_wheel_preview_when_leaving_isolation() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.focus_role("Dim others", Role::SLIDER);
+        panel.app().prefs_changed = false;
+        let saved_before = panel.app().session.prefs.isolation_dim_opacity;
+        let group_id = panel.app().session.active().unwrap().isolation.unwrap().0;
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.frame_with(vec![egui::Event::PointerMoved(slider.center()), craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_some(), "wheel turn opens preview");
+
+        // Exit isolation before the wheel gesture commits.
+        panel.app().run("object.exitIsolation", json!({})).unwrap();
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_none(), "leaving isolation clears pending wheel preview");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved_before).abs() < 1e-6, "pending wheel preview must not commit on exit");
+
+        // Re-entering isolation sees the saved preference, not the discarded wheel preview.
+        panel.app().run("object.isolate", json!({ "id": group_id })).unwrap();
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_none(), "re-entering isolation keeps preview cleared");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved_before).abs() < 1e-6, "re-entering isolation keeps saved preference");
     }
 }

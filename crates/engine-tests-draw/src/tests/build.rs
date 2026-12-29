@@ -434,7 +434,47 @@ fn shape_builder_merge_leaves_a_locked_group_member() {
     assert!((area(&s, merged) - 10000.0).abs() < 1.0, "A whole: {}", area(&s, merged));
 }
 
-/// In a clip group, the clipping path stays and the merged shape stays inside the group.
+/// A selected path of a compound path with a hidden or locked path in it is left out by the commands and
+/// the tool, which keep the compound path as it is while they merge the other objects.
+#[test]
+fn shape_builder_leaves_a_compound_path_with_a_protected_path() {
+    for hide in [true, false] {
+        let mut s = session();
+        let (a, b) = two(&mut s);
+        let (c, e) = (rect(&mut s, 300.0, 300.0, 50.0, 50.0), rect(&mut s, 80.0, 0.0, 100.0, 100.0));
+        s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
+        let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let select = |s: &mut Session| s.doc_mut().unwrap().selection.set([a, b, e]);
+        let regions = |s: &mut Session| s.execute("shapeBuilder.regions", &json!({})).unwrap()["regions"].as_array().unwrap().len();
+        select(&mut s);
+        let whole = regions(&mut s);
+        s.edit("t", |d, _| {
+            let n = d.node_mut(c).unwrap();
+            if hide {
+                n.visible = false;
+            } else {
+                n.locked = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s);
+        assert_eq!(regions(&mut s), 3, "hidden: {hide}: only the two squares, which overlap");
+        assert!(whole > 3, "the compound path counts while its paths are editable: {whole}");
+
+        let (before, steps) = (node(&s, compound), s.doc().unwrap().history.undo.len());
+        let v = ViewInfo::default();
+        s.select_tool("shapeBuilder", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 25.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 170.0, 50.0), v).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "hidden: {hide}: the squares merge");
+        assert!(node(&s, compound) == before, "hidden: {hide}: the compound path stays as it was");
+    }
+}
+
+/// Members of a clip group merge as the clipping path shows them, and the merged shape stays inside
+/// the group, whose clipping path stays.
 #[test]
 fn shape_builder_merge_keeps_a_clip_groups_clipping_path() {
     let mut s = session();
@@ -442,12 +482,13 @@ fn shape_builder_merge_keeps_a_clip_groups_clipping_path() {
     let m = rect(&mut s, 0.0, 0.0, 120.0, 100.0);
     s.execute("select.set", &json!({"ids": [a.0, b.0, m.0]})).unwrap();
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    let r = s.execute("shapeBuilder.merge", &json!({"ids": [g.0], "points": [[25, 50], [125, 50]]})).unwrap();
+    let r = s.execute("shapeBuilder.merge", &json!({"ids": [a.0, b.0], "points": [[25, 50], [110, 50]]})).unwrap();
     let merged = NodeId(r["merged"].as_u64().unwrap());
     let gn = node(&s, g);
     let NodeKind::Group { children, clip: true } = &gn.kind else { panic!("a clip group: {:?}", gn.kind) };
     assert_eq!(vectorcraft_doc::split_clipping_path(children).map(|(c, _)| c.id), Some(m), "the clipping path");
     assert_eq!(parent(&s, merged), Some(g));
+    assert!((area(&s, merged) - 12000.0).abs() < 1.0, "the part the mask shows: {}", area(&s, merged));
 }
 
 /// A group goes when deleting regions leaves it empty, and stays while anything is left in it.
@@ -791,6 +832,23 @@ fn shape_builder_merges_a_large_selection_on_another_thread() {
     assert!(undated(&s) == undated(&direct), "the same document as the command gives");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(layer_children(&s), 40, "one undo step");
+}
+
+/// A find that does not select reads the document while the merge is computed, and leaves it pending.
+#[test]
+fn a_find_that_only_counts_leaves_a_merge_pending() {
+    let v = ViewInfo::default();
+    let mut s = session();
+    square_row(&mut s);
+    click_row(&mut s, v);
+    for (find, params) in [("document.find", json!({"kind": "group"})), ("art.find", json!({})), ("art.find", json!({"mode": "preview"}))] {
+        s.execute(find, &params).unwrap();
+        assert!(s.tool_editing(), "{find} {params}");
+        assert_eq!(layer_children(&s), 40, "{find} {params}");
+    }
+    s.execute("art.find", &json!({"mode": "replace"})).unwrap();
+    assert!(!s.tool_editing(), "a find that selects takes the merge first");
+    assert_eq!(layer_children(&s), 41);
 }
 
 /// What comes after a click whose merge is being computed on another thread waits for the merge
@@ -2134,9 +2192,10 @@ fn shape_builder_closes_open_paths_by_the_fill_rows_that_draw() {
         );
         let r = s.execute("shapeBuilder.regions", &json!({"openFilledAsClosed": false})).unwrap();
         assert_eq!((r["regions"].as_array().unwrap().len(), r["lines"].as_array().unwrap().len()), (0, 1), "{what}, option off: {r}");
-        let n = node(&s, p);
         for on in [true, false] {
-            let inputs = vectorcraft_tools::builder::merge_inputs(&s.doc().unwrap().doc, &[&n], on);
+            let d = &s.doc().unwrap().doc;
+            let (shapes, leaves) = vectorcraft_tools::builder::shape_builder_shapes(d, &[p], on);
+            let inputs = vectorcraft_tools::builder::merge_inputs(d, &leaves, &shapes, on);
             assert_eq!(inputs.iter().map(|i| i.fill_closes).collect::<Vec<_>>(), vec![closes && on], "{what}, option {on}");
         }
         let merged = s.execute("shapeBuilder.merge", &json!({"points": [[75, 25]]}));
@@ -4596,6 +4655,141 @@ fn live_paint_scoped_fill_and_stroke_skip_parts_with_the_paint() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(fill_at(&s, 25.0), red);
     assert_eq!((fill_at(&s, 75.0), fill_at(&s, 125.0)), (green.clone(), green));
+}
+
+/// `livePaint.fill` and `livePaint.strokeEdge` skip what a clipping mask around the group hides, at
+/// the point and along a drag, also where the edge of the mask runs along an edge of the group. With
+/// `outline` the mask hides nothing.
+#[test]
+fn live_paint_fill_and_stroke_skip_what_a_clipping_mask_hides() {
+    let mut s = session();
+    let below = live_squares(&mut s, &[200.0]);
+    let g = live_squares(&mut s, &[0.0, 50.0, 100.0]);
+    let mask = rect(&mut s, 0.0, 0.0, 100.0, 50.0);
+    s.execute("object.clippingMask.make", &json!({"ids": [g.0, mask.0]})).unwrap();
+    redo_waiting_and_saved(&mut s, g);
+    let mut before = snapshot(&s);
+    for (id, params) in [
+        ("livePaint.fill", json!({"group": g.0, "point": [125, 25], "color": "#00ff00"})),
+        ("livePaint.fill", json!({"ids": [g.0], "point": [125, 25], "color": "#00ff00"})),
+        ("livePaint.fill", json!({"ids": [below.0, g.0], "point": [125, 25], "color": "#00ff00"})),
+        ("livePaint.strokeEdge", json!({"group": g.0, "point": [150, 25], "color": "#00ff00"})),
+    ] {
+        assert!(s.execute(id, &params).is_err(), "{id} {params}");
+        assert_unchanged(&mut s, &mut before, id);
+    }
+    for (id, point) in [("livePaint.fill", [25, 25]), ("livePaint.strokeEdge", [50, 25])] {
+        for outline in [json!("yes"), Value::Null] {
+            let params = json!({"group": g.0, "point": point, "color": "#00ff00", "outline": outline});
+            let err = s.execute(id, &params).unwrap_err();
+            assert!(err.to_string().contains("`outline` must be true or false"), "{id} {params}: {err}");
+            assert_unchanged(&mut s, &mut before, id);
+        }
+    }
+    let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    let [left, middle, right] = faces_at(&s, g, &[(25.0, 25.0), (75.0, 25.0), (125.0, 25.0)])[..] else { panic!("three faces") };
+    let r = s.execute("livePaint.fill", &json!({"group": g.0, "point": [25, 25], "points": [[25, 25], [140, 25]], "color": "#00ff00"})).unwrap();
+    assert_eq!(r["count"], 2);
+    assert_eq!([left, middle, right].map(|f| fill_of(&s, f) == green), [true, true, false]);
+    let shown = [50.0, 100.0].map(|x| edges_in(&s, g, Rect::new(x, 0.0, x, 50.0)).len());
+    assert!(shown.iter().sum::<usize>() >= 2, "{shown:?}");
+    let drag = json!({"group": g.0, "point": [50, 25], "points": [[50, 25], [160, 25]], "color": "#00ff00", "width": 2});
+    assert_eq!(s.execute("livePaint.strokeEdge", &drag).unwrap()["count"], json!(shown.iter().sum::<usize>()));
+    let r = s.execute("livePaint.fill", &json!({"group": g.0, "point": [125, 25], "outline": true, "color": "#00ff00"})).unwrap();
+    assert_eq!(r["face"], json!(right.0));
+    assert_eq!(fill_of(&s, right), green);
+    let edge = vertical_edge(&s, g, 150.0);
+    assert_ne!(vectorcraft_tools::builder::lp_stroke_paint(&node(&s, edge)), green);
+    let stroke = json!({"group": g.0, "point": [150, 25], "outline": true, "color": "#00ff00", "width": 2});
+    let r = s.execute("livePaint.strokeEdge", &stroke).unwrap();
+    assert_eq!((&r["edge"], &r["count"]), (&json!(edge.0), &json!(1)));
+    assert_eq!(vectorcraft_tools::builder::lp_stroke_paint(&node(&s, edge)), green);
+}
+
+#[test]
+fn live_paint_fill_by_ids_refuses_a_point_only_a_masked_path_encloses() {
+    let mut s = session();
+    let hidden_at_point = rect(&mut s, 0.0, 0.0, 100.0, 50.0);
+    let mask = rect(&mut s, 0.0, 0.0, 40.0, 50.0);
+    s.execute("object.clippingMask.make", &json!({"ids": [hidden_at_point.0, mask.0]})).unwrap();
+    let front = rect(&mut s, 80.0, 0.0, 50.0, 50.0);
+    redo_waiting_and_saved(&mut s, front);
+    let mut before = snapshot(&s);
+    let params = json!({"ids": [hidden_at_point.0, front.0], "point": [60, 25], "color": "#00ff00"});
+    let err = s.execute("livePaint.fill", &params).unwrap_err();
+    assert!(err.to_string().contains("no Live Paint face at that point"), "{err}");
+    assert_unchanged(&mut s, &mut before, "fill by ids at a masked point");
+}
+
+#[test]
+fn live_paint_scopes_require_a_shown_start_and_can_reach_masked_parts() {
+    let mut s = session();
+    let g = live_squares(&mut s, &[0.0, 50.0]);
+    let edges = edges_in(&s, g, Rect::new(-1.0, -1.0, 101.0, 51.0));
+    paint_parts(&mut s, &edges, &Paint::None, &[]);
+    let mask = rect(&mut s, -10.0, -10.0, 50.0, 70.0);
+    s.execute("object.clippingMask.make", &json!({"ids": [g.0, mask.0]})).unwrap();
+    redo_waiting_and_saved(&mut s, g);
+    let mut before = snapshot(&s);
+    for (id, scope, point, message) in [
+        ("livePaint.fill", "connected", [75, 25], "no Live Paint face at that point"),
+        ("livePaint.strokeEdge", "samePaint", [100, 25], "no Live Paint edge near that point"),
+    ] {
+        let params = json!({"group": g.0, "scope": scope, "point": point, "color": "#00ff00"});
+        let err = s.execute(id, &params).unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+        assert_unchanged(&mut s, &mut before, id);
+    }
+
+    let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    let faces = faces_at(&s, g, &[(25.0, 25.0), (75.0, 25.0)]);
+    let r = s.execute("livePaint.fill", &json!({"group": g.0, "scope": "connected", "point": [25, 25], "color": "#00ff00"})).unwrap();
+    assert_eq!(r["count"], 2);
+    assert_eq!(faces.iter().map(|&f| fill_of(&s, f)).collect::<Vec<_>>(), [green.clone(), green.clone()]);
+
+    let params = json!({"group": g.0, "scope": "samePaint", "point": [0, 25], "color": "#00ff00", "width": 2});
+    let r = s.execute("livePaint.strokeEdge", &params).unwrap();
+    assert_eq!(r["count"], json!(edges.len()));
+    for x in [0.0, 100.0] {
+        let edge = vertical_edge(&s, g, x);
+        assert_eq!(vectorcraft_tools::builder::lp_stroke_paint(&node(&s, edge)), green, "{x}");
+    }
+}
+
+#[test]
+fn live_paint_fill_creates_a_group_inside_the_clip_and_paints_only_shown_faces() {
+    let mut s = session();
+    let squares = [0.0, 50.0, 100.0].map(|x| rect(&mut s, x, 0.0, 50.0, 50.0));
+    let original = fill_of(&s, squares[2]);
+    let ids = squares.map(|id| id.0);
+    let mask = rect(&mut s, 0.0, 0.0, 100.0, 50.0);
+    let r = s.execute("object.clippingMask.make", &json!({"ids": [ids[0], ids[1], ids[2], mask.0]})).unwrap();
+    let clip = NodeId(r["id"].as_u64().unwrap());
+    let params = json!({"ids": ids, "point": [25, 25], "points": [[25, 25], [140, 25]], "color": "#00ff00"});
+    let r = s.execute("livePaint.fill", &params).unwrap();
+    let group = NodeId(r["group"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(group), Some(clip));
+    assert_eq!(r["count"], 2);
+    let faces = faces_at(&s, group, &[(25.0, 25.0), (75.0, 25.0), (125.0, 25.0)]);
+    let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    assert_eq!(faces.into_iter().map(|f| fill_of(&s, f)).collect::<Vec<_>>(), [green.clone(), green, original]);
+}
+
+/// The chunks share a point in the hidden middle face between the two shown faces.
+#[test]
+fn live_paint_fill_resumes_inside_the_mask_after_a_chunk_break() {
+    let mut s = session();
+    let g = live_squares(&mut s, &[0.0, 50.0, 100.0]);
+    let mask = s.execute("path.create", &json!({"d": "M5,5 H45 V45 H5 Z M105,5 H145 V45 H105 Z"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.clippingMask.make", &json!({"ids": [g.0, mask]})).unwrap();
+    let [left, middle, right] = faces_at(&s, g, &[(25.0, 25.0), (75.0, 25.0), (125.0, 25.0)])[..] else { panic!("three faces") };
+    let hidden_fill = fill_of(&s, middle);
+    let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    let params = json!({"group": g.0, "point": [25, 25], "points": [[25, 25], [75, 25]],
+        "continuation": [[[75, 25], [125, 25]]], "color": "#00ff00"});
+    let r = s.execute("livePaint.fill", &params).unwrap();
+    assert_eq!((&r["face"], &r["count"]), (&json!(left.0), &json!(2)));
+    assert_eq!([left, middle, right].map(|f| fill_of(&s, f)), [green.clone(), hidden_fill, green]);
 }
 
 #[test]
@@ -9476,6 +9670,53 @@ fn image_trace_refuses_an_unknown_setting() {
         let e = s.execute(id, &library).unwrap_err().to_string();
         assert!(e.contains(&format!("`{id}`")) && e.contains("no swatch library"), "{e}");
     }
+}
+
+/// The `enlarge` setting of a recorded trace, a saved preset, a preset file or an object is left out without a warning,
+/// and a setting that never existed beside it is still an error.
+#[test]
+fn image_trace_leaves_out_the_removed_enlarge_setting() {
+    let clean = |s: &Session, r: &Value| {
+        assert_eq!((&r["warnings"], r.get("enlarge")), (&json!([]), None), "{r}");
+        let stored = node(s, NodeId(r["id"].as_u64().unwrap())).extras().trace.clone().unwrap();
+        assert_eq!((stored["params"].get("enlarge"), &stored["params"]["noise"]), (None, &json!(40)), "{stored}");
+    };
+    let mut s = session();
+    let img = image_doc(&mut s);
+    // A step an action or the journal recorded: its params, and the settings its saved preset had.
+    let recorded = json!({"id": img.0, "params": {"enlarge": true, "noise": 40}});
+    let r = s.execute("imageTrace.make", &recorded).unwrap();
+    clean(&s, &r);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let recorded = json!({"id": img.0, "preset": "Gone", "savedPreset": {"enlarge": true, "noise": 40}});
+    let r = s.execute("imageTrace.make", &recorded).unwrap();
+    clean(&s, &r);
+    // An object that holds the setting is traced again.
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let st = s.active_mut().unwrap();
+    let object = Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+    object.extras_mut().trace.as_mut().unwrap()["params"]["enlarge"] = json!(true);
+    let r = s.execute("imageTrace.make", &json!({"id": id.0, "params": {"enlarge": true, "noise": 40}})).unwrap();
+    clean(&s, &r);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("imageTrace.makeAndExpand", &json!({"id": img.0, "params": {"enlarge": false}})).unwrap();
+
+    // A saved preset, in a command, in the preferences and in a preset file.
+    let mut s = session();
+    s.execute("imageTrace.presets.save", &json!({"name": "Saved", "params": {"enlarge": true, "noise": 40}})).unwrap();
+    let mut prefs = s.prefs.to_json();
+    prefs["tracePresets"][0]["params"]["enlarge"] = json!(true);
+    let prefs: Prefs = serde_json::from_value(prefs).unwrap();
+    assert_eq!(prefs.trace_presets, s.prefs.trace_presets);
+    let file = json!({"format": "vctracepresets", "version": 1, "presets": [{"name": "File", "params": {"enlarge": true, "noise": 40}}]});
+    let r = s.execute("imageTrace.presets.import", &json!({"data": file.to_string()})).unwrap();
+    assert_eq!(r, json!({"imported": ["File"], "replaced": [], "skipped": []}));
+    assert_eq!(s.trace_preset("File").unwrap().params, s.trace_preset("Saved").unwrap().params);
+
+    let img = image_doc(&mut s);
+    let e = s.execute("imageTrace.make", &json!({"id": img.0, "params": {"enlarge": true, "enlarged": true}})).unwrap_err().to_string();
+    assert!(e.contains("unknown parameter `enlarged`") && !e.contains("`enlarge`"), "{e}");
 }
 
 /// A preset's settings, as imageTrace.presets lists them, trace when passed back whole, and the

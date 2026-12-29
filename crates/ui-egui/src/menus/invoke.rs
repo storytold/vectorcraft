@@ -6,7 +6,7 @@ use crate::panels::run_or_report;
 /// generic parameter dialog (fields = the defaults) instead of running immediately. A script of the
 /// Scripts folder runs, whatever its name ends with, and so does a proof setup saved in the Proof
 /// Setups folder. A plug-in command's item runs its command, which opens the plug-in's own dialog, and
-/// so does an Edit › Edit Colors › Recolor with Preset item.
+/// so does an Edit › Edit Colors › Recolor with Preset item. An Edit › Recorded Operations row plays its entry.
 pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
     let dialog = label.ends_with('…')
         && p.as_object().is_some_and(|o| !o.is_empty())
@@ -22,6 +22,7 @@ pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
                 | "ui.recolorDialog"
                 | crate::scripts_menu::COMMAND
                 | crate::dialogs::proof_setup::LOAD
+                | crate::panels::action_studio::PLAY_ENTRY
         );
     if dialog {
         return ("ui.paramDialog".into(), json!({"command": id, "label": label.trim_end_matches('…'), "params": p}));
@@ -348,22 +349,22 @@ pub(crate) fn snapping_options_opener(id: &str) -> Option<SnappingOptionsOpener>
     }
 }
 
-/// Reports why a set of construction guide angles cannot be chosen, and asks for the set when none is given. Returns
-/// whether it handled the command.
+/// Reports why a set of construction guide angles or a step of the angle ticks cannot be chosen, and asks for the set or
+/// the rotation step when none is given. Returns whether it handled the command.
 fn open_guide_angles(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
-    // A shortcut also runs a dimmed row: a set of angles says why it can't be chosen and stays as it is.
+    // A shortcut also runs a dimmed row: it says why its angles can't be chosen, and they stay as they are.
     if let Some(why) = super::smart_guides::off_reason(&app.session.prefs, id) {
         app.status(why);
         return true;
     }
-    // Construction Guide Angles with no set, as the command palette and a toolbar button run it, asks for the set the
-    // same way.
-    if id == super::smart_guides::ANGLES && p.as_object().is_none_or(|o| o.is_empty()) {
-        let set = super::smart_guides::ANGLE_SETS[super::smart_guides::angle_set(&app.session.prefs)].0;
-        run_or_report(app, "ui.paramDialog", json!({"command": id, "label": super::smart_guides::ANGLES_LABEL, "params": {"angles": set}}));
-        return true;
+    if !p.as_object().is_none_or(|o| o.is_empty()) {
+        return false;
     }
-    false
+    // Construction Guide Angles with no set, as the command palette and a toolbar button run it, asks for the set the
+    // same way, and so do the rotation steps, whose submenus have a row for it.
+    let Some(dialog) = super::smart_guides::dialog(&app.session.prefs, id) else { return false };
+    run_or_report(app, "ui.paramDialog", dialog);
+    true
 }
 
 /// Opens the dialogs for Envelope, Variables, Pathfinder, snapping options, type, graph and View commands, Playback

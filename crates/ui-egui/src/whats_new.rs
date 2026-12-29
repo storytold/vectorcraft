@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::i18n::Lang;
 use crate::panels::option_rows;
-use crate::{VectorcraftApp, ai_enlarge, brand, font_studio, panel_docking, panels, prefs_dialog, screen_color};
+use crate::{VectorcraftApp, brand, font_studio, panel_docking, panels, prefs_dialog, screen_color};
 
 mod features;
 
@@ -35,8 +35,6 @@ pub(crate) struct Runtime {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MadeFor {
     lang: Lang,
-    /// Image Trace offers AI Enlarge.
-    ai_enlarge: bool,
     /// The Eyedropper can pick a color outside the window.
     screen_colors: bool,
     /// The build reads AVIF images.
@@ -53,13 +51,19 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 pub(crate) fn listed(app: &mut VectorcraftApp) -> &WhatsNew {
     let now = MadeFor {
         lang: app.ui_language(),
-        ai_enlarge: ai_enlarge::offered(app),
         // In a browser, the Eyedropper does not read the screen outside the page.
         screen_colors: cfg!(not(target_arch = "wasm32")) && screen_color::available(app),
         avif: vectorcraft_engine::cmd::fileio::readable_format("avif").is_some(),
     };
     if app.whats_new.listed.as_ref().is_none_or(|(made, _)| *made != now) {
-        app.whats_new.listed = Some((now, list(now)));
+        let made = list(now);
+        // The entry about colors has another id where the screen cannot be read. In a list the user has read, it is not news.
+        if let (Some((_, before)), Some(ctx)) = (&app.whats_new.listed, &app.ui_ctx)
+            && before.unread(ctx) == 0
+        {
+            made.mark_seen(ctx);
+        }
+        app.whats_new.listed = Some((now, made));
     }
     &app.whats_new.listed.get_or_insert_with(|| (now, WhatsNew::default())).1
 }
@@ -141,9 +145,6 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
 fn shown(made: MadeFor) -> impl Iterator<Item = (&'static Section, &'static Feature)> {
     let has = move |when: When| match when {
         When::Always => true,
-        #[cfg(not(target_arch = "wasm32"))]
-        When::AiEnlarge => made.ai_enlarge,
-        When::NoAiEnlarge => !made.ai_enlarge,
         #[cfg(not(target_arch = "wasm32"))]
         When::ScreenColors => made.screen_colors,
         When::NoScreenColors => !made.screen_colors,

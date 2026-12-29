@@ -2524,7 +2524,6 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "area type needs a path that encloses an area"));
     }
     super::paint::check_keep_model(p, C)?;
-    check_numbers(p, &["size"], C)?;
     check_switches(p, &["vertical", "placeholder"], C)?;
     super::color_param(p, "color", C)?;
     let style = super::create::new_type_style(s, p, C)?;
@@ -2562,6 +2561,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         whole_width: 1.0,
         list_count: 0,
         file_fonts: None,
+        placed_composite_fonts: None,
         source_lines: None,
         cap_height_lines: !on_path,
         source_spacing: None,
@@ -2964,6 +2964,7 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             whole_width: t.whole_width,
             list_count: 0,
             file_fonts: None,
+            placed_composite_fonts: None,
             source_lines: None,
             cap_height_lines: false,
             source_spacing: None,

@@ -36,6 +36,46 @@ fn omitted_blend_steps_count_where_the_live_object_around_them_shows() {
     }
 }
 
+/// Type that an effect moves, whose first inline graphic holds a wide non-printing layer, keeps its
+/// layout when the page of the art's bounds leaves that layer out: the graphic after it, which ends the
+/// type, stays where the file draws it.
+#[test]
+fn a_page_of_the_arts_bounds_keeps_the_layout_of_inline_graphics_with_non_printing_layers() {
+    use craft_geom::{Point, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, InlineArt, LayerColor, Node, NodeKind, Symbol, TextObject, TextRun};
+
+    let mut doc = Document::new(400.0, 400.0);
+    let square = |doc: &mut Document, x: f64| {
+        let shape = shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0));
+        Arc::new(Node::path(doc.alloc_id(), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let (near, far, dot) = (square(&mut doc, 0.0), square(&mut doc, 180.0), square(&mut doc, 0.0));
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+    if let NodeKind::Layer { children, printable, .. } = &mut notes.kind {
+        *printable = false;
+        children.push(far);
+    }
+    let art = Arc::new(Node::group(doc.alloc_id(), vec![near, Arc::new(notes)]));
+    doc.symbols.push(Symbol { name: "Mixed".into(), art, dynamic: false });
+    doc.symbols.push(Symbol { name: "Dot".into(), art: dot, dynamic: false });
+    let mut text = TextObject::point(Point::new(50.0, 50.0), "", CharStyle::default());
+    text.runs = ["Mixed", "Dot"].map(|name| TextRun::inline(InlineArt::new(name), CharStyle { size: 20.0, ..Default::default() })).to_vec();
+    let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    text.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30.0}), visible: true });
+    doc.insert(doc.default_layer(), usize::MAX, text).unwrap();
+    doc.resolve_inline_art();
+
+    let bounds = |include: bool| {
+        let p = json!({"useArtboards": false, "includeNonPrinting": include, "createLayers": false});
+        super::pdf::art_page("document.exportPdf", &doc, &p).unwrap().unwrap().0.artboards[0].rect
+    };
+    let (printed, all) = (bounds(false), bounds(true));
+    assert!(all.width() > 210.0, "{all:?}");
+    assert!((printed.x1 - all.x1).abs() < 1e-6, "{printed:?} ends where {all:?} ends");
+}
+
 /// A non-printing layer in symbol art stays out of the PDF page bounds when an instance has a
 /// geometry effect of its own.
 #[test]
@@ -73,6 +113,14 @@ fn a_page_of_the_arts_bounds_leaves_out_non_printing_layers_in_symbols() {
     assert!(printed.width() < 50.0 && printed.height() < 50.0, "{printed:?}");
     let all = bounds(&doc, true);
     assert!(all.width() > 290.0 && all.height() > 290.0, "{all:?}");
+
+    // Scale about the center of the whole symbol, then crop to the printing path.
+    doc.node_mut(id).unwrap().appearance.effects[0].params = json!({"scaleH": 200.0});
+    let printing = Rect::new(-145.0, 10.0, -105.0, 30.0);
+    assert_eq!(bounds(&doc, false), printing);
+    assert_eq!(bounds(&doc, true), Rect::new(-145.0, 10.0, 475.0, 320.0));
+    assert_eq!(super::export_art_bounds(&doc, "hpgl"), Some(printing));
+    doc.node_mut(id).unwrap().appearance.effects[0].params = json!({"moveH": 0.0});
 
     // With 9-slice guides too.
     doc.set_symbol_nine_slice("Mixed", Some(vectorcraft_doc::SymbolNineSlice::default()));

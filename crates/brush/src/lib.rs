@@ -888,12 +888,13 @@ impl Brush {
             c.get("method").and_then(serde_json::Value::as_str) == Some("hueShift") && c.get("key").is_none_or(serde_json::Value::is_null)
         });
         if keyless {
-            // Read the art with the colorization field left out.
+            // Read the art with the colorization field left out. The read below counts what the art loses.
             let mut plain = v.clone();
             if let Some(o) = plain.as_object_mut() {
                 o.remove("colorization");
             }
-            let b = Brush::from_value(plain)?;
+            let (b, _) = vectorcraft_doc::lost::counting(|| Brush::from_value(plain));
+            let b = b?;
             let key = art_colors(b.art()).first().copied().unwrap_or(vectorcraft_color::Color::BLACK);
             if let Some(c) = v.get_mut("colorization").and_then(serde_json::Value::as_object_mut) {
                 c.insert("key".into(), serde_json::to_value(key)?);
@@ -1291,7 +1292,7 @@ fn replace_brush_art(brush: &mut Brush, art: &[Node]) {
 /// `doc` holds them.
 fn scope_brush(doc: &Document, brush: &mut Brush, key: &str) {
     for art in brush.art_mut() {
-        vectorcraft_doc::placed_document::rename_with_brushes(art, key);
+        vectorcraft_doc::placed_document::rename_with_brushes(art, doc, key);
         doc.relink_mounted_brush_art(key, art);
     }
 }
@@ -1328,6 +1329,35 @@ impl BrushLookup {
     pub fn pieces_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
         Some(composited(brush.art_along(doc, Some(path), &stroke, left)?, &stroke))
+    }
+
+    /// The tiles that the stroke's pattern brush can draw along `path`, each once, with the art in them
+    /// that is bent along a path. Closed paths use no start or end tiles, and paths without corners use
+    /// no corner tiles. A pattern brush does not draw the dashes of its stroke, so they change nothing
+    /// here. As in the pieces of a brush, the symbols and patterns that draw a brushed stroke are left
+    /// out. `None` for another kind of brush and without a brush.
+    pub fn tiles_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer) -> Option<Vec<Node>> {
+        let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
+        let brush = with_stroke_settings(&brush, &stroke);
+        let BrushKind::Pattern(pattern) = &brush.kind else { return None };
+        let drawn = warp::drawn_pattern_tiles(pattern, path);
+        let used = brush.numbered_art().into_iter().filter(|(tile, _)| drawn[*tile]);
+        let mut tiles: Vec<Node> = used.filter_map(|(_, art)| warp::tile_art(art)).collect();
+        leave_out_brushed(doc, &mut tiles, &mut Known::new());
+        for tile in &mut tiles {
+            tile.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+        }
+        Some(tiles)
+    }
+
+    /// Whether the stroke's scatter brush takes the size, spacing, scatter or rotation of its copies
+    /// from random values. Those follow the coordinates of the path, so the copies along a path that
+    /// is moved are not the moved copies.
+    pub fn places_at_random(&self, doc: &Document, stroke: &StrokeLayer) -> bool {
+        let Some((brush, stroke)) = self.resolved_stroke(doc, stroke) else { return false };
+        let brush = with_stroke_settings(&brush, &stroke);
+        let BrushKind::Scatter(scatter) = &brush.kind else { return false };
+        scatter.values().into_iter().zip(scatter.modes()).any(|((a, b), mode)| a != b && mode == Variation::Random)
     }
 
     /// Look up the brush the stroke draws with, and the stroke naming where that brush is from
@@ -1467,6 +1497,8 @@ pub fn walk_shown<'a>(n: &'a Node, forced: bool, f: &mut dyn FnMut(&'a Node)) {
 struct FileBrush {
     /// The placement key of the file.
     key: String,
+    /// What the names of the file's resources start with in the document that shows it.
+    prefix: String,
     /// The name in the file's library.
     name: String,
     /// The name its random variation starts from ([`SEED_NAMES`]).
@@ -1502,6 +1534,7 @@ fn file_brushes(
             missing.extend(pending);
             continue;
         };
+        let prefix = doc.shown_prefix(&key, None);
         let mut seen = pending.clone();
         while let Some(name) = pending.pop_first() {
             let Some(brush) = stored_brush(&source, &name) else {
@@ -1515,7 +1548,7 @@ fn file_brushes(
                     pending.extend(used.filter(|name| seen.insert((*name).clone())).cloned());
                 });
             }
-            found.push(FileBrush { key: key.clone(), seed: seed_name(&source, &name).to_owned(), name, brush });
+            found.push(FileBrush { key: key.clone(), prefix: prefix.clone(), seed: seed_name(&source, &name).to_owned(), name, brush });
         }
     }
     (found, missing)
@@ -1658,7 +1691,7 @@ fn join_brushes(
             let file = &found[i];
             let mut brush = Brush { name: given[i].clone(), kind: file.brush.kind.clone() };
             for art in brush.art_mut() {
-                vectorcraft_doc::placed_document::rename_with_carried_brushes(art, &file.key, names.get(&file.key).unwrap_or(&same_names));
+                vectorcraft_doc::placed_document::rename_with_carried_brushes(art, &file.prefix, names.get(&file.key).unwrap_or(&same_names));
             }
             brush
         })

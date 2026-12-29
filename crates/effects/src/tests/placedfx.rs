@@ -28,6 +28,44 @@ fn assert_same(got: Affine, want: Affine, what: &str) {
     assert!(close, "{what}: {got:?}, expected {want:?}");
 }
 
+#[test]
+fn placed_live_paths_evaluate_unrepresentable_effects_in_the_files_frame() {
+    use vectorcraft_doc::{Document, Scaling, pattern::place_art};
+
+    let doc = Document::new(120.0, 100.0);
+    let paths = |art: &Node| {
+        let mut paths = Vec::new();
+        art.walk(&mut |n| paths.extend(n.path_data().cloned()));
+        paths
+    };
+    let cases = [
+        ("distort.transform", json!({"rotate": 45}), Affine::scale_non_uniform(2.0, 1.0)),
+        ("warp.flag", json!({"bend": 50}), Affine::scale_non_uniform(-1.0, 1.0)),
+        ("distort.tweak", json!({"h": 27, "v": 14, "relative": true, "seed": 12}), Affine::scale_non_uniform(-1.0, 1.0)),
+        ("distort.freeDistort", json!({"corners": [[0, 0], [1, -0.6], [1, 1], [0, 1]], "version": 1}), Affine::scale_non_uniform(-1.0, 1.0)),
+    ];
+    for (id, params, placement) in cases {
+        let mut path = Node::path(NodeId(31), triangle(30.0), Appearance::default_art());
+        path.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        path.appearance.effects.push(fx(id, params));
+        let mut expected = crate::reshape::own_effects_art(Some(&doc), &path).unwrap();
+        let mut actual = crate::placed::materialize_path_effects(&path, &doc, placement).unwrap();
+        let scaling = Scaling { strokes: true, ..Default::default() };
+        place_art(&mut actual, placement, scaling);
+        place_art(&mut expected, placement, scaling);
+        follow_placement(&mut actual, placement, Later::NONE);
+        let expected_paths = paths(&expected);
+        assert!(!expected_paths.is_empty(), "{id}");
+        assert_eq!(paths(&actual), expected_paths, "{id}");
+        assert_eq!(actual.visual_bounds(), expected.visual_bounds(), "{id}");
+        assert_eq!(actual.extras().shape_mode, vectorcraft_doc::ShapeMode::Subtract, "{id}");
+    }
+
+    let mut path = Node::path(NodeId(32), triangle(30.0), Appearance::default_art());
+    path.appearance.effects.push(transform(json!({"rotate": 90})));
+    assert!(crate::placed::materialize_path_effects(&path, &doc, Affine::scale_non_uniform(2.0, 1.0)).is_none());
+}
+
 /// Under reflections and quarter turns a Transform effect does to the placed art what it does to
 /// the art of the file, about each reference point.
 #[test]
@@ -495,6 +533,76 @@ fn a_long_move_takes_the_scale_of_the_placement() {
     // Back at a size where the move fits, the effect has plain values again.
     let back = placed(placed(json!({"moveH": 6.0e6}), Affine::scale(2.0)), half);
     assert_eq!((back["moveH"].as_f64(), back.get("moveMap")), (Some(6.0e6), None));
+}
+
+/// A settled random Transform effect does what the id of its object made it do, whatever id the
+/// object has then. One on a fill of a symbol instance takes the ids of the instance's art, and the
+/// steps of a blend take the effects of its keys without an id, so those are left alone.
+#[test]
+fn settled_random_effects_do_not_follow_a_new_id() {
+    use std::sync::Arc;
+    use vectorcraft_doc::color::Paint;
+    use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+
+    let random = json!({
+        "scaleH": 40, "scaleV": 300, "moveH": 80, "moveV": -30, "rotate": 70, "reflectX": true,
+        "moveMap": [0.0, 2.0, 1.0, 0.0], "scaleSharesSwapped": true, "random": true
+    });
+    let plain = json!({"moveH": 80});
+    let mut look = Appearance::basic(Paint::None, Paint::None, 1.0);
+    look.effects = vec![fx("distort.transform", random.clone()), fx("distort.transform", plain.clone())];
+    look.items[0].effects_mut().push(Effect { visible: false, ..fx("distort.transform", random.clone()) });
+    let mut n = Node::path(NodeId(502), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+    let b = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let from_file = transform_affine(b, &random, 502);
+    assert_ne!(transform_affine(b, &random, 7), from_file);
+    let key = Arc::new(n.clone());
+    crate::settle_random(&mut n);
+    assert!(!crate::has_random(&n));
+    for e in [&n.appearance.effects[0], &n.appearance.items[0].effects()[0]] {
+        assert_same(transform_affine(b, &e.params, 7), from_file, "settled");
+    }
+    assert_eq!(n.appearance.effects[1].params, plain);
+
+    // A turned placement takes it as it takes the random one, and the raster effects listed before
+    // it follow it as they followed the random one. The limit of a move that the file's own map
+    // makes too long applies once placed.
+    let turned = Affine::rotate(0.5);
+    let long = json!({"moveH": 1.0e7, "moveMap": [1.0e6, 0, 0, 1], "random": true});
+    for params in [&random, &json!({"rotate": 40, "reflectX": true, "random": true}), &long] {
+        let mut settled = fx("distort.transform", params.clone());
+        crate::distort::settle_random(&mut settled.params, 502);
+        let step = |e: &Effect, seed| crate::raster::transform_step(e, seed).expect("one step without copies");
+        assert_same(step(&settled, None), step(&fx("distort.transform", params.clone()), Some(502)), "raster effects");
+        let want = transform_affine(b, &placed(params.clone(), turned), 502);
+        assert_same(transform_affine(b, &placed(settled.params, turned), 7), want, "settled, then placed");
+    }
+
+    // A random effect that another Transform effect stores is settled with it, though that one is
+    // not random itself.
+    let mut look = Appearance::basic(Paint::None, Paint::None, 1.0);
+    let stored = json!([{"id": "distort.transform", "params": {"moveH": 80, "random": true}, "visible": true}]);
+    look.effects = vec![fx("distort.transform", json!({"rotate": 40, "_rasterEffects": stored}))];
+    let mut storing = Node::path(NodeId(502), craft_geom::shapes::rectangle(b), look);
+    assert!(crate::has_random(&storing));
+    crate::settle_random(&mut storing);
+    assert!(!crate::has_random(&storing));
+    let params = &storing.appearance.effects[0].params;
+    let inner = &params["_rasterEffects"][0]["params"];
+    let want = transform_affine(b, &json!({"moveH": 80, "random": true}), 502);
+    assert_same(transform_affine(b, inner, 7), want, "stored");
+    assert_eq!((inner.get("randomSettled"), params.get("randomSettled")), (Some(&json!(true)), None));
+
+    let mut look = Appearance::basic(Paint::None, Paint::None, 1.0);
+    look.items[0].effects_mut().push(fx("distort.transform", random.clone()));
+    let mut instance = Node::new(NodeId(502), NodeKind::SymbolInstance { symbol: "Bar".into(), xf: Affine::IDENTITY });
+    instance.appearance = look.into();
+    let blend = Node::new(NodeId(503), NodeKind::Blend { children: vec![key.clone(), key], spec: Default::default() });
+    for mut left in [instance, blend] {
+        let before = left.clone();
+        crate::settle_random(&mut left);
+        assert_eq!(left, before);
+    }
 }
 
 /// A move that the file's own map takes past the largest reach is limited in the file, and the

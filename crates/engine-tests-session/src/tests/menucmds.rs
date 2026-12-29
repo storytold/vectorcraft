@@ -3909,7 +3909,7 @@ fn isolating_a_layer_toasts_its_name() {
     let mut s = session();
     let layer = s.doc().unwrap().doc.layers[0].id;
     s.execute("object.isolate", &json!({"id": layer.0})).unwrap();
-    assert_eq!(s.take_toasts(), vec![Toast::new("Layer [Layer 1] entered isolation mode.", Level::Info)]);
+    assert_eq!(s.take_toasts(), vec![Toast::own("Layer [Layer 1] entered isolation mode.", Level::Info)]);
     // The layer that is already isolated is not entered again.
     s.execute("object.isolate", &json!({"id": layer.0})).unwrap();
     assert_eq!(s.take_toasts(), vec![]);
@@ -3932,7 +3932,7 @@ fn isolating_a_layer_toasts_its_name() {
     s.execute("select.none", &json!({})).unwrap();
     let _ = s.take_toasts();
     s.execute("object.isolate", &json!({})).unwrap();
-    assert_eq!(s.take_toasts(), vec![Toast::new("Layer [Layer 1] entered isolation mode.", Level::Info)]);
+    assert_eq!(s.take_toasts(), vec![Toast::own("Layer [Layer 1] entered isolation mode.", Level::Info)]);
 }
 
 /// In isolation mode Select › Same and Select › Object select only objects in the isolated group.
@@ -5299,6 +5299,26 @@ fn release_guides_turns_ruler_guides_into_paths() {
         assert!(matches!(s.execute("view.guides.release", &p), Err(EngineError::Other(m)) if m == "guides are locked"), "{p}");
     }
     assert_eq!(guides(&s).len(), 1);
+}
+
+/// Release Guides releases every guide in isolation mode too, and selects only the paths in the isolated group.
+#[test]
+fn release_guides_selects_only_the_paths_in_the_isolated_group() {
+    let mut s = session();
+    let (outside, a, b) = (guide_path(&mut s, 0.0), guide_path(&mut s, 50.0), rect(&mut s, 100.0, 0.0, 10.0, 10.0));
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("view.guides.release", &json!({})).unwrap()["count"], 2);
+    let is_guide = |s: &Session, id: NodeId| matches!(node(s, id).kind, NodeKind::Path { guide: true, .. });
+    assert_eq!((is_guide(&s, outside), is_guide(&s, a)), (false, false));
+    assert_eq!((s.doc().unwrap().isolation, selected(&s)), (Some(g), vec![a]));
+    // A ruler guide becomes a path on its layer, outside the group.
+    assert_eq!(s.execute("view.guides.release", &json!({"index": 0})).unwrap()["count"], 1);
+    assert!(guides(&s).is_empty());
+    assert_eq!((s.doc().unwrap().isolation, selected(&s)), (Some(g), vec![]));
 }
 
 /// Release Guides leaves an angled artboard guide that touches only a corner of its artboard as a ruler guide: it has

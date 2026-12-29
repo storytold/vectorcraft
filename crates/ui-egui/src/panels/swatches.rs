@@ -46,6 +46,7 @@ use super::library_panel::{self, LibraryKind};
 use super::memo::Memo;
 use super::{active_paint, color_json, proxy_cmd};
 use crate::VectorcraftApp;
+use crate::color_fields;
 use crate::panel_drag::PanelDrag;
 
 mod actions;
@@ -58,7 +59,7 @@ mod libraries;
 #[cfg(test)]
 use actions::{deletable, delete, mergeable, new_swatch, selected_group};
 pub(crate) use actions::{menu_rows, menu_states, popup_menu_rows, run};
-pub(crate) use dnd::{HeldRows, follow_drag};
+pub(crate) use dnd::{DragStart, HeldRows, follow, follow_drag};
 use index::{IndexCache, SwatchIndex};
 pub(crate) use libraries::{
     DOCUMENT_SWATCHES, SwatchLibraries, USER_SLOT, colour_libraries, library_entries, limit_key, limit_name, load_library, open_library,
@@ -610,7 +611,12 @@ pub(crate) fn swatch_of(d: &Document, paint: &Paint) -> Option<String> {
 
 /// The paint command params that apply swatch `name` (`paint.setFill`).
 fn swatch_params(d: &Document, name: &str) -> Value {
-    if d.swatch(name).is_some_and(|s| s.paint.is_none()) { json!({"none": true}) } else { json!({"swatch": name}) }
+    d.swatch(name).map_or_else(|| json!({"swatch": name}), |s| params_of(name, &s.paint))
+}
+
+/// [`swatch_params`] of swatch `name` with `paint`.
+fn params_of(name: &str, paint: &Paint) -> Value {
+    if paint.is_none() { json!({"none": true}) } else { json!({"swatch": name}) }
 }
 
 /// Apply a clicked swatch to the active proxy (`alt`: the inactive one). An Alt-click on a color swatch with a gradient
@@ -812,7 +818,11 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     if let Some(out) = paired {
         super::run_proxy(app, &out);
     }
-    if let Some(c) = recent {
+    // The panel gives its swatches to the active color field of another panel; a Fill or Stroke popover paints.
+    let to_field = columns == 0;
+    if let Some(c) = recent
+        && !(to_field && color_fields::take_color(app, c))
+    {
         apply_recent(app, c, super::alt_held(ui));
     }
     // The rows being dragged from the list are checked on every pass, so the footer's drop finds
@@ -824,7 +834,10 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
         if let Some((at, _, alt)) = out.used
             && let Some(entry) = data.get(at.group).and_then(|g| g.entries.get(at.index))
         {
-            apply(app, &entry.name, alt);
+            let params = app.session.active().map(|st| swatch_params(&st.doc, &entry.name));
+            if !(to_field && params.is_some_and(|params| color_fields::take_swatch(app, &params))) {
+                apply(app, &entry.name, alt);
+            }
         }
         rename_edits(app, &out.edits);
         for event in out.events {

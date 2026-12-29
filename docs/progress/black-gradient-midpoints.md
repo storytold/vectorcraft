@@ -4,7 +4,7 @@ A Classic gradient between two grays, or between two CMYK colors of black ink al
 
 CMYK documents draw the same middle on the canvas and in raster exports, and the Eyedropper, Expand and Flatten Transparency give it. In a PDF of a CMYK document, a gray stop next to a CMYK or RGB stop is black ink too, unless the file converts colors to RGB.
 
-Midpoints between colors with other inks, RGB gradients, and Perceptual and hue gradients are written and drawn as before. RGB documents draw as before on the canvas.
+Midpoints between colors with other inks came later ([in inks too](cmyk-gradient-midpoints.md)). RGB gradients, Perceptual gradients and hue gradients are written and drawn as before. RGB documents draw as before on the canvas.
 
 Not yet: a dithered gray gradient is still written to a PDF as an RGB image.
 

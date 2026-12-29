@@ -18,10 +18,10 @@ Part of [target-app-parity.md](target-app-parity.md); open work is in [gaps.md](
 
 ## Current implementation (2026-12-21)
 
-The catalogue counts above describe named menu entries. By depth, in the scored pass of 2026-12-27, live vector effects are at 93.4% (2–5 h left) and the raster effects at 70% (4–10 h left). The look of 42 of the 57 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720). Ink Outlines, Crosshatch, Sumi-e, Plastic Wrap, Colored Pencil, Rough Pastels and Underpainting need another pass ([target-app-parity.md](target-app-parity.md#feature-areas)). The following changes are present on the main branch.
+The catalogue counts above describe named menu entries. By depth, in the scored pass of 2026-12-28, live vector effects are at 99.9% (2–5 h left) and the raster effects at 85% (4–10 h left). The look of 42 of the 57 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720), and a second pass followed (#15783, #15790, #15792, #15798, #15888, and the open pull request #15795). Colored Pencil, Charcoal and Radial Blur need another pass ([target-app-parity.md](target-app-parity.md#feature-areas)). The following changes are present on the main branch.
 
 - **Effect Gallery and Appearance.** The Gallery uses separate preview, filter-folder and settings columns (#10980). The Effect menu and Gallery respect an Appearance-targeted layer (#11673, #12068). Editing a matching effect on multiple selected objects leaves other effects in place (#12601), and inline Warp and Rasterize editors apply their changes (#10982).
-- **Raster effects and output.** Preserve Spot Colors keeps spot inks in raster effect images (#11734). A transparent bitmap Rasterize retains black and clear pixels (#12206), including through Flatten Transparency (#12854). Large Rasterize images can export in bands on their own pixel grid within the band planner limits, including up to 64 million pixels and 32,768 pixels wide (#12619). When those limits or the available band work are exceeded, export uses the surrounding drawing resolution and reports a warning. In a legacy `.ai` symbol instance, bands past the pixels that symbol expansions may render leave the instance without its art's effects, with a warning. Use Preview Bounds measures the painted extent of shadows, glows, blurs, raster effects and group effects (#12452, #12835).
+- **Raster effects and output.** Preserve Spot Colors keeps spot inks in raster effect images (#11734). A transparent bitmap Rasterize retains black and clear pixels (#12206), including through Flatten Transparency (#12854). Large Rasterize images can export in bands on their own pixel grid within the band planner limits, including up to 64 million pixels and 32,768 pixels wide (#12619). When those limits or the available band work are exceeded, export uses the surrounding drawing resolution and reports a warning. In a legacy `.ai` symbol instance, bands past the pixels that symbol expansions may render leave the instance without its art's effects, with a warning. Use Preview Bounds measures the painted extent of shadows, glows, blurs, raster effects and group effects (#12452, #12835). Flatten Transparency keeps the fades of raster effects and images with Anti-alias off, as in High Resolution (#16239, tests in `crates/engine-tests-files/src/tests/flatten.rs`).
 - **Effects and clipping.** Flatten Transparency, Expand and outlined clipping type preserve clipping by the glyphs and the geometry effects on those outlines (#12891, #12961, #13277). Flatten Transparency finds translucency in a symbol definition drawn by a pattern tile and checks visible pattern-painted clipping-path appearances (#13244).
 - **Performance.** Live-effect fills and strokes draw within the visible viewport guard band (#13247, #13251). Unchanged stroke outlines and measured fill-effect geometry can be reused (#13228, #13085). No new timing estimate is available.
 
@@ -40,13 +40,16 @@ The catalogue counts above describe named menu entries. By depth, in the scored 
 | Path | Offset Path, Outline Object, Outline Stroke | 3/3 | — |
 | Pathfinder | Add, Intersect, Exclude, Subtract, Minus Back, Divide, Trim, Merge, Crop, Outline, Hard Mix, Soft Mix, Trap | 13/13 | Trap traps solid, gradient and pattern fills (freeform and contour gradients hide what is below them but don't trap) and spreads each colour's visible area as a whole; the public page gives no default values, so Trap's 0.25 pt, 100% and 40% are VectorCraft's own; Trim, Merge and Crop remove the members' strokes, and Merge joins members with the same fill, as the Pathfinder panel does ([Pathfinder panel overview](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/pathfinder-panel-overview.html)); Hard Mix and Soft Mix mix in the color model of the members' fills, by VectorCraft's own formula for Mixing Rate; each of the other Pathfinder effects keeps its own Precision, Remove Redundant Points and Divide and Outline Will Remove Unpainted Artwork, taken from Pathfinder Options when applied and edited in Pathfinder Options opened from its Appearance panel row ([Pathfinder effects](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)) |
 | Rasterize | Rasterize… (as a live effect) | 1/1 | — |
-| Stylize | Drop Shadow, Feather, Inner Glow, Outer Glow, Round Corners, Scribble | 6/6 | Wide Feather keeps art with an outline sharp and fades corners and narrow parts more than straight sides, matching the drawn look in `.ai` files. A new Feather has `wide` off. The `.ai`, PDF, and EPS editing data stores only the radius, so Feather read from that data has `wide` on. SVG export approximates the wide fade with a filter that fades less than the canvas does around holes or gaps narrower than the radius. When read from SVG markup, the exported wide fade opens as an SVG filter effect. An embedded native document restores Feather with its saved `wide` setting. |
+| Stylize | Drop Shadow, Feather, Inner Glow, Outer Glow, Round Corners, Scribble | 6/6 | Wide Feather keeps art with an outline sharp and fades corners and narrow parts more than straight sides, matching the drawn look in `.ai` files. A new Feather has `wide` off. The `.ai`, PDF, and EPS editing data stores only the radius, so Feather read from that data has `wide` on. SVG export approximates the wide fade with a filter that fades less than the canvas does around holes or gaps narrower than the radius. When read from SVG markup, the exported wide fade opens as a Feather with `wide` on. An embedded native document restores Feather with its saved `wide` setting. |
 | SVG Filters | Apply SVG Filter… and the filter list | 1/1 | The submenu lists 14 default filters and then the document's own; the public page names no default set, so the set, names and values are VectorCraft's own, and a default is copied into the document when it is applied or edited. A filter that is the object's last effect is written to SVG as a `<filter>` element; otherwise SVG export draws the object as an image. A filter on a turned, skewed or unevenly scaled object in an imported SVG is kept and runs in that object's user space, and SVG export writes it back under the same transform. A blur or drop shadow that blurs more in one direction than another in the document (two different standard deviations, or one in a skewed or unevenly scaled user space) is kept as this effect rather than opened as an even Gaussian Blur or Drop Shadow |
 | Warp | Arc, Arc Lower, Arc Upper, Arch, Bulge, Shell Lower, Shell Upper, Flag, Wave, Fish, Rise, Fisheye, Inflate, Squeeze, Twist | 15/15 | each style bends the bounds as one Bézier patch (`version` 1), so Arc's edges are cubic curves close to concentric arcs; warps saved without a version keep the earlier map, where Arc is a circular arc in the object's own proportions (#1578); `strokeBounds` measures a path with its strokes, for Twist too, and `.ai` import sets it where the stored look was made that way |
 
-Document Raster Effects Settings exists. When the 64 million pixel cap on an effect image lowers
-its resolution, PDF export warns once per object with the requested and the lowest achieved ppi
-(`crates/engine/src/tests/pdfraster.rs`).
+Document Raster Effects Settings exists. When the 64 million pixel cap on an effect image, or the
+32,768 pixel limit on each of its sides, lowers its resolution, PDF export warns once per object with
+that limit and the requested and the achieved ppi of the image reduced the most. The requested ppi is
+the document's, or that of a finer Rasterize effect. Only objects that the exported
+pages show are named, and an object in a symbol or pattern only when the pages use it
+(`crates/engine-tests-files/src/tests/pdfraster.rs`).
 
 ## Photoshop effects
 
@@ -69,19 +72,20 @@ catalogue row, a menu entry and translations. Measured throughput: 0.7–1.2 age
 (see [calibration](target-app-parity.md#calibration)). Every Photoshop-style filter is in the catalogue, and the Effect
 Gallery dialog shipped (#2883), with a thumbnail for each filter and a preview area inside the dialog. Both use an original landscape drawing passed through the filter; the canvas preview and the one-undo OK are unchanged.
 
-Film Grain (`artistic.filmGrain`, Effect › Artistic) adds stable monochrome noise to shadows and
-midtones, with Grain, Highlight Area and Intensity sliders, live preview and appearance editing.
-Its smooth grain field follows translations, preserves transparency and stays in document units;
-zoomed-out rendering uses bounded approximate footprint filtering. Changing the bounds shifts
-the pattern. Command exports bake it to an image in SVG and PDF, while the native document keeps the effect editable. Behaviour is an original visual
+Film Grain (`artistic.filmGrain`, Effect › Artistic) mixes each point of the object with a random tone in
+its own hue, as strongly in the shadows as in the lights, with Grain, Highlight Area and Intensity sliders,
+live preview and appearance editing. The grain is a point wide, moves with the object and preserves
+transparency; changing the bounds shifts the pattern, and zoomed-out rendering shows it evened out.
+In a CMYK document it puts no colored ink where there is none, such as under black type.
+Intensity lightens the lightest tones of the object to full brightness in their own hue, and Highlight Area widens the range of
+tones it lightens. Which tones those are depends on the whole object, so a zoomed-in view draws it from a
+raster of all of it unless Intensity is 0. Command exports bake it to an image in SVG and PDF, while the native document keeps the effect editable. Behaviour is an original visual
 approximation based on [Illustrator's public effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html)
 and the [public Artistic filters guide](https://helpx.adobe.com/photoshop-elements/using/artistic-filters.html),
-not a pixel-identical proprietary implementation. Intensity is interpreted as highlight strength and
-quieter highlight grain. Grain strength stays even across shadows and midtones and rolls off above
-mid-grey to a quarter-strength floor at full Intensity before highlight headroom; cream retains
-soft grain, black takes light speckles and white stays clean. The tonal curve and endpoint behaviour
-are interpretations, not verified proprietary behaviour. Saturated colour channels may clip. The parameter
+not a pixel-identical proprietary implementation. The parameter
 ranges and defaults are chosen for VectorCraft, not asserted as measured proprietary defaults.
+Tests: `pixel::tests::film_grain_*`, `pixel::tests_artistic::*`, `tests_rasterfilters`,
+`tests_adjust::film_grain_dialog_*` and `tests_labels::effect_menu_lists_the_artistic_filters_*`.
 
 Cutout (`artistic.cutout`) follows the same two public references, with the `craft-cutout` crate of craft-libs. It
 splits the object's tones (the mean of red, green and blue) into Number of Levels steps and makes each connected
@@ -108,42 +112,53 @@ Colored Pencil, Neon Glow, Plastic Wrap, Poster Edges, Rough Pastels and Underpa
 defaults chosen for VectorCraft. They keep coverage, paint nothing outside the object, and work in document units
 at any Document Raster Effects resolution.
 - Colored Pencil (Pencil Width 1–24, default 4; Stroke Pressure 0–15, default 8; Paper Brightness 0–50, default
-  25): crossed diagonal lines along edges and in busy areas, in bands that widen with Pencil Width. Flat areas
+  25): crossed diagonal lines on the dark side of edges and in busy areas. Strokes are left out over colors that are
+  lighter than those around them. An outline inside the object's bounds is an edge; the sides of an image are not. The
+  bands along edges widen with Pencil Width, and more paper shows through them at a lower Stroke Pressure. Flat areas
   stay as gray paper, from black at Paper Brightness 0 to white at 50.
 - Neon Glow (Glow Size -24–24, default 5; Glow Brightness 0–50, default 15; Color, default blue): the object
   in grays. From size 0 up the light areas glow around darker ones and go dark farther in; below 0 the dark areas
   glow.
 - Plastic Wrap (Highlight Strength 0–20, default 15; Detail 0–15, default 9; Smoothness 1–15, default 7): a shiny
-  film that bulges over flat areas and folds over busy ones. Detail lets fainter edges shape it, and Smoothness
-  widens the folds. It measures the whole object, so a zoomed-in view draws it from a raster of all of it.
+  film that bulges over the middle of the object and folds along its edges. It is white where it shines and grays
+  the colors beside its highlights. Detail lets fainter edges fold it, and Smoothness widens the folds. An
+  object's outline does not fold it.
 - Poster Edges (Edge Thickness 0–10, default 2; Edge Intensity 0–10, default 1; Posterization 0–6, default 2):
   2^(Posterization + 1) even steps of tone above black, in the object's own hues, with black lines on the darker
   side of its edges and inside its outline. A tone is a color's largest channel, so pure hues and white meet
   without a line.
 - Rough Pastels (Stroke Length 0–40, default 6; Stroke Detail 1–20, default 4; Relief 0–50, default 20; Light
-  Direction, default Bottom): colors dragged up to the right in broken strokes over the surface, with the white of
-  the paper around the object dragged in over its lower left edges. Stroke Detail sets their contrast. Flat areas
-  show the surface only faintly.
+  Direction, default Bottom): colors dragged up to the right in strokes that the surface breaks up: its raised parts
+  keep the object's own colors. White paper is dragged in from the parts of the object's bounds that it does not
+  cover. Stroke Detail sets how much each stroke stands out from those beside it, and Relief how sharply the surface
+  breaks them up. Flat areas show the surface only faintly.
 - Underpainting (Brush Size 0–40, default 6; Texture Coverage 0–40, default 16; Relief 0–50, default 4): soft
-  brushwork that leaves out marks narrower than the brush. Only what the object covers counts, so a thin line by
-  itself keeps its color. The surface shows where colors change.
+  brushwork that leaves out narrow marks lighter or darker than what is around them, and lets a mark that differs only
+  in hue run into its ground. Only what the object covers counts, so a thin line by
+  itself keeps its color. The surface shows within the brush's reach of an edge between two tones (a color's largest
+  channel), and not between two hues that are as light as each other. At a high Relief it breaks the edge up into light
+  and dark dashes.
 
 Tests: `pixel::tests_drawn::*` and `tests_rasterfilters`.
 
 Dry Brush, Fresco, Paint Daubs and Palette Knife (`artistic.dryBrush`, `artistic.fresco`,
 `artistic.paintDaubs`, `artistic.paletteKnife`) repaint the object in flat patches, with original
 algorithms and ranges and defaults chosen for VectorCraft. They keep coverage and read only pixels the object
-covers. Art below about 6% opacity is too faint to repaint and stays as it is, unless other art lies beside it.
+covers. Art below about 6% opacity is too faint to repaint and stays as it is, unless other art lies beside it;
+only the bristle marks and specks of Paint Daubs are drawn on it.
 The tone of a color is its largest channel, so Fresco and Watercolor draw no dark border between white and a
 pure color. Both spread the tones of the whole object, so a zoomed-in view draws them from a raster of all of
-it, as with Cutout. In a CMYK document they leave the tones of the black ink unspread, except in Separations
-Preview, which filters screen colors.
+it, as with Cutout. The transparent part of the object's bounds counts as white among those tones. In a CMYK
+document they leave the tones of the black ink unspread, except in Separations Preview, which filters screen
+colors.
 - Dry Brush (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): small dabs
   that meet at crisp borders, wider with Brush Size and narrower with Brush Detail. Texture strengthens their
   colours.
 - Fresco (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): short, coarse
   dabs on dark plaster. The darkest fifth of the object's tones turns black and the lightest fifth white, and
-  busy areas darken, more with Texture. A tone that fills over four fifths of the object stays.
+  busy areas darken, more with Texture. A shape gets a dark rim where it meets a lighter one, wider with Brush
+  Size. A thin dark line on white paper spreads into a gray band, which a brush of 8 or more drops. A tone that fills over four fifths of the object turns black in RGB unless
+  its red, green or blue is at full strength, as in white and pure red. In a CMYK document that tone stays.
 - Paint Daubs (Brush Size 1–50, default 8; Sharpness 0–40, default 7; Brush Type): thick dabs in which lighter
   paint covers darker. The two rough brushes add light or dark bristle marks, the two wide ones paint flatter,
   wider dabs, which become square as the view is rotated towards the diagonal, and Sparkle adds bright specks
@@ -161,50 +176,22 @@ Effect › Artistic, are original visual approximations from the public descript
 pixel-identical copies. Each has live preview, appearance editing, document-unit patterns that follow the
 object, bounded work per pixel and kept coverage (they paint nothing outside the object), and bakes to an
 image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not asserted as measured.
-- Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, Intensity 0–10): dark areas smudged along short
-  diagonal strokes; light areas smudged with strokes twice as long and lightened towards white.
-- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs a little lighter and
-  darker than the object's colours, in the same hue. Definition sets their contrast. A larger Brush Size or
-  Smoothness makes the blobs larger or simpler and keeps less detail.
-- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
-  larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
-  the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
-  object of a single color keeps it.
+- Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, default 0, Intensity 0–10): the darker tones smudged
+  into the lighter ones along short strokes that fall to the right, each pixel in its own hue once specks finer than the strokes are cleared. Intensity lightens the lightest tones of the
+  object, and Highlight Area widens the range of tones it lightens, as in Film Grain.
+- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs in two tones, one a little
+  lighter and one a little darker than the object's colours, in the same hue. Definition sets their contrast. A
+  larger Brush Size or Smoothness makes the blobs larger or simpler and keeps less detail. A small brush first evens
+  the colours out towards the middle, so both tones on black are lighter than it; a large one covers more of the dark colours with the darker tone, and leaves
+  black and white cleaner.
+- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders and
+  dark flecks in the dark ones, larger as Brush Detail falls, the object's tones spread from black to white.
+  Shadow Intensity turns more of the dark tones black. Texture above 1 draws tide lines beside the edges,
+  brightens the paper there and lets uneven light paint settle in patches. An object of a single color that fills its bounds keeps it.
 
-Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
+Tests: `pixel::tests_paint::*`, `pixel::tests_artistic::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
 `tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.
 
-Near white, highlight headroom can limit grain equally at every Intensity; highlight lift still
-depends on Intensity when Highlight Area is nonzero.
-The two rotated, variance-normalised noise layers can leave a faint diagonal weave at high
-magnification. Removing that remaining direction would require a more expensive field; the
-current implementation keeps bounded per-pixel work. Film Grain is still slower than Texture
-Grain (Regular), particularly when its wider footprint needs four samples.
-Calibration on uniform grey at Grain 20, using 32×32 fine samples per coarse pixel, measured
-grain standard deviation within about 15% of the dense area average at pixel widths of 2, 4
-and 8 document units (ratios 1.13, 0.89, 0.85). This is evidence for the bounded approximation,
-not an accuracy guarantee for arbitrary artwork. Tests: `pixel::tests::film_grain_*`,
-`tests_rasterfilters`, `tests_adjust::film_grain_dialog_*` and `tests_labels::effect_menu_lists_the_artistic_filters_*`.
-
-Smudge Stick (`artistic.smudgeStick`), Sponge (`artistic.sponge`) and Watercolor (`artistic.watercolor`),
-Effect › Artistic, are original visual approximations from the public descriptions in
-[Illustrator's effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html) and the
-[public Artistic filters guide](https://helpx.adobe.com/photoshop-elements/using/artistic-filters.html), not
-pixel-identical copies. Each has live preview, appearance editing, document-unit patterns that follow the
-object, bounded work per pixel and kept coverage (they paint nothing outside the object), and bakes to an
-image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not asserted as measured.
-- Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, Intensity 0–10): dark areas smudged along short
-  diagonal strokes; light areas smudged with strokes twice as long and lightened towards white.
-- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs a little lighter and
-  darker than the object's colours, in the same hue. Definition sets their contrast. A larger Brush Size or
-  Smoothness makes the blobs larger or simpler and keeps less detail.
-- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
-  larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
-  the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
-  object of a single color keeps it.
-
-Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
-`tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.
 
 Bas Relief, Chrome, Note Paper, Plaster and Torn Edges (`sketch.basRelief`, `sketch.chrome`,
 `sketch.notePaper`, `sketch.plaster`, `sketch.tornEdges`, Effect › Sketch; `pixel/sketch_relief.rs`) redraw

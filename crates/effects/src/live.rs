@@ -18,8 +18,9 @@ use vectorcraft_doc::placed_document::{FileArt, SourceArt, largest_baked_use, re
 use vectorcraft_doc::{Document, Node, NodeKind, Scaling};
 
 use crate::bake::bake_appearance_for_effects;
+use crate::reshape::separate_type_paint;
 use crate::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
-use crate::{bake_appearance, bake_container_appearance, bake_type_appearance, outline_text, paint_groups, separate_clipping_text_paint};
+use crate::{bake_appearance, bake_container_appearance, bake_type_appearance, outline_text, paint_groups};
 
 /// Most objects that baking the appearance of one group may generate, the art of the live objects in
 /// it included, before that art is charged to the limit of the caller, such as print's.
@@ -72,6 +73,7 @@ fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool, fits: Opt
                 }
                 None => None,
             };
+            let charges = live::PlacementCharges::now();
             if !live::reserve_placement_work(|| source_count().saturating_add(1)) {
                 return None;
             }
@@ -80,14 +82,15 @@ fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool, fits: Opt
                 fits.is_none_or(|fits| fits(most)) && live::reserve_placement_work(|| most.saturating_sub(source_count() as u64) as usize)
             };
             let unclipped = if clip_slices { None } else { doc.symbol_slice_map(symbol, *xf) };
-            let mut art = match unclipped {
-                None => doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, reserve)?,
-                Some(map) => {
-                    if !reserve(map.most_placed_unclipped(&art, doc)) {
-                        return None;
-                    }
-                    doc.place_symbol_art_unclipped(symbol, &art, *xf)?
-                }
+            let placed = match unclipped {
+                None => doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, reserve),
+                Some(map) if reserve(map.most_placed_unclipped(&art, doc)) => doc.place_symbol_art_unclipped(symbol, &art, *xf),
+                Some(_) => None,
+            };
+            // Art past the most that the guides may make, or that `fits` turns down now, is not placed either.
+            let Some(mut art) = placed else {
+                charges.take_back_unrefused();
+                return None;
             };
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
@@ -149,13 +152,6 @@ pub fn clip_region_hooks(symbols: Option<&Document>) -> Hooks<'_> {
         takes_shapes: Some(crate::holds_pathfinder),
         ..Default::default()
     }
-}
-
-/// Clip group or clipping layer `n` with what its clipping type paints as art of its own, before an
-/// envelope bends it ([`Hooks::separate_clip`]). The type stays type, so its effects reshape the
-/// region and the paint alike.
-pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
-    separate_clipping_text_paint(n, true)
 }
 
 /// The tiles that pattern swatch `name` of `doc`, placed by `xf`, lays over `region` for an envelope
@@ -849,6 +845,28 @@ mod tests {
                 editing: false,
             },
         )
+    }
+
+    /// Symbol art that is turned down once its objects are reserved gives them back.
+    #[test]
+    fn symbol_art_turned_down_after_its_reservation_takes_no_placement_work() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = square(1, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+        doc.set_symbol_nine_slice("S", Some(Default::default()));
+        let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::scale(4.0) });
+        for turned_down in [false, true] {
+            // The first two questions come before the reservation, the third one after it.
+            let asked = Cell::new(0);
+            let fits = |_: u64| {
+                asked.set(asked.get() + 1);
+                !turned_down || asked.get() < 3
+            };
+            let mut left = 1_000;
+            let made = live::with_placement_work(&mut left, || (outline_object_within(Some(&doc), &instance, Some(&fits)).is_some(), 0));
+            assert_eq!((made, asked.get()), (Some((!turned_down, 0)), 3));
+            assert_eq!(left == 1_000, turned_down, "{left} left");
+        }
     }
 
     /// Area type "H" with a red fill, a black stroke and a yellow frame.

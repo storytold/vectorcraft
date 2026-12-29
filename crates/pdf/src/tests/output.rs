@@ -11,6 +11,7 @@ use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind, OpacityMask};
 
+use crate::export::CMYK_KEPT_BESIDE_SPOT;
 use crate::*;
 
 /// A document of `mode` with a rectangle filled with each of `fills`, side by side.
@@ -133,6 +134,39 @@ fn keeps_process_numbers_tells_which_settings_write_cmyk_as_it_is() {
     let mut x3: PdfSettings = serde_json::from_value(json!({"standard": "pdfX3"})).unwrap();
     x3.compatibility = x3.standard.version();
     assert!(keeps_process_numbers(&d, &x3), "DeviceCMYK in the output intent's profile");
+}
+
+#[test]
+fn separates_images_as_shown_tells_which_settings_give_rgb_images_the_documents_inks() {
+    let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let separates = |settings: Value| separates_images_as_shown(&d, &serde_json::from_value(settings).unwrap());
+    let own = cms::active_settings().cmyk;
+    assert!(!separates(json!({})), "images stay in RGB without a conversion");
+    assert!(separates(json!({"output": {"conversion": "destination", "destination": &own}})), "the document's own CMYK profile");
+    assert!(!separates(json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK}})), "another CMYK profile");
+    assert!(!separates(json!({"output": {"conversion": "destination", "destination": SRGB}})), "an RGB destination");
+    assert!(!separates(json!({"output": {"conversion": "destination", "destination": "No Such Profile"}})), "an unusable destination");
+    let mut x1a: PdfSettings = serde_json::from_value(json!({"standard": "pdfX1a"})).unwrap();
+    x1a.compatibility = x1a.standard.version();
+    assert!(separates_images_as_shown(&d, &x1a), "PDF/X-1a converts to the document's inks");
+}
+
+#[test]
+fn converts_profiled_images_tells_when_only_images_with_the_documents_profile_change_their_inks() {
+    let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let own = cms::active_settings().cmyk;
+    let other = cms::FOGRA52_CMYK;
+    assert_ne!(own, other);
+    for (what, settings, converts) in [
+        ("no conversion", json!({}), false),
+        ("numbers kept for another CMYK profile", json!({"output": {"conversion": "preserveNumbers", "destination": other}}), true),
+        ("numbers kept for the document's own CMYK profile", json!({"output": {"conversion": "preserveNumbers", "destination": &own}}), false),
+        ("every color converted", json!({"output": {"conversion": "destination", "destination": other}}), false),
+        ("an RGB destination", json!({"output": {"conversion": "preserveNumbers", "destination": SRGB}}), false),
+        ("an unusable destination", json!({"output": {"conversion": "preserveNumbers", "destination": "No Such Profile"}}), false),
+    ] {
+        assert_eq!(converts_profiled_images(&d, &serde_json::from_value(settings).unwrap()), converts, "{what}");
+    }
 }
 
 #[test]
@@ -406,10 +440,11 @@ fn a_spot_ink_with_a_shortened_name_keeps_its_lab_or_rgb_alternate() {
     }
 }
 
-/// The middle of a gradient between two amounts of black ink stays black ink alone when its
-/// midpoint is moved, also when a stop with other inks follows the grays.
+/// The middle of a gradient between two colors in inks has half of each one's inks when its midpoint is
+/// moved, as it has in the center: black ink alone between two blacks, also when a stop with other inks
+/// follows the grays.
 #[test]
-fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
+fn a_moved_midpoint_between_inks_mixes_the_inks() {
     let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
     let moved = |a| GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, a) };
     let to_half = "/C0[0 0 0 0]/C1[0 0 0 0.5]";
@@ -420,11 +455,43 @@ fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
             vec![moved(Color::gray(0.0)), GradientStop::new(0.5, Color::gray(1.0)), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.0, 0.0))],
             [to_half, "/C0[0 0 0 1]/C1[1 0 0 0]"],
         ),
+        (
+            vec![moved(Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 1.0, 0.0))],
+            ["/C0[1 0 0 0]/C1[0.5 0 0.5 0]", "/C0[0.5 0 0.5 0]/C1[0 0 1 0]"],
+        ),
+        (
+            vec![moved(Color::gray(1.0)), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.0, 0.0))],
+            ["/C0[0 0 0 1]/C1[0.5 0 0 0.5]", "/C0[0.5 0 0 0.5]/C1[1 0 0 0]"],
+        ),
     ] {
         let text = gold_gradient_pdf(stops.clone(), false);
         for ramp in ramps {
             assert!(text.contains(ramp), "{stops:?}: no {ramp} in {text}");
         }
+    }
+}
+
+/// In an RGB document, a moved midpoint between two CMYK colors mixes their inks, as a centered one does. Between a
+/// gray and a CMYK color it is the display mix, as on the canvas: the gradient is written in RGB there.
+#[test]
+fn a_moved_midpoint_in_an_rgb_document_mixes_as_a_centered_one() {
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let file = |a: Color, b: Color| {
+        let mut d = gold_gradient_doc(vec![GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)], false);
+        d.color_mode = ColorMode::Rgb;
+        String::from_utf8_lossy(&pdf(&d, json!({})).bytes).into_owned()
+    };
+    let text = file(cyan, Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    assert!(text.contains("/C0[1 0 0 0]/C1[0.5 0 0.5 0]"), "{text}");
+    let text = file(Color::gray(1.0), cyan);
+    let end = |key: &str, at: usize| -> Vec<f32> {
+        let list = text.split(key).nth(at).unwrap().split(']').next().unwrap();
+        list.split(' ').map(|v| v.parse().unwrap()).collect()
+    };
+    let (black, middle, blue) = (end("/C0[", 1), end("/C1[", 1), end("/C1[", 2));
+    assert_eq!([&black, &middle, &blue].map(Vec::len), [3; 3], "red, green and blue: {text}");
+    for i in 0..3 {
+        assert!((middle[i] - (black[i] + blue[i]) / 2.0).abs() < 0.01, "{black:?}, {middle:?}, {blue:?}");
     }
 }
 
@@ -672,6 +739,32 @@ fn straightened_midpoints_between_repeated_inks_are_reported() {
     }
 }
 
+/// With more Smooth midpoints than are drawn on their curves, a repeating gradient between a gray and a CMYK color
+/// has stops on the curves. In a CMYK document they hold the two colors' inks, as the canvas shows them.
+#[test]
+fn the_repeated_curves_between_a_gray_and_cyan_hold_their_inks() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::gray(1.0) } else { Color::cmyk(1.0, 0.0, 0.0, 0.0) };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 3.0, color) }
+    };
+    let g = Gradient {
+        midpoints: vectorcraft_color::MidpointCurve::Smooth,
+        spread: vectorcraft_color::GradientSpread::Repeat,
+        repeats: 100,
+        ..Gradient::new(GradientKind::Linear, (0..4).map(stop).collect())
+    };
+    let text = String::from_utf8_lossy(&export(&gold_doc(g), &PdfOptions::uncompressed()).unwrap()).into_owned();
+    let inks: Vec<Vec<f32>> = text
+        .split("/C0[")
+        .skip(1)
+        .map(|f| f.split(']').next().unwrap().split(' ').map(|v| v.parse().unwrap()).collect())
+        .filter(|v: &Vec<f32>| v.len() == 4)
+        .collect();
+    assert!(inks.iter().filter(|v| v[0] > 0.1 && v[3] > 0.1).count() > 2, "stops between the colors: {inks:?}");
+    let odd: Vec<_> = inks.iter().filter(|v| (v[0] + v[3] - 1.0).abs() > 0.01 || v[1].max(v[2]) > 0.01).collect();
+    assert!(odd.is_empty(), "other inks: {odd:?}");
+}
+
 /// A gradient that repeats so often that its runs have no room for every stop along the curves of
 /// its Smooth midpoints is exported with fewer of them, and says so.
 #[test]
@@ -839,18 +932,49 @@ fn spot_gradients_to_rgb_and_lab_stops_keep_the_ink() {
     }
 }
 
-/// A CMYK stop beside a spot ink keeps its own inks when the export converts colors to RGB.
+/// A CMYK stop beside a spot ink keeps its own inks when the export converts colors to RGB, with a
+/// warning. A stop of paper white has no ink to convert, a gray one is black ink with any destination,
+/// and nothing is converted without a destination.
 #[test]
 fn spot_gradients_to_cmyk_stops_keep_the_inks_with_an_rgb_destination() {
     let cyan = Color::cmyk(0.6, 0.0, 0.0, 0.0);
+    let to_rgb = json!({"output": {"conversion": "destination", "destination": SRGB}});
+    let reported = |warnings: &[String]| warnings.iter().filter(|w| *w == CMYK_KEPT_BESIDE_SPOT).count();
     for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
         for perceptual in [false, true] {
-            let (text, warnings) = gold_to(mode, cyan, perceptual, json!({"output": {"conversion": "destination", "destination": SRGB}}));
+            let (text, warnings) = gold_to(mode, cyan, perceptual, to_rgb.clone());
             let what = format!("{mode:?}, perceptual {perceptual}");
             assert!(text.contains("[/DeviceN[/Cyan/Gold]") && !text.contains("/Subtype/Image"), "{what}: {text}");
             assert!(has_tints(&text, "/C1", &[0.6, 0.0]), "{what}: {text}");
             assert!(!warnings.iter().any(|w| w.contains(SEPARATED)), "{what}: {warnings:?}");
+            assert_eq!(reported(&warnings), 1, "{what}: {warnings:?}");
+            let (_, warnings) = gold_to(mode, Color::cmyk(0.0, 0.0, 0.0, 0.0), perceptual, to_rgb.clone());
+            assert_eq!(reported(&warnings), 0, "{what}, to paper: {warnings:?}");
+            let (text, warnings) = gold_to(mode, Color::gray(0.5), perceptual, to_rgb.clone());
+            assert!(text.contains("[/DeviceN[/Black/Gold]") && has_tints(&text, "/C1", &[0.5, 0.0]), "{what}, to gray: {text}");
+            assert_eq!(reported(&warnings), 0, "{what}, to gray: {warnings:?}");
+            let (_, warnings) = gold_to(mode, cyan, perceptual, json!({}));
+            assert_eq!(reported(&warnings), 0, "{what}, not converted: {warnings:?}");
         }
+    }
+}
+
+/// The process plates that a spot stop prints with its tint stay as they are when the export converts
+/// colors to RGB, with the same warning. Plates without ink give none.
+#[test]
+fn the_process_plates_of_a_spot_stop_stay_with_an_rgb_destination() {
+    for (plates, count) in [([0.1, 0.2, 0.3, 0.4], 1), ([0.0; 4], 0)] {
+        let mut d = doc(ColorMode::Cmyk, &[]);
+        d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+        let stops = vec![GradientStop { plates: Some(plates), ..gold_stop(0.0, 0.6) }, gold_stop(1.0, 1.0)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let l = d.layers[0].id;
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
+        d.insert(Some(l), 0, n).unwrap();
+        let r = pdf(&d, json!({"output": {"conversion": "destination", "destination": SRGB}}));
+        let text = String::from_utf8_lossy(&r.bytes).into_owned();
+        assert_eq!(has_tints(&text, "/C0", &[0.1, 0.2, 0.3, 0.4, 0.6]), count == 1, "{plates:?}: {text}");
+        assert_eq!(r.warnings.iter().filter(|w| *w == CMYK_KEPT_BESIDE_SPOT).count(), count, "{plates:?}: {:?}", r.warnings);
     }
 }
 
@@ -1512,6 +1636,346 @@ fn rgb_stays_tagged_and_groups_blend_in_device_cmyk_beside_device_cmyk_colors() 
     assert!(!groups.is_empty() && groups.iter().all(|g| g.contains("/CS/DeviceCMYK")), "{groups:?}");
 }
 
+/// A document of `mode` whose one object is painted with a linear gradient from `a` to `b`.
+fn ramp(mode: ColorMode, a: Color, b: Color) -> Document {
+    let mut d = doc(mode, &[a]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+    d.node_mut(id).unwrap().appearance =
+        vectorcraft_doc::Shared::new(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0));
+    d
+}
+
+/// A gray is black ink beside DeviceCMYK colors: a profile would let a RIP print it in four inks
+/// (#15091). Files that tag their CMYK colors, and those without a standard, keep gray as it was.
+#[test]
+fn grays_are_black_ink_beside_device_cmyk_colors() {
+    let working = cms::active_settings().cmyk;
+    let k = |v: f32| ("k".to_string(), vec![0.0, 0.0, 0.0, v]);
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let d = doc(mode, &[Color::gray(0.5), Color::gray(1.0), Color::gray(0.0)]);
+        for set in [
+            json!({"standard": "pdfX4"}),
+            json!({"standard": "pdfX3"}),
+            json!({"standard": "pdfX4", "output": {"profiles": "none", "outputIntent": DEVICE_CMYK}}),
+            // Colors of another profile are converted; a gray keeps its black.
+            json!({"standard": "pdfX4", "output": {"conversion": "destination", "destination": DEVICE_CMYK, "outputIntent": DEVICE_CMYK}}),
+        ] {
+            let r = standard_pdf(&d, set.clone());
+            assert_eq!(colours(&r.bytes), [k(0.5), k(1.0), k(0.0)], "{mode:?}, {set}");
+            assert!(icc_profiles(&r.bytes).is_empty(), "{mode:?}, {set}: no gray profile");
+        }
+        for set in [
+            json!({"standard": "pdfX4", "output": {"outputIntent": DEVICE_CMYK}}),
+            json!({"standard": "pdfA2b"}),
+            json!({"output": {"profiles": "all", "outputIntent": working}}),
+        ] {
+            let r = standard_pdf(&d, set.clone());
+            assert!(colours(&r.bytes).iter().all(|c| c.0 == "scn"), "{mode:?}, {set}: {:?}", colours(&r.bytes));
+            assert_eq!(icc_profiles(&r.bytes).iter().map(|p| p.0).collect::<Vec<_>>(), [1], "{mode:?}, {set}");
+        }
+        let plain = colours(&standard_pdf(&d, json!({})).bytes);
+        assert_eq!(plain, [0.5, 0.0, 1.0].map(|v| ("g".to_string(), vec![v])), "{mode:?}");
+    }
+}
+
+/// The gray stops of a gradient are black ink too, among CMYK ones as well. Among RGB stops, which
+/// stay RGB, they are RGB.
+#[test]
+fn gray_stops_are_black_ink_beside_device_cmyk_colors() {
+    let x4 = json!({"standard": "pdfX4"});
+    let (gray, yellow, red) = (Color::gray(0.8), Color::cmyk(0.0, 0.0, 1.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+    for (mode, to, end) in
+        [(ColorMode::Cmyk, Color::gray(0.0), "0 0 0 0"), (ColorMode::Rgb, Color::gray(0.0), "0 0 0 0"), (ColorMode::Cmyk, yellow, "0 0 1 0")]
+    {
+        let r = standard_pdf(&ramp(mode, gray, to), x4.clone());
+        let t = String::from_utf8_lossy(&r.bytes).into_owned();
+        assert!(t.contains("/ColorSpace/DeviceCMYK") && icc_profiles(&r.bytes).is_empty(), "{mode:?} to {to:?}");
+        assert!(t.contains("[0 0 0 0.8]") && t.contains(&format!("[{end}]")), "{mode:?} to {to:?}");
+    }
+    // The stop that stands for a midpoint between two grays is black ink too. A Perceptual or dithered
+    // gradient is written as an image, here a gray one.
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut images = vec![];
+        for (perceptual, dither) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut d = ramp(mode, Color::gray(1.0), Color::gray(0.0));
+            let id = d.layers[0].children().unwrap()[0].id;
+            {
+                let n = d.node_mut(id).unwrap();
+                let Paint::Gradient(g) = n.appearance.items[0].paint_mut() else { panic!("a gradient") };
+                g.gradient.dither = dither;
+                if perceptual {
+                    g.gradient.method = GradientMethod::Perceptual;
+                } else {
+                    g.gradient.stops[0].midpoint = 0.25;
+                }
+            }
+            let r = standard_pdf(&d, x4.clone());
+            let t = String::from_utf8_lossy(&r.bytes).into_owned();
+            if perceptual || dither {
+                let image = t.split("/Subtype/Image").nth(1).unwrap().split("endobj").next().unwrap();
+                assert!(image.split("stream").next().unwrap().contains("/ColorSpace/DeviceGray"), "{mode:?}, dither: {dither}");
+                images.push(image.to_string());
+                continue;
+            }
+            assert!(icc_profiles(&r.bytes).is_empty(), "{mode:?}");
+            let inks: Vec<Vec<f32>> = t
+                .split("/C0[")
+                .skip(1)
+                .flat_map(|f| [f, f.split("/C1[").nth(1).unwrap()])
+                .map(|f| f.split(']').next().unwrap().split(' ').map(|v| v.parse().unwrap()).collect())
+                .filter(|v: &Vec<f32>| v.len() == 4)
+                .collect();
+            assert!(inks.len() >= 4, "{mode:?}: a stop in between, {inks:?}");
+            assert!(inks.iter().all(|v| v[..3] == [0.0; 3]), "{mode:?}: {inks:?}");
+            assert!(inks.iter().any(|v| (v[3] - 0.5).abs() < 0.01), "{mode:?}: half the ink at the midpoint, {inks:?}");
+        }
+        assert_ne!(images[1], images[2], "{mode:?}: the dithered image has noise");
+    }
+    let r = standard_pdf(&ramp(ColorMode::Rgb, gray, red), x4);
+    assert_eq!(icc_profiles(&r.bytes).iter().map(|p| p.0).collect::<Vec<_>>(), [3], "an RGB shading");
+}
+
+/// A gray image without a profile is DeviceGray beside DeviceCMYK colors, which prints with black
+/// alone. One that carries a gray profile keeps it, and files that tag CMYK colors tag both.
+#[test]
+fn gray_images_are_device_gray_beside_device_cmyk_colors() {
+    // As a version 2 profile, which PDF/X-4 files can embed.
+    let mut gamma = cms::icc_bytes(cms::GRAY).unwrap().to_vec();
+    (gamma[8], gamma[9]) = (2, 0);
+    let img = image::GrayImage::from_pixel(4, 4, image::Luma([90]));
+    let mut own = vec![];
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut own);
+    image::ImageEncoder::set_icc_profile(&mut encoder, gamma.clone()).unwrap();
+    encoder.encode_image(&img).unwrap();
+    let mut plain = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut plain), image::ImageFormat::Jpeg).unwrap();
+    let jpeg = |bytes: Vec<u8>| {
+        let mut d = image_doc(vec![]);
+        d.color_mode = ColorMode::Cmyk;
+        d.images.insert("img".into(), ImageBlob::new("image/jpeg", bytes));
+        d
+    };
+    let space = |r: &ExportReport| {
+        let t = String::from_utf8_lossy(&r.bytes).into_owned();
+        let image = t.split("/Subtype/Image").nth(1).unwrap().split("stream").next().unwrap();
+        image.split("/ColorSpace").nth(1).unwrap()[..11].to_string()
+    };
+    // Noise doesn't compress: the image's dictionary starts with a long length.
+    let noise = image::GrayImage::from_fn(200, 200, |x, y| image::Luma([(x * 7919 + y * 104_729 + x * y * 31) as u8]));
+    let mut large = vec![];
+    noise.write_to(&mut std::io::Cursor::new(&mut large), image::ImageFormat::Png).unwrap();
+    for standard in ["pdfX3", "pdfX4"] {
+        let set = json!({"standard": standard});
+        for d in [image_doc(grey_png(90)), image_doc(large.clone()), jpeg(plain.clone())] {
+            assert_eq!(space(&standard_pdf(&d, set.clone())), "/DeviceGray", "{standard}");
+        }
+    }
+    let r = standard_pdf(&jpeg(own), json!({"standard": "pdfX4"}));
+    assert_ne!(space(&r), "/DeviceGray");
+    assert!(icc_profiles(&r.bytes).contains(&(1, gamma)), "its own profile");
+    let r = standard_pdf(&jpeg(plain), json!({"standard": "pdfX4", "output": {"outputIntent": DEVICE_CMYK}}));
+    assert_ne!(space(&r), "/DeviceGray", "tagged as CMYK colors are");
+}
+
+/// A gray in an opacity mask masks by its brightness, which its ink would change.
+#[test]
+fn grays_in_an_opacity_mask_stay_gray_in_pdf_x() {
+    let mut d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)),
+        Appearance::basic(Paint::solid(Color::gray(0.5)), Paint::None, 0.0),
+    );
+    d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
+    let t = String::from_utf8_lossy(&r.bytes).into_owned();
+    assert!(!t.contains("0 0 0 0.5 k"), "no ink in the mask");
+    assert_eq!(icc_profiles(&r.bytes).iter().filter(|p| p.0 == 1).count(), 1, "the mask's gray");
+    // So does a gray image in the mask.
+    let image = image_doc(grey_png(90));
+    let art = Node::clone(&image.layers[0].children().unwrap()[0]);
+    d.images = image.images.clone();
+    d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
+    let t = String::from_utf8_lossy(&r.bytes).into_owned();
+    let spaces = |t: &str| -> Vec<bool> {
+        t.split("/Subtype/Image").skip(1).map(|i| i.split("stream").next().unwrap().contains("/ColorSpace/DeviceGray")).collect()
+    };
+    assert_eq!(spaces(&t), [false], "{t}");
+    // An image that the page draws too is DeviceGray there alone.
+    let n = Node::clone(&image.layers[0].children().unwrap()[0]);
+    let l = d.layers[0].id;
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut d = d.clone();
+        d.color_mode = mode;
+        d.insert(Some(l), 1, Node { id: vectorcraft_doc::NodeId(900), ..n.clone() }).unwrap();
+        let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
+        let mut spaces = spaces(&String::from_utf8_lossy(&r.bytes));
+        spaces.sort_unstable();
+        assert_eq!(spaces, [false, true], "{mode:?}: the mask's image and the page's");
+        import(&r.bytes).unwrap();
+    }
+    // So is one in a group that the page and the mask share: a see-through image, and an image that is
+    // its own mask.
+    for (opacity, own) in [(0.5, false), (1.0, true), (0.5, true)] {
+        let mut d = image.clone();
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().opacity = opacity;
+        let art = Node::clone(&d.layers[0].children().unwrap()[0]);
+        let target = if own { id } else { vectorcraft_doc::NodeId(901) };
+        if !own {
+            let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            d.insert(Some(d.layers[0].id), 1, Node::path(target, shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), red)).unwrap();
+        }
+        d.node_mut(target).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
+        let t = String::from_utf8_lossy(&r.bytes).into_owned();
+        // Whether each image that `drawn` names is DeviceGray.
+        let found = |drawn: &std::collections::HashSet<u32>| -> Vec<bool> {
+            let bodies = drawn.iter().map(|n| t.split(&format!("\n{n} 0 obj")).nth(1).unwrap().split("endobj").next().unwrap());
+            bodies.flat_map(&spaces).collect()
+        };
+        let (inside, elsewhere) = crate::export::mask_art(&r.bytes);
+        assert_eq!((found(&elsewhere), found(&inside)), (vec![true], vec![false]), "opacity {opacity}, own mask {own}: {t}");
+        import(&r.bytes).unwrap();
+    }
+}
+
+/// Only gray sources are DeviceGray beside DeviceCMYK colors. Pixels with equal red, green and blue from RGB
+/// colors stay RGB, as a solid RGB black does: in the image of a gradient, and in an image that is resampled.
+#[test]
+fn neutral_rgb_images_stay_rgb_beside_device_cmyk_colors() {
+    // Whether all the images are DeviceGray. A soft mask, which is an image too, always is.
+    let all_gray = |r: &ExportReport| {
+        let t = String::from_utf8_lossy(&r.bytes).into_owned();
+        assert!(t.contains("/Subtype/Image"));
+        t.split("/Subtype/Image").skip(1).all(|i| i.split("stream").next().unwrap().contains("/ColorSpace/DeviceGray"))
+    };
+    let grays = [Color::gray(1.0), Color::gray(0.0)];
+    let rgb = [Color::BLACK, Color::WHITE];
+    for (kind, perceptual) in [(GradientKind::Contour, false), (GradientKind::Linear, true), (GradientKind::Freeform, false)] {
+        for (stops, gray, dither) in [(grays, true, false), (grays, true, true), (rgb, false, false), (rgb, false, true)] {
+            let mut d = ramp(ColorMode::Rgb, stops[0], stops[1]);
+            let id = d.layers[0].children().unwrap()[0].id;
+            {
+                let n = d.node_mut(id).unwrap();
+                let Paint::Gradient(g) = n.appearance.items[0].paint_mut() else { panic!("a gradient") };
+                (g.gradient.kind, g.gradient.dither) = (kind, dither);
+                if perceptual {
+                    g.gradient.method = GradientMethod::Perceptual;
+                }
+            }
+            let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
+            assert_eq!(all_gray(&r), gray, "{kind:?}, {stops:?}, dither: {dither}");
+        }
+    }
+    // 200 x 200 pixels at 10 points a side are over the resolution the images are resampled from.
+    let gray = image::GrayImage::from_fn(200, 200, |x, y| image::Luma([((x + y) / 2) as u8]));
+    let color = image::RgbImage::from_fn(200, 200, |x, y| image::Rgb([((x + y) / 2) as u8; 3]));
+    for codec in ["zip", "jpeg"] {
+        for (img, is_gray) in [(image::DynamicImage::from(gray.clone()), true), (image::DynamicImage::from(color.clone()), false)] {
+            let mut png = vec![];
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            let mut d = image_doc(png);
+            let id = d.layers[0].children().unwrap()[0].id;
+            if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+                (im.width, im.height, im.xf) = (200, 200, Affine::scale(0.05));
+            }
+            let rule = json!({"downsample": "bicubic", "ppi": 72.0, "abovePpi": 100.0, "compression": codec});
+            let r = standard_pdf(&d, json!({"standard": "pdfX4", "compression": {"color": rule, "gray": rule}}));
+            let t = String::from_utf8_lossy(&r.bytes).into_owned();
+            assert!(!t.contains("/Width 200"), "{codec}: resampled");
+            assert_eq!(all_gray(&r), is_gray, "{codec}, gray: {is_gray}");
+        }
+    }
+}
+
+/// In an opacity mask, pixels with equal red, green and blue stay gray samples where colors are converted to a
+/// CMYK destination: in four inks, black in the mask would show a little of what it hides. On the page the same
+/// image is converted, also when the mask draws it too.
+#[test]
+fn neutral_rgb_images_in_an_opacity_mask_stay_gray_with_a_cmyk_destination() {
+    let set = json!({"standard": "pdfX4", "output": {"conversion": "destination", "destination": DEVICE_CMYK, "outputIntent": DEVICE_CMYK}});
+    // Whether each image is in CMYK inks, those of the page and those of the mask, in a file that has a mask.
+    let in_inks = |d: &Document| -> [Vec<bool>; 2] {
+        let r = standard_pdf(d, set.clone());
+        let t = String::from_utf8_lossy(&r.bytes).into_owned();
+        let (inside, elsewhere) = crate::export::mask_art(&r.bytes);
+        import(&r.bytes).unwrap();
+        [elsewhere, inside].map(|drawn| {
+            let bodies = drawn.iter().map(|n| t.split(&format!("\n{n} 0 obj")).nth(1).unwrap().split("endobj").next().unwrap());
+            let heads = bodies.filter(|b| b.contains("/Subtype/Image")).map(|b| b.split("stream").next().unwrap());
+            heads.map(|head| head.contains("/ColorSpace/DeviceCMYK")).collect()
+        })
+    };
+    let masked = |mode, art: Node| {
+        let mut d = doc(mode, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        d
+    };
+    let first = |d: &Document| Node::clone(&d.layers[0].children().unwrap()[0]);
+    let mut png = vec![];
+    let neutral = image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([((x + y) * 16) as u8; 3]));
+    neutral.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let image = image_doc(png);
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut d = masked(mode, first(&image));
+        d.images = image.images.clone();
+        assert_eq!(in_inks(&d), [vec![], vec![false]], "{mode:?}: an image");
+        let l = d.layers[0].id;
+        d.insert(Some(l), 1, Node { id: vectorcraft_doc::NodeId(900), ..first(&image) }).unwrap();
+        assert_eq!(in_inks(&d), [vec![true], vec![false]], "{mode:?}: the image on the page too");
+        for (kind, method) in [(GradientKind::Contour, GradientMethod::Classic), (GradientKind::Linear, GradientMethod::Perceptual)] {
+            let mut art = first(&ramp(mode, Color::BLACK, Color::WHITE));
+            let Paint::Gradient(g) = art.appearance.items[0].paint_mut() else { panic!("a gradient") };
+            (g.gradient.kind, g.gradient.method) = (kind, method);
+            let [page, mask] = in_inks(&masked(mode, art.clone()));
+            assert!(page.is_empty() && !mask.is_empty() && !mask.contains(&true), "{mode:?}, {kind:?}: {page:?}, {mask:?}");
+            let mut d = masked(mode, art.clone());
+            let l = d.layers[0].id;
+            d.insert(Some(l), 1, Node { id: vectorcraft_doc::NodeId(900), ..art }).unwrap();
+            let [page, mask] = in_inks(&d);
+            assert!(page.contains(&true) && !mask.is_empty() && !mask.contains(&true), "{mode:?}, {kind:?}, on the page too: {page:?}, {mask:?}");
+        }
+    }
+}
+
+/// Text that looks like an opacity mask in the comment of a JPEG image is no mask: the image's data stays as
+/// it is, and the image gets no copy.
+#[test]
+fn a_comment_of_a_gray_jpeg_that_looks_like_a_mask_stays_as_it_is() {
+    let mut plain = vec![];
+    image::GrayImage::from_pixel(4, 4, image::Luma([90])).write_to(&mut std::io::Cursor::new(&mut plain), image::ImageFormat::Jpeg).unwrap();
+    // The file of the image with `comment` in it, right after the marker that starts it.
+    let file = |comment: &str| {
+        let mut jpeg = plain[..2].to_vec();
+        jpeg.extend([0xff, 0xfe]);
+        jpeg.extend(u16::try_from(comment.len() + 2).unwrap().to_be_bytes());
+        jpeg.extend(comment.as_bytes());
+        jpeg.extend(&plain[2..]);
+        let mut d = image_doc(vec![]);
+        d.images.insert("img".into(), ImageBlob::new("image/jpeg", jpeg.clone()));
+        (standard_pdf(&d, json!({"standard": "pdfX4"})).bytes, jpeg)
+    };
+    let (bytes, _) = file("no mask");
+    let t = String::from_utf8_lossy(&bytes).into_owned();
+    let number: u32 = t.split("/Subtype/Image").next().unwrap().rsplit(" 0 obj").nth(1).unwrap().rsplit('\n').next().unwrap().parse().unwrap();
+    let (bytes, jpeg) = file(&format!("<</Type/Mask/S/Luminosity/G {number} 0 R>>"));
+    assert!(bytes.windows(jpeg.len()).any(|w| w == jpeg), "the image's data");
+    let t = String::from_utf8_lossy(&bytes).into_owned();
+    assert_eq!((t.matches("/Subtype/Image").count(), t.matches("/ColorSpace/DeviceGray").count()), (1, 1), "{t}");
+    assert!(crate::export::luminosity_mask_groups(&bytes).is_empty());
+    // Nor is such text in a string, next to a mask.
+    let xref = crate::patch::Xref::read(&bytes).unwrap();
+    let mut patch = crate::patch::Patch::new(&xref);
+    patch.add_object(b"<</A(<</Type/Mask/S/Luminosity/G 1 0 R>>)/B<</Type/Mask/S/Luminosity/G 2 0 R>>>>".to_vec());
+    let bytes = patch.apply(&bytes, &xref).unwrap();
+    assert_eq!(crate::export::luminosity_mask_groups(&bytes).into_iter().map(|(_, n)| n).collect::<Vec<_>>(), [2]);
+}
+
 /// The profiles assigned to a document (Edit › Assign Profile) are its colour spaces whatever the
 /// working spaces of the session that exports it: a document opened again in a new session,
 /// which starts with the default working spaces, keeps its profiles. Its CMYK profile is the PDF/X
@@ -1750,4 +2214,48 @@ fn a_cmyk_destination_tags_converted_images_and_colors_as_profiles_says() {
         }
         assert!(!r.warnings.iter().any(|w| w.contains("written in RGB")), "{profiles}: {:?}", r.warnings);
     }
+}
+
+/// An overprinting solid gray is written as black ink in a CMYK file: a DeviceGray one would knock out
+/// the other inks below it, as only DeviceCMYK colors overprint with `/OPM 1` (#15139).
+#[test]
+fn overprinting_grays_are_black_ink_in_cmyk_files() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let gray = || Paint::solid(Color::gray(0.5));
+    let art = |mode: ColorMode, overprint: bool| {
+        let mut d = Document::new(200.0, 100.0);
+        d.color_mode = mode;
+        let mut look = Appearance::basic(gray(), gray(), 4.0);
+        look.fill_mut().unwrap().overprint = overprint;
+        look.stroke_mut().unwrap().overprint = overprint;
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+        let style = CharStyle { size: 20.0, fill: gray(), overprint_fill: overprint, ..Default::default() };
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point((60.0, 40.0).into(), "A", style))));
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, square).unwrap();
+        d.insert(Some(l), 1, text).unwrap();
+        d
+    };
+    // How many fills and strokes the file paints in black ink, and how many in DeviceGray.
+    let painted = |d: &Document, set: Value| {
+        let r = standard_pdf(d, set);
+        let t = String::from_utf8_lossy(&r.bytes).split_whitespace().collect::<Vec<_>>().join(" ");
+        [["0 0 0 0.5 k", "0 0 0 0.5 K"], ["0.5 g", "0.5 G"]].map(|ops| ops.map(|op| t.matches(&format!("{op} ")).count()))
+    };
+    let (ink, device_gray) = ([[2, 1], [0, 0]], [[0, 0], [2, 1]]);
+    assert_eq!(painted(&art(ColorMode::Cmyk, true), json!({"standard": "pdfX4"})), ink, "beside DeviceCMYK colors");
+    for set in [json!({}), json!({"standard": "pdfX1a"})] {
+        assert_eq!(painted(&art(ColorMode::Cmyk, true), set.clone()), ink, "{set}");
+        assert_eq!(painted(&art(ColorMode::Cmyk, false), set.clone()), device_gray, "{set}: without overprint");
+    }
+    assert_eq!(painted(&art(ColorMode::Rgb, true), json!({})), device_gray, "an RGB file");
+    let to_cmyk = json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK}});
+    assert_eq!(painted(&art(ColorMode::Rgb, true), to_cmyk), ink, "an RGB document converted to CMYK");
+    let tagged = json!({"output": {"profiles": "all"}});
+    assert_eq!(painted(&art(ColorMode::Cmyk, true), tagged.clone()), [[0, 0]; 2], "tagged colors");
+    // The gray keeps a gray profile there: in CMYK its fills would be `0 0 0 0.5 scn`.
+    let r = standard_pdf(&art(ColorMode::Cmyk, true), tagged);
+    let t = String::from_utf8_lossy(&r.bytes).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(t.contains(" 0.5 scn ") && !t.contains("0 0 0 0.5 scn"), "{t}");
+    assert_eq!(icc_profiles(&r.bytes).iter().map(|p| p.0).collect::<Vec<_>>(), [1], "one gray profile");
 }

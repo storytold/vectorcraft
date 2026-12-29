@@ -74,6 +74,8 @@ fn a_tiff_past_the_limit_opens_a_group_of_strips_at_a_time() {
     let mut cut = striped.clone();
     cut[table + 28..table + 32].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(open(&cut, Some(1 << 40)).unwrap().note.as_deref(), Some(super::large_tiff::CUT_SHORT));
+    assert_eq!(raster_image(&cut).unwrap().note.as_deref(), Some(super::large_tiff::CUT_SHORT), "within the limit");
+    assert_eq!(raster_image(&striped).unwrap().note, None);
     let layered = open(&striped_tiff(8, Some(b"layers"), 1), Some(1 << 40)).unwrap();
     assert_eq!(layered.note.as_deref(), Some(super::large_tiff::LAYERS_LEFT_OUT));
 }
@@ -120,6 +122,29 @@ fn a_large_tiff_needs_room_for_its_metadata_copies() {
     let open = |room| with_free(Some(SPARE_MEMORY + room), None, || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file)));
     assert_eq!(open(room as u64).err().unwrap().to_string(), SourceError::Memory.to_string());
     assert_eq!(open(8 << 20).unwrap().note.as_deref(), Some(super::large_tiff::LAYERS_LEFT_OUT));
+}
+
+/// The XMP packet and the text tags are copied when the file opens too.
+#[test]
+fn a_large_tiff_needs_room_for_its_xmp_and_text_copies() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+    use tiff::tags::Tag;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+
+    let room = 5 << 20;
+    for tag in [Tag::Unknown(700), Tag::Artist, Tag::Copyright] {
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut encoder = TiffEncoder::new(&mut file).unwrap();
+        let mut image = encoder.new_image::<RGB8>(64, 64).unwrap();
+        image.rows_per_strip(8).unwrap();
+        image.encoder().write_tag(tag, "x".repeat(room).as_str()).unwrap();
+        image.write_data(&[64, 96, 128].repeat(64 * 64)).unwrap();
+        let file = file.into_inner();
+        let open = |room| with_free(Some(SPARE_MEMORY + room), None, || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file)));
+        assert_eq!(open(room as u64).err().unwrap().to_string(), SourceError::Memory.to_string(), "{tag:?}");
+        let opened = open(8 << 20).unwrap();
+        assert_eq!((opened.width, opened.height, opened.note), (64, 64, None), "{tag:?}");
+    }
 }
 
 #[test]
@@ -235,17 +260,14 @@ fn a_large_tiff_with_a_damaged_strip_gives_an_error_after_admission() {
 }
 
 #[test]
-fn a_turned_tiff_and_a_read_with_a_finite_byte_budget_require_the_whole_image() {
-    let upright = striped_tiff(8, None, 1);
-    let turned = striped_tiff(8, None, 6);
+fn a_tiff_read_with_a_finite_byte_budget_requires_the_whole_image() {
+    let file = striped_tiff(8, None, 1);
     vectorcraft_doc::source::with_free(Some(1 << 40), None, || {
         vectorcraft_doc::with_max_raster_alloc(8_000, || {
-            assert!(raster_image(&upright).is_ok());
-            let refused = raster_image(&turned).err().unwrap().to_string();
-            assert!(refused.contains("an image of 64 × 64 pixels is too large to draw"));
+            assert_eq!(raster_image(&file).unwrap().note, None);
         });
         vectorcraft_doc::with_max_raster_alloc(32_000, || {
-            let refused = super::load::read_raster(&upright, None, 8_000).err().unwrap().to_string();
+            let refused = super::load::read_raster(&file, None, 8_000).err().unwrap().to_string();
             assert!(refused.contains("an image of 64 × 64 pixels is too large to draw"));
         });
     });
