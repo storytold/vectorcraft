@@ -251,6 +251,9 @@ pub struct SaveOptions {
     /// Decimal places to round path anchors and handles to ([`Document::round_geometry`]), at
     /// most [`MAX_PRECISION`] (a larger value rounds to that many); `None` writes them exactly.
     pub precision: Option<u8>,
+    /// Settles the groups that placed documents become in a version older than [`PLACED_SINCE`]
+    /// ([`placed_as_groups_settled`]). `None` leaves out the Pathfinder effects of those with a 3D effect.
+    pub settle_groups: Option<fn(&mut Document)>,
 }
 
 /// The most decimal places [`SaveOptions::precision`] rounds path geometry to.
@@ -268,6 +271,7 @@ impl Default for SaveOptions {
             pdf: None,
             pdf_compatible: None,
             precision: None,
+            settle_groups: None,
         }
     }
 }
@@ -367,7 +371,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     // documents in the stored brushes' art, and the designs its graphs name, count as those in the
     // layers do.
     if version < PLACED_SINCE {
-        placed_as_groups(&mut d);
+        groups_for_placed(&mut d, o.settle_groups);
     }
     let linked = with_brush_art(&mut d, |d| {
         if version >= PLACED_SINCE {
@@ -467,12 +471,31 @@ fn put_clipping_paths_with(d: &mut Document, art: StoredArt, at: vectorcraft_doc
 /// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). The brushes their
 /// strokes draw with join the document's ([`vectorcraft_brush::carry_placed_brushes`]). Without a
 /// placed document, the resources only exporting adds are dropped
-/// ([`Document::drop_placed_resources`]).
+/// ([`Document::drop_placed_resources`]). The groups have no visible Pathfinder effects
+/// ([`Document::placed_as_groups`]).
 pub fn placed_as_groups(d: &mut Document) {
-    fn as_groups(d: &mut Document) {
+    groups_for_placed(d, None);
+}
+
+/// [`placed_as_groups`], where the group for a placed document with a visible 3D effect of its own keeps
+/// the Pathfinder effects that combine the faces of that effect. `settle` settles those groups in the
+/// document it is given, whose mounted art holds that of the stored brushes
+/// ([`Document::placed_as_groups_awaiting_faces`]).
+pub fn placed_as_groups_settled(d: &mut Document, settle: fn(&mut Document)) {
+    groups_for_placed(d, Some(settle));
+}
+
+/// [`placed_as_groups_settled`] with `settle`, or [`placed_as_groups`] without one.
+fn groups_for_placed(d: &mut Document, settle: Option<fn(&mut Document)>) {
+    let as_groups = |d: &mut Document| {
         *d = d.with_editable_placed_art().into_owned();
-        d.placed_as_groups();
-    }
+        if let Some(settle) = settle {
+            d.placed_as_groups_awaiting_faces();
+            settle(d);
+        } else {
+            d.placed_as_groups();
+        }
+    };
     let joined = with_brush_art(d, |d| {
         if !d.has_placed() {
             d.drop_placed_resources();

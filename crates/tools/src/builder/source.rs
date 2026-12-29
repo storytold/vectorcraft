@@ -190,7 +190,7 @@ fn same_around(a: &Node, b: &Node) -> bool {
         }
         n
     };
-    let does = |n: &Node| (n.clips(), is_live_paint(n), vectorcraft_doc::open_fills::joins_members(n));
+    let does = |n: &Node| (n.clips(), is_live_paint(n), vectorcraft_doc::open_fills::joins_members(None, n));
     does(a) == does(b) && a.clipping_path() == b.clipping_path() && own(a) == own(b)
 }
 

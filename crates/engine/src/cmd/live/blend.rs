@@ -1062,7 +1062,7 @@ fn bake_blends(
     left: &HashSet<NodeId>,
     room: &mut usize,
 ) -> Option<Node> {
-    if joins_members(n) || (!around && left.contains(&n.id)) {
+    if joins_members(Some(&*d), n) || (!around && left.contains(&n.id)) {
         return None;
     }
     let baked = around || n.appearance.effects.iter().any(bakes);

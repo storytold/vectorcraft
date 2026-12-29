@@ -206,42 +206,24 @@ impl Node {
     /// place? On a group or layer that is no clip group it combines the members. A clip group gives it
     /// faces to combine only with a visible 3D effect of its own, and any other object when it has 3D
     /// faces ([`Node::has_faces`]) and shows no image, which no 3D effect builds faces from
-    /// ([`Node::shows_image`]). The letters of type are combined before that group is made
-    /// ([`Node::combines_letters`]).
-    pub(crate) fn runs_pathfinder(&self) -> bool {
-        match self.kind {
-            NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => true,
-            NodeKind::Group { clip: true, .. } => three_d(&self.appearance.effects),
-            _ => self.has_faces() && !self.shows_image(None),
-        }
+    /// ([`Node::shows_image_in`], with the symbols and placed documents of `doc`). The letters of type are
+    /// combined before that group is made ([`Node::combines_letters`]).
+    pub(crate) fn runs_pathfinder(&self, doc: Option<&crate::Document>) -> bool {
+        self.runs_pathfinder_looking(doc).0
     }
 
-    /// Is this object an image that shows, or does it hold one at any depth? `shown` is the box that
-    /// the clipping paths around the object show together. The test compares boxes, so an image beside
-    /// its clipping path but inside the path's box counts. It does not look in the art of symbols and
-    /// placed documents.
-    fn shows_image(&self, shown: Option<Rect>) -> bool {
-        let shown = shown.filter(|_| !self.appearance.effects.iter().any(|e| e.visible));
-        if matches!(self.kind, NodeKind::Image(_)) {
-            return self.appearance.items.iter().any(|i| i.visible())
-                || shown.is_none_or(|clip| self.geometric_bounds().is_none_or(|bounds| bounds.intersect(clip).area() > 0.0));
-        }
-        let index = self.clipping_path_index();
-        let inner = self.clipping_path().and_then(|path| {
-            use std::ops::ControlFlow::{Break, Continue};
-            let has_effects =
-                |n: &Node| n.appearance.effects.iter().any(|e| e.visible) || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible));
-            if matches!(path.kind, NodeKind::Text(_)) || path.try_walk(&mut |n| if has_effects(n) { Break(()) } else { Continue(()) }).is_break() {
-                return None;
+    /// [`Node::runs_pathfinder`], and whether the answer depends on the art of a symbol or a placed
+    /// document of `doc`.
+    pub(crate) fn runs_pathfinder_looking(&self, doc: Option<&crate::Document>) -> (bool, bool) {
+        match self.kind {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => (true, false),
+            NodeKind::Group { clip: true, .. } => (three_d(&self.appearance.effects), false),
+            _ if !self.has_faces() => (false, false),
+            _ => {
+                let image = self.shows_image_in(doc);
+                (!image.shows, image.looked)
             }
-            // An empty clipping path shows nothing.
-            Some(path.geometric_bounds().unwrap_or(Rect::ZERO))
-        });
-        let shown = inner.map(|bounds| shown.map_or(bounds, |outer| bounds.intersect(outer))).or(shown);
-        self.editing_children()
-            .iter()
-            .enumerate()
-            .any(|(i, c)| c.visible && !c.is_guide() && index != Some(i) && !c.is_compound_shape() && c.shows_image(shown))
+        }
     }
 
     /// Can a visible 3D effect build faces from this object, which is no group or layer? That is

@@ -1665,7 +1665,7 @@ impl DrawnSymbols {
     /// Point the instances in `n` that a baked effect reshapes at such symbols. `around`: what reshapes
     /// `n`. A Pathfinder operation and a compound shape join the art of their instances as it is drawn.
     fn place(&mut self, d: &mut Document, n: &mut Node, around: PlacedArt) {
-        let around = if open_fills::joins_members(n) { PlacedArt { baked: true, closes: true, parts: true, ..around } } else { around };
+        let around = if open_fills::joins_members(Some(&*d), n) { PlacedArt { baked: true, closes: true, parts: true, ..around } } else { around };
         let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
         let items = n.appearance.items.iter().filter(|_| instance).flat_map(|i| i.effects());
         let fx: Vec<&Effect> = n.appearance.effects.iter().chain(items).collect();
@@ -1712,7 +1712,7 @@ impl DrawnSymbols {
             open_fills::keep_masks(&mut art, &own.art);
             art
         } else {
-            let form = (!at.overridden).then(|| open_fills::expandable_symbol_art(&baked, at.parts, &BAKES)).flatten();
+            let form = (!at.overridden).then(|| open_fills::expandable_symbol_art(d, &baked, at.parts, &BAKES)).flatten();
             form.unwrap_or_else(|| (*baked).clone())
         };
         // An override can give a path a stroke, which its raster effects then draw with.
@@ -1849,7 +1849,7 @@ fn unseen_as_shown((d, shown, direct): (&Document, &Document, bool), n: &Node, c
     }
     /// `drawn`: `n` as `shown` draws it. `direct`: an object in it that is the same one draws the same.
     fn look((d, shown, direct): (&Document, &Document, bool), n: &Node, drawn: &Node, clip: bool, out: &mut open_fills::Unseen) {
-        if open_fills::joins_members(n) {
+        if open_fills::joins_members(Some(d), n) {
             return;
         }
         let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
@@ -1891,8 +1891,8 @@ fn unseen_as_shown((d, shown, direct): (&Document, &Document, bool), n: &Node, c
 /// of an object that Don't Fill Open Paths leaves with nothing to draw, and of a hidden fill. `own`: the
 /// art as the symbol has it, with the same ids.
 fn without_blank_images(d: &Document, art: &mut Node, own: &Node) {
-    fn strip(n: &mut Node, unseen: &open_fills::Unseen) {
-        if open_fills::joins_members(n) {
+    fn strip(d: &Document, n: &mut Node, unseen: &open_fills::Unseen) {
+        if open_fills::joins_members(Some(d), n) {
             return;
         }
         let blank = [&unseen.objects, &unseen.clips, &unseen.bare].iter().any(|ids| ids.contains(&n.id));
@@ -1909,12 +1909,12 @@ fn without_blank_images(d: &Document, art: &mut Node, own: &Node) {
         }
         if is_container(n) {
             for c in n.children_mut().into_iter().flatten() {
-                strip(Arc::make_mut(c), unseen);
+                strip(d, Arc::make_mut(c), unseen);
             }
         }
     }
     let unseen = unseen_in(d, own, false);
-    strip(art, &unseen);
+    strip(d, art, &unseen);
 }
 
 /// Does a directly targeted clipping path have an expandable appearance?

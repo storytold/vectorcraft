@@ -623,7 +623,8 @@ impl Document {
     /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. The
     /// group carries the placed document's appearance, without the visible Pathfinder effects, which
     /// would combine the art ([`Appearance::effects_on_art`](crate::Appearance::effects_on_art)): also those
-    /// with a 3D effect, since whether that builds faces is not known here. It carries the attributes and mode in a compound
+    /// with a 3D effect, since whether that builds faces is not known here
+    /// ([`Self::placed_as_groups_awaiting_faces`] keeps those). It carries the attributes and mode in a compound
     /// shape ([`Node::stand_in_for`]). One in a clipping path, which clips by its frame, is replaced
     /// by that frame ([`Node::placed_frame`]). A blend of placed documents there gets its steps as keys,
     /// because the steps between two frames are not the frames of the steps. Once the steps of such blends in
@@ -637,6 +638,20 @@ impl Document {
     /// it brings, keep the ids of their file, which seed their random effects, unless another object
     /// has the id: those get new ids.
     pub fn placed_as_groups(&mut self) {
+        self.groups_for_placed(false);
+    }
+
+    /// [`Self::placed_as_groups`], where the group for a placed document with a visible 3D effect of its
+    /// own also has the visible Pathfinder effects, which combine the faces that the 3D effect builds.
+    /// The group is marked as waiting for those faces ([`crate::NodeExtras::object_pieces`]). A document
+    /// does not save the mark, so the caller settles the groups (`settle_document_pieces` of the effects
+    /// crate): one whose 3D effect builds nothing loses the Pathfinder effects.
+    pub fn placed_as_groups_awaiting_faces(&mut self) {
+        self.groups_for_placed(true);
+    }
+
+    /// [`Self::placed_as_groups`], or with `awaiting` [`Self::placed_as_groups_awaiting_faces`].
+    fn groups_for_placed(&mut self, awaiting: bool) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
             walk_all(n, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
@@ -650,11 +665,13 @@ impl Document {
                 || n.children().into_iter().flatten().enumerate().any(|(i, c)| shows(c, clip_at.map_or(clipping, |at| at == i)))
         }
         /// The next free id, how many more objects the steps of blends may add, and how many more the
-        /// graph design being updated holds.
+        /// graph design being updated holds. `awaiting`: whether groups wait for the faces of their 3D
+        /// effects.
         struct Steps {
             next_id: u64,
             objects: usize,
             room: Option<usize>,
+            awaiting: bool,
         }
         /// Gives the generated objects in `n` ids of their own.
         fn number(n: &mut Node, next_id: &mut u64) {
@@ -722,7 +739,11 @@ impl Document {
                 let mut g = crate::live::expanded_group_hooks(n, hooks);
                 g.knockout = crate::live::group_knockout(n, enclosing);
                 g.appearance = n.appearance.clone();
-                g.appearance.effects = n.appearance.effects_on_art();
+                if steps.awaiting {
+                    g.take_effects_on_pieces(n);
+                } else {
+                    g.appearance.effects = n.appearance.effects_on_art();
+                }
                 designs.rename_in(&mut g, &p.key);
                 g.stand_in_for(n);
                 *n = Arc::new(g);
@@ -742,7 +763,7 @@ impl Document {
             let own_designs = self.graph_designs.len();
             let designs = PlacedDesigns::join(self);
             let doc = self.clone();
-            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::max_generated(), room: None };
+            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::max_generated(), room: None, awaiting };
             for design in self.graph_designs.iter_mut().filter(|g| holds(&g.art)) {
                 steps.room = Some(crate::GraphDesign::MAX_NODES.saturating_sub(design.art.count_with_masks()));
                 // A graph can draw the design in a knockout group ([`Document::roots_in_knockout_groups`]).
@@ -7885,6 +7906,36 @@ pub(crate) mod tests {
         let group = older.node(NodeId(7)).unwrap();
         assert!(matches!(group.kind, NodeKind::Group { .. }));
         assert_eq!(group.appearance.effects, kept);
+    }
+
+    /// The group that waits for the faces of a placed document's 3D effect keeps its Pathfinder effect and
+    /// is marked. Without a visible 3D effect it is the plain group.
+    #[test]
+    fn a_placed_document_as_a_waiting_group_keeps_its_pathfinder_effect_with_a_3d_effect() {
+        const EXTRUDE: &str = "threeD.extrude";
+        const ADD: &str = "pathfinder.add";
+        const SHADOW: &str = "stylize.dropShadow";
+        set_loader(stub_loader);
+        for (effects, hidden, kept) in [
+            (vec![EXTRUDE, ADD, SHADOW], "", vec![EXTRUDE, ADD, SHADOW]),
+            (vec![ADD, EXTRUDE], "", vec![ADD, EXTRUDE]),
+            (vec![EXTRUDE, ADD], EXTRUDE, vec![EXTRUDE]),
+            (vec![ADD, SHADOW], "", vec![SHADOW]),
+        ] {
+            let mut d = Document::new(200.0, 200.0);
+            d.images.insert("doc-waiting".into(), ImageBlob::new("application/json", b"leaf: waiting".to_vec()));
+            let mut n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(placed("doc-waiting"))));
+            let effect = |id: &&str| crate::Effect { id: (*id).into(), params: serde_json::json!({}), visible: *id != hidden };
+            n.appearance.effects = effects.iter().map(effect).collect();
+            d.insert(d.default_layer(), 0, n).unwrap();
+            let mut older = d.with_editable_placed_art().into_owned();
+            older.placed_as_groups_awaiting_faces();
+            let group = older.node(NodeId(7)).unwrap();
+            assert!(matches!(group.kind, NodeKind::Group { .. }));
+            let ids: Vec<&str> = group.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, kept, "{effects:?}, {hidden:?} hidden");
+            assert_eq!(group.awaits_faces(), kept.contains(&ADD), "{effects:?}, {hidden:?} hidden");
+        }
     }
 
     /// The plain group for a placed document has its link, SVG id, class, data and event, and its

@@ -323,7 +323,7 @@ impl Expandable {
         let mut joined = HashSet::new();
         if d.setup.dont_fill_open_paths {
             n.walk(&mut |g| {
-                if joins_members(g) {
+                if joins_members(Some(d), g) {
                     g.walk(&mut |m| {
                         joined.insert(m.id);
                     });

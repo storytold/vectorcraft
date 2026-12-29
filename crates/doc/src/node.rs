@@ -24,6 +24,7 @@ mod kind;
 mod live_shape;
 mod opacity;
 mod ops;
+mod shown_image;
 mod wire;
 
 pub(crate) use ops::presized_bezpath;

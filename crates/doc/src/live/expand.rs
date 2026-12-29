@@ -675,7 +675,7 @@ fn paints_as(piece: &Node, items: &[AppearanceItem]) -> bool {
 /// those pieces and combine the faces of each.
 pub fn dress_pieces(from: &Node, to: &mut Node) {
     to.take_effects_on_pieces(from);
-    if from.runs_pathfinder() && to.appearance.effects.len() < from.appearance.effects.len() {
+    if from.runs_pathfinder(None) && to.appearance.effects.len() < from.appearance.effects.len() {
         let combining: Vec<crate::Effect> = from.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();
         combine_item_faces(to, &combining);
     }
@@ -688,7 +688,7 @@ fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
         return;
     }
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        if n.runs_pathfinder() {
+        if n.runs_pathfinder(None) {
             n.appearance.effects.extend_from_slice(effects);
         }
         return;

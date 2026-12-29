@@ -1200,12 +1200,31 @@ fn a_native_save_warns_of_placed_documents_it_holds_only_as_previews() {
     }
 }
 
-/// A save for a version without placed documents says that the Pathfinder effect of one no longer
-/// combines the faces of its 3D effect, including in stored brush art. Without a 3D effect, for a
-/// version that holds the placed document, and where the 3D effect builds no faces (in a clipping path
-/// or from art with an image), nothing is lost and no warning is given.
+/// The ids of the effects of each group with effects in the layers and the brushes' art of the native
+/// file `bytes`.
+fn effects_of_groups(bytes: &[u8]) -> Vec<Vec<String>> {
+    let d = vectorcraft_format::load(bytes).unwrap();
+    let brushes = vectorcraft_brush::library(&d).into_iter().filter_map(|b| match b.kind {
+        vectorcraft_brush::BrushKind::Art(brush) => Some(std::sync::Arc::new(brush.art)),
+        _ => None,
+    });
+    let mut found = Vec::new();
+    for root in d.layers.iter().cloned().chain(brushes) {
+        root.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Group { .. }) && !n.appearance.effects.is_empty() {
+                found.push(n.appearance.effects.iter().map(|e| e.id.clone()).collect());
+            }
+        });
+    }
+    found
+}
+
+/// In a file version without placed documents, the group that takes the place of a placed document with a
+/// 3D effect and a Pathfinder effect has both, in the layers, in the art of a stored brush and inside a
+/// placed file, also with rounded coordinates. The Pathfinder effect is left out where the 3D effect
+/// builds no faces: without one, and from art with an image. A clipping path is the frame alone.
 #[test]
-fn a_native_save_warns_of_placed_documents_whose_3d_faces_it_leaves_apart() {
+fn a_save_for_an_older_version_keeps_the_combined_3d_faces_of_placed_documents() {
     let dir = Folder::new("placed-save-faces");
     let shapes_only = dir.file("src.vectorcraft");
     source(&shapes_only, 100.0, 50.0, RED, 1);
@@ -1217,16 +1236,20 @@ fn a_native_save_warns_of_placed_documents_whose_3d_faces_it_leaves_apart() {
     save(&mut s, &with_image);
     let effect = |id: &str| vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true };
     let older = vectorcraft_format::PLACED_SINCE - 1;
-    let both = || vec!["threeD.extrude", "pathfinder.add"];
-    for (src, effects, version, stored, warned) in [
-        (&shapes_only, both(), older, "layer", true),
-        (&shapes_only, both(), older, "brush", true),
-        (&shapes_only, both(), older, "clipping path", false),
-        (&with_image, both(), older, "layer", false),
-        (&shapes_only, both(), vectorcraft_format::LIVE_STAR_SINCE, "layer", false),
-        (&shapes_only, vec!["threeD.extrude"], older, "layer", false),
-        (&shapes_only, vec!["pathfinder.add"], older, "layer", false),
-    ] {
+    const EXTRUDE: &str = "threeD.extrude";
+    const ADD: &str = "pathfinder.add";
+    let cases: [(&String, &[&str], &str, &[&str]); 9] = [
+        (&shapes_only, &[EXTRUDE, ADD], "layer", &[EXTRUDE, ADD]),
+        (&shapes_only, &[ADD, EXTRUDE], "layer", &[ADD, EXTRUDE]),
+        (&shapes_only, &[EXTRUDE, ADD], "brush", &[EXTRUDE, ADD]),
+        (&shapes_only, &[EXTRUDE, ADD], "placed file", &[EXTRUDE, ADD]),
+        (&shapes_only, &[EXTRUDE, ADD], "clipping path", &[]),
+        (&with_image, &[EXTRUDE, ADD], "layer", &[EXTRUDE]),
+        (&with_image, &[EXTRUDE, ADD], "placed file", &[EXTRUDE]),
+        (&shapes_only, &[EXTRUDE], "layer", &[EXTRUDE]),
+        (&shapes_only, &[ADD], "layer", &[]),
+    ];
+    for (i, (src, effects, stored, kept)) in cases.into_iter().enumerate() {
         let mut s = session();
         let id = place(&mut s, src);
         s.edit("test", |d, _| {
@@ -1244,9 +1267,19 @@ fn a_native_save_warns_of_placed_documents_whose_3d_faces_it_leaves_apart() {
             Ok(())
         })
         .unwrap();
-        let out = s.execute("document.serialize", &json!({"format": "vectorcraft", "version": version})).unwrap();
-        let said = out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("3D effect"));
-        assert_eq!(said, warned, "{src} with {effects:?} in version {version}, in a {stored}: {}", out["warnings"]);
+        if stored == "placed file" {
+            let holder = dir.file(&format!("holder-{i}.vectorcraft"));
+            save(&mut s, &holder);
+            s = session();
+            place(&mut s, &holder);
+        }
+        let want: Vec<Vec<&str>> = if kept.is_empty() { vec![] } else { vec![kept.to_vec()] };
+        for precision in [Value::Null, json!(2)] {
+            let p = json!({"format": "vectorcraft", "version": older, "precision": precision, "includeLinked": false});
+            let out = s.execute("document.serialize", &p).unwrap();
+            assert_eq!(out["warnings"], json!([]), "{src} with {effects:?}, in a {stored}");
+            assert_eq!(effects_of_groups(&decode(&out)), want, "{src} with {effects:?}, in a {stored}, precision {precision}");
+        }
     }
 }
 

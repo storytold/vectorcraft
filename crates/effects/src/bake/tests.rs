@@ -69,6 +69,41 @@ fn transparency_stays_on_rows_that_overprint_or_feed_a_white_rasterize() {
     }
 }
 
+/// The groups that wait for the faces of their 3D effect are settled wherever a document keeps art: a
+/// square's Pathfinder effect stays on, and that of an empty group, whose 3D effect builds nothing, goes.
+#[test]
+fn waiting_groups_are_settled_in_all_the_art_of_a_document() {
+    let mut from = Node::new(NodeId(1), NodeKind::Blend { children: vec![], spec: Default::default() });
+    from.appearance.effects = vec![fx(crate::EXTRUDE, json!({})), fx("pathfinder.add", json!({}))];
+    let waiting = |id: u64, members: Vec<Arc<Node>>| {
+        let mut group = Node::group(NodeId(id), members);
+        group.take_effects_as_group(&from);
+        assert!(group.awaits_faces());
+        Arc::new(group)
+    };
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let art = |id: u64| {
+        let square = Node::path(NodeId(id + 1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look.clone());
+        Arc::new(Node::group(NodeId(id), vec![waiting(id + 2, vec![Arc::new(square)]), waiting(id + 3, vec![])]))
+    };
+    let mut d = doc_with(Arc::unwrap_or_clone(art(100)));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: art(200) });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Art", vec![art(300)]));
+    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Art".into(), art: art(400) });
+    settle_document_pieces(&mut d);
+    let layer = d.layers[0].children().unwrap()[0].clone();
+    let roots = [("layer", layer), ("symbol", d.symbols[0].art.clone()), ("pattern", d.patterns[0].art[0].clone())];
+    for (what, root) in roots.into_iter().chain([("graph design", d.graph_designs[0].art.clone())]) {
+        let effects = |i: usize| {
+            let group = &root.children().unwrap()[i];
+            assert!(!group.extras().object_pieces, "{what}");
+            group.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(effects(0), [crate::EXTRUDE, "pathfinder.add"], "{what}: a square");
+        assert_eq!(effects(1), [crate::EXTRUDE], "{what}: an empty group");
+    }
+}
+
 #[test]
 fn plain_documents_are_not_copied() {
     let mut d = Document::new(100.0, 100.0);
