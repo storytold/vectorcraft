@@ -3347,6 +3347,37 @@ impl LetterOutlines {
         keep_source(&mut piece, None, !paints_a_fill(items));
         if one_path || combined.is_some() { Ok(vec![Arc::new(piece)]) } else { row_pieces(piece, &self.all, xf, reserve) }
     }
+
+    /// Whether the outlines that [`Self::paint_rows`] copies for `parts`, the fills and strokes below
+    /// and above the characters, fit the limit on the copies of one effect. Those that fit are taken
+    /// from the room for copies. A part copies one outline for each run of fills or strokes when it has
+    /// several runs and its fills need contours of their own ([`TypePaths::rows`]).
+    fn take_row_copies(&self, parts: [&[AppearanceItem]; 2]) -> bool {
+        let (fill, stroke) = (self.all.fill().elements().len(), self.all.stroke().elements().len());
+        let copied = parts
+            .into_iter()
+            .filter(|items| row_runs(items).nth(1).is_some())
+            .flat_map(row_runs)
+            .map(|run| if run.iter().any(AppearanceItem::is_fill) { fill } else { stroke })
+            .fold(0, usize::saturating_add);
+        copied == 0 || self.all.fills_alike() || take_outline_copies(copied)
+    }
+}
+
+/// `items` as runs of fills and runs of strokes.
+fn row_runs(items: &[AppearanceItem]) -> impl Iterator<Item = &[AppearanceItem]> {
+    items.chunk_by(|a, b| a.is_fill() == b.is_fill())
+}
+
+/// Whether outlines of `copied` path elements fit the limit on the copies of one effect.
+fn outline_copies_fit(copied: usize) -> bool {
+    copied <= crate::distort::MAX_COPY_ANCHORS && vectorcraft_doc::live::effect_copies_fit(copied)
+}
+
+/// [`outline_copies_fit`], where outlines that fit are taken from the room for copies. Those past the
+/// limit share a path or draw into one image, so they do not count as copies left out.
+fn take_outline_copies(copied: usize) -> bool {
+    outline_copies_fit(copied) && vectorcraft_doc::live::EffectCopies::default().take(copied)
 }
 
 /// The outlines of type `n`, laid out as `t`, with its inline graphics from `place_inline` when
@@ -3407,6 +3438,8 @@ fn outline_text_art<E>(
         }
     }
     let (below, above) = n.appearance.split_contents();
+    // Past the limit on copies, the fills and strokes share the path that strokes follow.
+    let one_path = one_path || !letters.take_row_copies([below, above]);
     let glyphs = |items: &[AppearanceItem]| letters.paint_rows(n.id, items, (t.xf.transform_rect_bbox(bounds), t.xf), one_path, &reserve);
     let below = glyphs(below)?;
     let below_count = below.len();
@@ -3474,8 +3507,8 @@ fn type_row_split(appearance: &Appearance) -> (usize, usize) {
     (below.iter().rposition(raster).map_or(0, |i| i + 1), above.iter().position(raster).unwrap_or(above.len()))
 }
 
-/// Whether the outlines that the rows `under` and `over` of type `t` copy fit within the limit, and in
-/// the room for copies as `fits` finds it.
+/// Whether the outlines that the rows `under` and `over` of type `t` copy fit, as `fits` finds for the
+/// number of their path elements.
 fn type_row_outlines_fit(
     fits: fn(usize) -> bool,
     t: &TextObject,
@@ -3493,8 +3526,7 @@ fn type_row_outlines_fit(
         .map(|g| g.outline.elements().len())
         .chain(bars.iter().map(|(_, bar)| bar.elements().len()))
         .fold(0, usize::saturating_add);
-    let copied = elements.saturating_mul(pieces);
-    copied <= crate::distort::MAX_COPY_ANCHORS && fits(copied)
+    fits(elements.saturating_mul(pieces))
 }
 
 /// Whether separating the type's painted rows fits within the copied outline limit.
@@ -3508,7 +3540,7 @@ pub fn type_row_split_fits(doc: &Document, n: &Node) -> bool {
     let t = doc.inline_resolved(t);
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(db, &t);
-    type_row_outlines_fit(vectorcraft_doc::live::copies_fit, &t, db, &layout, &below[..from], &above[to..])
+    type_row_outlines_fit(outline_copies_fit, &t, db, &layout, &below[..from], &above[to..])
 }
 
 /// Type `n` as a group, under its transparency and object effects, in which each of its own fills and
@@ -3532,8 +3564,7 @@ pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
         let t = doc.inline_resolved(t);
         let db = vectorcraft_text::FontDb::global();
         let layout = vectorcraft_text::layout(db, &t);
-        let take = |copied| vectorcraft_doc::live::EffectCopies::default().take(copied);
-        if !type_row_outlines_fit(take, &t, db, &layout, &below[..from], &above[to..]) {
+        if !type_row_outlines_fit(take_outline_copies, &t, db, &layout, &below[..from], &above[to..]) {
             return None;
         }
         let reserve = |_: usize| Ok::<_, Infallible>(());

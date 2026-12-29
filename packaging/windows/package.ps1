@@ -21,6 +21,9 @@
   zip needs the Visual C++ redistributable. Signing is delegated to sign.ps1 (skipped with a
   warning when no signing secrets are set).
 
+  -BuildStage builds or packages a part of it (see packaging/build-stage.sh); the default does all
+  of it.
+
   Needs: Rust (MSVC toolchain + the target), the Windows SDK (rc.exe, signtool.exe),
   and WiX v5: dotnet tool install --global wix --version 5.0.2
              wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
@@ -34,10 +37,13 @@ param(
   [ValidateSet('x64', 'x86', 'arm64')] [string] $Arch = 'x64',
   [switch] $SkipBuild,
   [switch] $Nightly,
-  [switch] $BuildOnly
+  [switch] $BuildOnly,
+  [ValidateSet('all', 'libraries', 'link', 'package', 'link-package')] [string] $BuildStage = 'all'
 )
 $ErrorActionPreference = 'Stop'
 if ($BuildOnly -and -not $Nightly) { throw '-BuildOnly is only for secret-free nightly compilation' }
+if ($SkipBuild -and $BuildStage -ne 'all') { throw '-SkipBuild and -BuildStage cannot be used together' }
+. (Join-Path $PSScriptRoot 'build-stage.ps1')
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
 function Invoke-Native([string] $What, [scriptblock] $Block) {
@@ -75,7 +81,7 @@ if (-not $Nightly) {
 Write-Output "VectorCraft $Version for Windows $Arch ($Target)"
 
 if ($Nightly) {
-  & (Join-Path $PSScriptRoot 'nightly.ps1') -Arch $Arch -Version $Version -Target $Target -TargetDir $TargetDir -Dist $Dist -SkipBuild:$SkipBuild -BuildOnly:$BuildOnly
+  & (Join-Path $PSScriptRoot 'nightly.ps1') -Arch $Arch -Version $Version -Target $Target -TargetDir $TargetDir -Dist $Dist -SkipBuild:$SkipBuild -BuildOnly:$BuildOnly -BuildStage $BuildStage
   return
 }
 
@@ -91,11 +97,19 @@ if (-not $SkipBuild) {
   $previousPackaged = $env:VECTORCRAFT_PACKAGED
   try {
     $env:VECTORCRAFT_PACKAGED = '1'
-    Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p vectorcraft -p vectorcraft-cli -p vectorcraft-thumbnail-handler --target $Target }
+    $CargoArguments = '--release', '--locked', '-p', 'vectorcraft', '-p', 'vectorcraft-cli', '-p', 'vectorcraft-thumbnail-handler', '--target', $Target
+    if ($BuildStage -eq 'all') {
+      Invoke-Native "cargo build ($Target)" { cargo build @CargoArguments }
+    } else {
+      $CargoArguments += '--target-dir', $TargetDir
+      $Programs = foreach ($name in 'vectorcraft.exe', 'vectorcraft-cli.exe', 'vectorcraft_thumbnail_handler.dll') { Join-Path $TargetDir "$Target\release\$name" }
+      Invoke-StageBuild $BuildStage "windows-$Arch" $Root $TargetDir $Version $Programs $CargoArguments
+    }
   } finally {
     $env:VECTORCRAFT_PACKAGED = $previousPackaged
   }
 }
+if (Test-StageEndsBeforePackaging $BuildStage) { return }
 
 $Bin = Join-Path $TargetDir "$Target\release"
 

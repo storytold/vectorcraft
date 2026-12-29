@@ -50,10 +50,10 @@ pub enum EnvelopeKind {
         /// the outline.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         corners: Option<[u32; 4]>,
-        /// The axes the corners are found in where `corners` doesn't name them, so that the content
-        /// goes with an envelope that turns. `None` finds them along the page, which keeps the content
-        /// upright however the envelope turns, as envelopes saved before this existed draw. Such an
-        /// envelope gets axes when it is next turned ([`crate::Scaling::start_corner_axes`]).
+        /// Valid stored corners follow their anchors even without axes. When corners need to be
+        /// found, the axes set their orientation. The axes also preserve how content is spread
+        /// along a side with several segments during a shear. An envelope without axes gets them
+        /// only when an edit turns it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         axes: Option<CornerAxes>,
     },
