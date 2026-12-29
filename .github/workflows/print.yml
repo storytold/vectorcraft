@@ -55,8 +55,9 @@ jobs:
       # `tests::printps` tests use mock print services and run in ci.yml's `interface` job. The tests
       # take 4 seconds and the build 56 to 76 minutes, so the workspace's crates build without
       # optimization. The other packages keep their own profile (Cargo.toml), and so their cache entry.
+      # Code without optimization needs more stack than the 2 MB of a test thread, so each gets 16 MB.
       command: >-
-        cargo test --locked --config profile.dev.opt-level=0
+        RUST_MIN_STACK=16777216 cargo test --locked --config profile.dev.opt-level=0
         -p vectorcraft --bin vectorcraft --test app_it
       lint-command: cargo clippy --locked -p vectorcraft --all-targets -- -D warnings
       # Clippy builds without a cache entry, which leaves the repository's cache space to the others.
