@@ -5,6 +5,7 @@
 //! canvas shows and the plates print the inks over each other, as they do for the gradient.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use vectorcraft_color::cms::{Cms, Intent, Model};
@@ -113,9 +114,9 @@ fn mixed(a: &Color, b: &Color, v: f32) -> Color {
 
 /// The names of the spot inks with plates of their own in the stops of `g`.
 fn spot_names(d: &Document, g: &Gradient) -> Vec<String> {
-    let mut names: Vec<String> = vec![];
+    let (mut names, mut seen) = (vec![], HashSet::new());
     for name in g.stops.iter().filter_map(|s| s.swatch.as_ref()) {
-        if !names.contains(name) && spot_color(d, name).is_some() {
+        if seen.insert(name) && spot_color(d, name).is_some() {
             names.push(name.clone());
         }
     }
