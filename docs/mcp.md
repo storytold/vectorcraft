@@ -5666,14 +5666,16 @@ These commands refuse a number outside the range that their params text gives wi
 `text.newTypeStyle` too);
 `kerning`, `baselineShift`, `hScale`, `vScale`, the indents and spaces, the hyphenation numbers and the justification
 percentages in `text.setFormat`; `rows`, `columns`, `gutter`, `rowGutter`, `inset`, `firstBaselineMin`,
-`fitMinPercent`, `width` and `height` in `text.areaOptions`; `at` in `text.insertInline` (up to the end of the text);
+`fitMinPercent`, `width` and `height` in `text.areaOptions`; `at` in `text.insertInline` (up to the end of the text; an
+error in threaded text can leave typing in progress committed as its own undo step);
 and `maxSeconds` in `text.findFontFiles` and `links.findFiles`. For a param that has only a least value the
 message is like `` `radius` must be 0 or more, not -5 ``: `radius` in `shape.rectangle`; `tolerance` in
 `object.mesh.create` and `object.mesh.addLine`; `tol` in `path.reshape`;
 `offset`, `length`, `bleed` and `weight` in `object.createTrimMarks`; `spacingX` and `spacingY` in
 `object.createObjectMosaic`; `diameter` in `shape.flare` and `shape.editFlare` (1 or more); and `width` and `height`
 in `graph.create` and `artboard.setProps` (1 or more). `artboard.setProps` and `text.areaOptions` accept a side or a
-length outside the range when the artboard or the frame has it already, and the journal's step of such a call has
+length outside the range when the artboard or one of the frames has it already (`text.areaOptions` then gives it to every
+frame of the call), and the journal's step of such a call has
 `keepOwnSize: true` when the kept value is a side, so that a replay keeps it too. For a numeric count
 (`sides`, `points`, `segments`, `rays`, `rings`, grid-repeat `rows` and `cols`, or grid dividers) that is fractional or
 negative, the message is like `` `sides` must be a whole number of at least 0, not 2.5 ``. A saved step uses the nearest
@@ -14098,7 +14100,7 @@ type is sheared; without shear that is the geometric mean of the two scales (√
 `text.setRangeStyle` takes stroke weights and dashes at the same scale. Characters with a collapsed transform are
 an error, and so is a length too large for a number at that size; a range without characters gives no runs. A
 `stroke_width` over 1,000 pt is reported as drawn, but the `strokeWidth` and `weight` of `text.setRangeStyle` are
-limited to 0 to 1,000 pt, so giving it back makes the stroke 1,000 pt wide. On type scaled
+limited to 0 to 1,000 pt, so giving it back is an error. On type scaled
 down, a weight given to `text.setRangeStyle`, `text.setStyle` or `stroke.set`, or a dash length given to
 `text.setRangeStyle` or `stroke.set`, is an error when it would be over 4,000,000 pt in the type's own units, or over the
 longest stroke weight or dash length the type already has when that is more. Without `effective` the runs are as stored, in the type's own units, which `text.editRange` takes as `runs`.
@@ -17172,7 +17174,7 @@ every shape still unmeasured when one run reaches its limit of work; the reply's
 ## Smooth
 
 `object.path.smooth` smooths the selected paths (or the objects in `ids`), compound path members included, as one undo
-step. `level` is the Smooth slider's, a whole number from 0 (exact no-op) to 100 (maximum smoothing); `auto: true`
+step. `level` is the Smooth slider's, a number from 0 (exact no-op) to 100 (maximum smoothing), rounded to a whole number after the range check; `auto: true`
 (Auto-Smooth) picks an adaptive level in 15..=65 from the targeted paths' irregularity, while omitting both `level` and
 `auto` defaults to level 50. Each path is smoothed along
 its length, more the higher the level (none at level 0), so jags go first and then bumps and waves, and at level 100

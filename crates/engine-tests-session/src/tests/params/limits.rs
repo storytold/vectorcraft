@@ -72,6 +72,15 @@ fn a_number_past_its_limit_is_refused_and_a_saved_step_uses_the_limit() {
             ],
         ),
         (ids.square, "stroke.setAdvanced", json!({}), vec![("arrowScale", json!([100, 1001]), json!([100, 1000]), "from 1 to 1000, not 1001")]),
+        (
+            ids.text,
+            "text.touchType",
+            json!({"id": ids.text, "start": 0}),
+            vec![
+                ("hScale", json!(10_001), json!(10_000), "from 1 to 10000, not 10001"),
+                ("vScale", json!(0.5), json!(1), "from 1 to 10000, not 0.5"),
+            ],
+        ),
         (ids.text, "text.setStyle", json!({}), vec![("tracking", json!(10_001), json!(10_000), "from -1000 to 10000, not 10001")]),
         (
             ids.text,
@@ -356,6 +365,10 @@ fn artboard_options_keep_an_exact_side_within_the_tolerance_at_one_point() {
     s.execute("artboard.setProps", &json!({"index": 0, "width": side, "height": 30})).unwrap();
     let rect = s.doc().unwrap().doc.artboards[0].rect;
     assert_eq!((rect.width(), rect.height()), (side, 30.0));
+    // On another artboard, a side that is 1 pt less a rounding error is 1 pt.
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 50})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "width": side})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards[0].rect.width(), 1.0);
 }
 
 /// A width past the limit that an area type frame has already stays when it is given back with another option. A

@@ -162,7 +162,8 @@ fn option_json(key: &str, x: f64) -> Value {
 }
 
 /// `shape.flare`'s params for a flare at `c` drawn with the Flare Tool Options `o` (as the tool
-/// reports them, [`Tool::options`]): with Rays or Rings off it has none. Its rays and its rings'
+/// reports them, [`Tool::options`]): with Rays or Rings off it has none, and a diameter below 1 pt is
+/// 1 pt, the least the command takes. Its rays and its rings'
 /// direction are turned by General › Constrain Angle `constrain` (degrees counter-clockwise); at 0°
 /// and whole turns they are the options' as they are, without a `rotation`.
 pub fn flare_params(o: &Value, c: Point, constrain: f64) -> Value {
