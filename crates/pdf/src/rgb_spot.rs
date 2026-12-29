@@ -73,10 +73,11 @@ fn space(o: &Indirect, spots: &[RgbSpot]) -> Option<Space> {
     }
 }
 
-/// The stream of the sRGB profile that tags RGB colors in a PDF of `version`, as the PDF writer
-/// writes it: read from a page with one tagged RGB fill, since the writer has the profile each
-/// version can hold and doesn't give it out. `None` when that page has no such stream.
-fn srgb_profile(version: PdfVersion) -> Result<Option<Vec<u8>>, PdfError> {
+/// The stream of the profile that tags colors like `paint` (RGB or gray) in a PDF of `version`, as
+/// the PDF writer writes it: read from a page with one tagged fill of `paint`, since the writer has
+/// the profile each version can hold and doesn't give it out. `None` when that page has no such
+/// stream.
+pub(crate) fn writer_profile(version: PdfVersion, paint: krilla::paint::Paint) -> Result<Option<Vec<u8>>, PdfError> {
     let settings = krilla::SerializeSettings { no_device_cs: true, configuration: write::configuration(version, None)?, ..Default::default() };
     let mut writer = write::Writer::new(settings, write::Metadata::default());
     let sheet = krilla::geom::Rect::from_xywh(0.0, 0.0, 1.0, 1.0).zip(krilla::geom::Size::from_wh(1.0, 1.0));
@@ -86,7 +87,7 @@ fn srgb_profile(version: PdfVersion) -> Result<Option<Vec<u8>>, PdfError> {
     let Some(path) = path.finish() else { return Ok(None) };
     let mut page = writer.document_mut().start_page_with(krilla::page::PageSettings::new(size));
     let mut surface = page.surface();
-    surface.set_fill(Some(krilla::paint::Fill { paint: krilla::color::rgb::Color::black().into(), ..Default::default() }));
+    surface.set_fill(Some(krilla::paint::Fill { paint, ..Default::default() }));
     surface.draw_path(&path);
     surface.finish();
     page.finish();
@@ -128,7 +129,7 @@ pub(crate) fn rgb_alternates(pdf: Vec<u8>, spots: &[RgbSpot], tagged: bool, vers
         _ if !tagged => "/DeviceRGB".to_string(),
         Some((n, generation)) => format!(" {n} {generation} R"),
         None => {
-            let profile = srgb_profile(version)?.ok_or_else(|| failed("no sRGB profile"))?;
+            let profile = writer_profile(version, krilla::color::rgb::Color::black().into())?.ok_or_else(|| failed("no sRGB profile"))?;
             format!("[/ICCBased {} 0 R]", patch.add_object(profile))
         }
     };

@@ -172,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Guides",
             ["View", "Guides"],
             Some("Cmd+Alt+5"),
-            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; an angled artboard guide that misses its artboard or touches only one of its corners stays a ruler guide, counted in skipped, and an error says so when nothing else is released; index and ids need guides unlocked; one undo step, the released paths selected → {count, skipped}",
+            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; an angled artboard guide that misses its artboard or touches only one of its corners stays a ruler guide, counted in skipped, and an error says so when nothing else is released; index and ids need guides unlocked; one undo step, the released paths selected, without those that are hidden or locked or that isolation mode leaves out → {count, skipped}",
             has_doc,
             release_guides
         ),
@@ -758,6 +758,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
             if skipped == 0 { "Release Guides: no guides" } else { "Release Guides: the selected guides have no line on their artboards to release" };
         return Err(EngineError::Other(message.into()));
     }
+    let isolation = st.isolation;
     s.edit("Release Guides", |d, sel| {
         for id in &paths {
             if let Some(NodeKind::Path { guide, .. }) = d.node_mut(*id).map(|n| &mut n.kind) {
@@ -772,7 +773,9 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
             made.push(id);
         }
         d.retain_guides(sel, |g| !lines.iter().any(|l| Some(l.0) == g.id));
-        sel.set(paths.iter().copied().chain(made));
+        // A released path that is hidden or locked, or that isolation mode leaves out, is not selected.
+        let released = paths.iter().copied().chain(made);
+        sel.set(released.filter(|id| super::select::is_selectable_on_any_artboard(d, isolation, *id)));
         Ok(())
     })?;
     Ok(json!({ "count": n, "skipped": skipped }))

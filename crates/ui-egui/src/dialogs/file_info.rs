@@ -307,7 +307,7 @@ impl FileInfoDialog {
         });
         GroupBox::new(tl!("Copyright"), None).show(ui, |ui, _| {
             FieldGroup::new(tl!("Copyright")).show(ui, |ui, _| {
-                let entries: Vec<Entry<String>> = CopyrightStatus::ALL.iter().map(|c| Entry::new(c.id().to_string(), c.label())).collect();
+                let entries: Vec<Entry<String>> = CopyrightStatus::ALL.iter().map(|c| Entry::new(c.id().to_string(), tl!(c.label()))).collect();
                 let mut status = text_of(fields, "copyrightStatus");
                 let shown = status.clone();
                 Field::new(tl!("Copyright Status:")).show(ui, |ui, _| {

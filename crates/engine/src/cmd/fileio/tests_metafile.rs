@@ -65,6 +65,168 @@ fn a_refused_export_turns_no_raster_effects_into_images() {
     assert!(e.contains("the export region is empty"), "{e}");
 }
 
+/// A repeat draws its image, directly or through a symbol, on the artboards that its copies reach.
+#[test]
+fn a_lost_blend_mode_in_a_repeat_counts_where_its_copies_lie() {
+    use super::export::{HiddenArtwork, writes_blend_loss};
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind, RepeatKind, RepeatSpec, Symbol};
+
+    for symbol in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let blob = ImageBlob::new("image/png", b"pixels".to_vec());
+        let lost = std::collections::BTreeMap::from([("pic".to_string(), blob.bytes.clone())]);
+        d.images.insert("pic".into(), blob);
+        let image = ImageObject {
+            key: "pic".into(),
+            width: 40,
+            height: 30,
+            xf: Affine::translate((10.0, 10.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+        let source = if symbol {
+            d.symbols.push(Symbol { name: "Picture".into(), art: Arc::new(image), dynamic: false });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Picture".into(), xf: Affine::IDENTITY })
+        } else {
+            image
+        };
+        let mut spec = RepeatSpec::grid(vec![Arc::new(source)], 460.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 2);
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, repeat).unwrap();
+        for (x, warns) in [(0.0, true), (200.0, false), (500.0, true), (700.0, false)] {
+            let artboard = Rect::new(x, 0.0, x + 100.0, 100.0);
+            assert_eq!(writes_blend_loss(&d, &[artboard], HiddenArtwork::Omitted, &lost), warns, "artboard at {x}, symbol: {symbol}");
+        }
+    }
+}
+
+/// A group with a disabled Transform keeps its members on their own artboards.
+#[test]
+fn a_disabled_group_transform_keeps_blend_loss_on_its_artboard() {
+    use super::export::{HiddenArtwork, writes_blend_loss};
+    use craft_geom::Affine;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Effect, ImageBlob, ImageObject, Node, NodeKind};
+
+    let s = two_boards();
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let second = d.artboards[1].rect;
+    let blob = ImageBlob::new("image/png", b"pixels".to_vec());
+    let lost = std::collections::BTreeMap::from([("pic".to_string(), blob.bytes.clone())]);
+    d.images.insert("pic".into(), blob);
+    let image = ImageObject {
+        key: "pic".into(),
+        width: 40,
+        height: 30,
+        xf: Affine::translate((second.x0 + 10.0, second.y0 + 10.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+    let group_id = d.alloc_id();
+    let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+    let mut members = std::mem::take(children);
+    members.push(Arc::new(image));
+    let mut group = Node::group(group_id, members);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), visible: false, params: json!({"moveH": -second.x0}) });
+    children.push(Arc::new(group));
+
+    assert!(!writes_blend_loss(&d, &[d.artboards[0].rect], HiddenArtwork::Omitted, &lost));
+    assert!(writes_blend_loss(&d, &[second], HiddenArtwork::Omitted, &lost));
+}
+
+#[test]
+fn only_an_enabled_opacity_mask_counts_toward_blend_loss() {
+    use super::export::{HiddenArtwork, writes_blend_loss};
+    use craft_geom::{Affine, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Node, NodeKind, OpacityMask, Symbol};
+
+    for symbol in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let blob = ImageBlob::new("image/png", b"pixels".to_vec());
+        let lost = std::collections::BTreeMap::from([("pic".to_string(), blob.bytes.clone())]);
+        d.images.insert("pic".into(), blob);
+        let image = ImageObject {
+            key: "pic".into(),
+            width: 40,
+            height: 30,
+            xf: Affine::translate((10.0, 10.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+        let mask_art = if symbol {
+            d.symbols.push(Symbol { name: "Picture".into(), art: Arc::new(image), dynamic: false });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Picture".into(), xf: Affine::IDENTITY })
+        } else {
+            image
+        };
+        let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), Appearance::default_art());
+        path.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, ..OpacityMask::new(mask_art, true) }));
+        let layer = d.layers[0].id;
+        let id = d.insert(Some(layer), 0, path).unwrap();
+        let regions = [d.artboards[0].rect];
+
+        assert!(!writes_blend_loss(&d, &regions, HiddenArtwork::Omitted, &lost), "disabled mask, symbol: {symbol}");
+        d.node_mut(id).unwrap().extras_mut().mask.as_mut().unwrap().disabled = false;
+        assert!(writes_blend_loss(&d, &regions, HiddenArtwork::Omitted, &lost), "enabled mask, symbol: {symbol}");
+    }
+}
+
+/// Print jobs and the PDF and metafile exports warn once when an image they write loses the Multiply
+/// mode of a shadow, and not when that art is on another artboard. EPS art under such a shadow is
+/// flattened with it, so its export does not warn.
+#[test]
+fn print_and_metafiles_warn_once_of_a_lost_blend_mode_on_their_artboards() {
+    let mut s = two_boards();
+    let left = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+    let x = s.doc().unwrap().doc.artboards[1].rect.x0 + 50.0;
+    let id = s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": 30, "height": 30})).unwrap()["id"].clone();
+    let multiply = json!({"x": 4, "y": 4, "blur": 0, "opacity": 75, "mode": "multiply"});
+    // A blur listed after the shadow would draw it as pixels on the canvas too.
+    for (effect, params) in [("blur.gaussian", json!({"radius": 2})), ("stylize.dropShadow", multiply)] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [id], "item": 0})).unwrap();
+    }
+    let count = |s: &mut Session, command: &str, p: Value| {
+        let reply = s.execute(command, &p).unwrap_or_else(|e| panic!("{command} {p}: {e}"));
+        reply["warnings"].as_array().into_iter().flatten().filter(|w| w.as_str() == Some(crate::cmd::rasterfx::BLENDS_LOST)).count()
+    };
+    for artboard in [0, 1] {
+        for format in ["pdf", "emf", "wmf", "pict"] {
+            assert_eq!(count(&mut s, "document.export", json!({"format": format, "artboard": artboard})), artboard, "{format}, artboard {artboard}");
+        }
+        assert_eq!(count(&mut s, "document.export", json!({"format": "eps", "artboard": artboard})), 0, "eps, artboard {artboard}");
+        let range = (artboard + 1).to_string();
+        for bitmap in [false, true] {
+            for format in ["pdf", "postscript"] {
+                let settings = json!({"artboards": "range", "range": range, "advanced": {"printAsBitmap": bitmap}});
+                let job = json!({"format": format, "settings": settings});
+                assert_eq!(count(&mut s, "file.print", job), artboard, "{format}, bitmap {bitmap}, artboard {artboard}");
+            }
+        }
+    }
+    // The clipping group spans both artboards. The symbol instance on the second draws the shadow.
+    let instance = s.execute("symbol.new", &json!({"name": "Shadow", "ids": [id]})).unwrap()["id"].clone();
+    let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": x + 50.0, "height": 100})).unwrap()["id"].clone();
+    s.execute("object.clippingMask.make", &json!({"ids": [left, instance, clip]})).unwrap();
+    for artboard in [0, 1] {
+        for format in ["pdf", "emf"] {
+            let args = json!({"format": format, "artboard": artboard});
+            assert_eq!(count(&mut s, "document.export", args), artboard, "{format}, clipping group, artboard {artboard}");
+        }
+    }
+}
+
 /// A placeable WMF of 1 × 1 inch: a rectangle filled with a cross hatch.
 fn hatched_wmf() -> Vec<u8> {
     let words = |w: &[u16]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
