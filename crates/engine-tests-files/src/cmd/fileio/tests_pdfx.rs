@@ -768,7 +768,7 @@ fn the_bleed_check_measures_strokes_on_open_parts_of_filled_paths() {
 /// the intersection or the glyphs. A clipping path without a shape clips everything away.
 #[test]
 fn the_bleed_check_measures_layer_paint_along_clipping_paths_that_do_not_show() {
-    use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeKind, TextKind, TextObject};
+    use vectorcraft_doc::{Appearance, CharStyle, Document, NodeKind, TextKind, TextObject};
     for (what, count) in [("shown", 1), ("hidden", 1), ("faded", 1), ("grouped", 1), ("overlap", 1), ("instance", 0), ("area type", 0)] {
         let mut d = Document::new(200.0, 200.0);
         let mut path = band(&mut d, [150.0, 200.0], Appearance::default());

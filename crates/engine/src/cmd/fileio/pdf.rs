@@ -399,11 +399,9 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
         return (0, false);
     }
     // The pages draw no template layers, and nothing for the instances of symbols without other art.
-    let mut measured = doc.measuring_without_template_layers();
-    if let Some(layers) = without_left_out(&measured.layers, non_printing) {
-        measured.layers = layers;
-    }
-    let doc = &measured;
+    let doc = &doc.measuring_without_template_layers();
+    let printing = without_left_out(&doc.layers, non_printing);
+    let layers = printing.as_deref().unwrap_or(&doc.layers);
     let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
         None => doc.artboards.iter().map(|a| a.rect).collect(),
@@ -421,7 +419,7 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
             }
         }
     };
-    let mut stack: Vec<OnLayers> = doc.layers.iter().map(|n| OnLayers { n, clip: None, around: Rc::default(), shown: true }).collect();
+    let mut stack: Vec<OnLayers> = layers.iter().map(|n| OnLayers { n, clip: None, around: Rc::default(), shown: true }).collect();
     while let Some(at) = stack.pop() {
         let drawn = if at.n.is_layer() { layer_drawn(&at, &symbols, &mut stack) } else { at.drawn(&symbols) };
         if let Drawn::Bounds(b) = drawn {
