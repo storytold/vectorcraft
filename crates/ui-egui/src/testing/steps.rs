@@ -262,15 +262,19 @@ pub mod dialogs {
         }
     }
 
+    /// Inspect open messages and confirmation dialogs.
     pub mod confirm {
+        /// The message open now, if one is: its message and detail.
         pub fn open_message(app: &crate::VectorcraftApp) -> Option<(String, String)> {
             crate::dialogs::confirm::open_message(app)
         }
 
+        /// The OK or Cancel confirmation open now, if one is: its message and detail as shown, and the command OK runs.
         pub fn open_question(app: &crate::VectorcraftApp) -> Option<(String, String, String)> {
             crate::dialogs::confirm::open_question(app)
         }
 
+        /// The files the question about replacing files names, while it is open.
         pub fn open_replace_files(app: &crate::VectorcraftApp) -> Option<Vec<String>> {
             crate::dialogs::confirm::open_replace_files(app)
         }

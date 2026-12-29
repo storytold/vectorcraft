@@ -21,6 +21,7 @@
 //! SVG export prepares these images with [`flatten_pixel_effects`].
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
@@ -52,6 +53,7 @@ mod shadow_cache;
 #[cfg(test)]
 mod spots_tests;
 pub(super) use lost::{LostImages, any_undecodable};
+pub(super) use report::MembersLeft;
 use report::{FlattenReport, LiveRasterBudget};
 use shadow_cache::ShadowCache;
 pub(super) use vectorcraft_flatten::inks::InkPixels;
@@ -1788,15 +1790,23 @@ pub(crate) const MEMBER_EFFECTS_LOST: &str =
     "raster effects on the members of some blends, repeats, Intertwine groups or envelopes were not made into images and can be missing";
 
 /// Does `doc`, prepared by [`flatten_pixel_effects_for`] with the same `filters`, still show a live
-/// object whose members have raster effects that need images ([`live_object_group`]), or one of the groups
-/// `left`, which took the place of live objects and have such members ([`LostImages::members_left`])?
-pub(in crate::cmd) fn holds_member_effects(doc: &Document, filters: bool, left: &BTreeSet<NodeId>) -> bool {
-    fn holds(n: &Node, which: Which, left: &BTreeSet<NodeId>) -> bool {
+/// object whose members have raster effects that need images ([`live_object_group`]), or an object of
+/// `left` ([`LostImages::members_left`]): a group in the place of a live object that still has such
+/// members, or the art of a live object that lost those effects?
+pub(in crate::cmd) fn holds_member_effects(doc: &Document, filters: bool, left: &MembersLeft) -> bool {
+    fn holds(n: &Node, which: Which, left: &MembersLeft) -> bool {
+        if matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+            return false;
+        }
+        if left.stripped.contains(&n.id) {
+            return true;
+        }
         // A clipping path only gives a region: what it paints is apart from it by now.
         let clip = usize::from(n.clipping_path().is_some());
-        needs_shown(n, which)
+        // The objects around one of `left.stripped` need no images themselves.
+        (!left.stripped.is_empty() || needs_shown(n, which))
             && (live_members_need(n, which)
-                || (left.contains(&n.id) && is_container(n) && members_need(n, which))
+                || (left.unmade.contains(&n.id) && is_container(n) && members_need(n, which))
                 || (which.writes_masks() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds(&m.art, which, left)))
                 || (is_container(n) && n.children_over_clipping_path().skip(clip).any(|c| c.visible && holds(c, which, left))))
     }
@@ -2023,7 +2033,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         if g.knocks_out(report.knocked_out) {
             g.knockout = Knockout::Off;
         }
-        return Some(walk(out, &g, report).unwrap_or(g));
+        return Some(report.in_instance(n.id, |report| walk(out, &g, report)).unwrap_or(g));
     }
     let settled = with_taken_knockout(n, report.knocked_out);
     let n = &*settled;
@@ -2092,7 +2102,7 @@ fn walk_members(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Nod
     // The images that staging did not make in the group of a live object count like those of other live objects.
     let counted = !report.reserved && report.live_groups.contains(&n.id);
     if counted && reserve_member_images(out, &members, report).is_none() {
-        report.members_left.insert(n.id);
+        report.members_left.unmade.insert(n.id);
         return m;
     }
     let enclosing = (report.knocked_out, report.reshaping, report.reserved);
@@ -2483,7 +2493,18 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
     if let Some((group, stage_group_own)) = live_images_group(out, n, report) {
         return Some(staged_with_own_effects(out, &group, report, stage_own && stage_group_own).unwrap_or(group));
     }
-    let drawn = if report.groups_live { None } else { drawn_before_images(out, n) };
+    // Only a live object past the limits still holds images that move here.
+    let past_limits = !report.groups_live && moves_live_images(n) && !stays_live(out, n, report);
+    let drawn = if past_limits {
+        let mut plain = n.clone();
+        strip_member_images(&mut plain, report.which);
+        report.members_left.stripped.insert(n.id);
+        Some(plain)
+    } else if report.groups_live {
+        None
+    } else {
+        drawn_before_images(out, n)
+    };
     let evaluated = drawn.is_some();
     let mut m = drawn.unwrap_or_else(|| n.clone());
     let mask = staged_mask(out, &mut m, report);
@@ -2646,9 +2667,12 @@ fn recolored_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) 
     let art = placed_instance_art(out, &source, n, report)?;
     let mut budget = report.live_raster;
     let reserved = reserve_stage_images(out, &art, 1, Some(&report.spot_plates), &mut budget).is_some();
-    let recolored = effects::adjust_in_document(out, &art, None)?;
+    let mut recolored = effects::adjust_in_document(out, &art, None)?;
     if !reserved {
         report.record_staging_fallback(n);
+        if !report.groups_live {
+            strip_live_images(&mut recolored, report);
+        }
         return Some(recolored);
     }
     report.live_raster = budget;
@@ -2701,12 +2725,50 @@ fn holds_raster_clip(n: &Node) -> bool {
     n.clipping_path().is_some_and(|clip| has_raster(clip)) || n.children().is_some_and(|ch| ch.iter().any(|c| holds_raster_clip(c)))
 }
 
+/// Remove the raster effects of the members of live object `n`, at any depth, that `which` turns into
+/// images, those of their painted type frames and opacity masks included. The bake writes `n` as the
+/// objects it draws, and each copy of a member would get an image of its own past the export's limits.
+fn strip_member_images(n: &mut Node, which: Which) {
+    fn strip(n: &mut Node, which: Which) {
+        if let Some(mut frame) = n.type_path_shape().filter(|frame| imaged(frame, which)) {
+            strip_raster(&mut frame, false);
+            if let NodeKind::Text(t) = &mut n.kind {
+                t.type_path_paint = Some(Box::new((*frame.appearance).clone()));
+            }
+        }
+        if imaged(n, which) {
+            strip_raster(n, false);
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled) {
+            strip(Arc::make_mut(&mut mask.art), which);
+        }
+        strip_member_images(n, which);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        strip(Arc::make_mut(c), which);
+    }
+}
+
+/// [`strip_member_images`] for each live object in `n` that [`moves_live_images`] finds. `report` lists
+/// them ([`report::MembersLeft::stripped`]).
+fn strip_live_images(n: &mut Node, report: &mut FlattenReport) {
+    if moves_live_images(n) {
+        strip_member_images(n, report.which);
+        report.members_left.stripped.insert(n.id);
+    } else if is_container(n) {
+        for c in n.children_mut().into_iter().flatten() {
+            strip_live_images(Arc::make_mut(c), report);
+        }
+    }
+}
+
 /// The group of the objects that `n` draws, with the effects and attributes of `n`, for a live object
 /// whose members' images move ([`moves_live_images`]): each of those objects then gets its image as one in
 /// a group does. The color adjustments of `n` recolor the objects in the group. A repeat or an Intertwine
 /// group stays one element of a knockout group around it. `None` for any other object, and when expansion
-/// or the members' images exceed the export's remaining work, and for one that [`stays_live`]. The flag
-/// tells the caller whether to stage the group's own effects.
+/// or the members' images exceed the export's remaining work: [`staged`] then leaves these images out
+/// ([`strip_member_images`]). `None` for one that [`stays_live`], too, whose members keep their effects.
+/// The flag tells the caller whether to stage the group's own effects.
 fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<(Node, bool)> {
     if !moves_live_images(n) || stays_live(out, n, report) {
         return None;
@@ -3096,7 +3158,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
         .iter()
         .map(|(name, art)| {
             report.keeps_parts = report.overridden_symbols.contains(name);
-            report.in_definition(name, |report| symbol(&mut *out, art, report)).map(Arc::new)
+            report.in_definition(false, name, |report| symbol(&mut *out, art, report)).map(Arc::new)
         })
         .collect();
     report.keeps_parts = false;
@@ -3113,7 +3175,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
             if let Some(painted) = &painted {
                 report.keeps_live = !painted.contains(name);
             }
-            report.in_definition(name, |report| tile(&mut *out, art, report))
+            report.in_definition(true, name, |report| tile(&mut *out, art, report))
         })
         .collect();
     let mut changed = symbols.iter().any(Option::is_some);
@@ -3250,7 +3312,9 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let shown = symbol_roots_shown(&scoped);
     let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
+    report.staging = true;
     let pre = effects::evaluating_before_raster(|| staged_document(doc, report));
+    report.staging = false;
     report.placed_rasters.clear();
     report.clear_prepared_masks();
     let doc = pre.as_ref().unwrap_or(doc);
@@ -3339,6 +3403,43 @@ pub fn export_pdf_with_report(
     export_pdf_noting(doc, opts).map(|(r, _)| r)
 }
 
+/// Keep in `report` the resolution reductions of the images that the pages of a PDF with `opts` show:
+/// those of objects on the pages, and those in the symbols and patterns that the pages of `written`
+/// use. `written` is `doc` with its raster effects as images. An image that staging made for a symbol
+/// or pattern can be drawn into another image, so it counts when the pages of `doc` use that symbol or
+/// pattern. An image made for a symbol instance that has raster effects of its own counts when the pages
+/// show the instance. An object that is not in the trees of `doc` counts wherever it is.
+fn keep_written_reductions(
+    report: &mut FlattenReport,
+    doc: &Document,
+    written: &Document,
+    opts: &vectorcraft_pdf::PdfOptions,
+) -> std::result::Result<(), vectorcraft_pdf::PdfError> {
+    use super::fileio::{HiddenArtwork, drawn_definitions, drawn_ids, ids_with_masks, pdf::pdf_art, shown_art};
+
+    let hidden = if vectorcraft_pdf::writes_hidden_layers(written, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
+    // The pages write the objects within 1 pt of their area.
+    let pages: Vec<Rect> = vectorcraft_pdf::page_art_areas(written, opts)?.iter().map(|r| r.inflate(1.0, 1.0)).collect();
+    let (before, after) = (OnceCell::new(), OnceCell::new());
+    let art_before = || {
+        before.get_or_init(|| {
+            // Flattening mounts the files that brushes place, too.
+            let scoped = vectorcraft_brush::with_placed_brushes(doc);
+            shown_art(&pdf_art(&scoped.with_placed_art(), &opts.settings), &pages, hidden)
+        })
+    };
+    let art_after = || after.get_or_init(|| shown_art(&pdf_art(written, &opts.settings), &pages, hidden));
+    let (used_before, used_after) = (OnceCell::new(), OnceCell::new());
+    let (in_layers, on_pages) = (OnceCell::new(), OnceCell::new());
+    let shown_ids = || &drawn_ids(art_before()) | &drawn_ids(art_after());
+    report.keep_reductions(|id, definition| match definition {
+        Some(made) if made.staged => used_before.get_or_init(|| drawn_definitions(art_before())).contains(&made.key),
+        Some(made) => used_after.get_or_init(|| drawn_definitions(art_after())).contains(&made.key),
+        None => !in_layers.get_or_init(|| ids_with_masks(doc)).contains(&id) || on_pages.get_or_init(shown_ids).contains(&id),
+    });
+    Ok(())
+}
+
 /// [`export_pdf_with_report`], with the images that failed to decode in the raster effects.
 pub(super) fn export_pdf_noting(
     doc: &Document,
@@ -3352,7 +3453,9 @@ pub(super) fn export_pdf_noting(
     let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(|| flatten_noting(doc, &mut report));
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
-    let mut exported = vectorcraft_pdf::export_with_report(flat.as_ref().unwrap_or(doc), opts)?;
+    let written = flat.as_ref().unwrap_or(doc);
+    let mut exported = vectorcraft_pdf::export_with_report(written, opts)?;
+    keep_written_reductions(&mut report, doc, written, opts)?;
     exported.warnings.extend(report.warnings());
     let warning = effects::stroke::STROKE_OUTLINE_LOBES;
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
@@ -4410,12 +4513,13 @@ mod tests {
             let mut images = 0;
             flat.layers[0].walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
             assert_eq!((images, report.live_raster.images), (made, 0), "a limit of {limit}");
-            assert_eq!(report.members_left.contains(&id), limit == copies, "a limit of {limit}");
+            assert_eq!(report.members_left.unmade.contains(&id), limit == copies, "a limit of {limit}");
         }
     }
 
     /// The group that keeps the Rasterize effects of its members for want of room is in the prepared
-    /// document under the listed id, where the SVG warning finds it. With room for all, there is no warning.
+    /// document under the listed id, where the SVG warning finds it. So is the art of the repeat that has no
+    /// images, without room for the turned ones either. With room for all, there is no warning.
     #[test]
     fn the_svg_warning_finds_the_group_without_room_for_its_other_images() {
         use std::sync::Arc;
@@ -4431,13 +4535,13 @@ mod tests {
         let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
         doc.insert(Some(doc.layers[0].id), 0, repeat).unwrap();
 
-        let warned = [copies, 2 * copies].map(|limit| {
+        let warned = [copies - 1, copies, 2 * copies].map(|limit| {
             let mut report = super::FlattenReport::new(super::Which::Pixel { cmyk: false, filters: true }, &doc);
             report.live_raster.images = limit;
             let flat = super::flatten(&doc, &mut report).unwrap();
-            super::holds_member_effects(&flat, true, &report.members_left)
+            (flat.images.is_empty(), super::holds_member_effects(&flat, true, &report.members_left))
         });
-        assert_eq!(warned, [true, false]);
+        assert_eq!(warned, [(true, true), (false, true), (false, false)]);
     }
 
     /// Live objects made as copies share the id 0. One whose turned image had no room in staging stays

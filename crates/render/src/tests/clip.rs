@@ -146,6 +146,52 @@ fn text_clips_by_its_glyph_outlines() {
 }
 
 #[test]
+fn a_clip_groups_own_fill_stays_under_the_strokes_of_its_clipping_type_in_perspective() {
+    // A symbol of a clip group with a yellow fill of its own, clipped by type with a blue stroke,
+    // alone or in a group that paints as the type does: drawn flat and through a projection that
+    // moves nothing, the stroke covers the fill on both sides of the glyph edges.
+    let (blue, yellow) = (Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 1.0, 0.0));
+    for grouped in [false, true] {
+        let drawn = [false, true].map(|perspective| {
+            let mut d = Document::new(100.0, 100.0);
+            let style = CharStyle { size: 90.0, fill: Paint::None, stroke: Paint::solid(blue), stroke_width: 6.0, ..CharStyle::default() };
+            let t = vectorcraft_doc::TextObject::point(Point::new(5.0, 80.0), "O", style);
+            let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            if grouped {
+                clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+                clip.extras_mut().clip_pieces = true;
+            }
+            let block = path(&mut d, rect(Rect::new(0.0, 0.0, 100.0, 100.0)), FillRule::NonZero);
+            let mut art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), block], clip: true });
+            art.appearance = Appearance::basic(Paint::solid(yellow), Paint::None, 0.0).into();
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clip".into(), art: Arc::new(art) });
+            let mut placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clip".into(), xf: Affine::IDENTITY });
+            if perspective {
+                let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);
+                plane.projection = Some(craft_geom::Homography::from_affine(Affine::IDENTITY).to_array());
+                placed.extras_mut().perspective = Some(Box::new(plane));
+            }
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, placed).unwrap();
+            Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default())
+        });
+        let [flat, projected] = &drawn;
+        let (mut strokes, mut fills) = (0, 0);
+        for (x, y) in (0..100).flat_map(|y| (0..100).map(move |x| (x, y))) {
+            let (want, got) = (flat.pixel(x, y), projected.pixel(x, y));
+            if want == [0, 0, 255, 255] {
+                strokes += 1;
+                assert!(got[0] < 40 && got[2] > 215, "the stroke at {x},{y} is {got:?}, grouped {grouped}");
+            } else if want == [255, 255, 0, 255] {
+                fills += 1;
+                assert!(got[0] > 215 && got[2] < 40, "the fill at {x},{y} is {got:?}, grouped {grouped}");
+            }
+        }
+        assert!(strokes > 0 && fills > 0, "{strokes} stroke and {fills} fill pixels, grouped {grouped}");
+    }
+}
+
+#[test]
 fn nothing_to_clip_by_hides_the_art() {
     let mut d = Document::new(100.0, 100.0);
     let empty = Arc::new(Node::group(d.alloc_id(), vec![]));

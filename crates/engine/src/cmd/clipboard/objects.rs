@@ -183,7 +183,11 @@ fn to_objects(clip: &Clipboard) -> Payload {
     to_objects_with_limit(clip, usize::MAX).unwrap()
 }
 
+/// The copy as a craft-objects payload, `None` when its stored images are over `offer_limit` bytes or
+/// it would hold the opacity masks that the objects share too many times
+/// ([`Clipboard::check_mask_copies`]).
 pub(super) fn to_objects_with_limit(clip: &Clipboard, offer_limit: usize) -> Option<Payload> {
+    clip.check_mask_copies(1).ok()?;
     // Another app draws the objects as their document does (VectorCraft's own copy keeps the fills).
     let drawn = clip.dont_fill_open_paths.then(|| clip.with_document(&clip.own_document().with_open_fills_hidden()));
     let writer = write::Writer::new(drawn.as_ref().unwrap_or(clip), offer_limit);

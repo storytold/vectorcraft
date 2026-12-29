@@ -4549,13 +4549,41 @@ fn painted_bounds(object: &Node, appearance: &Appearance) -> Option<Rect> {
     out
 }
 
+/// What an object that paints `bounds` draws with the Transforms of `appearance` that only move it: the
+/// bounds moved, or for copies the box from the original to the last copy (each copy is moved once more
+/// than the one before, so the others lie between them). Its other effects leave the bounds as they are.
+/// So do all of them where it has copies and an effect other than Transform reshapes it or a fill or
+/// stroke of it: the arrowheads on its copies are then not compared one by one with its drawn look
+/// ([`crate::import::ai::envelope::copied_alike`]).
+fn moved_bounds(bounds: Rect, appearance: &Appearance) -> Rect {
+    let reshapes = |e: &Effect| e.visible && e.id != "distort.transform" && vectorcraft_effects::is_geometry(&e.id);
+    let reshaped =
+        appearance.effects.iter().any(reshapes) || appearance.items.iter().any(|i| i.visible() && vectorcraft_effects::has_geometry(i.effects()));
+    if reshaped && crate::import::ai::envelope::copies(appearance) > 0 {
+        return bounds;
+    }
+    appearance.effects.iter().fold(bounds, |bounds, e| {
+        let mut effect = e.clone();
+        // Whether patterns move along makes no difference to where the object is.
+        if let Some(p) = effect.params.as_object_mut() {
+            p.insert("patterns".into(), false.into());
+        }
+        match vectorcraft_effects::transform_translation(&effect) {
+            Some((step, 0)) => bounds + step,
+            Some((step, copies)) => bounds.union(bounds + step * copies as f64),
+            None => bounds,
+        }
+    })
+}
+
 /// `appearance` (on `object`, whose drawn look is `look`, in a space `space` takes to the
 /// document) with its strokes' arrowheads placed as the look draws them: the tips on the ends of
 /// the path, or past them by the line's length under each head (Extend), whichever gives the
-/// object the look's bounds within a quarter of the least distance a head moves between the two
-/// (at least 0.05 pt, at most 0.5 pt). `None`
-/// when neither does (the file draws the heads elsewhere: on other subpaths, say), or when both do
-/// and any head moves 0.2 pt or more between them (the bounds can't tell which the file draws).
+/// object, moved and copied as its Transform effects say ([`moved_bounds`]), the look's bounds
+/// within a quarter of the least distance a head moves between the two (at least 0.05 pt, at most
+/// 0.5 pt). `None` when neither does (the file draws the heads elsewhere: on other subpaths, say),
+/// or when both do and any head moves 0.2 pt or more between them (the bounds can't tell which the
+/// file draws).
 fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: Affine) -> Option<Appearance> {
     let k = space.determinant().abs().sqrt();
     let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
@@ -4587,7 +4615,8 @@ fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: A
         }
         let mut scaled = appearance.clone();
         scaled.scale_strokes(k);
-        let got = painted_bounds(object, &scaled)?;
+        scaled.scale_effects(k, vectorcraft_effects::scale_effect);
+        let got = moved_bounds(painted_bounds(object, &scaled)?, &scaled);
         let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().fold(0.0f64, |m, d| m.max(d.abs()));
         if off <= tolerance {
             fits.push(align);
