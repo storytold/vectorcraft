@@ -455,7 +455,7 @@ impl Renderer {
             _ => self
                 .kept_bounds(symbols, a)
                 .or_else(|| self.measured_fill_effect_bounds(symbols, a))
-                .unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
+                .unwrap_or_else(|| self.uncached_cull_bounds(symbols, a)),
         };
         // The room left for brush art comes from the brush definitions.
         if self.brush_library.is_none() && (subtree_needs_three_d_bounds(symbols, a) || brush_fx::measures_brushes(symbols, a)) {
@@ -466,6 +466,13 @@ impl Renderer {
                 .insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, hairlines: None, widened: None, stamp: self.stamp });
         }
         b
+    }
+
+    /// Measure a subtree outside the geometry cache, counting any 3D art made for its members.
+    fn uncached_cull_bounds(&mut self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+        let (bounds, solids) = effects::counting_three_d_members(|| brush_fx::cull_bounds(symbols, n));
+        self.stats.three_d_built += solids;
+        bounds
     }
 
     /// Unions `acc` with every visible object in the cached Pathfinder result of `a`.
@@ -485,7 +492,7 @@ impl Renderer {
             let b = if members.contains(&Arc::as_ptr(c)) {
                 self.bounds_with_patch(symbols, c, patch, self.knockout)
             } else {
-                brush_fx::cull_bounds(symbols, c)
+                self.uncached_cull_bounds(symbols, c)
             };
             acc = craft_geom::union_opt(acc, b);
             if patch.is_some_and(Frame::patch_rejected) {
