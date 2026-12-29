@@ -9,8 +9,9 @@
 //! key. It follows the methods of [`KEEPS_VALUE`], a `?`, arithmetic inside parentheses
 //! (`(number_or(…)? / 100.0).clamp(0.0, 1.0)`), and a closure that clamps its own parameter
 //! (`.map(|v| v.clamp(1.0, 500.0))`), unless the closure gave the parameter another number or checked it
-//! with `in_range` before. It does not follow a value into a local or another function, and
-//! it does not report a limit on one side, such as `max(0.0)`.
+//! with `in_range` before. It also follows a param that `unwrap_or`, `unwrap_or_else`, `map_or` or
+//! `map_or_else` takes for the fallback, into the methods after that call. It does not follow a value
+//! into a local or another function, and it does not report a limit on one side, such as `max(0.0)`.
 
 use super::flow::{Span, arguments, receiver, unborrowed};
 use super::loops::shipped;
@@ -92,58 +93,85 @@ fn read(m: &[u8], at: usize, name: &str, method: bool) -> Option<(Span, Span)> {
     literal.then_some(((from, close + 1), (start, end)))
 }
 
-/// The end of the call that clamps the number of the expression.
-fn clamped(m: &[u8], (mut start, mut end): Span) -> Option<usize> {
-    loop {
-        let at = skip_ws(m, end);
-        match m.get(at)? {
-            b'?' => end = at + 1,
-            b'.' => {
-                let name = skip_ws(m, at + 1);
-                let to = name + m[name..].iter().take_while(|&&c| is_ident(c)).count();
-                let open = skip_turbofish(m, skip_ws(m, to));
-                let close = matching(m, open).filter(|_| m[open] == b'(')?;
-                let method = std::str::from_utf8(&m[name..to]).ok()?;
-                if method == "clamp" {
-                    return Some(close);
-                }
-                if !KEEPS_VALUE.contains(&method) {
-                    return None;
-                }
-                // The closure of a `filter` decides about the number and does not change it.
-                if method != "filter" {
-                    let arguments = split_args(m, open + 1, close);
-                    if let Some(clamp) = arguments.iter().find_map(|&argument| clamped_in_closure(m, argument)) {
-                        return Some(clamp);
-                    }
-                    // `.map(|v| in_range(v, …))`: the methods after it get a checked number. `.map(|_| …)` can read
-                    // the param again, and the other value of `map_or` can be unchecked. The closure of
-                    // `unwrap_or_else` gets an error, not the number.
-                    if matches!(method, "and_then" | "map")
-                        && let Some((name, body)) = arguments.last().and_then(|&argument| closure(m, argument))
-                        && words(m, name, body.0, body.1).into_iter().any(|at| !is_field(m, at))
-                        && !unchecked(m, name, body)
-                    {
-                        return None;
-                    }
-                }
-                end = close + 1;
-            }
-            b'a' if m[at..].starts_with(b"as ") => {
-                let kind = skip_ws(m, at + "as ".len());
-                end = kind + m[kind..].iter().take_while(|&&c| is_ident(c)).count();
-            }
-            // `number_or(…)? / 100.0` inside parentheses: the methods after them get the result.
-            b'*' | b'/' | b'+' | b'-' | b')' => {
-                let open = enclosing_open(m, start).filter(|&open| m[open] == b'(')?;
-                if m[..open].trim_ascii_end().last().is_some_and(|&c| is_ident(c) && !after_keyword(m, open) || matches!(c, b'!' | b'>')) {
-                    return None;
-                }
-                (start, end) = (open, matching(m, open)? + 1);
-            }
-            _ => return None,
-        }
+/// The end of the last call that clamps the number of the expression, so that a change of any of its
+/// clamps counts.
+fn clamped(m: &[u8], expression: Span) -> Option<usize> {
+    let (mut expression, mut last) = (expression, None);
+    while let Some((longer, clamp)) = followed(m, expression) {
+        expression = longer;
+        last = last.max(clamp);
     }
+    last
+}
+
+/// The expression with what comes next after it, and the end of the last call in that part that clamps
+/// the number. `None` where the rule does not follow the number.
+fn followed(m: &[u8], (start, end): Span) -> Option<(Span, Option<usize>)> {
+    let at = skip_ws(m, end);
+    match m.get(at)? {
+        b'?' => Some(((start, at + 1), None)),
+        b'.' => {
+            let name = skip_ws(m, at + 1);
+            let to = name + m[name..].iter().take_while(|&&c| is_ident(c)).count();
+            let open = skip_turbofish(m, skip_ws(m, to));
+            let close = matching(m, open).filter(|_| m[open] == b'(')?;
+            let method = std::str::from_utf8(&m[name..to]).ok()?;
+            let longer = (start, close + 1);
+            if method == "clamp" {
+                return Some((longer, Some(close)));
+            }
+            if !KEEPS_VALUE.contains(&method) {
+                return None;
+            }
+            // The closure of a `filter` decides about the number and does not change it.
+            if method == "filter" {
+                return Some((longer, None));
+            }
+            let arguments = split_args(m, open + 1, close);
+            let clamp = arguments.iter().filter_map(|&argument| clamped_in_closure(m, argument)).max();
+            // `.map(|v| in_range(v, …))`: the methods after it get a checked number, and [`fallback_call`]
+            // follows a param that is read for its fallback. `.map(|_| …)` can read the param again. The
+            // closure of `unwrap_or_else` gets an error, not the number.
+            if clamp.is_none()
+                && matches!(method, "and_then" | "map" | "map_or" | "map_or_else")
+                && let Some((name, body)) = arguments.last().and_then(|&argument| closure(m, argument))
+                && words(m, name, body.0, body.1).into_iter().any(|at| !is_field(m, at))
+                && !unchecked(m, name, body)
+            {
+                return None;
+            }
+            Some((longer, clamp))
+        }
+        b'a' if m[at..].starts_with(b"as ") => {
+            let kind = skip_ws(m, at + "as ".len());
+            Some(((start, kind + m[kind..].iter().take_while(|&&c| is_ident(c)).count()), None))
+        }
+        b',' => Some((fallback_call(m, start)?, None)),
+        // `number_or(…)? / 100.0` inside parentheses: the methods after them get the result.
+        b'*' | b'/' | b'+' | b'-' | b')' => {
+            if let Some(call) = fallback_call(m, start) {
+                return Some((call, None));
+            }
+            let open = enclosing_open(m, start).filter(|&open| m[open] == b'(')?;
+            if m[..open].trim_ascii_end().last().is_some_and(|&c| is_ident(c) && !after_keyword(m, open) || matches!(c, b'!' | b'>')) {
+                return None;
+            }
+            Some(((open, matching(m, open)? + 1), None))
+        }
+        _ => None,
+    }
+}
+
+/// The whole expression of the method call that takes the number at `at` for its fallback:
+/// `given.unwrap_or(number_or(…)?)`. The methods after the call can get that number.
+fn fallback_call(m: &[u8], at: usize) -> Option<Span> {
+    let open = enclosing_open(m, at).filter(|&open| m[open] == b'(')?;
+    let close = matching(m, open)?;
+    let before = m[..open].trim_ascii_end();
+    let name = before.iter().rposition(|&c| !is_ident(c))? + 1;
+    let takes_fallback = matches!(&before[name..], b"map_or" | b"map_or_else" | b"unwrap_or" | b"unwrap_or_else");
+    let first = split_args(m, open + 1, close).first().is_some_and(|&(from, to)| from <= at && at < to);
+    (takes_fallback && first && m[..name].trim_ascii_end().ends_with(b".")).then(|| (skip_ws(m, receiver(m, name).0), close + 1))
 }
 
 /// Whether the word before the parenthesis at `open` is a keyword, so that no function is called.
@@ -163,16 +191,17 @@ fn closure(m: &[u8], argument: Span) -> Option<(&[u8], Span)> {
     (!name.is_empty() && name.iter().all(|&c| is_ident(c))).then_some((name, (end + 1, to)))
 }
 
-/// The end of the call with which a closure clamps its own parameter: `|v| v.clamp(1.0, 500.0)`. A
+/// The end of the last call with which a closure clamps its own parameter: `|v| v.clamp(1.0, 500.0)`. A
 /// clamped number that is only compared (`|v| v == v.clamp(0.0, 1.0)`) does not count.
 fn clamped_in_closure(m: &[u8], argument: Span) -> Option<usize> {
     let (name, (from, to)) = closure(m, argument)?;
     let clamps = calls_at(m, from, to).into_iter().filter(|(_, called, method)| *method && called == "clamp");
-    clamps.map(|(at, ..)| at).find_map(|at| {
+    let own = clamps.filter_map(|(at, ..)| {
         let number = receiver(m, at);
         let close = matching(m, skip_ws(m, at + "clamp".len()))?;
         (unchecked(m, name, number) && !replaced(m, name, (from, at)) && !compared(m, (number.0, close + 1))).then_some(close)
-    })
+    });
+    own.max()
 }
 
 /// Whether the word at `at` is a field, as in `defaults.v`. `0..v` ends with a local.
@@ -275,6 +304,9 @@ mod tests {
             "    let k = p.get(\"k\").map(|_| f64_req(p, \"k\", C)).transpose()?.unwrap_or(0.0).clamp(0.0, 1.0);",
             "    let k = number_given(p, \"k\", C)?.map_or(f64_req(p, \"other\", C), |v| in_range(v, \"k\", UNIT, C))?.clamp(0.0, 1.0);",
             "    let k = f64_req(p, \"k\", C).unwrap_or_else(|_| 1.0).clamp(0.0, 1.0);",
+            "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.unwrap_or(number_or(p, \"other\", 0.5, C)?).clamp(0.0, 1.0);",
+            "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.unwrap_or_else(|| f64_or(p, \"other\", 50.0) / 100.0).clamp(0.0, 1.0);",
+            "    let k = style.width.unwrap_or(number_or(p, \"k\", 0.5, C)?).clamp(0.0, 1.0);",
             "    let k = number_given(p, \"k\", C)?.map(|v| { let v = if exact { in_range(v, \"k\", UNIT, C)? } else { v }; v.clamp(0.0, 1.0) });",
             "    let rows = p.get(\"rows\").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));",
             "    let k = number_given(p, \"k\", C)?.map(|k| retain::<f64>(k.clamp(0.0, 1.0)) == k);",
@@ -308,10 +340,33 @@ mod tests {
             "    let k = number_given(p, \"k\", C)?.and_then(|v| Some(super::in_range(v / 100.0, \"k\", (0.0, 1.0), C).ok()?.clamp(0.05, 0.95)));",
             "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.map(|v| v.clamp(0.05, 0.95));",
             "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.unwrap_or(0.5).clamp(0.05, 0.95);",
+            "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.unwrap_or(number_in(p, \"other\", 0.5, UNIT, C)?).clamp(0.05, 0.95);",
+            "    let k = number_given(p, \"k\", C)?.map_or(Ok(0.5), |v| in_range(v, \"k\", UNIT, C))?.clamp(0.05, 0.95);",
+            "    let k = width.map_or(0.5, |w| w.min(f64_or(p, \"k\", 0.5))).clamp(0.05, 0.95);",
+            "    let k = scaled(number_or(p, \"k\", 0.0, C)?, 2.0).clamp(0.0, 1.0);",
             "    let c = scaled(number_or(p, \"c\", 0.0, C)? / 2.0).clamp(0.0, 1.0);",
             "    let t = stop.get(\"offset\").and_then(Value::as_f64).map(|t| t.clamp(0.0, 1.0));",
         ] {
             assert_eq!(in_command(body), 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_param_read_for_a_fallback_is_named() {
+        let src = "fn f(p: &Value) -> Result<f64> {\n    number_given(p, \"k\", C)?.map_or(f64_req(p, \"other\", C), |v| in_range(v, \"k\", UNIT, C)).map(|v| v.clamp(0.0, 1.0))\n}\n";
+        let hits = hits_in(COMMAND, src);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].note.contains("`other`"), "{}", hits[0].note);
+    }
+
+    #[test]
+    fn a_change_of_only_a_later_clamp_counts() {
+        let branches = "fn f(p: &Value) -> Option<f64> {\n    number_given(p, \"t\", C).map(|t| {\n        if wide {\n            t.clamp(0.0, 2.0)\n        } else {\n            t.clamp(0.0, 1.0)\n        }\n    })\n}\n";
+        let chain = "fn f(p: &Value) -> f64 {\n    number_given(p, \"t\", C)\n        .map(|t| t.clamp(0.0, 1.0))\n        .map(|t| t / 2.0)\n        .unwrap_or(2.0)\n        .clamp(0.0, 1.0)\n}\n";
+        for src in [branches, chain] {
+            let hits = hits_in(COMMAND, src);
+            assert_eq!(hits.iter().map(|h| (h.line, h.last)).collect::<Vec<_>>(), [(2, 6)], "{src}");
+            assert!(touches(&hits[0], Some(&[6].into())), "{src}");
         }
     }
 
