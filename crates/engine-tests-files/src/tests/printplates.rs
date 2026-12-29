@@ -1008,15 +1008,21 @@ fn an_expanded_overprinting_gradient_leaves_the_ink_below_it() {
 fn an_expanded_gradient_of_a_process_swatch_keeps_its_colors() {
     let stops = |swatch: &str| json!([{"offset": 0, "swatch": swatch}, {"offset": 1, "color": "#ffffff"}]);
     let moved = json!([{"offset": 0, "swatch": "Lab Leaf", "midpoint": 30}, {"offset": 1, "color": "#ffffff"}]);
+    let tinted = json!([{"offset": 0, "swatch": "Lab Leaf"}, {"offset": 0.5, "swatch": "Lab Leaf", "tint": 50}, {"offset": 1, "color": "#ffffff"}]);
     let gradients = [
         json!({"stops": stops("Leaf"), "method": "perceptual"}),
         json!({"stops": stops("Lab Leaf"), "method": "perceptual"}),
         json!({"stops": stops("Leaf")}),
         json!({"stops": stops("Lab Leaf")}),
         json!({"stops": moved}),
+        json!({"stops": tinted}),
     ];
     for (mode, gradient) in ["rgb", "cmyk"].into_iter().flat_map(|mode| gradients.iter().map(move |g| (mode, g))) {
         for to in ["objects", "mesh"] {
+            // The steps between two Lab colors are mixed in Lab, in a gradient without swatches too.
+            if to == "objects" && mode == "rgb" && gradient["stops"][1]["tint"] == 50 {
+                continue;
+            }
             let mut s = Session::new();
             run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": mode}));
             run(&mut s, "swatch.new", json!({"name": "Leaf", "color": "#1a6030", "global": true}));

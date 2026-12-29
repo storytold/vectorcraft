@@ -301,7 +301,7 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
             }
         }
         if parts != InkParts::Steps {
-            unlink_other_mixes(d, &mut out);
+            unlink_other_mixes(d, &cms, &mut out);
         }
         with_stops(g, out)
     };
@@ -327,11 +327,20 @@ fn fades_apart(d: &Document, cms: &Cms, a: &GradientStop, b: &GradientStop) -> b
     if end == a.tint || a.plates.is_some() || b.plates.is_some() {
         return false;
     }
-    let ends = [(0.0, a), (1.0, b)].map(|(offset, s)| GradientStop::new(offset, s.color)).to_vec();
-    let pair = Gradient::new(GradientKind::Linear, ends);
-    let shown = on_planes(d, &pair, cms).as_ref().unwrap_or(&pair).sample_keep_model(0.5).0;
+    let shown = shown_between(d, cms, a, b);
     let tint = d.tint_paint(name, (a.tint + end) / 2.0).and_then(|p| p.color());
     tint.is_some_and(|tint| !same_color(d, &tint, &shown, 3.0))
+}
+
+/// The color the canvas shows halfway between stops `a` and `b` of a Classic gradient: mixed on screen, or
+/// as ink planes in a CMYK document.
+fn shown_between(d: &Document, cms: &Cms, a: &GradientStop, b: &GradientStop) -> Color {
+    let ends = [(0.0, a), (1.0, b)].map(|(offset, s)| GradientStop::new(offset, s.color)).to_vec();
+    let pair = Gradient::new(GradientKind::Linear, ends);
+    if d.color_mode != ColorMode::Cmyk {
+        return pair.sample(0.5).0;
+    }
+    on_planes(d, &pair, cms).as_ref().unwrap_or(&pair).sample_keep_model(0.5).0
 }
 
 /// `g` as the ink planes of a CMYK document draw it, when its stops don't mix that way as they are.
@@ -368,10 +377,11 @@ fn linked_paint(d: &Document, name: &str, tint: f32, shown: &Color) -> Option<Pa
 
 /// Unlink the `stops` of a mesh from a process swatch where the colors between two of them aren't its
 /// tints ([`linked_paint`]): a patch between two tints, or a tint and white, shows the tints in between.
-fn unlink_other_mixes(d: &Document, stops: &mut [GradientStop]) {
+fn unlink_other_mixes(d: &Document, cms: &Cms, stops: &mut [GradientStop]) {
     let other = |a: &GradientStop, b: &GradientStop| {
         let mixed = Gradient::new(GradientKind::Linear, vec![a.clone(), b.clone()]).stop_at((a.offset + b.offset) / 2.0);
-        mixed.swatch.as_ref().is_some_and(|name| mixed.tint > NO_INK && linked_paint(d, name, mixed.tint, &mixed.color).is_none())
+        let shown = shown_between(d, cms, a, b);
+        mixed.swatch.as_ref().is_some_and(|name| mixed.tint > NO_INK && linked_paint(d, name, mixed.tint, &shown).is_none())
     };
     let apart: Vec<bool> = stops.windows(2).map(|w| w[0].offset < w[1].offset && other(&w[0], &w[1])).collect();
     for (i, s) in stops.iter_mut().enumerate() {
