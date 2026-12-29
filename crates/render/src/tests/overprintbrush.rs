@@ -222,7 +222,8 @@ fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
         ("with a shadow", &|n| n.appearance.effects.push(shadow())),
         ("clipped", &|n| {
             if let NodeKind::Group { children, clip } = &mut n.kind {
-                let mut path = wide(911, Paint::None);
+                // Its box places the copies of the brush.
+                let mut path = filled(911, Rect::new(-20.0, -20.0, 137.0, 80.0), Paint::None);
                 path.set_clipping_path(true);
                 children.push(Arc::new(path));
                 *clip = true;
@@ -233,10 +234,15 @@ fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
         ("an inline symbol", typed(vec![TextRun::inline(InlineArt::new("Dot"), style(yellow()))])),
         ("letters", typed(vec![letter(yellow()), letter(yellow())])),
         ("a path", plain(906, yellow())),
+        ("letters around a white one", typed(vec![letter(yellow()), letter(cmyk(0.0, 0.0, 0.0, 0.0)), letter(yellow())])),
     ];
-    let mut arts = vec![("a letter after a white one".to_string(), typed(vec![letter(cmyk(0.0, 0.0, 0.0, 0.0)), letter(yellow())]))];
+    let mut arts = vec![];
     for (what, object) in &objects {
         for (how, change) in apart {
+            // In an isolated group with such a white, everything knocks out, as on the PDF plates.
+            if *what == "letters around a white one" && how == "isolated" {
+                continue;
+            }
             let (mut alone, mut group) = (object.clone(), Node::group(NodeId(908), vec![Arc::new(object.clone())]));
             change(&mut alone);
             change(&mut group);

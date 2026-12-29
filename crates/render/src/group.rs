@@ -516,12 +516,27 @@ impl Renderer {
     /// Whether blending inside `n`, or in the art it shows by name in the document of `symbols`,
     /// reaches its backdrop ([`Node::blends_through_in`], cached by [`Self::blends_of`]).
     pub(crate) fn blends_through(&mut self, symbols: &SymbolBoxes, n: &Node) -> bool {
-        n.blends_through_with(&mut |c| self.blends_of(symbols, c).0) || symbols.shown_art_blends(n)
+        self.brush_type_darkens(n) || n.blends_through_with(&mut |c| self.blends_of(symbols, c).0) || symbols.shown_art_blends(n)
+    }
+
+    /// Whether `n` is or holds type of a brush whose characters darken what is below them one by one
+    /// ([`Self::brush_overprints`]): type without a blend mode for the object ([`vectorcraft_brush::darken_overprinting_art`]).
+    fn brush_type_darkens(&self, n: &Node) -> bool {
+        fn holds_type(n: &Node) -> bool {
+            match &n.kind {
+                NodeKind::Text(_) => n.blend == Blend::Normal,
+                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                    children.iter().any(|c| c.visible && !c.isolate && holds_type(c))
+                }
+                _ => false,
+            }
+        }
+        self.brush_overprints && holds_type(n)
     }
 
     /// [`Self::blends_through`] of `a`, kept between frames when `a` shows art by name.
     pub(crate) fn object_blends(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> bool {
-        if a.shows_named_art() { self.blends_of(symbols, a).0 } else { self.blends_through(symbols, a) }
+        if a.shows_named_art() { self.brush_type_darkens(a) || self.blends_of(symbols, a).0 } else { self.blends_through(symbols, a) }
     }
 
     /// [`Self::blends_through`] of the group `children` make up.
