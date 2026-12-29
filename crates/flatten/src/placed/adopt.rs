@@ -1515,6 +1515,21 @@ fn add_swatch(dst: &mut Document, src: &Document, name: &str, w: Swatch) {
     }
 }
 
+/// Give the swatches that `dst` had already, and that swatches of `src` are there (`names`), the RGB color
+/// that the tints of those are mixed from. A swatch keeps one of its own.
+fn share_sources(dst: &mut Document, src: &Document, names: &Renames) {
+    if src.tint_sources.is_empty() {
+        return;
+    }
+    for (old, held) in names.iter().filter(|(_, (_, copy))| !copy).filter_map(|(old, (new, _))| Some((old, new.as_deref()?))) {
+        if let Some(rgb) = src.ink_color(old).and_then(|ink| ink.tints)
+            && dst.ink_color(held).is_some_and(|ink| ink.tints.is_none())
+        {
+            dst.set_tint_source(held, rgb);
+        }
+    }
+}
+
 /// Copy the resources that `n` uses and `dst` lacks from `src`, a copy of `dst` that resources were
 /// added to, under the names they have there.
 pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
@@ -1818,6 +1833,7 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
             add_swatch(dst, src, old, w);
         }
     }
+    share_sources(dst, src, &swatches);
     leave_planes(nodes);
     Ok(images.iter().filter_map(|(old, (new, _))| new.as_ref().filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect())
 }
@@ -2141,6 +2157,27 @@ mod linked_swatch_tests {
         copy_added(&mut copied, &file, &mut art.clone());
         for (d, what) in [(placed, "placed"), (copied, "copied")] {
             assert_eq!(d.tint_paint("Ink", 0.5).and_then(|p| p.color()), Some(rgb.tinted(0.5)), "{what}");
+        }
+    }
+
+    /// An ink that the document holds in the same CMYK color takes the RGB color of the file's, unless it
+    /// has one of its own.
+    #[test]
+    fn a_shared_ink_takes_the_rgb_color_of_its_tints() {
+        let (ink, rgb, own) = (Color::cmyk(0.85, 0.55, 0.0, 0.0), Color::rgb(0.08, 0.43, 0.82), Color::rgb(0.2, 0.4, 0.7));
+        let holding = |source: Option<Color>| {
+            let mut d = Document::new_with_mode(10.0, 10.0, vectorcraft_doc::ColorMode::Cmyk);
+            d.swatches.push(Swatch { name: "Quay Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+            assert!(source.is_none_or(|rgb| d.set_tint_source("Quay Ink", rgb)));
+            d
+        };
+        let file = holding(Some(rgb));
+        let art = filled(1, file.tint_paint("Quay Ink", 1.0).unwrap());
+        for (source, want) in [(None, rgb), (Some(own), own)] {
+            let mut placed = holding(source);
+            adopt(&mut placed, &file, &mut [art.clone()], "file.place").unwrap();
+            assert_eq!(placed.swatches_iter().filter(|w| w.name.starts_with("Quay Ink")).count(), 1, "with {source:?}");
+            assert_eq!(placed.tint_paint("Quay Ink", 0.5).and_then(|p| p.color()), Some(want.tinted(0.5)), "with {source:?}");
         }
     }
 
