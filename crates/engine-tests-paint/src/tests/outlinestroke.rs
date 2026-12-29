@@ -688,15 +688,16 @@ fn flatten_transparency_skips_outline_failure_at_zero_object_opacity() {
     assert_eq!(error.to_string(), "Outline Stroke: the stroke is too complex to outline", "at 50%");
     s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 0})).unwrap();
 
-    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
-
-    assert_flattened_to_nothing(&s, id);
+    assert_flattening_keeps_unseen(&mut s, id);
 }
 
-/// Flattening took the object `id`, which showed nothing, out of the document of `s`, and the page
-/// still shows nothing.
-fn assert_flattened_to_nothing(s: &Session, id: NodeId) {
-    assert!(s.doc().unwrap().doc.node(id).is_none(), "the object was flattened");
+/// Flatten Transparency keeps the object `id`, which draws nothing, as it is, and the page shows nothing.
+fn assert_flattening_keeps_unseen(s: &mut Session, id: NodeId) {
+    let before = s.doc().unwrap().doc.node(id).unwrap().clone();
+
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+
+    assert_eq!(s.doc().unwrap().doc.node(id), Some(&before));
     assert!(render(s).pixels == vec![255; 400 * 300 * 4], "the page stays white");
 }
 
@@ -712,9 +713,7 @@ fn flatten_transparency_skips_outline_failure_in_a_knockout_group_inside_a_zero_
     assert_eq!(error.to_string(), "Outline Stroke: the stroke is too complex to outline", "at 50%");
     s.execute("transparency.set", &json!({"ids": [outer], "opacity": 0})).unwrap();
 
-    s.execute("object.flattenTransparency", &json!({"ids": [outer]})).unwrap();
-
-    assert_flattened_to_nothing(&s, NodeId(outer));
+    assert_flattening_keeps_unseen(&mut s, NodeId(outer));
 }
 
 #[test]

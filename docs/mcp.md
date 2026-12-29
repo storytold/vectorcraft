@@ -14244,7 +14244,8 @@ which one is inside a clip group or clipping layer form one group, with transpar
 transparency stay as they are. Art at 0% opacity and a see-through path made into a guide are no transparency: an object
 that holds no other transparency stays as it is, and so does the art below it. Art at 0% opacity counts where it changes
 what is drawn: in a knockout group, on a page with Knockout Group on, in a live object, and in a group or layer with
-effects, or with a fill or stroke of its own that paints the shapes of its members. An object with text wrap options in
+effects, or with a fill or stroke of its own that paints the shapes of its members. Art at 0% opacity in the art of a
+symbol, in a placed document or in a pattern tile counts as other see-through art there does. An object with text wrap options in
 a group counts too, and so does art in a group with those options. Guides in `ids` are left alone, and
 the command fails when `ids` holds nothing but guides, hidden objects and locked objects. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
 white, which blend modes do not read; over nothing, keeping alpha, with `preserveAlpha: true`), plus one image where gradients, patterns, images,
