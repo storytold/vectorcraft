@@ -115,6 +115,12 @@ fn checked(names: &[&str]) -> Result<(), String> {
     shards::check_features(&members, &selections.iter().map(|(name, s)| (format!("group {name}"), s.packages(), s.crates())).collect::<Vec<_>>())
 }
 
+/// The workspace member [`APP`]; `meta` is `cargo metadata`'s output.
+fn app(meta: &Value) -> Result<Member, String> {
+    let app = shards::members(meta)?.into_iter().find(|m| m.name == APP);
+    app.ok_or_else(|| format!("no workspace member is named `{APP}` (xtask/src/gate_groups.rs › APP)"))
+}
+
 /// The packages and test targets of a cargo command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -128,6 +134,11 @@ impl Selection {
     /// `targets` (as `cargo test` takes them) of `crates`.
     pub fn of(crates: Vec<Member>, targets: &[&str]) -> Selection {
         Selection { crates, app: None, targets: targets.iter().map(|t| (*t).to_owned()).collect() }
+    }
+
+    /// Every test target of the app; `meta` is `cargo metadata`'s output.
+    pub fn app(meta: &Value) -> Result<Selection, String> {
+        Selection::with_app(vec![app(meta)?], meta)
     }
 
     /// The library, binary and integration tests of `crates`, with the app selected beside them for
@@ -154,8 +165,7 @@ impl Selection {
         if targets.is_empty() {
             return Err(format!("{} have no library, binary or integration test to build", shards::names(&crates)));
         }
-        let app = shards::members(meta)?.into_iter().find(|m| m.name == APP);
-        let app = app.ok_or_else(|| format!("no workspace member is named `{APP}` (xtask/src/gate_groups.rs › APP)"))?;
+        let app = app(meta)?;
         let own: BTreeSet<String> = targets_of(&app.id).into_iter().collect();
         if let Some(shared) = targets.iter().find(|t| own.contains(*t)) {
             return Err(format!(
@@ -206,7 +216,7 @@ fn selector(t: &Value) -> Option<String> {
 }
 
 /// The lines of the job `id` in `workflow`, without blank lines or comment lines.
-fn job<'a>(workflow: &'a str, id: &str) -> Option<Vec<&'a str>> {
+pub fn job<'a>(workflow: &'a str, id: &str) -> Option<Vec<&'a str>> {
     let key = format!("  {id}:");
     let mut jobs = workflow.lines().skip_while(|l| *l != "jobs:").skip(1);
     jobs.find(|l| *l == key)?;

@@ -70,8 +70,8 @@ const PAPER: [u8; 4] = [255, 255, 255, 255];
 
 /// What document `st`'s Layers panel thumbnails show art on: white paper, or nothing (`None`, so the
 /// panel's checkerboard shows through) while the canvas shows the transparency grid.
-pub fn layer_paper(st: &vectorcraft_engine::DocState) -> Option<[u8; 4]> {
-    (!crate::canvas::shows_transparency_grid(st)).then_some(PAPER)
+pub fn layer_paper(st: &vectorcraft_engine::DocState, default: bool) -> Option<[u8; 4]> {
+    (!crate::canvas::shows_transparency_grid(st, default)).then_some(PAPER)
 }
 
 /// Where the Layers panel's thumbnails come from: the rows of document `doc`.

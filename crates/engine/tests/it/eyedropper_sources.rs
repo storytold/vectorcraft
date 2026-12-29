@@ -89,7 +89,7 @@ fn an_empty_part_of_an_artboard_gives_its_color_unless_the_transparency_grid_cov
     s.execute("select.set", &json!({"ids": [target]})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let history = s.doc().unwrap().history.undo.len();
-    s.execute("view.transparencyGrid", &json!({"on": true})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
     click(&mut s, Mods::default());
     assert_eq!(json!(s.doc().unwrap().doc), json!(before), "the transparency grid has no paper color");
     assert_eq!(s.doc().unwrap().history.undo.len(), history);
