@@ -1719,18 +1719,20 @@ fn flattening_regression_decorated_placed_transparency_detection() {
         };
         d.insert(Some(d.layers[0].id), 0, n).unwrap();
         write(&src, &vectorcraft_format::save_file(&d));
-        for fill in [false, true] {
-            for nested in [false, true] {
+        for nested in [false, true] {
+            // The counts of the placement without paint of its own, which is the first one.
+            let mut plain = None;
+            for own in ["none", "stroke", "fill"] {
                 let mut s = session();
                 let id = place(&mut s, &src);
-                Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance = Appearance::basic(
-                    if fill { Paint::solid(Color::rgb8(0, 255, 0)) } else { Paint::None },
-                    if fill { Paint::None } else { Paint::solid(Color::rgb8(0, 0, 255)) },
-                    8.0,
-                )
+                Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance = match own {
+                    "stroke" => Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 255)), 8.0),
+                    "fill" => look([0, 255, 0]),
+                    _ => Appearance::default(),
+                }
                 .into();
                 if nested {
-                    let outer = dir.file(&format!("outer-{resource}-{fill}.vectorcraft"));
+                    let outer = dir.file(&format!("outer-{resource}-{own}.vectorcraft"));
                     save(&mut s, &outer);
                     s = session();
                     place(&mut s, &outer);
@@ -1740,21 +1742,24 @@ fn flattening_regression_decorated_placed_transparency_detection() {
                     let expected = resource != "opaque" && (resource != "image" || pixel_alpha);
                     let got = cmd::flatten::placed_art_shows_transparency(&s.doc().unwrap().doc, &o);
                     if got != expected {
-                        missed.push((resource, fill, nested, pixel_alpha, expected));
+                        missed.push((resource, own, nested, pixel_alpha, expected));
                     }
                 }
                 if matches!(resource, "opacity" | "opaque") {
                     let printed = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
                     let warned = |text: &str| printed["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(text));
-                    // The flattener keeps the decorated placement live, so the job writes its art opaque.
-                    if (warned("transparency is flattened"), warned("is written opaque: EPS")) != (false, resource == "opacity") {
-                        missed.push((resource, fill, nested, false, resource == "opacity"));
+                    // The job flattens the see-through art, so none of it is written opaque.
+                    if (warned("transparency is flattened"), warned("is written opaque: EPS")) != (resource == "opacity", false) {
+                        missed.push((resource, own, nested, false, resource == "opacity"));
                     }
                 }
-                // Planning must still retain the decorated placement as one live object.
+                // A placed document draws only its file's art, so its own paint changes nothing.
                 let result = s.execute("object.flattenTransparency", &json!({})).unwrap();
-                assert_eq!(result["rasterized"], 0, "{resource}, fill {fill}, nested {nested}: {result}");
-                assert_eq!(result["vector"], 0, "{resource}, fill {fill}, nested {nested}: {result}");
+                let counts = (result["rasterized"].as_u64().unwrap(), result["vector"].as_u64().unwrap());
+                if matches!(resource, "opacity" | "opaque") {
+                    assert_eq!(counts.0 + counts.1 > 0, resource == "opacity", "{resource}, own paint {own}, nested {nested}: {result}");
+                }
+                assert_eq!(counts, *plain.get_or_insert(counts), "{resource}, own paint {own}, nested {nested}: {result}");
             }
         }
     }

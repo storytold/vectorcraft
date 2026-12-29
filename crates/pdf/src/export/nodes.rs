@@ -650,7 +650,7 @@ impl Exporter<'_> {
         }
         let areas: Vec<_> =
             elements.iter().map(|(c, m)| KnockoutArea { clear: self.shows_nothing(c), area: m.bounds.filter(|_| !self.brushed(c)) }).collect();
-        let several = elements.len() > 1;
+        let several = elements.len() > 1 && !self.stack_in_flat_file(&elements);
         // A PDF knockout group (`/K`) knocks out by the area each element paints. Where an element
         // above another knocks out by less (its opacity or mask defines its knockout shape, or it
         // paints translucently), the elements below one that does not paint as its knockout shape
@@ -750,6 +750,16 @@ impl Exporter<'_> {
             Some(None) => self.with_unseen(true, |ex| draw(ex, s)),
             Some(area) => self.with_shown_in(s, area, draw),
         }
+    }
+
+    /// Whether the elements of a knockout group (with their boxes) are drawn over each other without a
+    /// group: in a PDF 1.3 file, which has no transparency groups, when that looks the same. Each one
+    /// above another is then as opaque as its knockout shape ([`paints_as_shape`]) and does not blend with
+    /// or overprint what is below it, also when it isolates blending.
+    #[inline(never)]
+    fn stack_in_flat_file(&self, elements: &[(&Node, Measured)]) -> bool {
+        let mixes = |c: &Node| self.mixes_below(&Node { isolate: false, ..c.clone() });
+        self.pdf13 && elements.iter().skip(1).all(|(c, _)| paints_as_shape(c) && !mixes(c))
     }
 
     /// Whether the elements of a knockout group (with their boxes) are to be drawn through soft masks:

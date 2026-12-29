@@ -48,6 +48,57 @@ fn pdf_1_3_files_say_so_and_have_no_transparency() {
     assert!(matches!(export(&d, &options(json!({"compatibility": "1.3"}))), Err(PdfError::Unsupported(m)) if m.contains("PDF 1.3")));
 }
 
+/// Opaque objects of a knockout page, or of a layer that knocks out or isolates blending, hide what is
+/// below them without a group, so a PDF 1.3 file holds them as they are. One that is see-through, or that
+/// overprints the object below it, is refused.
+#[test]
+fn pdf_1_3_files_hold_opaque_art_of_knockout_and_isolated_groups() {
+    use vectorcraft_doc::{Knockout, NodeKind};
+
+    // A red rectangle over the black one.
+    let stacked = |place: &str, change: &dyn Fn(&mut Node)| {
+        let mut d = doc(1.0);
+        let red = Appearance::basic(Paint::solid(Color::from_hex("#ff0000").unwrap()), Paint::None, 0.0);
+        let mut over = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)), red);
+        change(&mut over);
+        let layer = std::sync::Arc::make_mut(&mut d.layers[0]);
+        layer.children_mut().unwrap().push(over.into());
+        match place {
+            "knockout page" => d.page_knockout = true,
+            "knockout layer" => layer.knockout = Knockout::On,
+            _ => layer.isolate = true,
+        }
+        d
+    };
+    let flat = options(json!({"compatibility": "1.3", "advanced": {"overprint": "preserve"}}));
+    for place in ["knockout page", "knockout layer", "isolated layer"] {
+        let d = stacked(place, &|_| {});
+        let file = export(&d, &flat).unwrap();
+        let text = String::from_utf8_lossy(&file);
+        assert!(!text.contains("/Transparency") && !text.contains("/SMask"), "{place}: no group");
+        let mut paths = 0;
+        import(&file).unwrap().walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, 2, "{place}: both rectangles");
+        // A file that can hold transparency has the group.
+        let live = export(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+        assert!(String::from_utf8_lossy(&live).contains("/S/Transparency"), "{place}: PDF 1.4 has the group");
+
+        let see_through = stacked(place, &|n| n.opacity = 0.5);
+        let overprinting = stacked(place, &|n| n.appearance.fill_mut().unwrap().overprint = true);
+        for (what, d) in [("see-through", see_through), ("overprinting", overprinting)] {
+            assert!(matches!(export(&d, &flat), Err(PdfError::Unsupported(m)) if m.contains("PDF 1.3")), "{place}: {what} art is refused");
+        }
+        if place != "isolated layer" {
+            let isolated = stacked(place, &|n| {
+                n.isolate = true;
+                n.appearance.fill_mut().unwrap().overprint = true;
+            });
+            let refused = matches!(export(&isolated, &flat), Err(PdfError::Unsupported(m)) if m.contains("PDF 1.3"));
+            assert!(refused, "{place}: overprinting art that isolates blending is refused");
+        }
+    }
+}
+
 #[test]
 fn pdf_1_3_files_are_encrypted_with_40_bit_rc4() {
     let o = options(json!({"compatibility": "1.3", "security": {"openPassword": "open", "permissionsPassword": "owner", "plaintextMetadata": true}}));
