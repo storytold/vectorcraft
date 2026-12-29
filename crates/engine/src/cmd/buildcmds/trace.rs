@@ -2187,6 +2187,7 @@ pub(super) fn trace_set_view(s: &mut Session, p: &Value) -> Result<Value> {
     let view = view_param(C, p)?.ok_or_else(|| bad(C, "view is required"))?;
     let split = split_param(C, p)?;
     let targets = trace_targets(s, p)?;
+    check_named_editable(s, p, &targets, C)?;
     let d = &s.doc()?.doc;
     let result = |d: &vectorcraft_doc::Document| {
         let mut r = json!({ "ids": ids_json(&targets), "view": view.id() });

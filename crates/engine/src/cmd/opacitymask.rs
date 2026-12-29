@@ -34,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Opacity Mask",
             ["Window", "Transparency"],
             None,
-            "{id?|ids?} put the mask art back above each masked object (default: the selection, or the object whose mask is being edited, which leaves mask editing)",
+            "{id?|ids? (a masked object that is hidden, locked or on a locked artboard is refused)} put the mask art back above each masked object (default: the selection, or the object whose mask is being edited, which leaves mask editing)",
             can_change_mask,
             release
         ),
@@ -391,7 +391,9 @@ fn gradient_mask(id: NodeId, corners: [Point; 4], geom: GradientGeom) -> Node {
 }
 
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "transparency.releaseOpacityMask";
     let ids = masked_targets(s, p)?;
+    super::edit::check_named_editable(s, p, &ids, C)?;
     let editing = s.doc()?.doc.mask_edit.is_some();
     s.edit("Release Opacity Mask", |d, sel| {
         // Leave mask editing first: its art goes back into the mask, which is released below.
@@ -408,7 +410,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             released.put(d, *id, parts)?;
         }
         released.finish(d)?;
-        super::intertwine::check_placed(d, &brought, "transparency.releaseOpacityMask")?;
+        super::intertwine::check_placed(d, &brought, C)?;
         // Copied type whose layout caches `reid` dropped has them again.
         super::typecmd::refresh_bounds_of(d, &out);
         sel.set(out);

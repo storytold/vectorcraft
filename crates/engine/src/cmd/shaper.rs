@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Shaper Group",
             ["Object", "Shaper"],
             None,
-            "{id? (default: selection)} restore the original paths, which take the text wrap options of the group when it has some → {ids}",
+            "{id? (default: selection; a group that is hidden, locked or on a locked artboard is refused)} restore the original paths, which take the text wrap options of the group when it has some → {ids}",
             has_doc,
             release
         ),
@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Shaper Group",
             ["Object", "Shaper"],
             None,
-            "{id? (default: selection)} keep the visible result as ordinary paths → {id}",
+            "{id? (default: selection; a group that is hidden, locked or on a locked artboard is refused)} keep the visible result as ordinary paths → {id}",
             has_doc,
             expand
         ),
@@ -1005,6 +1005,7 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
         .or_else(|| s.active().and_then(|d| d.selection.objects.first().copied()))
         .ok_or_else(|| bad(cmd, "select a Shaper group"))?;
     s.doc()?.doc.node(id).filter(|n| n.extras().shaper.is_some()).ok_or_else(|| bad(cmd, "select a Shaper group"))?;
+    super::edit::check_named_editable(s, p, &[id], cmd)?;
     Ok(id)
 }
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
