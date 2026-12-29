@@ -123,6 +123,17 @@ fn spot_names(d: &Document, g: &Gradient) -> Vec<String> {
     names
 }
 
+/// Does swatch `name` print on a plate of its own, or on every plate? A color that loses its link to it
+/// prints on other plates. A spot swatch named like a process ink prints on that plate.
+fn has_plate(d: &Document, name: &str) -> bool {
+    name == REGISTRATION || d.swatch(name).is_some_and(|s| s.spot)
+}
+
+/// Does a stop of `g` link to a swatch that [`has_plate`]?
+fn links_to_plate(d: &Document, g: &Gradient) -> bool {
+    g.stops.iter().filter_map(|s| s.swatch.as_deref()).any(|name| has_plate(d, name))
+}
+
 /// Does `g` mix Registration, which prints on every plate, with another color?
 fn mixes_registration(g: &Gradient) -> bool {
     let on_all = |s: &GradientStop| s.swatch.as_deref() == Some(REGISTRATION);
@@ -137,9 +148,10 @@ fn mixes_inks(g: &Gradient) -> bool {
 /// The stops of `g` and those its midpoints and its method add, as mixes of the inks `names`; `None`
 /// for a curve of too many stops. The colors are CMYK in a CMYK document that has others in `g`.
 fn mixes(d: &Document, g: &Gradient, names: &[String], cms: &Cms, intent: Intent) -> Option<Vec<Mix>> {
-    let same_model = |model| g.stops.iter().all(|s| s.color.model() == model);
-    let separate = d.color_mode == ColorMode::Cmyk && !same_model(Model::Cmyk) && !same_model(Model::Gray);
-    let shown = |c: &Color| if separate { cms.convert(c, Model::Cmyk, intent) } else { *c };
+    // The gradient as the ink planes of a CMYK document draw it, when its stops don't mix that way as they are.
+    let planes = if d.color_mode == ColorMode::Cmyk { g.in_inks(|c| cms.to_cmyk(c, intent)) } else { None };
+    let shown = |c: &Color| if planes.is_some() { cms.convert(c, Model::Cmyk, intent) } else { *c };
+    let drawn = planes.as_ref().unwrap_or(g).sampler_keep_model();
     let own = |s: &GradientStop| -> Mix {
         let inks = stop_inks(d, cms, &s.color, s.swatch.as_deref().map(|n| (n, s.tint)), s.plates, intent);
         let color = shown(&s.color);
@@ -175,7 +187,7 @@ fn mixes(d: &Document, g: &Gradient, names: &[String], cms: &Cms, intent: Intent
         for (offset, i, v, opacity) in g.ink_mixes()? {
             let a = stops.get(i)?;
             match stops.get(i + 1).filter(|_| v > 0.0) {
-                Some(b) => out.push(Mix { opacity, color: shown(&g.sample(offset).0), ..a.toward(b, offset, v) }),
+                Some(b) => out.push(Mix { opacity, color: drawn(offset).0, ..a.toward(b, offset, v) }),
                 None => out.push(a.clone()),
             }
         }
@@ -187,7 +199,11 @@ fn mixes(d: &Document, g: &Gradient, names: &[String], cms: &Cms, intent: Intent
         if let (Some(b), [from, to, ..]) = (stops.get(i + 1), g.stops.get(i..).unwrap_or_default())
             && from.offset < to.offset
         {
-            out.extend(curve.stops_between(from, to).into_iter().map(|(t, v)| a.toward(b, t, v)));
+            let prints_spots = [a, b].iter().any(|m| m.spots.iter().any(|v| *v > NO_INK));
+            out.extend(curve.stops_between(from, to).into_iter().map(|(t, v)| {
+                let mix = a.toward(b, t, v);
+                if prints_spots { mix } else { Mix { color: drawn(t).0, process_color: drawn(t).0, ..mix } }
+            }));
         }
     }
     Some(out)
@@ -293,7 +309,7 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
     let fades =
         |a: &GradientStop, b: &GradientStop| lab(a) && if b.swatch == a.swatch { b.tint != a.tint } else { b.swatch.is_none() && is_white(&b.color) };
     let lab_fades = g.stops.windows(2).any(|w| w[0].offset < w[1].offset && (fades(&w[0], &w[1]) || fades(&w[1], &w[0])));
-    let shifted = (!names.is_empty() && !g.method.is_classic())
+    let shifted = (links_to_plate(d, g) && !g.method.is_classic())
         || lab_fades
         || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
     Some(InkLayers { layers: (0..count).map(layer).collect(), opacity, shifted })
@@ -319,41 +335,77 @@ pub fn prints_both(s: &GradientStop) -> bool {
     s.swatch.is_some() && s.tint > NO_INK && s.plates.is_some_and(|p| p.iter().any(|v| *v > NO_INK))
 }
 
-/// The color of `s` ([`Gradient::stop_at`] of a layer) as a fill: a tint of its swatch or an unlinked
-/// color, and for a spot ink with process inks a gradient that has `s` at both ends.
+/// Tint `tint` of swatch `name` for a place where the gradient shows `shown`. `None` for no ink, and
+/// for a process color whose tint is another color than `shown`, which is then kept without the link.
+fn linked_paint(d: &Document, name: &str, tint: f32, shown: &Color) -> Option<Paint> {
+    let paint = d.tint_paint(name, tint).filter(|_| tint > NO_INK)?;
+    (has_plate(d, name) || same_color(d, &paint.color()?, shown)).then_some(paint)
+}
+
+/// Do `a` and `b` show as one color in `d`, within a color level?
+fn same_color(d: &Document, a: &Color, b: &Color) -> bool {
+    let parts = |c: &Color| match *c {
+        Color::Rgb { r, g, b } => [r, g, b, 0.0],
+        Color::Cmyk { c, m, y, k } => [c, m, y, k],
+        Color::Gray { k } => [k, 0.0, 0.0, 0.0],
+        Color::Lab { l, a, b } => [l / 100.0, a / 100.0, b / 100.0, 0.0],
+    };
+    let (a, b) = if a.model() == b.model() {
+        (parts(a), parts(b))
+    } else if d.color_mode == ColorMode::Cmyk {
+        let cms = doc_cms(d);
+        let inks = |c: &Color| cms.to_cmyk(c, cms.settings().intent);
+        (inks(a), inks(b))
+    } else {
+        let rgb = |c: &Color| {
+            let [r, g, b] = c.to_rgb();
+            [r, g, b, 0.0]
+        };
+        (rgb(a), rgb(b))
+    };
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1.0 / 255.0)
+}
+
+/// The color of `s` ([`Gradient::stop_at`] of a layer) as a fill: a tint of its swatch
+/// ([`linked_paint`]) or an unlinked color, and for a spot ink with process inks a gradient that has `s` at both ends.
 pub fn flat_paint(d: &Document, s: &GradientStop) -> Paint {
     if prints_both(s) {
         let stops = [0.0, 1.0].map(|offset| GradientStop { offset, opacity: 1.0, midpoint: 0.5, ..s.clone() }).to_vec();
         return Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
     }
-    s.swatch.as_ref().filter(|_| s.tint > NO_INK).and_then(|name| d.tint_paint(name, s.tint)).unwrap_or_else(|| Paint::solid(s.color))
+    s.swatch.as_ref().and_then(|name| linked_paint(d, name, s.tint, &s.color)).unwrap_or_else(|| Paint::solid(s.color))
 }
 
 /// The fill of an overprinting step of `g` that prints nothing, `s`: `None` for one that prints. Discard
 /// White Overprint, which is on in a new document, makes paper white knock out what is below it, and the
-/// gradient has no ink there but lets the inks below print. So the step is a trace of a spot ink of `g`,
-/// too little to print.
+/// gradient has no ink there but lets the inks below print. So the step is a gradient too, of 0% of a
+/// swatch of `g`, a spot ink if it has one: output leaves it out where it leaves out that part of `g`.
 pub fn unprinted_paint(d: &Document, g: &Gradient, s: &GradientStop) -> Option<Paint> {
     let inks = (s.swatch.is_some() && s.tint > NO_INK) || s.plates.is_some_and(|p| p.iter().any(|v| *v > NO_INK));
     if inks || s.color.to_rgb().iter().any(|v| *v < 0.999) {
         return None;
     }
-    spot_names(d, g).first().and_then(|name| d.tint_paint(name, NO_INK))
+    let name = spot_names(d, g).into_iter().next().or_else(|| g.stops.iter().find_map(|s| s.swatch.clone()))?;
+    let color = d.tint_paint(&name, 0.0)?.color()?;
+    let stops = [0.0, 1.0].map(|offset| GradientStop { swatch: Some(name.clone()), tint: 0.0, ..GradientStop::new(offset, color) }).to_vec();
+    Some(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))))
 }
 
-/// Is `g` one color of a spot ink with process inks ([`flat_paint`])? Expanding it would only repeat it.
+/// Is `g` one color of a spot ink with process inks ([`flat_paint`]), or 0% of a swatch
+/// ([`unprinted_paint`])? Expanding it would only repeat it. A freeform gradient draws its points, not its stops.
 pub fn is_flat_mix(g: &Gradient) -> bool {
     let first = g.stops.first();
-    first.is_some_and(prints_both)
+    g.kind != GradientKind::Freeform
+        && first.is_some_and(|s| prints_both(s) || (s.swatch.is_some() && s.tint <= NO_INK))
         && g.stops.iter().all(|s| first.is_some_and(|f| GradientStop { offset: s.offset, midpoint: s.midpoint, ..f.clone() } == *s))
 }
 
-/// Give the points of `m` that link to a swatch the color of its tint, and unlink those that print none
-/// of it, so a patch beside them can hold another ink.
+/// Give the points of `m` that link to a swatch the color of its tint. Those that print none of it, so
+/// that a patch beside them can hold another ink, and those of another color ([`linked_paint`]) lose the link.
 pub fn settle_links(d: &Document, m: &mut GradientMesh) {
     for p in &mut m.points {
         if let Some(name) = &p.swatch {
-            let paint = Some(p.tint).filter(|t| *t > NO_INK).and_then(|tint| d.tint_paint(name, tint));
+            let paint = linked_paint(d, name, p.tint, &p.color);
             p.set_paint(&paint.unwrap_or_else(|| Paint::solid(p.color)));
         }
     }
@@ -417,14 +469,28 @@ pub fn note_inks(notes: InkNotes) {
     }
 }
 
-/// Notes that `g` became art without links, which loses the spot inks it has.
+/// Notes that `g` became art without links, which loses the spot inks it has, and Registration.
 pub fn note_unlinked(d: &Document, g: &Gradient) {
-    note_inks(InkNotes { lost: !spot_names(d, g).is_empty(), shifted: false });
+    note_inks(InkNotes { lost: links_to_plate(d, g), shifted: false });
 }
 
 impl InkNotes {
     /// The warnings, in order.
     pub fn warnings(self) -> impl Iterator<Item = &'static str> {
         [(self.lost, SPOTS_TO_PROCESS), (self.shifted, MIXES_SHIFTED)].into_iter().filter(|(on, _)| *on).map(|(_, text)| text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A gradient of one mixed color is flat, but not a freeform one, which draws its points.
+    #[test]
+    fn a_freeform_gradient_is_no_flat_mix() {
+        let stop =
+            |offset| GradientStop { swatch: Some("Ink".into()), plates: Some([0.2, 0.0, 0.0, 0.0]), ..GradientStop::new(offset, Color::BLACK) };
+        let flat = |kind| is_flat_mix(&Gradient::new(kind, vec![stop(0.0), stop(1.0)]));
+        assert!(flat(GradientKind::Linear) && !flat(GradientKind::Freeform));
     }
 }

@@ -19,15 +19,7 @@ impl Gradient {
         if t == b.offset {
             return on(b);
         }
-        let Some(swatch) = a.swatch.as_ref().or(b.swatch.as_ref()).filter(|_| a.shares_ink(b)) else { return unlinked };
-        let v = self.painted_midpoints().mix_at(a, b, t);
-        let mix = |a: f32, b: f32| a + (b - a) * v;
-        let tint = |s: &GradientStop| if s.swatch.is_some() { s.tint } else { 0.0 };
-        let plates = (a.plates.is_some() || b.plates.is_some()).then(|| {
-            let (from, to) = (a.plates.unwrap_or_default(), b.plates.unwrap_or_default());
-            std::array::from_fn(|i| mix(from[i], to[i]))
-        });
-        GradientStop { swatch: Some(swatch.clone()), tint: mix(tint(a), tint(b)), plates, ..unlinked }
+        a.mixed_with(b, self.method, true, t, self.painted_midpoints().mix_at(a, b, t))
     }
 }
 

@@ -837,6 +837,7 @@ fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
     for (gradient, to, want) in [
         (json!({"kind": "freeform", "stops": red_to(process.clone())}), "mesh", "became process colors"),
         (json!({"method": "hue-clockwise", "stops": red_to(process.clone())}), "objects", "became process colors"),
+        (json!({"stops": [{"offset": 0, "swatch": "[Registration]"}, process.clone()]}), "objects", "became process colors"),
         (json!({"kind": "radial", "stops": red_to(process.clone())}), "mesh", "look a little different"),
         (json!({"stops": red_to(process.clone())}), "along", "look a little different"),
         (json!({"method": "perceptual", "stops": red_to(json!({"offset": 1, "color": "#ffffff"}))}), "objects", "look a little different"),
@@ -869,4 +870,57 @@ fn an_expanded_overprinting_gradient_leaves_the_ink_below_it() {
         // The 80 steps are 2 pt wide, so no pixel lies on an edge between two.
         check_expanded(&mut s, &format!("{stops}"), ("object.expand", json!({"steps": 80})), 8);
     }
+}
+
+/// Expand keeps the colors of a gradient of a global process swatch where they aren't tints of it, as in
+/// a Perceptual gradient and for a Lab color that fades on screen.
+#[test]
+fn an_expanded_gradient_of_a_process_swatch_keeps_its_colors() {
+    let stops = |swatch: &str| json!([{"offset": 0, "swatch": swatch}, {"offset": 1, "color": "#ffffff"}]);
+    let moved = json!([{"offset": 0, "swatch": "Lab Leaf", "midpoint": 30}, {"offset": 1, "color": "#ffffff"}]);
+    let gradients = [
+        json!({"stops": stops("Leaf"), "method": "perceptual"}),
+        json!({"stops": stops("Leaf")}),
+        json!({"stops": stops("Lab Leaf")}),
+        json!({"stops": moved}),
+    ];
+    for (mode, gradient) in ["rgb", "cmyk"].into_iter().flat_map(|mode| gradients.iter().map(move |g| (mode, g))) {
+        for to in ["objects", "mesh"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": mode}));
+            run(&mut s, "swatch.new", json!({"name": "Leaf", "color": "#1a6030", "global": true}));
+            run(&mut s, "swatch.new", json!({"name": "Lab Leaf", "color": {"l": 35, "a": -45, "b": 30}, "global": true}));
+            square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
+            let before = canvas(&s);
+            let reply = run(&mut s, "object.expand", json!({"gradient": to}));
+            let (after, what) = (canvas(&s), format!("{mode}, {gradient}, {to}"));
+            assert!(reply["warning"].is_null(), "{what}: {reply}");
+            for x in [30, 60, 99, 110, 140, 170] {
+                let (a, b) = (before.pixel(x, 100), after.pixel(x, 100));
+                assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 3), "{what} at {x}: {b:?}, not {a:?}");
+            }
+        }
+    }
+}
+
+/// Where an overprinting gradient has no ink, a PostScript plate keeps what is below, the same ink
+/// included, also after Expand.
+#[test]
+fn an_expanded_gradient_without_ink_leaves_the_same_ink_below_it_in_postscript() {
+    let mut s = two_inks("cmyk");
+    square(&mut s, 0.0, 200.0, red_ink());
+    let white = |offset: f32| json!({"offset": offset, "color": {"c": 0, "m": 0, "y": 0, "k": 0}});
+    let id = square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": [{"offset": 0, "swatch": "Red Ink", "tint": 50}, white(0.5), white(1.0)]}}));
+    run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+    let ink = |s: &mut Session| {
+        let plate = plate_among(s, &TWO_INKS, "postscript", "Red Ink", "medium").0;
+        [30, 60, 120, 150, 170].map(|x| ink_at(&plate, (x, 100)))
+    };
+    let before = ink(&mut s);
+    assert!(before[0] < 60 && before[2..].iter().all(|v| *v >= 98), "{before:?}");
+    run(&mut s, "object.expand", json!({"steps": 80}));
+    let after = ink(&mut s);
+    assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() <= 3), "{after:?}, not {before:?}");
+    // The steps without ink are flat colors too.
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["gradient"], false);
 }

@@ -115,7 +115,7 @@ impl GradientStop {
     /// midpoint: its color mixed as `method` does (with `keep_model`, Classic in a color model the
     /// two share, as [`Gradient::sample_keep_model`] mixes them), and the swatch the two link to,
     /// or one links to beside paper white, at the tint and process plates between theirs.
-    fn mixed_with(&self, next: &GradientStop, method: GradientMethod, keep_model: bool, offset: f32, v: f32) -> GradientStop {
+    pub(super) fn mixed_with(&self, next: &GradientStop, method: GradientMethod, keep_model: bool, offset: f32, v: f32) -> GradientStop {
         let color: Color = match method {
             _ if self.color == next.color => self.color,
             GradientMethod::Classic if keep_model => self.color.lerp_keep_model(&next.color, v),
