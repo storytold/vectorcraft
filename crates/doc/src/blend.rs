@@ -2259,7 +2259,7 @@ fn lerp_anchors(a: &SubPath, b: &SubPath, t: f64) -> SubPath {
 /// keys' arc-length-scaled tangents. It follows the curves rather than the way they were cut into
 /// anchors, which keeps an arc blended to a line from curling. Used when neither key has a true
 /// corner and the keys are not the same curve.
-fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64) -> SubPath {
+fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64) -> SubPath {
     let n = a.anchors.len();
     let ps: Vec<Point> = a.anchors.iter().zip(&b.anchors).map(|(x, y)| x.p.lerp(y.p, t)).collect();
     let mut outs = vec![Vec2::ZERO; n];
@@ -2269,7 +2269,7 @@ fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64) -> SubPath {
     // keys' lengths. Where it does not (closed contours matched by position, folds, growth), use the
     // mean fraction: the two handles at a smooth anchor stay collinear either way, and where the
     // fractions already agree this is the same number as before.
-    let (la, lb) = (total_length(a).max(1e-12), total_length(b).max(1e-12));
+    let (la, lb) = (len_a.max(1e-12), len_b.max(1e-12));
     for j in 0..a.segment_count() {
         let (ca, cb) = (a.segment(j), b.segment(j));
         let k = (j + 1) % n;
@@ -2303,10 +2303,28 @@ fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64) -> SubPath {
 /// exact scaled copy, while the Hermite has no length in the point to scale a handle by and would
 /// halve it. Otherwise the arc-length Hermite ([`lerp_hermite`]) follows the curves and keeps an
 /// arc blended to a line from curling.
-fn lerp_subpath(a: &SubPath, b: &SubPath, t: f64, linear: bool) -> SubPath {
-    let corner = (0..a.anchors.len()).any(|i| turns_at(a, i)) || (0..b.anchors.len()).any(|i| turns_at(b, i));
-    let point = point_of(a).is_some() || point_of(b).is_some();
-    if linear || corner || point || same_curve_shifted(a, b) { lerp_anchors(a, b, t) } else { lerp_hermite(a, b, t) }
+/// What one step needs to know about a prepared contour pair, cached on [`PathPair`] so it is
+/// measured once instead of for every step.
+struct StepFacts<'a> {
+    /// The alignment left the keys' own anchors alone, so the plain control-point blend pairs them.
+    linear: bool,
+    /// Either prepared subpath is a single point.
+    point: bool,
+    /// The two keys are the same curve shifted by a constant.
+    same_curve: bool,
+    /// Total length of the prepared `a` subpath.
+    len_a: f64,
+    /// Total length of the prepared `b` subpath.
+    len_b: f64,
+    /// `turns_at` for each anchor of the prepared `a` subpath.
+    turns_a: &'a [bool],
+    /// `turns_at` for each anchor of the prepared `b` subpath.
+    turns_b: &'a [bool],
+}
+
+fn lerp_subpath(a: &SubPath, b: &SubPath, t: f64, facts: &StepFacts<'_>) -> SubPath {
+    let corner = facts.turns_a.iter().any(|&x| x) || facts.turns_b.iter().any(|&x| x);
+    if facts.linear || corner || facts.point || facts.same_curve { lerp_anchors(a, b, t) } else { lerp_hermite(a, b, t, facts.len_a, facts.len_b) }
 }
 
 /// Start `sp` at anchor `i`: a closed subpath turns round to it, an open one clicked at its last
@@ -2636,7 +2654,7 @@ fn align_anchors(sp: &mut SubPath, stations: &[f64]) -> Vec<u32> {
     // takes several stations gives each one the piece between its neighbours.
     let mut cuts: Vec<(usize, usize, f64)> = Vec::with_capacity(stations.len());
     let mut out: Vec<Anchor> = Vec::with_capacity(stations.len());
-    let mut exact_indices: Vec<(usize, usize)> = Vec::new();
+    let mut exact_indices: Vec<Option<usize>> = vec![None; sp.anchors.len()];
     for &f in stations {
         let at = f.clamp(0.0, 1.0);
         let s = at * total;
@@ -2648,7 +2666,10 @@ fn align_anchors(sp: &mut SubPath, stations: &[f64]) -> Vec<u32> {
         let exact = exact.and_then(|(i, _)| sp.anchors.get(i).copied().map(|a| (i, a)));
         if let Some((i, a)) = exact {
             out.push(a);
-            exact_indices.push((i, out.len() - 1));
+            // The first station that landed on an anchor is the one `find` used.
+            if let Some(slot) = exact_indices.get_mut(i).filter(|slot| slot.is_none()) {
+                *slot = Some(out.len() - 1);
+            }
             continue;
         }
         let c = sp.segment(j);
@@ -2688,10 +2709,10 @@ fn align_anchors(sp: &mut SubPath, stations: &[f64]) -> Vec<u32> {
             continue;
         }
         let c = orig_segments[j];
-        if let Some(&(_, index)) = exact_indices.iter().find(|(i, _)| *i == j) {
+        if let Some(index) = exact_indices.get(j).copied().flatten() {
             out[index].h_out = c.subsegment(0.0..v[0]).p1;
         }
-        if let Some(&(_, index)) = exact_indices.iter().find(|(i, _)| *i == j + 1) {
+        if let Some(index) = exact_indices.get(j + 1).copied().flatten() {
             out[index].h_in = c.subsegment(v[v.len() - 1]..1.0).p2;
         }
     }
@@ -3592,6 +3613,18 @@ pub struct PathPair {
     /// Per contour, whether the alignment left the keys' own anchors alone, so the plain control
     /// point blend pairs them exactly ([`lerp_subpath`]).
     linear: Vec<bool>,
+    /// Per contour, whether either prepared subpath is a single point.
+    point: Vec<bool>,
+    /// Per contour, total length of the prepared `a` subpath.
+    len_a: Vec<f64>,
+    /// Per contour, total length of the prepared `b` subpath.
+    len_b: Vec<f64>,
+    /// Per contour, `turns_at` for each anchor of the prepared `a` subpath.
+    turns_a: Vec<Vec<bool>>,
+    /// Per contour, `turns_at` for each anchor of the prepared `b` subpath.
+    turns_b: Vec<Vec<bool>>,
+    /// Per contour, whether the prepared subpaths are the same curve shifted by a constant.
+    same_curve_shifted: Vec<bool>,
 }
 
 /// The ends of an open key's contour that runs out and back.
@@ -3859,6 +3892,12 @@ impl PathPair {
         let mut own_starts = Vec::with_capacity(n);
         let mut folds = Vec::with_capacity(n);
         let mut linears = Vec::with_capacity(n);
+        let mut point_flags = Vec::with_capacity(n);
+        let mut len_as = Vec::with_capacity(n);
+        let mut len_bs = Vec::with_capacity(n);
+        let mut turns_as = Vec::with_capacity(n);
+        let mut turns_bs = Vec::with_capacity(n);
+        let mut same_curves = Vec::with_capacity(n);
         for i in 0..n {
             let (a_contour, b_contour) = (a.subpaths.get(i), b.subpaths.get(i));
             let drawn = [a_contour, b_contour].map(|p| p.map_or(0, |p| p.anchors.len()));
@@ -4045,6 +4084,12 @@ impl PathPair {
             // The parameterisations agree only when nothing was inserted or split: then anchor `i`
             // of one key is the same local parameter of anchor `i` of the other.
             linears.push(sa.anchors.len() == drawn[0] && sb.anchors.len() == drawn[1]);
+            point_flags.push(point_of(&sa).is_some() || point_of(&sb).is_some());
+            len_as.push(total_length(&sa));
+            len_bs.push(total_length(&sb));
+            turns_as.push((0..sa.anchors.len()).map(|i| turns_at(&sa, i)).collect());
+            turns_bs.push((0..sb.anchors.len()).map(|i| turns_at(&sb, i)).collect());
+            same_curves.push(same_curve_shifted(&sa, &sb));
             va.push(sa);
             vb.push(sb);
         }
@@ -4062,6 +4107,12 @@ impl PathPair {
             dashes_kept: false,
             fold_fractions: None,
             linear: linears,
+            point: point_flags,
+            len_a: len_as,
+            len_b: len_bs,
+            turns_a: turns_as,
+            turns_b: turns_bs,
+            same_curve_shifted: same_curves,
         }
     }
 
@@ -4401,7 +4452,18 @@ impl PathPair {
             .iter()
             .zip(&self.b)
             .enumerate()
-            .map(|(i, (sa, sb))| lerp_subpath(sa, sb, t, self.linear.get(i).copied().unwrap_or(false)))
+            .map(|(i, (sa, sb))| {
+                let facts = StepFacts {
+                    linear: self.linear.get(i).copied().unwrap_or(false),
+                    point: self.point.get(i).copied().unwrap_or(false),
+                    same_curve: self.same_curve_shifted.get(i).copied().unwrap_or(false),
+                    len_a: self.len_a.get(i).copied().unwrap_or(0.0),
+                    len_b: self.len_b.get(i).copied().unwrap_or(0.0),
+                    turns_a: self.turns_a.get(i).map(|v| v.as_slice()).unwrap_or(&[]),
+                    turns_b: self.turns_b.get(i).map(|v| v.as_slice()).unwrap_or(&[]),
+                };
+                lerp_subpath(sa, sb, t, &facts)
+            })
             .collect();
         PathData::new(subs)
     }
