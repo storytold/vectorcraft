@@ -1210,12 +1210,14 @@ fn upright_envelope(s: &mut Session, d: &str) -> NodeId {
 }
 
 /// An envelope saved before top objects had corner axes looks as it did when art is placed turned to be
-/// drawn, and its contents turn with it once it is edited, whichever way it was turned before.
+/// drawn, also after a stretch, and its contents turn with it once it is turned by an edit, whichever
+/// way it was turned before.
 #[test]
 fn an_older_top_object_envelope_keeps_its_look_until_it_is_turned() {
     for d in ["M80 90 L330 120 L300 260 L90 230 Z", "M80 170 C80 60 330 60 330 170 C330 280 80 280 80 170 Z"] {
         let mut s = session();
         let e = upright_envelope(&mut s, d);
+        s.execute("object.scale", &json!({"sx": 150, "sy": 80})).unwrap();
         let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(e).unwrap();
         n.transform(Affine::rotate_about(std::f64::consts::PI, Point::new(200.0, 170.0)), false);
         let placed = node(&s, e);
