@@ -1928,7 +1928,7 @@ impl Frame {
             both.set(both.get() || prints_both(s));
             p.set_paint(&Paint::Solid { color: s.color, swatch: s.swatch.clone(), tint: s.tint });
         });
-        Some(mesh).filter(|_| !both.get())
+        if both.get() { None } else { Some(mesh) }
     }
 
     /// [`Self::mesh`], with `link` called with each point and the stop of `g` there.
