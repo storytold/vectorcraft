@@ -263,7 +263,9 @@
 //! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
 //!   result ([`paired_search`]).
 //!
-//! Four read code that ships for a wrong answer:
+//! Five read code that ships for a wrong answer:
+//! - `bent-closing-edge`: open subpaths that are closed for their fill by setting `closed`, so the handles
+//!   past their ends bend the closing edge ([`bent_closing_edge`]).
 //! - `refused-boolean`: a boolean operation that gives an empty path when it refuses its input, measured or
 //!   tested for being empty, so shapes too complex to combine count as shapes that do not overlap
 //!   ([`refused_boolean`]).
@@ -359,6 +361,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 mod bare_refusal;
+mod bent_closing_edge;
 mod cache_key;
 pub mod catalog_rows;
 mod clock_step;
@@ -576,6 +579,7 @@ pub enum Rule {
     RepeatScanInLoop,
     PairedSearch,
     RefusedBoolean,
+    BentClosingEdge,
     UncutOutline,
     UnsettledLook,
     UnsettledMembers,
@@ -678,6 +682,7 @@ impl Rule {
         Rule::RepeatScanInLoop,
         Rule::PairedSearch,
         Rule::RefusedBoolean,
+        Rule::BentClosingEdge,
         Rule::UncutOutline,
         Rule::UnsettledLook,
         Rule::UnsettledMembers,
@@ -780,6 +785,7 @@ impl Rule {
             Rule::RepeatScanInLoop => "repeat-scan-in-loop",
             Rule::PairedSearch => "paired-search",
             Rule::RefusedBoolean => "refused-boolean",
+            Rule::BentClosingEdge => "bent-closing-edge",
             Rule::UncutOutline => "uncut-outline",
             Rule::UnsettledLook => "unsettled-look",
             Rule::UnsettledMembers => "unsettled-members",
@@ -1000,6 +1006,9 @@ impl Rule {
             Rule::UnseededRandom => {
                 "take the input from a `proptest!` whose config starts from `ProptestConfig::default()` or `with_cases(…)`, or write the seed in the test (`StdRng::seed_from_u64(7)`): new input on every run can fail a change that has nothing to do with the test"
             }
+            Rule::BentClosingEdge => {
+                "close the subpath with `SubPath::closed_for_fill`, as in `*sp = sp.closed_for_fill()`: a fill closes an open subpath with a straight line, and the handles past its ends, which the subpath does not draw, bend that line when only `closed` is set. If the subpaths cannot have such handles, or the handles have to stay, say so in an allow comment"
+            }
             Rule::RefusedBoolean => {
                 "use `try_boolean` (`try_boolean_n`) and `try_area`, and decide what their error means: a command that changes art stops with it, and a check that must not lose art takes the shapes to overlap"
             }
@@ -1146,8 +1155,8 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `unsettled-look`, `unsettled-members`, `random-source`, `path-slash`, `lost-setting`,
-/// `param-in-edit`, `dropped-notes` and `english-label`, which read the code that ships too.
+/// `bent-closing-edge`, `uncut-outline`, `unsettled-look`, `unsettled-members`, `random-source`, `path-slash`,
+/// `lost-setting`, `param-in-edit`, `dropped-notes` and `english-label`, which read the code that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1156,6 +1165,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::RepeatScanInLoop
             | Rule::PairedSearch
             | Rule::RefusedBoolean
+            | Rule::BentClosingEdge
             | Rule::UncutOutline
             | Rule::UnsettledLook
             | Rule::UnsettledMembers
@@ -3892,6 +3902,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     hits.extend(repeat_scan::hits(&file, inherited_cfgs));
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
+    hits.extend(bent_closing_edge::hits(&file, inherited_cfgs));
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
     hits.extend(unsettled::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));

@@ -2852,7 +2852,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
         // Close the outline for winding tests.
         for subpath in &mut path.subpaths {
-            subpath.closed = true;
+            *subpath = subpath.closed_for_fill();
         }
         let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
         let look = Appearance { items: vec![fill], ..Appearance::default() };

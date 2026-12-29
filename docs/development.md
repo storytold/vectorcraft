@@ -764,6 +764,22 @@ None of these rules reads code that only test builds have, and none follows a se
 
 - `refused-boolean` reports the result of a `boolean` or `boolean_n` in the code that ships, directly or through one local, as an argument of `area` or `nonempty`, and before `.is_empty()`, `.subpaths.is_empty()`, `.bounds().is_some()` and `.bounds().is_none()`. Use `try_boolean` or `try_boolean_n` with `try_area`, and decide what the error means: a command that changes art stops with it and leaves the document as it was, and a check that must not lose art takes the shapes to overlap. The rule does not follow a second local, a parameter, a helper or a value that a branch gives, so check for those in review. Where the shapes cannot be refused, write `// test-lint: allow refused-boolean <reason>` on the line above.
 
+### Open subpaths that a fill closes
+
+A fill closes an open subpath with a straight line. The first anchor of an open subpath can have an incoming handle and the last one an outgoing handle, which the subpath does not draw. When code sets only `closed`, both handles bend the new edge, and the area differs from the fill.
+
+- `bent-closing-edge` reports three forms in the code that ships: `closed` set from `encloses_area`, `subpath_without_area`, `fills_nothing`,
+  `area` or `try_area`, or set to `true` in an `if` with one of them in its condition; `closed = true` for each entry of a list of `subpaths`,
+  directly in the body of a `for` loop or a `for_each` or `map` closure, or in an `if !sp.closed` in that body;
+  and `SubPath { closed: true, ..other }`, also with a measure as the value. Use `*sp = sp.closed_for_fill()`, or
+  `path.subpaths.iter().map(|sp| sp.closed_for_fill()).collect()` for a whole path. The rule does not report code that assigns both
+  `h_in` and `h_out` in the same block, code that joins ends that meet with `pop` and an assignment of `h_in`, or the subpaths of a path from
+  `PathData::from_bezpath`, which has no such handles. It also does not report `closed = true` on one subpath without a measure, as Close Path and
+  Join set it to keep the handles, so check for that in review. It does not follow a list of subpaths or a measure that a local holds, and it
+  reads the condition of the innermost block alone. It does not check which anchors get the handles, or whether an assignment puts a subpath
+  of another path into the one from `from_bezpath`. Where the handles have to stay, write
+  `// test-lint: allow bent-closing-edge <reason>` on the line above.
+
 ### Looks and members that another object takes
 
 A Transform effect with Random on takes its shares from the id of its object, and an object in an Intertwine group, a live object or a compound path has raised areas, text wrap options or a look from that container.
