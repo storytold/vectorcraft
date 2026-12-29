@@ -9,13 +9,13 @@
 //!
 //! The rule reads the code that ships. It reports `bounding_box` and `curve_bounds` of an outline that comes
 //! straight from a call of `clip_outline` or one of its variants, and of one that a closure in the same chain
-//! of calls takes from it (`clip_outline(path).map(|(outline, _)| outline.bounding_box())`). A chain with an
-//! `elements().is_empty()` before the box is not reported. The rule does not follow an outline through a `let`, a `match`
-//! arm, another function or a closure that changes it.
+//! of calls takes from it (`clip_outline(path).map(|(outline, _)| outline.bounding_box())`). A check for
+//! `elements().is_empty()` on that outline before the box exempts the chain, whatever it does with the answer. The rule does not follow an outline
+//! through a `let`, a `match` arm, another function or a closure that changes it.
 
 use super::flow::{Span, arguments, receiver, unborrowed};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, closure_params_end, contains, enclosing_open, is_ident, matching, skip_ws, words};
+use super::{File, Hit, Rule, calls_at, closure_params_end, contains, enclosing_open, is_ident, matching, skip_ws, split_args, words};
 
 /// The functions that give the outline of a clipping path.
 const OUTLINES: [&str; 6] =
@@ -65,7 +65,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
                 _ => continue,
             }
         };
-        let Some(chain) = outline_chain(m, path).filter(|chain| !asks_empty(m, (chain.0, at))) else { continue };
+        let Some(chain) = outline_chain(m, path).filter(|&chain| !asks_empty(m, chain, at)) else { continue };
         let note = format!("`{name}` gives a point at the origin for an outline that an effect empties");
         let mut hit = file.hit(at, Rule::EmptyClipBox, "", note);
         hit.gates.extend(file.lines.of(chain.0)..=file.lines.of(at));
@@ -74,11 +74,13 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     hits
 }
 
-/// Whether the code asks if a path has no elements: `outline.elements().is_empty()`.
-fn asks_empty(m: &[u8], (from, to): Span) -> bool {
-    words(m, b"is_empty", from, to).into_iter().any(|at| {
+/// Whether the chain checks the measured outline for emptiness before taking its box.
+fn asks_empty(m: &[u8], chain: Span, before: usize) -> bool {
+    words(m, b"is_empty", chain.0, before).into_iter().any(|at| {
         let (start, end) = receiver(m, at);
-        m[start..end].ends_with(b".elements()")
+        let Some(checked) = m[start..end].strip_suffix(b".elements()") else { return false };
+        // The measured outline and a check in an earlier closure both come from a prefix of the chain.
+        closure_receiver(m, checked.trim_ascii_end(), start).is_some_and(|input| input.0 == chain.0 && input.1 <= chain.1 && gives_outline(m, input))
     })
 }
 
@@ -88,7 +90,12 @@ fn outline_chain(m: &[u8], path: Span) -> Option<Span> {
     let name = m[path.0..path.1].trim_ascii();
     let plain = !name.is_empty() && name.iter().all(|&c| is_ident(c));
     let chain = if plain { closure_receiver(m, name, path.0)? } else { path };
-    OUTLINES.iter().any(|outline| words(m, outline.as_bytes(), chain.0, chain.1).into_iter().any(|at| gives(m, chain, at))).then_some(chain)
+    gives_outline(m, chain).then_some(chain)
+}
+
+/// Whether the expression gives the outline of a clipping path.
+fn gives_outline(m: &[u8], chain: Span) -> bool {
+    OUTLINES.iter().any(|outline| words(m, outline.as_bytes(), chain.0, chain.1).into_iter().any(|at| gives(m, chain, at)))
 }
 
 /// Whether `chain` gives the outline of the call at `at`, which is in the chain itself or in a closure whose
@@ -122,11 +129,7 @@ fn closure_receiver(m: &[u8], name: &[u8], at: usize) -> Option<Span> {
     let mut inner = at;
     loop {
         let open = enclosing_open(m, inner)?;
-        let first = skip_ws(m, open + 1);
-        let pipe = if m[first..].starts_with(b"move") { skip_ws(m, first + "move".len()) } else { first };
-        if m[open] == b'('
-            && m.get(pipe) == Some(&b'|')
-            && let Some(end) = closure_params_end(m, pipe, at)
+        if let Some((pipe, end)) = argument_closure_params(m, open, inner)
             && !words(m, name, pipe, end).is_empty()
         {
             // A `let` in the closure can give the name to another path.
@@ -138,6 +141,21 @@ fn closure_receiver(m: &[u8], name: &[u8], at: usize) -> Option<Span> {
         }
         inner = open;
     }
+}
+
+/// The parameter list of the closure argument containing `at`, when that argument is a closure.
+fn argument_closure_params(m: &[u8], open: usize, at: usize) -> Option<Span> {
+    if m[open] != b'(' {
+        return None;
+    }
+    let close = matching(m, open)?;
+    let (start, _) = split_args(m, open + 1, close).into_iter().find(|&(start, end)| start <= at && at < end)?;
+    let first = skip_ws(m, start);
+    let pipe = if m[first..].starts_with(b"move") { skip_ws(m, first + "move".len()) } else { first };
+    if m.get(pipe) != Some(&b'|') {
+        return None;
+    }
+    closure_params_end(m, pipe, at).map(|end| (pipe, end))
 }
 
 /// The name of the method whose arguments open at `open`, and where the name starts.
@@ -176,6 +194,15 @@ mod tests {
             "n.clipping_path().and_then(|c| effects::clip_outline(c)).map(|(outline, _)| outline.bounding_box())",
             "n.clipping_path().and_then(|c| { effects::clip_outline(c) }).map(|(outline, _)| outline.bounding_box())",
             "effects::clip_outline(path).filter(|_| !art.is_empty()).map(|(outline, _)| outline.bounding_box())",
+            "effects::clip_outline(path).filter(|_| !other.elements().is_empty()).map(|(p, _)| p.bounding_box())",
+            "effects::clip_outline(path).filter(|_| !p.elements().is_empty()).map(|(p, _)| p.bounding_box())",
+            concat!(
+                "effects::clip_outline(path).filter(|_| effects::clip_outline(other).is_some_and(|(q, _)| !q.elements().is_empty()))",
+                ".map(|(p, _)| p.bounding_box())",
+            ),
+            "effects::clip_outline(path).map_or(fallback, |(p, _)| p.bounding_box())",
+            "effects::clip_outline(path).map_or_else(|| fallback(), |(p, _)| p.bounding_box())",
+            "effects::clip_outline(path).map_or_else(|| fallback(), |(p, _)| (!other.elements().is_empty()).then(|| p.bounding_box()))",
             "effects::clip_outline(path).filter(|_| n.visible).as_ref().map(|(outline, _)| outline.bounding_box())",
             "n.clipping_path().and_then(effects::clip_outline).map(|(outline, _)| outline.bounding_box())",
             "effects::clip_outline(path).is_some_and(|(outline, _)| hides(outline.bounding_box()))",
@@ -194,7 +221,9 @@ mod tests {
             "effects::preview::clip_region_box(path)",
             "effects::clip_outline(path).and_then(|(outline, _)| craft_geom::path::drawn_curve_bounds(&outline, false))",
             "effects::clip_outline(path).filter(|(p, _)| !p.elements().is_empty()).map(|(p, _)| p.bounding_box())",
+            "effects::clip_outline(path).filter(|(q, _)| !q.elements().is_empty()).map(|(p, _)| p.bounding_box())",
             "effects::clip_outline(path).and_then(|(p, _)| (!p.elements().is_empty()).then(|| p.bounding_box()))",
+            "effects::clip_outline(path).map_or_else(|| fallback(), |(p, _)| (!p.elements().is_empty()).then(|| p.bounding_box()))",
         ] {
             assert_eq!(lines(body), [0usize; 0], "{body}");
         }
