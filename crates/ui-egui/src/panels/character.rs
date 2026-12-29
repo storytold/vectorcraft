@@ -1401,8 +1401,9 @@ pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bo
     {
         match app.session.preview(&cmd, &p) {
             Ok(v) => {
-                if let Some(warning) = v.get("warning").and_then(Value::as_str) {
-                    app.status(warning);
+                let warnings = super::primary_warnings(&v);
+                if !warnings.is_empty() {
+                    app.status_with_command_warnings(&warnings);
                 }
             }
             Err(e) => {

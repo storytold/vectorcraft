@@ -1212,7 +1212,7 @@ impl VectorcraftApp {
     }
 
     /// Show any warnings together in the status bar.
-    fn show_warnings(&mut self, warnings: &[String]) {
+    pub(crate) fn show_warnings(&mut self, warnings: &[String]) {
         if !warnings.is_empty() {
             self.status_with_command_warnings(&warnings.iter().map(String::as_str).collect::<Vec<_>>());
         }

@@ -20,7 +20,7 @@ use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextKind, TextObject};
 use vectorcraft_text::{FontDb, FontFace, FontMatch, is_format_control};
 
-use super::fonts::{font_unavailable, run_fonts, set_font_warning};
+use super::fonts::{font_unavailable, run_fonts, warn_set_fonts};
 use super::typecmd::{change_font, edit_if_nodes_changed, refresh_bounds, with_overflow};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, named_id, text_param};
 
@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keep Font",
             [],
             None,
-            "{id?: a text object (default: the one object selected), font: family (any of its names), style?} set all the text of the object, and of every frame of its thread, in one font as text.compareFonts shows it. Without style each character keeps its own style or the closest one the family has. Matching faces keep their stored names, variation axes and font version unless the family is missing or an explicit style replaces a substituted style; other runs lose their axes and version. One undo step, none when nothing changes. An error when neither the object nor any frame of its thread holds text. The other errors are the same as for text.compareFonts → {ids: [the object, or every frame of its thread], overflow?: [ids whose text no longer fits], fontChanged: bool (as text.setStyle), warning?}",
+            "{id?: a text object (default: the one object selected), font: family (any of its names), style?} set all the text of the object, and of every frame of its thread, in one font as text.compareFonts shows it. Without style each character keeps its own style or the closest one the family has. Matching faces keep their stored names, variation axes and font version unless the family is missing or an explicit style replaces a substituted style; other runs lose their axes and version. One undo step, none when nothing changes. An error when neither the object nor any frame of its thread holds text. The other errors are the same as for text.compareFonts → {ids: [the object, or every frame of its thread], overflow?: [ids whose text no longer fits], fontChanged: bool (as text.setStyle), warning?, warningDetails?: [each warning by itself]}",
             has_doc,
             keep
         ),
@@ -515,9 +515,7 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let mut out = with_overflow(s, &ids, json!({ "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() }));
     out["fontChanged"] = json!(taken.any());
-    if let Some(warning) = set_font_warning(set) {
-        out["warning"] = json!(warning);
-    }
+    warn_set_fonts(&mut out, set);
     Ok(out)
 }
 

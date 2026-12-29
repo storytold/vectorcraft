@@ -284,6 +284,14 @@ fn tell(app: &mut VectorcraftApp, message: String) {
     app.status(message);
 }
 
+/// Shows `warnings` in the status bar and announces them, each translated by itself.
+fn tell_warnings(app: &mut VectorcraftApp, warnings: &[String]) {
+    if let Some(ctx) = &app.ui_ctx {
+        announce(ctx, crate::i18n::msg_list(warnings), Politeness::Polite);
+    }
+    app.show_warnings(warnings);
+}
+
 /// Ends a comparison when its canvas is covered or its inputs change.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(comparison) = &app.canvas.font_comparison else { return };
@@ -695,8 +703,9 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     end(app);
     match app.run("text.keepFont", font.keep_params(id)) {
         Ok(kept) => {
-            if let Some(warning) = kept["warning"].as_str() {
-                tell(app, warning.to_owned());
+            let warnings: Vec<String> = crate::panels::primary_warnings(&kept).into_iter().map(str::to_owned).collect();
+            if !warnings.is_empty() {
+                tell_warnings(app, &warnings);
             }
         }
         Err(e) => tell(app, e),

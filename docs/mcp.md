@@ -21448,7 +21448,7 @@ where its queued box would be, with pages left out from the first that would pas
 a drag places at the dragged size) and
 `press_key` (Left/Right/Up/Down cycle, Escape discards the current file). Headless, a click's placement notes
 (`warnings` from `file.place`), if any, appear as one `{"status": "message"}` entry in the `pointer_gesture`
-reply's `requests`. The place tool's state includes a
+reply's `requests`; with two or more, its `warningDetails` lists each one. The place tool's state includes a
 read-only `sourceIndex`: the current file's zero-based position in the original load, or null when empty, and a
 read-only `total`: how many files the load held (0 when empty), which the app's cursor shows as `count/total`.
 It stays with that file when other files are placed or discarded; `current` indexes the remaining files.
@@ -27997,9 +27997,13 @@ installed font of that name is available again once the document's composite fon
 SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the document was read without an open app.
 `type.compositeFonts.list` returns the document's composite fonts.
 
-`text.replaceFont` and the commands that add from a library, such as `library.use`, join their warnings with `; ` in
-`warning`, and `warningDetails` lists them as separate strings. The `warnings` field of `library.use` is a separate
-list of warnings from placing a graphic or text.
+The commands that set type in a font (`text.create`, `text.createInPath`, `text.setStyle`, `text.setRangeStyle`,
+`text.newTypeStyle`, `text.keepFont`, `text.replaceFont` and `type.insert`) and the commands that add from a library,
+such as `library.use`, join their warnings with `; ` in `warning`, and `warningDetails` lists them as separate strings.
+`type.insert` checks fonts only when `font` or `style` is given. Fonts that aren't available and font styles that aren't
+available are separate warnings. The `warnings` of Print and of the exports that check fonts (SVG does with
+`outlineText` or `embedFonts`) also list them separately. The `warnings` field of `library.use` is a separate list
+of warnings from placing a graphic or text.
 
 `text.replaceFont` and `addon.cleanup.replaceFonts` with a composite font as the new font set the type in it by its own
 name, and the type keeps its style. `text.fonts` lists a composite font by its name; its `status` is the worst among the
