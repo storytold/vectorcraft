@@ -741,10 +741,12 @@ pub struct Playing {
 }
 
 /// Runs steps of a playback with the file access and as the automation, or the person, that it was `asked` with,
-/// narrowed to what the caller may reach as well.
+/// narrowed to what the caller may reach as well. A step writes the paths recorded in it, and a name that an open dialog
+/// holds stays noted as free.
 fn as_asked<T>(app: &mut VectorcraftApp, asked: &(ScopeHandle, bool), run: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
     let (scope, automated) = asked.clone();
     let automated = automated || app.file_asks.automated();
+    let run = |app: &mut VectorcraftApp| vectorcraft_engine::cmd::fileio::NewNames::apart(|| run(app));
     scope.within_current().run(|| crate::file_asks::as_automated(app, automated, run))
 }
 

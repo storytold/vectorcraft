@@ -112,6 +112,9 @@ fn the_symbols_panel_edits_a_symbol_at_the_center_of_the_active_artboard_or_the_
     let art = layer_art(&s);
     assert!(close(bounds(&s, art[0]), Rect::new(160.0, 130.0, 240.0, 170.0)), "{:?}", bounds(&s, art[0]));
     run(&mut s, "symbol.exitEditing", json!({}));
+    // A bad view center is refused also when an artboard gives the place.
+    let refused = s.execute("symbol.edit", &json!({"name": "Box", "viewCenter": [1000]}));
+    assert!(refused.unwrap_err().to_string().contains("`viewCenter` must be [x, y]"));
     // Without artboards, the view's center.
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards.clear();
     run(&mut s, "symbol.edit", json!({"name": "Box", "viewCenter": [1000, 1000]}));
