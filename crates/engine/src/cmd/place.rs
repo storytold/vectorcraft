@@ -1222,9 +1222,15 @@ pub(crate) struct DocumentGroup {
 
 /// Add `group` to the active document at the top of the layer new art goes to, centered on the first
 /// artboard as File › Place centers art without `at`, as an undo step named `label`. The group and
-/// the objects `placed_before` are selected.
+/// the objects `placed_before` are selected. Returns the group id and any cross-layer wrap warning.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, placed_before: &[NodeId], cmd: &str) -> Result<NodeId> {
+pub(crate) fn add_group(
+    s: &mut Session,
+    label: &str,
+    group: DocumentGroup,
+    placed_before: &[NodeId],
+    cmd: &str,
+) -> Result<(NodeId, Option<&'static str>)> {
     let DocumentGroup { name, mut src, mut nodes, natural, flows_between_layers } = group;
     let st = s.doc()?;
     let parent = st.target_parent()?;
@@ -1241,10 +1247,7 @@ pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, plac
         sel.set(placed_before.iter().copied().filter(|id| d.node(*id).is_some()).chain([id]));
         Ok(id)
     })?;
-    if flows_between_layers {
-        s.note_settled_warning(FLOWS_BETWEEN_LAYERS);
-    }
-    Ok(id)
+    Ok((id, flows_between_layers.then_some(FLOWS_BETWEEN_LAYERS)))
 }
 
 /// `natural` grown to the geometric bounds of every object in `nodes`, art of `src`, and in their

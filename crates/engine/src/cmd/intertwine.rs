@@ -601,7 +601,8 @@ fn fit_plain_wraps(before: &Document, d: &mut Document, mut roots: Vec<(NodeId, 
         if ranked.is_empty() {
             return Ok(());
         }
-        // A longer prefix can expose wraps that a shorter prefix leaves covered.
+        // A longer prefix can expose costlier wraps. Each round tries up to 32 prefixes in
+        // order, then uses logarithmically many trials by doubling and narrowing the interval.
         let (mut low, mut high) = (1usize, 1usize);
         let (mut trial, fits) = loop {
             let mut prefix = staged.clone();
@@ -611,7 +612,7 @@ fn fit_plain_wraps(before: &Document, d: &mut Document, mut roots: Vec<(NodeId, 
                 break (prefix, fits);
             }
             low = high + 1;
-            high = high.saturating_mul(2).min(ranked.len());
+            high = if high < 32 { low } else { high.saturating_mul(2).min(ranked.len()) };
         };
         if fits {
             while low < high {

@@ -1247,7 +1247,9 @@ fn layers_past_the_wrap_limit_warn_when_the_fonts_change() {
             d.type_measured.set(0);
             let mut given = || {
                 if by_command {
-                    run(&mut s, "text.rescanFonts", json!({}))["warning"].as_str().map(String::from)
+                    let reply = run(&mut s, "text.rescanFonts", json!({}));
+                    assert!(reply.get("warningDetails").is_none(), "{reply}");
+                    reply["warning"].as_str().map(String::from)
                 } else {
                     assert_eq!(s.poll_fonts_with_warning().1, None, "no selection was lost");
                     s.take_type_wrap_warning().map(String::from)

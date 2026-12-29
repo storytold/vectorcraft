@@ -918,8 +918,8 @@ impl SameDocument {
     /// When the steps played on the document opened for the source file at `path` (`played`: the
     /// file's row), adds its art to the document as a group named after the file. The row then gives
     /// the group's id as `placed`. The file's document is closed without saving it either way.
-    /// `warnings` are those of opening the file.
-    fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &[String], played: Result<Value>) -> Result<Value> {
+    /// `warnings` holds the file's open warnings and collects any placement warning.
+    fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &mut Vec<String>, played: Result<Value>) -> Result<Value> {
         const C: &str = "action.batch";
         let art = played.and_then(|row| {
             let file = s.documents().iter().find(|d| Some(d.uid) == self.source.get());
@@ -935,7 +935,8 @@ impl SameDocument {
         let placed = art.and_then(|(mut row, group)| {
             active?;
             let before = self.still_placed(s.doc()?);
-            let id = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            let (id, warning) = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            warnings.extend(warning.map(str::to_owned));
             self.placed.borrow_mut().push((id, super::file_name(path)));
             row["placed"] = json!(id.0);
             Ok(row)
@@ -1067,9 +1068,9 @@ fn play_folder(
         let (open, result) = process_one_file(s, &run, &places, path, (&mut picker, pick), guard, &mut written);
         picker.written.extend(written.iter().cloned());
         // A file that stays open shows its own missing links; a placed one is closed, failed or not.
-        let warnings = same.map(|_| open_warnings(&open)).unwrap_or_default();
+        let mut warnings = same.map(|_| open_warnings(&open)).unwrap_or_default();
         let result = match same {
-            Some(same) => same.place(s, run.label, path, &warnings, result),
+            Some(same) => same.place(s, run.label, path, &mut warnings, result),
             None => result,
         };
         let with_warnings = |mut row: Value| {
@@ -3107,8 +3108,33 @@ mod tests {
         let path = path.to_string_lossy();
         s.execute("document.open", &json!({"path": path})).unwrap();
         same.source.set(Some(s.active().unwrap().uid));
-        let row = same.place(s, "Icons", &path, &[], Ok(json!({}))).unwrap();
+        let row = same.place(s, "Icons", &path, &mut Vec::new(), Ok(json!({}))).unwrap();
         vectorcraft_doc::NodeId(row["placed"].as_u64().unwrap())
+    }
+
+    #[test]
+    fn batch_placing_reports_cross_layer_text_wrap_in_the_file_row() {
+        use crate::cmd::library::layers::FLOWS_BETWEEN_LAYERS;
+
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-wrap");
+        let mut source = target();
+        let area = json!({"x": 0, "y": 0, "text": "word ".repeat(100), "size": 12, "area": {"width": 200, "height": 200}});
+        source.execute("text.create", &area).unwrap();
+        source.execute("layer.new", &json!({"name": "Art"})).unwrap();
+        // The wrap changes the lines of its own layer's type, so it stays when the layers join.
+        source.execute("text.create", &area).unwrap();
+        let art = source.execute("shape.rectangle", &json!({"x": 50, "y": 60, "width": 60, "height": 60})).unwrap();
+        source.execute("object.textWrap.make", &json!({"ids": [art["id"]]})).unwrap();
+        let path = dir.join("wrap.vectorcraft");
+        source.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+
+        let reply = place_batch(&mut target(), &dir, json!({})).unwrap();
+        let row = &reply["processed"][0];
+        assert!(row["placed"].is_u64(), "{reply}");
+        assert!(row["warnings"].as_array().is_some_and(|warnings| warnings.contains(&json!(FLOWS_BETWEEN_LAYERS))), "{reply}");
+        for field in ["warning", "previewWarning"] {
+            assert!(!reply[field].as_str().is_some_and(|w| w.contains(FLOWS_BETWEEN_LAYERS)), "{reply}");
+        }
     }
 
     /// An object that took the id of a group that Undo removed is not selected with the groups

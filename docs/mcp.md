@@ -19048,7 +19048,8 @@ VectorCraft's own:
   that was not found. The files placed before it stay, unless a step closed or reverted the document. When the whole
   batch ends in an error, such as the replay memory limit, the placed groups are taken back.
 - The file is closed after it is placed or fails, so its row keeps what `document.open` warned of as `warnings`, with a
-  line for each linked file that was not found. After a batch from the dialog, a message lists the first 10 warnings
+  line for each linked file that was not found. The row also warns when area type can flow around a wrap object
+  that was on another layer before placement. After a batch from the dialog, a message lists the first 10 warnings
   and counts the rest. It leaves out a warning that a listed error already gives.
 
 The row of each placed file gives the group's id as `placed`. A step for a later file that edits the document, such as
@@ -29839,16 +29840,18 @@ and does so by itself when one changed. During ordinary font polling and font re
 previews, the Type tool's caret and selected characters follow their position in a threaded story when it reflows.
 Select All keeps the whole story selected. At a shared frame boundary, the caret can follow an editable neighboring
 frame. Undo and Redo place the caret within the text of the restored frame when editing continues. If a caret or partial
-range can no longer be edited in one frame, the selection ends and `text.rescanFonts` and `text.addFontFiles` return a `warning` asking the user
-to select the text again.
+range can no longer be edited in one frame during a font refresh, the selection ends and the reply's `warning`
+asks the user to select the text again.
 When another command first notices the change, the warning is logged. A drawing edit's object reply can include the
 pending warning; queries and other reply shapes keep their schemas. The warning remains available for the next
 compatible reply or the desktop status bar. A successful batch also shows a font refresh's request to select the text
 again alongside any earlier command warning.
 When area type of the active document keeps the shapes it wraps around, because wrapping it again in the changed fonts
-takes too much work, `text.rescanFonts`, `text.addFontFiles`, `proof.installPack` and `proof.removePack` return a
-`warning` about it. When another command first notices the change, the next compatible reply or the desktop status bar
-has it, as for the text selection.
+takes too much work, the reply also warns about the retained wraps. These warnings apply to `text.rescanFonts`,
+`text.addFontFiles`, `text.useDocumentFonts`, `document.installFont` and `document.removeInstalledFont` when they
+refresh the fonts, and to `proof.installPack` and `proof.removePack` when they lay out type before returning.
+When both warnings apply, `warning` joins the reflow messages with `; ` and `warningDetails` lists each separately.
+When another command first notices the change, the next compatible reply or the desktop status bar shows the warning.
 
 `text.similarFonts {family, limit?}` gives the families `text.fontList` lists in the order a font menu's Show Similar
 Fonts lists them (the ≈ button on a family's row; the ≈ chip under the filters clears it): `{family, families}`, with
@@ -29943,7 +29946,7 @@ they are, in VectorCraft only, while a document that needs them is open. It take
 active document uses that aren't installed, copies and installs nothing, adds no undo step and doesn't mark the document
 as modified.
 
-- `text.useDocumentFonts {}` returns `{fonts: [{family, style, file, drawnFrom?}], notes, warning?}`.
+- `text.useDocumentFonts {}` returns `{fonts: [{family, style, file, drawnFrom?}], notes, warning?, warningDetails?}`.
 - `document.open {path, loadDocumentFonts: true}` loads the fonts as the document opens. It adds `documentFonts` to
   the reply only when it loaded fonts and includes search notes in `warnings`. The `loadDocumentFonts` preference
   supplies the option when it is omitted. The command skips a missing folder or one outside the automation read roots.

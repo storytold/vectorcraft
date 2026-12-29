@@ -81,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Refresh Font List",
             [],
             None,
-            "{} scan the system font folders again, for fonts installed, removed or saved again under the same file name since the app started; text in a font that became available redraws in it, text in a font whose file was saved again (another size or modification time) redraws in its new version unless the text names no version and an unchanged loaded file holds another version of the same family and style, and text in a family that was removed redraws in the fallback font (no fonts are installed on the web). The Type tool's caret or selected range follows the same characters in a threaded story. A partial range that can no longer be edited within one frame ends the selection, with a warning asking for a new selection. Another warning says when area type kept the shapes it wraps around because wrapping it again takes too much work → {families, faces, warning?} (families listed, installed faces found)",
+            "{} scan the system font folders again, for fonts installed, removed or saved again under the same file name since the app started; text in a font that became available redraws in it, text in a font whose file was saved again (another size or modification time) redraws in its new version unless the text names no version and an unchanged loaded file holds another version of the same family and style, and text in a family that was removed redraws in the fallback font (no fonts are installed on the web). The Type tool's caret or selected range follows the same characters in a threaded story. A partial range that can no longer be edited within one frame ends the selection, with a warning asking for a new selection. Another warning says when area type kept the shapes it wraps around because wrapping it again takes too much work → {families, faces, warning?, warningDetails?} (families listed, installed faces found; when both warnings apply, warning joins them and warningDetails lists each separately)",
             always,
             rescan
         ),
@@ -3223,7 +3223,7 @@ fn count_packs_change(
 /// packs, keeping the selected text `before` ([`super::font_reflow_selection`], read before the
 /// change) → the warnings for the command's reply: that the selection was lost, and that area type of the
 /// active document keeps its wrap shapes ([`Session::take_type_wrap_warning`]).
-pub(crate) fn measure_again(s: &mut Session, before: Option<(NodeId, usize, usize)>) -> Option<String> {
+pub(crate) fn measure_again(s: &mut Session, before: Option<(NodeId, usize, usize)>) -> Vec<&'static str> {
     let mut selection_lost = false;
     // The Type tool takes the text that flowed as it is now, as no edit of its own or a command's.
     if s.measure_type_in_fonts_now(false).0 {
@@ -3231,8 +3231,17 @@ pub(crate) fn measure_again(s: &mut Session, before: Option<(NodeId, usize, usiz
         selection_lost = super::restore_font_reflow_selection(s, before);
     }
     let selection = selection_lost.then_some(super::FONT_REFLOW_SELECTION_WARNING);
-    let warnings: Vec<&str> = selection.into_iter().chain(s.take_type_wrap_warning()).collect();
-    (!warnings.is_empty()).then(|| warnings.join("; "))
+    selection.into_iter().chain(s.take_type_wrap_warning()).collect()
+}
+
+/// Add the font reflow warnings to a command reply.
+pub(crate) fn include_reflow_warnings(reply: &mut Value, warnings: &[&str]) {
+    if !warnings.is_empty() {
+        reply["warning"] = json!(warnings.join("; "));
+    }
+    if warnings.len() > 1 {
+        reply["warningDetails"] = json!(warnings);
+    }
 }
 
 pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
@@ -3247,14 +3256,12 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     // a step of `command.batch` after this one reading it so, and that of every state that comes
     // back later (Undo, Redo, a canceled preview) once it is current.
     fonts_changed();
-    let warning = measure_again(s, before);
+    let warnings = measure_again(s, before);
     // Lent once the type is measured: each document is measured in its own composite fonts, whose
     // parts can be fonts next to the document, and the families counted are the active document's.
     let _fonts = super::compositefonts::lend_active(s, db);
     let mut report = json!({ "families": db.menu_family_list().len(), "faces": faces });
-    if let Some(warning) = warning {
-        report["warning"] = json!(warning);
-    }
+    include_reflow_warnings(&mut report, &warnings);
     Ok(report)
 }
 
