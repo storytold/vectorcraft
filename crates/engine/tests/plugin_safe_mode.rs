@@ -642,18 +642,22 @@ fn expand_appearance_in_safe_mode_skips_symbol_art_of_a_hidden_instance_a_group_
         expand(&mut s, group).unwrap();
     }
     // Expansion still makes the image of a hidden blurred group, or of one in a hidden group, so
-    // a shown instance in it still stops it.
+    // a shown instance in it still stops it. The selection holds the groups, because a hidden group
+    // named by id is refused.
     let plain = s.execute("symbol.place", &json!({"name": "fx", "x": 150, "y": 20})).unwrap()["id"].clone();
     let blurred = s.execute("object.group", &json!({"ids": [plain]})).unwrap()["id"].clone();
     s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [blurred], "params": {"radius": 2}})).unwrap();
-    let parent = s.execute("object.group", &json!({"ids": [blurred]})).unwrap()["id"].as_u64().unwrap();
-    hide(&mut s, parent);
-    let err = expand(&mut s, parent).unwrap_err().to_string();
-    assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
-    let blurred = blurred.as_u64().unwrap();
-    hide(&mut s, blurred);
-    let err = expand(&mut s, blurred).unwrap_err().to_string();
-    assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
+    let parent = s.execute("object.group", &json!({"ids": [blurred]})).unwrap()["id"].clone();
+    for selected in [parent, blurred] {
+        s.execute("select.set", &json!({"ids": [selected]})).unwrap();
+        let id = vectorcraft_engine::doc::NodeId(selected.as_u64().unwrap());
+        hide(&mut s, id.0);
+        safe_mode::set_active(Some(safe_mode::Source::Flag));
+        let err = s.execute("effect.expandAppearance", &json!({})).unwrap_err().to_string();
+        safe_mode::set_active(None);
+        assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().visible = true;
+    }
 }
 
 /// In Safe Mode, the image a layer's raster effect makes leaves out a template sublayer, so the symbol
