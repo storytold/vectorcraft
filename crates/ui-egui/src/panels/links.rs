@@ -532,6 +532,10 @@ fn missing_links(app: &mut VectorcraftApp) -> Vec<u64> {
 fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
     // An image selected on the canvas can have no row here, and the command without ids takes that one.
     let ids = if ids.is_empty() { missing_links(app) } else { ids };
+    if ids.is_empty() {
+        app.status("No linked file is missing");
+        return;
+    }
     let asked = ask(app, PickRequest::folder("links"), move |app, folder| {
         let r = app.run("links.relink", json!({ "ids": ids, "folder": folder }));
         report(app, r, |v| {

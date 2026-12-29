@@ -740,6 +740,10 @@ fn relink_to_folder_leaves_a_selected_image_that_the_panel_hides() {
     let found = app.run("links.info", json!({"id": other})).unwrap();
     assert!(std::path::Path::new(found["path"].as_str().unwrap()).ends_with("moved/other.png"), "{}: {found}", app.ui.status);
     assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["path"], kept);
+
+    // Nothing is missing now, so no folder is asked for, with that image still selected.
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+    assert_eq!((picker.requests().len(), app.ui.status.as_str()), (1, "No linked file is missing"));
 }
 
 #[test]
