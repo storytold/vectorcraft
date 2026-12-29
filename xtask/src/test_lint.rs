@@ -275,9 +275,11 @@
 //! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
 //! so the command does something other than it was asked and gives no error ([`clamped_param`]).
 //!
-//! One more rule reads code that ships, for memory:
+//! Two more rules read code that ships, for memory:
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
 //!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
+//! - `kept-renderer`: a renderer in a `static` that is no `KeptRenderer`, so it keeps the objects of
+//!   documents that are closed ([`kept_renderer`]).
 //!
 //! One rule reads code that ships, for a panic that only a busy system shows:
 //! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
@@ -410,6 +412,7 @@ pub mod icons;
 mod idle_frame;
 mod ignored_type;
 mod inexact_turn;
+mod kept_renderer;
 mod last_by_name;
 mod link_time;
 mod loaded;
@@ -593,6 +596,7 @@ pub enum Rule {
     UncutOutline,
     UnseededRandom,
     CopiedFile,
+    KeptRenderer,
     ThreadSpawn,
     DroppedRefusal,
     IgnoredType,
@@ -698,6 +702,7 @@ impl Rule {
         Rule::UncutOutline,
         Rule::UnseededRandom,
         Rule::CopiedFile,
+        Rule::KeptRenderer,
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
         Rule::IgnoredType,
@@ -803,6 +808,7 @@ impl Rule {
             Rule::UncutOutline => "uncut-outline",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
+            Rule::KeptRenderer => "kept-renderer",
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
             Rule::IgnoredType => "ignored-type",
@@ -1027,6 +1033,11 @@ impl Rule {
             Rule::CopiedFile => {
                 "take the file as an `&Arc<Vec<u8>>`, share it with `Arc::clone`, and let the callers pass the `Arc` they hold: a copy keeps a large file in memory twice. Store an `Arc<Vec<u8>>` in types that hold the bytes. If the bytes are few, or no caller holds an `Arc`, say so in an allow comment"
             }
+            Rule::KeptRenderer => {
+                "keep it as a `vectorcraft_render::KeptRenderer` in a `thread_local!`: `release_kept_renderers` empties the ones on the interface's \
+                 thread when a document closes, and another thread has to release its own. If it never draws a part of a document, say so in an \
+                 allow comment"
+            }
             Rule::ThreadSpawn => {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
             }
@@ -1178,9 +1189,10 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes`,
-/// `foreign-href` and `english-label`, which read the code that ships too, and of `unchecked-row` and
-/// `dropped-range`, whose hit is on the row or the field while a later call or statement can lead to it.
+/// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`,
+/// `dropped-notes`, `foreign-href` and `english-label`, which read the code that ships too, and of
+/// `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a later call or
+/// statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1191,6 +1203,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::RefusedBoolean
             | Rule::UncutOutline
             | Rule::CopiedFile
+            | Rule::KeptRenderer
             | Rule::ThreadSpawn
             | Rule::RandomSource
             | Rule::UncheckedRow
@@ -3945,6 +3958,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
+    hits.extend(kept_renderer::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.extend(ignored_type::hits(&file, inherited_cfgs));
@@ -22908,6 +22922,25 @@ mod tests {
         let gates = module_gates(&["crates/x/src/platform/child.rs".to_owned()], &read, &Overrides::new());
         assert!(gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[3])), "a line inside the inline module's predicate");
         assert!(!gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[8])), "a declaration outside the inline module");
+    }
+
+    #[test]
+    fn a_kept_renderer_counts_when_its_import_changes() {
+        let path = "crates/x/src/load.rs";
+        let repo = TempRepo::new("kept-renderer");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let src = "use vectorcraft_render::Renderer as Cache;\nthread_local! {\n    static R: RefCell<Cache> = make();\n}\n";
+        let hits = lint_file(path, src, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.line, h.rule)).collect::<Vec<_>>(), [(3, Rule::KeptRenderer)]);
+        for (base, lines) in [(src.replace("::Renderer", "::KeptRenderer"), vec![3]), (src.replace("use ", "pub use "), vec![])] {
+            std::fs::write(repo.join(path), &base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(shipped.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+        }
     }
 
     #[test]

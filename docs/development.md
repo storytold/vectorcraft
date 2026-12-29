@@ -782,6 +782,12 @@ The rule also reports a copy that `.into()` turns into a type that shares its by
 
 The rule does not report a copy of part of the bytes. It does not find a copy named by a `let` before it goes into the `Arc`. It also does not find `Arc::from(bytes)`. It does not check the type that `.into()` makes, or the type of a `bytes` field. When the bytes are few, no caller holds an `Arc`, or the copy is a buffer that the function changes, write `// test-lint: allow copied-file <reason>` on the line above the copy.
 
+### Renderers that keep closed documents
+
+`kept-renderer` also reads the code that ships. It reports a `static`, also in a `thread_local!`, whose type holds a `vectorcraft_render::Renderer`, such as `RefCell<Renderer>`. A renderer keeps the objects it drew for its next frames, so one in a `static` keeps the objects of a closed document. Write `thread_local! { static RENDERER: KeptRenderer = KeptRenderer::new(); }` with the `KeptRenderer` of `vectorcraft_render`, and draw with its `borrow_mut()`. When a document closes, the interface calls `release_kept_renderers`, which empties only the `KeptRenderer`s on the calling thread. A worker thread must release its own renderers.
+
+The rule follows the imports of the file, and the type aliases, structs and enums that the file declares. It does not follow a type that another file declares or that a path names through an inline module (`preview::Cache`), and it does not read `crates/render`. It takes the arguments of a type of the file as held, so it also reports `WeakHandle<Renderer>` after `type WeakHandle<T> = Weak<T>;`. It does not find a renderer that is held in another way, such as the ones of the canvas and the render workers: the code that runs when a document closes (`crates/ui-egui/src/closed_memory.rs`) has to empty each of those by itself. When a renderer draws no part of a document, write `// test-lint: allow kept-renderer <reason>` on the line above the `static`.
+
 ### Threads that cannot start
 
 `thread-spawn` also reads the code that ships. It reports `std::thread::spawn` and the `spawn` of a `std::thread::scope`, called or passed on as a value (`jobs.map(thread::spawn)`). Both panic when the system can start no more threads. Start the thread with `std::thread::Builder::new().spawn(…)`, or with `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on the current thread, or report that it cannot be done.

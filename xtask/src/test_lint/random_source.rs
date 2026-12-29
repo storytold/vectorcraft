@@ -520,13 +520,19 @@ fn call_owner<'a>(m: &'a [u8], imports: &'a [Import], at: usize) -> Option<&'a s
 }
 
 /// Finds the nearest import of a name without crossing a module boundary.
-fn visible_import<'a>(m: &[u8], imports: &'a [Import], at: usize, name: &str) -> Option<&'a Import> {
+pub(super) fn visible_import<'a>(m: &[u8], imports: &'a [Import], at: usize, name: &str) -> Option<&'a Import> {
     let mut named = imports.iter().filter(|import| import.name == name).peekable();
     named.peek()?;
+    in_scope(m, at, |block| named.clone().find(|import| import.block == block))
+}
+
+/// What `find` gives for the innermost block around `at` that it has something for, without crossing a module
+/// boundary. A block is its brace, and `None` is the top of the file.
+pub(super) fn in_scope<T>(m: &[u8], at: usize, find: impl Fn(Option<usize>) -> Option<T>) -> Option<T> {
     let mut block = enclosing_block(m, at).map(|(open, _)| open);
     loop {
-        if let Some(import) = named.clone().find(|import| import.block == block) {
-            return Some(import);
+        if let Some(found) = find(block) {
+            return Some(found);
         }
         let open = block?;
         if inline_module_name(&m[..open]).is_some() {
