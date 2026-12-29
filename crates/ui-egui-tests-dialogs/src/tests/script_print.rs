@@ -40,7 +40,7 @@ fn a_command_chord_with_alt_runs_in_the_frame_of_the_first_typed_text() {
         cases.push(([tap(Key::Y, cmd_alt, Some("\u{fd}")), tap(Key::A, none, Some("a"))].concat(), "a two", true));
     }
     for (events, text, runs) in cases {
-        let (mut app, id) = frame_of_first_text(events.clone(), |_, _| {});
+        let (mut app, id) = frame_of_first_text(|_| {}, events.clone(), |_, _| {});
         assert_eq!(app.ui.view.pixel_preview, runs, "{events:?}");
         assert_eq!(app.session.tool_id(), "type", "{events:?}");
         app.session.keep_typing().unwrap();

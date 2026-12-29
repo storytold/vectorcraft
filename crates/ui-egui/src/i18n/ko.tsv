@@ -9653,7 +9653,7 @@ breakText	Glyphs	글리프
 @msg	give a pattern name or select an object painted with a pattern	패턴 이름을 지정하거나 패턴으로 칠한 개체를 선택하세요
 @msg	give at least one of clip, invert, disabled, linked	clip, invert, disabled, linked 중 하나 이상을 지정하세요
 @msg	give color, none, swatch or gradient	color, none, swatch 또는 gradient를 지정하세요
-@msg	give color, none, swatch, gradient or opacity	color, none, swatch, gradient 또는 opacity를 지정하세요
+@msg	give color, none, swatch, gradient, pattern or opacity	color, none, swatch, gradient, pattern 또는 opacity를 지정하세요
 @msg	give dataBase64	dataBase64를 지정하세요
 @msg	give either at (a click) or area (a path drawn around the overlaps)	at(클릭) 또는 area(겹친 부분 둘레에 그린 패스) 중 하나를 지정하세요
 @msg	give exactly one of `at`, `rect` and `points`	`at`, `rect`, `points` 중 정확히 하나를 지정하세요

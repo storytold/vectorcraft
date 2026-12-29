@@ -1340,7 +1340,7 @@ fn set_paint(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     let opacity = opacity_param(p, cmd)?;
     let paint = paint_from(s, p)?;
     if paint.is_none() && opacity.is_none() {
-        return Err(bad(cmd, "give color, none, swatch, gradient or opacity"));
+        return Err(bad(cmd, "give color, none, swatch, gradient, pattern or opacity"));
     }
     if !fill && gives_dither(paint.as_ref(), p) {
         return Err(bad(cmd, "`dither` applies to gradient fills (paint.setFill)"));
