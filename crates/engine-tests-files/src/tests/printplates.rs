@@ -328,6 +328,69 @@ fn skip_blank_leaves_out_an_artboard_of_fully_transparent_art() {
     assert!(limited["dataBase64"].is_string(), "{limited}");
 }
 
+/// An artboard where only Crop Marks around unpainted art draw prints with Skip Blank Artboards:
+/// around a path, around a group of one, and around the frame of empty area type. With hidden Crop
+/// Marks the artboard is blank. It is also blank where the marks fall outside the artboard, or where
+/// an opacity mask or clipping path hides them.
+#[test]
+fn skip_blank_keeps_an_artboard_with_crop_marks_around_unpainted_art() {
+    let (within, beyond) = (Rect::new(350.0, 50.0, 450.0, 150.0), Rect::new(250.0, -50.0, 550.0, 250.0));
+    for (holder, area, visible, pages) in [
+        ("path", within, true, 2),
+        ("group", within, true, 2),
+        ("type frame", within, true, 2),
+        ("path", within, false, 1),
+        ("path", beyond, true, 1),
+        ("group", beyond, true, 1),
+        ("type frame", beyond, true, 1),
+        ("masked path", within, true, 1),
+        ("masked group", within, true, 1),
+        ("clipped path", within, true, 1),
+    ] {
+        let mut s = session();
+        run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+        square(&mut s, 20.0, 100.0, black());
+        s.edit("Add unpainted art", |d, _| {
+            let shape = craft_geom::shapes::rectangle(area);
+            let marks = vec![vectorcraft_doc::Effect { id: "cropMarks".into(), params: json!({}), visible }];
+            let look = vectorcraft_doc::Appearance { items: vec![], effects: marks, ..Default::default() };
+            let bare = Node::path(d.alloc_id(), shape.clone(), vectorcraft_doc::Appearance { items: vec![], ..Default::default() });
+            // The mask shows the area without the marks around it.
+            let shows = vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::WHITE), Paint::None, 0.0);
+            let mask = Node::path(d.alloc_id(), shape.clone(), shows);
+            let mask = holder.starts_with("masked").then(|| Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            let n = match holder {
+                "path" | "masked path" => Node::path(bare.id, shape, look),
+                "clipped path" => {
+                    let clip = craft_geom::shapes::rectangle(Rect::new(360.0, 60.0, 440.0, 140.0));
+                    let mut clip = Node::path(d.alloc_id(), clip, vectorcraft_doc::Appearance { items: vec![], ..Default::default() });
+                    clip.set_clipping_path(true);
+                    let marked = Node::path(bare.id, shape, look);
+                    let children = vec![std::sync::Arc::new(clip), std::sync::Arc::new(marked)];
+                    Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+                }
+                "group" | "masked group" => {
+                    let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(bare)]);
+                    group.appearance = look.into();
+                    group
+                }
+                _ => {
+                    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+                    t.kind = vectorcraft_doc::text::TextKind::Area { frame: shape };
+                    t.type_path_paint = Some(Box::new(look));
+                    Node::new(bare.id, NodeKind::Text(Box::new(t)))
+                }
+            };
+            let layer = std::sync::Arc::make_mut(&mut d.layers[0]);
+            layer.children_mut().unwrap().push(std::sync::Arc::new(n.with_mask(mask)));
+            Ok(())
+        })
+        .unwrap();
+        let v = run(&mut s, "print.preview", json!({"format": "pdf", "settings": {"skipBlank": true}}));
+        assert_eq!(v["pages"].as_u64(), Some(pages), "{holder} at {area:?}, visible: {visible}");
+    }
+}
+
 /// The art of a placed document takes each plate's ink where it is flattened, and loses its
 /// overprints with a preset that doesn't preserve them.
 #[test]
