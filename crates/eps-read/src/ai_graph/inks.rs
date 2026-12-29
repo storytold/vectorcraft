@@ -38,6 +38,10 @@ const MIN_ELLIPSE_MAJOR_RADIUS: f64 = 2.0 * PRINTED_STEP / SAME_ASPECT;
 /// contribute up to a half step per coordinate, and the length adds a half step along the ramp.
 const MIN_SAME_PLACE: f64 = 5.0 * PRINTED_STEP;
 
+/// How far, in file units, rounding a file's numbers can move a focal point across the edge of its ellipse: the numbers of
+/// the point and of the ellipse's matrix are each off by up to a half step.
+const FOCAL_ROUNDING: f64 = 2.0 * PRINTED_STEP;
+
 /// The aspects of a radial gradient that the reader keeps.
 const ASPECTS: std::ops::RangeInclusive<f64> = 0.01..=100.0;
 
@@ -94,19 +98,14 @@ pub(crate) struct SeriesInks {
 impl SeriesInks {
     /// Those of the paths among `marks`. A file coordinate unit is `file_unit` document units.
     pub(crate) fn of<'a>(marks: impl Iterator<Item = &'a Node> + Clone, file_unit: f64) -> Self {
-        Self { fill: series_gradient(marks.clone(), true, file_unit, 0.0), stroke: series_gradient(marks, false, file_unit, 0.0), file_unit }
+        Self { fill: series_gradient(marks.clone(), true, file_unit), stroke: series_gradient(marks, false, file_unit), file_unit }
     }
 
-    /// Those of `marks` when the boxes that can lose their area in a file's rounded numbers don't count for the placement.
-    /// `None` when there is no such box.
-    fn without_thin<'a>(marks: impl Iterator<Item = &'a Node> + Clone, file_unit: f64) -> Option<Self> {
-        let least_short_side = PRINTED_STEP * file_unit;
-        let has_thin = marks.clone().flat_map(gradients_on).any(|(_, _, on)| !no_area(on) && on.width().min(on.height()) <= least_short_side);
-        has_thin.then(|| Self {
-            fill: series_gradient(marks.clone(), true, file_unit, least_short_side),
-            stroke: series_gradient(marks, false, file_unit, least_short_side),
-            file_unit,
-        })
+    /// Those that `marks` give once a file in `form` (`None`: the version 7 form) has rounded their numbers. `to_art`
+    /// takes the document to the file's coordinates.
+    fn read_back<'a>(marks: impl Iterator<Item = &'a Node>, to_art: Affine, form: Option<&EditingForm>, file_unit: f64) -> Self {
+        let written: Vec<Node> = marks.filter_map(|p| as_printed(p, to_art, file_unit, form.is_none())).collect();
+        Self::of(written.iter(), file_unit)
     }
 
     /// The fill `paint` of mark `p` as the series keeps it. A mark with no fill area can also take the shared gradient
@@ -135,10 +134,20 @@ impl SeriesInks {
         self.stroke.as_ref().is_some_and(|shared| shared.unit_box)
     }
 
-    /// Whether [`Self::anchoring_changes`] with these inks of `marks`, or with the ones a file gives once the rounding of
-    /// its numbers leaves thin marks flat.
-    pub(super) fn reopen_differently<'a>(&self, slot: &SeriesPaint, marks: impl Iterator<Item = &'a Node> + Clone) -> bool {
-        self.anchoring_changes(slot) || Self::without_thin(marks, self.file_unit).is_some_and(|inks| inks.anchoring_changes(slot))
+    /// Whether [`Self::anchoring_changes`] with these inks of `marks`, or, when one of them is so thin that the rounding of
+    /// a file's numbers can leave it flat or change its proportions, with the ones the file gives ([`Self::read_back`],
+    /// which takes `to_art` and `form`).
+    pub(super) fn reopen_differently<'a>(
+        &self,
+        slot: &SeriesPaint,
+        marks: impl Iterator<Item = &'a Node> + Clone,
+        to_art: Affine,
+        form: Option<&EditingForm>,
+    ) -> bool {
+        let thin = |on: Rect| !no_area(on) && on.width().min(on.height()) <= PRINTED_STEP * self.file_unit;
+        self.anchoring_changes(slot)
+            || (marks.clone().flat_map(gradients_on).any(|(.., on)| thin(on))
+                && Self::read_back(marks, to_art, form, self.file_unit).anchoring_changes(slot))
     }
 
     /// Whether a shared gradient changes how its placement follows a redrawn mark when the graph reopens.
@@ -170,8 +179,7 @@ impl SeriesInks {
         if self.fill.is_none() && self.stroke.is_none() {
             return true;
         }
-        let written: Vec<Node> = marks.filter_map(|p| as_printed(p, to_art, self.file_unit, form.is_none())).collect();
-        let read = Self::of(written.iter(), self.file_unit);
+        let read = Self::read_back(marks, to_art, form, self.file_unit);
         (self.fill.is_none() || read.fill.is_some()) && (self.stroke.is_none() || read.stroke.is_some())
     }
 
@@ -239,7 +247,49 @@ fn placed(g: &GradientPaint, on: Rect, form: Option<&EditingForm>, file_unit: f6
 
 /// Whether the radial placement has no focal point or has one within its ellipse.
 fn focal_inside(geom: &GradientGeom) -> bool {
-    geom.focal.is_none_or(|f| geom.unit_frame().is_some_and(|m| (m.inverse() * f).to_vec2().hypot() <= 1.0))
+    focal_reach_and_margin(geom, 0.0).is_none_or(|(reach, _)| reach <= 1.0)
+}
+
+/// The focal reach in the unit ellipse and how much a document-space error can change it along that direction.
+fn focal_reach_and_margin(geom: &GradientGeom, error: f64) -> Option<(f64, f64)> {
+    let focal = geom.focal?;
+    let Some(frame) = geom.unit_frame() else { return Some((f64::INFINITY, 0.0)) };
+    let q = (frame.inverse() * focal).to_vec2();
+    let reach = q.hypot();
+    let length = geom.length();
+    let across = length * geom.aspect;
+    let margin = if error != 0.0 && reach > 0.0 && reach.is_finite() && length > 0.0 && across > 0.0 {
+        error * (q.x / reach / length).hypot(q.y / reach / across)
+    } else {
+        0.0
+    };
+    Some((reach, margin))
+}
+
+/// Moves the shared focal point inside on marks whose own focal points are inside within rounding error.
+/// Returns `None` if the point stays.
+fn with_focal_inside(
+    kept: GradientGeom,
+    drawn: &[(&GradientPaint, GradientGeom, Rect)],
+    file_unit: f64,
+    place: impl Fn(GradientGeom, Rect) -> GradientGeom,
+) -> Option<GradientGeom> {
+    let focal = kept.focal?;
+    let error = FOCAL_ROUNDING * file_unit;
+    let mut outside = false;
+    let mut most = 1.0_f64;
+    for (_, own, on) in drawn {
+        if focal_reach_and_margin(own, error).is_some_and(|(reach, margin)| reach > 1.0 + margin) {
+            continue;
+        }
+        let (reach, margin) = focal_reach_and_margin(&place(kept, *on), error)?;
+        if margin >= 1.0 {
+            return None;
+        }
+        outside |= reach > 1.0;
+        most = most.max(reach / (1.0 - margin));
+    }
+    (outside && most.is_finite()).then(|| GradientGeom { focal: Some(kept.start + (focal - kept.start) / most), ..kept })
 }
 
 fn no_area(on: Rect) -> bool {
@@ -471,21 +521,18 @@ fn vector_direction(radius: f64, on: Rect, drawn: &[(&GradientPaint, GradientGeo
 
 /// The one gradient that the fills (`fill`) or the strokes of the paths among `marks` painted with gradients have, as the
 /// graph draws it again on each mark. It is fitted to each mark's box, else in the same place relative to each box, else
-/// in the same place on the page. The placements are compared as a file gives them back ([`as_read`]), so that the marks
-/// of a graph and those read from its file share the same one. Paint boxes whose shorter side is at most
-/// `least_short_side` count for ramp matching only.
+/// in the same place on the page. The focal point of a radial one is inside the ellipse on the marks that have theirs
+/// inside, where the allowances permit it. The placements are compared as a file gives them back ([`as_read`]), so that
+/// the marks of a graph and those read from its file share the same one. Paint boxes without area count for ramp matching
+/// only.
 /// `None` when no placement can be found or the ramps differ.
-fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_unit: f64, least_short_side: f64) -> Option<Shared> {
+fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_unit: f64) -> Option<Shared> {
     let painted = marks.flat_map(gradients_on).filter(|(is_fill, ..)| *is_fill == fill);
     let gradients: Vec<_> = painted.map(|(_, g, on)| (g, on)).collect();
     let long = |b: &Rect| b.width().max(b.height());
     let short = |b: &Rect| b.width().min(b.height());
-    let drawn: Vec<_> = gradients
-        .iter()
-        .copied()
-        .filter(|(_, on)| short(on) > least_short_side)
-        .map(|(g, on)| (g, as_read(g.gradient.kind, g.resolve(on)), on))
-        .collect();
+    let drawn: Vec<_> =
+        gradients.iter().copied().filter(|(_, on)| short(on) > 0.0).map(|(g, on)| (g, as_read(g.gradient.kind, g.resolve(on)), on)).collect();
     // The place on the largest box is the most exact.
     let (g, geom, on) = *drawn.iter().max_by(|(.., a), (.., b)| short(a).total_cmp(&short(b)).then(long(a).total_cmp(&long(b))))?;
     let kind = g.gradient.kind;
@@ -546,13 +593,20 @@ fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_u
         let on_box = |b: &Rect| from_unit_box(unit, *b);
         if all_at(&on_box, reuse, false) {
             let uncertain = reuse == Reuse::OnBoxes { uncertain: true } || near_misses.iter().any(|m| !follow_alike(kind, m, &unit));
-            return shared(Some(unit), g.angle, true, uncertain);
+            // The move adds up to an allowance to the difference that the marks had.
+            let inside =
+                with_focal_inside(unit, &drawn, file_unit, from_unit_box).filter(|moved| all_at(&|b| from_unit_box(*moved, *b), reuse, true));
+            return shared(Some(inside.unwrap_or(unit)), g.angle, true, uncertain);
         }
         if all_at(&on_box, reuse, true) {
             near_misses.push(unit);
         }
     }
-    if all_at(&|_| geom, Reuse::Same, false) { shared(Some(geom), g.angle, false, false) } else { None }
+    if !all_at(&|_| geom, Reuse::Same, false) {
+        return None;
+    }
+    let inside = with_focal_inside(geom, &drawn, file_unit, |place, _| place).filter(|moved| all_at(&|_| *moved, Reuse::Same, true));
+    shared(Some(inside.unwrap_or(geom)), g.angle, false, false)
 }
 
 /// Give the gradients that draw `mark`, a path of a series whose paint is `slot`, the place that the graph gives them when
@@ -1078,7 +1132,8 @@ mod tests {
         SeriesPaint { fill: Some(fill), fill_unit_box: true, ..SeriesPaint::default() }
     }
 
-    /// A column so low that a file's rounded numbers leave it flat can be the only one that shows a circle's vector.
+    /// A column so low that a file's rounded numbers leave it flat, or change its proportions, can be the only one that
+    /// shows a circle's vector.
     #[test]
     fn losing_a_thin_column_can_change_radial_anchoring() {
         let unit = at((0.5, 0.5), (0.8, 0.7));
@@ -1087,10 +1142,31 @@ mod tests {
         let inks = SeriesInks::of(marks.iter(), 1.0);
         assert!(inks.fill_unit_box());
         assert!(!inks.anchoring_changes(&slot));
-        assert!(inks.reopen_differently(&slot, marks.iter()));
+        assert!(inks.reopen_differently(&slot, marks.iter(), Affine::IDENTITY, Some(&EditingForm::default())));
 
-        let marks = radial_columns(unit, 30.0, &[50.0, 20.0], false);
-        assert!(SeriesInks::without_thin(marks.iter(), 1.0).is_none());
+        // Columns that come back with their area, in other proportions.
+        let unit = at((0.5, 0.5), (0.8, 100.5));
+        let marks = radial_columns(unit, 30.0, &[0.01004, 0.00006], false);
+        let slot = radial_slot(unit);
+        let inks = SeriesInks::of(marks.iter(), 1.0);
+        assert!(!inks.anchoring_changes(&slot));
+        assert!(inks.reopen_differently(&slot, marks.iter(), Affine::IDENTITY, Some(&EditingForm::default())));
+    }
+
+    /// A column that a file's numbers leave one step high still shows a circle's vector, so the save doesn't warn. In a
+    /// file whose coordinates start elsewhere the same column can come back flat.
+    #[test]
+    fn a_thin_column_that_a_file_keeps_does_not_warn() {
+        let unit = at((0.5, 0.5), (0.8, 0.7));
+        let marks = radial_columns(unit, 30.0, &[50.0, 0.00006], false);
+        let slot = radial_slot(unit);
+        let inks = SeriesInks::of(marks.iter(), 1.0);
+        for form in [None, Some(&EditingForm::default())] {
+            for (down, warns) in [(0.0, false), (0.00004, true)] {
+                let to_art = Affine::translate((0.0, down));
+                assert_eq!(inks.reopen_differently(&slot, marks.iter(), to_art, form), warns, "{form:?}, {down} down");
+            }
+        }
     }
 
     /// A slanted ellipse that is nearly a circle is found from the rounded numbers of a file, which turn its axes, with the
@@ -1155,29 +1231,106 @@ mod tests {
         }
     }
 
-    /// Highlights near the edge of circles are alike within the tolerance, and still stay inside the circle of each mark.
+    /// Mark `id`, 100 wide and `height` high from `x`, filled with a circle of `radius` in the middle of its box whose
+    /// highlight is `offset` to the right.
+    fn highlighted(id: u64, x: f64, height: f64, radius: f64, offset: f64) -> Node {
+        let on = Rect::new(x, 0.0, x + 100.0, height);
+        let start = on.center();
+        let end = start + kurbo::Vec2::new(radius, 0.0);
+        let focal = Some(start + kurbo::Vec2::new(offset, 0.0));
+        let geom = Some(GradientGeom { start, end, focal, aspect: 1.0 });
+        let fill = Paint::Gradient(Box::new(GradientPaint { geom, ..gradient(GradientKind::Radial) }));
+        Node::path(NodeId(id), shapes::rectangle(on), Appearance::basic(fill, Paint::None, 0.0))
+    }
+
+    /// Highlights near the edge of circles are alike within the tolerance. The one that the series keeps is inside the
+    /// circle of each mark, so the graph draws the marks again with it and still saves live.
+    #[test]
+    fn the_shared_highlight_is_inside_the_circle_of_each_mark() {
+        for (first, second) in [(8.005, 7.999), (8.0099, 8.0)] {
+            let mut marks = [highlighted(1, 0.0, 50.0, 10.0, first), highlighted(2, 120.0, 40.0, 8.0, second)];
+            let Some((Some(kept), _, true)) = shared(&marks, true) else { panic!("no box-relative gradient") };
+            let slot = radial_slot(kept);
+            for mark in &mut marks {
+                place_as_kept(mark, &slot);
+                let on = mark.geometric_bounds().unwrap();
+                let Paint::Gradient(g) = mark.appearance.fill_paint() else { panic!("no gradient") };
+                assert_eq!(g.geom, Some(from_unit_box(kept, on)));
+                assert!(focal_inside(&g.resolve(on)), "{g:?}");
+            }
+            let form = EditingForm::default();
+            assert!(SeriesInks::of(marks.iter(), 1.0).held(marks.iter(), slot.fill.as_ref(), None, Some(&form)));
+        }
+    }
+
+    /// A highlight in one place on the page is also kept inside the circles it draws, and one that is outside on every mark
+    /// stays there.
+    #[test]
+    fn a_highlight_moves_inside_only_for_the_marks_that_have_it_inside() {
+        let place = |offset| GradientGeom { focal: Some(Point::new(offset, 0.0)), ..at((0.0, 0.0), (10.0, 0.0)) };
+        let paint = gradient(GradientKind::Radial);
+        let on = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let moved = |own| with_focal_inside(place(10.004), &[(&paint, place(own), on)], 1.0, |kept, _| kept);
+        assert_eq!(moved(10.004), None);
+        let focal = moved(9.999).and_then(|kept| kept.focal).unwrap();
+        assert!(focal.x < 10.0 && focal.x > 9.999, "{focal:?}");
+    }
+
+    /// A highlight just inside its circle that a file's rounded numbers put just outside is inside again as the graph keeps
+    /// it, and stays inside when the graph is saved and read once more.
+    #[test]
+    fn a_highlight_that_rounding_moves_out_of_its_circle_is_kept_inside() {
+        let mut mark = highlighted(1, 0.0, 40.0, 8.0, 7.999992);
+        if let AppearanceItem::Fill(fill) = &mut mark.appearance.items[0]
+            && let Paint::Gradient(g) = &mut fill.paint
+            && let Some(geom) = &mut g.geom
+        {
+            geom.focal = geom.focal.map(|f| f + kurbo::Vec2::new(0.0, 0.001));
+        }
+        let on = mark.geometric_bounds().unwrap();
+        let inside = |n: &Node| {
+            let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("no gradient") };
+            focal_inside(&g.resolve(on))
+        };
+        let read_back = |n: &Node| as_printed(n, Affine::IDENTITY, 1.0, false).unwrap();
+        assert!(inside(&mark));
+        let mut read = read_back(&mark);
+        assert!(!inside(&read));
+        let Some((Some(kept), _, true)) = shared(std::slice::from_ref(&read), true) else { panic!("no box-relative gradient") };
+        place_as_kept(&mut read, &radial_slot(kept));
+        assert!(inside(&read));
+        assert!(inside(&read_back(&read)));
+    }
+
+    #[test]
+    fn a_highlight_that_rounding_moves_out_of_its_flat_ellipse_is_kept_inside() {
+        let on = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let geom = GradientGeom { aspect: 0.015 / 1.000049, focal: Some(Point::new(1.00002, 0.00006)), ..at((0.0, 0.0), (1.000049, 0.0)) };
+        let fill = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..gradient(GradientKind::Radial) }));
+        let mark = Node::path(NodeId(1), shapes::rectangle(on), Appearance::basic(fill, Paint::None, 0.0));
+        let inside = |n: &Node| {
+            let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("no gradient") };
+            focal_inside(&g.resolve(on))
+        };
+        let read_back = |n: &Node| as_printed(n, Affine::IDENTITY, 1.0, false).unwrap();
+        assert!(inside(&mark));
+        let mut read = read_back(&mark);
+        assert!(!inside(&read));
+        let Some((Some(kept), _, true)) = shared(std::slice::from_ref(&read), true) else { panic!("no box-relative gradient") };
+        place_as_kept(&mut read, &radial_slot(kept));
+        assert!(inside(&read));
+        assert!(inside(&read_back(&read)));
+    }
+
+    /// A mark whose highlight the kept placement would move out of its circle keeps its own gradient.
     #[test]
     fn a_mark_keeps_its_gradient_if_the_shared_focal_point_falls_outside() {
-        let mark = |id, x, height, radius, offset| {
-            let on = Rect::new(x, 0.0, x + 100.0, height);
-            let start = on.center();
-            let end = start + kurbo::Vec2::new(radius, 0.0);
-            let focal = Some(start + kurbo::Vec2::new(offset, 0.0));
-            let geom = Some(GradientGeom { start, end, focal, aspect: 1.0 });
-            let fill = Paint::Gradient(Box::new(GradientPaint { geom, ..gradient(GradientKind::Radial) }));
-            Node::path(NodeId(id), shapes::rectangle(on), Appearance::basic(fill, Paint::None, 0.0))
-        };
-        let mut marks = [mark(1, 0.0, 50.0, 10.0, 8.005), mark(2, 120.0, 40.0, 8.0, 7.999)];
-        let Some((Some(kept), _, true)) = shared(&marks, true) else { panic!("no box-relative gradient") };
-        let slot = radial_slot(kept);
-        let second = marks[1].appearance.fill_paint();
-        for mark in &mut marks {
-            place_as_kept(mark, &slot);
-        }
-        let on = marks[0].geometric_bounds().unwrap();
-        let Paint::Gradient(first) = marks[0].appearance.fill_paint() else { panic!("no gradient") };
-        assert_eq!(first.geom, Some(from_unit_box(kept, on)));
-        assert_eq!(marks[1].appearance.fill_paint(), second);
+        let mut mark = highlighted(1, 0.0, 40.0, 8.0, 7.999);
+        let own = mark.appearance.fill_paint();
+        // The radius follows the height of the box, 8 here, and the highlight its width.
+        let unit = GradientGeom { focal: Some(Point::new(0.58005, 0.5)), ..at((0.5, 0.5), (0.5, 0.7)) };
+        place_as_kept(&mut mark, &radial_slot(unit));
+        assert_eq!(mark.appearance.fill_paint(), own);
     }
 
     /// A hidden fill keeps its own gradient, as the series' paint comes from the fills that draw.
