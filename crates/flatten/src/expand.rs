@@ -308,8 +308,8 @@ pub fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
 /// this art counts when it, a group in the tile art, the fill, the shape or a group the shape is in has
 /// opacity or a blending mode. Blends, envelopes, repeats and Intertwine groups that hold such a fill are
 /// expanded first ([`expand_live_with_transparent_image_patterns`]). Hidden shapes and shapes in hidden
-/// groups or layers and in template layers stay as they are. Members of compound paths and shapes
-/// stay as they are too ([`only_shapes`]). A pattern fill in tile art counts
+/// groups or layers and in template layers stay as they are. Clipping paths stay too, as do members
+/// of compound paths and shapes ([`only_shapes`]). A pattern fill in tile art counts
 /// too, down to the [`MAX_TILE_DEPTH`] tiles the canvas draws one inside another, and the tile art
 /// the expansion makes is expanded again for it. The patterns inside that many tiles stay in one
 /// paint ([`PatternDef::stand_in_paint`]). A pattern fill stays, and a live object stays live, when
@@ -356,7 +356,7 @@ pub(crate) fn expand_transparent_image_patterns_noting(
             if made.get() >= budget || !l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some()) {
                 return Ok(None);
             }
-            if only_shapes(d, l) {
+            if l.is_clipping_path() || only_shapes(d, l) {
                 return Ok(None);
             }
             // The expanded art would be shown.
@@ -430,7 +430,7 @@ fn holds_transparent_image_patterns_within(
     }
     match &n.kind {
         NodeKind::Path { guide: true, .. } => false,
-        NodeKind::Path { clipping: true, .. } if !painted_clips => false,
+        _ if !painted_clips && n.is_clipping_path() => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             let include_stroke = painted_clips && (clip_child || n.is_clipping_path());
             n.appearance.items.iter().any(|i| transparent_pattern_paint(d, n, i, see_through, colorize, levels, include_stroke))
@@ -506,7 +506,7 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
     }
     let mut work = TileWork::default();
     let room = work.left();
-    let copied = def.art.iter().filter_map(|a| without_hidden(a)).map(|a| copied_size(&a)).fold(0, usize::saturating_add);
+    let copied = def.art.iter().filter_map(|a| without_undrawn(a)).map(|a| copied_size(&a)).fold(0, usize::saturating_add);
     // Print jobs can write type as text, which holds less than its outlines.
     let writer = TileWriter {
         type_strokes: TypeStrokes::InType,
@@ -528,11 +528,14 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
     fit(bounds) || pages.iter().map(|page| bounds.intersect(*page)).any(|area| area.area() > 0.0 && fit(area))
 }
 
-/// Tile art `n` without the hidden objects in it; `None` when it is hidden.
-fn without_hidden(n: &Node) -> Option<Node> {
-    let mut n = n.visible.then(|| n.clone())?;
-    if let Some(children) = n.children_mut() {
-        *children = children.iter().filter_map(|c| without_hidden(c)).map(Arc::new).collect();
+/// Tile art `n` without hidden or clear objects and paint rows. Blend members stay for the steps.
+fn without_undrawn(n: &Node) -> Option<Node> {
+    let mut n = (n.visible && n.opacity > 0.0).then(|| n.clone())?;
+    n.appearance.items.retain(|i| i.visible() && i.opacity() > 0.0);
+    if !matches!(n.kind, NodeKind::Blend { .. })
+        && let Some(children) = n.children_mut()
+    {
+        *children = children.iter().filter_map(|c| without_undrawn(c)).map(Arc::new).collect();
     }
     Some(n)
 }

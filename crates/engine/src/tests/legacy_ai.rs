@@ -812,18 +812,13 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         let NodeKind::Path { path, live, .. } = &mut n.kind else { panic!("a path") };
         (*path, *live) = (Default::default(), None);
     }
-    /// A group of a see-through path and a hidden one that has [`copied`]'s copies.
-    fn hidden_copies(n: &mut Node) {
-        let mut hidden = n.clone();
-        copied(&mut hidden);
-        hidden.visible = false;
+    /// A group of a see-through path and an edited path that has [`copied`]'s copies.
+    fn with_copies(n: &mut Node, edit: fn(&mut Node)) {
+        let mut other = n.clone();
+        copied(&mut other);
+        edit(&mut other);
         n.opacity = 0.5;
-        *n = Node::group(vectorcraft_doc::NodeId(9001), vec![Arc::new(n.clone()), Arc::new(hidden)]);
-    }
-    /// A compound path of `n`, which has the fill.
-    fn compound(n: &mut Node) {
-        let member = Node { id: vectorcraft_doc::NodeId(9002), appearance: Default::default(), ..n.clone() };
-        n.kind = NodeKind::Compound { children: vec![Arc::new(member)], rule: Default::default() };
+        *n = Node::group(vectorcraft_doc::NodeId(9001), vec![Arc::new(n.clone()), Arc::new(other)]);
     }
     /// A compound path without paint, whose member has the fill of `n`.
     fn compound_member(n: &mut Node) {
@@ -846,7 +841,8 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         ("such tiles with one on the page", Affine::IDENTITY, copied, |_| {}, part, [true, true]),
         ("a placement that cannot be inverted", Affine::scale(0.0), see_through, |_| {}, whole, [false, false]),
         ("a hidden shape", Affine::IDENTITY, see_through, |n| n.visible = false, whole, [false, false]),
-        ("too many copies of hidden art only", Affine::IDENTITY, hidden_copies, |_| {}, whole, [true, true]),
+        ("too many copies of hidden art only", Affine::IDENTITY, |n| with_copies(n, |n| n.visible = false), |_| {}, whole, [true, true]),
+        ("too many copies of clear art only", Affine::IDENTITY, |n| with_copies(n, |n| n.opacity = 0.0), |_| {}, whole, [true, true]),
         ("a clipping path", Affine::IDENTITY, see_through, clip, whole, [false, false]),
         ("a compound clipping path", Affine::IDENTITY, see_through, compound_clip, whole, [false, false]),
         ("a guide", Affine::IDENTITY, see_through, guide, whole, [false, false]),
@@ -864,6 +860,43 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
 
         assert_eq!(found, counts, "{case}");
     }
+}
+
+/// A compound path of `n`, which has the fill.
+fn compound(n: &mut vectorcraft_doc::Node) {
+    use vectorcraft_doc::{Node, NodeId, NodeKind};
+
+    let member = Node { id: NodeId(9002), appearance: Default::default(), ..n.clone() };
+    n.kind = NodeKind::Compound { children: vec![std::sync::Arc::new(member)], rule: Default::default() };
+}
+
+#[test]
+fn transparent_pattern_expansion_keeps_a_compound_clipping_path() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::Node;
+
+    let (mut s, square) = green_pattern_over_blue(craft_geom::Affine::IDENTITY, |n| n.opacity = 0.5);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let clip = d.node_mut(square).unwrap();
+    compound(clip);
+    clip.set_clipping_path(true);
+
+    let group_id = d.alloc_id();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    let children = layer.children_mut().unwrap();
+    let mut group = Node::group(group_id, std::mem::take(children));
+    group.set_clips(true);
+    children.push(Arc::new(group));
+    let layer = layer.id;
+
+    let changed = crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+    assert_eq!(changed, 0);
+    let clip = d.node(group_id).unwrap().clipping_path().unwrap();
+    assert_eq!(clip.id, square);
+    assert!(clip.is_clipping_path());
+    assert!(!crate::cmd::expand::has_transparent_image_patterns(d, &Default::default(), &|_, _| true));
 }
 
 #[test]

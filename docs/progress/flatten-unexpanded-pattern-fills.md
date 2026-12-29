@@ -4,7 +4,7 @@ Exports to files without transparency (PDF 1.3, PDF/X-1a and PDF/X-3, EPS and Po
 
 These fills now count as transparency, so they are flattened with the art under them.
 
-EPS and PostScript draw a fill of more than 250,000 tile positions, or of tiles that hold more than 10,000,000 objects and points, in one color with a warning. They still do that when nothing else in the document is flattened. A fill of no more than 250,000 tile positions whose tiles hold too much as a whole is flattened when those on a page fit.
+EPS and PostScript draw a fill of more than 250,000 tile positions, or of tiles that hold more than 10,000,000 objects and points, in one color with a warning. They still do that when nothing else in the document is flattened. On a separation plate, the writer can leave such a fill out instead of drawing it in one color. A fill of no more than 250,000 tile positions whose tiles hold too much as a whole is flattened when those on a page fit.
 
 A PostScript print job now also reports that transparency is flattened when it flattens a fill that could not be expanded.
 
