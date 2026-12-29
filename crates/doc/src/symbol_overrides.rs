@@ -123,7 +123,8 @@ impl SymbolOverride {
     }
 
     /// Returns whether the ordered overrides give `n` paint and leave it drawing at nonzero
-    /// opacity. Groups, layers, paths and compound paths use the resulting appearance.
+    /// opacity. Groups, layers, paths, and compound paths use the resulting appearance. Type
+    /// uses the final fill and stroke overrides.
     pub(crate) fn draws_with_overrides(n: &Node, overrides: &[&Self]) -> bool {
         if Self::overridden_opacity(overrides).unwrap_or(n.opacity) <= 0.0
             || !overrides.iter().any(|o| o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none()))
@@ -131,6 +132,9 @@ impl SymbolOverride {
             return false;
         }
         if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            if !matches!(n.kind, NodeKind::Text(_)) {
+                return false;
+            }
             let mut ordered = overrides.iter().rev().filter(|o| o.paints());
             let fill = ordered.clone().find_map(|o| o.fill.as_ref());
             let stroke = ordered.find_map(|o| o.stroke.as_ref());
@@ -145,11 +149,13 @@ impl SymbolOverride {
         shell.appearance.paints_members()
     }
 
-    /// Returns the last effective opacity override, if any.
+    /// Returns the last finite opacity from an override without a tint, clamped to the range
+    /// from 0 to 1.
     pub(crate) fn overridden_opacity(overrides: &[&Self]) -> Option<f32> {
         overrides.iter().rev().filter(|o| o.tint.is_none()).find_map(|o| o.object_opacity())
     }
 
+    /// Returns the opacity clamped to the range from 0 to 1, or `None` if absent or nonfinite.
     fn object_opacity(&self) -> Option<f32> {
         self.opacity.filter(|o| o.is_finite()).map(|o| o.clamp(0.0, 1.0))
     }
@@ -1277,6 +1283,14 @@ mod tests {
     use crate::NodeId;
     use craft_geom::{Rect, shapes};
     use vectorcraft_color::{Gradient, GradientPaint};
+
+    #[test]
+    fn overridden_opacity_skips_nonfinite_values_and_tints() {
+        let valid = SymbolOverride { opacity: Some(0.5), ..Default::default() };
+        let nonfinite = SymbolOverride { opacity: Some(f32::NAN), ..Default::default() };
+        let tint = SymbolOverride { opacity: Some(0.0), tint: Some(1.0), ..Default::default() };
+        assert_eq!(SymbolOverride::overridden_opacity(&[&valid, &nonfinite, &tint]), Some(0.5));
+    }
 
     /// An override of a clip group's clipping path widens what the art shows by the path's stroke,
     /// wherever the path lies; one of the art it clips does not.

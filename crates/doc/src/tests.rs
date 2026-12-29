@@ -1798,19 +1798,22 @@ fn measuring_without_template_layers_keeps_clipping_paths_that_the_final_overrid
     use vectorcraft_color::{Color, Paint};
     let fill = |paint| SymbolOverride { path: vec![1], fill: Some(paint), ..Default::default() };
     let stroke = || SymbolOverride { path: vec![1], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() };
-    let opacity = |path| SymbolOverride { path, opacity: Some(0.0), ..Default::default() };
+    let opacity = |path, value| SymbolOverride { path, opacity: Some(value), ..Default::default() };
     let black = || fill(Paint::solid(Color::BLACK));
+    let visible_fill = (true, 1.0);
     let cases = [
-        ("a visible fill", true, 1.0, Paint::None, vec![black()], true),
-        ("a hidden fill", false, 1.0, Paint::None, vec![black()], false),
-        ("a fill at zero opacity", true, 0.0, Paint::None, vec![black()], false),
-        ("a fill cleared later", true, 1.0, Paint::None, vec![black(), fill(Paint::None)], false),
-        ("a fill on a transparent object", true, 1.0, Paint::None, vec![black(), opacity(vec![1])], false),
-        ("a fill under a transparent group", true, 1.0, Paint::None, vec![black(), opacity(vec![])], false),
-        ("a new stroke color at zero width", true, 1.0, Paint::solid(Color::WHITE), vec![stroke()], false),
-        ("paint on a stroke with no paint or width", true, 1.0, Paint::None, vec![stroke()], true),
+        ("a visible fill", visible_fill, Paint::None, 1.0, vec![black()], true),
+        ("a hidden fill", (false, 1.0), Paint::None, 1.0, vec![black()], false),
+        ("a fill at zero opacity", (true, 0.0), Paint::None, 1.0, vec![black()], false),
+        ("a fill cleared later", visible_fill, Paint::None, 1.0, vec![black(), fill(Paint::None)], false),
+        ("a fill on a transparent object", visible_fill, Paint::None, 1.0, vec![black(), opacity(vec![1], 0.0)], false),
+        ("a fill under a group made transparent", visible_fill, Paint::None, 1.0, vec![black(), opacity(vec![], 0.0)], false),
+        ("a fill under a transparent root group", visible_fill, Paint::None, 0.0, vec![black()], false),
+        ("a fill under a root group made opaque", visible_fill, Paint::None, 0.0, vec![black(), opacity(vec![], 1.0)], true),
+        ("a new stroke color at zero width", visible_fill, Paint::solid(Color::WHITE), 1.0, vec![stroke()], false),
+        ("paint on a stroke with no paint or width", visible_fill, Paint::None, 1.0, vec![stroke()], true),
     ];
-    for (case, visible, fill_opacity, initial_stroke, overrides, kept) in cases {
+    for (case, (visible, fill_opacity), initial_stroke, root_opacity, overrides, kept) in cases {
         let mut d = Document::new(100.0, 100.0);
         let (near, blend) = (unpainted_square(&mut d, 0.0), blend_of_clipping_paths(&mut d));
         let mut around = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
@@ -1818,7 +1821,8 @@ fn measuring_without_template_layers_keeps_clipping_paths_that_the_final_overrid
         let fill = appearance.fill_mut().unwrap();
         (fill.visible, fill.opacity) = (visible, fill_opacity);
         around.appearance = appearance.into();
-        let art = Node::group(d.alloc_id(), vec![near, Arc::new(around)]);
+        let mut art = Node::group(d.alloc_id(), vec![near, Arc::new(around)]);
+        art.opacity = root_opacity;
         d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
         let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
         instance.extras_mut().symbol_overrides = overrides;
@@ -1828,6 +1832,32 @@ fn measuring_without_template_layers_keeps_clipping_paths_that_the_final_overrid
         let measured = d.measuring_without_template_layers();
         assert_eq!(box_of_object(&measured, 0), Rect::new(0.0, 0.0, right, right), "{case}");
         assert_eq!(measured.symbols.len(), 1 + usize::from(kept), "{case}");
+    }
+}
+
+/// A fill override on a type clipping path needs a painted symbol copy. A blend clipping path
+/// draws no fill of its own, so the same override leaves the symbol count unchanged.
+#[test]
+fn measuring_without_template_layers_creates_copies_for_clipping_paths_that_use_override_paint() {
+    use vectorcraft_color::{Color, Paint};
+    let mut d = Document::new(100.0, 100.0);
+    let blend = blend_of_clipping_paths(&mut d);
+    let style = CharStyle { fill: Paint::None, stroke: Paint::None, ..Default::default() };
+    let text = TextObject::point(Point::new(50.0, 50.0), "A", style);
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    for (name, mut mask, copies) in [("Blend", blend, 0), ("Type", text, 1)] {
+        let mut d = d.clone();
+        mask.set_clipping_path(true);
+        let art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let fill = Some(Paint::solid(Color::BLACK));
+        instance.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], fill, ..Default::default() });
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+
+        let measured = d.measuring_without_template_layers();
+        assert_eq!(measured.symbols.len(), d.symbols.len() + copies, "{name}");
     }
 }
 

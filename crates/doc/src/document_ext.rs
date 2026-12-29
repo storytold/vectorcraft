@@ -1119,7 +1119,9 @@ impl PaintedCopy {
 struct PaintedClips(std::collections::HashSet<*const Node>);
 
 impl PaintedClips {
-    /// Collects the clipping paths that `inst` paints in `art`.
+    /// Collects the clipping layers and groups on the way to each clipping path that `inst` paints
+    /// in `art`. It also collects the layers and groups that `inst` paints and that clip or contain
+    /// a clipping layer or group.
     fn of(art: &Node, inst: &Node) -> Self {
         let overrides = overrides_by_path(inst);
         Self(overrides.iter().flat_map(|(path, at)| painted_clips(art, path, at, &overrides)).map(std::ptr::from_ref).collect())
@@ -1378,13 +1380,14 @@ fn overrides_by_path(inst: &Node) -> OverridesByPath<'_> {
 }
 
 /// Returns the clipping layers and groups along a painted clipping path, or the painted container
-/// that holds clipping paths. A container's opacity override can hide paint on its descendants.
+/// that holds clipping paths. A container at zero opacity hides paint on its descendants, using
+/// its overridden opacity when present and its stored opacity otherwise.
 fn painted_clips<'n>(art: &'n Node, path: &[u32], at: &[&SymbolOverride], overrides: &OverridesByPath<'_>) -> Vec<&'n Node> {
     let mut clips = vec![];
     let (mut n, mut paints) = (art, false);
     for (depth, &i) in path.iter().enumerate() {
         let Some(c) = crate::symbol_overrides::part(n, &[i]) else { return vec![] };
-        if overrides.get(&path[..depth]).and_then(|at| SymbolOverride::overridden_opacity(at)) == Some(0.0) {
+        if overrides.get(&path[..depth]).and_then(|at| SymbolOverride::overridden_opacity(at)).unwrap_or(n.opacity) == 0.0 {
             return vec![];
         }
         if has_clipping_path(n) {
