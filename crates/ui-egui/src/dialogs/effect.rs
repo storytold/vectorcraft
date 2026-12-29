@@ -916,7 +916,7 @@ pub(super) fn pick_texture_while(
     then: impl FnOnce(&mut VectorcraftApp, PathBuf, [(&'static str, FieldValue); 2]) + 'static,
 ) {
     use vectorcraft_engine::cmd::fileio;
-    let rasters = fileio::FORMATS.iter().filter(|f| f.read && f.raster);
+    let rasters = fileio::read_formats().filter(|f| f.raster);
     let request = rasters.fold(PickRequest::open("texture"), |r, f| r.filter(f.label, fileio::read_extensions(f)));
     file_asks::ask_while(app, request, owner, current, move |app: &mut VectorcraftApp, picked: Picked| {
         if let Picked::Failed(reason) = picked {

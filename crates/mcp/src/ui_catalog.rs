@@ -2256,7 +2256,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.exportAs",
         "Export As…",
         "",
-        "{format?, useArtboards?, range?} opens Export As (then the format's options); a format or useArtboards left out starts as in the last Export As that wrote its file (PNG and off before the first), and a range left out starts as all artboards; with {path, …document.export options} writes the file(s) → {path, warnings, files?}; richBlack uses the blackOutput preference when omitted; exportSelection: true writes the selection alone, cropped to it, as document.exportSelection writes it (artboard options are not used); under automation read roots, an SVG or SVGZ, or a file that carries the native document, is refused while the document links a JavaScript file outside them, or while the file would name a linked image's file outside them, as document.export refuses it. TXT writes text from the selected objects with selectionOnly: true.",
+        "{format?, useArtboards?, range?} opens Export As (then the format's options); format: dwg is an error in web and FreeBSD aarch64 builds, which cannot write DWG; a format or useArtboards left out starts as in the last Export As that wrote its file (PNG and off before the first), and a range left out starts as all artboards; with {path, …document.export options} writes the file(s) → {path, warnings, files?}; richBlack uses the blackOutput preference when omitted; exportSelection: true writes the selection alone, cropped to it, as document.exportSelection writes it (artboard options are not used); under automation read roots, an SVG or SVGZ, or a file that carries the native document, is refused while the document links a JavaScript file outside them, or while the file would name a linked image's file outside them, as document.export refuses it. TXT writes text from the selected objects with selectionOnly: true.",
     ),
     (
         "ui.fileInfoDialog",
@@ -2361,7 +2361,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.dxfOptionsDialog",
         "DXF Options Dialog",
         "",
-        "{path?, format?: dxf (default)|dwg, useArtboards?, range?, …document.exportDxf options} open DXF Options, or DWG Options for format: dwg (dialog `dxfOptions`: fields = these options over the ones used last, a dxfPreset's options under them; the dxfPreset field shows cnc while every field it sets matches, else custom; DWG offers the versions from 2000, and a version used last that DWG isn't written as starts on 2018); OK checks them, remembers them and writes path (else asks). Export As… → DXF or DWG opens it too",
+        "{path?, format?: dxf (default)|dwg, useArtboards?, range?, …document.exportDxf options} open DXF Options, or DWG Options for format: dwg (an error in web and FreeBSD aarch64 builds, which can't write DWG) (dialog `dxfOptions`: fields = these options over the ones used last, a dxfPreset's options under them; the dxfPreset field shows cnc while every field it sets matches, else custom; DWG offers the versions from 2000, and a version used last that DWG isn't written as starts on 2018); OK checks them, remembers them and writes path (else asks). Export As… → DXF or DWG opens it too",
     ),
     (
         "links.editOriginal",

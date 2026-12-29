@@ -624,8 +624,7 @@ impl StackDialog for DxfImportDialog {
             self.held.clear_refusal();
         }
         if let Some(row) = locate {
-            let request = PickRequest::open("dxf").filter(tl!("DXF and DWG Drawings"), &["dxf", "dwg"]);
-            self.asked.file(&ctx, request, row);
+            self.asked.file(&ctx, reference_request(vectorcraft_cad::dwg::DECODES), row);
         }
         if shown.closed.is_some() {
             self.asked.forget(&ctx);
@@ -870,6 +869,12 @@ pub(crate) fn stays_on_disk(name: &str, file: &OpenFile) -> bool {
 /// Whether the file `name`, which starts with `head`, is a DXF or DWG drawing.
 pub(crate) fn is_drawing(name: &str, head: &[u8]) -> bool {
     fileio::detect(name, head).is_some_and(|f| is_drawing_ext(f.id))
+}
+
+/// What Locate… asks for: a DXF drawing, or a DWG drawing in a build that converts them (`dwg`).
+fn reference_request(dwg: bool) -> PickRequest {
+    let request = PickRequest::open("dxf");
+    if dwg { request.filter(tl!("DXF and DWG Drawings"), &["dxf", "dwg"]) } else { request.filter("DXF", &["dxf"]) }
 }
 
 /// Whether `file` is a DWG drawing this build converts.
@@ -1350,6 +1355,12 @@ pub(super) mod tests {
         assert_eq!(host::fields(&panel.app(), KIND), original, "Escape restores the choices normal OK will import");
         assert_eq!(preview_key(&panel), model);
         accept_and_check_width(&mut panel, Unit::Millimeters, 100.0 * Unit::Millimeters.points());
+    }
+
+    #[test]
+    fn locate_offers_dwg_drawings_only_in_a_build_that_converts_them() {
+        assert_eq!(reference_request(true).filters[0].extensions, ["dxf", "dwg"]);
+        assert_eq!(reference_request(false).filters[0].extensions, ["dxf"]);
     }
 
     #[test]

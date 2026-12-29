@@ -61,9 +61,9 @@ pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<Scope>, format: &
     }
 }
 
-/// The built-in formats Export As writes (the native format and `.ai` are Save As's).
+/// The built-in formats Export As writes in this build (the native format and `.ai` are Save As's).
 static BUILT_IN: LazyLock<Vec<&'static Format>> =
-    LazyLock::new(|| fileio::FORMATS.iter().filter(|f| f.write && !matches!(f.id, "vectorcraft" | "ai")).collect());
+    LazyLock::new(|| fileio::written_formats().filter(|f| !matches!(f.id, "vectorcraft" | "ai")).collect());
 
 /// The formats Export As writes, by name: the built-in ones and those of the installed exporter plug-ins.
 pub(super) fn formats() -> Vec<&'static Format> {

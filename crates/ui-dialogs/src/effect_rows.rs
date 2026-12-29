@@ -229,9 +229,8 @@ pub(crate) fn film_grain(_cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
 pub(crate) fn textured(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
     let menu: fn(bool) -> form::Choices = if cx.id == GLASS { glass_textures } else { texturizer_textures };
-    let exts: Vec<String> = vectorcraft_engine::cmd::fileio::FORMATS
-        .iter()
-        .filter(|f| f.read && f.raster)
+    let exts: Vec<String> = vectorcraft_engine::cmd::fileio::read_formats()
+        .filter(|f| f.raster)
         .flat_map(|f| vectorcraft_engine::cmd::fileio::read_extensions(f).iter().map(|e| e.to_string()))
         .collect();
     let exts: Vec<&str> = exts.iter().map(String::as_str).collect();

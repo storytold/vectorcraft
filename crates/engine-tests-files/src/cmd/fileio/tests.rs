@@ -669,6 +669,11 @@ fn the_swatch_library_filter_lists_ai_and_eps_files() {
     assert!(!crate::cmd::swatchlib::LIBRARY_EXTS.contains(&"ai") && !opens_as_other("ai"));
 }
 
+/// `ids` less DWG in a build that can't write it (web, FreeBSD on aarch64).
+fn written_here<const N: usize>(ids: [&'static str; N]) -> Vec<&'static str> {
+    ids.into_iter().filter(|id| *id != "dwg" || vectorcraft_cad::dwg::DECODES).collect()
+}
+
 /// The extensions usage texts list for export: one per writable format, each picking that format
 /// (`.png` picks PNG; PNG-8 is asked for by `format`).
 #[test]
@@ -676,7 +681,7 @@ fn export_extensions_name_every_writable_format() {
     let exts = export_extensions();
     assert_eq!(
         exts,
-        [
+        written_here([
             "vectorcraft",
             "svg",
             "svgz",
@@ -701,7 +706,7 @@ fn export_extensions_name_every_writable_format() {
             "cmx",
             "pct",
             "dwg"
-        ]
+        ])
     );
     for e in exts {
         assert!(format_for_name(&format!("x.{e}")).is_some_and(|f| f.write), "{e}");
@@ -715,7 +720,7 @@ fn formats_query_lists_readers_writers_and_options() {
     let ids = |k: &str| r[k].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(
         ids("writable"),
-        [
+        written_here([
             "vectorcraft",
             "svg",
             "svgz",
@@ -741,12 +746,22 @@ fn formats_query_lists_readers_writers_and_options() {
             "cmx",
             "pict",
             "dwg"
-        ]
+        ])
     );
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));
     let png = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert_eq!(png["options"]["scale"]["default"], Value::Null);
     assert_eq!(r["openExtensions"].as_array().unwrap().len(), open_exts().len());
+}
+
+/// `file.formatOptions` answers the options of the formats `document.formats` lists as writable: DWG
+/// only in a build that writes it, and DXF in every build.
+#[test]
+fn format_options_answer_dwg_only_in_a_build_that_writes_it() {
+    let mut s = Session::new();
+    let mut answered = |id: &str| s.execute("file.formatOptions", &json!({"format": id})).ok().map(|f| f["id"].clone());
+    assert_eq!(answered("dwg"), vectorcraft_cad::dwg::DECODES.then(|| json!("dwg")));
+    assert_eq!(answered("dxf"), Some(json!("dxf")));
 }
 
 /// The format ids `command`'s params text lists for `format` (`a|b (default)|c (…)`, up to the
