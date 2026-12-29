@@ -108,7 +108,7 @@ fn clamped(m: &[u8], (mut start, mut end): Span) -> Option<usize> {
                 let close = matching(m, open).filter(|_| m[open] == b'(')?;
                 let method = std::str::from_utf8(&m[name..to]).ok()?;
                 if LIMITS.contains(&method) {
-                    return (!compared(m, (start, close + 1))).then_some(close);
+                    return (skip_ws(m, open + 1) < close && !compared(m, (start, close + 1))).then_some(close);
                 }
                 if !KEEPS_VALUE.contains(&method) {
                     return None;
@@ -164,8 +164,12 @@ fn clamped_in_closure(m: &[u8], argument: Span) -> Option<usize> {
     }
     let limits = calls_at(m, end + 1, to).into_iter().filter(|(_, called, method)| *method && LIMITS.contains(&called.as_str()));
     limits.into_iter().find_map(|(at, called, _)| {
+        let open = skip_ws(m, at + called.len());
+        let close = matching(m, open)?;
+        if skip_ws(m, open + 1) >= close {
+            return None;
+        }
         let (from, to) = receiver(m, at);
-        let close = matching(m, skip_ws(m, at + called.len()))?;
         let own =
             words(m, name, from, to).into_iter().any(|at| !is_field(at) && !makes_another(m, at + name.len(), to) && !computed_from(m, from, at));
         (own && !compared(m, (from, close + 1))).then_some(close)
@@ -212,8 +216,11 @@ fn compared(m: &[u8], (from, to): Span) -> bool {
     }
     let before = String::from_utf8_lossy(&m[..from]);
     let after = String::from_utf8_lossy(&m[to..]);
-    ["==", "!=", "<=", ">=", " <", " >"].iter().any(|sign| before.trim_end().ends_with(sign))
-        || ["==", "!=", "<", ">"].iter().any(|sign| after.trim_start().starts_with(sign))
+    let (before, after) = (before.trim_end(), after.trim_start());
+    let before_comparison =
+        !before.ends_with("<<=") && !before.ends_with(">>=") && ["==", "!=", "<=", ">=", " <", " >"].iter().any(|sign| before.ends_with(sign));
+    let after_comparison = !after.starts_with("<<") && !after.starts_with(">>") && ["==", "!=", "<", ">"].iter().any(|sign| after.starts_with(sign));
+    before_comparison || after_comparison
 }
 
 #[cfg(test)]
@@ -254,6 +261,7 @@ mod tests {
             "    let rays = count_or(p, \"rays\", 15, cmd)?.min(50);",
             "    let w = number_or(p, \"width\", 200.0, C)?.abs().max(1.0);",
             "    let seed = Rng(whole_or(p, \"seed\", 7, C)?.max(1));",
+            "    let k = whole_or(p, \"n\", 1, C)?.clamp(1, 8) >> 1;",
             "    let gap = p.get(\"gap\").and_then(Value::as_f64).map(|v| v.round().max(0.0));",
             "    let k = number_given(p, \"k\", C)?.map(|v| (v / bounds.width()).clamp(0.0, 1.0));",
             "    let k = p.get(\"k\").map(|v| v.as_number().and_then(Number::as_f64).unwrap_or(0.0).clamp(0.0, 1.0));",
@@ -274,6 +282,7 @@ mod tests {
             "    let n = p.get(\"ids\").and_then(Value::as_array).map(|list| list.len().min(9));",
             "    let area = p.get(\"points\").map(|points| polygon_area(points).min(MAX_AREA));",
             "    let last = p.get(\"ids\").and_then(Value::as_array).and_then(|list| list.iter().filter_map(Value::as_u64).max());",
+            "    let last = whole_or(p, \"n\", 1, C).map(|n| (0..n).max());",
             "    let any = p.get(\"k\").and_then(Value::as_f64).filter(|k| k.max(0.0) == *k);",
             "    let w = width.max(number_or(p, \"width\", 200.0, C)?);",
             "    let g = |k: &str| f64_or(p, k, 0.0).clamp(-100.0, 100.0);",

@@ -587,7 +587,7 @@ fn superscript_and_subscript_decide_from_the_characters_they_change() {
 fn a_change_runs_its_commands_with_the_panels_params() {
     use vectorcraft_doc::text::{MAX_AKI, MAX_DIACRITIC_POSITION, MAX_TSUME};
     type Check = fn(&CharacterValues) -> bool;
-    let table: [(&str, CharacterChange, Check); 10] = [
+    let table: [(&str, CharacterChange, Check); _] = [
         ("Size", CharacterChange::Size(24.0), |v| near(v.size, 24.0)),
         ("Leading(Auto)", CharacterChange::Leading(Leading::Auto), |v| matches!(v.leading, Some(Leading::Auto))),
         ("Leading past the maximum", CharacterChange::Leading(Leading::Fixed(6000.0)), |v| matches!(v.leading, Some(Leading::Fixed(5000.0)))),

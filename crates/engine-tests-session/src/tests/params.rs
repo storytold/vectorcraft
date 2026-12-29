@@ -1664,19 +1664,17 @@ fn a_flare_stored_with_too_many_rays_stays_editable() {
 /// that a new command refuses.
 #[test]
 fn transform_again_repeats_a_saved_transform_each_past_its_limits() {
-    let after = |play: fn(&mut Session)| {
+    let after = |play: fn(&mut Session, &str, &Value) -> Result<Value, EngineError>, reference: u32, seed: Value| {
         let (mut s, id) = square();
-        play(&mut s);
+        play(&mut s, "object.transformEach", &json!({"rotate": 30, "random": true, "reference": reference, "seed": seed})).unwrap();
         s.execute("object.transformAgain", &json!({})).unwrap();
         anchors(&s, id)
     };
-    let saved = after(|s| {
-        s.replay("object.transformEach", &json!({"rotate": 30, "random": true, "reference": 9, "seed": 0})).unwrap();
-    });
-    let live = after(|s| {
-        s.execute("object.transformEach", &json!({"rotate": 30, "random": true, "reference": 8, "seed": 1})).unwrap();
-    });
-    assert_eq!(saved, live);
+    for (saved_seed, live_seed) in [(json!(0), json!(1)), (json!(1e20), json!(u64::MAX))] {
+        let saved = after(Session::replay, 9, saved_seed);
+        let live = after(Session::execute, 8, live_seed);
+        assert_eq!(saved, live);
+    }
 }
 
 #[test]
@@ -1774,8 +1772,9 @@ fn a_saved_step_with_a_number_outside_its_range_still_plays() {
     let grid = |rows: u32| json!({"x": 0, "y": 0, "width": 10, "height": 10, "rows": rows, "columns": 0});
     after("shape.rectangularGrid", grid(1000), grid(999));
     after("edit.colors.adjustBalance", json!({"r": 200}), json!({"r": 100}));
-    let flare = |rays: u32| json!({"cx": 50, "cy": 50, "rays": rays});
-    after("shape.flare", flare(60), flare(50));
+    let flare = |key: &str, count: u32| json!({"cx": 50, "cy": 50, key: count});
+    after("shape.flare", flare("rays", 60), flare("rays", 50));
+    after("shape.flare", flare("rings", 60), flare("rings", 50));
     let rectangle = |radius: i32| json!({"x": 0, "y": 0, "width": 40, "height": 40, "radius": radius});
     after("shape.rectangle", rectangle(-5), rectangle(0));
     after("object.transformEach", json!({"rotate": 30, "reference": 9}), json!({"rotate": 30, "reference": 8}));
@@ -1803,13 +1802,13 @@ fn a_saved_edit_uses_the_limit_for_an_existing_object() {
     let reshape = |tol: i32| json!({"id": path, "x": 1, "y": 0, "dx": 5, "dy": 5, "tol": tol});
     let edit_flare = |rays: u32| json!({"ids": [flare], "rays": rays});
     let style = |leading: f64, stroke_width: u32| json!({"ids": [text], "leading": leading, "strokeWidth": stroke_width});
-    let range_style = |leading: u32| json!({"id": text, "start": 0, "end": 2, "leading": leading});
+    let range_style = |leading: u32, stroke_width: u32| json!({"id": text, "start": 0, "end": 2, "leading": leading, "strokeWidth": stroke_width});
     type PlaybackCase = (&'static str, u64, Value, Value);
     let cases: [PlaybackCase; 4] = [
         ("path.reshape", path, reshape(-1), reshape(0)),
         ("shape.editFlare", flare, edit_flare(60), edit_flare(50)),
+        ("text.setRangeStyle", text, range_style(5001, 1001), range_style(5000, 1000)),
         ("text.setStyle", text, style(0.0, 1001), style(0.1, 1000)),
-        ("text.setRangeStyle", text, range_style(5001), range_style(5000)),
     ];
     for (cmd, id, saved, live) in cases {
         assert_eq!(replayed.replay(cmd, &saved).unwrap(), run.execute(cmd, &live).unwrap(), "{cmd}");
