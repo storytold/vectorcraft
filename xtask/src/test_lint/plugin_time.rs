@@ -114,7 +114,7 @@ fn entries(manifest: &str) -> Vec<(String, String)> {
 }
 
 /// The line without the comment at its end.
-fn uncommented(line: &str) -> &str {
+pub(super) fn uncommented(line: &str) -> &str {
     outside_strings(line).find(|&(_, c)| c == '#').map_or(line, |(at, _)| &line[..at])
 }
 
