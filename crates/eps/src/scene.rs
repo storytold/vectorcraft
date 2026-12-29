@@ -2608,6 +2608,9 @@ impl<'a> Scene<'a> {
     /// both levels; a diamond: four linear gradients, [`Self::diamond_quadrants`]). Overprinting
     /// on a plate, it is clipped to the levels where it puts ink down ([`Self::inked_spans`]).
     fn gradient(&mut self, g: &GradientPaint, bounds: Rect, area: Rect) {
+        // Smooth PostScript shadings need a nonzero interval for the color that they pad.
+        let padded = if self.smooth_gradients() { g.with_hard_padding(bounds, 1e-5) } else { None };
+        let g = padded.as_ref().unwrap_or(g);
         let geom = g.resolve(bounds);
         // One mixed around the hue wheel that reflects is repeated from its curve's stops, which
         // keep no swatch links: the warning [`Self::ink_stops`] gives the others.

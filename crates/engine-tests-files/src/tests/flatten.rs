@@ -419,10 +419,10 @@ fn a_flattened_gradient_keeps_the_padding_past_its_hard_ends() {
     let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
     assert_eq!(rasterized, 1, "hard endpoint padding stays in the image");
     let after = picture(&s);
-    for x in [20.0, 180.0] {
+    for (x, expected) in [(20.0, [255, 255, 0]), (180.0, [0, 255, 0])] {
         let at = Point::new(x, 60.0);
         let (a, b) = (pixel(&before, at), pixel(&after, at));
-        assert_ne!(a, [255; 3], "the rectangle is painted at x {x}");
+        assert_eq!(a, expected, "original hard-stop padding at x {x}");
         let off = [0, 1, 2].map(|c| a[c].abs_diff(b[c]));
         assert!(off[0] <= 2 && off[1] <= 2 && off[2] <= 2, "at x {x}: {a:?} before, {b:?} after");
     }

@@ -1875,6 +1875,10 @@ impl Exporter<'_> {
             Paint::Solid { color: c, swatch, tint } => Some(self.solid(c, swatch.as_deref(), *tint).into()),
             Paint::Gradient(g) => {
                 s.count_resources(1);
+                // PDF shadings omit intervals with matching offsets. Keep the outside colors
+                // in separate constant intervals so the shading extends them past the vector.
+                let padded = g.with_hard_padding(bounds, 1e-5);
+                let g = padded.as_ref().unwrap_or(g);
                 let geom = g.resolve(bounds);
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
                 // paint ([`Self::padded`]): its stops repeated over `bounds`, padding past them.
@@ -1894,7 +1898,7 @@ impl Exporter<'_> {
                             let gradient = gradient.into_owned();
                             self.warn_straightened(gradient.straightens(&g.gradient));
                             self.warn_simplified(simplified);
-                            Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient, ..(**g).clone() }))
+                            Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient, ..g.clone() }))
                         }
                     };
                     return self.paint_in(s, &paint, bounds, space);
