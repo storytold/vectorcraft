@@ -1681,6 +1681,31 @@ fn isolation_mode_dims_the_elements_of_a_knockout_group_around_the_isolated_obje
     }
 }
 
+#[test]
+fn isolation_mode_dims_siblings_inside_and_above_a_knockout_element() {
+    const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
+    const RED: [f32; 3] = [1.0, 0.0, 0.0];
+    let mut d = doc_over_page_art();
+    let object = rect(&mut d, Rect::new(20.0, 20.0, 60.0, 60.0), GREEN);
+    let isolated = object.id;
+    let beside = rect(&mut d, Rect::new(10.0, 65.0, 40.0, 90.0), RED);
+    let mut element = group(&mut d, vec![object, beside], 1.0, Blend::Normal, false);
+    element.knockout = Knockout::Off;
+    let above = rect(&mut d, Rect::new(50.0, 50.0, 90.0, 90.0), S);
+    let mut knockout = group(&mut d, vec![element, above], 1.0, Blend::Normal, false);
+    knockout.knockout = Knockout::On;
+    d.insert(Some(d.layers[0].id), usize::MAX, knockout).unwrap();
+
+    for dim in [0.0, 0.5, 1.0] {
+        let img = isolated_view(&d, isolated, dim);
+        let case = |place: &str| format!("{place} at dim {dim}");
+        assert_near(img.pixel(30, 30), GREEN, &case("the isolated object"));
+        assert_near(img.pixel(20, 75), lerp(B, RED, dim), &case("the sibling inside the element"));
+        assert_near(img.pixel(80, 80), lerp(B, S, dim), &case("the sibling above the element"));
+        assert_near(img.pixel(55, 55), lerp(GREEN, S, dim), &case("the sibling over the isolated object"));
+    }
+}
+
 /// Art around the isolated object keeps its blend mode while it is dimmed: it blends with the art
 /// below it, and that result fades. A path and a group beside the object, and a path at the top level.
 #[test]
@@ -1738,6 +1763,37 @@ fn isolation_mode_dims_the_paint_of_the_clipping_path_around_the_isolated_object
                 assert_near(img.pixel(50, 50), GREEN, &case("the clipped object"));
             }
         }
+    }
+}
+
+#[test]
+fn isolating_an_unpainted_clipping_path_dims_its_single_image() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    const RED: [f32; 3] = [1.0, 0.0, 0.0];
+    let mut d = doc_over_page_art();
+    let png = super::encoded(image::RgbImage::from_pixel(40, 40, image::Rgb(to8(RED))).into(), image::ImageFormat::Png);
+    d.images.insert("red".into(), ImageBlob::new("image/png", png));
+    let im = ImageObject {
+        key: "red".into(),
+        width: 40,
+        height: 40,
+        xf: Affine::translate((20.0, 20.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    let clip = clip_path(&mut d, Rect::new(25.0, 25.0, 55.0, 55.0));
+    let isolated = clip.id;
+    let region = clip.path_data().unwrap().to_bezpath();
+    assert!(matches!(&image.kind, NodeKind::Image(im) if crate::blobs::plain_image(&image, im, Some(&region))));
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true });
+    d.insert(Some(d.layers[0].id), usize::MAX, clipped).unwrap();
+
+    for dim in [0.0, 0.5, 1.0] {
+        let img = isolated_view(&d, isolated, dim);
+        assert_near(img.pixel(40, 40), lerp(B, RED, dim), &format!("the clipped image at dim {dim}"));
     }
 }
 

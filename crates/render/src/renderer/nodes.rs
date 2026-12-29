@@ -2391,7 +2391,8 @@ impl Renderer {
             return;
         }
         let mut shown = elements.to_vec();
-        shown.retain(|c| !c.is_ruler_guide() && !self.skipped(f, c));
+        // Keep warp pieces for shared-edge detection and cull them after widening.
+        shown.retain(|c| c.extras().warp_piece || (!c.is_ruler_guide() && !self.skipped(f, c)));
         if shown.is_empty() || f.patch_rejected() {
             return;
         }
