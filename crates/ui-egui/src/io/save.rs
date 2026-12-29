@@ -20,7 +20,7 @@ use sha2::{Digest as _, Sha256};
 use vectorcraft_engine::READ_ONLY_LOCATION;
 use vectorcraft_engine::file_access::ScopeHandle;
 
-use super::export::file_url;
+use super::export::{file_url, open_in_app_for_person};
 use super::open::{HOST_FILE_NAME_LIMIT, cleaned_host_file_name, host_file_name, host_name_taken, note_recent, other_host_names};
 use super::{
     EngineError, Format, Progress, SAVE_FORMATS, SaveMode, SavePlan, SavedView, Services, TEMPLATE_FORMATS, Value, VectorcraftApp, Writer,
@@ -3333,7 +3333,7 @@ pub(crate) fn view_written(app: &mut VectorcraftApp, r: &Value) {
                     && let Some(path) = r["path"].as_str()
                     && !is_web(app)
                 {
-                    app.open_url(&file_url(path));
+                    open_written_pdf(app, path);
                 }
             });
         }
@@ -3350,8 +3350,22 @@ pub(super) fn view_file(app: &mut VectorcraftApp, path: &str) {
     // The viewer is another app: an export automation asked for is written but not opened, also
     // when it goes on from a save panel automation opened.
     if !is_web(app) && !app.automation_asked() {
-        app.open_url(&file_url(path));
+        open_written_pdf(app, path);
     }
+}
+
+/// A written PDF opens in the system's app for PDF files, not the browser (which is still used for
+/// Show in Browser). Fall back to the browser if the host's file opener is absent or fails, or
+/// when the caller gave the output an extension other than PDF: do not invoke other file associations.
+fn open_written_pdf(app: &mut VectorcraftApp, path: &str) {
+    if Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
+        let result = std::path::absolute(path).map_err(|e| e.to_string()).and_then(|path| open_in_app_for_person(app, &path.to_string_lossy()));
+        match result {
+            Ok(()) => return,
+            Err(error) => log::warn!("could not open {path:?}: {error}"),
+        }
+    }
+    app.open_url(&file_url(path));
 }
 
 /// "Saved <path>", with the first of the result's warnings and how many there are; hovering the
