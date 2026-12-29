@@ -2594,8 +2594,12 @@ mod tests {
                         let (log, files) = read_links(hrefs, &served, 0, 0);
                         assert_eq!(log.as_slice(), hrefs);
                         assert!(files.left_out().is_empty());
-                        let opts = usvg::Options { max_style_parts: budget::max_style_parts(), ..usvg::Options::default() };
-                        let image = (files.resolver(2).resolve_string)("a.svg", &opts);
+                        let opts = usvg::Options {
+                            max_style_parts: budget::max_style_parts(),
+                            image_href_resolver: files.resolver(2),
+                            ..usvg::Options::default()
+                        };
+                        let image = (opts.image_href_resolver.resolve_string)("a.svg", &opts);
                         assert_eq!(matches!(image, Some(ImageKind::SVG(_))), shown);
                         if shown {
                             assert_eq!(files.left_out(), [SKIPPED_LINKS]);
@@ -3863,7 +3867,8 @@ mod tests {
         use vectorcraft_doc::source::with_free;
 
         let mixes = crate::export::MIXES;
-        let style = ";".repeat(budget::MAX_STYLE_PARTS - 1);
+        // usvg reads nothing of a `style` that starts with a `;`.
+        let style = format!("a:b{}", ";".repeat(budget::MAX_STYLE_PARTS - 1));
         let svg = doc(&format!(r#"<g><g {mixes}="true" style="{style}"/></g><g><g><rect width="1" height="1"/></g></g>"#));
         let bytes = Arc::new(svg.into_bytes());
         for (free, memory) in [(0, true), (u64::MAX, false)] {
