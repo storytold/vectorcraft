@@ -27958,7 +27958,8 @@ SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the 
 `type.compositeFonts.list` returns the document's composite fonts.
 
 `text.replaceFont` and the commands that add from a library, such as `library.use`, join their warnings with `; ` in
-`warning`, and `warningDetails` lists them as separate strings.
+`warning`, and `warningDetails` lists them as separate strings. The `warnings` field of `library.use` is a separate
+list of warnings from placing a graphic or text.
 
 `text.replaceFont` and `addon.cleanup.replaceFonts` with a composite font as the new font set the type in it by its own
 name, and the type keeps its style. `text.fonts` lists a composite font by its name; its `status` is the worst among the

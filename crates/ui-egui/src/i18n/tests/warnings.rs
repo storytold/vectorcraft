@@ -43,11 +43,11 @@ const ERROR_MARKERS: &[&str] = &["Err(", ".ok_or(", ".ok_or_else(|| ", ".map_err
 const APPS: &[&str] = &["vectorcraft", "vectorcraft-web"];
 
 /// What stands before a message that an app shows in the status bar, or gives to the interface to show there.
-const STATUS_MARKERS: &[&str] = &[".status(", ".status_first(", ".status = ", "let message = ", "report_open_error("];
+const STATUS_MARKERS: &[&str] = &[".status(", ".status_first(", ".status = ", "let message = ", "report_open_error(", "notice("];
 
 /// The files of [`APPS`] whose errors the interface shows, by the start of their path in `src`. The errors of the other
 /// files go to the log or the terminal.
-const SHOWN_ERRORS: &[&str] = &["host_services", "printing", "windows_clipboard"];
+const SHOWN_ERRORS: &[&str] = &["clipboard", "host_services", "printing", "windows_clipboard"];
 
 /// Calls whose arguments are no warnings: tests of a text, separators, errors, checks, the log, and the interface strings
 /// that [`tl_literals`] lists.
@@ -747,6 +747,7 @@ fn start(app: &mut App) {
     app.ui.status = "The session did not finish".into();
     let message = report.reason.map(|why| because(why));
     report_open_error(app, &names.join(", "), BAD_PATH);
+    notice(&["The browser could not start the renderer"]);
     log::warn!("this line is only logged");
     app.log("this line is not shown");
 }
@@ -759,6 +760,7 @@ fn a_status_of_a_test() { app.status("this status is in a test"); }
 fn stop(app: &mut App) { app.status("The window was closed first"); }
 "##;
     let expected = [
+        "The browser could not start the renderer",
         "The renderer {summary} was used",
         "The session did not finish",
         "The settings are not saved: {why}",
@@ -778,6 +780,7 @@ fn untranslated_report_checks_the_apps() {
     let reported = reported_messages();
     for message in [
         "Couldn't cut to the clipboard: {error}",
+        "Could not list clipboard publication formats",
         "Changes to the preferences are not being saved: {why}",
         "The preferences file was damaged, so it is kept as {names}",
         "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}",
@@ -786,6 +789,7 @@ fn untranslated_report_checks_the_apps() {
         "the spooler accepted no bytes",
         "Missing Windows clipboard owner",
         "The graphics were lost and have been restarted",
+        "A browser with WebGPU or WebGL2 is required.",
     ] {
         assert!(reported.contains(message), "the report skips {message:?}");
     }

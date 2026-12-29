@@ -833,6 +833,13 @@ mod tests {
         assert_eq!(r["warning"], details.join("; "));
         assert_eq!(app.status_parts(), details);
         assert_eq!(app.ui.status, details.join("; "));
+
+        let revision = app.session.active().unwrap().revision;
+        app.run("shape.rectangle", json!({"x": 10, "y": 80, "width": 5, "height": 5})).unwrap();
+        let refreshed = app.session.active().unwrap().revision;
+        assert_ne!(refreshed, revision);
+        assert_eq!(app.ui.replace_font_warning.as_ref().unwrap().revision, refreshed);
+        assert_eq!(app.status_parts(), details);
     }
 
     #[test]
