@@ -11676,7 +11676,7 @@ already walks Image Trace. Short agent entry points:
   go inside the folder this pass created for Save for Web, in subfolders named `<stem>-2`, `<stem>-3`, and so on.
   With `copyBackground: false`, a page looks for a `backgroundImage` with a relative path in its new folder. A whole path
   or a URL gives every page the same background.
-  A `css.export` or `file.print` step keeps its own path.
+  A `css.export`, `document.exportForWeb.saveColorTable`, `links.unembed` or `file.print` step keeps its own path.
   With `overrideExport` off, a recorded export with a `path` writes the same file for every
   source file or data set, and a Data Sets batch warns about it as it does for the other exports.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
@@ -18979,8 +18979,17 @@ refused before a data set is selected, unless a recorded Save or Save As step (n
 file and makes it the document's own first. When `destinationFolder` is set and Override Save points a recorded Save or
 Save As step into it, that step makes each data set's file the document's own, and `saveAndClose` saves each data
 set to its own file. The result carries `warning` when every data set saves over the same file:
-with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template, print or export step (PDF, EPS, DXF, Save for Web,
-Save for Office Documents, cut file, CSS and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
+with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template, print, Unembed or export step (PDF, EPS, DXF, Save for Web,
+Save for Office Documents, cut file, CSS, color table and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`.
+A `document.compare` step with a `diffPath` counts too. A `file.package` step with a `folder` (even an empty string)
+counts when it has a fixed `name` or no Save or Save As step before it gives each data set its own document file through
+Override Save. After a save that comes later, the document still has the last data set's file name when the next one is
+packaged.
+A step that can open, activate or close a document, such as `file.new` or `document.activate`, makes it unsure which
+document the redirected save is for, so `saveAndClose` and such a package count then too. The batch skips
+`document.open` steps, so they don't matter here.
+A `links.unembed` step with a `path` always counts, although it fails for a later data set when the image is still
+linked to the file and no step embeds it again. The dialog shows the same
 warning. For a Data Sets source,
 `datasetFileNaming?: fileNumber | fileDataSetName | dataSetName` chooses File + Number (`source001`),
 File + Data Set Name (`source_Alpha`), or Data Set Name (`Alpha`). An omitted parameter keeps File + Data Set Name
@@ -19050,12 +19059,20 @@ the folder as `folders` sorts them, and `.png` and `.jpg` files beside a DXF or 
 document adds the export settings it remembers. With `zip: true` only a `.zip` file in the folder itself counts. The
 folder is the one in the step's params or in its export preset. When a `document.exportPresets.save` step of the batch
 saves that preset, before or after the export, the files it gives count too. When a `document.exportPresets.import` step
-can give the preset, every format and layout counts, in the step's own `folder` or, without one, in any folder. A save
+can give the preset, every format and layout counts, in the step's own `folder` or, without one, in any folder; with an
+empty `folder` the step writes no file, so none counts. A save
 or an export to a `path` can write artboard files, images or an image map beside its file, so a file there, or in a
-folder there, counts when it has the extension of an export format, `.vctemplate`, `.html` or `.map`. So does a file named
-as the `path` with an extension added, since a path without one gets it as the step runs. Prints, font exports and
-`cut.export` count only by the file they name. A step that Override Save or Override Export points into the destination
-folder is not checked. Canceling the batch once it has made the file does not stop the log from being
+folder there, counts when it has any extension of an export format (`.jpeg` as well as `.jpg`), `.vctemplate`, `.html` or
+`.map`. So does a file beside it with the same extension, whatever that is, and the name in the `path` with `-` or `_`
+and more after it, as an artboard file has. So does a file named
+as the `path` with an extension added, since a path without one gets it as the step runs. For a `file.package` step with a
+`folder`, every file in the package folder there and in its `Links` and `Fonts` folders counts: the folder with its `name`, or without
+one any folder whose name ends in ` Folder`. Without a `name`, every existing file counts when automation may not read the
+step's `folder`, or the folder is there and the system cannot list it. For
+`document.exportForWeb.saveColorTable` and `links.unembed`, the file at `path` and files at that path with an extension
+the step can add count. Prints, font exports and `cut.export` count only by the file they name. A step that Override
+Save or Override Export points into the destination
+folder counts only by the existing file at its own `path`, not by the files it writes in that folder. Canceling the batch once it has made the file does not stop the log from being
 written; one canceled before that leaves a file there as it is. The reply gives the file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the
 batch first wrote, as when a step wrote it (it is kept), the reply gives the reason as `errorLogError`, and the dialog's
 message shows it. The contents are compared right before the log is written. The error of a batch that ended early
@@ -28974,7 +28991,9 @@ needs in the style's `features`, so that copied text and Find keep the character
 (`"features":["dlig","sups=2"]`): without them, or with `sups` for `sups=2`, another glyph is drawn. `text.editRange` does
 not check which glyph is drawn, as the panel does, and the characters around the new ones can change it. So check
 afterwards: `chosen` in the reply of `text.glyphAlternates {id, start}`, with the first new character as `start`, is the
-glyph drawn there. `edit.undo` takes the text out again when it is another one. For a glyph that goes in as
+glyph drawn there. `edit.undo` takes the text out again when it is another one. Make the text fit its frame before the
+check: for a character that overflows, `chosen` is the glyph of that character set alone, not the ligature. A change to
+the frame after the insertion is an undo step of its own, so undo it first, then the insertion. For a glyph that goes in as
 U+FFFD, the run's style has the glyph choice. `font` is the face's PostScript
 name and `version` its version string. `text.getRange` gives the whole style of the text there. The character is drawn in that font also when the font has no glyph for U+FFFD:
 
