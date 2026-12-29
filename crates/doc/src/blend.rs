@@ -9715,9 +9715,9 @@ mod tests {
         let mut moved = ell.clone();
         let d = Vec2::new(37.0, -11.0);
         for an in &mut moved.subpaths[0].anchors {
-            an.p = an.p + d;
-            an.h_in = an.h_in + d;
-            an.h_out = an.h_out + d;
+            an.p += d;
+            an.h_in += d;
+            an.h_out += d;
         }
         let pair = PathPair::new(&ell, &moved, (None, None));
         assert!(same_curve_shifted(&pair.a[0], &pair.b[0]), "the moved key is the same curve");
