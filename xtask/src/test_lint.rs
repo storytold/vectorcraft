@@ -295,6 +295,9 @@
 //! - `dropped-notes`: a command that loads a native file without the notes about what the file lost
 //!   ([`dropped_notes`]).
 //!
+//! `joined-warning` also reads code that ships: several warnings of a command that reach the interface as one
+//! text, which it cannot translate ([`joined_warning`]).
+//!
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
 //!
@@ -392,6 +395,7 @@ pub mod icons;
 mod idle_frame;
 mod ignored_type;
 mod inexact_turn;
+mod joined_warning;
 mod last_by_name;
 mod link_time;
 mod loops;
@@ -578,6 +582,7 @@ pub enum Rule {
     LostSetting,
     ParamInEdit,
     DroppedNotes,
+    JoinedWarning,
     EnglishLabel,
     IdleFrame,
     ComplexType,
@@ -677,6 +682,7 @@ impl Rule {
         Rule::LostSetting,
         Rule::ParamInEdit,
         Rule::DroppedNotes,
+        Rule::JoinedWarning,
         Rule::EnglishLabel,
         Rule::IdleFrame,
         Rule::ComplexType,
@@ -776,6 +782,7 @@ impl Rule {
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::JoinedWarning => "joined-warning",
             Rule::EnglishLabel => "english-label",
             Rule::IdleFrame => "idle-frame",
             Rule::ComplexType => "complex-type",
@@ -1004,6 +1011,9 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::JoinedWarning => {
+                "set `warningDetails` to the list whose texts `warning` joins, or return the list itself: the interface translates each entry, and no catalog has the joined text. If the texts are parts of one sentence, say so in an allow comment"
+            }
             Rule::EnglishLabel => {
                 "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
             }
@@ -1119,8 +1129,8 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes` and
-/// `english-label`, which read the code that ships too.
+/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes`,
+/// `joined-warning` and `english-label`, which read the code that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1137,6 +1147,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::LostSetting
             | Rule::ParamInEdit
             | Rule::DroppedNotes
+            | Rule::JoinedWarning
             | Rule::EnglishLabel
             | Rule::IdleFrame
     )
@@ -3857,6 +3868,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(path_slash::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(joined_warning::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
