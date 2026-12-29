@@ -892,7 +892,7 @@ mod tests {
         write(work);
         git(root, &["add", "-A"]).unwrap();
         let files: Vec<String> = crate::repo_files(root).unwrap().into_iter().filter(|p| is_scanned(p)).collect();
-        let found = hits_since(root, &tree, &files, Default::default()).unwrap();
+        let found = hits_since(root, &tree, &files, Default::default(), &Default::default()).unwrap();
         found.counted.into_iter().map(|h| (h.path, h.line, h.rule.id())).collect()
     }
 
