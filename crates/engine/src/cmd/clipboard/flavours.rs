@@ -257,6 +257,9 @@ const COPY_PNG_SIDE: f64 = 4096.0;
 const MIN_COPY_PNG_SCALE: f64 = 0.01;
 /// What Copy says when the art is too large for its PNG.
 const TOO_LARGE_FOR_PNG: &str = "The art is too large to copy as a picture: other apps get no PNG of it";
+/// What Copy says when the formats would hold the opacity mask that the objects share too many times
+/// ([`Clipboard::mask_note`]).
+const TOO_MANY_MASK_COPIES: &str = "The objects share an opacity mask that is too large to copy for each of them: other apps get no art";
 /// The note of a picture cut to the objects' visual bounds ([`Clipboard::cropped`]).
 const CUT_TO_VISUAL_BOUNDS: &str =
     "The copied art reaches past the largest canvas: its picture is cut to the objects' visual bounds, and any art outside them is left out";
@@ -307,7 +310,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard as PNG",
             [],
             None,
-            "{scale?: 1 (pixels per point, up to 64)} → {dataBase64, width, height (px), warnings} the copied objects cropped to what they draw (brush art and effects included; to their visual bounds when that reaches past the largest canvas), transparent around them (dataBase64 null when the clipboard is empty); warnings as for document.export (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame)",
+            "{scale?: 1 (pixels per point, up to 64)} → {dataBase64, width, height (px), warnings} the copied objects cropped to what they draw (brush art and effects included; to their visual bounds when that reaches past the largest canvas), transparent around them (dataBase64 null when the clipboard is empty); warnings as for document.export (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame). An error when edit.paste refuses the objects for the opacity mask they share",
             always,
             export_png
         ),
@@ -316,7 +319,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard as PDF",
             [],
             None,
-            "{} → {dataBase64, warnings} a one-page PDF of the copied objects, the page the size of what they draw (brush art and effects included; their visual bounds when that reaches past the largest canvas) (dataBase64 null when the clipboard is empty); warnings as for document.export",
+            "{} → {dataBase64, warnings} a one-page PDF of the copied objects, the page the size of what they draw (brush art and effects included; their visual bounds when that reaches past the largest canvas) (dataBase64 null when the clipboard is empty); warnings as for document.export. An error when edit.paste refuses the objects for the opacity mask they share",
             always,
             export_pdf
         ),
@@ -334,7 +337,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard Formats",
             [],
             None,
-            "{} → {flavours: [mime…]} what Copy offers other apps for the current clipboard, best first, by the Clipboard Handling preferences: image/svg+xml (copyAsSvg), application/pdf (copyAsPdf), application/x-vectorcraft-legacy-paths (Windows app, simple opaque paths and groups only), image/emf (where the system clipboard carries enhanced metafiles: the Windows app; after image/png when the metafile can't show the art as it looks, such as transparent fills, blending modes and opacity masks), image/png (whatever the preferences, for art of at most 409,600 pt a side; PDF, EMF and PNG only for objects with an area), text/plain (a type-only copy's text, else the SVG markup with copyAsSvg when the images it embeds total at most 1 MiB); under read roots, SVG and its markup as text are left out when clipboard.exportSvg would refuse; the app publishes them on Copy and Cut",
+            "{} → {flavours: [mime…]} what Copy offers other apps for the current clipboard, best first, by the Clipboard Handling preferences: image/svg+xml (copyAsSvg), application/pdf (copyAsPdf), application/x-vectorcraft-legacy-paths (Windows app, simple opaque paths and groups only), image/emf (where the system clipboard carries enhanced metafiles: the Windows app; after image/png when the metafile can't show the art as it looks, such as transparent fills, blending modes and opacity masks), image/png (whatever the preferences, for art of at most 409,600 pt a side; PDF, EMF and PNG only for objects with an area), text/plain (a type-only copy's text, else the SVG markup with copyAsSvg when the images it embeds total at most 1 MiB); under read roots, SVG and its markup as text are left out when clipboard.exportSvg would refuse; only a type-only copy's text when edit.paste refuses the objects for the opacity mask they share; the app publishes them on Copy and Cut",
             always,
             flavours
         ),
@@ -481,9 +484,11 @@ impl Clipboard {
     /// brush art and effects included ([`fileio::svg_art_page_bounds`]). Objects that draw nothing,
     /// and art that reaches past the largest canvas, get their visual bounds ([`Self::bounds`], which
     /// also place a paste), with the note [`CUT_TO_VISUAL_BOUNDS`] when those leave out art. `None`
-    /// when there are no objects or their visual bounds have no area.
-    fn cropped(&self) -> Option<(Document, Rect, Vec<String>)> {
-        let visual = self.bounds().filter(has_area)?;
+    /// when there are no objects or their visual bounds have no area. An error when the document would
+    /// copy the opacity masks the objects share into too many objects ([`Self::check_mask_copies`]).
+    fn cropped(&self) -> Result<Option<(Document, Rect, Vec<String>)>> {
+        self.check_mask_copies(1)?;
+        let Some(visual) = self.bounds().filter(has_area) else { return Ok(None) };
         let doc = self.shown_document();
         // The visual bounds, with room for rounding.
         let whole = visual.inflate(0.01, 0.01);
@@ -492,14 +497,14 @@ impl Clipboard {
             Some(drawn) if whole.union(drawn) != whole => (visual, vec![CUT_TO_VISUAL_BOUNDS.to_string()]),
             _ => (visual, vec![]),
         };
-        Some((fileio::with_single_artboard(doc, b, "Clipboard"), b, notes))
+        Ok(Some((fileio::with_single_artboard(doc, b, "Clipboard"), b, notes)))
     }
 
     /// A PNG of the objects at `scale` pixels per point → (bytes, width, height, the warnings
     /// [`fileio::encode_with_warnings_and_base`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
         self.as_copied(|| {
-            let Some((doc, b, mut notes)) = self.cropped() else { return Ok(None) };
+            let Some((doc, b, mut notes)) = self.cropped()? else { return Ok(None) };
             let (png, w, h, warnings) = png_of(&doc, self.copy_scope.links.base(), b, scale)?;
             notes.extend(warnings);
             Ok(Some((png, w, h, notes)))
@@ -517,7 +522,7 @@ impl Clipboard {
     /// make the picture too large for one: then no bytes, and the note that says so.
     fn copy_png(&self) -> (Option<Vec<u8>>, Vec<String>) {
         self.as_copied(|| {
-            let Some((doc, b, mut notes)) = self.cropped() else { return (None, vec![]) };
+            let Ok(Some((doc, b, mut notes))) = self.cropped() else { return (None, vec![]) };
             let Some(scale) = png_scale(b) else { return (None, vec![TOO_LARGE_FOR_PNG.to_string()]) };
             match png_of(&doc, self.copy_scope.links.base(), b, scale) {
                 Ok((png, _, _, warnings)) => {
@@ -542,7 +547,7 @@ impl Clipboard {
     /// `p` → (bytes, the notes); `None` when there are none.
     fn encoded(&self, format: &str, p: &Value) -> Result<Option<(Vec<u8>, Vec<String>)>> {
         self.as_copied(|| {
-            let Some((doc, _, mut notes)) = self.cropped() else { return Ok(None) };
+            let Some((doc, _, mut notes)) = self.cropped()? else { return Ok(None) };
             let base = self.copy_scope.links.base();
             let (bytes, warnings) = fileio::encode_with_warnings_and_base(&doc, format, p, base)?;
             notes.extend(warnings);
@@ -554,7 +559,7 @@ impl Clipboard {
     /// encoder's warnings; `None` when there are none.
     pub fn emf(&self) -> Result<Option<vectorcraft_metafile::Output>> {
         self.as_copied(|| {
-            let Some((doc, _, mut warnings)) = self.cropped() else { return Ok(None) };
+            let Some((doc, _, mut warnings)) = self.cropped()? else { return Ok(None) };
             let base = self.copy_scope.links.base();
             let made = fileio::encode_all_with_base(&doc, "emf", &json!({}), base)?;
             warnings.extend(made.notes());
@@ -570,7 +575,7 @@ impl Clipboard {
     /// Path coordinates are already points. Give even a horizontal or vertical
     /// unpainted path a non-empty artboard without changing its scale.
     fn legacy_paths(&self) -> Option<Vec<u8>> {
-        if !self.has_legacy_paths() {
+        if !self.has_legacy_paths() || self.check_mask_copies(1).is_err() {
             return None;
         }
         let mut b = self.bounds()?;
@@ -591,12 +596,17 @@ impl Clipboard {
     /// the PNG; once it is made, [`put_metafile_after_picture`] moves it when it changes how the art
     /// looks. The app asks for the types on the UI thread, so the art is measured by its visual
     /// bounds, without its brush art and effects: a PNG that those make too large is listed here and
-    /// left out when it is made ([`Self::flavour_data`]).
+    /// left out when it is made ([`Self::flavour_data`]). Objects that share too large an opacity mask
+    /// ([`Self::check_mask_copies`]) offer only the text of type.
     pub fn flavour_types(&self, svg: bool, pdf: bool, emf: bool) -> Vec<&'static str> {
         if !self.has_art() {
             return vec![];
         }
-        let text = (svg && self.image_bytes() <= COPY_TEXT_IMAGE_BYTES) || self.nodes.iter().all(type_only);
+        let type_only = self.nodes.iter().all(type_only);
+        if self.check_mask_copies(1).is_err() {
+            return if type_only { vec![TEXT] } else { vec![] };
+        }
+        let text = (svg && self.image_bytes() <= COPY_TEXT_IMAGE_BYTES) || type_only;
         // Art without an area (a lone guide-like line) has no page or picture.
         let bounds = self.bounds();
         let area = bounds.is_some_and(|b| b.width() > 0.0 && b.height() > 0.0);
@@ -645,10 +655,16 @@ impl Clipboard {
         (out, warnings)
     }
 
-    /// What a Copy of these objects notes before any flavour is made: the art is too large for
-    /// its PNG, by its visual bounds.
+    /// What a Copy of these objects notes before any flavour is made: [`Self::mask_note`], or that the
+    /// art is too large for its PNG, by its visual bounds.
     pub fn copy_note(&self) -> Option<String> {
-        (!self.is_empty() && self.png_scale().is_none()).then(|| TOO_LARGE_FOR_PNG.to_string())
+        self.mask_note().or_else(|| (!self.is_empty() && self.png_scale().is_none()).then(|| TOO_LARGE_FOR_PNG.to_string()))
+    }
+
+    /// The note of a Copy that makes no formats of its art, because each would copy the opacity masks
+    /// the objects share into too many objects ([`Self::check_mask_copies`]). `None` for other copies.
+    pub fn mask_note(&self) -> Option<String> {
+        self.check_mask_copies(1).is_err().then(|| TOO_MANY_MASK_COPIES.to_string())
     }
 
     /// One of [`Self::flavour_types`], made; without data when it can't be made (art too large to
@@ -1005,7 +1021,7 @@ impl Session {
 
 fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "clipboard.importImage";
-    if let Some(m) = str_param(p, "mime").filter(|m| !m.starts_with("image/") || *m == SVG) {
+    if let Some(m) = crate::cmd::text_param(p, "mime", C)?.filter(|m| !m.starts_with("image/") || *m == SVG) {
         return Err(bad(C, format!("`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText")));
     }
     let ImageRead(img, imported) = match s.image_hand_off.take() {
@@ -1361,7 +1377,8 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "editingData must be true or false"))?,
     };
-    let opts = fileio::LoadOptions { password: str_param(p, "password").map(str::to_string), ..Default::default() };
+    let password = crate::cmd::text_param(p, "password", C)?.map(str::to_string);
+    let opts = fileio::LoadOptions { password, ..Default::default() };
     let fonts = super::super::fonts::generation();
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.

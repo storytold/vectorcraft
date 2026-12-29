@@ -295,7 +295,7 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(font_list(v).ok_or_else(|| bad(C, "each of `fonts` is {family, style?}; 1 to 1000 of them"))?),
     };
-    let seconds = p.get("maxSeconds").and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(60.0).clamp(1.0, 600.0);
+    let seconds = super::linkfiles::seconds_param(p, C)?;
     // Only checked here: the folder is read on a walker thread.
     let folder = folder
         .as_str()
@@ -406,9 +406,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     files.dedup();
     let dir = vectorcraft_text::app_font_dir()
         .ok_or_else(|| EngineError::Other("VectorCraft's Fonts folder isn't set here: the desktop app and vectorcraft-cli set it".into()))?;
-    let found: Vec<PathBuf> =
+    let found: std::collections::HashSet<PathBuf> =
         s.font_search.as_ref().map(|f| f.search.progress().hits.into_iter().map(|(path, _)| path).collect()).unwrap_or_default();
-    if let Some(f) = files.iter().find(|f| !found.contains(f)) {
+    if let Some(f) = files.iter().find(|f| !found.contains(*f)) {
         return Err(bad(C, format!("`{}` is not a font file the last text.findFontFiles search found", f.display())));
     }
     for f in &files {

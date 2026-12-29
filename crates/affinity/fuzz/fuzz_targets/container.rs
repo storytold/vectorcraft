@@ -6,5 +6,6 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|bytes: &[u8]| {
     let _ = vectorcraft_affinity::container::header(bytes);
     let _ = vectorcraft_affinity::preview(bytes);
-    let _ = vectorcraft_affinity::read(bytes, vectorcraft_affinity::Limits { max_entry: 16 << 20, max_total: 64 << 20 });
+    let limits = vectorcraft_affinity::Limits { max_entry: 16 << 20, max_total: 64 << 20, ..Default::default() };
+    let _ = vectorcraft_affinity::read(bytes, limits);
 });

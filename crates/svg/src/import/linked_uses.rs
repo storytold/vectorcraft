@@ -545,6 +545,9 @@ struct File {
     ids: HashMap<String, usize>,
     /// The elements copied.
     taken: HashSet<usize>,
+    /// Those of them that nothing draws, copied for the warning about HTML content: a link to an image file is
+    /// written as [`files::NO_IMAGE`], so that the file isn't read.
+    without_image: HashSet<usize>,
     /// The elements around those, copied for what they pass on.
     around: HashSet<usize>,
 }
@@ -561,6 +564,7 @@ impl File {
             elements: vec![],
             ids: HashMap::new(),
             taken: HashSet::new(),
+            without_image: HashSet::new(),
             around: HashSet::new(),
         };
         let mut places: HashMap<roxmltree::NodeId, usize> = HashMap::new();
@@ -880,15 +884,17 @@ impl<'o> Art<'o> {
     }
 
     /// Take the elements `todo` with what they hold and link to in their own files. Their links to other files
-    /// aren't followed, as nothing shows them.
-    fn take_unfollowed(&mut self, mut todo: Vec<Place>, around: &mut HashSet<Place>) {
+    /// aren't followed, as nothing shows them. Those copied only `for_html` don't link to their images either.
+    fn take_unfollowed(&mut self, mut todo: Vec<Place>, for_html: bool, around: &mut HashSet<Place>) {
         let mut seen = HashSet::new();
         while let Some(place) = todo.pop() {
             if !seen.insert(place) {
                 continue;
             }
             let Some(file) = self.files.get_mut(place.0) else { continue };
-            file.taken.insert(place.1);
+            if file.taken.insert(place.1) && for_html {
+                file.without_image.insert(place.1);
+            }
             self.take_around(place, around, &mut todo);
             let Some((file, element)) = self.element(place).filter(|(_, element)| !element.rejected || element.for_html) else { continue };
             for part in &element.parts {
@@ -899,6 +905,21 @@ impl<'o> Art<'o> {
                 }
             }
             todo.extend(file.linked(element).into_iter().map(|(n, _)| (place.0, n)));
+        }
+    }
+
+    /// Write the image links of the elements `todo`, which `<use>`s show, and of what those show, also when
+    /// they were copied for the warning about HTML content.
+    fn keep_images(&mut self, mut todo: Vec<Place>) {
+        let mut around = HashSet::new();
+        while let Some(place) = todo.pop() {
+            if !self.files.get_mut(place.0).is_some_and(|file| file.without_image.remove(&place.1)) {
+                continue;
+            }
+            self.take_around(place, &mut around, &mut todo);
+            let (shown, undisplayed) = self.near(place);
+            todo.extend(shown);
+            todo.extend(undisplayed);
         }
     }
 
@@ -942,9 +963,10 @@ impl<'o> Art<'o> {
         let mut next = self.take_own(own.xml.root_element(), own);
         let mut seen = HashSet::new();
         let mut around = HashSet::new();
-        // Copied without following their links to other files: art that isn't displayed, or is only for the
-        // warning about HTML content.
+        // Copied without following their links to other files: art that isn't displayed, and art that is only
+        // for the warning about HTML content.
         let mut unfollowed = vec![];
+        let mut for_html = vec![];
         for depth in 1..=MAX_FILE_DEPTH {
             // The last depth reads no more files. Its links to elements taken anyway are followed.
             self.stopped |= depth == MAX_FILE_DEPTH;
@@ -965,7 +987,7 @@ impl<'o> Art<'o> {
                 let (shown, undisplayed) = self.near(place);
                 todo.extend(shown.into_iter().filter(|to| !seen.contains(to)));
                 unfollowed.extend(undisplayed);
-                unfollowed.extend(self.for_html(place));
+                for_html.extend(self.for_html(place));
                 self.take_around(place, &mut around, &mut todo);
                 if let Some(to) = self.follow(place) {
                     self.uses.insert(place, to);
@@ -974,13 +996,16 @@ impl<'o> Art<'o> {
             }
         }
         // First, as a link at the last depth may lead to art copied here.
-        self.take_unfollowed(unfollowed, &mut around);
+        self.take_unfollowed(unfollowed, false, &mut around);
+        // Last, as the images of what is copied anyway are kept.
+        self.take_unfollowed(for_html, true, &mut around);
         let mut uses = std::mem::take(&mut self.uses);
         uses.retain(|_, to| self.is_taken(*to, own));
         self.uses = uses;
         let mut links = std::mem::take(&mut own.links);
         links.retain(|link| self.is_taken(link.to, own));
         own.links = links;
+        self.keep_images(self.uses.values().copied().chain(own.links.iter().map(|link| link.to)).collect());
     }
 
     /// Follow the external links shown by `start`, returning the elements to visit in other files.
@@ -1227,7 +1252,11 @@ impl<'o> Art<'o> {
         if let Some(id) = link.strip_prefix('#') {
             return format!("#{}", self.id_in(place.0, id)).into();
         }
-        file.and_then(|file| file.image(element, link)).map_or(link.into(), Cow::Owned)
+        match file.and_then(|file| Some((file, file.image(element, link)?))) {
+            Some((file, _)) if file.without_image.contains(&place.1) => files::NO_IMAGE.into(),
+            Some((_, image)) => image.into(),
+            None => link.into(),
+        }
     }
 
     /// The links the images copied are written with.
@@ -1237,7 +1266,7 @@ impl<'o> Art<'o> {
             let (_, link) = element.attributes.iter().find(|(name, _)| name == "href")?;
             file.image(element, link)
         };
-        self.files.iter().flat_map(|file| file.taken.iter().filter_map(move |n| image(file, n))).collect()
+        self.files.iter().flat_map(|file| file.taken.difference(&file.without_image).filter_map(move |n| image(file, n))).collect()
     }
 }
 

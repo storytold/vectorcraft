@@ -545,7 +545,7 @@ fn isolate_object(s: &mut Session, p: &Value) -> Result<Value> {
     if prev != Some(isolation)
         && let Some(name) = layer_name
     {
-        s.toast(crate::cmd::toast::Toast::new(format!("Layer [{name}] entered isolation mode."), crate::cmd::toast::Level::Info));
+        s.toast(crate::cmd::toast::Toast::own(format!("Layer [{name}] entered isolation mode."), crate::cmd::toast::Level::Info));
     }
     ok()
 }

@@ -696,6 +696,11 @@ impl ColorsShown {
     }
 }
 
+/// Whether the preview of a file shows the same colors in the color settings `a` and `b`.
+pub(crate) fn previews_alike(a: &cms::Cms, b: &cms::Cms) -> bool {
+    ColorsShown::of(a) == ColorsShown::of(b)
+}
+
 /// A file read for placing.
 #[derive(Clone)]
 struct Remembered {
@@ -1347,7 +1352,8 @@ fn verified_placed_file(
 /// the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored. Art that nests too deep there is merged or left out, as placing
-/// does, and `warnings` get the notes of that, each once.
+/// does, and `warnings` get the notes of that, each once. Random effects follow the new ids of their
+/// objects.
 pub(crate) fn expand(d: &mut Document, id: NodeId, warnings: &mut Vec<String>, cmd: &str) -> Result<()> {
     let mut passes = Passes { warnings: std::mem::take(warnings), ..Default::default() };
     let done = expand_all(d, &[id], &mut passes, cmd, |_, _| Ok(()));
@@ -1367,11 +1373,15 @@ pub(crate) struct Passes {
     pub(crate) discard_paint: bool,
     /// The placed documents and blends that Object › Expand leaves as they are.
     pub(crate) kept: HashSet<NodeId>,
+    /// Fix random effects at the results they have on the canvas
+    /// ([`settle_random`](vectorcraft_render::effects::settle_random)), as Object › Expand does.
+    pub(crate) settle: bool,
 }
 
 impl Passes {
+    /// What Object › Expand starts with.
     pub(crate) fn new(discard_paint: bool) -> Self {
-        Self { discard_paint, ..Self::default() }
+        Self { discard_paint, settle: true, ..Self::default() }
     }
 }
 
@@ -1431,6 +1441,10 @@ fn expand_copies(
     drop(bytes);
     if flows_between_layers && !passes.warnings.iter().any(|w| w == FLOWS_BETWEEN_LAYERS) {
         passes.warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
+    }
+    if passes.settle {
+        vectorcraft_flatten::settle_resources(&mut src);
+        nodes.iter_mut().for_each(vectorcraft_render::effects::settle_random);
     }
     let spent = passes.spent.entry(file_id(p)).or_default();
     // The transforms the copies are placed by, and the one of each copy.
