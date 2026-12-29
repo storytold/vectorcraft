@@ -49,6 +49,30 @@ fn sampler_above_the_field_previews_and_cancel_restores_the_original() {
 }
 
 #[test]
+fn screen_sample_replaces_a_picked_swatch() {
+    let (mut app, ctx) = app();
+    let ink = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    app.run("swatch.new", json!({"name": "Own", "color": color_json(&ink)})).unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Own");
+    assert_eq!(paint_of(&app, false), Paint::solid(ink));
+
+    let owner = super::owner(id(&app));
+    assert_eq!(screen_color::hold(&mut app, &ctx, owner, ScreenPickGesture::Clicked), None);
+    assert!(app.screen_pick.busy());
+    let green = Srgba { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    for _ in 0..2 {
+        app.screen_pick.tick_with(&ctx, screen_color::target(&ctx), &|| Box::new(StillCapture::color(green)));
+    }
+    let sampled = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    frame(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), sampled, "the preview");
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), sampled, "OK");
+}
+
+#[test]
 fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
     for stroke in [false, true] {
         let (mut app, ctx) = app();
@@ -155,6 +179,85 @@ fn ok_writes_inks_that_show_the_color_it_opened_with() {
     assert_eq!(paint_of(&app, false).color(), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
 }
 
+/// Picks the swatch `name` of the document in the Color Swatches view of the newest picker, then runs a pass.
+fn pick_swatch_named(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str) {
+    let open = app.color_dialogs.pickers.last().unwrap();
+    let index = open.view[0].2.iter().position(|swatch| swatch.name == name).unwrap();
+    let id = open.id;
+    app.dialogs().unwrap().with(|h| h.set_json_field(ctx, id, "swatch", json!([0, index])).unwrap());
+    frame(app, ctx);
+}
+
+/// A picked swatch reaches the art in its own values, also in the preview, and without a link to the swatch.
+#[test]
+fn a_picked_swatch_paints_in_its_own_values() {
+    let cmyk = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    let lab = Color::lab(55.0, 60.0, 35.0);
+    for (color, global, spot) in [(cmyk, false, false), (cmyk, true, false), (lab, true, true)] {
+        for stroke in [false, true] {
+            let case = format!("global {global}, spot {spot}, stroke {stroke}");
+            let (mut app, ctx) = app();
+            app.run("swatch.new", json!({"name": "Own", "color": color_json(&color), "global": global, "spot": spot})).unwrap();
+            app.run(set_cmd(stroke), json!({"color": "#808080"})).unwrap();
+            app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+            frame(&mut app, &ctx);
+            pick_swatch_named(&mut app, &ctx, "Own");
+            assert_eq!(paint_of(&app, stroke), Paint::solid(color), "{case}: the preview");
+            ok(&mut app, &ctx);
+            assert_eq!(paint_of(&app, stroke), Paint::solid(color), "{case}: OK");
+        }
+    }
+}
+
+/// A gradient stop and an artboard take a picked swatch in its own values too.
+#[test]
+fn a_picked_swatch_keeps_its_values_on_a_gradient_stop_and_an_artboard() {
+    let ink = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    let (mut app, ctx) = app();
+    app.run("swatch.new", json!({"name": "Own", "color": color_json(&ink)})).unwrap();
+    app.run("ui.colorPicker", json!({"artboard": 0})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Own");
+    ok(&mut app, &ctx);
+    assert_eq!(app.session.doc().unwrap().doc.artboards[0].color, Some(ink));
+
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Own");
+    ok(&mut app, &ctx);
+    let Paint::Gradient(paint) = paint_of(&app, false) else { panic!("the fill stays a gradient") };
+    assert_eq!(paint.gradient.stops.iter().map(|stop| stop.color).collect::<Vec<_>>(), [Color::WHITE, ink]);
+}
+
+/// OK on a swatch with the color the fill opened with keeps the fill and its link; one that only looks the same is a change.
+#[test]
+fn a_picked_swatch_is_compared_with_the_opening_color_in_its_own_values() {
+    let (mut app, ctx) = app();
+    let ink = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    app.run("swatch.new", json!({"name": "Ink", "color": color_json(&ink), "global": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Gray Black", "color": color_json(&Color::gray(1.0))})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Ink"})).unwrap();
+    let (linked, before) = (paint_of(&app, false), undo_len(&app));
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Ink");
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), linked, "the link stays");
+    assert_eq!(undo_len(&app), before, "no undo step");
+
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Gray Black");
+    assert_eq!(paint_of(&app, false), Paint::solid(Color::gray(1.0)), "the preview");
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), Paint::solid(Color::gray(1.0)));
+}
+
 /// Renames keep the opening color for comparison while OK resolves the current linked paint.
 /// Twelve fresh documents exercise both paint kinds and swatch kinds through three command routes.
 #[test]
@@ -218,6 +321,29 @@ fn freeform_gradient_picker_edits_selected_point() {
     let sel = app.session.selected_freeform_point().unwrap();
     assert_eq!(pts.points[sel].color.to_hex(), "#abcdef");
     assert_eq!(undo_len(&app), before + 1);
+}
+
+#[test]
+fn freeform_gradient_picker_keeps_cmyk_swatch_values() {
+    let (mut app, ctx) = app();
+    let ink = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    app.run("swatch.new", json!({"name": "Own", "color": color_json(&ink)})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+    app.run("paint.freeform.addPoint", json!({"at": [35, 35], "color": "#123456"})).unwrap();
+    let selected = app.session.selected_freeform_point().unwrap();
+    let colors = |app: &VectorcraftApp| {
+        let Paint::Gradient(g) = paint_of(app, false) else { panic!("expected freeform gradient") };
+        crate::panels::gradient::shown_points(&g).points.iter().map(|point| point.color).collect::<Vec<_>>()
+    };
+    let mut expected = colors(&app);
+    expected[selected] = ink;
+
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Own");
+    assert_eq!(colors(&app), expected, "the preview");
+    ok(&mut app, &ctx);
+    assert_eq!(colors(&app), expected, "OK");
 }
 
 #[test]
@@ -463,6 +589,21 @@ fn a_cmyk_documents_swatch_view_draws_printable_colors_and_picks_stored_ones() {
 
     let mut panel = swatch_view_panel("rgb", open_fill);
     assert_eq!(previews_of(&mut panel, VIVID), 1, "an RGB document's view shows the swatch itself");
+}
+
+/// A fill takes a Lab swatch in its own values, so the swatch draws as those print and not as its sRGB color prints.
+#[test]
+fn a_cmyk_documents_fill_picker_draws_a_lab_swatch_as_its_own_values_print() {
+    let lab = Color::lab(50.0, 90.0, -90.0);
+    let mut panel = swatch_view_panel("cmyk", |app| {
+        app.run("swatch.edit", json!({"name": "Vivid", "color": color_json(&lab), "keepModel": true})).unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+    });
+    let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&panel.app().session.doc().unwrap().doc);
+    let own = crate::panels::color::printable_native_display(&profiles, &lab, srgba(&lab));
+    let clipped = gamut_of(profiles).nearest(srgba(&lab)).unwrap();
+    assert!(!own.same_rgb8(clipped), "the sRGB color of the swatch prints differently");
+    assert_eq!(crate::tests::panel_harness::previews_of(&mut panel, Color::rgb(own.r, own.g, own.b)), 1);
 }
 
 /// A CMYK document's picker draws screen colors raw and art colors as they print.

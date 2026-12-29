@@ -279,6 +279,12 @@ pub(crate) fn refuse_locked(d: &vectorcraft_doc::Document, indices: &[usize]) ->
     }
 }
 
+/// An error of command `cmd` when the new rectangles `now` move an artboard of `d` off the drawing area
+/// ([`vectorcraft_doc::Document::moves_artboard_off_drawing_area`]).
+pub(crate) fn refuse_off_drawing_area(d: &vectorcraft_doc::Document, now: &[(usize, Rect)], cmd: &str) -> Result<()> {
+    if d.moves_artboard_off_drawing_area(now) { Err(bad(cmd, crate::ARTBOARD_OFF_DRAWING_AREA_ERR)) } else { Ok(()) }
+}
+
 /// Does locked and hidden art go with an artboard (`lockedAndHidden` param, else prefs
 /// moveLockedWithArtboard)? Noted in the journal when `art` goes along, so a replay takes the same
 /// art whatever the preference is then.
@@ -427,6 +433,7 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
     let clip = Clipboard { source_artboard: boards.first().map(|a| a.rect), artboards: boards, ..Clipboard::copy(st, &art, false) };
     let copied = clip.nodes.len();
     if cut {
+        clip.check_mask_copies(1)?;
         s.edit("Cut Artboard", |d, sel| {
             super::layer::remove_artboards(d, sel, &indices)?;
             d.remove_many(&art)?;
