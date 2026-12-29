@@ -17,6 +17,7 @@ use write_fonts::types::{FWord, Version16Dot16};
 use crate::FontFace;
 pub(crate) use crate::sfnt::cmap;
 use crate::sfnt::{os2_for, sfnt};
+use crate::table_order;
 
 /// What a font's licence lets a document do with it (OS/2 `fsType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,17 +139,22 @@ impl FontFace {
     }
 
     /// The font file to take a subset of the face from, and the face's index in it: the face's own
-    /// file ([`Self::file_data`]), or a copy of the face alone when its `post` table is damaged: cut
-    /// inside its header, or of version 2 without a name index for every glyph. The subsetter can fail
-    /// on such a table. The copy has one without glyph names, which keeps the header's whole fields. `None` when the copy can't be made.
+    /// file ([`Self::file_data`]), or a copy of the face alone when its tables are listed
+    /// out of order or its `post` table is damaged: cut inside its header, or of version 2 without a
+    /// name index for every glyph. The subsetter can fail on such a file. The copy has its tables in
+    /// order, and a `post` table without glyph names, which keeps the header's whole fields, in place
+    /// of a damaged one. `None` when the copy can't be made.
     pub fn subset_source(&self) -> Option<(Cow<'_, [u8]>, u32)> {
         let font = self.skrifa()?;
         let glyphs = font.maxp().map_or(0, |m| m.num_glyphs());
-        if font.table_data(POST).is_none_or(|post| post_is_whole(post.as_bytes(), glyphs)) {
+        let whole_post = font.table_data(POST).is_none_or(|post| post_is_whole(post.as_bytes(), glyphs));
+        if whole_post && table_order::in_order(&font) {
             return Some((Cow::Borrowed(self.data()), self.index()));
         }
         let mut tables = tables(&font);
-        put(&mut tables, POST, Cow::Owned(nameless_post(&font)?));
+        if !whole_post {
+            put(&mut tables, POST, Cow::Owned(nameless_post(&font)?));
+        }
         Some((Cow::Owned(sfnt(font.table_directory.sfnt_version(), tables)?), 0))
     }
 }

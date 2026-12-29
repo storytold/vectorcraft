@@ -367,13 +367,18 @@ fn moves_past_the_range_of_tracking_start_type_of_their_own() {
         let far = gap(show);
         assert!((far - want).abs() < 0.05, "{show}: {far} {want}");
     }
-    let r = read("/Helvetica findfont 2 scalefont setfont 50 20 moveto { pop pop 30 0 rmoveto currentpoint 2 2 rectfill } (AB) kshow");
-    let kinds: Vec<bool> = all(&r.document)
-        .iter()
-        .filter(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Path { .. }))
-        .map(|n| matches!(n.kind, NodeKind::Text(_)))
-        .collect();
-    assert_eq!(kinds, [true, true, false]);
+    // Moves along the baseline, and off it.
+    for off in [0, 6] {
+        let r = read(&format!(
+            "/Helvetica findfont 2 scalefont setfont 50 20 moveto {{ pop pop 30 {off} rmoveto currentpoint 2 2 rectfill }} (AB) kshow"
+        ));
+        let kinds: Vec<bool> = all(&r.document)
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Path { .. }))
+            .map(|n| matches!(n.kind, NodeKind::Text(_)))
+            .collect();
+        assert_eq!(kinds, [true, true, false], "{off}");
+    }
     // The type keeps the color it was shown in, whatever the procedure sets.
     let set = "/Helvetica findfont 2 scalefont setfont 0 0 1 setrgbcolor 50 20 moveto";
     let fills = |show: &str| -> Vec<_> { texts(&read(&format!("{set} {show}"))).iter().map(|t| t.runs[0].style.fill.clone()).collect() };
@@ -417,6 +422,26 @@ fn kshow_procedures_kern_live_type() {
         .map(|n| matches!(n.kind, NodeKind::Text(_)))
         .collect();
     assert_eq!(kinds, [true, false]);
+}
+
+#[test]
+fn kshow_off_the_baseline_uses_each_letters_paint_and_matrix() {
+    let set = "/Helvetica findfont 20 scalefont setfont 0 0 1 setrgbcolor 20 40 moveto";
+    let adjust = "1 0 0 setrgbcolor 2 1 scale 0 6 rmoveto";
+    let separate = read(&format!("{set} (A) show {adjust} (B) show"));
+    let together = read(&format!("{set} {{ pop pop {adjust} }} (AB) kshow"));
+    let expected = texts(&separate);
+    let actual = texts(&together);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(actual.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["A", "B"]);
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.first_style().fill, expected.first_style().fill);
+        let a = actual.xf.as_coeffs();
+        let b = expected.xf.as_coeffs();
+        for (n, (x, y)) in a.into_iter().zip(b).enumerate() {
+            assert!((x - y).abs() < 1e-6, "{n}: {a:?} vs {b:?}");
+        }
+    }
 }
 
 /// Characters the installed font would join in a ligature (`fi`) keep the places the file gives

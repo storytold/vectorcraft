@@ -74,23 +74,16 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document open")?;
     let mut links = linked_rows(&check, &st.doc);
     // Embedded images have no link: each gets a row of its own, named as the Links panel lists it.
-    let linked: Vec<&Value> = links.iter().flat_map(|l| &l.ids).collect();
-    let mut embedded: Vec<Value> = vec![];
-    for id in ids.iter().filter(|id| !linked.contains(id)) {
-        if !embedded.contains(id) {
-            embedded.push(id.clone());
-        }
-    }
+    let mut listed: HashSet<&Value> = links.iter().flat_map(|l| &l.ids).collect();
+    let embedded: Vec<Value> = ids.iter().filter(|id| listed.insert(*id)).cloned().collect();
     if !embedded.is_empty() {
         let list = app.session.execute("links.list", &json!({})).map_err(|e| e.to_string())?;
-        let rows = list["links"].as_array().cloned().unwrap_or_default();
+        let mut rows = HashMap::new();
+        for row in list["links"].as_array().into_iter().flatten() {
+            rows.entry(&row["id"]).or_insert(row);
+        }
         for id in embedded {
-            let name = rows
-                .iter()
-                .find(|r| r["id"] == id)
-                .and_then(|r| r["name"].as_str())
-                .ok_or_else(|| format!("no image or placed document with id {id}"))?
-                .to_owned();
+            let name = rows.get(&id).and_then(|r| r["name"].as_str()).ok_or_else(|| format!("no image or placed document with id {id}"))?.to_owned();
             links.push(LinkRow { name, ids: vec![id], ..LinkRow::default() });
         }
     }

@@ -299,6 +299,33 @@ fn pdf_resolution_cap_stays_quiet_when_small_effect_meets_requested_ppi() {
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
 
+/// A Rasterize effect finer than the document's raster effects is reported when its image is made
+/// coarser than it asks for, alone and with another raster effect, also when the image is still finer
+/// than the document's raster effects. A small one gets its resolution and no warning.
+#[test]
+fn pdf_resolution_cap_warns_of_a_rasterize_effect_finer_than_the_document() {
+    let rasterize = || Effect { params: json!({"useDocumentResolution": false, "resolution": 2400}), ..fine_rasterize() };
+    let sharp = || Effect { params: json!({"radius": 0.0}), ..blur() };
+    for (width, capped) in [(1200.0, true), (20.0, false)] {
+        for list in [vec![rasterize()], vec![rasterize(), sharp()]] {
+            let mut d = Document::new(1300.0, 100.0);
+            d.raster_effects_ppi = 72.0;
+            let mut n = rect(&mut d, Rect::new(20.0, 20.0, 20.0 + width, 22.0), Color::BLACK);
+            n.appearance.effects = list.clone();
+            let id = n.id;
+            add(&mut d, n);
+
+            let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+
+            assert!(String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"), "{width} {list:?}");
+            let named = format!("object {}: requested 2400.0 ppi", id.0);
+            let reductions: Vec<_> = r.warnings.iter().filter(|w| w.contains("ppi")).collect();
+            assert_eq!(reductions.len(), usize::from(capped), "{width} {list:?}: {:?}", r.warnings);
+            assert!(reductions.iter().all(|w| w.contains(&named) && w.contains("each side")), "{width} {list:?}: {reductions:?}");
+        }
+    }
+}
+
 /// The image of a Rasterize effect has the resolution that effect asks for, so one coarser than the
 /// document's raster effects is not the cap's: alone, moved, or made of an earlier one's image.
 #[test]

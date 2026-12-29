@@ -5,7 +5,7 @@
 //! with a click and edited in the entry box above the sheet: Enter writes the text into the cell and
 //! moves down, Tab off the box moves right, Shift with either the other way, and the arrow keys move
 //! between the sheet's cells. Pasting tab- or line-separated text into the sheet fills the cells from
-//! the picked one. Import Data reads a tab-separated text file, Transpose row/column swaps rows and
+//! the picked one. Import Data reads a text file separated by tabs, semicolons or commas, Transpose row/column swaps rows and
 //! columns, Switch x/y swaps a scatter graph's y and x columns, Cell Style sets the number of
 //! decimals the sheet shows and the width of every column, dragging a column's right edge sets that
 //! column's width (in whole digits, 0 to 20, as Cell Style), and Revert reads the graph's data
@@ -258,7 +258,7 @@ pub(crate) fn data_from_grid(grid: &Grid) -> Value {
     vectorcraft_engine::cmd::graph_data_from_grid(grid)
 }
 
-/// Text from a file or the clipboard as cells ([`vectorcraft_engine::cmd::graph_grid_from_text`]).
+/// Text from a file as cells ([`vectorcraft_engine::cmd::graph_grid_from_text`]).
 pub(crate) fn grid_from_text(text: &str) -> Grid {
     vectorcraft_engine::cmd::graph_grid_from_text(text)
 }
@@ -339,9 +339,10 @@ fn replace_grid(sheet: &mut Sheet, g: Grid) {
     sheet.grid = g;
 }
 
-/// Paste: text with tabs or line breaks fills the cells from the cell `at`.
+/// Paste: text with tabs or line breaks fills the cells from the cell `at`
+/// ([`vectorcraft_engine::cmd::graph_block_from_text`]).
 fn paste_block(sheet: &mut Sheet, at: (usize, usize), text: &str) {
-    for (r, row) in grid_from_text(text).into_iter().enumerate() {
+    for (r, row) in vectorcraft_engine::cmd::graph_block_from_text(text, at).into_iter().enumerate() {
         for (c, t) in row.into_iter().enumerate() {
             set_cell_at(sheet, at.0 + r, at.1 + c, &t);
         }
@@ -1302,6 +1303,11 @@ mod tests {
             paste_block(&mut d.sheet, active(&d.state), "8\t9\n10\t11\n");
             load(&d.sheet, &d.state, &mut d.entry);
             assert_eq!((cell_of(&d.sheet.grid, 1, 1), cell_of(&d.sheet.grid, 2, 2), d.entry.text.clone()), ("8".into(), "11".into(), "8".into()));
+            // Values with a decimal comma get a point, and labels stay as they are, by the cells they go into.
+            paste_block(&mut d.sheet, (1, 1), "1,5;2\n3;4,5\n");
+            assert_eq!((cell_of(&d.sheet.grid, 1, 1), cell_of(&d.sheet.grid, 2, 2)), ("1.5".into(), "4.5".into()));
+            paste_block(&mut d.sheet, (1, 0), "2,5;2\n3,5;4,5\n");
+            assert_eq!((cell_of(&d.sheet.grid, 2, 0), cell_of(&d.sheet.grid, 2, 1)), ("3,5".into(), "4.5".into()));
             replace_grid(&mut d.sheet, vec![]);
         });
         // Revert reads the graph again.

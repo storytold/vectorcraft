@@ -549,6 +549,35 @@ impl<'d, 'a> Build<'d, 'a> {
         false
     }
 
+    /// Whether an object made of `nodes` others and `elements` path elements fits; false (with a warning) when
+    /// it doesn't. Nothing is charged.
+    fn has_room(&mut self, nodes: usize, elements: usize) -> bool {
+        if self.nodes.saturating_add(nodes) >= self.most.nodes {
+            self.warn(TOO_MANY);
+            return false;
+        }
+        if self.elements.saturating_add(elements) > self.most.elements {
+            self.warn(TOO_MANY_POINTS);
+            return false;
+        }
+        true
+    }
+
+    /// Charge an instance of the symbol `name` and its copy of the name; false (with a warning) when they
+    /// don't fit.
+    fn charge_instance(&mut self, name: &str) -> bool {
+        let before = self.text_bytes;
+        // The name can find the memory short, which leaves the limits of one chunk.
+        let named = self.nodes < self.most.nodes && self.charge_text(name.len());
+        if self.nodes < self.most.nodes {
+            self.nodes += usize::from(named);
+            return named;
+        }
+        self.text_bytes = before;
+        self.warn(TOO_MANY);
+        false
+    }
+
     /// Charge `elements` against the path point budget; false (with a warning) when they don't fit.
     fn charge_elements(&mut self, elements: usize) -> bool {
         let before = self.elements;
@@ -1478,6 +1507,7 @@ impl<'d, 'a> Build<'d, 'a> {
             self.warn(TOO_MANY);
             return None;
         }
+        let before = self.cost();
         let mut node = match &it.geom {
             Geom::Path { bp, fill, width } => self.path(bp, if *fill { Look::Fill } else { Look::Line }, *width, &it.props, map, inh)?,
             Geom::Shaded { bp, shade: Shade::Gradient(g) } => self.path(bp, Look::Gradient(g), 0.0, &it.props, map, inh)?,
@@ -1487,6 +1517,12 @@ impl<'d, 'a> Build<'d, 'a> {
             Geom::Insert(ins) => return self.insert(ins, &it.props, map, inh, depth),
             Geom::Image(im) => self.image(im, map)?,
         };
+        // Its text, points or dashes can have found the memory short, which leaves the limits of one chunk.
+        if self.nodes >= self.most.nodes {
+            self.set_cost(before);
+            self.warn(TOO_MANY);
+            return None;
+        }
         node.opacity = self.opacity(&it.props, inh);
         self.nodes += 1;
         Some(node)
@@ -1711,13 +1747,8 @@ impl<'d, 'a> Build<'d, 'a> {
         // their own (`item` counts the group), and its points and the close are path elements: both
         // are checked against the limits before the points are read.
         let clip = im.clip.as_ref().filter(|c| !covers(c, w, h));
-        let elements = clip.map_or(0, |c| c.len().saturating_add(1));
-        if clip.is_some() && self.nodes.saturating_add(2) >= self.most.nodes {
-            self.warn(TOO_MANY);
-            return None;
-        }
-        if self.elements.saturating_add(elements) > self.most.elements {
-            self.warn(TOO_MANY_POINTS);
+        let (nodes, elements) = clip.map_or((0, 0), |c| (2, c.len().saturating_add(1)));
+        if !self.has_room(nodes, elements) {
             return None;
         }
         // In document space, or in a symbol's own space, where each instance places it.
@@ -1730,7 +1761,14 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         // Each image keeps its own copy of the path.
+        let before = self.text_bytes;
         if !self.charge_text(path.len()) {
+            return None;
+        }
+        // It can have found the memory short, which leaves the limits of one chunk. Nothing of the image is
+        // kept yet.
+        if !self.has_room(nodes, elements) {
+            self.text_bytes = before;
             return None;
         }
         let key = format!("{IMAGE_KEY}{}", vectorcraft_doc::links::hash_bytes(path.as_bytes()));
@@ -1843,18 +1881,13 @@ impl<'d, 'a> Build<'d, 'a> {
                     }
                     // Checked here, after the art drawn in its place: that art gets back the
                     // share of an unused symbol.
-                    if self.nodes >= self.most.nodes {
-                        self.warn(TOO_MANY);
-                        break;
-                    }
-                    if !self.charge_text(name.len()) {
+                    if !self.charge_instance(name) {
                         break;
                     }
                     if let Some(b) = inside {
                         self.clip_reach = Some(self.clip_reach.map_or(b, |r| r.union(b)));
                     }
                     *self.uses.entry(name.clone()).or_default() += 1;
-                    self.nodes += 1;
                     Some(Node::new(self.doc.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf }))
                 }
                 None => None,
@@ -2531,6 +2564,73 @@ mod tests {
             assert!(loops.path(&two, Look::Line, 0.0, &props(), Affine::IDENTITY, &Inherit::default()).is_none());
             assert_eq!((loops.nodes, loops.warnings), (MAX_NODES - 1, vec![TOO_MANY.to_string()]));
         });
+    }
+
+    /// Text that finds the memory short isn't drawn, nor is an instance whose name does, when the drawing is
+    /// past the objects of one chunk by then. Neither takes anything from the limits.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn an_object_whose_text_finds_the_memory_short_is_past_the_objects_of_one_chunk() {
+        let tags = craft_dxf::parse(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        // As much text as asks for the memory again.
+        let text = "x".repeat(MAX_TEXT_BYTES / MEMORY_CHECKS);
+        let set = TextItem {
+            text: text.clone(),
+            height: 1.0,
+            xf: Affine::IDENTITY,
+            width: 1.0,
+            justify: vectorcraft_doc::Justify::Left,
+            style: "STANDARD".into(),
+            family: None,
+            leading: None,
+            span: None,
+            column: None,
+        };
+        let item = Item::new(&props(), Geom::Text(set));
+        // The memory is asked for only past the limits of one chunk, so the drawing has one object more. It was
+        // asked for with that object, and the next time is with the text.
+        let full = || {
+            let mut b = Build::new(&d, &o).in_chunks(Chunks::of(2, 1));
+            b.nodes = MAX_NODES + 1;
+            b.memory_checks = b.nodes / (MAX_NODES / MEMORY_CHECKS);
+            b
+        };
+        let made = |free: u64| {
+            vectorcraft_doc::source::with_free(Some(free), None, || {
+                let (mut texts, mut instances) = (full(), full());
+                let drawn = texts.item(&item, Affine::IDENTITY, &Inherit::default(), 0).is_some();
+                let placed = instances.charge_instance(&text);
+                [(drawn, texts), (placed, instances)].map(|(made, b)| (made, b.nodes, b.text_bytes / text.len(), b.warnings))
+            })
+        };
+        let refused = (false, MAX_NODES + 1, 0, vec![TOO_MANY.to_string()]);
+        assert_eq!(made(0), [refused.clone(), refused]);
+        let kept = (true, MAX_NODES + 2, 1, Vec::<String>::new());
+        assert_eq!(made(u64::MAX), [kept.clone(), kept]);
+
+        // A clipped image is a group of two objects. One that isn't drawn doesn't widen its symbol's clips.
+        let image = ImageItem {
+            def: None,
+            insert: Point::ORIGIN,
+            u: craft_geom::Vec2::new(1.0, 0.0),
+            v: craft_geom::Vec2::new(0.0, 1.0),
+            size: [4.0; 2],
+            clip: Some(vec![Point::ORIGIN, Point::new(4.0, 0.0), Point::new(0.0, 4.0)]),
+            file: Some(Rc::new(reader::ImageFile { path: text.clone(), size: [4.0; 2] })),
+        };
+        let item = Item::new(&props(), Geom::Image(image));
+        let clipped = |free: u64| {
+            let mut b = Build::new(&d, &o).in_chunks(Chunks::of(2, 1));
+            (b.nodes, b.dash_values, b.in_symbol) = (MAX_NODES - 2, MAX_DASH_VALUES + 1, 1);
+            b.memory_checks = (MAX_NODES - 1) / (MAX_NODES / MEMORY_CHECKS) + b.dash_values / (MAX_DASH_VALUES / MEMORY_CHECKS);
+            let draw = || b.item(&item, Affine::IDENTITY, &Inherit::default(), 0).is_some();
+            let drawn = vectorcraft_doc::source::with_free(Some(free), None, draw);
+            (drawn, b.nodes, b.text_bytes / text.len(), b.clip_reach.is_some(), b.warnings)
+        };
+        assert_eq!(clipped(0), (false, MAX_NODES - 2, 0, false, vec![TOO_MANY.to_string()]));
+        assert_eq!(clipped(u64::MAX), (true, MAX_NODES + 1, 1, true, vec![]));
     }
 
     /// A block stops keeping items once memory is short and it has more than the limits of one chunk leave

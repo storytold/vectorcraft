@@ -449,7 +449,8 @@ impl Converter {
                     if more { Ok(()) } else { Err(CANCELED.into()) }
                 })
             });
-            if !more {
+            // Any other error, such as that the file changed, leaves no items to keep.
+            if !more && (cancel::is_cancelled() || read.as_ref().is_err_and(|why| why == CANCELED)) {
                 return Ok(items);
             }
             read?;

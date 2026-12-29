@@ -955,6 +955,32 @@ fn only_an_error_of_the_file_lets_it_be_another_format() {
     assert!(!blames(EngineError::Cancelled));
 }
 
+/// A PICT with a painted inversion warns only when placed in a CMYK document.
+#[test]
+fn placing_a_pict_warns_about_transfer_colors_only_in_cmyk() {
+    let words = |v: &[i16]| v.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    for color_mode in ["rgb", "cmyk"] {
+        for invert in [false, true] {
+            let mut picture = vec![0xA5; 512];
+            picture.extend(words(&[0, 0, 0, 50, 50, 0x11, 0x02FF, 0x0C00, -1, 0]));
+            picture.extend([0; 20]);
+            picture.extend(words(&[0x1A, -1, 0, 0, 0x31, 0, 0, 20, 20]));
+            if invert {
+                picture.extend(words(&[0x33, 10, 10, 30, 30]));
+            }
+            picture.extend(words(&[0xFF]));
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"colorMode": color_mode})).unwrap();
+            let art = s.execute("file.place", &json!({"name": "transfer.pict", "dataBase64": vectorcraft_format::base64_encode(&picture)})).unwrap();
+            assert_eq!(art["format"], "pict");
+            assert_eq!(
+                art["warnings"].as_array().unwrap().iter().any(|w| w == "PICT transfer modes can change colors in a CMYK document"),
+                invert && color_mode == "cmyk"
+            );
+        }
+    }
+}
+
 /// A file on disk that looks like a FreeHand drawing and can't be read as one opens as the picture it is.
 #[test]
 fn a_picture_that_looks_like_a_freehand_drawing_opens_from_disk() {

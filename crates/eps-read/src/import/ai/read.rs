@@ -1676,14 +1676,15 @@ impl<'a> Reader<'a> {
         if r.names.cmyk
             && let Some(mut header) = header
         {
-            let of_type: Vec<_> =
-                r.type_colors().into_iter().filter_map(|(_, (_, named))| named.as_ref()).map(|n| (n.name.clone(), n.color)).collect();
-            r.names.add_inks(of_type.into_iter());
+            let of_type: Vec<_> = r.type_colors().into_iter().filter_map(|(_, (_, named))| named.clone()).collect();
+            r.names.type_before_mesh(&of_type);
+            r.names.add_inks(of_type.iter().map(|n| (n.name.clone(), n.color)));
             header.extend_custom_colors(program_colors.iter().cloned());
             // An RGB one keeps its place, as its swatch does: [`obj::Names::ink`] gives only CMYK colors.
             r.names.add_inks(header.custom_colors.into_iter().map(|n| (n.name, n.color)));
-            let inks: Vec<_> = r.style_colors().map(|n| (n.name.clone(), n.color)).collect();
-            r.names.add_inks(inks.into_iter());
+            let styles: Vec<_> = r.style_colors().cloned().collect();
+            r.names.add_inks(styles.iter().map(|n| (n.name.clone(), n.color)));
+            r.names.add_sources(of_type.into_iter().chain(styles).filter_map(|n| Some((n.name, n.color, n.rgb?))));
         }
         r
     }

@@ -2296,8 +2296,9 @@ fn target_contents(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         let d = &st.doc;
         if displayed && st.selection.target.is_none() {
+            let mut listed: HashSet<NodeId> = roots.iter().copied().collect();
             for &id in &st.selection.objects {
-                if !roots.contains(&id) && d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. })) {
+                if d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. })) && listed.insert(id) {
                     roots.push(id);
                 }
             }
