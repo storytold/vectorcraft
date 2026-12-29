@@ -446,7 +446,7 @@ fn check_options(cmd: &str, p: &Value, xml_id: bool) -> Result<()> {
     {
         return Err(bad(cmd, "`dimImages` is a percentage or false"));
     }
-    let name = super::text_param(p, "name", cmd)?;
+    let name = super::recorded_text(p, "name", cmd)?;
     if xml_id
         && let Some(name) = name.filter(|n| !n.trim().is_empty())
         && !vectorcraft_doc::xml_id::is_valid(name)
@@ -717,7 +717,7 @@ fn highlight(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.highlight";
     let mut ids = ids_param(p, "ids", C)?.ok_or_else(|| bad(C, "missing ids"))?;
     ids.truncate(MAX_ROWS);
-    let mode = super::text_param(p, "mode", C)?.unwrap_or("set");
+    let mode = super::recorded_text(p, "mode", C)?.unwrap_or("set");
     let st = s.doc_mut()?;
     ids.retain(|id| st.doc.node(*id).is_some());
     let mut rows = st.highlighted_rows();
@@ -1121,7 +1121,7 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     };
     ids.truncate(MAX_ROWS);
     let target = object_param(p, "target", C)?.ok_or_else(|| bad(C, "missing target"))?;
-    let place = match super::text_param(p, "place", C)?.unwrap_or("inside") {
+    let place = match super::recorded_text(p, "place", C)?.unwrap_or("inside") {
         "above" => Place::Above,
         "below" => Place::Below,
         "inside" | "into" => Place::Inside,
@@ -1245,7 +1245,7 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Null) => None,
         _ => object_param(p, "parent", C)?,
     };
-    let index = super::index_opt(p, "index", C)?.unwrap_or(usize::MAX);
+    let index = super::recorded_index(p, "index", C)?.unwrap_or(usize::MAX);
     let plan = NodeMove::plan(&s.doc()?.doc, id, parent, index, C)?;
     s.edit(plan.label(), |d, sel| plan.apply(d, sel))?;
     ok()

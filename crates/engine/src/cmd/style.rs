@@ -23,7 +23,9 @@ use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle,
 use vectorcraft_render::effects;
 
 use super::paint::expands;
-use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, str_param, switch_or, unique_name};
+use super::{
+    CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, recorded_switch_or, str_param, switch_or, unique_name,
+};
 use crate::EngineError;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -491,7 +493,7 @@ fn style_new(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn style_delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.delete";
-    let names: Vec<String> = match (super::texts_param(p, "names", C)?, super::text_param(p, "name", C)?) {
+    let names: Vec<String> = match (super::recorded_texts(p, "names", C)?, super::recorded_text(p, "name", C)?) {
         (Some(names), _) => names.into_iter().map(str::to_string).collect(),
         (None, Some(n)) => vec![n.to_string()],
         (None, None) => return Err(bad(C, "missing name")),
@@ -583,7 +585,7 @@ fn style_redefine(s: &mut Session, p: &Value) -> Result<Value> {
             let d = &s.doc()?.doc;
             // A series group that holds nothing of its own is redefined from the topmost of its paths, which a style links.
             let n = super::appearance::look_holder(d, n);
-            let i = match super::text_param(p, "name", cmd)? {
+            let i = match super::recorded_text(p, "name", cmd)? {
                 Some(name) => style_index(d, name)?,
                 None => n
                     .extras()
@@ -744,7 +746,7 @@ fn style_sort(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn style_merge(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "graphicStyle.merge";
-    let names = super::texts_param(p, "names", cmd)?.unwrap_or_default();
+    let names = super::recorded_texts(p, "names", cmd)?.unwrap_or_default();
     if names.len() < 2 {
         return Err(bad(cmd, "give two or more style `names`"));
     }
@@ -789,8 +791,6 @@ fn style_move(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_set_options(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(on) = p.get("overrideCharColor").and_then(Value::as_bool) {
-        s.prefs.override_char_color = on;
-    }
+    s.prefs.override_char_color = recorded_switch_or(p, "overrideCharColor", s.prefs.override_char_color, "graphicStyle.setOptions")?;
     Ok(json!({ "overrideCharColor": s.prefs.override_char_color }))
 }

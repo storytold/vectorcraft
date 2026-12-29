@@ -687,6 +687,95 @@ fn letters_fill_alike_unless_opposite_ones_meet() {
     assert!(!alike([&letter, &twice], true), "counters that overlap");
     assert!(!alike([&letter, &crossed], true), "lobes that cancel out");
     assert!(!alike([&letter, &unequal], true), "lobes of unequal area");
+    // The top side of a square of 1000 units with a loop 0.15 units high that runs against it.
+    let square = |top: &str| kurbo::BezPath::from_svg(&format!("M6 0 L1006 0 L1006 1000 {top} L6 1000 Z")).unwrap();
+    assert!(alike([&letter, &square("L500 1000")], true), "a plain square");
+    assert!(!alike([&letter, &square("L500 1000 C499.8 1000.2 500.2 1000.2 500 1000")], true), "a small loop");
+
+    // On paths of their own, letters fill what they fill on one path, unless opposite ones meet.
+    let alone = |outlines: [&kurbo::BezPath; 2]| {
+        let mut paths = TypePaths::default();
+        outlines.iter().for_each(|outline| paths.push(outline, false));
+        paths.letters_fill_alone()
+    };
+    assert!(alone([&letter, &bar(6.0)]), "one way");
+    assert!(alone([&letter, &bar(40.0).reverse_subpaths()]), "apart");
+    assert!(!alone([&bar(0.0), &bar(2.0).reverse_subpaths()]), "opposite");
+}
+
+/// A stroke follows the outside of a letter where two contours that run one way overlap, wherever they
+/// lie among the others.
+#[test]
+fn contours_overlap_as_their_boxes_do() {
+    let mut seed = 1_u32;
+    let mut below = |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f64::from((seed >> 16) % n)
+    };
+    let mut met = 0;
+    for case in 0..200 {
+        let boxes: Vec<Rect> = (0..4)
+            .map(|_| {
+                let (x, y) = (below(60), below(60));
+                Rect::new(x, y, x + 5.0 + below(15), y + 5.0 + below(15))
+            })
+            .collect();
+        let overlap = boxes.iter().enumerate().any(|(i, a)| boxes[i + 1..].iter().any(|b| a.intersect(*b).area() > 0.0));
+        let glyph: kurbo::BezPath = boxes.iter().flat_map(|b| b.to_path(0.1)).collect();
+        assert_eq!(stroke_boundary(&glyph).is_some(), overlap, "case {case}: {boxes:?}");
+        met += usize::from(overlap);
+    }
+    assert!((1..200).contains(&met), "{met} cases overlap");
+    // The part in the opening of a frame runs against it.
+    let mut frame: kurbo::BezPath = Rect::new(0.0, 0.0, 40.0, 40.0).to_path(0.1);
+    frame.extend(Rect::new(10.0, 10.0, 30.0, 30.0).to_path(0.1).reverse_subpaths());
+    assert!(stroke_boundary(&frame).is_none());
+}
+
+/// A stroke at 0% opacity shows nothing, so the fill beside it keeps the contours of the fonts. An
+/// Outline Stroke effect on the type, around it or on its fill takes the outside of the letters for the
+/// top stroke, also at 0% opacity or hidden beside the separated fill.
+#[test]
+fn a_stroke_that_shows_nothing_counts_only_for_outline_stroke() {
+    let plain = CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let t = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, true, plain).unwrap();
+    let mut n = Node::new(NodeId(7), NodeKind::Text(Box::new(t)));
+    let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+    let stroke = |opacity| AppearanceItem::Stroke(StrokeLayer { opacity, ..StrokeLayer::new(Paint::solid(red()), 4.0) });
+    let fill = || AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let own = |n: &Node| painted(outline_text_to_paint(n).unwrap().children().unwrap()).pop().unwrap();
+    let (fonts, outside) = ((4, vec![true, false]), (2, vec![true, false]));
+
+    for (opacity, id, want) in [(1.0, "path.offsetPath", &outside), (0.0, "path.offsetPath", &fonts), (0.0, "path.outlineStroke", &outside)] {
+        n.appearance.items = vec![fill(), stroke(opacity)];
+        n.appearance.effects = vec![effect(id)];
+        assert_eq!(&own(&n), want, "{id} on the type, the stroke at {opacity}");
+        n.appearance.effects.clear();
+        let mut group = Node::group(NodeId(8), vec![std::sync::Arc::new(n.clone())]);
+        group.appearance.effects = vec![effect(id)];
+        let _later = raster::LaterGroups::enter(&group);
+        assert_eq!(&own(&n), want, "{id} around the type, the stroke at {opacity}");
+    }
+
+    n.appearance.items = vec![fill(), stroke(1.0)];
+    n.appearance.items[0].effects_mut().push(effect("path.outlineStroke"));
+    let fills = n.only_fills();
+    assert!(fills.appearance.stroke().is_some_and(|stroke| !stroke.visible), "the separated fill keeps the stroke hidden");
+    assert_eq!(own(&fills), outside, "the fill alone");
+
+    // The effect of a fill that shows nothing does not count.
+    let mut clear = FillLayer { opacity: 0.0, ..FillLayer::new(Paint::solid(red())) };
+    clear.effects.push(effect("path.outlineStroke"));
+    n.appearance.items = vec![fill(), AppearanceItem::Fill(clear), stroke(0.0)];
+    assert_eq!(own(&n), (4, vec![true, true, false]), "a clear fill");
+
+    // A fill below the characters is on a path of its own, apart from a stroke above them.
+    n.appearance.items = vec![fill(), fill(), stroke(1.0)];
+    n.appearance.contents_index = Some(1);
+    n.appearance.effects = vec![effect("path.offsetPath")];
+    let art = outline_text_to_paint(&n).unwrap();
+    let rows = painted(art.children().unwrap());
+    assert_eq!([rows.first(), rows.last()], [Some(&(4, vec![true])), Some(&outside)]);
 }
 
 #[test]

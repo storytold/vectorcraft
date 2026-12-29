@@ -782,12 +782,12 @@ fn object_paints(d: &Document, spots: &HashSet<&str>, members: &HashSet<*const N
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "document.info";
-    let category = super::text_param(p, "category", C)?;
+    let category = super::recorded_text(p, "category", C)?;
     if let Some(c) = category.filter(|c| !CATEGORIES.iter().any(|(id, _)| id == c)) {
         let ids: Vec<&str> = CATEGORIES.iter().map(|(id, _)| *id).collect();
         return Err(bad(C, format!("category `{c}`: one of {}", ids.join(", "))));
     }
-    let text = match super::text_param(p, "format", C)? {
+    let text = match super::recorded_text(p, "format", C)? {
         None | Some("json") => false,
         Some("text") => true,
         Some(f) => return Err(bad(C, format!("format `{f}`: text or json"))),

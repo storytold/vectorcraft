@@ -375,19 +375,36 @@ pub fn visit_node_paints(n: &Node, f: &mut dyn FnMut(&Paint)) {
 /// Can `paint` colorize a grayscale image with an alpha channel: a color linked to a spot swatch
 /// of `d`, black or white?
 pub fn colorizes_transparency(d: &Document, paint: &Paint) -> bool {
+    colorizes_transparency_with(paint, |name| d.swatch(name).is_some_and(|w| w.spot))
+}
+
+/// [`colorizes_transparency`] for a document in which `spot` says whether a name is a spot swatch's.
+pub fn colorizes_transparency_with(paint: &Paint, spot: impl FnOnce(&str) -> bool) -> bool {
     match paint {
-        Paint::Solid { color, swatch, .. } => swatch.as_deref().and_then(|name| d.swatch(name)).is_some_and(|w| w.spot) || black_or_white(color),
+        Paint::Solid { color, swatch, .. } => swatch.as_deref().is_some_and(spot) || black_or_white(color),
         _ => true,
     }
 }
 
 /// Is `c` black or white (white, or black alone at 100%)?
 fn black_or_white(c: &Color) -> bool {
-    let (none, full) = (|v: f32| v <= 0.0, |v: f32| v >= 1.0);
-    match *c {
-        Color::Gray { k } => none(k) || full(k),
-        Color::Cmyk { c, m, y, k } => none(c) && none(m) && none(y) && (none(k) || full(k)),
-        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none) || [r, g, b].into_iter().all(full),
+    let none = |v: f32| v <= 0.0;
+    is_process_black(*c)
+        || match *c {
+            Color::Gray { k } => none(k),
+            Color::Cmyk { c, m, y, k } => [c, m, y, k].into_iter().all(none),
+            Color::Rgb { r, g, b } => [r, g, b].into_iter().all(|v| v >= 1.0),
+            Color::Lab { .. } => false,
+        }
+}
+
+/// Whether the color is black in RGB, Gray, or on the black CMYK plate alone.
+pub fn is_process_black(color: Color) -> bool {
+    let none = |v: f32| v <= 0.0;
+    match color {
+        Color::Gray { k } => k >= 1.0,
+        Color::Cmyk { c, m, y, k } => [c, m, y].into_iter().all(none) && k >= 1.0,
+        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none),
         Color::Lab { .. } => false,
     }
 }
