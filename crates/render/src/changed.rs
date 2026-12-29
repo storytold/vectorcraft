@@ -89,7 +89,7 @@ fn add_placed(symbols: &SymbolBoxes, n: &Node, files: &HashSet<String>, area: &m
 /// art also draws in the copies round it). Objects that an edit doesn't touch
 /// keep their identity, so this costs what changed, not the size of the document.
 pub fn changed(old: &Document, new: &Document) -> Changed {
-    changed_with(old, new, None, &crate::RenderOptions::default(), 0.0)
+    changed_with(old, new, None, &crate::RenderOptions::default(), 0.0, &mut None)
 }
 
 impl crate::Renderer {
@@ -136,8 +136,10 @@ impl crate::Renderer {
         }
         // Both versions have the same symbols and brushes.
         self.measure_reaches_in(&[old, new]);
+        let mut inks = self.placed_inks.take();
         let renderer = (!crate::proof::overprints(opts)).then_some(&mut *self);
-        let changed = changed_with(old, new, renderer, opts, px);
+        let changed = changed_with(old, new, renderer, opts, px, &mut inks);
+        self.placed_inks = inks;
         self.measure_reaches_in(&[]);
         changed
     }
@@ -167,8 +169,15 @@ impl crate::Renderer {
     }
 }
 
-fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Renderer>, opts: &crate::RenderOptions, px: f64) -> Changed {
-    if new.pattern_edit.is_some() || !old.same_outside_layers(new) || crate::proof::placed_inks_changed(old, new, opts) {
+fn changed_with(
+    old: &Document,
+    new: &Document,
+    renderer: Option<&mut crate::Renderer>,
+    opts: &crate::RenderOptions,
+    px: f64,
+    inks: &mut Option<crate::proof::PlacedInks>,
+) -> Changed {
+    if new.pattern_edit.is_some() || !old.same_outside_layers(new) || crate::proof::placed_inks_changed(old, new, opts, inks) {
         return Changed::Everything;
     }
     let (reach, sources) = (SymbolReach::widened(Some(px)), (None, None));

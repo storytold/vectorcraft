@@ -12505,7 +12505,9 @@ characters too; `item` aims at one appearance item, and with `aligned: true` at 
 without `item`, `fill` on a grayscale or 1-bit image colorized by
 `paint.setFill` sets whether its color overprints) and `attributes.info {ids?}` reads it back (`null` where the
 objects differ). Overprint Preview (`view.overprintPreview`) and Separations Preview show it; rendering approximates
-it by darkening (the stronger ink of each plate wins, so a colour overprinting itself stays that colour). The faces
+it by darkening (the stronger ink of each plate wins, so a colour overprinting itself stays that colour). In a
+see-through group, or in type or a symbol instance with an opacity below 100%, overprinting fills, strokes and
+characters leave the ink below the group as solid as it is, unless the group isolates its blending. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape

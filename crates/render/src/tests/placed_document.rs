@@ -1332,8 +1332,48 @@ fn removing_an_unread_placed_file_changes_placed_inks_without_swatches() {
 
     let proof = proof::ProofSetup { separations: Some(vec![]), ..Default::default() };
     let opts = RenderOptions { proof: Some(proof), ..Default::default() };
-    assert!(proof::placed_inks_changed(&both, &one, &opts));
-    assert!(!proof::placed_inks_changed(&both, &both, &opts));
+    assert!(proof::placed_inks_changed(&both, &one, &opts, &mut None));
+    assert!(!proof::placed_inks_changed(&both, &both, &opts, &mut None));
+}
+
+/// In Separations Preview, the canvas looks through the document once for the inks of its placed files
+/// after each edit: the comparison with the version before the edit and the next frame share the answer.
+#[test]
+fn an_edit_in_separations_preview_scans_for_placed_inks_once() {
+    let _serial = serial();
+    let first = cmyk_host("ink-scans", spot_page("Scanned Ink"));
+    let _reads = first.use_prepared_placed_reads();
+    assert!(first.placed_swatches(proof::PlacedFiles::Held).complete);
+    let faded = |opacity: f32| {
+        let mut d = first.clone();
+        d.node_mut(NodeId(50)).unwrap().opacity = opacity;
+        d
+    };
+    let proof = proof::ProofSetup { separations: Some(vec!["Scanned Ink".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), smooth_images: false, ..exact_canvas_opts() };
+    let mut r = Renderer::new();
+    let start = proof::PLACED_INK_SCANS.get();
+    r.render(&first, 100, 100, Affine::IDENTITY, &opts);
+    let versions = [first.clone(), faded(0.5), faded(0.25)];
+    let mut reds = Vec::new();
+    for pair in versions.windows(2) {
+        let changed = r.changed(&pair[0], &pair[1], &opts);
+        assert!(matches!(changed, Changed::Area(_)), "{changed:?}");
+        reds.push(r.render(&pair[1], 100, 100, Affine::IDENTITY, &opts).pixel(30, 30)[0]);
+    }
+    assert_eq!(proof::PLACED_INK_SCANS.get() - start, 3, "one for the first frame and one for each edit");
+    assert!(reds[0] > 20 && reds[1] > reds[0] + 20, "the ink of the file fades on its plate: {reds:?}");
+
+    // A version with another placed file still counts as a change of inks.
+    let mut more = versions[2].clone();
+    let last = placed_node(51, "ink-scans-more", 40.0, 20.0, Affine::translate((10.0, 70.0)));
+    keep_file(&mut more, "ink-scans-more", &last, spot_page("Another Ink"));
+    let layer = more.layers[0].id;
+    more.insert(Some(layer), 1, last).unwrap();
+    let mut kept = None;
+    assert!(proof::placed_inks_changed(&versions[2], &more, &opts, &mut kept));
+    assert!(proof::placed_inks_changed(&more, &versions[2], &opts, &mut kept));
+    assert!(!proof::placed_inks_changed(&versions[2], &versions[1], &opts, &mut kept));
 }
 
 /// The spot plate of an image in a placed file marks no process plate, also when an effect on the

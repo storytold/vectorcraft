@@ -487,6 +487,9 @@ impl Exporter<'_> {
         // written.
         let image_left_out = std::mem::replace(&mut self.image_left_out, (!self.unseen_art).then_some(false));
         let (brush_plate, brush_colors) = (self.brush_plate.take(), self.brush_colors.take());
+        if darken {
+            self.count_overprints(false);
+        }
         let shared_masks = std::mem::take(&mut self.shared_masks);
         // What the mask hides is the luminance of its colors as they show.
         let shown_colors = std::mem::replace(&mut self.shown_colors, true);
@@ -505,6 +508,9 @@ impl Exporter<'_> {
         self.tagging = tagging;
         self.shared_masks = shared_masks;
         (self.brush_plate, self.brush_colors) = (brush_plate, brush_colors);
+        if darken {
+            self.count_overprints(true);
+        }
         let incomplete = self.image_left_out.unwrap_or(false);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         (self.knockout, self.overprint, self.darken_overprints) = (knockout, overprint, darken);
