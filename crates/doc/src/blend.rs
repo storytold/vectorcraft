@@ -2297,15 +2297,6 @@ fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64) -> Sub
     SubPath::new(anchors, if t < 0.5 { a.closed } else { b.closed })
 }
 
-/// The subpath at `t` between two paired subpaths of equal anchor count. The plain control-point
-/// blend ([`lerp_anchors`]) is used when the alignment left the keys' own anchors alone (`linear`),
-/// where it is exact and reproduces the keys, and when either key has a true corner, where it
-/// rounds the corner, and when the two keys are the same curve shifted by a constant, where the
-/// plain blend reproduces it exactly. A single-point key ([`point_of`]) also takes the plain
-/// blend: every anchor of it is the same point, so the plain blend maps the other key to its
-/// exact scaled copy, while the Hermite has no length in the point to scale a handle by and would
-/// halve it. Otherwise the arc-length Hermite ([`lerp_hermite`]) follows the curves and keeps an
-/// arc blended to a line from curling.
 /// What one step needs to know about a prepared contour pair, read from the facts cached on
 /// [`PathPair`] so each is measured once instead of for every step.
 struct StepFacts<'a> {
@@ -2325,6 +2316,15 @@ struct StepFacts<'a> {
     turns_b: &'a [bool],
 }
 
+/// The subpath at `t` between two paired subpaths of equal anchor count. The plain control-point
+/// blend ([`lerp_anchors`]) is used when the alignment left the keys' own anchors alone (`linear`),
+/// where it is exact and reproduces the keys, and when either key has a true corner, where it
+/// rounds the corner, and when the two keys are the same curve shifted by a constant, where the
+/// plain blend reproduces it exactly. A single-point key ([`point_of`]) also takes the plain
+/// blend: every anchor of it is the same point, so the plain blend maps the other key to its
+/// exact scaled copy, while the Hermite has no length in the point to scale a handle by and would
+/// halve it. Otherwise the arc-length Hermite ([`lerp_hermite`]) follows the curves and keeps an
+/// arc blended to a line from curling.
 fn lerp_subpath(a: &SubPath, b: &SubPath, t: f64, facts: &StepFacts<'_>) -> SubPath {
     let corner = facts.turns_a.iter().any(|&x| x) || facts.turns_b.iter().any(|&x| x);
     if facts.linear || corner || facts.point || facts.same_curve { lerp_anchors(a, b, t) } else { lerp_hermite(a, b, t, facts.len_a, facts.len_b) }
