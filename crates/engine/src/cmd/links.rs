@@ -646,6 +646,11 @@ impl LinkPaths {
         Self { path: st.path.clone(), from: st.links_from.clone() }
     }
 
+    /// The files of `base`, without the copies of an enclosing placement.
+    pub(crate) fn in_base(base: LinkBase<'_>) -> Self {
+        Self { path: base.doc.map(str::to_owned), from: base.relative.map(str::to_owned) }
+    }
+
     /// Those of a copy of `st` whose links have their relative paths from the file `dest`
     /// ([`with_relative_paths`]). A file is still looked for by name beside `st`'s own.
     pub(crate) fn rebased(st: &crate::DocState, dest: &str) -> Self {

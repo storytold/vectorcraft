@@ -6,7 +6,7 @@ use craft_geom::Rect;
 use serde_json::Value;
 use vectorcraft_cad::hpgl::write::{DEFAULT_TOLERANCE, MANY_COLORS, MAX_PENS, TOLERANCE_RANGE};
 use vectorcraft_cad::hpgl::{HpglOptions, HpglOutput, Origin, ReadError, Version};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, Node};
 
 use super::super::{Result, bad, number_or, switch_or, text_param};
 use super::reader::{Read, Reading, Source};
@@ -154,9 +154,10 @@ fn with_plotted<T>(doc: &Document, p: &Value, f: impl FnOnce(&Document, Vec<Rect
     let doc = &*doc.without_template_sublayers();
     let use_artboards = super::encode::use_artboards(C, p)?;
     let brushes = vectorcraft_brush::BrushLookup::default();
+    let left_out = |n: &Node| vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n);
+    // This measures the art as `doc` holds it and opens no placed files.
     if use_artboards == Some(false)
-        && let Some((art, q)) =
-            super::encode::art_page(C, format.id, doc, p, true, |n| vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))?
+        && let Some((art, q)) = super::encode::art_page(C, format.id, doc, p, Default::default(), true, left_out)?
     {
         let (_, regions) = boards(&art, &q, None)?;
         return f(&art, regions);

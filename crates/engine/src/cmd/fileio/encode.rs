@@ -553,12 +553,14 @@ pub(super) const ART_PAGE_IS_ARTBOARD: &str = "_artPageIsArtboard";
 /// bounds hold the brush art that the format's page does ([`page_bounds`]). A layer's
 /// own appearance is measured without its template sublayers
 /// ([`Document::without_template_sublayers`]). The document returned keeps their art, on the page or
-/// off it.
+/// off it. For a format whose encoder prepares placed files ([`prepares_its_files`]), the files of the
+/// links are looked for from `base`.
 pub(super) fn art_page(
     cmd: &str,
     format: &str,
     doc: &Document,
     p: &Value,
+    base: LinkBase<'_>,
     objects: bool,
     left_out: impl Fn(&Node) -> bool,
 ) -> Result<Option<(Document, Value)>> {
@@ -567,7 +569,7 @@ pub(super) fn art_page(
     }
     let doc = &*doc.without_edit_modes();
     let measure = |doc: &Document| bounds_without(&doc.with_open_fills_hidden().without_template_sublayers(), format, objects, &left_out);
-    let bounds = if prepares_its_files(format) { crate::cmd::place::document::measured_full(doc, measure) } else { measure(doc) };
+    let bounds = if prepares_its_files(format) { crate::cmd::place::document::measured_full(doc, base, measure) } else { measure(doc) };
     let mut bounds = bounds.ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
     if p.get(ART_PAGE_IS_ARTBOARD).and_then(Value::as_bool) == Some(true)
         && let Some(artboard) = doc.artboards.first()
@@ -628,10 +630,10 @@ fn draws_only_images(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n
     }
 }
 
-/// [`export_art_bounds`] with the files of linked art back, as the page of the exported file is
-/// measured.
-pub fn output_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
-    crate::cmd::place::document::measured_full(doc, |full| export_art_bounds(full, format))
+/// [`export_art_bounds`] with the files of linked art back, looked for from `base`, as the page of the
+/// exported file is measured.
+pub fn output_art_bounds(doc: &Document, format: &str, base: LinkBase<'_>) -> Option<Rect> {
+    crate::cmd::place::document::measured_full(doc, base, |full| export_art_bounds(full, format))
 }
 
 /// [`export_art_bounds`] of `doc` as [`encode_all_with_base`] encodes it: the files of its links are
@@ -2208,7 +2210,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
     let plot = f.id == "hpgl";
     let left_out = |n: &Node| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n);
     if use_artboards == Some(false)
-        && let Some((art, q)) = art_page(C, f.id, doc, p, plot, left_out)?
+        && let Some((art, q)) = art_page(C, f.id, doc, p, base, plot, left_out)?
     {
         return encode_files(&art, f, &q, base);
     }

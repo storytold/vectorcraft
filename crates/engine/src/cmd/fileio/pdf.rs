@@ -332,7 +332,7 @@ pub const EDITING_NEEDS_THE_ARTBOARDS: &str =
 /// Editing on, the notes end with [`EDITING_NEEDS_THE_ARTBOARDS`]. `None` when `p` asks for the
 /// artboards.
 pub(super) fn encode_art_page(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Option<(Vec<u8>, Vec<Note>)>> {
-    let Some((art, mut q)) = art_page(cmd, doc, p)? else { return Ok(None) };
+    let Some((art, mut q)) = art_page(cmd, doc, p, base)? else { return Ok(None) };
     let left_out = settings(cmd, &q)?.preserve_editing;
     if left_out && let Some(o) = q.as_object_mut() {
         o.insert("preserveEditing".into(), json!(false));
@@ -348,8 +348,8 @@ pub(super) fn encode_art_page(cmd: &str, doc: &Document, p: &Value, base: LinkBa
 
 /// [`super::encode::art_page`] of a PDF with the options in `p`: the bounds of the visible art on
 /// the layers its pages draw, without the non-printing ones unless `includeNonPrinting` or
-/// `createLayers` keeps them.
-pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(Document, Value)>> {
+/// `createLayers` keeps them. The files of its links are looked for from `base`.
+pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Option<(Document, Value)>> {
     if super::encode::use_artboards(cmd, p)? != Some(false) {
         return Ok(None);
     }
@@ -358,7 +358,7 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(D
     // The bounds leave template sublayers out of a layer's own fills, strokes and effects, so the
     // page, which carries no editing data, does too.
     let left_out = |l: &Node| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. });
-    super::encode::art_page(cmd, "pdf", &doc.without_template_sublayers(), p, false, left_out)
+    super::encode::art_page(cmd, "pdf", &doc.without_template_sublayers(), p, base, false, left_out)
 }
 
 /// The warning for a PDF/X file that leaves out the document's bleed

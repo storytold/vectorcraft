@@ -697,13 +697,14 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
     if d.assets.is_empty() {
         return Ok(json!({ "assets": [] }));
     }
     let nodes: Vec<NodeId> = d.assets.iter().flat_map(|a| a.nodes.iter().copied()).collect();
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
-    let crops = OutputCrops::of(d, &nodes);
+    let crops = OutputCrops::of(d, &nodes, super::links::LinkBase::of(st));
     let rows: Vec<Value> = d
         .assets
         .iter()
