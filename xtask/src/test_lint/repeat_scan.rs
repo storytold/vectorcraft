@@ -16,7 +16,7 @@
 //! searches by name that rule reports, a closure that also compares with `<` or `>`, which a set cannot
 //! answer, and the lists of messages (`warnings`, `skipped_notes`), which hold each text once. A search
 //! in a function that the loop calls, one in the head of a `for` or the closure of a `for_each`, and a
-//! `find` or `position` whose result the loop uses, are not found, and neither is a search in a closure
+//! search with `find` or `position` are not found, and neither is a search in a closure
 //! that has a name and that a walk calls.
 
 use super::flow::{Span, arguments, receiver};

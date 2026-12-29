@@ -48,9 +48,11 @@ pub(super) struct Scan {
     pub(super) grows: &'static [&'static str],
 }
 
-/// The searches of a list in a loop that adds to it. `scan` gives the list that the method `name` at
-/// an offset searches, and `how` goes into the note.
-pub(super) fn scans(file: &File, module_cfgs: &[String], rule: Rule, how: &str, scan: &dyn Fn(&[u8], usize, &str) -> Option<Scan>) -> Vec<Hit> {
+/// Gives the list that a method searches, from the code, the offset of the method and its name.
+type FindScan<'a> = &'a dyn Fn(&[u8], usize, &str) -> Option<Scan>;
+
+/// The searches of a list in a loop that adds to it, as `scan` finds them. `how` goes into the note.
+pub(super) fn scans(file: &File, module_cfgs: &[String], rule: Rule, how: &str, scan: FindScan) -> Vec<Hit> {
     if !GROWS.iter().any(|g| contains(&file.m, g.as_bytes())) {
         return vec![];
     }
