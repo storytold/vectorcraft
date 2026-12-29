@@ -1221,9 +1221,12 @@ fn type_path_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
 }
 
 /// The area that what the clipping path of clip group or clipping layer `n` paints outside the clip
-/// covers with its effects ([`effects::clip_paint_effects`]).
+/// covers with its effects ([`effects::clip_paint_effects`]), and the region that path clips to where
+/// geometry effects move or grow it ([`clip_region_box`]), which [`Node::visual_bounds_with`] leaves out.
 fn clip_paint_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    effects::clip_paint_effects(n).iter().fold(None, |acc, part| craft_geom::union_opt(acc, painted_reach(symbols, part)))
+    let reshaped = n.clipping_path().filter(|c| n.clips() && effects::needs_bake(c));
+    let region = reshaped.and_then(|c| effects::measuring_effects(|| clip_region_box(c)));
+    effects::clip_paint_effects(n).iter().fold(region, |acc, part| craft_geom::union_opt(acc, painted_reach(symbols, part)))
 }
 
 /// [`shape_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]) and those of

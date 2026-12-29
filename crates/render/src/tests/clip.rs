@@ -2347,6 +2347,35 @@ fn a_clipping_layer_clips_the_traps_between_its_members() {
     }
 }
 
+/// The Transform effect of a clipping path moves the clip from x 0 to 50 onto x 60 to 110. The canvas
+/// draws the art there, and the bounds hold it, in a plain clipping layer and in one with Trap.
+#[test]
+fn drawn_bounds_hold_the_art_in_a_moved_clip() {
+    for trap in [false, true] {
+        let mut d = clipping_layer_with("pathfinder.trap");
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        if !trap {
+            layer.appearance.effects.clear();
+        }
+        let children = layer.children_mut().unwrap();
+        Arc::make_mut(&mut children[0]).appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 60}),
+            visible: true,
+        });
+        let r = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &RenderOptions::default());
+        assert_eq!((r.pixel(25, 50), r.pixel(80, 50)), (CLEAR, BLACK), "trap {trap}: the art shows in the moved clip");
+        let (symbols, layer) = (d.symbol_boxes(), &d.layers[0]);
+        for (what, b) in [
+            ("effect bounds", effect_bounds(&symbols, layer)),
+            ("Rasterize's bounds", crate::bounds::drawn_bounds(&d, layer)),
+            ("an export's art bounds", crate::encode::art_bounds(&d)),
+        ] {
+            assert!(b.is_some_and(|b| b.x1 >= 100.0 && b.x1 < 120.0), "trap {trap}: {what} hold the art in the moved clip: {b:?}");
+        }
+    }
+}
+
 /// A clipping layer with Trap as its only effect is measured by what its clip shows.
 #[test]
 fn a_clipping_trap_layers_bounds_end_at_its_clip() {
