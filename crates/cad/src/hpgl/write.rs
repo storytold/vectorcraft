@@ -636,6 +636,9 @@ struct Walk<'a> {
     off_page: bool,
     /// Art that would plot lies off all of `boards`.
     off_boards: bool,
+    /// Where the art lies that a symbol instance or live object without a measured box makes, while
+    /// that art is drawn ([`Walk::noted_art`]).
+    made: Option<Made>,
     /// Work spent comparing boxes and converting, flattening and testing outlines against `boards`.
     board_points: usize,
     /// The symbol art looked at, and what can still be copied, to see whether art that is left out would
@@ -697,6 +700,15 @@ struct Walk<'a> {
     effect_symbols: HashSet<String>,
 }
 
+/// Where art that would plot lies.
+#[derive(Clone, Copy, Default)]
+struct Made {
+    /// Some of it lies on one of [`Walk::boards`].
+    on: bool,
+    /// Some of it lies off all of them.
+    off: bool,
+}
+
 /// What a walk has spent of its limits, under the names [`Walk`] has for them.
 struct Spent {
     points: usize,
@@ -729,6 +741,7 @@ impl<'a> Walk<'a> {
             boards: vec![],
             off_page: false,
             off_boards: false,
+            made: None,
             board_points: 0,
             seen_symbols: left_out::SeenSymbols::new(left_out::MAX_INSTANCE_COPIES).with_files(Rc::clone(&placed)),
             in_type: false,
@@ -874,7 +887,7 @@ impl<'a> Walk<'a> {
             self.note_raster_effects(n, true);
         }
         let before = self.runs.len();
-        self.art(n, cut);
+        self.noted_art(n, cut, skips);
         self.spreads.truncate(spreads);
         let plotted = self.runs.len() > before;
         if has_mask(n) && (!cut || plotted) {
@@ -883,6 +896,43 @@ impl<'a> Walk<'a> {
         if unsure && plotted {
             self.note_raster_effects(n, true);
         }
+    }
+
+    /// Draw the art of `n` ([`Walk::art`]). `measured`: its box measures all of that art
+    /// ([`Walk::unmeasured`]). A symbol instance or live object that is not measured is noted here, as one
+    /// object, when its art would plot and lies off every artboard.
+    fn noted_art(&mut self, n: &Node, unsure: bool, measured: bool) {
+        let makes_art = matches!(
+            n.kind,
+            NodeKind::SymbolInstance { .. }
+                | NodeKind::Blend { .. }
+                | NodeKind::Envelope { .. }
+                | NodeKind::Repeat(_)
+                | NodeKind::PlacedDocument(_)
+                | NodeKind::Intertwine { .. }
+        );
+        if measured || !makes_art || self.off_boards || !self.notes_off() || !self.looks_past_page() {
+            self.art(n, unsure);
+            return;
+        }
+        let before = self.runs.len();
+        self.made = Some(Made::default());
+        self.art(n, unsure);
+        let made = self.made.take().unwrap_or_default();
+        self.off_boards |= made.off && !made.on && self.runs.len() == before;
+    }
+
+    /// Note in [`Walk::made`] where `n`, whose box `b` is off the page, lies.
+    fn note_made(&mut self, n: &Node, b: Rect) {
+        let Some(mut made) = self.made else { return };
+        self.board_points = self.board_points.saturating_add(self.boards.len());
+        let on = self.board_points >= MAX_BOARD_POINTS || self.boards.iter().any(|board| self.lies_on(n, b, *board));
+        if on {
+            made.on = true;
+        } else if !made.off {
+            made.off = self.would_plot(n);
+        }
+        self.made = Some(made);
     }
 
     /// Note that `n`, whose box `b` is off the plotted region, lies off the page or off every artboard. The
@@ -898,6 +948,7 @@ impl<'a> Walk<'a> {
                 self.off_boards = self.holds_art_off_boards(n, b);
                 self.seen_symbols.left.set(left.min(self.seen_symbols.left.get()));
             }
+            self.note_made(n, b);
         }
     }
 
@@ -1611,6 +1662,10 @@ impl<'a> Walk<'a> {
         if !on_page && whole && !lines.is_empty() && self.range.is_none() && self.notes_off() {
             self.off_page = true;
             self.off_boards = self.off_boards || (self.looks_past_page() && !self.on_a_board(&lines));
+            if let Some(made) = self.made {
+                let on = self.on_a_board(&lines);
+                self.made = Some(Made { on: made.on || on, off: made.off || !on });
+            }
         }
     }
 
