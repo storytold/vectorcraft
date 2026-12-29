@@ -39,7 +39,7 @@ use super::layers::INKSCAPE;
 use super::prepass::without_sheets;
 use super::{DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, SVG_NS, Source, Texts, foreign_object, roxmltree, styles_room};
 use crate::{ImportOptions, SvgError, chunks, fnv1a, xml_escape};
-use loops::{Graph, MAX_LINKS, MAX_STEPS, Way};
+use loops::{Graph, MAX_STEPS, Way, most_links};
 
 /// The most files on the shortest way of links from the imported SVG to an element, that element's own
 /// included. Every `<use>` of an element shows the same copy, whichever way leads to it.
@@ -1068,7 +1068,7 @@ impl<'o> Art<'o> {
             Some(file) if file == place.0 => self.original(place, own).map(|n| n.id().get_usize()),
             _ => numbers.get(&place).copied(),
         };
-        let mut graph = Graph::new(count + written.len(), chunks::count(MAX_LINKS));
+        let mut graph = Graph::new(count + written.len(), most_links());
         let starts: Vec<usize> = if includes_own {
             own.add_to(&mut graph);
             for OwnLink { from, to, .. } in &own.links {

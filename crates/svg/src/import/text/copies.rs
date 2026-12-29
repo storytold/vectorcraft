@@ -693,7 +693,7 @@ mod tests {
             holders: HashSet::from([group.id()]),
             left_out: LeftOut::of(&xml, &ids),
             ids,
-            style_ids: HashMap::new(),
+            style_ids: first_ids(&xml),
             styled: HashMap::from([(text.id(), text), (use_node.id(), use_node)]),
             slot_of: &slot_of,
             reader: Reader { slot_of: &slot_of, css: cx.css.clone(), displayed: RefCell::default() },

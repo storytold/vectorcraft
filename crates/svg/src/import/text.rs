@@ -55,7 +55,8 @@ use super::convert::made_up;
 use super::css::{self, Styles, XNode};
 use super::foreign_object::usvg_reads;
 use super::{DEFAULT_FONT_SIZE, Edits, PT_PER_IN, budget, circles, depth, href, links, vector_effect};
-use crate::{chunks, xml_escape};
+use crate::chunks::{self, Past};
+use crate::xml_escape;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
@@ -974,6 +975,8 @@ struct Instances {
     /// The nodes, text bytes and text path elements of the texts built so far, up to
     /// [`Instances::most`].
     work: usize,
+    /// Why no more [`Instances::work`] is done: `None` while more may fit.
+    past: Option<Past>,
 }
 
 /// The most [`Instances::work`] done for the texts of all `<use>` elements together, for each chunk of the
@@ -981,25 +984,44 @@ struct Instances {
 /// properties.
 const MAX_INSTANCE_WORK: usize = 1 << 20;
 
+/// About the most bytes that a text built for a `<use>` takes for each unit of [`Instances::work`]: a character
+/// has a style of its own while the text is built.
+const INSTANCE_BYTES: u64 = 1 << 10;
+
+/// The warning about the texts that aren't built for a `<use>` because there isn't the memory for them.
+const NO_ROOM_FOR_INSTANCES: &str =
+    "there isn't enough memory for more text shown through <use> elements: the rest show their text without the properties the <use> passes on";
+
 impl Instances {
     /// The most [`Instances::work`] in the drawing being imported.
     fn most() -> usize {
         chunks::count(MAX_INSTANCE_WORK)
     }
 
-    /// Whether `work` more fits in [`Instances::most`]. Once some doesn't, nothing more does, and
-    /// `warnings` says what that leaves out.
+    /// Whether `work` more fits in [`Instances::most`], and past the limit of one chunk in the free memory.
+    /// Once some doesn't, nothing more does, and `warnings` says what that leaves out.
     fn takes(&mut self, work: usize, warnings: &mut Vec<String>) -> bool {
         let (total, most) = (self.work.saturating_add(work), Self::most());
-        if self.work < most && total <= most {
-            self.work = total;
-            return true;
-        }
+        let past = if self.work < most {
+            match chunks::fits(total as u64, MAX_INSTANCE_WORK as u64, (work as u64).saturating_mul(INSTANCE_BYTES)) {
+                Ok(()) => {
+                    self.work = total;
+                    return true;
+                }
+                Err(past) => past,
+            }
+        } else {
+            self.past.unwrap_or(Past::Limit)
+        };
         self.work = most;
-        let w = format!(
-            "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
-            most >> 10
-        );
+        self.past = Some(past);
+        let w = match past {
+            Past::Memory => NO_ROOM_FOR_INSTANCES.to_owned(),
+            Past::Limit => format!(
+                "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
+                most >> 10
+            ),
+        };
         if !warnings.contains(&w) {
             warnings.push(w);
         }

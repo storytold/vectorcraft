@@ -72,7 +72,8 @@ const TAG_BYTES: u64 = 256;
 /// About the most bytes that the XML tree of `svg` takes for each attribute.
 const ATTRIBUTE_BYTES: u64 = 64;
 
-/// Fails when SVG text `svg` is longer than one chunk and there isn't the memory for its XML tree.
+/// Fails when SVG text `svg` is longer than one chunk and there isn't the memory for its XML tree. Where the free
+/// memory isn't known, a long text with no more tags than one chunk may have is read.
 pub(crate) fn need_tree(svg: &str) -> Result<(), SvgError> {
     let count = |of: u8| svg.bytes().filter(|b| *b == of).count() as u64;
     // Text this short is one chunk, whatever it holds.
@@ -81,7 +82,7 @@ pub(crate) fn need_tree(svg: &str) -> Result<(), SvgError> {
     }
     let tags = count(b'<');
     let parts = [Chunks::of(svg.len() as u64, TEXT), Chunks::of(tags, MAX_SVG_ELEMENTS as u64)];
-    if parts == [Chunks::default(); 2] {
+    if parts == [Chunks::default(); 2] || (parts[1] == Chunks::default() && free_memory().is_none()) {
         return Ok(());
     }
     need_memory(tags * TAG_BYTES + count(b'=') * ATTRIBUTE_BYTES).map_err(SvgError::from_source)
@@ -348,6 +349,8 @@ mod tests {
         // Longer than a chunk of text, with few tags.
         let text = " ".repeat(TEXT as usize) + "<";
         assert_eq!((needs(TAG_BYTES, &text), needs(TAG_BYTES - 1, &text)), (true, false));
+        // Where the free memory isn't known, only a text with more tags than a chunk may have is refused.
+        assert_eq!((need_tree(&text).is_ok(), need_tree(&two).is_ok()), (true, false));
     }
 
     #[test]
