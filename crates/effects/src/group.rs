@@ -3036,15 +3036,16 @@ fn pathfinder_pieces(
                 return past_budget(lv, members, nodes, taken_in);
             };
             taken_in = true;
-            // The shapes have the opacity and blend mode of the groups around them, but not their masks.
-            let mut masked = HashMap::new();
-            stack.iter().for_each(|n| crate::trap::add_masked(n, crate::trap::Cover::Opaque, &mut masked));
+            // The shapes have the opacity of the groups around them, but not their masks, and lose their own blend
+            // mode in one that isolates it ([`within`]).
+            let mut covers = HashMap::new();
+            stack.iter().for_each(|n| crate::trap::add_covers(n, crate::trap::Cover::Opaque, &mut covers));
             let (from, srcs): (Vec<&Node>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
                 .filter_map(|l| {
                     let (path, rule) = geometry(l)?;
                     let source = crate::trap::TrapSource::of(path, rule, l, &l.appearance, doc);
-                    let cover = source.cover.max(masked.get(&l.id).copied().unwrap_or_default());
+                    let cover = source.cover.max(covers.get(&l.id).copied().unwrap_or_default());
                     Some((l, crate::trap::TrapSource { cover, ..source }))
                 })
                 .unzip();

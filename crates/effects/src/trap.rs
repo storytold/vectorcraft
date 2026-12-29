@@ -219,15 +219,15 @@ impl Cover {
     }
 }
 
-/// Adds what the opacity masks and raster effects of `art`, of the groups in it and of those around it, `around`,
-/// do to each object to `out`, by id.
-pub(crate) fn add_masked(art: &Node, around: Cover, out: &mut HashMap<NodeId, Cover>) {
-    let cover = around.max(Cover::masked(art));
+/// Adds how `art` and the objects in it show the art below them, in the groups around `art` that do so as
+/// `around`, to `out`, by id.
+pub(crate) fn add_covers(art: &Node, around: Cover, out: &mut HashMap<NodeId, Cover>) {
+    let cover = around.max(Cover::of(art));
     if cover != Cover::Opaque {
         let known = out.entry(art.id).or_default();
         *known = cover.max(*known);
     }
-    art.children().into_iter().flatten().for_each(|c| add_masked(c, cover, out));
+    art.children().into_iter().flatten().for_each(|c| add_covers(c, cover, out));
 }
 
 impl TrapSource {

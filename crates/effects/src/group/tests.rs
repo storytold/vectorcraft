@@ -206,7 +206,7 @@ fn trap_effect_spreads_a_gradient_from_its_member() {
 }
 
 /// Beside a member that the art below shows through, for the opacity of its fill, of itself or of a group
-/// around it, or for an opacity mask, the strip has only the ink it adds: that member prints less than its
+/// around it, or for an opacity mask or a blend mode, the strip has only the ink it adds: that member prints less than its
 /// color has.
 #[test]
 fn trap_effect_takes_no_ink_from_a_member_that_is_not_opaque() {
@@ -217,6 +217,8 @@ fn trap_effect_takes_no_ink_from_a_member_that_is_not_opaque() {
     let masked: Change = |n| n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*sq(9, 10.0, Color::WHITE)).clone(), true)));
     let feathered: Change = |n| n.appearance.effects.push(effect("stylize.feather", serde_json::json!({})));
     let faded: Change = |n| n.appearance.fill_mut().unwrap().opacity = 0.5;
+    let multiplied: Change = |n| n.blend = BlendMode::Multiply;
+    let isolated: Change = |n| n.isolate = true;
     // A fill of the group itself, on a path of its own for its effect.
     let own: Change = |n| {
         let fill = n.appearance.fill_paint();
@@ -237,6 +239,10 @@ fn trap_effect_takes_no_ink_from_a_member_that_is_not_opaque() {
         ("in a masked group", vec![around, masked], added),
         ("feathered", vec![feathered], added),
         ("in a feathered group", vec![around, feathered], added),
+        ("multiplied", vec![multiplied], added),
+        ("in an isolated group", vec![around, isolated], whole),
+        ("multiplied in an isolated group", vec![multiplied, around, isolated], added),
+        ("in a multiplied group in an isolated one", vec![around, multiplied, around, isolated], added),
         ("the fill of a group", vec![own], whole),
         ("the fill of a masked group", vec![own, masked], added),
     ] {
