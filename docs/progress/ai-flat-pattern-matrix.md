@@ -1,0 +1,3 @@
+# Flat pattern matrices in `.ai` files
+
+A pattern placed by a matrix that flattens its tile to a line or a point, such as `[0 0 0 0 x y]`, paints nothing. Opening an `.ai` file keeps such a pattern on type, paths and graphic styles, and saving writes it back with its flat matrix. Moving, turning or scaling the object keeps the matrix flat. A pattern whose matrix is only nearly flat still paints: where the written digits would flatten, widen or mirror it, the editing data has gray in its place, with a warning. Tests: `a_pattern_that_paints_nothing_is_kept_on_type_and_on_a_path`, `a_pattern_that_is_nearly_flat_is_not_written_as_one_that_paints_nothing`, `a_flat_pattern_placement_is_written_and_a_rounded_one_is_not` and `a_moved_flat_placement_stays_flat`.

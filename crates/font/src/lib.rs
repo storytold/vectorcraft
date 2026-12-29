@@ -6,8 +6,10 @@
 //! - [`gradients`]: the gradients of color layers
 //! - [`formats`]: the file formats
 //! - [`feature_io`]: feature files
+//! - [`kerning`]: kerning between classes of glyphs
 //! - [`metadata`]: the names and links in a font
 //! - [`spacing`]: automatic margins and kerning suggestions
+//! - [`vertical`]: the metrics of vertical lines
 //!
 //! `vectorcraft-engine` collects the outlines from the artboards of a drawing and has the commands.
 #![forbid(unsafe_code)]
@@ -18,9 +20,12 @@ pub mod design;
 pub mod feature_io;
 pub mod formats;
 pub mod gradients;
+pub mod kerning;
 pub mod metadata;
 pub mod opentype;
 pub mod spacing;
+mod svg_glyphs;
+pub mod vertical;
 
 /// The largest TTC or OTC file `document.exportFontCollection` writes.
 pub const MAX_FONT_COLLECTION_BYTES: usize = 128 * 1024 * 1024;

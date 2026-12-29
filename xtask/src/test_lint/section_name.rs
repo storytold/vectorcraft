@@ -19,8 +19,8 @@ use std::collections::HashMap;
 
 use super::flow::{Callable, Source, Span, arguments, callables, calls_of, locals, path_start, receiver, source};
 use super::{
-    File, Hit, INTERFACE_CRATE, INTERFACE_TEST_CRATE, Rule, calls_at, contains, enclosing_open, is_assignment, is_ident, literals_in, mask, matching,
-    norm, shadow_binding, skip_ws, words,
+    File, Hit, INTERFACE_CRATE, INTERFACE_TEST_CRATES, Rule, calls_at, contains, enclosing_open, is_assignment, is_ident, literals_in, mask,
+    matching, norm, shadow_binding, skip_ws, words,
 };
 
 /// The titles of collapsible sections, with whether the section starts open. `None` when the code does
@@ -57,9 +57,9 @@ const READS: &[&str] = &[
 type Passed = (String, usize, Option<bool>);
 
 pub(super) fn hits(file: &File, titles: &Titles) -> Vec<Hit> {
-    // A test of the interface's test crate drives the panel at the same path of the interface.
-    let module = match file.path.strip_prefix(INTERFACE_TEST_CRATE).filter(|rest| rest.starts_with('/')) {
-        Some(rest) => format!("{INTERFACE_CRATE}{}", module(rest)),
+    // A test of the interface's test crates drives the panel at the same path of the interface.
+    let module = match file.path.strip_prefix(INTERFACE_TEST_CRATES).and_then(|rest| rest.split_once('/')) {
+        Some((_, rest)) => format!("{INTERFACE_CRATE}/{}", module(rest)),
         None => module(file.path).to_owned(),
     };
     let mut own = Sections::new();
@@ -431,15 +431,15 @@ mod tests {
     }
 
     #[test]
-    fn a_test_in_the_interfaces_test_crate_drives_the_panel_of_the_same_path() {
+    fn a_test_in_the_interfaces_test_crates_drives_the_panel_of_the_same_path() {
         let panel = "fn draw(ui: &mut Ui) {\n    Section::new(\"Advanced\").show(ui);\n}\n";
         let ctx = Ctx { sections: titles(&[("crates/ui-egui/src/panels/trace.rs".to_owned(), panel.to_owned())]), ..Ctx::default() };
         let test = "#[test]\nfn t() {\n    panel.focus(\"Advanced\");\n    assert_eq!(panel.count(), 1);\n}\n";
         for (path, hits) in [
-            ("crates/ui-egui-tests/src/panels/trace/tests.rs", 1),
-            ("crates/ui-egui-tests/src/panels/trace.rs", 1),
+            ("crates/ui-egui-tests-panels/src/panels/trace/tests.rs", 1),
+            ("crates/ui-egui-tests-panels/src/panels/trace.rs", 1),
             ("crates/ui-egui/src/panels/trace/tests.rs", 1),
-            ("crates/ui-egui-tests/src/panels/layers/tests.rs", 0),
+            ("crates/ui-egui-tests-panels/src/panels/layers/tests.rs", 0),
             ("crates/engine-tests-draw/src/panels/trace/tests.rs", 0),
         ] {
             let found = lint_file(path, test, &ctx);

@@ -1,0 +1,1 @@
+Native files without an embedded preview can open without a second JSON pass to look for it. The loader still checks the envelope when a preview key may be present, including when the key uses a Unicode escape.

@@ -1,0 +1,149 @@
+//! Injected writers and picker answers: no native panel or filesystem permissions are needed.
+
+use std::io::ErrorKind;
+use std::sync::{Arc, Mutex, mpsc};
+use vectorcraft_ui_egui::testing::steps::AppSteps;
+
+use serde_json::{Value, json};
+use vectorcraft_engine::{EngineError, Session};
+
+use super::fileio;
+use crate::dialogs::confirm;
+use crate::tests::picks::{self, answer_replace, scripted};
+use crate::{Services, VectorcraftApp, background};
+
+include!("../../../ui-egui/src/tests/support/io/tests_read_only_save.rs");
+
+#[test]
+fn readonly_save_as_retargets_only_after_write_and_keeps_options() {
+    let (mut app, files) = app("svg", ErrorKind::PermissionDenied);
+    let before = state(&app);
+    let uid = app.session.doc().unwrap().uid;
+    let picker = scripted(&mut app);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "fileDialog");
+    // Hold the second write after the picker answers: the chosen path is not yet the document's.
+    let (entered, writing) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let f = files.clone();
+    app.services.save_write = Some(Arc::new(move |path, _| {
+        entered.send(()).unwrap();
+        released.lock().unwrap().recv().unwrap();
+        write(&f, path)
+    }));
+    app.services.write_shared = Some(Arc::new(|_, _| panic!("typed saves must use their own writer")));
+    app.session.prefs.background_save = true;
+    picker.answer_saved("/home/artist/Documents/Poster.svg", None);
+    poll(&mut app);
+    writing.recv().unwrap();
+    assert_eq!(state(&app), before);
+    release.send(()).unwrap();
+    background::wait_all(&mut app);
+    let st = app.session.document_mut(uid).unwrap();
+    assert_eq!(st.path.as_deref(), Some("/home/artist/Documents/Poster.svg"));
+    assert!(!st.is_dirty());
+    assert_eq!(st.format, before.2);
+    assert_eq!(json!(st.save_options), before.3);
+    assert_eq!(files.lock().unwrap().attempts, ["/locked/Poster.svg", "/home/artist/Documents/Poster.svg"]);
+    assert!(picker.requests().len() == 1 && !app.any_dialog_open());
+}
+
+#[test]
+fn readonly_background_completion_resumes_the_original_uid_without_repeating_save() {
+    for streamed in [false, true] {
+        let format = if streamed { "vectorcraft" } else { "svg" };
+        let (mut app, files) = app(format, ErrorKind::ReadOnlyFilesystem);
+        let original = files.lock().unwrap().original.clone();
+        let uid = app.session.doc().unwrap().uid;
+        let picker = scripted(&mut app);
+        if streamed {
+            let f = files.clone();
+            app.services.save_stream = Some(Arc::new(move |path, fill| {
+                let mut bytes = Vec::new();
+                fill(&mut bytes).unwrap();
+                write(&f, path)
+            }));
+            app.services.save_write = Some(Arc::new(|_, _| panic!("native save must stream")));
+        }
+        app.services.write_shared = Some(Arc::new(|_, _| panic!("typed writer required")));
+        app.session.prefs.background_save = true;
+        assert_eq!(app.run("file.save", json!({})).unwrap()["background"], true);
+        app.run("file.new", json!({"width": 20, "height": 20})).unwrap();
+        let other = app.session.doc().unwrap().uid;
+        background::wait_all(&mut app);
+        assert_eq!(app.session.doc().unwrap().uid, uid);
+        assert_eq!(picker.requests().len(), 1);
+        // Switch again while the native panel is open: its answer belongs to the original uid.
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        let chosen = format!("/elsewhere/Poster.{format}");
+        picker.answer_saved(&chosen, None);
+        poll(&mut app);
+        background::wait_all(&mut app);
+        assert_eq!(app.session.doc().unwrap().uid, uid);
+        assert_eq!(app.session.doc().unwrap().path.as_deref(), Some(chosen.as_str()));
+        assert!(!app.session.doc().unwrap().is_dirty());
+        assert!(app.session.document_mut(other).unwrap().path.is_none());
+        assert_eq!(files.lock().unwrap().attempts, [original, chosen]);
+        assert_eq!(picker.requests().len(), 1);
+    }
+}
+
+/// Typed saves keep the sidecar preflight both before the refused write and at the retry's
+/// destination. Confirming the ordinary Save still permits its one read-only fallback.
+#[test]
+fn readonly_typed_save_checks_sidecars_before_writing_and_after_retry() {
+    for in_background in [false, true] {
+        let (mut app, files) = app("vectorcraft", ErrorKind::PermissionDenied);
+        app.run("artboard.new", json!({"x": 100, "y": 0, "width": 40, "height": 40, "name": "B"})).unwrap();
+        app.session.doc_mut().unwrap().save_options.insert("separateArtboards".into(), json!(true));
+        let before = state(&app);
+        let there = ["/locked/Poster-B.vectorcraft", "/elsewhere/Poster-B.vectorcraft"];
+        app.services.exists = Some(Arc::new(move |path| there.contains(&path)));
+        app.services.write_shared = Some(Arc::new(|_, _| panic!("typed writer required")));
+        app.session.prefs.background_save = in_background;
+        let picker = scripted(&mut app);
+
+        app.run("file.save", json!({})).unwrap();
+        background::wait_all(&mut app);
+        let asked = confirm::open_replace_files(&app).expect("ask before writing the existing artboard file");
+        assert_eq!(asked, ["/locked/Poster-B.vectorcraft"]);
+        assert!(files.lock().unwrap().attempts.is_empty());
+        assert!(picker.requests().is_empty());
+        assert_eq!(state(&app), before);
+        answer_replace(&mut app, false);
+        assert_eq!(state(&app), before);
+        assert!(files.lock().unwrap().attempts.is_empty());
+
+        app.run("file.save", json!({})).unwrap();
+        background::wait_all(&mut app);
+        answer_replace(&mut app, true);
+        background::wait_all(&mut app);
+        assert_eq!(files.lock().unwrap().attempts, ["/locked/Poster.vectorcraft"]);
+        assert_eq!(state(&app), before);
+        let requests = picker.requests();
+        assert_eq!(requests.len(), 1, "expected one fallback panel");
+        assert_eq!(requests[0].file_name.as_deref(), Some("Poster.vectorcraft"));
+
+        picker.answer_saved("/elsewhere/Poster.vectorcraft", None);
+        poll(&mut app);
+        background::wait_all(&mut app);
+        let asked = confirm::open_replace_files(&app).expect("the retry also checks its destination's artboard file");
+        assert_eq!(asked, ["/elsewhere/Poster-B.vectorcraft"]);
+        assert_eq!(files.lock().unwrap().attempts, ["/locked/Poster.vectorcraft"]);
+        assert_eq!(state(&app), before);
+        answer_replace(&mut app, true);
+        background::wait_all(&mut app);
+        assert_eq!(
+            files.lock().unwrap().attempts,
+            [
+                "/locked/Poster.vectorcraft",
+                "/elsewhere/Poster.vectorcraft",
+                "/elsewhere/Poster-Artboard-1.vectorcraft",
+                "/elsewhere/Poster-B.vectorcraft"
+            ]
+        );
+        assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/elsewhere/Poster.vectorcraft"));
+        assert!(!app.session.doc().unwrap().is_dirty());
+        assert!(picker.requests().len() == 1 && !app.any_dialog_open());
+    }
+}

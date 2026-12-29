@@ -59,7 +59,7 @@ fn spot_swatch<'a>(doc: &'a Document, name: &str) -> Option<&'a vectorcraft_colo
 }
 
 /// The index in [`PROCESS_PLATES`] of the process plate named `name`.
-fn process_plate(name: &str) -> Option<usize> {
+pub fn process_plate(name: &str) -> Option<usize> {
     PROCESS_PLATES.iter().position(|p| *p == name)
 }
 
@@ -77,19 +77,20 @@ pub fn plates(doc: &Document) -> Vec<Plate> {
             Plate { name: (*n).into(), spot: false, rgb: c.cmyk_to_srgb(ink, false) }
         })
         .collect();
-    let mut seen = std::collections::HashSet::new();
-    for sw in doc.swatches_iter() {
-        // Only the first swatch of a name is the one [`spot_swatch`] finds.
-        if !seen.insert(sw.name.as_str()) {
-            continue;
-        }
-        if let (true, Some(color)) = (sw.spot, sw.paint.color())
-            && !PROCESS_PLATES.contains(&sw.name.as_str())
-        {
-            v.push(Plate { name: sw.name.clone(), spot: true, rgb: c.display_rgb(&doc.linked_color(color, true)) });
-        }
-    }
+    v.extend(spot_plates(doc).map(|(name, color)| Plate { name: name.into(), spot: true, rgb: c.display_rgb(&doc.linked_color(color, true)) }));
     v
+}
+
+/// The names of the [`plates`] of `doc`, in their order.
+pub fn plate_names(doc: &Document) -> impl Iterator<Item = &str> {
+    PROCESS_PLATES.into_iter().chain(spot_plates(doc).map(|(name, _)| name))
+}
+
+/// The name and ink color of each spot plate of `doc`. Only the first swatch of a name is the one
+/// [`spot_swatch`] finds.
+fn spot_plates(doc: &Document) -> impl Iterator<Item = (&str, Color)> {
+    let mut seen = std::collections::HashSet::new();
+    doc.swatches_iter().filter(move |sw| seen.insert(sw.name.as_str())).filter_map(|sw| Some((sw.name.as_str(), swatch_ink(sw)?)))
 }
 
 /// The ink colour of spot swatch `name` as it shows ([`Document::linked_color`]); `None` when
@@ -144,9 +145,8 @@ pub type StopPlates = Option<[f32; 4]>;
 /// [`inks`] of a colour that may print process plates `plates` with its spot tint. The plates
 /// print only beside a spot ink: a colour without a valid spot link, or linked to Registration,
 /// prints as [`inks`] separates it. A spot ink named like a process plate prints its tint layered
-/// over that plate's amount; EPS export can't write that ink beside process plates in one DeviceN
-/// space, so it writes such a gradient in process colors with a warning. A plate amount that is
-/// not a finite number prints no ink.
+/// over that plate's amount, in print separations and in the gradients PDF and EPS export write in
+/// several inks. A plate amount that is not a finite number prints no ink.
 pub fn stop_inks(doc: &Document, c: &Cms, color: &Color, link: Link, plates: StopPlates, intent: Intent) -> Inks {
     let mut ink = inks(doc, c, color, link, intent);
     if let (Some(p), Some((name, tint))) = (plates, &ink.spot) {
@@ -182,7 +182,8 @@ pub struct SpotInks {
 
 impl SpotInks {
     /// The spot inks of `doc` among the stops of gradient `g`, side by side or not, so they still
-    /// serve once the stops are moved; `None` when it has fewer than two.
+    /// serve once the stops are moved; `None` when it has fewer than two and mixes no tints of one
+    /// ([`Gradient::mixes_inks`]).
     pub fn of(doc: &Document, g: &Gradient) -> Option<Self> {
         Self::among(g, doc.color_mode == ColorMode::Cmyk, |name| spot_color(doc, name))
     }
@@ -199,7 +200,7 @@ impl SpotInks {
                 inks.push((name.clone(), color));
             }
         }
-        (inks.len() > 1).then_some(Self { inks, cmyk })
+        (inks.len() > 1 || g.mixes_inks()).then_some(Self { inks, cmyk })
     }
 
     /// Whether the document draws the mixed gradient in CMYK ink planes.
@@ -220,12 +221,18 @@ impl SpotInks {
 }
 
 /// Gradient `g` as `doc` shows it, with two spot inks side by side printed over each other
-/// ([`SpotInks`]); `None` when it shows as it is.
+/// and tints mixed as their ink is defined ([`SpotInks`]); `None` when it shows as it is.
 pub fn shown_gradient(doc: &Document, g: &Gradient) -> Option<Gradient> {
-    if !g.links_two_inks() {
+    shown_gradient_in(doc, g, false)
+}
+
+/// [`shown_gradient`], or for the art of an opacity mask when `in_mask`. The canvas takes a mask from
+/// the colors on screen, so its art in a CMYK document mixes two inks as an RGB document does.
+pub fn shown_gradient_in(doc: &Document, g: &Gradient, in_mask: bool) -> Option<Gradient> {
+    if !g.mixes_inks() {
         return None;
     }
-    SpotInks::of(doc, g)?.mixed(g)
+    SpotInks::among(g, doc.color_mode == ColorMode::Cmyk && !in_mask, |name| spot_color(doc, name))?.mixed(g)
 }
 
 /// `g` with its gradient as [`shown_gradient`] gives it.

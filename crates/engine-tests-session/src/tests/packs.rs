@@ -3,8 +3,8 @@
 //! in the background reaches the documents once it ends.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 
@@ -74,7 +74,9 @@ fn error(s: &mut Session, id: &str, p: Value) -> String {
 
 #[test]
 fn an_install_needs_downloads_on_and_a_pack_the_index_lists() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::an_install_needs_downloads_on_and_a_pack_the_index_lists") {
+        return;
+    }
     let root = folder("fake");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();
@@ -101,7 +103,9 @@ fn an_install_needs_downloads_on_and_a_pack_the_index_lists() {
 
 #[test]
 fn an_install_in_the_background_reaches_the_documents_when_it_ends() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::an_install_in_the_background_reaches_the_documents_when_it_ends") {
+        return;
+    }
     let root = folder("background");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();
@@ -125,7 +129,9 @@ fn an_install_in_the_background_reaches_the_documents_when_it_ends() {
 
 #[test]
 fn a_cancelled_background_install_installs_nothing() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::a_cancelled_background_install_installs_nothing") {
+        return;
+    }
     let root = folder("cancel");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();
@@ -142,7 +148,9 @@ fn a_cancelled_background_install_installs_nothing() {
 /// the store they are written into is outside its roots.
 #[test]
 fn a_confined_caller_lists_packs_but_cannot_change_them() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::a_confined_caller_lists_packs_but_cannot_change_them") {
+        return;
+    }
     let root = folder("confined");
     let _reset = Reset(root.clone());
     let roots_dir = folder("confined-roots");
@@ -167,7 +175,9 @@ fn a_confined_caller_lists_packs_but_cannot_change_them() {
 /// script cannot run the pack commands.
 #[test]
 fn a_script_cannot_install_a_pack() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::a_script_cannot_install_a_pack") {
+        return;
+    }
     let root = folder("script");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();
@@ -193,7 +203,9 @@ fn missing(s: &mut Session) -> Vec<(String, Value)> {
 /// fetched index has no pack for, nor English.
 #[test]
 fn the_languages_with_no_dictionary_are_offered_their_pack() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::the_languages_with_no_dictionary_are_offered_their_pack") {
+        return;
+    }
     let root = folder("missing");
     let _reset = Reset(root.clone());
     let mut s = Session::new();
@@ -214,11 +226,13 @@ fn the_languages_with_no_dictionary_are_offered_their_pack() {
     assert!(missing(&mut s).is_empty(), "the index has no dictionary for it");
 }
 
-/// `proof.packs` says whether hyphenation needs the missing pack: not in Konkani, whose text takes
-/// no break points from a pack, whether or not the index is fetched.
+/// `proof.packs` says whether hyphenation needs the missing pack: not in Konkani, whose text breaks
+/// between aksharas without one, whether or not the index is fetched.
 #[test]
 fn a_missing_language_says_whether_hyphenation_needs_its_pack() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::a_missing_language_says_whether_hyphenation_needs_its_pack") {
+        return;
+    }
     let root = folder("missing-hyphenation");
     let _reset = Reset(root.clone());
     let mut s = Session::new();
@@ -236,7 +250,9 @@ fn a_missing_language_says_whether_hyphenation_needs_its_pack() {
 /// patterns, not before.
 #[test]
 fn a_language_only_a_pack_hyphenates_needs_a_listed_pack_with_patterns() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::a_language_only_a_pack_hyphenates_needs_a_listed_pack_with_patterns") {
+        return;
+    }
     let root = folder("missing-only-by-pack");
     let _reset = Reset(root.clone());
     let index = |packs: Vec<Pack>| packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs })));
@@ -293,4 +309,36 @@ fn a_tag_finds_its_pack_without_its_region() {
     // A pack without a dictionary gives way to the language's own.
     let index = [Pack { spelling: false, ..pack("nl-be") }, pack("nl")];
     assert_eq!(packs::pack_for_tag("nl-BE", &index).map(|p| p.locale.as_str()), Some("nl"));
+}
+
+/// A pack without a script is found for a tag that names its language's default script, not for one in
+/// another script, whose text it can't spell-check. The pack for the script comes first, then the
+/// pack for the region, then the pack for the bare language.
+#[test]
+fn a_tag_in_another_script_does_not_find_the_languages_pack() {
+    let index = [pack("ks"), pack("ks-in"), pack("sr"), pack("sa"), pack("de"), pack("de-at")];
+    let found = |tag: &str| packs::pack_for_tag(tag, &index).map(|p| p.locale.clone());
+    for (tag, locale) in [("ks", "ks"), ("ks-Arab-IN", "ks-in"), ("ks-Arab", "ks"), ("sr-Cyrl", "sr"), ("sa_Deva", "sa"), ("de-Latn-AT", "de-at")] {
+        assert_eq!(found(tag).as_deref(), Some(locale), "{tag}");
+    }
+    for tag in ["ks-Deva", "ks-Deva-IN", "sr-Latn", "sa-Latn"] {
+        assert_eq!(found(tag), None, "{tag}");
+    }
+    let index = [pack("ks"), pack("ks-deva")];
+    assert_eq!(packs::pack_for_tag("ks-Deva-IN", &index).map(|p| p.locale.as_str()), Some("ks-deva"));
+
+    let index = [pack("sa"), pack("sa-in"), pack("sa-deva")];
+    assert_eq!(packs::pack_for_tag("sa-Deva-IN", &index[..2]).map(|p| p.locale.as_str()), Some("sa-in"));
+    assert_eq!(packs::pack_for_tag("sa-Deva-IN", &index).map(|p| p.locale.as_str()), Some("sa-deva"));
+
+    // The script comes after an extended language, which the packs may leave out.
+    let index = [pack("zh"), pack("zh-yue"), pack("zh-hans"), pack("zh-hant")];
+    for (tag, locale) in [("zh-yue-Hant-HK", "zh-hant"), ("zh-yue-Hans", "zh-hans"), ("zh-yue-HK", "zh-yue")] {
+        assert_eq!(packs::pack_for_tag(tag, &index).map(|p| p.locale.as_str()), Some(locale), "{tag}");
+    }
+    assert_eq!(packs::pack_for_tag("zh-yue-Hant-HK", &index[..3]), None, "no pack for the script");
+
+    // A tag without a script finds the pack that names the default one.
+    let index = [pack("sr-latn"), pack("sr-cyrl")];
+    assert_eq!(packs::pack_for_tag("sr-RS", &index).map(|p| p.locale.as_str()), Some("sr-cyrl"));
 }

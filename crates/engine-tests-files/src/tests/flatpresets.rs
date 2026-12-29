@@ -115,6 +115,92 @@ fn presets_round_trip_through_export_and_import() {
 }
 
 #[test]
+fn preset_imports_reject_a_non_boolean_replace_without_changing_preferences() {
+    for (commands, mut settings) in [
+        ("flattener.presets", json!({})),
+        ("print.presets", json!({})),
+        ("pdf.preset", json!({})),
+        ("document.exportPresets", json!({"settings": {"formats": [{"format": "png", "scale": 2}], "prefix": "a-"}})),
+    ] {
+        let mut s = Session::new();
+        settings["name"] = json!("Preset");
+        run(&mut s, &format!("{commands}.save"), settings);
+        let exported = run(&mut s, &format!("{commands}.export"), json!({}));
+        let data = exported["data"].as_str().unwrap();
+        let before = serde_json::to_value(&s.prefs).unwrap();
+
+        let import = format!("{commands}.import");
+        for replace in [json!("true"), Value::Null] {
+            let err = s.execute(&import, &json!({"data": data, "replace": replace})).unwrap_err();
+            assert!(err.to_string().contains("`replace`"), "{import} with replace {replace}: {err}");
+            assert_eq!(serde_json::to_value(&s.prefs).unwrap(), before, "{import} with replace {replace} changed saved preferences");
+        }
+    }
+}
+
+#[test]
+fn print_and_pdf_preset_imports_number_repeated_accented_names_separately() {
+    for commands in ["print.presets", "pdf.preset"] {
+        let mut s = Session::new();
+        run(&mut s, &format!("{commands}.save"), json!({"name": "Preset"}));
+        let exported = run(&mut s, &format!("{commands}.export"), json!({}));
+        let mut file: Value = serde_json::from_str(exported["data"].as_str().unwrap()).unwrap();
+        let mut preset = file["presets"][0].take();
+        file["presets"] = ["É", "É", "é", "é"]
+            .into_iter()
+            .map(|name| {
+                preset["name"] = json!(name);
+                preset.clone()
+            })
+            .collect();
+        let import = format!("{commands}.import");
+        let reply = run(&mut Session::new(), &import, json!({"data": file.to_string()}));
+        assert_eq!(reply["imported"], json!(["É", "É 2", "é", "é 2"]), "{import}");
+    }
+}
+
+#[test]
+fn replacing_a_flattener_preset_updates_only_the_first_case_insensitive_match() {
+    let mut s = Session::new();
+    s.prefs.flattener_presets = vec![
+        FlattenerPreset { name: "Twin".into(), options: FlattenOptions { balance: 10.0, ..Default::default() } },
+        FlattenerPreset { name: "twin".into(), options: FlattenOptions { balance: 20.0, ..Default::default() } },
+    ];
+    let mut expected = s.prefs.flattener_presets.clone();
+    expected[0].options.balance = 30.0;
+
+    let data = json!({"format": "vcflattener", "presets": [{"name": "TWIN", "options": expected[0].options}]}).to_string();
+    run(&mut s, "flattener.presets.import", json!({"data": data, "replace": true}));
+    assert_eq!(s.prefs.flattener_presets, expected);
+}
+
+/// A name repeated in the file, in any case, is numbered past the names in use, or replaced each
+/// time it comes.
+#[test]
+fn a_file_that_repeats_a_preset_name_is_numbered_or_replaced_in_order() {
+    let mut s = Session::new();
+    run(&mut s, "flattener.presets.save", json!({"name": "a 3", "balance": 5}));
+    let file = |names: &[&str]| {
+        let presets: Vec<Value> = names.iter().enumerate().map(|(i, name)| json!({"name": name, "options": {"balance": 10 + i}})).collect();
+        json!({"format": "vcflattener", "presets": presets}).to_string()
+    };
+    let data = file(&["A", " a ", "A", "High", "high", ""]);
+    let first = run(&mut s, "flattener.presets.import", json!({ "data": data }));
+    assert_eq!(first["imported"], json!(["A", "a 2", "A 4", "High 2", "high 3", "Flattener Preset"]));
+
+    let data = file(&["A 4", "a 4", "New", "NEW"]);
+    let second = run(&mut s, "flattener.presets.import", json!({"data": data, "replace": true}));
+    assert_eq!(second["imported"], json!(["A 4", "A 4", "New", "New"]));
+    // Only the case of ASCII letters is ignored, so these are two names, each with numbers of its own.
+    let accented = run(&mut Session::new(), "flattener.presets.import", json!({ "data": file(&["É", "É", "é", "é"]) }));
+    assert_eq!(accented["imported"], json!(["É", "É 2", "é", "é 2"]));
+    let saved: Vec<(&str, f64)> = s.prefs.flattener_presets.iter().map(|p| (p.name.as_str(), p.options.balance)).collect();
+    let numbered =
+        [("a 3", 5.0), ("A", 10.0), ("a 2", 11.0), ("A 4", 11.0), ("High 2", 13.0), ("high 3", 14.0), ("Flattener Preset", 15.0), ("New", 13.0)];
+    assert_eq!(saved, numbered);
+}
+
+#[test]
 fn saved_presets_persist_with_the_preferences() {
     let mut s = Session::new();
     // Preferences saved before presets existed load without any.

@@ -21,7 +21,7 @@ fn a_refused_export_turns_no_raster_effects_into_images() {
         let mut calls = 0;
         let r = super::metafile::encode_flattening(doc, &p, Some(true), kind, |d| {
             calls += 1;
-            (crate::flatten_raster_effects(d), Default::default())
+            crate::cmd::rasterfx::flatten_raster_effects_noting(d, None)
         });
         (r.map(|e| e.files).map_err(|e| e.to_string()), calls)
     };
@@ -193,7 +193,8 @@ fn print_and_metafiles_warn_once_of_a_lost_blend_mode_on_their_artboards() {
     let x = s.doc().unwrap().doc.artboards[1].rect.x0 + 50.0;
     let id = s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": 30, "height": 30})).unwrap()["id"].clone();
     let multiply = json!({"x": 4, "y": 4, "blur": 0, "opacity": 75, "mode": "multiply"});
-    for (effect, params) in [("stylize.dropShadow", multiply), ("blur.gaussian", json!({"radius": 2}))] {
+    // A blur listed after the shadow would draw it as pixels on the canvas too.
+    for (effect, params) in [("blur.gaussian", json!({"radius": 2})), ("stylize.dropShadow", multiply)] {
         s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [id], "item": 0})).unwrap();
     }
     let count = |s: &mut Session, command: &str, p: Value| {

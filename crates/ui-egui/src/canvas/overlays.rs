@@ -675,7 +675,7 @@ fn stroke_run(
 /// Strokes the solid thin line from document point `a` to `b`. A line that leaves the canvas is clipped to it
 /// ([`visible_run`]): an end far off it, as the center of curvature of a nearly straight curve is, has no exact `f32`
 /// position.
-fn thin_line(draw: &Draw<'_>, view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, color: DataColor) {
+pub(super) fn thin_line(draw: &Draw<'_>, view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, color: DataColor) {
     let clip = view.rect.expand(draw.width(StrokeWidth::Thin));
     let ends = [view.to_screen(a), view.to_screen(b)];
     let run = if ends.iter().all(|end| clip.contains(*end)) { Some(ends) } else { visible_run(view, a, b, clip).map(|(run, _)| run) };
@@ -687,7 +687,7 @@ fn thin_line(draw: &Draw<'_>, view: &CanvasView, a: craft_geom::Point, b: craft_
 /// The part inside `clip` of the screen line that `view` draws from document point `a` to `b`, with how far along the
 /// whole line that part starts, in points. The line is clipped in `f64`, so a line millions of points long keeps its
 /// part on the canvas. None when no part of it is inside `clip`, or when an end does not map to a finite point.
-fn visible_run(view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, clip: ScreenRect) -> Option<([Pos2; 2], f64)> {
+pub(super) fn visible_run(view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, clip: ScreenRect) -> Option<([Pos2; 2], f64)> {
     let affine = view.affine();
     let (a, b) = (affine * a, affine * b);
     if !(a.is_finite() && b.is_finite()) {

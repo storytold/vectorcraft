@@ -9,6 +9,7 @@ use vectorcraft_doc::flare::{DEFAULT_SEED, FlareSpec, json_close, part_node, par
 use vectorcraft_doc::{Document, Node, NodeId};
 
 use super::create::{bbox_turn, constrained_turn};
+use super::oncanvas::drawing_into;
 use super::{EngineError, Result, Session, bad, check_numbers, f64_or, f64_req, given_objects, number_or};
 
 const C: &str = "shape.editFlare";
@@ -123,18 +124,21 @@ pub(super) fn flare(s: &mut Session, p: &Value) -> Result<Value> {
     let v = settings_of(p, "shape.flare")?;
     let turn = bbox_turn(constrained_turn(s, f64_or(&v, "rotation", 0.0)));
     let parent = s.doc()?.target_parent()?;
-    let id = s.edit("Flare", |d, sel| {
-        let children = part_nodes(d, &v, Affine::IDENTITY, None);
-        let gid = d.alloc_id();
-        let mut g = Node::group(gid, children);
-        g.name = Some("Flare".into());
-        g.extras_mut().flare = Some(Box::new(FlareSpec::new(v)));
-        if turn != 0.0 {
-            g.turn_boxes(turn);
-        }
-        d.insert(parent, usize::MAX, g)?;
-        sel.set([gid]);
-        Ok(gid)
+    let id = drawing_into(s, parent, |s, art| {
+        s.edit("Flare", |d, sel| {
+            let children = part_nodes(d, &v, Affine::IDENTITY, None);
+            let gid = d.alloc_id();
+            let mut g = Node::group(gid, children);
+            g.name = Some("Flare".into());
+            g.extras_mut().flare = Some(Box::new(FlareSpec::new(v)));
+            if turn != 0.0 {
+                g.turn_boxes(turn);
+            }
+            art.store(&mut g);
+            d.insert(parent, usize::MAX, g)?;
+            sel.set([gid]);
+            Ok(gid)
+        })
     })?;
     Ok(json!({ "id": id.0 }))
 }

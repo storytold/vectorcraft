@@ -303,6 +303,58 @@ fn hidden_objects_go_to_a_hidden_layer_or_are_left_out_or_shown() {
     assert_eq!(v["options"]["hiddenObjects"]["value"], "layer", "{v}");
 }
 
+/// The hidden object in a group with a Pathfinder effect goes where `hiddenObjects` puts it, though the
+/// save expands the effect.
+#[test]
+fn save_as_keeps_hidden_pathfinder_members() {
+    use std::sync::Arc;
+
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    let dir = Folder::new("ai7-hidden-pathfinder");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let shown = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    let other = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(20.0, 10.0, 50.0, 40.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    let mut off = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(60.0, 10.0, 90.0, 40.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0),
+    );
+    off.visible = false;
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(other), Arc::new(off)]);
+    group.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+    doc.insert(doc.default_layer(), 0, group).unwrap();
+
+    for hidden in ["layer", "visible", "omit"] {
+        let path = dir.file(&format!("{hidden}.ai"));
+        let r = s.execute("file.saveAs", &json!({"path": path, "format": "ai", "aiVersion": "7", "hiddenObjects": hidden})).unwrap();
+        let back = vectorcraft_eps::import(&std::fs::read(&path).unwrap()).unwrap().document;
+        let mut found = 0;
+        back.walk(|n| {
+            if n.path_data().is_some()
+                && n.appearance.items.iter().any(|i| i.is_fill() && !i.paint().is_none())
+                && n.geometric_bounds().is_some_and(|b| b.x0 > 50.0)
+            {
+                found += 1;
+            }
+        });
+        assert_eq!(found, usize::from(hidden != "omit"), "{hidden}");
+        assert_eq!(warnings(&r).iter().any(|w| w == vectorcraft_eps::HIDDEN), hidden == "omit", "{r}");
+    }
+}
+
 #[test]
 fn art_under_transparent_art_stays_in_its_own_layer() {
     let mut s = Session::new();

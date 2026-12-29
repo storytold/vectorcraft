@@ -160,9 +160,9 @@ fn measured(n: &Node) -> bool {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => ap.painted_strokes().all(|s| s.brush.is_none()),
         NodeKind::Image(_) => ap.items.is_empty(),
         // The clipping path keeps the other members within it.
-        NodeKind::Group { children, clip: true } => {
+        NodeKind::Group { clip: true, .. } => {
             ap.items.is_empty()
-                && children.first().is_some_and(|c| matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && measured(c))
+                && n.clipping_path().is_some_and(|c| matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && measured(c))
         }
         NodeKind::Group { children, clip: false } => ap.items.is_empty() && children.iter().all(|c| measured(c)),
         _ => false,
@@ -258,7 +258,8 @@ impl Writer<'_> {
             }
             // Patterns in the art move with it, as the canvas draws them.
             let scaling = Scaling { patterns: true, ..Scaling::default() };
-            art.push(Arc::new(vectorcraft_doc::pattern::placed_copy(a, Affine::translate(o), scaling)));
+            let named = self.art_to_copy(a);
+            art.push(Arc::new(vectorcraft_doc::pattern::placed_copy(&named, Affine::translate(o), scaling)));
         }
         art.reverse();
         if art_within(&art, fold.cell, self.doc) {
@@ -286,7 +287,9 @@ impl Writer<'_> {
         match &n.kind {
             NodeKind::Image(im) => {
                 let doc = self.doc;
-                ap.items.is_empty() && doc.image_blob(im).and_then(|b| self.samples(b)).is_some_and(|read| read.0.opaque())
+                let Some(blob) = doc.image_blob(im).filter(|_| ap.items.is_empty()) else { return false };
+                let in_profile = self.image_in_profile(n, blob, self.image_placed(im));
+                self.samples(blob, in_profile).is_some_and(|read| read.0.opaque())
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => ap.items.iter().all(covers),
             NodeKind::Group { children, .. } => ap.items.is_empty() && children.iter().all(|c| self.opaque(c)),

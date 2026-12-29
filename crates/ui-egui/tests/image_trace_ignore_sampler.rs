@@ -2,12 +2,14 @@
 //! All APIs used here exist on the pre-fix base; the first regression fails on the missing button.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use craft_geom::Point;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeId, NodeKind, TraceView};
+use vectorcraft_doc::cmyk::{Inks, with_image_room};
+use vectorcraft_doc::{ImageBlob, Node, NodeId, NodeKind, TraceView};
 use vectorcraft_engine::Session;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 use vectorcraft_ui_egui::{CacheKey, VectorcraftApp, canvas, trace_runs};
@@ -395,6 +397,28 @@ fn outside_and_transparent_misses_stay_armed_until_an_opaque_source_pixel_is_pic
     }
 }
 
+/// A click on a CMYK image there isn't enough memory for the inks of says so and keeps the pick
+/// armed. With the memory the next click samples the image.
+#[test]
+fn a_pick_without_the_memory_for_the_inks_says_so_and_stays_armed() {
+    let (mut app, ctx) = fixture(false, [37, 83, 149], false);
+    let point = source_point(&app, 0.25);
+    let node = selected(&app);
+    let NodeKind::Image(image) = &node.kind else { panic!("the placed image") };
+    let inks = Inks::new(20, 20, [0, 255, 255, 0].repeat(400)).unwrap();
+    let doc = &mut app.session.active_mut().unwrap().doc;
+    Arc::make_mut(doc).images.insert(image.key.clone(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    click_control(&mut app, &ctx, SAMPLE_TIP);
+    let view = app.view_info();
+    with_image_room(1, || canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Down, point.x, point.y), view));
+    assert_eq!(app.ui.status, "No color was sampled: there isn't enough memory for the CMYK image's inks");
+    assert!(app.ui.trace_ignore_sampler.is_some(), "the pick stays armed");
+    canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Up, point.x, point.y), view);
+    press_armed_canvas(&mut app, &ctx, point);
+    assert!(app.ui.trace_ignore_sampler.is_none(), "the image is sampled");
+    assert_eq!(app.session.tool_id(), "selection");
+}
+
 #[test]
 fn stale_target_click_is_consumed_before_the_restored_tool_can_select_or_paint() {
     for invalidation in ["selection", "document", "revision_round_trip"] {
@@ -469,6 +493,22 @@ fn a_stale_sampler_and_canvas_press_in_one_frame_do_not_reselect_the_source() {
     frame(&mut app, &ctx, vec![Event::PointerMoved(at), press(true)]).textures_delta.clear();
     frame(&mut app, &ctx, vec![press(false)]).textures_delta.clear();
     assert_eq!(app.session.active().unwrap().selection.objects, vec![target]);
+}
+
+/// A paint pick armed during the Ignore Color pick replaces it and takes the first press, also one in the next frame.
+#[test]
+fn a_paint_pick_replaces_the_sampler_and_takes_the_next_press() {
+    let (mut app, ctx) = fixture(true, [37, 83, 149], false);
+    let point = source_point(&app, 0.25);
+    click_control(&mut app, &ctx, SAMPLE_TIP);
+    assert!(app.ui.trace_ignore_sampler.is_some());
+    app.run("tool.setOption", json!({"tool": "eyedropper", "values": {"paint": "rectangle"}})).unwrap();
+    let at = app.canvas_view().unwrap().to_screen(point);
+    let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, vec![Event::PointerMoved(at), press(true)]).textures_delta.clear();
+    assert!(app.ui.trace_ignore_sampler.is_none());
+    assert_eq!(app.session.tool_id(), "rectangle", "the paint pick sampled and switched to its tool");
+    frame(&mut app, &ctx, vec![press(false)]).textures_delta.clear();
 }
 
 /// A stale sampler consumes its second press, including the release's double-click action.

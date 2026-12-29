@@ -1,0 +1,1 @@
+PDF export leaves out an instance of a symbol inside that symbol's own art together with its opacity mask, now also in a knockout group, where the mask was still written for the art below the instance. When the mask held art that can't be written, such as a missing image, the object that the whole art masks was left out too. Tests: `crates/pdf/src/tests.rs`.

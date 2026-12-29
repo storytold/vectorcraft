@@ -541,6 +541,67 @@ fn each_copy_of_solids_is_measured_with_its_own_shadow() {
     }
 }
 
+/// Each copy that a Transform effect makes of a live object is measured with the shadow listed before
+/// that effect, scaled with the copy: the box is that of the plain group the object expands to and of
+/// the art written for export, on the canvas, with Use Preview Bounds and in what a change draws again.
+#[test]
+fn each_copy_of_a_live_object_is_measured_with_its_own_shadow() {
+    let fx = [shadow(40.0, 0.0), effect("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveV": 100, "copies": 1}))];
+    for what in ["blend", "grid", "envelope", "intertwine"] {
+        let mut d = doc();
+        let n = if what == "intertwine" { intertwine(&mut d, 0.0, &fx) } else { with(live_object(&mut d, what, &member_square(&[])), &fx) };
+        let mut alone = d.clone();
+        let id = insert(&mut alone, n.clone());
+        let exported = painted(&effects::bake_document(&alone).unwrap()).unwrap();
+        let reach = crate::fx::painted_reach(&alone.symbol_boxes(), alone.node(id).unwrap()).unwrap();
+        // The original adds 40 pt above, and the copy adds 80 pt to the left and below.
+        let expected = Rect::new(exported.x0 - 80.0, exported.y0 - 40.0, exported.x1, exported.y1 + 80.0);
+        assert!(near(reach, expected, 2.5), "{what}: a change draws {reach:?} again, expected {expected:?}");
+        let plain = with(effects::expanded_live_group(None, &with(n.clone(), &[])), &fx);
+        let of_group = assert_measured_as_painted(d.clone(), plain, 1.5, &format!("the group of the {what}"));
+        let measured = assert_measured_as_painted(d, n, 1.5, what);
+        assert!(near(measured, exported, 1.5), "{what}: measured {measured:?}, and the export paints {exported:?}");
+        assert!(near(measured, of_group, 1.5), "{what}: measured {measured:?}, and its group {of_group:?}");
+    }
+}
+
+/// An image on white around the copies of a live object holds the shadow of an object in it once, with
+/// the shadow that each copy carries, as around the plain group the live object expands to. The object
+/// in it is a square with a shadow, or a symbol instance with one. The room culling takes is that of
+/// the group too.
+#[test]
+fn an_image_on_white_around_a_live_objects_copies_holds_its_members_shadows_once() {
+    type Member<'a> = (&'a str, &'a dyn Fn(&mut Document, f64) -> Node);
+    let copies = [shadow(40.0, 0.0), effect("distort.transform", json!({"moveV": 60, "copies": 1}))];
+    let image: Vec<Effect> = copies.iter().cloned().chain([rasterize(true, false, 0.0)]).collect();
+    let below = [shadow(0.0, 60.0)];
+    let of_instance = |d: &mut Document, dx: f64| {
+        let art = square(d, 150.0 + dx, 150.0, 20.0);
+        with(instance(d, art, Affine::IDENTITY), &below)
+    };
+    let on_square = member_square(&below);
+    let members: [Member; _] = [("a square", &on_square), ("an instance", &of_instance)];
+    for (held, member) in members {
+        for kind in ["blend", "grid", "envelope"] {
+            let what = format!("{held} in a {kind}");
+            let mut d = doc();
+            let live = live_object(&mut d, kind, member);
+            let group = effects::expanded_live_group(Some(&d), &live);
+            let symbols = d.symbol_boxes();
+            let area = |n: &Node| crate::fx::drawn_outline(&symbols, &with(n.clone(), &image)).unwrap().0.bounding_box();
+            let (got, want) = (area(&live), area(&group));
+            assert!(near(got, want, 1.5), "{what}: the image {got:?}, around the group {want:?}");
+            if (held, kind) == ("a square", "envelope") {
+                // Both shadows add 100 pt on each side, and the copy adds 60 pt below.
+                assert!(near(got, Rect::new(50.0, 50.0, 270.0, 330.0), 1.5), "{what}: the image {got:?}");
+            }
+            let room = |n: &Node| crate::fx::cull_bounds(&symbols, &with(n.clone(), &copies)).unwrap();
+            let (got, want) = (room(&live), room(&group));
+            assert!(near(got, want, 1.5), "{what}: culled by {got:?}, the group by {want:?}");
+        }
+    }
+}
+
 /// The outline of an image on white around copied solids is the box of the image the canvas paints:
 /// it holds the shadow of each copy once, and as for any other object the shadow's 40 pt give the
 /// image room on every side.
@@ -1490,6 +1551,83 @@ fn type_with_a_shadow_on_its_own_fill_measures_as_it_is_painted() {
     }
 }
 
+/// A stroke of no weight with a Rasterize on white measures as the image it paints, over the box of
+/// the path. Create Clipping Mask clips the image to the stroke's empty outline, and a Rasterize
+/// without a background has nothing to draw.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_measures_as_the_image_it_paints() {
+    let weightless = |fx: Effect| {
+        let mut ap = Appearance::basic(Paint::None, black(), 0.0);
+        ap.stroke_mut().unwrap().effects.push(fx);
+        ap
+    };
+    let shape = Rect::new(150.0, 150.0, 200.0, 190.0);
+    let cases = [
+        ("a white image", rasterize(true, false, 10.0), Rect::new(140.0, 140.0, 210.0, 200.0)),
+        ("a white image in a mask", rasterize(true, true, 10.0), shape),
+        ("a clear image", rasterize(false, false, 10.0), shape),
+    ];
+    for (what, fx, expected) in cases {
+        let mut d = doc();
+        let n = path(&mut d, shapes::rectangle(shape), weightless(fx));
+        let measured = assert_measured_as_painted(d, n, 1e-6, what);
+        assert!(near(measured, expected, 1e-6), "{what}: {measured:?}");
+    }
+
+    // On a group and on an instance of a symbol whose art has a stroke of no weight, the image is as on
+    // the path.
+    for (what, white, expected) in [("a white image", true, Rect::new(140.0, 140.0, 210.0, 200.0)), ("a clear image", false, shape)] {
+        let row = weightless(rasterize(white, false, 10.0));
+        let mut d = doc();
+        let member = path(&mut d, shapes::rectangle(shape), Appearance::default());
+        let mut g = group(&mut d, vec![member]);
+        g.appearance = row.clone().into();
+        let measured = assert_measured_as_painted(d, g, 1e-6, &format!("{what} on a group"));
+        assert!(near(measured, expected, 1e-6), "{what} on a group: {measured:?}");
+
+        let mut d = doc();
+        let art = path(&mut d, shapes::rectangle(shape), Appearance::basic(Paint::None, black(), 0.0));
+        let mut n = instance(&mut d, art, Affine::IDENTITY);
+        n.appearance = row.into();
+        let measured = assert_measured_as_painted(d, n, 1e-6, &format!("{what} on an instance"));
+        assert!(near(measured, expected, 1e-6), "{what} on an instance: {measured:?}");
+    }
+
+    // A Transform before the Rasterize moves the path that the image is made over, and one after it
+    // turns the image: its 70 by 60 pt box by 45° around its center.
+    let moved = effect("distort.transform", json!({"moveH": 100}));
+    let turned = effect("distort.transform", json!({"rotate": 45}));
+    let white = || rasterize(true, false, 10.0);
+    let half = 65.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let turned_image = Rect::new(175.0 - half, 170.0 - half, 175.0 + half, 170.0 + half);
+    let stacks = [
+        ("an image of the moved path", vec![moved, white()], Rect::new(240.0, 140.0, 310.0, 200.0)),
+        ("a turned image", vec![white(), turned], turned_image),
+    ];
+    for (what, fx, expected) in stacks {
+        let mut d = doc();
+        let mut ap = Appearance::basic(Paint::None, black(), 0.0);
+        ap.stroke_mut().unwrap().effects = fx;
+        let n = path(&mut d, shapes::rectangle(shape), ap);
+        let measured = assert_measured_as_painted(d, n, 1.0, what);
+        assert!(near(measured, expected, 1.0), "{what}: {measured:?}");
+    }
+
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    for white in [true, false] {
+        let mut d = doc();
+        let t = vectorcraft_doc::TextObject::point(Point::new(100.0, 100.0), "HI", vectorcraft_doc::CharStyle::default());
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.appearance = weightless(rasterize(white, false, 60.0)).into();
+        let editing = n.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let drawn = crate::drawn_bounds(&d, &n).unwrap();
+        let measured = assert_measured_as_painted(d, n, 1.0, &format!("type, white {white}"));
+        let past = measured.y1 - editing.y1;
+        assert!(if white { past > 30.0 } else { past.abs() <= 1.0 }, "white {white}: {measured:?}, {editing:?}");
+        assert!(!white || drawn.y1 >= measured.y1 - 1.0, "an export takes in the image: {drawn:?}, {measured:?}");
+    }
+}
+
 #[test]
 fn the_frame_of_clipping_type_is_measured_with_its_shadow() {
     let mut d = doc();
@@ -1758,6 +1896,33 @@ fn a_groups_effects_reach_around_what_filters_and_marks_paint() {
     let (measured, pixels) = (effects::preview::bounds_of(&d, &[id], true).unwrap(), painted(&d).unwrap());
     assert!(pixels.x1 > 260.0, "{pixels:?}");
     assert!(measured.contains_rect(pixels.inflate(-0.5, -0.5)), "{measured:?} {pixels:?}");
+}
+
+/// Use Preview Bounds leaves an object's crop marks out, those around each of its copies included:
+/// the path without paint (150..200 across) and its copy 100 pt to its right measure 150..300
+/// across. In a group with a shadow 40 pt to the right, those marks cast it, so the group measures
+/// as far as the shadow of the copy's marks (up to 367 across).
+#[test]
+fn crop_marks_around_copies_measure_only_with_the_shadow_they_cast() {
+    let copies = || effect("distort.transform", json!({"moveH": 100, "copies": 1}));
+    let marks = || effect("cropMarks", json!({}));
+    for order in [vec![marks(), copies()], vec![copies(), marks()]] {
+        let first = order[0].id.clone();
+        let mut d = doc();
+        let n = path(&mut d, shapes::rectangle(Rect::new(150.0, 150.0, 200.0, 200.0)), Appearance::default());
+        let marked = with(n, &order);
+        let alone = insert(&mut d, marked.clone());
+        let measured = effects::preview::bounds_of(&d, &[alone], true).unwrap();
+        assert!((measured.x0 - 150.0).abs() < 1e-6 && (measured.x1 - 300.0).abs() < 1e-6, "{first} first: {measured:?}");
+
+        let mut d = doc();
+        let marked = Node { id: d.alloc_id(), ..marked };
+        let g = group(&mut d, vec![marked]);
+        let id = insert(&mut d, with(g, &[shadow(40.0, 0.0)]));
+        let (measured, pixels) = (effects::preview::bounds_of(&d, &[id], true).unwrap(), painted(&d).unwrap());
+        assert!((pixels.x1 - 367.0).abs() < 1.0, "{first} first: {pixels:?}");
+        assert!(measured.contains_rect(pixels.inflate(-0.5, -0.5)), "{first} first: {measured:?} {pixels:?}");
+    }
 }
 
 #[test]

@@ -218,10 +218,11 @@ fn highlight_similar_objects_off_drops_what_every_open_document_kept() {
     assert_eq!(count(&mut s), kept, "off: a later frame keeps the count's forms");
 }
 
-/// A failed batch restores the document and its cached outlines. The next frame clears the
-/// restored preview cache even when it draws the active Global Edit instead.
+/// A failed batch puts back Highlight Similar Objects, the document and its cached outlines, so the
+/// next frame outlines the matches again. With the preference off, a frame clears a cache that is
+/// still there, even when it draws the active Global Edit instead.
 #[test]
-fn highlight_similar_objects_off_drops_outlines_restored_by_a_failed_batch() {
+fn a_failed_batch_puts_highlight_similar_objects_and_the_cached_outlines_back() {
     use crate::cmd::globaledit::highlights;
 
     for global_edit in [false, true] {
@@ -247,16 +248,22 @@ fn highlight_similar_objects_off_drops_outlines_restored_by_a_failed_batch() {
             )
             .unwrap_err();
         assert!(err.to_string().contains("batch step 1"), "the second step fails: {err}");
-        assert!(!s.prefs.highlight_similar_objects, "the preference change survives the failed batch");
+        assert!(s.prefs.highlight_similar_objects, "the failed batch puts the preference back");
         assert!(s.docs[0].similar_outlines.borrow().is_some(), "rollback put the preview cache back");
         assert_eq!(s.docs[0].global_edit.is_some(), global_edit);
 
         let outline = node(&s, b).stroke_path().unwrap();
-        let shown = s
-            .overlays(ViewInfo::default())
-            .iter()
-            .any(|overlay| matches!(overlay, vectorcraft_tools::Overlay::Outlines { paths, .. } if paths.contains(&outline)));
-        assert_eq!(shown, global_edit, "the frame shows only active Global Edit outlines");
+        let shown = |s: &mut Session| {
+            s.overlays(ViewInfo::default())
+                .iter()
+                .any(|overlay| matches!(overlay, vectorcraft_tools::Overlay::Outlines { paths, .. } if paths.contains(&outline)))
+        };
+        assert!(shown(&mut s), "the frame outlines the match again");
+        assert!(s.docs[0].similar_outlines.borrow().is_some(), "on: the preview cache stays");
+
+        // Set without the command, which clears the cache itself.
+        s.prefs.highlight_similar_objects = false;
+        assert_eq!(shown(&mut s), global_edit, "the frame shows only active Global Edit outlines");
         assert!(s.docs[0].similar_outlines.borrow().is_none(), "the frame drops the restored preview cache with Global Edit active: {global_edit}");
     }
 }

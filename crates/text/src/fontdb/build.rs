@@ -1,4 +1,4 @@
-use super::face::{FontBytes, FontFace, Variation};
+use super::face::{FontBytes, FontFace, Shaping, Variation};
 use super::names::{name, norm};
 use super::traits::FaceStyle;
 use super::{HashMap, Location, MetadataProvider, NEXT_ID, Ordering, Size, StringId, Tag};
@@ -21,6 +21,7 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
     f.id = id;
     f.file_stamp = face.file_stamp;
     f.real_path.clone_from(&face.real_path);
+    f.partial = face.partial;
     // Programs run at one location, so only their absence holds for the new one.
     f.programs = face.programs.get().filter(|p| !p.are_needed()).cloned().map(Into::into).unwrap_or_default();
     Some(f)
@@ -30,19 +31,15 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
 /// [`FontFace::file_stamp`] is `None`: a caller that read the bytes from `path` sets the stamp it
 /// took before reading them.
 pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Option<std::path::PathBuf>) -> Option<FontFace> {
-    let data = bytes.as_slice();
-    let f = skrifa::FontRef::from_index(data, index).ok()?;
+    let f = skrifa::FontRef::from_index(bytes.metadata(), index).ok()?;
     let FaceStyle { family, family_names, style, keys, variations, weight, italic, traits } = spec;
     let version = name(&f, &[StringId::VERSION_STRING]).unwrap_or_default();
     // A named instance: outlines, metrics and advances at its axis settings.
     let location = if variations.is_empty() { Location::default() } else { f.axes().location(variations.iter().map(|(t, v)| (Tag::new(t), *v))) };
     let m = f.metrics(Size::unscaled(), &location);
     let a = f.attributes();
-    let sorted_kern = super::kern_order::for_shaping(&bytes, &f);
-    let hb = harfrust::FontRef::from_index(sorted_kern.as_ref().map_or(data, |copy| copy.data()), index).ok()?;
-    let shaper = harfrust::ShaperData::new(&hb);
-    let instance =
-        (!variations.is_empty()).then(|| harfrust::ShaperInstance::from_variations(&hb, variations.iter().map(|(t, v)| (harfrust::Tag::new(t), *v))));
+    // A packed font is unpacked when text is first shaped in it.
+    let shaping = if bytes.is_packed() { Default::default() } else { Some(Shaping::of(&bytes, index, &variations)?).into() };
     let upem = m.units_per_em.max(1) as f64;
     let x_height = m.x_height.map(|v| v as f64).filter(|v| *v > 0.0).unwrap_or(m.ascent as f64 * 0.5);
     let decoration = |d: Option<skrifa::metrics::Decoration>, fallback: (f64, f64)| {
@@ -65,7 +62,7 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
         italic: italic || !matches!(a.style, skrifa::attribute::Style::Normal),
         variations,
         location,
-        instance,
+        shaping,
         upem,
         ascent: m.ascent as f64,
         descent: -(m.descent as f64),
@@ -73,14 +70,13 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
         x_height,
         underline,
         strikeout,
-        shaper,
         bytes,
         index,
-        sorted_kern,
         path,
         file_stamp: None,
         real_path: None,
         programs: std::sync::OnceLock::new(),
+        partial: false,
         plans: std::sync::Mutex::new(Vec::new()),
         ideographic_centre: std::sync::OnceLock::new(),
         icf_margins: std::sync::OnceLock::new(),

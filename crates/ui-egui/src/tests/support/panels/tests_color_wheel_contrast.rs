@@ -7,3 +7,7 @@ fn app(fill: &str) -> VectorcraftApp {
     app.run("ui.colorWheel", json!({"contrast": true})).unwrap();
     app
 }
+
+fn shows(p: &Panel, text: &str) -> bool {
+    p.fx.by_label(text).is_some()
+}

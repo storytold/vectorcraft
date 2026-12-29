@@ -51,6 +51,35 @@ fn show_and_hide_change_the_view_without_an_undo_step() {
     assert_eq!(undo_steps(&s), before);
 }
 
+/// A grid that can't be read stays stored: the methods that need it throw its cause. A preset replaces it
+/// in one undo step.
+#[test]
+fn a_grid_that_cannot_be_read_is_an_error_until_a_preset_replaces_it() {
+    use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid};
+
+    let mut s = doc();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut stored = serde_json::to_value(PerspectiveGrid::current(d)).unwrap();
+    stored["plane"] = json!("ceiling");
+    d.unknown.insert(persp::DOC_KEY.into(), stored.clone());
+    let before = undo_steps(&s);
+    for call in [
+        "showPerspectiveGrid()",
+        "hidePerspectiveGrid()",
+        "getPerspectiveActivePlane()",
+        "setActivePlane(PerspectiveGridPlaneType.GRIDLEFTPLANETYPE)",
+        "pageItems[0].bringInPerspective(20, -20, PerspectiveGridPlaneType.GRIDLEFTPLANETYPE)",
+    ] {
+        let error = failure(&mut s, &format!("app.activeDocument.{call};"));
+        assert!(error.contains("ceiling"), "{call}: {error}");
+        assert_eq!(s.active().unwrap().doc.unknown[persp::DOC_KEY], stored, "{call}");
+    }
+    assert_eq!(undo_steps(&s), before);
+    run(&mut s, "app.activeDocument.selectPerspectivePreset(PerspectiveGridType.OnePointPerspectiveGridType, '[1P-Normal View]');").unwrap();
+    assert_eq!((undo_steps(&s), grid(&mut s)["kind"].clone()), (before + 1, json!(1)));
+}
+
 #[test]
 fn grid_view_migrates_legacy_attachments_without_an_undo_step() {
     use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
@@ -298,6 +327,42 @@ fn bring_in_perspective_takes_the_position_in_the_runs_coordinates() {
     run(&mut s, &format!("app.coordinateSystem = CoordinateSystem.ARTBOARDCOORDINATESYSTEM; {call}")).unwrap();
     let (corners, expected) = (anchors(&mut s), to_script(&s, at));
     assert!(nearest(&corners, expected) < 1e-6, "{corners:?} has a corner at {expected:?}");
+}
+
+/// A script and its journal both place the object on the locked artboard. The script uses one undo
+/// step, and a subsequent command that names the object is refused.
+#[test]
+fn bring_in_perspective_puts_an_object_on_a_locked_artboard() {
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    let mut s = doc();
+    let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 8, "height": 6})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let g = grid_of(&s);
+    let at = g.to_page(Plane::Left, g.domain(Plane::Left).center()).unwrap();
+    s.execute("artboard.new", &json!({"x": at.x - 5.0, "y": at.y - 5.0, "width": 60, "height": 60})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    assert!(s.active().unwrap().doc.is_editable(id));
+    let steps = undo_steps(&s);
+    let start = s.journal.len();
+    let at = to_script(&s, at);
+    run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    let corners = anchors(&mut s);
+    assert!(nearest(&corners, at) < 1e-6, "{corners:?} has a corner at {at:?}");
+    let d = &s.active().unwrap().doc;
+    assert_eq!(grid_of(&s).attachment_of(d, id), Some((Plane::Left, 0.0)));
+    assert!(!d.is_editable(id));
+
+    assert!(s.journal.iter().skip(start).any(|(command, _)| command == "perspective.attach"));
+    let mut replayed = Session::new();
+    for (command, params) in s.journal.iter() {
+        replayed.replay(command, params).unwrap_or_else(|e| panic!("{command} replays: {e}"));
+    }
+    assert_eq!(replayed.active().unwrap().doc.node(id).unwrap(), d.node(id).unwrap());
+
+    let e = failure(&mut s, &format!("vc.run('perspective.release', {{ids: [{}]}});", id.0));
+    assert!(e.contains("on a locked artboard"), "{e}");
 }
 
 #[test]

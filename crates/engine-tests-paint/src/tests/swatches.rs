@@ -944,6 +944,22 @@ fn any_kind_puts_another_kind_of_paint_in_a_swatch() {
     assert!(doc(&s).swatch("Ink").is_some_and(|w| w.spot && w.paint == Paint::solid(Color::from_hex("#00ff00").unwrap())));
 }
 
+/// Several swatches can have one name in an opened file, and the name finds the first: an ungrouped one takes a
+/// gradient although a color group holds a later one.
+#[test]
+fn any_kind_edits_an_ungrouped_swatch_whose_name_a_grouped_one_has_too() {
+    use vectorcraft_color::{Swatch, SwatchGroup};
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Brand", "color": "#2a6fb0"}));
+    let later = Swatch { name: "Brand".into(), paint: Paint::solid(Color::BLACK), global: false, spot: false };
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.swatch_groups.push(SwatchGroup { name: "Late".into(), swatches: vec![later.clone()] });
+    run(&mut s, "swatch.edit", json!({"name": "Brand", "paint": {"gradient": {"kind": "linear"}}, "anyKind": true}));
+    let d = doc(&s);
+    assert!(d.swatches.iter().any(|w| w.name == "Brand" && matches!(w.paint, Paint::Gradient(_))), "the ungrouped one takes it");
+    assert!(d.swatch_groups.iter().any(|g| g.name == "Late" && g.swatches == [later.clone()]), "the grouped one stays");
+}
+
 #[test]
 fn any_kind_refuses_paints_a_swatch_cannot_hold() {
     let mut s = session();
@@ -966,6 +982,28 @@ fn any_kind_refuses_paints_a_swatch_cannot_hold() {
     }
     assert_eq!(format!("{:?}{:?}", doc(&s).swatches, doc(&s).swatch_groups), before);
     assert_eq!(s.doc().unwrap().history.undo.len(), depth);
+}
+
+/// Renaming keeps a spot swatch's tint source, and undo restores it after a color or type change.
+#[test]
+fn a_swatch_edit_keeps_its_tint_source_only_for_the_same_spot_color() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    let ink = Color::cmyk(0.2, 0.9, 0.4, 0.1);
+    let rgb = Color::rgb(0.7, 0.2, 0.5);
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": ink, "spot": true}));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).set_tint_source("Ink", rgb);
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "newName": "Harbor"}));
+    assert!(!doc(&s).tint_sources.contains_key("Ink"));
+    let source = doc(&s).tint_sources["Harbor"];
+    assert_eq!(source.ink, rgb);
+
+    for params in [json!({"name": "Harbor", "color": {"c": 70, "m": 20, "y": 10, "k": 0}}), json!({"name": "Harbor", "spot": false})] {
+        run(&mut s, "swatch.edit", params);
+        assert!(!doc(&s).tint_sources.contains_key("Harbor"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(doc(&s).tint_sources["Harbor"], source);
+    }
 }
 
 #[test]
@@ -1425,6 +1463,27 @@ fn art_stays_linked_to_the_first_swatch_of_a_name() {
             run(&mut s, "swatch.edit", json!({"name": "Ink", "color": "#ff0000"}));
             assert_eq!(fill_of(&s, a), linked("#ff0000", "Ink"), "the art follows the first swatch after {command} {params}");
         }
+    }
+}
+
+/// Deleting a color group whose gradient has the name of an earlier gradient swatch leaves the art and the default fill
+/// linked to the earlier one.
+#[test]
+fn art_stays_linked_to_the_first_gradient_of_a_name() {
+    let mut s = session();
+    let ramp = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    run(&mut s, "swatch.new", json!({"name": "Dawn", "gradient": ramp}));
+    let later = doc(&s).swatch("Dawn").unwrap().clone();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Late".into(), swatches: vec![later] });
+    let a = rect(&mut s);
+    run(&mut s, "paint.setFill", json!({"ids": [a.0], "swatch": "Dawn"}));
+    run(&mut s, "select.set", json!({"ids": []}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Dawn"}));
+    run(&mut s, "swatch.delete", json!({"name": "Late"}));
+    assert!(doc(&s).swatch_groups.iter().all(|g| g.name != "Late"), "the group is gone");
+    for (at, paint) in [("the art", fill_of(&s, a)), ("the default fill", s.paint.fill.clone())] {
+        assert!(matches!(&paint, Paint::Gradient(g) if g.swatch.as_deref() == Some("Dawn")), "{at}: {paint:?}");
     }
 }
 

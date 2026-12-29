@@ -7,6 +7,7 @@ use vectorcraft_doc::cancel;
 use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::fileio::progress::{self, Progress};
 use vectorcraft_engine::cmd::fileio::{self, Format, SAVE_FORMATS, SaveMode, SavePlan, TEMPLATE_FORMATS};
+pub(crate) use vectorcraft_ui_dialogs::io::dated_settings_filename;
 
 use crate::background::{self, Writer};
 use crate::dialogs::svg_options;
@@ -22,25 +23,26 @@ mod tests_read_only_save;
 
 pub use export::{EXPORT_CANCELLED, cancel_exports, export, export_for_screens, export_pdf, hide_exports, reveal, save_command_output};
 pub(crate) use export::{
-    EXPORT_SELECTION, export_files, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_to_file, save_command_output_named,
-    selection_path, take_selection,
+    EXPORT_SELECTION, can_reveal, export_files, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_to_file,
+    save_command_output_named, selection_path, take_selection,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use open::open_unasked;
-pub(crate) use open::{
-    EXPORT_PRESETS, being_opened, document_index_for_path, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice,
-    report_opened, show_opened,
-};
 pub use open::{
     MAX_RECENT_FILES, OpensAs, ask_revert, install_module, install_plugin, new_from_template, note_recent, open_bytes, open_dialog, open_document,
     open_path, open_path_with, open_reporting, open_with, opens_as, place_bytes, recent_files, report_open_error,
 };
 #[cfg(test)]
 pub(crate) use open::{RECENT_NOTES, open_file, opened_with_notes, read_for_open};
-pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_then};
+pub(crate) use open::{add_session_fonts, caller_notes_recent, read_other, show_open};
+pub(crate) use open::{
+    being_opened, being_read, document_index_for_path, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice,
+    report_opened, show_opened,
+};
 pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use open::{install_listed_archive, plugin_exts};
+pub(crate) use open::{open_document_on_disk, open_document_on_disk_then, open_document_then};
 #[cfg(test)]
 pub(crate) use save::FILE_TYPES;
 pub(crate) use save::save_current;
@@ -53,20 +55,6 @@ pub use save::{
 };
 #[cfg(test)]
 pub(crate) use save::{report_write_error, saved_status};
-
-/// Suggested application settings export name, using the local calendar date on desktop
-/// and UTC in the browser. An explicitly chosen path still takes precedence.
-pub(crate) fn dated_settings_filename(stem: &str, extension: &str) -> String {
-    #[cfg(not(target_arch = "wasm32"))]
-    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    #[cfg(target_arch = "wasm32")]
-    let date = {
-        let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let [year, month, day, ..] = vectorcraft_doc::metadata::civil(i64::try_from(secs).unwrap_or(i64::MAX));
-        format!("{year:04}-{month:02}-{day:02}")
-    };
-    format!("{stem} {date}.{extension}")
-}
 
 /// Test the exact suggested stem, date shape and extension without a second clock read.
 #[cfg(test)]
@@ -86,7 +74,8 @@ mod tests {
 
     use super::*;
     use crate::Services;
-    use crate::tests::picks::{open_dialogs, poll, scripted};
+    use crate::tests::picks::open_dialogs;
+    use crate::{VectorcraftApp, background, dialogs};
 
     include!("tests/support/io/tests.rs");
 
@@ -177,6 +166,49 @@ mod tests {
         assert!(app.ui.status.starts_with(&notice) && app.ui.status.ends_with(&opened_with_notes(2, layers)), "{}", app.ui.status);
         assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![layers.clone(), page.clone()])));
         assert!(open_dialogs(&app).is_empty());
+    }
+
+    /// An image opened by its path, as a template, from a drop, or from the hosting page keeps its file buffer.
+    #[test]
+    fn an_opened_image_keeps_the_buffer_its_file_was_read_into() {
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbImage::from_pixel(4, 4, image::Rgb([90, 20, 200])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        // Cloning the PNG gives each case a buffer with no spare room.
+        let png = png.into_inner();
+        let (mut app, _) = app();
+        let read_at = Rc::new(std::cell::Cell::new(std::ptr::null()));
+        let (file, at) = (png.clone(), read_at.clone());
+        app.services.read = Some(Box::new(move |_: &str| {
+            let bytes = file.clone();
+            at.set(bytes.as_ptr());
+            Ok(bytes)
+        }));
+        let image_at = |app: &VectorcraftApp| {
+            let images = &app.session.doc().unwrap().doc.images;
+            assert_eq!(images.len(), 1);
+            images.values().next().unwrap().bytes.as_ptr()
+        };
+        open_path(&mut app, "/art/dot.png").unwrap();
+        assert_eq!(image_at(&app), read_at.get(), "opened by its path");
+        new_from_template(&mut app, Some("/art/dot.png".into())).unwrap();
+        assert_eq!(image_at(&app), read_at.get(), "opened as a template");
+        let dropped = crate::services::Inbox::default();
+        app.services.inbox = Some(dropped.clone());
+        let file = png.clone();
+        let dropped_at = file.as_ptr();
+        dropped.lock().unwrap().push(("dropped.png".into(), file));
+        app.drain_inbox();
+        assert_eq!(app.session.documents().len(), 3);
+        assert_eq!(image_at(&app), dropped_at, "received from a drop");
+
+        let page = crate::services::Inbox::default();
+        app.services.page_inbox = Some(page.clone());
+        let sent = png.clone();
+        let sent_at = sent.as_ptr();
+        page.lock().unwrap().push(("sent.png".into(), sent));
+        app.drain_inbox();
+        assert_eq!(app.session.documents().len(), 4);
+        assert_eq!(image_at(&app), sent_at, "sent by the hosting page");
     }
 
     /// File › New from Template… shows the notes of the file it opens, as File › Open does.
@@ -312,81 +344,44 @@ mod tests {
         assert!(app.told.0.is_empty());
     }
 
-    /// #1693: a browser download that can't be started is a failed save: the document stays
-    /// modified and without a file, and Save Changes doesn't close it.
+    /// The functions that hand a file to another app refuse automation themselves, for callers without a check of their own.
     #[test]
-    fn a_download_that_cannot_start_leaves_the_document_unsaved_and_open() {
-        let started = Rc::new(RefCell::new(false));
-        let ok = started.clone();
-        let download: crate::DownloadFn =
-            Box::new(move |_: &str, _: &[u8]| if *ok.borrow() { Ok(()) } else { Err("the browser refused the download".into()) });
-        let mut app = windowed(Services { download: Some(download), ..Default::default() });
-        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
-        let unsaved = |app: &VectorcraftApp| {
-            let st = app.session.doc().unwrap();
-            (st.is_dirty(), st.path.clone())
+    fn a_file_is_handed_to_another_app_only_for_a_person() {
+        let handed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let service = || {
+            let handed = handed.clone();
+            Some(Box::new(move |path: &str| {
+                handed.borrow_mut().push(path.to_string());
+                Ok(())
+            }) as crate::services::RevealFn)
         };
-        let e = save(&mut app, SaveMode::Save, &json!({"path": "Poster.vectorcraft"}), false).unwrap_err();
-        assert!(e.contains("the browser refused the download"), "{e}");
-        assert_eq!(unsaved(&app), (true, None));
-        // Save Changes › Save: not saved, so not closed.
-        let i = app.session.active_index().unwrap();
-        app.session.doc_mut().unwrap().path = Some("Poster.vectorcraft".into());
-        let ctx = app.ui_ctx.clone().expect("a window context");
-        crate::unsaved::close(&mut app, i).unwrap();
-        let question = open_dialogs(&app).last().map(|d| d.id).expect("Save Changes asks");
-        crate::tests::picks::answer_dialog(&mut app, question, &[("choice", json!("save"))], true);
-        crate::unsaved::pump(&mut app, &ctx);
-        assert!(app.ui.status.contains("the browser refused the download"), "{}", app.ui.status);
-        assert_eq!((app.session.documents().len(), app.session.doc().unwrap().is_dirty()), (1, true));
-        // Once the download starts, the save counts.
-        *started.borrow_mut() = true;
-        save(&mut app, SaveMode::Save, &json!({}), false).unwrap();
-        assert!(!app.session.doc().unwrap().is_dirty());
-    }
+        let services = crate::Services { reveal: service(), open_file: service(), ..Default::default() };
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+        for hand in [super::reveal_path, super::open_in_app, super::open_original] {
+            app.ui.answering_control = true;
+            let error = hand(&mut app, "Templates Folder", "/art/a.png").unwrap_err();
+            assert!(error.contains("only the person at the keyboard"), "{error}");
+            assert!(handed.borrow().is_empty());
+            app.ui.answering_control = false;
+            hand(&mut app, "Templates Folder", "/art/a.png").unwrap();
+            assert_eq!(handed.take(), ["/art/a.png"]);
+        }
 
-    #[test]
-    fn export_selection_takes_its_format_from_the_picked_path() {
-        let (mut app, written) = app();
-        app.session.execute("file.new", &json!({"width": 60, "height": 40})).unwrap();
-        app.session.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
-        let picker = scripted(&mut app);
-        let ctx = app.ui_ctx.clone().expect("a window context");
-        let r = app.run("document.exportSelection", json!({})).unwrap();
-        assert_eq!(r["pending"], "fileDialog", "the format comes from the picked path: the panel asks first");
-        picker.answer_saved("/tmp/sel.svg", None);
-        poll(&mut app, &ctx);
-        let options = open_dialogs(&app).into_iter().rfind(|d| d.key.as_deref() == Some("svgOptions")).expect("the picked format's options follow");
-        crate::tests::picks::answer_dialog(&mut app, options.id, &[], true);
-        assert_eq!(written.borrow()[0].0, "/tmp/sel.svg");
-        app.run("document.exportSelection", json!({"path": "/tmp/sel.png"})).unwrap();
-        let w = written.borrow();
-        assert!(String::from_utf8_lossy(&w[0].1).contains("<svg"), "SVG from the picked name");
-        assert_eq!(&w[1].1[1..4], b"PNG", "PNG from the given path");
-    }
-
-    /// An option skips the options dialog, but without `path` the save panel still picks the file.
-    #[test]
-    fn export_selection_with_an_option_and_no_path_asks_for_the_file_only() {
-        let (mut app, written) = app();
-        app.session.execute("file.new", &json!({"width": 60, "height": 40})).unwrap();
-        app.session.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
-        let picker = scripted(&mut app);
-        let ctx = app.ui_ctx.clone().expect("a window context");
-        let r = app.run("document.exportSelection", json!({"scale": 2})).unwrap();
-        assert_eq!(r["pending"], "fileDialog");
-        assert_eq!(picker.requests().len(), 1, "the save panel picks the file");
-        picker.answer_saved("/tmp/sel.png", None);
-        poll(&mut app, &ctx);
-        assert!(open_dialogs(&app).is_empty(), "no options dialog follows");
-        assert_eq!(&written.borrow()[0].1[1..4], b"PNG");
-        app.run("document.exportSelection", json!({"path": "/tmp/sel2.png", "scale": 2})).unwrap();
-        assert_eq!(picker.requests().len(), 1, "a path writes without the save panel");
-        let w = written.borrow();
-        assert_eq!(w.len(), 2);
-        assert_eq!(w[0].0, "/tmp/sel.png", "the picked file");
-        assert_eq!(w[1].0, "/tmp/sel2.png", "the given path");
+        let photocraft = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let opened = photocraft.clone();
+        app.session.prefs.edit_original_system_defaults = false;
+        app.services.open_in_photocraft = Some(Box::new(move |path| {
+            opened.borrow_mut().push(path.to_string());
+            Ok(true)
+        }));
+        app.ui.answering_control = true;
+        let error = super::open_original(&mut app, "Edit Original", "/art/a.png").unwrap_err();
+        assert!(error.contains("only the person at the keyboard"), "{error}");
+        assert!(photocraft.borrow().is_empty());
+        app.ui.answering_control = false;
+        super::open_original(&mut app, "Edit Original", "/art/a.png").unwrap();
+        assert_eq!(photocraft.take(), ["/art/a.png"]);
+        assert!(handed.borrow().is_empty());
     }
 
     #[test]
@@ -394,6 +389,13 @@ mod tests {
         let url = super::file_url("/tmp/My Art #1.pdf");
         assert!(url.starts_with("file:///") && url.ends_with("/tmp/My%20Art%20%231.pdf"), "{url}");
         assert!(!url.contains('\\'), "{url}");
+    }
+
+    /// Outside Windows a `\` is a character of a file's name, so the URL names that file.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_backslash_in_a_name_stays_in_the_file_url() {
+        assert_eq!(super::file_url("/tmp/a\\b.svg"), "file:///tmp/a%5Cb.svg");
     }
 
     /// Open Recent entries saved with no resolved paths (preferences from before they were kept) are
@@ -432,43 +434,6 @@ mod tests {
         assert!(!app.background.looking_up(), "a missing entry is looked up once a session");
         assert_eq!(app.ui.recent_files, [real, gone.clone(), b]);
         assert!(!app.ui.recent_keys.contains_key(&gone), "{:?}", app.ui.recent_keys);
-    }
-
-    /// A host that keeps each job for the test to run.
-    #[derive(Default)]
-    struct Held(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);
-
-    impl craft::host::Jobs for Held {
-        fn spawn(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
-            self.0.lock().unwrap().push(job);
-        }
-    }
-
-    impl Held {
-        /// Runs the jobs held so far → how many there were.
-        fn run_all(&self) -> usize {
-            let jobs = std::mem::take(&mut *self.0.lock().unwrap());
-            let n = jobs.len();
-            jobs.into_iter().for_each(|job| job());
-            n
-        }
-    }
-
-    /// A folder with `a.svg` and `b.svg`, an Open Recent list of `sub/../a.svg` and `b.svg` saved with
-    /// no resolved paths, and an app whose background jobs wait for the test → (app, jobs, folder,
-    /// `a.svg`, `sub/../a.svg`, `b.svg`).
-    fn legacy_recent() -> (VectorcraftApp, std::sync::Arc<Held>, tempfile::TempDir, String, String, String) {
-        let (mut app, _) = app();
-        let held = std::sync::Arc::new(Held::default());
-        crate::tests::background::with_jobs(&mut app, held.clone());
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("sub")).unwrap();
-        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
-        let (a, up, b) = (file("a.svg"), file("sub/../a.svg"), file("b.svg"));
-        std::fs::write(&a, "<svg/>").unwrap();
-        std::fs::write(&b, "<svg/>").unwrap();
-        app.ui.recent_files = vec![up.clone(), b.clone()];
-        (app, held, dir, a, up, b)
     }
 
     /// Noting an opened file does not look up the Open Recent entries with no resolved path during
@@ -516,25 +481,6 @@ mod tests {
         let mut want = vec![&a, &other];
         want.sort();
         assert_eq!(keys, want, "{:?}", app.ui.recent_keys);
-    }
-
-    /// With Open Recent full, an entry a lookup still runs for keeps the oldest entry listed: when the
-    /// lookup removes it as another spelling of the opened file, the oldest entry stays. Settings
-    /// saved meanwhile keep the newest entries up to the limit.
-    #[test]
-    fn open_recent_keeps_the_oldest_entry_while_a_lookup_may_remove_another() {
-        let (mut app, held, dir, a, up, _b) = legacy_recent();
-        let fillers: Vec<String> = (0..MAX_RECENT_FILES - 1).map(|i| dir.path().join(format!("{i}.svg")).to_string_lossy().into_owned()).collect();
-        app.ui.recent_files = std::iter::once(up).chain(fillers.iter().cloned()).collect();
-        note_recent(&mut app, &a);
-        assert_eq!(app.ui.recent_files.len(), MAX_RECENT_FILES + 1, "{:?}", app.ui.recent_files);
-        let saved = crate::settings::from_app(&app).ui;
-        assert_eq!(saved.recent_files[..], app.ui.recent_files[..MAX_RECENT_FILES], "settings saved meanwhile");
-        let want: Vec<String> = std::iter::once(a).chain(fillers).collect();
-        assert!(saved.recent_keys.keys().all(|p| saved.recent_files.contains(p)), "{:?}", saved.recent_keys);
-        assert_eq!(held.run_all(), 1);
-        background::poll(&mut app);
-        assert_eq!(app.ui.recent_files, want);
     }
 
     /// A lookup does not drop an entry for a file that an entry above it resolved to when noted but no
