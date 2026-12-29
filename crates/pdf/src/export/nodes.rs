@@ -3762,8 +3762,8 @@ type SharedArtKey = (SharedArt, String, Option<u32>);
 /// The name of the stain instance `n` puts on its symbol's art
 /// ([`vectorcraft_doc::symbol_overrides::stain`]), as far as it decides which of the symbol's paints
 /// are white: one name for every stain that leaves no white, nor a color close to white, and the
-/// paint, with its swatch, and amount of another one. A color close to white can round to white where an instance in
-/// the symbol's art stains with it in turn.
+/// paint, with its swatch, and amount of another one. A color close to white can round to white where
+/// an instance in the symbol's art stains with it in turn.
 fn stain_name(n: &Node) -> Option<String> {
     use vectorcraft_color::Color;
     let (_, amount) = vectorcraft_doc::symbol_overrides::stain(n)?;
@@ -4875,7 +4875,11 @@ mod tests {
         let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), white);
         art.appearance.fill_mut().unwrap().overprint = true;
         d.symbols.push(Symbol { dynamic: true, name: "White".into(), art: Arc::new(art) });
+        let varnish = Paint::Solid { color: Color::WHITE, swatch: Some("Varnish".into()), tint: 1.0 };
+        d.swatches.push(vectorcraft_color::Swatch { name: "Varnish".into(), paint: Paint::solid(Color::WHITE), global: true, spot: true });
         let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "White".into(), xf: Affine::IDENTITY });
+        let mut varnished = instance();
+        varnished.appearance.items = vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(varnish))];
         let stained = |color: Color, amount: f32| {
             let mut n = instance();
             let stain = vectorcraft_doc::FillLayer { opacity: amount, ..vectorcraft_doc::FillLayer::new(Paint::solid(color)) };
@@ -4901,6 +4905,7 @@ mod tests {
             ("unchanged", instance(), false),
             ("stained blue", stained(blue, 1.0), true),
             ("stained white", stained(Color::WHITE, 1.0), false),
+            ("stained in a white spot ink", varnished, true),
             ("tinted blue", stained(blue, 0.5), true),
             ("tinted white", stained(Color::WHITE, 0.5), false),
             ("sampled blue", sampled(blue), true),

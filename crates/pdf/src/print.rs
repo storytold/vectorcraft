@@ -448,8 +448,9 @@ fn shown_for_placement(n: &Node, force: bool) -> bool {
     (n.visible || force) && !matches!(n.kind, NodeKind::Layer { template: true, .. })
 }
 
-/// Does `n`'s subtree hold a sampled Repeater, a repainting instance ([`repaints`]) or an instance of one of the
-/// symbols `holders`?
+/// Does `n`'s subtree hold a sampled Repeater, a repainting instance ([`repaints`]), a blend whose steps
+/// can stain an instance in part ([`vectorcraft_doc::symbol_overrides::blends_a_stain`]) or an instance of
+/// one of the symbols `holders`?
 fn holds_repaint(doc: &Document, n: &Node, holders: &HashSet<String>, overprint_black: bool) -> bool {
     holds_repaint_in(doc, n, holders, overprint_black, false, false)
 }
@@ -461,8 +462,8 @@ fn holds_repaint_in(doc: &Document, n: &Node, holders: &HashSet<String>, overpri
     if let NodeKind::Repeat(repeat) = &n.kind {
         return repeat_holds_repaint(doc, n, repeat, holders, overprint_black) && repeat_draws_copies(doc, repeat);
     }
-    // A step between two keys can have part of the stain of either.
-    repaints(n, overprint_black || blend_step) || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if holders.contains(symbol)) || {
+    let holder = matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if holders.contains(symbol));
+    holder || repaints(n, overprint_black) || vectorcraft_doc::symbol_overrides::blends_a_stain(n) || {
         // Generated Blend steps make their keys and interpolated group members visible.
         let blend_step = matches!(n.kind, NodeKind::Blend { .. }) || (blend_step && matches!(n.kind, NodeKind::Group { .. }));
         n.children().is_some_and(|c| c.iter().any(|c| holds_repaint_in(doc, c, holders, overprint_black, false, blend_step)))

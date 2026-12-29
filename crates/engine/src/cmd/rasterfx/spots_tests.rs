@@ -9,8 +9,8 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod
 use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, OpacityMask,
-    PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, BlendSpacing, BlendSpec, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node, NodeId,
+    NodeKind, OpacityMask, PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
 };
 use vectorcraft_flatten::inks::InkPixels;
 use vectorcraft_flatten::spots::{FlattenedSpots, Process, SpotPlate, SpotPlates, Spots, coverage, group, other_plates, uncolor};
@@ -318,6 +318,47 @@ fn a_stained_instance_is_in_the_image_of_the_ink_it_prints_in() {
         let dark = coverage_at(&process, process_art);
         assert_eq!(dark > 100, !covered, "{what}: the process image is {dark} dark");
     }
+}
+
+/// The key of a blend draws its symbol as the document has it, so its stain reaches a half stain in that
+/// symbol. An instance and an inline graphic of the symbol in the same art draw a copy with the mix of
+/// that half stain.
+#[test]
+fn a_blend_key_stains_the_half_stain_in_a_symbol_that_other_art_shows_too() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let instance = |id, symbol: &str, stain: Option<(Paint, f32)>| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        if let Some((paint, opacity)) = stain {
+            n.appearance.items.push(AppearanceItem::Fill(FillLayer { opacity, ..FillLayer::new(paint) }));
+        }
+        n
+    };
+    let nested = instance(101, "Mark", Some((Paint::solid(Color::BLACK), 0.5)));
+    d.symbols = vec![
+        Symbol { name: "Mark".into(), art: Arc::new(square(ink())), dynamic: false },
+        Symbol { name: "Card".into(), art: Arc::new(nested), dynamic: false },
+    ];
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.runs = vec![TextRun::inline(InlineArt::new("Card"), CharStyle::default())];
+    let children = [105, 106].map(|id| Arc::new(instance(id, "Card", Some((ink(), 1.0))))).to_vec();
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+    let members = vec![
+        Node::new(NodeId(102), NodeKind::Text(Box::new(text))),
+        instance(103, "Card", None),
+        Node::new(NodeId(104), NodeKind::Blend { children, spec: Box::new(spec) }),
+    ];
+    let art = Node::group(NodeId(107), members.into_iter().map(Arc::new).collect());
+    let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+    let (plate, plate_art) = found.plate(&d, &art, "Ink");
+    let members = plate_art.children().unwrap();
+    let NodeKind::Text(t) = &members[0].kind else { panic!("type") };
+    let NodeKind::SymbolInstance { symbol, .. } = &members[1].kind else { panic!("an instance") };
+    assert_eq!(&t.runs[0].inline.as_ref().unwrap().symbol, symbol, "one copy for both");
+    let shown = coverage_at(&plate, (*members[1]).clone());
+    assert!(shown < 5, "the mix of black and the ink is in process colors: {shown}");
+    let blended = coverage_at(&plate, (*members[2]).clone());
+    assert!(blended > 250, "the stain of the keys puts the art in the ink: {blended}");
 }
 
 /// A hidden instance needs no copy of its symbol, nor does one whose paints a Repeater replaces with

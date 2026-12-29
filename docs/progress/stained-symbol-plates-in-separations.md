@@ -6,7 +6,7 @@ The visible fill of a symbol instance stains the solid paints of its symbol. The
 - A partial stain mixes the two colors in the color model they share, or in RGB when the models differ. The mix prints in process inks, and no spot plate holds a part of it. Black over black stays black ink alone.
 - Two tints of one swatch mix into a tint of that swatch.
 
-The mix is made from the art's own colors before a plate separates them. Separations, Separations Preview and the spot ink images of raster effects all do this. A tint that an instance gives one object of a dynamic symbol follows the same rule.
+The mix is made from the art's own colors before a plate separates them. Separations, Separations Preview and the spot ink images of raster effects all do this. A tint that an instance gives one object of a dynamic symbol follows the same rule. A step of a blend that is a copy of an instance takes the fill of the other key as its stain, with that fill's opacity. Separations and Separations Preview therefore make the steps of a blend that holds an instance and a solid fill before they separate them.
 
 In an image of a raster effect, an instance in a live blend, or in a Repeater that samples its colors, still mixes the amounts of each ink on the plate. So does an instance past the limit of 200,000 copied objects.
 

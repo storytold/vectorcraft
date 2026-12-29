@@ -1147,6 +1147,21 @@ pub fn mixes_paints(n: &Node) -> bool {
             || n.extras().symbol_overrides.iter().any(|o| o.tint.is_some_and(partly) && o.fill.as_ref().is_some_and(|p| p.color().is_some())))
 }
 
+/// Whether `n` is a blend whose steps can stain an instance in part: it holds an instance, and an
+/// instance in it repaints its symbol or an object in it has a solid fill. A step that is a copy of an
+/// instance takes the fill of the other key, with that fill's opacity.
+pub fn blends_a_stain(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Blend { .. }) {
+        return false;
+    }
+    let (mut instance, mut paint) = (false, false);
+    n.walk(&mut |c| {
+        instance |= matches!(c.kind, NodeKind::SymbolInstance { .. });
+        paint |= repaints(c) || c.appearance.fill().is_some_and(|f| f.paint.color().is_some());
+    });
+    instance && paint
+}
+
 /// Keep the paints that symbol instance `n` gives its symbol's art before a separation plate
 /// replaces them, for the brushed strokes and color glyphs in that art. In a blend (`blend_key`),
 /// other objects keep their fill, which a step between one and an instance mixes into the

@@ -1086,3 +1086,36 @@ fn restore_row_paints(placed: &mut [AppearanceItem], source: &[AppearanceItem]) 
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+
+    use crate::Renderer;
+
+    /// Placed symbol art is used again for the same stain, and not for a stain of the same color in
+    /// another swatch.
+    #[test]
+    fn placed_symbol_art_is_kept_for_each_swatch_of_a_stain() {
+        let mut r = Renderer::new();
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), black);
+        let art = Arc::new(Node::group(NodeId(2), vec![Arc::new(square)]));
+        let [first, again, other] = ["Ink", "Ink", "Varnish"].map(|swatch| {
+            let stain = Paint::Solid { color: Color::rgb(0.0, 0.0, 1.0), swatch: Some(swatch.into()), tint: 1.0 };
+            let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+            instance.appearance = Appearance::basic(stain, Paint::None, 0.0).into();
+            r.placed_art(&art, Affine::IDENTITY, None, Some(&instance)).0
+        });
+        assert!(Arc::ptr_eq(&first, &again), "the same stain");
+        let shown = [&first, &other].map(|art| match art.children().unwrap()[0].appearance.fill_paint() {
+            Paint::Solid { swatch, .. } => swatch,
+            paint => panic!("{paint:?}"),
+        });
+        assert_eq!(shown, [Some("Ink".to_owned()), Some("Varnish".to_owned())]);
+    }
+}
