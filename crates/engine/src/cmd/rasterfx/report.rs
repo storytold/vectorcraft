@@ -47,6 +47,9 @@ pub(super) struct FlattenReport {
     pub blends_lost: BlendLosses,
     prepared_masks: HashMap<MaskContext, PreparedMask>,
     mask_order: VecDeque<MaskContext>,
+    /// Whether the image of an object made from the fills and strokes of another one loses a blend mode,
+    /// by the id of the object made ([`super::note_split_losses`]).
+    pub split_losses: HashMap<NodeId, bool>,
 }
 
 type MaskContext = (MaskId, bool, bool, super::effects::ArtAllowance, super::effects::RasterStagingWork);
@@ -166,6 +169,7 @@ impl FlattenReport {
             blends_lost: Default::default(),
             prepared_masks: HashMap::new(),
             mask_order: VecDeque::new(),
+            split_losses: HashMap::new(),
         }
     }
 
