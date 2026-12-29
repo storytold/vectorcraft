@@ -1892,14 +1892,13 @@ impl LegendFills {
     }
 }
 
+/// What a graph's kept character style becomes in the paragraph style of that name (`None`: no change).
+type CharStyleChange<'a> = dyn Fn(Option<&str>, &CharStyle) -> Result<Option<CharStyle>> + 'a;
+
 /// Give the character style each graph keeps for the kinds of the labels `labels` (by label, the paragraph style kept
 /// for its kind) what `change` makes of it in that paragraph style (`None`: no change), so that the labels keep an
 /// applied style when the graph is drawn again.
-fn keep_label_characters(
-    d: &mut Document,
-    labels: &HashMap<NodeId, Option<String>>,
-    change: &dyn Fn(Option<&str>, &CharStyle) -> Result<Option<CharStyle>>,
-) -> Result<()> {
+fn keep_label_characters(d: &mut Document, labels: &HashMap<NodeId, Option<String>>, change: &CharStyleChange<'_>) -> Result<()> {
     let ids: Vec<NodeId> = labels.keys().copied().collect();
     let failed = std::cell::RefCell::new(None);
     let kept = |id: NodeId, st: &mut CharStyle| match change(labels.get(&id).and_then(Option::as_deref), st) {
