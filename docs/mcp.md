@@ -25366,12 +25366,14 @@ one export (VectorCraft's own value), curves counted as the lines they are drawn
 counts as 64 more lines, and each subpath of its outline as another 64 and one for each point of the stroke's width
 profile, so an export with many simple outlines can pass the limit with fewer lines. Past the limit, the gradient is
 exported in one color and `warnings` says that its picture passes the limits. The outline of the art whose gradient or
-pattern lies under a side's graphics or mapped art counts the same way for each such side. A freeform gradient on copies that are one solid, on art that any effect reshapes after a clipping path cuts it, on type
-in perspective with a 3D effect of its own or on the characters of stretched or sheared type is exported in one color.
-So is one on type that an effect reshapes, or in perspective in a group, when the type path has a fill or stroke of its
-own or when the paint is that of characters in several styles. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
-without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
-reports it as a paint in one color. A solid with a library surface has no texture of its
+pattern lies under a side's graphics or mapped art counts the same way for each such side. A freeform gradient on copies
+that are one solid, on art that any effect reshapes after a clipping path cuts it, on type in perspective with a 3D
+effect of its own or on the characters of stretched or sheared type is exported in one color. So is one on type that an
+effect reshapes when the type path has a fill or stroke of its own, and one that paints characters of type in several
+styles when an effect reshapes the type or the type is in perspective in a group.
+The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that
+the document does not have is gray without a warning, except where copies that are one solid would each have it in a
+different place: `warnings` then reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
 one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
@@ -30941,9 +30943,9 @@ which holds its reference point on the same point of the art.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 Type and symbol instances in perspective are drawn on their plane first, and the envelope distorts the result. Those with
-a 3D effect of their own are not: the envelope distorts the solid of their flat art. Type in perspective in a group with
-a 3D effect is not either: the group's solid takes its flat outlines, and the envelope distorts that solid. A symbol
-instance in such a group is taken from its plane unless it has a 3D effect of its own. This is VectorCraft's own rule.
+a 3D effect of their own are not: the envelope distorts the solid of their flat art. A group with a 3D effect builds the
+solids of the type and symbol instances in it from their art on their plane, unless they have a 3D effect of their own,
+and the envelope distorts those solids. This is VectorCraft's own rule.
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
 box (ascent to descent, or an area's frame) when the type is on its own, in groups and layers, or used as a clipping
 path. Inline graphics in the type count by their boxes. Rotated type and type in perspective map from the bounds of
@@ -31554,9 +31556,9 @@ images interpolate their transforms (type also its colours, stroke weight and si
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
 opacity mask and appearance (Release on a group around the keys and spine when the blend has any), except that
-Knockout Group is off on the group with a visible 3D effect ([three-d.md](three-d.md)). `object.blend.expand` also drops
-the blend's own fills and strokes, which the canvas does not draw, unless an effect such as Outline Stroke reads them
-to shape the faces of a 3D effect. `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
+Knockout Group is off where a visible 3D effect builds solids from the group ([three-d.md](three-d.md)).
+`object.blend.expand` also drops the blend's own fills and strokes, which the canvas does not draw, unless an effect
+such as Outline Stroke reads them to shape the faces of a 3D effect. `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
 
 ## Objects on Path
 

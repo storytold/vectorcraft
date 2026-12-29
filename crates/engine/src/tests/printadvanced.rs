@@ -258,6 +258,38 @@ fn simulated_character_outlines_do_not_combine_a_blend_by_its_pathfinder_effect(
     assert_eq!(prepared.appearance.effects, [hidden]);
 }
 
+/// The group of a type blend's steps keeps Knockout Group On where the blend's 3D effect builds
+/// nothing, as a key holds an image, and has it Off where the effect builds solids.
+#[test]
+fn simulated_character_outlines_keep_the_knockout_of_a_blend_without_solids() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, ImageObject, Knockout};
+
+    for (with_picture, want) in [(true, Knockout::On), (false, Knockout::Off)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut keys = [20.0, 60.0].map(|x| {
+            let style = CharStyle { size: 48.0, overprint_fill: true, ..Default::default() };
+            let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 65.0), "H", style))));
+            Node { opacity: 0.5, ..Node::group(doc.alloc_id(), vec![Arc::new(text)]) }
+        });
+        if with_picture {
+            let picture =
+                ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+            let picture = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(picture)));
+            keys[1].children_mut().unwrap().push(Arc::new(picture));
+        }
+        let children = keys.into_iter().map(Arc::new).collect();
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec });
+        blend.knockout = Knockout::On;
+        blend.appearance.effects = vec![vectorcraft_render::effects::new_effect("threeD.extrude", &json!({})).unwrap()];
+        insert(&mut doc, blend);
+        outline_simulated_characters("file.print", &mut doc, 1000).unwrap();
+        let prepared = &doc.layers[0].children().unwrap()[0];
+        assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the blend is evaluated");
+        assert_eq!(prepared.knockout, want, "with an image: {with_picture}");
+    }
+}
+
 #[test]
 fn simulated_character_outlines_skip_overset_symbol_ink() {
     use vectorcraft_doc::TextKind;

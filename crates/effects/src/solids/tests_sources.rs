@@ -966,6 +966,22 @@ fn a_freeform_gradient_on_one_run_of_reshaped_type_is_one_color() {
     }
 }
 
+/// The outline of type with a painted type path is that of the path and the letters together, which is
+/// not the box of the path that a freeform gradient paints, so the gradient is one color once an effect
+/// reshapes the type.
+#[test]
+fn a_freeform_gradient_on_the_path_of_reshaped_type_is_one_color() {
+    let mut text = area_type();
+    text.type_path_paint = Some(Box::new(Appearance::basic(freeform(), Paint::None, 0.0)));
+    let plain = Node::new(NodeId(33), NodeKind::Text(Box::new(text)));
+    let offset = with(plain.clone(), "path.offsetPath", json!({"offset": 10.0}));
+    let turned = with(plain.clone(), "distort.transform", json!({"rotate": 30.0}));
+    for (what, n, one_color) in [("plain", plain, false), ("offset", offset, true), ("turned", turned, true)] {
+        let made = three_d_meshes(&with(n, EXTRUDE, json!({}))).unwrap();
+        assert_eq!((made[0].averaged, made[0].paint.is_none()), (one_color, one_color), "{what}");
+    }
+}
+
 /// The projection of [`receding`] type.
 const RECEDING: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0];
 
@@ -1014,7 +1030,8 @@ fn type_in_perspective_in_a_group_is_built_on_its_plane() {
 }
 
 /// A freeform gradient on type in perspective in a group spreads by the size of the outlines on the
-/// plane. The solid of the type's own 3D effect is flat, and its gradient is one color.
+/// plane, those of the whole type in a clipping path that cuts it. The solid of the type's own 3D
+/// effect is flat, and its gradient is one color.
 #[test]
 fn a_freeform_gradient_on_type_in_perspective_spreads_on_its_plane() {
     let style = vectorcraft_doc::CharStyle { size: 48.0, fill: freeform(), ..Default::default() };
@@ -1030,6 +1047,10 @@ fn a_freeform_gradient_on_type_in_perspective_spreads_on_its_plane() {
         let paint = made[0].paint.as_ref().unwrap_or_else(|| panic!("{what}: one color"));
         let (fit, drawn) = (paint.fit.unwrap(), paint.art_bounds().unwrap());
         assert!(close(fit, drawn, 0.05), "{what}: {fit:?}, not {drawn:?}");
+        // The clipping path cuts the type in half.
+        let half = Rect::new(0.0, 0.0, drawn.center().x, 200.0);
+        let cut = mesh_fit(&with(clip_group(37, half, word.clone()), EXTRUDE, json!({})));
+        assert!(cut.is_some_and(|cut| close(cut, fit, 1e-6)), "{what}, cut: {cut:?}, not {fit:?}");
         let alone = three_d_meshes(&with(word, EXTRUDE, json!({}))).unwrap();
         assert!(alone[0].averaged && alone[0].paint.is_none(), "{what} with its own 3D effect");
     }

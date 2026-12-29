@@ -189,6 +189,11 @@ pub(super) fn onto_plane(n: &Node, shapes: &mut [Profile]) {
     }
     let Some(h) = n.projection() else { return };
     for s in shapes.iter_mut() {
+        // Once a count is refused, so is every later one, and the 3D effect builds nothing.
+        let read = s.path.anchor_count();
+        if !spend_geometry_work(read.saturating_mul(ANCHOR_WORK)) {
+            return;
+        }
         // The box of the flat type fits its gradients before they are projected with the outline.
         if s.fits_type() {
             s.pin(s.fit);
@@ -202,7 +207,8 @@ pub(super) fn onto_plane(n: &Node, shapes: &mut [Profile]) {
         }
         (s.fit, s.frame, s.reshaped) = (None, None, true);
         s.adrift.freeform |= !s.whole_outline;
-        spend_geometry_work(s.path.anchor_count().saturating_mul(ANCHOR_WORK));
+        // The projection splits curves, which adds anchors.
+        spend_geometry_work(s.path.anchor_count().saturating_sub(read).saturating_mul(ANCHOR_WORK));
     }
 }
 
