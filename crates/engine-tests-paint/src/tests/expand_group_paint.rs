@@ -332,7 +332,29 @@ fn expand_appearance_keeps_what_the_faces_of_a_3d_effect_leave_out() {
     let mut offset_fill = Node::clone(&dot(100, 60.0, 60.0));
     offset_fill.appearance = red_fill().into();
     offset_fill.appearance.items[0].effects_mut().push(effect("path.offsetPath", json!({"offset": 6})));
+    // Type whose second half is painted `second`, with a geometry effect.
+    let typed = |second: Color| {
+        let run = |color| {
+            let style = vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::solid(color), stroke: Paint::None, ..Default::default() };
+            vectorcraft_doc::TextRun::new("Hi", style)
+        };
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(60.0, 100.0), "", Default::default());
+        t.runs = vec![run(Color::rgb8(255, 0, 0)), run(second)];
+        let mut n = Node::new(NodeId(100), NodeKind::Text(Box::new(t)));
+        n.appearance.effects.push(effect("distort.transform", json!({"moveH": 10})));
+        n
+    };
+    let mut around = Node::group(NodeId(200), vec![Arc::new(typed(Color::rgb8(255, 0, 0)))]);
+    around.appearance.effects.push(turn.clone());
+    let mut s = holding(vec![around], &[100]);
+    let layers = s.doc().unwrap().doc.layers.clone();
+    run(&mut s, "effect.expandAppearance", json!({}));
+    assert!(s.doc().unwrap().doc.layers != layers, "type in one color expands in the 3D group");
+    let mut framed = typed(Color::rgb8(255, 0, 0));
+    framed.appearance.items = blue().items;
     let objects = [
+        ("type in two colors", typed(Color::rgb8(0, 0, 255))),
+        ("painted characters under a fill of the type", framed),
         ("a group with a stroke", painted_group(100, members())),
         ("a clipping group with a stroke", clipped),
         ("a group with a Pathfinder effect", combined),

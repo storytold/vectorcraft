@@ -12841,8 +12841,9 @@ it, masks that member's solids ([three-d.md](three-d.md#groups)).
 Outline Stroke and plug-in effects on a group, symbol instance or live object read its own strokes and fills when a 3D
 effect on an object around it builds the faces. Those faces leave out the own fills and strokes of a group or layer and, on
 any object, the raster effects, color adjustments, Pathfinder effects, Crop Marks, Vector Bevel, Vector Halftone and 3D
-effects, and the effects of its fills and strokes. Expand Appearance leaves an object with any of these as it is, with a
-warning, or an error when nothing else expands, because its expanded art would make other faces or an image, from which a 3D
+effects, and the effects of its fills and strokes. They draw all characters of type in its own fills and strokes, or else in
+those of its first painted characters. Expand Appearance leaves an object with any of these, and type that it would outline
+in more than one fill or stroke, as it is, with a warning, or an error when nothing else expands, because its expanded art would make other faces or an image, from which a 3D
 effect builds nothing. Expand the object with the 3D effect instead (VectorCraft's own rule).
 
 `threeD.extrude`: `depth` (points, 0..2000, default 50), `twist` (degrees, 0..360, 0), `taper` (1..100%, 100),

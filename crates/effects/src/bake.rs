@@ -2844,6 +2844,25 @@ fn shows_more_than_faces(n: &Node) -> bool {
         || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
         || (!vectorcraft_doc::live::is_live(n) && n.appearance.items.iter().any(on_paint))
+        || paints_type_in_more_than_one_look(n)
+}
+
+/// Is `n` type that Expand Appearance makes outlines of, with characters in more than one fill or
+/// stroke, or painted ones under fills and strokes of the type's own? The faces of a 3D effect draw all
+/// its characters in the type's own fills and strokes, or else in those of the first painted ones
+/// ([`crate::solids::solid_paints`]). Type with neither a visible effect nor paint of its own stays type.
+fn paints_type_in_more_than_one_look(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    let own = n.appearance.items.iter().any(paints);
+    if !own && !n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)) {
+        return false;
+    }
+    let mut looks = t.runs.iter().filter(|run| run.inline.is_none() && !run.text.trim().is_empty()).filter_map(|run| {
+        let stroke = run.style.has_stroke().then_some((&run.style.stroke, run.style.stroke_width));
+        (stroke.is_some() || !run.style.fill.is_none()).then_some((&run.style.fill, stroke))
+    });
+    let Some(first) = looks.next() else { return false };
+    own || looks.any(|look| look != first)
 }
 
 /// Has `n` a visible effect, with which Expand Appearance makes art of the symbol or the file `n`
