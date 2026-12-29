@@ -743,6 +743,179 @@ fn an_opaque_stroke_before_a_see_through_one_of_its_line_goes_in_their_knockout_
     assert_eq!(knocked_out(&d), [["type"; 3]], "{content}");
 }
 
+/// The blend mode of each type object of `d`, bottom first.
+fn type_blends(d: &Document) -> Vec<BlendMode> {
+    let mut blends = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            blends.push(n.blend);
+        }
+    });
+    blends
+}
+
+/// The stroke of blended type replaces the fill below it as that of other type does: one object draws both
+/// where the opacities are the same or the stroke is opaque, and else they are in a knockout group, in
+/// which each keeps the blend mode. So are a fill and a blended stroke of one text object, whose modes
+/// differ. The stroke of another text object stays over the fill it blends with.
+#[test]
+fn the_stroke_of_blended_type_replaces_its_fill() {
+    use BlendMode::{Multiply, Normal};
+    const HALF: f32 = 128.0 / 255.0;
+    let at = "/F1 48 Tf 1 0 0 1 20 80 Tm";
+    let one = format!("/G gs BT {at} 2 Tr (A) Tj 0 Tr ET");
+    let two = format!("BT {at} 0 Tr (A) Tj /G gs 1 Tr {at} (A) Tj 0 Tr ET");
+    let apart = format!("/G gs BT {at} 0 Tr (A) Tj ET BT {at} 1 Tr (A) Tj 0 Tr ET");
+    // The pen is round, so the stroke of slanted type is the object's own.
+    let slanted = two.replace("1 0 0 1", "1 0 0.6 1");
+    let [half, opaque] = [HALF, 1.0].map(|stroke| fill_and_stroke("A", 1.0, stroke).to_vec());
+    let round = vec![opaque[0].clone(), ("A".to_string(), 1.0, (false, false), vec![("stroke", 1.0)])];
+    for (state, content, want, blends, groups) in [
+        ("/ca 1 /CA 1", &slanted, round, vec![Normal, Multiply], 1),
+        ("/ca 1 /CA 0.5", &one, half.clone(), vec![Multiply; 2], 1),
+        ("/ca 0.5 /CA 0.5", &one, vec![one_opacity("A", HALF)], vec![Multiply], 0),
+        ("/ca 0.5 /CA 1", &one, vec![own_paint("A", HALF, 1.0)], vec![Multiply], 0),
+        ("/ca 1 /CA 1", &two, opaque, vec![Normal, Multiply], 1),
+        ("/ca 1 /CA 0.5", &apart, half, vec![Multiply; 2], 0),
+    ] {
+        let d = with_states(&format!("/G << /BM /Multiply {state} >>"), content);
+        assert_eq!((type_looks(&d), type_blends(&d)), (want, blends), "{state}: {content}");
+        assert_eq!(knocked_out(&d), vec![vec!["type", "type"]; groups], "{state}: {content}");
+    }
+}
+
+/// Blended type filled and stroked at two opacities is drawn over art as its glyphs' outlines are.
+#[test]
+fn blended_type_filled_and_stroked_draws_as_on_outlines() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let content = "1 1 0.5 rg 0 0 100 100 re f /G gs 1 0.5 0 rg 0 0.5 1 RG 4 w BT /F1 40 Tf 2 Tr 1 0 0 1 10 10 Tm (A) Tj 0 Tr ET";
+    let bytes = crate::tests::reader_compat::text_pdf_with("/ca 1 /CA 0.5 /BM /Multiply", content);
+    let read = |text_as| import_with_report(&bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document;
+    let (typed, outlined) = (read(TextAs::Text), read(TextAs::Outlines));
+    assert_eq!((type_looks(&typed).len(), type_looks(&outlined).len()), (2, 0));
+    assert_similar(&render_artboard(&typed), &render_artboard(&outlined), 4.0, 0.005);
+}
+
+/// A see-through stroke over the fills of several lines of its text object replaces them all, that of its
+/// own line included: the lines and the strokes are in one knockout group in the order drawn, also where
+/// only the mitered corners of the stroke may reach the later line. When the lower line is stroked first,
+/// it joins the upper fill right away if the stroke reaches it. At the wider spacing, the lower line gets
+/// its own stroke first and joins the group when the upper line is stroked.
+#[test]
+fn a_stroke_over_several_filled_lines_of_its_text_object_is_in_one_group_with_them() {
+    const HALF: f32 = 128.0 / 255.0;
+    let content = |step: usize, strokes: [&str; 2]| {
+        let line = |text: &str| format!("1 0 0 1 20 {} Tm ({text}) Tj ", if text == "AB" { 120 } else { 120 - step });
+        let [first, second] = strokes.map(line);
+        format!("/G gs BT /F1 48 Tf 0 Tr {}{}1 Tr {first}{second}0 Tr ET", line("AB"), line("CD"))
+    };
+    let filled = |text: &str, opacity| fill_and_stroke(text, opacity, HALF)[0].clone();
+    let stroked = |text: &str| fill_and_stroke(text, 1.0, HALF)[1].clone();
+    let in_order = vec![filled("AB", 1.0), filled("CD", 1.0), stroked("AB"), stroked("CD")];
+    let lower_first = vec![filled("AB", 1.0), filled("CD", 1.0), stroked("CD"), stroked("AB")];
+    let lower_first_half = vec![filled("AB", HALF), filled("CD", HALF), stroked("CD"), stroked("AB")];
+    let lower_joined = vec![filled("AB", HALF), one_opacity("CD", HALF), stroked("AB")];
+    for (state, content, want) in [
+        ("/ca 1 /CA 0.5", content(30, ["AB", "CD"]), in_order.clone()),
+        ("/ca 1 /CA 0.5", content(45, ["AB", "CD"]), in_order),
+        ("/ca 1 /CA 0.5", content(30, ["CD", "AB"]), lower_first.clone()),
+        ("/ca 0.5 /CA 0.5", content(30, ["CD", "AB"]), lower_first_half),
+        ("/ca 1 /CA 0.5", content(45, ["CD", "AB"]), lower_first),
+        ("/ca 0.5 /CA 0.5", content(45, ["CD", "AB"]), lower_joined),
+    ] {
+        let d = with_states(&format!("/G << {state} >>"), &content);
+        assert_eq!(knocked_out(&d), [vec!["type"; want.len()]], "{state}: {content}");
+        assert_eq!(type_looks(&d), want, "{state}: {content}");
+    }
+}
+
+/// An overprinting stroke between a line and a see-through stroke of its text object stays between them: in a
+/// knockout group it would replace the fill it prints over.
+#[test]
+fn an_overprinting_stroke_goes_in_no_knockout_group() {
+    for (overprint, want) in [(true, 3), (false, 1)] {
+        let mut d = Document::new(300.0, 100.0);
+        let mut lines = vec![
+            typed_line(&mut d, "AB", 20.0, red_fill(), 0.5),
+            typed_line(&mut d, "A", 20.0, CharStyle { overprint_stroke: overprint, ..blue_stroke() }, 1.0),
+            typed_line(&mut d, "B", 50.0, blue_stroke(), 0.25),
+        ];
+        lines.iter_mut().for_each(|(_, facts)| facts.knockout_object = Some(0));
+        let nodes = rebuilt(&mut d, lines, |_| {});
+        assert_eq!(nodes.len(), want, "overprints: {overprint}");
+    }
+}
+
+/// A line of an earlier text object, with the glyph a stroke goes over at the same place, is not in the
+/// knockout group of the text object of that stroke, which shows it.
+#[test]
+fn a_line_of_an_earlier_text_object_stays_below_the_knockout_group() {
+    let mut d = Document::new(300.0, 100.0);
+    let mut lines = vec![
+        typed_line(&mut d, "AC", 20.0, red_fill(), 0.5),
+        typed_line(&mut d, "AB", 20.0, red_fill(), 0.5),
+        typed_line(&mut d, "A", 20.0, blue_stroke(), 0.25),
+    ];
+    for (at, (_, facts)) in lines.iter_mut().enumerate() {
+        facts.knockout_object = Some(usize::from(at > 0));
+        facts.strokes_own_fills = at == 2;
+    }
+    let nodes = rebuilt(&mut d, lines, |_| {});
+    assert_eq!(nodes.iter().map(|n| n.children().map_or(1, Vec::len)).collect::<Vec<_>>(), [1, 2]);
+    assert!(matches!(nodes[0].kind, NodeKind::Text(_)), "{:?}", nodes[0].kind);
+}
+
+/// A line below the lines of a knockout group joins it when a later stroke of their text object goes over it
+/// too, and the group stays the only one.
+#[test]
+fn a_filled_line_joins_the_knockout_group_above_it() {
+    let mut d = Document::new(300.0, 100.0);
+    let mut lines = vec![
+        typed_line(&mut d, "A", 20.0, red_fill(), 0.5),
+        typed_line(&mut d, "B", 80.0, red_fill(), 0.5),
+        typed_line(&mut d, "C", 85.0, blue_stroke(), 0.25),
+        typed_line(&mut d, "DEF", 20.0, blue_stroke(), 0.25),
+    ];
+    lines.iter_mut().for_each(|(_, facts)| facts.knockout_object = Some(0));
+    let nodes = rebuilt(&mut d, lines, |_| {});
+    let texts = |n: &Node| {
+        let text = |n: &Node| if let NodeKind::Text(t) = &n.kind { t.plain_text() } else { String::new() };
+        n.children().map_or_else(|| vec![text(n)], |of| of.iter().map(|n| text(n)).collect())
+    };
+    assert_eq!(nodes.iter().map(|n| texts(n)).collect::<Vec<_>>(), [["A", "B", "C", "DEF"]]);
+    assert_eq!(nodes[0].knockout, vectorcraft_doc::Knockout::On);
+}
+
+/// A stroke replaces both overlapping fills of its text object. A fill of another text object stays
+/// below the line that takes the stroke as its own.
+#[test]
+fn a_stroke_over_its_own_fill_also_replaces_an_earlier_fill_of_its_text_object() {
+    for (first_object, opacity) in [(0, 0.5), (0, 0.25), (1, 0.5)] {
+        let mut d = Document::new(300.0, 100.0);
+        let mut lines = [
+            typed_line(&mut d, "AC", 20.0, red_fill(), 0.5),
+            typed_line(&mut d, "AB", 20.0, red_fill(), 0.5),
+            typed_line(&mut d, "AB", 20.0, blue_stroke(), opacity),
+        ];
+        lines[0].1.knockout_object = Some(first_object);
+        lines[1].1.knockout_object = Some(0);
+        lines[2].1.knockout_object = Some(0);
+        let ids = lines.each_ref().map(|(n, _)| n.id);
+        let nodes = rebuilt(&mut d, Vec::from(lines), |_| {});
+        if first_object == 0 {
+            let [group] = nodes.as_slice() else { panic!("stroke opacity {opacity}: {nodes:?}") };
+            assert_eq!(group.knockout, vectorcraft_doc::Knockout::On);
+            assert_eq!(group.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), ids);
+        } else {
+            let [first, both] = nodes.as_slice() else { panic!("{nodes:?}") };
+            assert_eq!([first.id, both.id], [ids[0], ids[1]]);
+            let NodeKind::Text(t) = &both.kind else { panic!("{both:?}") };
+            assert!(!t.first_style().fill.is_none());
+            assert!(matches!(both.appearance.items.as_slice(), [AppearanceItem::Stroke(_)]));
+        }
+    }
+}
+
 /// The strokes of a text object with text knockout on that touch each other go in the knockout group of the
 /// line below them in their order, past type clear of them. Type of another text object that they touch
 /// keeps its place between the line and them.
