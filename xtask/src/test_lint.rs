@@ -283,6 +283,9 @@
 //! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
 //! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
 //!
+//! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
+//! so the command runs with its default and gives no error ([`ignored_type`]).
+//!
 //! `random-source` also reads code that ships: a key, a salt, a token or a hash made from the time or the
 //! process id, and a read of the system's random numbers whose error is dropped ([`random_source`]).
 //!
@@ -374,6 +377,7 @@ mod hand_caption;
 mod held_wait;
 pub mod icons;
 mod idle_frame;
+mod ignored_type;
 mod inexact_turn;
 mod last_by_name;
 mod link_time;
@@ -552,6 +556,7 @@ pub enum Rule {
     CopiedFile,
     ThreadSpawn,
     DroppedRefusal,
+    IgnoredType,
     RandomSource,
     PathSlash,
     LostSetting,
@@ -645,6 +650,7 @@ impl Rule {
         Rule::CopiedFile,
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
+        Rule::IgnoredType,
         Rule::RandomSource,
         Rule::PathSlash,
         Rule::LostSetting,
@@ -738,6 +744,7 @@ impl Rule {
             Rule::CopiedFile => "copied-file",
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
+            Rule::IgnoredType => "ignored-type",
             Rule::RandomSource => "random-source",
             Rule::PathSlash => "path-slash",
             Rule::LostSetting => "lost-setting",
@@ -863,7 +870,7 @@ impl Rule {
                 "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
             }
             Rule::ClampedParam => {
-                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`: they give an error for a number outside the range. When the params text says that the nearest end counts, say so in an allow comment"
+                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`; with only a least value, use `number_at_least(p, key, default, lo, C)?` or `at_least(n, key, lo, C)?`. They give an error for a number outside the range. When the params text says that the nearest end counts, say so in an allow comment"
             }
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
@@ -948,6 +955,9 @@ impl Rule {
             }
             Rule::ThreadSpawn => {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
+            }
+            Rule::IgnoredType => {
+                "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine, or `opt_text` and `opt_bool` in the interface: they give an error for a value of another type. If the value was checked before, say where in an allow comment"
             }
             Rule::DroppedRefusal => {
                 "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
@@ -3771,6 +3781,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
+    hits.extend(ignored_type::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
     hits.extend(path_slash::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));

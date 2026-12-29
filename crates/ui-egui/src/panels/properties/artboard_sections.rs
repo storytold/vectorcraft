@@ -126,7 +126,8 @@ pub(crate) fn artboard_size_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize,
     let indices = artboards::resized_with(app, i);
     if let Err(e) = artboards::set_props(app, &indices, json!({ "scaleArt": scale_art }), |j, r| {
         let (width, height) = choice.size_for(r.width(), r.height())?;
-        Some(json!({ "index": j, "width": width, "height": height }))
+        // `artboard.switchOrientation` makes a side shorter than 1 pt that long too.
+        Some(json!({ "index": j, "width": width.max(1.0), "height": height.max(1.0) }))
     }) {
         app.status(e);
     }

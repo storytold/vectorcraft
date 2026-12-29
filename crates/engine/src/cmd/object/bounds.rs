@@ -1793,7 +1793,7 @@ fn reference_index(p: &Value) -> Result<usize> {
     if !reference.is_finite() || reference < 0.0 || reference.fract() != 0.0 {
         return Err(crate::cmd::bad("object.setBounds", "`reference` must be a whole number"));
     }
-    Ok(reference.min(8.0) as usize)
+    crate::cmd::in_range(reference, "reference", (0.0, 8.0), "object.setBounds").map(|n| n as usize)
 }
 
 /// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it: the

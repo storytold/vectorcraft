@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use crate::cmd::params::{UNCHECKED, check_effect_params, check_keys, check_params, doc_keys};
 use crate::{EngineError, Session, command_specs, find_command};
 
+mod limits;
+
 include!("../../../engine/src/tests/support/params.rs");
 
 fn keys(doc: &str) -> Vec<&str> {
@@ -1550,7 +1552,7 @@ fn a_number_outside_its_range_is_refused() {
         ("stroke.widthPoint.copy", json!({"id": id, "index": 0, "t": 2}), "`t` must be from 0 to 1, not 2"),
         ("object.repeat.grid", json!({"rows": 0}), "`rows` must be from 1 to 500, not 0"),
         ("object.repeat.grid", json!({"cols": 501}), "`cols` must be from 1 to 500, not 501"),
-        ("object.repeat.grid", json!({"cols": 3.5}), "`cols` must be a whole number of at least 0, not 3.5"),
+        ("object.repeat.grid", json!({"cols": 3.5}), "`cols` must be a whole number from 1 to 500, not 3.5"),
         ("shape.rectangularGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "rows": 1000}), "`rows` must be from 0 to 999, not 1000"),
         ("shape.rectangularGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "columns": 1000}), "`columns` must be from 0 to 999, not 1000"),
         ("shape.polarGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "concentric": 1000}), "`concentric` must be from 0 to 999, not 1000"),
@@ -1585,6 +1587,98 @@ fn a_number_outside_its_range_is_refused() {
     }
 }
 
+/// A number past the one limit of its param, or outside the range of a flare, Transform Each or type
+/// setting, is refused with an error that names the param, and changes nothing. The limit is accepted.
+#[test]
+fn a_number_past_its_limit_is_refused() {
+    let (mut s, id) = square();
+    let text = s.execute("text.create", &json!({"x": 20, "y": 200, "text": "abc"})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let flare = |key: &str, count: u32| json!({"cx": 50, "cy": 50, key: count});
+    let rectangle = |radius: i32| json!({"x": 0, "y": 0, "width": 40, "height": 40, "radius": radius});
+    let reshape = |tol: i32| json!({"id": id, "x": 0, "y": 0, "dx": 5, "dy": 5, "tol": tol});
+    let calls = [
+        ("shape.flare", flare("rays", 51), "`rays` must be from 0 to 50, not 51"),
+        ("shape.flare", json!({"cx": 50, "cy": 50, "rays": 1e20}), "`rays` must be from 0 to 50, not 100000000000000000000"),
+        ("shape.flare", flare("rings", 51), "`rings` must be from 0 to 50, not 51"),
+        ("shape.rectangle", rectangle(-5), "`radius` must be 0 or more, not -5"),
+        ("path.reshape", reshape(-1), "`tol` must be 0 or more, not -1"),
+        ("object.mesh.create", json!({"ids": [id], "tolerance": -1}), "`tolerance` must be 0 or more, not -1"),
+        ("object.mesh.addLine", json!({"id": id,"x": 50, "y": 50, "tolerance": -1}), "`tolerance` must be 0 or more, not -1"),
+        ("object.createTrimMarks", json!({"offset": -1}), "`offset` must be 0 or more, not -1"),
+        ("object.createTrimMarks", json!({"length": 0}), "`length` must be 0.1 or more, not 0"),
+        ("object.createTrimMarks", json!({"style": "japanese", "bleed": -1}), "`bleed` must be 0 or more, not -1"),
+        ("object.createTrimMarks", json!({"weight": 0}), "`weight` must be 0.01 or more, not 0"),
+        ("object.transformEach", json!({"rotate": 90, "reference": 9}), "`reference` must be from 0 to 8, not 9"),
+        ("object.transformEach", json!({"rotate": 90, "reference": 1e20}), "`reference` must be from 0 to 8, not 100000000000000000000"),
+        ("object.transformEach", json!({"moveH": 50, "random": true, "seed": 0}), "`seed` must be 1 or more, not 0"),
+        (
+            "object.transformEach",
+            json!({"moveH": 50, "random": true, "seed": 1e20}),
+            "`seed` must be at most 18446744073709551615, not 100000000000000000000",
+        ),
+        ("graph.create", json!({"x": 0, "y": 0, "width": 0.5}), "`width` must be 1 or more, not 0.5"),
+        ("graph.create", json!({"x": 0, "y": 0, "height": -100}), "`height` must be 1 or more, not -100"),
+        ("text.setStyle", json!({"ids": [text], "leading": 0}), "`leading` must be from 0.1 to 5000, not 0"),
+        ("text.setStyle", json!({"ids": [text], "strokeWidth": 1001}), "`strokeWidth` must be from 0 to 1000, not 1001"),
+        ("text.setRangeStyle", json!({"id": text, "start": 0, "end": 2, "leading": 5001}), "`leading` must be from 0.1 to 5000, not 5001"),
+        ("text.setRangeStyle", json!({"id": text, "start": 0, "end": 2, "strokeWidth": -1}), "`strokeWidth` must be from 0 to 1000, not -1"),
+        ("text.newTypeStyle", json!({"leading": 5001}), "`leading` must be from 0.1 to 5000, not 5001"),
+    ];
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    for (cmd, p, want) in calls {
+        let r = s.execute(cmd, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{cmd} {p}: {r:?}");
+        assert!(state(&s) == before, "{cmd} {p} changed the document");
+    }
+    for (cmd, p) in [
+        ("path.reshape", reshape(0)),
+        ("object.transformEach", json!({"moveH": 50, "random": true, "seed": 1, "reference": 8})),
+        ("object.createTrimMarks", json!({"offset": 0, "length": 0.1, "weight": 0.01})),
+        ("text.setStyle", json!({"ids": [text], "leading": 5000, "strokeWidth": 1000})),
+        ("shape.rectangle", rectangle(0)),
+        ("shape.flare", flare("rays", 50)),
+        ("graph.create", json!({"x": 0, "y": 0, "width": 1, "height": 1})),
+    ] {
+        let r = s.execute(cmd, &p);
+        assert!(r.is_ok(), "{cmd} {p}: {r:?}");
+    }
+}
+
+/// A flare whose stored settings hold more rays than `shape.flare` takes can still be edited, while an
+/// edit cannot give it more than 50.
+#[test]
+fn a_flare_stored_with_too_many_rays_stays_editable() {
+    let (mut s, _) = square();
+    let made = s.execute("shape.flare", &json!({"cx": 50, "cy": 50, "rays": 50})).unwrap();
+    let id = crate::NodeId(made["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().extras_mut().flare.as_deref_mut().unwrap().params["rays"] = json!(60);
+    let r = s.execute("shape.editFlare", &json!({"ids": [id.0], "rays": 51}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`rays` must be from 0 to 50, not 51"), "{r:?}");
+    s.execute("shape.editFlare", &json!({"ids": [id.0], "rings": 3})).unwrap();
+    let spec = crate::flare_settings(&s.doc().unwrap().doc, id).unwrap();
+    assert_eq!((spec.params["rays"].as_f64(), spec.params["rings"].as_f64()), (Some(50.0), Some(3.0)));
+}
+
+/// Transform Again repeats a Transform Each that a saved step ran with a reference point and a seed
+/// that a new command refuses.
+#[test]
+fn transform_again_repeats_a_saved_transform_each_past_its_limits() {
+    let after = |play: fn(&mut Session, &str, &Value) -> Result<Value, EngineError>, reference: u32, seed: Value| {
+        let (mut s, id) = square();
+        play(&mut s, "object.transformEach", &json!({"rotate": 30, "random": true, "reference": reference, "seed": seed})).unwrap();
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        anchors(&s, id)
+    };
+    for (saved_seed, live_seed) in [(json!(0), json!(1)), (json!(1e20), json!(u64::MAX))] {
+        let saved = after(Session::replay, 9, saved_seed);
+        let live = after(Session::execute, 8, live_seed);
+        assert_eq!(saved, live);
+    }
+}
+
 #[test]
 fn resetting_an_envelope_with_warp_refuses_distortion_outside_its_range() {
     let (mut s, id) = square();
@@ -1609,7 +1703,8 @@ fn a_grid_repeat_option_or_symbol_spray_number_outside_its_range_is_refused() {
     for (cmd, p, want) in [
         ("object.repeat.options", json!({"rows": 0}), "`rows` must be from 1 to 500, not 0"),
         ("object.repeat.options", json!({"rows": 4, "cols": 501}), "`cols` must be from 1 to 500, not 501"),
-        ("object.repeat.options", json!({"rows": 2.5}), "`rows` must be a whole number of at least 0, not 2.5"),
+        ("object.repeat.options", json!({"rows": 2.5}), "`rows` must be a whole number from 1 to 500, not 2.5"),
+        ("object.repeat.options", json!({"cols": -1}), "`cols` must be from 1 to 500, not -1"),
         ("symbol.spray", json!({"points": [[50, 50]], "name": symbol["name"], "radius": 0}), "`radius` must be from 1 to 2000, not 0"),
         ("symbol.spray", json!({"points": [[50, 50]], "name": symbol["name"], "scale": 101}), "`scale` must be from 0.01 to 100, not 101"),
     ] {
@@ -1680,6 +1775,51 @@ fn a_saved_step_with_a_number_outside_its_range_still_plays() {
     let grid = |rows: u32| json!({"x": 0, "y": 0, "width": 10, "height": 10, "rows": rows, "columns": 0});
     after("shape.rectangularGrid", grid(1000), grid(999));
     after("edit.colors.adjustBalance", json!({"r": 200}), json!({"r": 100}));
+    let flare = |key: &str, count: u32| json!({"cx": 50, "cy": 50, key: count});
+    after("shape.flare", flare("rays", 60), flare("rays", 50));
+    after("shape.flare", flare("rings", 60), flare("rings", 50));
+    let rectangle = |radius: i32| json!({"x": 0, "y": 0, "width": 40, "height": 40, "radius": radius});
+    after("shape.rectangle", rectangle(-5), rectangle(0));
+    after("object.transformEach", json!({"rotate": 30, "reference": 9}), json!({"rotate": 30, "reference": 8}));
+    let transform = |seed: Value| json!({"rotate": 30, "random": true, "seed": seed});
+    after("object.transformEach", transform(json!(1e20)), transform(json!(u64::MAX)));
+    after("object.mesh.create", json!({"tolerance": -1}), json!({"tolerance": 0}));
+    let trim_marks = |offset: f64, length: f64, weight: f64| json!({"offset": offset, "length": length, "weight": weight});
+    after("object.createTrimMarks", trim_marks(-1.0, 0.0, 0.0), trim_marks(0.0, 0.1, 0.01));
+    let graph = |width: f64, height: f64| json!({"x": 10, "y": 10, "width": width, "height": height});
+    after("graph.create", graph(-200.0, 0.5), graph(200.0, 1.0));
+}
+
+#[test]
+fn a_saved_edit_uses_the_limit_for_an_existing_object() {
+    let setup = || {
+        let (mut s, path) = square();
+        let flare = s.execute("shape.flare", &json!({"cx": 50, "cy": 50})).unwrap()["id"].as_u64().unwrap();
+        let text = s.execute("text.create", &json!({"x": 20, "y": 200, "text": "abc"})).unwrap()["id"].as_u64().unwrap();
+        (s, [path, flare, text])
+    };
+    let (mut replayed, ids) = setup();
+    let (mut run, live_ids) = setup();
+    assert_eq!(ids, live_ids);
+    let [path, flare, text] = ids;
+    let reshape = |tol: i32| json!({"id": path, "x": 1, "y": 0, "dx": 5, "dy": 5, "tol": tol});
+    let edit_flare = |rays: u32| json!({"ids": [flare], "rays": rays});
+    let style = |leading: f64, stroke_width: u32| json!({"ids": [text], "leading": leading, "strokeWidth": stroke_width});
+    let range_style = |leading: u32, stroke_width: u32| json!({"id": text, "start": 0, "end": 2, "leading": leading, "strokeWidth": stroke_width});
+    type PlaybackCase = (&'static str, u64, Value, Value);
+    let cases: [PlaybackCase; 4] = [
+        ("path.reshape", path, reshape(-1), reshape(0)),
+        ("shape.editFlare", flare, edit_flare(60), edit_flare(50)),
+        ("text.setRangeStyle", text, range_style(5001, 1001), range_style(5000, 1000)),
+        ("text.setStyle", text, style(0.0, 1001), style(0.1, 1000)),
+    ];
+    for (cmd, id, saved, live) in cases {
+        assert_eq!(replayed.replay(cmd, &saved).unwrap(), run.execute(cmd, &live).unwrap(), "{cmd}");
+        let id = crate::NodeId(id);
+        let saved_node = replayed.doc().unwrap().doc.node(id).unwrap();
+        let live_node = run.doc().unwrap().doc.node(id).unwrap();
+        assert!(saved_node == live_node, "{cmd}");
+    }
 }
 
 /// Local readers share the live-null contract, including mixed requests that could otherwise edit.
@@ -1968,6 +2108,158 @@ fn distribution_spacing_refuses_live_null_and_replays_as_omitted() {
         params["spacing"] = json!(10);
         explicit.execute(command, &params).unwrap();
         assert!(explicit.doc().unwrap().doc != before);
+    }
+}
+
+/// An optional param of the wrong type is refused with an error that names its key, and is not read as
+/// its default. The document, the preferences and the undo history stay as they were.
+#[test]
+fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
+    let (mut s, id) = square();
+    s.execute("view.saved.new", &json!({"name": "Front", "center": [0, 0], "zoom": 1})).unwrap();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch =
+        |key: &str, value: Value| json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "remove": [id], key: value});
+    let mixed = json!(["A", 5]);
+    let cases: [(&str, Value, &str); _] = [
+        // Words that choose what a command does.
+        ("path.average", json!({"axis": 5}), "axis"),
+        ("path.average", json!({"axis": "sideways"}), "axis"),
+        ("path.mirrorCut", json!({"axis": 5}), "axis"),
+        ("path.mirrorCut", json!({"keep": 5}), "keep"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": 5, "x": 9, "y": 9}), "which"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "outer", "x": 9, "y": 9}), "which"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "out", "x": 9, "y": 9, "with": 5}), "with"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "out", "x": 9, "y": 9, "with": [{"id": id, "anchor": 1, "which": 5}]}), "which"),
+        ("select.sharedPoints", json!({"x": 0, "y": 0, "mode": 5}), "mode"),
+        ("object.repeater.make", json!({"ids": [id], "createMode": 5}), "createMode"),
+        ("art.find", json!({"mode": 5}), "mode"),
+        ("art.find", json!({"scope": 5}), "scope"),
+        ("action.batch", json!({"commands": [{"command": "edit.copy"}], "source": 5}), "source"),
+        ("select.magicWand", json!({"id": id, "mode": 5}), "mode"),
+        ("layer.highlight", json!({"ids": [id], "mode": 5}), "mode"),
+        ("links.list", json!({"show": 5}), "show"),
+        ("links.list", json!({"sort": 5}), "sort"),
+        ("document.info", json!({"category": 5}), "category"),
+        ("document.info", json!({"format": 5}), "format"),
+        ("perspective.plane.move", json!({"plane": "left", "by": 5, "objects": 5}), "objects"),
+        ("perspective.attach", json!({"plane": 5}), "plane"),
+        ("perspective.move", json!({"from": [0, 0], "to": [5, 5], "plane": 5}), "plane"),
+        ("path.curvatureEdit", json!({"id": id, "op": "move", "anchor": 0, "x": 5, "y": 5, "from": 5}), "from"),
+        ("select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": 5}), "mode"),
+        ("view.drawMode", json!({"mode": 5}), "mode"),
+        ("object.mesh.create", json!({"appearance": 5}), "appearance"),
+        ("flattener.preview", json!({"highlight": 5}), "highlight"),
+        ("flattener.preview", json!({"preset": 5}), "preset"),
+        ("object.flattenTransparency", json!({"preset": 5}), "preset"),
+        ("object.flattenTransparency", json!({"options": 5}), "options"),
+        ("text.spelling.suggest", json!({"word": "teh", "lang": 5}), "lang"),
+        ("file.newPresets", json!({"category": 5}), "category"),
+        ("document.exportForScreens", json!({"exportPreset": 5}), "exportPreset"),
+        ("document.exportForWeb", json!({"preset": 5, "format": "png24", "width": 16}), "preset"),
+        ("prefs.get", json!({"key": 5}), "key"),
+        ("colorTheme.save", json!({"colors": ["#ff0000"], "rule": 5}), "rule"),
+        ("file.formatOptions", json!({"format": 5}), "format"),
+        ("file.new", json!({"orientation": 5}), "orientation"),
+        // Names and text.
+        ("file.new", json!({"title": 5}), "title"),
+        ("text.create", json!({"x": 0, "y": 0, "text": 5}), "text"),
+        ("text.create", json!({"x": 0, "y": 0, "text": "Hi", "font": 5}), "font"),
+        ("text.fontList", json!({"family": 5}), "family"),
+        ("importMatches.list", json!({"query": 5}), "query"),
+        ("library.create", json!({"name": 5}), "name"),
+        ("graphicStyle.new", json!({"name": 5}), "name"),
+        ("symbol.new", json!({"name": 5}), "name"),
+        ("symbol.place", json!({"name": 5}), "name"),
+        ("paraStyle.new", json!({"name": 5}), "name"),
+        ("brush.new", json!({"type": "calligraphic", "name": 5}), "name"),
+        ("brush.saveLibrary", json!({"name": 5}), "name"),
+        ("symbol.saveLibrary", json!({"name": 5}), "name"),
+        ("assets.add", json!({"ids": [id], "name": 5}), "name"),
+        ("dataset.new", json!({"name": 5}), "name"),
+        ("colorTheme.save", json!({"colors": ["#ff0000"], "name": 5}), "name"),
+        ("print.presets.save", json!({"name": 5}), "name"),
+        ("print.presets.save", json!({"preset": 5}), "preset"),
+        ("pdf.preset.save", json!({"name": 5}), "name"),
+        ("pdf.preset.save", json!({"description": 5}), "description"),
+        ("webExport.presets.save", json!({"name": "Test Web", "newName": 5}), "newName"),
+        ("flattener.presets.save", json!({"name": 5}), "name"),
+        ("perspective.presets.save", json!({"name": 5}), "name"),
+        ("command.batch", json!({"label": 5, "commands": []}), "label"),
+        ("command.batch", json!({"discard": true, "label": 5, "commands": [{"command": "edit.copy", "params": {}}]}), "label"),
+        (
+            "shape.drawTrail",
+            json!({"label": 5, "commands": [{"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}]}),
+            "label",
+        ),
+        ("document.patch", patch("label", json!(5)), "label"),
+        ("document.patch", patch("editLocked", json!("yes")), "editLocked"),
+        ("prefs.set", json!({"key": 5, "value": 1}), "key"),
+        // Lists, objects and whole numbers.
+        ("graphicStyle.delete", json!({"names": mixed}), "names"),
+        ("graphicStyle.merge", json!({"names": "Default"}), "names"),
+        ("print.presets.export", json!({"names": mixed}), "names"),
+        ("pdf.preset.export", json!({"names": mixed}), "names"),
+        ("flattener.presets.export", json!({"names": mixed}), "names"),
+        ("brush.saveLibrary", json!({"names": mixed}), "names"),
+        ("view.saved.edit", json!({"edits": "Front"}), "edits"),
+        ("prefs.set", json!({"values": 5}), "values"),
+        ("node.move", json!({"id": id, "index": "0"}), "index"),
+    ];
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), st.selection.clone(), serde_json::to_value(&s.prefs).unwrap(), s.clipboard.is_empty())
+    };
+    let before = state(&s);
+    let mut wrong = vec![];
+    for (command, params, key) in cases {
+        match s.execute(command, &params) {
+            Err(EngineError::BadParams { msg, .. }) if msg.contains(key) => {}
+            other => wrong.push(format!("{command} {params}: {other:?}")),
+        }
+        if state(&s) != before {
+            wrong.push(format!("{command} {params}: the refused call changed something"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn saved_selection_edits_refuse_a_non_list() {
+    let (mut s, _) = square();
+    s.execute("select.save", &json!({"name": "Front"})).unwrap();
+    let before = s.doc().unwrap().history.undo.len();
+    let error = s.execute("select.editSaved", &json!({"name": "Front", "newName": "Back", "edits": 5})).unwrap_err();
+    assert!(matches!(error, EngineError::BadParams { msg, .. } if msg.contains("`edits`")));
+    assert_eq!(s.execute("select.savedList", &json!({})).unwrap(), json!(["Front"]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), before);
+}
+
+/// A saved step recorded with a null for one of these params plays as if the key was left out.
+#[test]
+fn a_saved_null_text_or_list_plays_as_an_omitted_one() {
+    for (command, params, key) in [
+        ("path.average", json!({"axis": null}), "axis"),
+        ("graphicStyle.new", json!({"name": null}), "name"),
+        ("node.move", json!({"index": null}), "index"),
+        ("select.magicWand", json!({"mode": null}), "mode"),
+    ] {
+        let (mut s, id) = square();
+        let (mut other, other_id) = square();
+        assert_eq!(id, other_id);
+        let mut params = params;
+        if matches!(command, "node.move" | "select.magicWand") {
+            params["id"] = json!(id);
+        }
+        if command == "node.move" {
+            // Without a `parent` the square would go to the top level, which holds only layers.
+            params["parent"] = json!(s.doc().unwrap().doc.parent_of(crate::NodeId(id)).unwrap().0);
+        }
+        let mut omitted = params.clone();
+        omitted.as_object_mut().unwrap().remove(key);
+        assert!(s.execute(command, &params).unwrap_err().to_string().contains(key), "{command}: a live null is refused");
+        assert_eq!(s.replay(command, &params).unwrap(), other.execute(command, &omitted).unwrap(), "{command}");
+        assert!(s.doc().unwrap().doc == other.doc().unwrap().doc, "{command}");
     }
 }
 

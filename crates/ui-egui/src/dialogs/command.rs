@@ -922,10 +922,8 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
     Some(match value {
         Value::Bool(on) => Param::new(key, label, ParamKind::bool(*on)),
         Value::Number(n) => {
-            if matches!((command, key), ("object.repeat.grid" | "object.repeat.options", "rows" | "cols"))
-                && let Some(count) = n.as_i64()
-            {
-                return Some(Param::new(key, label, ParamKind::int(Some(1), Some(500), count)));
+            if let (Some(most), Some(count)) = (most_rows(command, key), n.as_i64()) {
+                return Some(Param::new(key, label, ParamKind::int(Some(1), Some(most), count)));
             }
             let whole = n.is_i64() || n.is_u64();
             let range = number_range(command, key);
@@ -944,6 +942,9 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
                 if let Some(range) = length_range(command, key) {
                     param = param.bounds(Some(*range.start()), Some(*range.end()));
                 }
+            }
+            if (command, key) == ("text.areaOptions", "fitMinPercent") {
+                param = param.bounds(Some(vectorcraft_doc::AreaFit::MIN_PERCENT), Some(100.0));
             }
             if key == "ppi" {
                 param = param.unit(UnitKind::PixelsPerInch);
@@ -1081,6 +1082,15 @@ fn lengths(command: &str) -> &'static [&'static str] {
     }
 }
 
+/// The most rows or columns the count `key` of `command` takes (at least 1). `None` for any other parameter.
+fn most_rows(command: &str, key: &str) -> Option<i64> {
+    match (command, key) {
+        ("object.repeat.grid" | "object.repeat.options", "rows" | "cols") => Some(500),
+        ("text.areaOptions", "rows" | "columns") => i64::try_from(vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS).ok(),
+        _ => None,
+    }
+}
+
 /// The range (points) of a distance parameter of the commands this dialog edits, where the
 /// command has one: the field refuses a distance typed outside it.
 pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
@@ -1088,6 +1098,11 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
         (crate::addons::pathtools::CENTERLINE, "tolerance") => Some(0.01..=10.0),
         (crate::addons::pathtools::CENTERLINE, "minimumBranchLength") => Some(0.0..=1_000_000.0),
         ("object.textWrap.options", "offset") => Some(vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE),
+        ("text.areaOptions", "width" | "height") => Some(1.0..=100_000.0),
+        ("text.areaOptions", "gutter" | "rowGutter" | "inset" | "firstBaselineMin") => Some(0.0..=10_000.0),
+        // The largest is the size of an infinite canvas. The command refuses a graph that reaches past
+        // the edge of the document's own canvas.
+        ("graph.create", "width" | "height") => Some(1.0..=2.0 * vectorcraft_doc::MAX_COORD_INFINITE),
         // The bounding shapes take an offset of 0 or more, and the command refuses one that takes
         // the shape past the edge of the document's canvas (an infinite one is the largest).
         (crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE, "offset") => {
@@ -1543,7 +1558,7 @@ mod tests {
         let range = length_range("object.textWrap.options", "offset").expect("a range");
         assert_eq!(range, vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE);
         assert_eq!(length_range("object.textWrap.options", "invert"), None);
-        assert_eq!(length_range("text.areaOptions", "inset"), None);
+        assert_eq!(length_range("text.areaOptions", "lineGap"), None);
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
         s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
@@ -1554,6 +1569,64 @@ mod tests {
         }
         for sent in [5000.0, -5000.0] {
             assert!(s.execute("object.textWrap.options", &json!({ "offset": sent })).is_err(), "{sent}");
+        }
+    }
+
+    #[test]
+    fn area_type_options_keep_an_oversized_width_with_normal_edit_bounds() {
+        let (mut app, id) = prepared("text.areaOptions");
+        let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("area text") };
+        t.xf = craft_geom::Affine::scale_non_uniform(750.0, 1.0);
+        let width = app.run("text.areaOptions", json!({})).unwrap()["width"].as_f64().unwrap();
+        let limit = *length_range("text.areaOptions", "width").unwrap().end();
+        assert!(width > limit);
+
+        crate::menus::invoke(&mut app, "text.areaOptions", json!({}));
+        let (ctx, dialog) = (app.ui_ctx().clone().unwrap(), id_of(&app));
+        app.dialogs().unwrap().with(|host| {
+            let held = host.get_by_id::<HostedParamDialog>(dialog).unwrap();
+            assert_eq!(held.fields().number("width"), Some(width));
+            assert!(host.set_json_field(&ctx, dialog, "width", json!((width + limit) / 2.0)).is_err());
+        });
+        set(&mut app, "inset", json!(5));
+        answer_ok(&mut app);
+        assert!(app.command_dialog.open.is_none());
+        let reported = app.run("text.areaOptions", json!({})).unwrap();
+        assert_eq!(reported["width"].as_f64(), Some(width));
+        assert_eq!(reported["inset"].as_f64(), Some(5.0));
+    }
+
+    /// The ranges of Area Type Options' fields are the ones `text.areaOptions` takes, ends included.
+    #[test]
+    fn area_type_fields_keep_to_the_commands_ranges() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "a", "area": {"width": 100, "height": 60}})).unwrap();
+        for key in ["gutter", "rowGutter", "inset", "firstBaselineMin", "width", "height"] {
+            let range = length_range("text.areaOptions", key).expect("a range");
+            for (end, past) in [(*range.end(), range.end() + 1.0), (*range.start(), range.start() - 1.0)] {
+                assert!(s.execute("text.areaOptions", &json!({ key: past })).is_err(), "{key} {past}");
+                s.execute("text.areaOptions", &json!({ key: end })).unwrap();
+            }
+        }
+        for key in ["rows", "columns"] {
+            let most = most_rows("text.areaOptions", key).expect("a limit");
+            assert!(s.execute("text.areaOptions", &json!({ key: most + 1 })).is_err(), "{key}");
+            s.execute("text.areaOptions", &json!({ key: most })).unwrap();
+        }
+    }
+
+    /// The least number the size fields of a new graph keep is the least the command takes.
+    #[test]
+    fn graph_size_is_within_the_commands_range() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        for key in ["width", "height"] {
+            assert!(lengths("graph.create").contains(&key));
+            let least = *length_range("graph.create", key).expect("a range").start();
+            assert!(s.execute("graph.create", &json!({"x": 10, "y": 10, key: least / 2.0})).is_err(), "{key}");
+            s.execute("graph.create", &json!({"x": 10, "y": 10, key: least})).unwrap();
         }
     }
 

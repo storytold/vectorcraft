@@ -19,8 +19,8 @@ use super::textedit::CharChange;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, index_opt, named_id,
-    named_ids, number_in, object_param, switch_or, targets, text_param,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, in_range, index_opt,
+    named_id, named_ids, number_in, object_param, switch_or, targets, text_param,
 };
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -1687,19 +1687,17 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     let fraction = |k: &str| -> Result<Option<f64>> {
         match p.get(k) {
             None | Some(Value::Null) => Ok(None),
-            Some(v) => v.as_f64().filter(|x| x.is_finite()).map(|x| Some(x.clamp(0.0, 1.0))).ok_or_else(|| bad(C, format!("`{k}` is a number 0..1"))),
+            Some(v) => in_range(v.as_f64().ok_or_else(|| bad(C, format!("`{k}` is a number 0..1")))?, k, (0.0, 1.0), C).map(Some),
         }
     };
     // On an open path the text may start before the path's start (below 0, see
     // `TextKind::path_text_start`); on a closed path a start below 0 is the path's start.
     let start = match crate::cmd::given(p, "start") {
         None => None,
-        Some(v) => Some(
-            v.as_f64()
-                .filter(|x| x.is_finite())
-                .map(|x| x.clamp(-vectorcraft_doc::PATH_LEAD_MAX, 1.0))
-                .ok_or_else(|| bad(C, "`start` is a number up to 1 (below 0: before an open path's start)"))?,
-        ),
+        Some(v) => {
+            let start = v.as_f64().ok_or_else(|| bad(C, "`start` is a number up to 1 (below 0: before an open path's start)"))?;
+            Some(in_range(start, "start", (-vectorcraft_doc::PATH_LEAD_MAX, 1.0), C)?)
+        }
     };
     let start_on = |path: &craft_geom::PathData, v: f64| if path.is_closed() { v.max(0.0) } else { v };
     // `end: null` puts the end bracket back at the end of the path.
@@ -2700,6 +2698,8 @@ fn strip_formatting(n: &mut vectorcraft_doc::Node) {
 }
 
 fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
+    // Showing merged colors copies each object's mask.
+    s.clipboard.check_mask_copies(1)?;
     let saved = s.clipboard.nodes.clone();
     // Pasted colors linked to a swatch merged with the document's show its color, so a pasted pie's legend labels take
     // the contrast of the wedges as pasted. A `swatchConflict` the paste refuses is left to its error.

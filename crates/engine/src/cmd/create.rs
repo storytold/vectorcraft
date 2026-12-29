@@ -116,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (instead of onLayer: a shown, unlocked layer or group, and the shape goes on top of its contents, whatever the drawing mode; refused: the groups text.create's parent refuses), memberOf?: id (instead of onLayer and parent: a shown, unlocked compound path, compound shape or group, and the shape becomes a path on top of its contents in the same step, with the paint and pixel alignment node.move gives one there; a group on a locked artboard is taken and a compound path on one refused, as node.move does; refused: the other groups parent refuses), radius?: pt, rotation?: deg clockwise about the centre (0: upright), align?: bool = true (false ignores Align New Objects to Pixel Grid), reversed?: bool = false (true: a plain path that runs the other way, as path.reverse makes it), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (instead of onLayer: a shown, unlocked layer or group, and the shape goes on top of its contents, whatever the drawing mode; refused: the groups text.create's parent refuses), memberOf?: id (instead of onLayer and parent: a shown, unlocked compound path, compound shape or group, and the shape becomes a path on top of its contents in the same step, with the paint and pixel alignment node.move gives one there; a group on a locked artboard is taken and a compound path on one refused, as node.move does; refused: the other groups parent refuses), radius?: pt (0 or more), rotation?: deg clockwise about the centre (0: upright), align?: bool = true (false ignores Align New Objects to Pixel Grid), reversed?: bool = false (true: a plain path that runs the other way, as path.reverse makes it), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rectangle
         ),
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flare",
             [],
             None,
-            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise; the bounding box turns with them only at the negative of prefs constrainAngle), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{cx, cy, diameter=100 (1 or more), opacity=50 (% 0..100), brightness=30 (% 0..100), growth=20 (% 0..1000), fuzziness=50 (% 0..100), rays=15 (0..50), longest=300 (% 0..1000), rayFuzziness=100 (% 0..100; a setting outside its range is an error), rotation=0 (deg, turns the rays clockwise; the bounding box turns with them only at the negative of prefs constrainAngle), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10 (0..50), largest=50 (% 0..1000), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             super::flare::flare
         ),
@@ -170,7 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Flare",
             [],
             None,
-            "{ids?|id?: flares (default: the selected flares), cx?, cy? (the center, where it is drawn now), x2?, y2? (the rings' end point, where it is drawn now; else pathLength at direction from the center, both where it is drawn now, when either is given; else where it was), diameter?, opacity?, brightness?, growth?, fuzziness?, rays?, longest?, rayFuzziness?, rotation? (deg, turns the rays clockwise; the bounding box keeps its angle), pathLength?, rings?, largest?, direction? (as shape.flare: what is left out stays as it was)} draws each flare again in its place, moved, scaled, rotated, reflected or sheared as it has been since it was drawn, as one undo step (none when nothing changes); a flare whose parts were edited, or that is locked or hidden, is not one → {ids}",
+            "{ids?|id?: flares (default: the selected flares), cx?, cy? (the center, where it is drawn now), x2?, y2? (the rings' end point, where it is drawn now; else pathLength at direction from the center, both where it is drawn now, when either is given; else where it was), diameter?, opacity?, brightness?, growth?, fuzziness?, rays?, longest?, rayFuzziness?, rotation? (deg, turns the rays clockwise; the bounding box keeps its angle), pathLength?, rings?, largest?, direction? (as shape.flare, with the same ranges: what is left out stays as it was)} draws each flare again in its place, moved, scaled, rotated, reflected or sheared as it has been since it was drawn, as one undo step (none when nothing changes); a flare whose parts were edited, or that is locked or hidden, is not one → {ids}",
             has_doc,
             super::flare::edit_flare
         ),
@@ -515,7 +515,7 @@ fn inside_target(st: &crate::DocState) -> Option<NodeId> {
 }
 
 fn draw_mode(s: &mut Session, p: &Value) -> Result<Value> {
-    let mode = match str_param(p, "mode") {
+    let mode = match super::text_param(p, "mode", "view.drawMode")? {
         Some("behind") => crate::DrawMode::Behind,
         Some("inside") => crate::DrawMode::Inside,
         Some("normal") => crate::DrawMode::Normal,
@@ -603,9 +603,8 @@ fn rect_transform(r: Rect, p: &Value, cmd: &str) -> Result<Affine> {
 }
 
 fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
-    check_numbers(p, &["radius"], "shape.rectangle")?;
+    let radius = super::number_at_least(p, "radius", 0.0, 0.0, "shape.rectangle")?;
     let r = rect_of(p, "shape.rectangle")?;
-    let radius = f64_or(p, "radius", 0.0).max(0.0);
     let live = LiveShape::Rectangle {
         w: r.width(),
         h: r.height(),
@@ -1324,7 +1323,8 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
 
 /// A grid's divider count `count` (5 when absent; a whole number of 0 or more, so 4.0 gives 4, and
 /// anything else, such as null, 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
-/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]; null is an error).
+/// percent (0 when absent). A live call rejects null and values outside ±[`shapes::GRID_SKEW_MAX`].
+/// A saved step uses the nearest limit.
 fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> {
     let n = count_or(p, count, 5.0, cmd)?;
     let n = super::in_range(n, count, (0.0, 999.0), cmd)? as u32;
@@ -1332,7 +1332,7 @@ fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> 
         None => 0.0,
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?,
     };
-    Ok((n, skew.clamp(-shapes::GRID_SKEW_MAX, shapes::GRID_SKEW_MAX)))
+    Ok((n, super::in_range(skew, key, (-shapes::GRID_SKEW_MAX, shapes::GRID_SKEW_MAX), cmd)?))
 }
 
 /// A grid's on/off option `key` (`default` when absent), read by [`switch_or`](super::switch_or).
@@ -1555,7 +1555,7 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = p.get("area") {
         check_numbers(a, &["width", "height"], "text.create")?;
     }
-    let text = str_param(p, "text").unwrap_or("");
+    let text = super::text_param(p, "text", "text.create")?.unwrap_or("");
     let mut t = TextObject::point(Point::new(x, y), text, new_type_style(s, p, "text.create")?);
     // Turned about the point (the first baseline's start, an area's top-left corner): type set
     // along a Constrain Angle.
@@ -1659,7 +1659,7 @@ fn preferred_language(s: &Session) -> Option<&'static str> {
 /// at its default, that follows a style whoever set it.
 pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut TextObject) -> Result<()> {
     use vectorcraft_doc::LeadingModel;
-    if let Some(j) = str_param(p, "justify") {
+    if let Some(j) = super::text_param(p, "justify", cmd)? {
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
     let japanese = s.japanese_interface();
@@ -1735,6 +1735,8 @@ fn new_type_attrs<'a>(p: &'a Value, cmd: &str) -> Result<Option<&'a serde_json::
 /// [`super::typecmd::TYPE_SIZES`] is an error.
 pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharStyle> {
     let mut style = s.doc().map_or_else(|_| CharStyle::default(), |d| super::textstyles::normal_char_style(&d.doc));
+    check_numbers(p, &["size"], cmd)?;
+    let (family, face) = (super::text_param(p, "font", cmd)?, super::text_param(p, "style", cmd)?);
     let attrs = new_type_attrs(p, cmd)?;
     if let Some(attrs) = attrs {
         let st = s.doc()?;
@@ -1747,21 +1749,21 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
     if let Some(sz) = p.get("size").and_then(Value::as_f64) {
         style.size = super::typecmd::given_type_size(sz, cmd)?;
     }
-    if str_param(p, "font").is_some() || str_param(p, "style").is_some() {
+    if family.is_some() || face.is_some() {
         // A face given to the command takes its own version and axis settings, as a font change
         // does, not those `attrs` or [Normal Character Style] gave another face.
         style.font_version = None;
         style.font_postscript = None;
         style.font_axes.clear();
     }
-    if let Some(f) = str_param(p, "font") {
+    if let Some(f) = family {
         style.font_family = f.to_string();
         // A family alone starts in Regular, whatever style `attrs` or [Normal Character Style] has.
         style.font_style = CharStyle::default().font_style;
     }
-    if let Some(f) = str_param(p, "style") {
+    if let Some(f) = face {
         style.font_style = f.to_string();
-    } else if str_param(p, "font").is_some() {
+    } else if family.is_some() {
         // A family without a Regular (#4128): its closest style, as text.setRangeStyle takes.
         super::textedit::fit_font_style(&mut style);
     }

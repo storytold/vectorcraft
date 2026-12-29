@@ -27,8 +27,10 @@ fn area_options_set_and_report_the_fit() {
     assert!((0.2..1.0).contains(&f), "{f}");
     assert_eq!(text(&s, id).area.fit, AreaFit::ShrinkText { min_percent: 20.0 });
     assert_eq!(text(&s, id).runs[0].style.size, 12.0, "the stored size stays");
-    // The minimum alone, clamped; the object form; and bad values.
-    s.execute("text.areaOptions", &json!({"fitMinPercent": 3})).unwrap();
+    // The minimum alone, refused past its limit and clamped in a saved step; the object form; and bad values.
+    assert!(s.execute("text.areaOptions", &json!({"fitMinPercent": 3})).is_err());
+    assert_eq!(text(&s, id).area.fit, AreaFit::ShrinkText { min_percent: 20.0 });
+    s.replay("text.areaOptions", &json!({"fitMinPercent": 3})).unwrap();
     assert_eq!(text(&s, id).area.fit, AreaFit::ShrinkText { min_percent: 10.0 });
     s.execute("text.areaOptions", &json!({"fit": {"shrinkText": {"minPercent": 95}}})).unwrap();
     assert_eq!(text(&s, id).area.fit, AreaFit::ShrinkText { min_percent: 95.0 });
@@ -46,6 +48,36 @@ fn area_options_set_and_report_the_fit() {
         s.execute("edit.undo", &json!({})).unwrap();
     }
     assert!(overflows(&s, id));
+}
+
+#[test]
+fn area_options_report_the_effective_minimum_of_a_loaded_frame() {
+    let mut s = session();
+    let id = area(&mut s, 120.0, 30.0, STORY, json!({}));
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    for (stored, effective) in [(3.0, 10.0), (110.0, 100.0)] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("area text") };
+        t.area.fit = AreaFit::ShrinkText { min_percent: stored };
+        let reported = s.execute("text.areaOptions", &json!({})).unwrap();
+        assert_eq!(reported["fitMinPercent"], json!(effective));
+        assert_eq!(s.execute("text.areaOptions", &reported).unwrap(), reported);
+    }
+}
+
+#[test]
+fn area_options_reject_a_malformed_keep_own_size_without_a_side() {
+    let mut s = session();
+    let id = area(&mut s, 120.0, 30.0, STORY, json!({}));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+    for mut params in [json!({"keepOwnSize": "true"}), json!({"keepOwnSize": "true", "inset": 5})] {
+        params["id"] = json!(id.0);
+        let error = s.execute("text.areaOptions", &params).unwrap_err().to_string();
+        assert!(error.contains("`keepOwnSize` must be true or false"), "{error}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), undo);
+    }
 }
 
 #[test]

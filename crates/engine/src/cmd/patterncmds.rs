@@ -1336,8 +1336,11 @@ fn grid_count(p: &Value, key: &str, cmd: &str) -> Result<Option<u32>> {
     if super::given(p, key).is_none() {
         return Ok(None);
     }
-    let n = if super::is_reading_saved_step() { super::number_or(p, key, 0.0, cmd)?.trunc() } else { super::create::count_or(p, key, 0.0, cmd)? };
-    Ok(Some(super::in_range(n, key, (1.0, 500.0), cmd)? as u32))
+    let n = super::number_or(p, key, 1.0, cmd)?;
+    if n.fract() != 0.0 && !super::is_reading_saved_step() {
+        return Err(bad(cmd, format!("`{key}` must be a whole number from 1 to 500, not {n}")));
+    }
+    Ok(Some(super::in_range(n.trunc(), key, (1.0, 500.0), cmd)? as u32))
 }
 
 fn repeat_grid(s: &mut Session, p: &Value) -> Result<Value> {

@@ -155,7 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape",
             [],
             None,
-            "{id, x, y, dx, dy, tol=3, focal?: [[subpath, anchor]…], radius?} Reshape tool: grab the path at (x, y) (adding an anchor there unless one is within tol) and drag it by (dx, dy). The grabbed anchor and the anchors in focal are focal points and move by the whole drag. Anchors that are not direct-selected stay in place (a path selected whole, or not selected, has every anchor selected), and so do an open path's two ends unless they are focal points. A selected anchor between two focal points moves whole; one between a focal point and an anchor that stays takes a share of the drag that falls smoothly from 1 at the focal point to 0 at the anchor that stays, by its distance along the path's control polygon. A closed subpath with every anchor selected moves whole; a subpath with no focal point does not move. With radius, only the grabbed point's subpath changes: anchors follow with a smooth falloff over radius, measured along the path (0 or more), whatever the selection; focal and radius cannot be used together. Without focal (or with focal null) and without radius, the earlier rule applies: the selection does not matter, an open path stretches from the grabbed point to its two ends, and on a closed path the anchors follow with the falloff over half the diagonal of the subpath's bounding box; the Reshape tool always sends focal",
+            "{id, x, y, dx, dy, tol=3 (0 or more), focal?: [[subpath, anchor]…], radius?} Reshape tool: grab the path at (x, y) (adding an anchor there unless one is within tol) and drag it by (dx, dy). The grabbed anchor and the anchors in focal are focal points and move by the whole drag. Anchors that are not direct-selected stay in place (a path selected whole, or not selected, has every anchor selected), and so do an open path's two ends unless they are focal points. A selected anchor between two focal points moves whole; one between a focal point and an anchor that stays takes a share of the drag that falls smoothly from 1 at the focal point to 0 at the anchor that stays, by its distance along the path's control polygon. A closed subpath with every anchor selected moves whole; a subpath with no focal point does not move. With radius, only the grabbed point's subpath changes: anchors follow with a smooth falloff over radius, measured along the path (0 or more), whatever the selection; focal and radius cannot be used together. Without focal (or with focal null) and without radius, the earlier rule applies: the selection does not matter, an open path stretches from the grabbed point to its two ends, and on a closed path the anchors follow with the falloff over half the diagonal of the subpath's bounding box; the Reshape tool always sends focal",
             has_doc,
             reshape
         ),
@@ -1491,19 +1491,25 @@ impl HandleShape {
     }
 }
 
+/// Whether `which` names the outgoing handle, the default. A saved step that is not `proportional`
+/// plays as it was recorded, when every value but "in" stood for that handle.
+fn moves_outgoing(p: &Value, proportional: bool, cmd: &str) -> Result<bool> {
+    let which =
+        if super::is_reading_saved_step() && !proportional { str_param(p, "which") } else { super::object::choice(p, cmd, "which", &["in", "out"])? };
+    Ok(which != Some("in"))
+}
+
 fn set_handle(s: &mut Session, p: &Value, both: bool) -> Result<Value> {
     const C: &str = "path.setHandle";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?;
     let pos = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
-    if is_proportional(p, pos, C)? {
-        let out = super::object::choice(p, C, "which", &["in", "out"])? != Some("in");
-        if !both {
-            return scale_handle_pair(s, p, id, si, ai, out, pos);
-        }
+    let proportional = is_proportional(p, pos, C)?;
+    let out = moves_outgoing(p, proportional, C)?;
+    if proportional && !both {
+        return scale_handle_pair(s, p, id, si, ai, out, pos);
     }
-    let out = str_param(p, "which") != Some("in");
     if switch_or(p, "link", false, C)? {
         if switch_or(p, "independent", false, C)? {
             return Err(bad(C, "`link` and `independent` cannot both be true"));
@@ -3222,6 +3228,12 @@ pub(super) fn anchor_targets(s: &Session) -> Result<AnchorTargets> {
 /// Average: the selected anchors, or every anchor of the paths selected whole, move to the average
 /// of the places the canvas draws them at. A turned blend key keeps its placement ([`holding`]).
 fn average(s: &mut Session, p: &Value) -> Result<Value> {
+    let axis = if super::is_reading_saved_step() {
+        str_param(p, "axis")
+    } else {
+        super::object::choice(p, "path.average", "axis", &["horizontal", "vertical", "both"])?
+    }
+    .unwrap_or("both");
     let st = s.doc()?;
     let t: AnchorTargets = if st.selection.anchors.is_empty() {
         let editable = st.doc.editable();
@@ -3243,7 +3255,6 @@ fn average(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let count = paths.iter().map(|path| path.points.len()).sum::<usize>() as f64;
     let c = Point::new(points().map(|p| p.x).sum::<f64>() / count, points().map(|p| p.y).sum::<f64>() / count);
-    let axis = str_param(p, "axis").unwrap_or("both");
     let offset = |q: Point| match axis {
         "horizontal" => Vec2::new(0.0, c.y - q.y),
         "vertical" => Vec2::new(c.x - q.x, 0.0),
@@ -3999,7 +4010,7 @@ fn reshape(s: &mut Session, p: &Value) -> Result<Value> {
     let at = Point::new(f64_req(p, "x", "path.reshape")?, f64_req(p, "y", "path.reshape")?);
     check_numbers(p, &["dx", "dy", "tol", "radius"], "path.reshape")?;
     let delta = Vec2::new(f64_or(p, "dx", 0.0), f64_or(p, "dy", 0.0));
-    let tol = f64_or(p, "tol", 3.0).max(0.0);
+    let tol = super::number_at_least(p, "tol", 3.0, 0.0, "path.reshape")?;
     let radius = p.get("radius").and_then(Value::as_f64);
     if radius.is_some_and(|r| r < 0.0) {
         return Err(bad("path.reshape", "`radius` must be 0 or more"));

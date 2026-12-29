@@ -643,6 +643,18 @@ fn saving_an_applied_preset_keeps_its_bleed_and_fill() {
     assert_eq!((s.get("includeBleed"), s.get("includeArtboardFill")), (Some(&json!(true)), Some(&json!(false))));
 }
 
+#[test]
+fn saved_row_with_a_numeric_suffix_opens_without_it() {
+    let (mut app, _) = app(1, false);
+    let doc = &mut app.session.active_mut().unwrap().doc;
+    Arc::make_mut(doc).export_settings.insert("formats".into(), json!([{"format": "png", "suffix": 2}]));
+    open(&mut app);
+    set(&mut app, "folder", json!(std::env::temp_dir().to_string_lossy()));
+    let p = export_for_screens::params(&app, &values(&app)).unwrap().pictures.unwrap();
+    assert_eq!(p["formats"][0]["format"], "png");
+    assert_eq!(p["formats"][0].get("suffix"), None);
+}
+
 /// Remembered settings and a preset that hold keys the export no longer reads, in a row, in a
 /// format's settings and inside an object option, and settings for a format it doesn't write, open
 /// without them, so the dialog's export is not refused.
@@ -707,6 +719,18 @@ fn an_applied_preset_keeps_its_item_folders() {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+}
+
+/// A preset whose settings of a format are null leaves the dialog's settings of that format as they are.
+#[test]
+fn a_preset_with_null_format_settings_keeps_the_dialogs_own() {
+    let (mut app, _) = app(1, false);
+    open(&mut app);
+    let mut f = values(&app);
+    f.insert("settings".into(), json!({"png": {"background": "black"}}));
+    let settings = json!({"formats": [{"format": "png"}], "settings": {"png": null}});
+    screen_formats::apply_preset(&mut f, &json!({"name": "Null", "settings": settings})).unwrap();
+    assert_eq!(f["settings"]["png"]["background"], json!("black"));
 }
 
 /// A preset whose `folders` is empty turns Create Sub-folders off whatever its `subfolders`, as

@@ -327,7 +327,14 @@ fn junk_search_params_never_fail_internally() {
             assert_ne!(finished(&mut s)["state"], "searching", "{p}");
         }
     }
-    assert!(started > 40, "only {started} searches started");
+    // None of the junk values is a time from 1 to 600 seconds, so only the other params start a search.
+    assert!(started > 30, "only {started} searches started");
+    for seconds in [0.5, 601.0] {
+        let e = s.execute("text.findFontFiles", &json!({"folder": root, "maxSeconds": seconds})).unwrap_err().to_string();
+        assert!(e.contains(&format!("`maxSeconds` must be from 1 to 600, not {seconds}")), "{e}");
+    }
+    s.execute("text.findFontFiles", &json!({"folder": root, "maxSeconds": 600})).unwrap();
+    assert_ne!(finished(&mut s)["state"], "searching");
     // After a finished search, files it didn't find aren't copied.
     for v in [json!(["/no/such.ttf"]), json!([root.join("readme.ttf")])] {
         assert!(s.execute("text.addFontFiles", &json!({"files": v})).is_err());

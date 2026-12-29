@@ -1624,10 +1624,16 @@ impl VectorcraftApp {
         // Ruler guides copied alone stay in VectorCraft, but the Copy still replaces what the
         // system clipboard held: it is emptied, so the next Paste takes the guides rather than
         // what another app copied before, and what another app copies after still wins (#3226).
-        if !self.session.clipboard.has_art() {
+        // Objects that share too large an opacity mask have no formats either, but for the text of
+        // type, and the status bar says why.
+        let masks = self.session.clipboard.mask_note();
+        if !self.session.clipboard.has_art() || (masks.is_some() && self.session.clipboard.text().is_none()) {
+            self.clipboard_publishing.ran_with_status(&self.ui);
             self.clear_system_clipboard();
             // Guides have no formats, so this Copy or Cut has no notes.
-            show_copy_notes(self, cut, vec![]);
+            if masks.is_none() || self.clipboard_publishing.shows_status(&self.ui) {
+                show_copy_notes(self, cut, masks.into_iter().collect());
+            }
             return;
         }
         let snapshot = Arc::new(self.session.clipboard.clone());
@@ -1691,16 +1697,23 @@ impl VectorcraftApp {
     }
 
     /// [`Self::publish_clipboard_with`] where the host reads its clipboard only inside a paste event:
-    /// writes the SVG of `snapshot` as text, at once, and shows its notes. A failed or fenced write
-    /// leaves the clipboard and the status bar as they were.
+    /// writes the SVG of `snapshot` as text, at once, and shows its notes. Type that shares too large an
+    /// opacity mask ([`InternalClipboard::mask_note`]) is written as its text instead. A failed or fenced
+    /// write leaves the clipboard and the status bar as they were.
     fn publish_svg_text(&mut self, cut: bool, svg_refused: bool, snapshot: Arc<InternalClipboard>) {
-        let made = if self.session.prefs.copy_as_svg && !svg_refused { snapshot.quick_svg() } else { None };
-        let mut notes = vec![];
-        if let Some((svg, said)) = made {
-            if !matches!(self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot)), Ok(Written::Written)) {
+        let mut notes: Vec<String> = snapshot.mask_note().into_iter().collect();
+        let made = if !notes.is_empty() {
+            snapshot.text().map(|text| (text, vec![]))
+        } else if self.session.prefs.copy_as_svg && !svg_refused {
+            snapshot.quick_svg()
+        } else {
+            None
+        };
+        if let Some((text, said)) = made {
+            if !matches!(self.clipboard.copy(ClipCopy::new([Flavor::text(&text).into()]).local(snapshot)), Ok(Written::Written)) {
                 return;
             }
-            notes = said;
+            notes.extend(said);
         }
         self.clipboard_publishing.ran_with_status(&self.ui);
         if self.clipboard_publishing.shows_status(&self.ui) {

@@ -404,7 +404,7 @@ pub(crate) fn params_of(old: &draw::StrokeStyle, new: &draw::StrokeStyle, field:
         StrokeField::Align => json!({"align": new.align}),
         StrokeField::Cap => json!({"cap": new.cap}),
         StrokeField::Join => json!({"join": new.join}),
-        StrokeField::MiterLimit => json!({"miterLimit": num(new.miter_limit)}),
+        StrokeField::MiterLimit => json!({"miterLimit": num(new.miter_limit).clamp(1.0, 500.0)}),
         StrokeField::Dashed => json!({"dash": dash, "alignDashes": corners}),
         StrokeField::Dash(_) => json!({"dash": dash}),
         StrokeField::DashOffset => json!({"dashOffset": num(new.dash_offset)}),
@@ -896,7 +896,8 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
         app.ui.stroke_panel.scale_linked = *on;
     }
     if let Some([a, b]) = out.as_ref().and_then(|out| out.edit.events.landed()).map(|p| (*p).map(|m| m.same().copied().flatten())) {
-        super::run_or_report(app, "stroke.setAdvanced", json!({"arrowScale": [a.unwrap_or(scale.0), b.unwrap_or(scale.1)]}));
+        let scales = [a.unwrap_or(scale.0), b.unwrap_or(scale.1)].map(|v| v.clamp(1.0, 1000.0));
+        super::run_or_report(app, "stroke.setAdvanced", json!({ "arrowScale": scales }));
         updated = true;
     }
     if let Some(out) = &out {

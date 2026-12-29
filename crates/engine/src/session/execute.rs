@@ -851,8 +851,9 @@ impl Session {
     /// param readers read (a switch, a number, a string, an index, a color or the objects), or for
     /// `data` in `object.repeater.make`, reads as
     /// omitted, as it did before those readers refused it. A number outside a range checked by
-    /// `in_range` reads as the nearest end. Grid-repeat counts are truncated first. Everything else
-    /// is checked as `execute` checks it.
+    /// `in_range` reads as the nearest end, and one below the least value checked by `at_least` as that
+    /// value. Grid-repeat counts are truncated first. `graph.create` reads a negative side without
+    /// its sign before applying the lower limit. Other values are checked as `execute` checks them.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
         let outer = self.set_replaying(true);
         let r = self.execute(id, params);
