@@ -11,12 +11,12 @@
 #   package       package the programs that a link stage built
 #   link-package  link, then package
 #
-# Between two jobs, hand over the target folder and keep its file times. Cargo compares them with
-# those of the sources, so the checkout and Cargo's home folder need the same paths and file times
-# too. link and link-package fail when Cargo compiles a library crate again. A stage also fails when
-# the stage before it has not finished in this target folder for the same commit, version, date,
-# channel, fonts folder (CRAFT_FONTS_DIR) and cargo arguments. package also fails when a program
-# changed after the link stage.
+# Between two jobs, hand over the target folder and keep its permissions and file times. Cargo
+# compares the times with those of the sources, so the checkout and Cargo's home folder need the same
+# paths and file times too. link and link-package fail when Cargo compiles a library crate again. A
+# stage also fails when the stage before it has not finished in this target folder for the same
+# commit, version, date, channel, fonts folder (CRAFT_FONTS_DIR) and cargo arguments. package also
+# fails when a program changed after the link stage.
 
 BUILD_STAGE=all
 STAGE_RECORD=
@@ -66,7 +66,7 @@ stage_require() {
 stage_program_hashes() {
   local program
   for program in "${STAGE_PROGRAMS[@]}"; do
-    [[ -f "$program" ]] || { echo "error: $program is missing" >&2; return 1; }
+    [[ -f "$program" && -x "$program" ]] || { echo "error: $program is missing or not executable" >&2; return 1; }
     sha256 "$program" || return 1
   done
 }

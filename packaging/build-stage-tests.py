@@ -180,8 +180,10 @@ class StageBuild(Fixture):
         app = self.target / "release/vectorcraft"
         app.write_bytes(app.read_bytes() + b"other")
         self.run_refused("the programs changed after --stage link", *self.driver("package"))
+        app.chmod(0o644)
+        self.run_refused("missing or not executable", *self.driver("package"))
         app.unlink()
-        self.run_refused("is missing", *self.driver("package"))
+        self.run_refused("missing or not executable", *self.driver("package"))
 
     def test_the_link_stage_refuses_to_compile_a_library_again(self):
         self.run_ok(*self.driver("libraries"))
