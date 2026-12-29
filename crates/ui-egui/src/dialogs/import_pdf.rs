@@ -876,7 +876,7 @@ fn pages_body(
             }
         });
         Stack::new().show(ui, |ui, _| {
-            let crops: Vec<Entry<CropTo>> = CropTo::ALL.iter().zip(CropTo::LABELS).map(|(crop, label)| Entry::new(*crop, *label)).collect();
+            let crops: Vec<Entry<CropTo>> = CropTo::ALL.iter().map(|crop| Entry::new(*crop, crate::i18n::page_box_name(*crop))).collect();
             Field::new(tl!("Crop To")).show(ui, |ui, _| Select::new(tl!("Crop To"), Bind::bound(&mut s.crop), &crops).show(ui));
             let linked = s.places_linked();
             let texts = [Entry::new(TextAs::Text, tl!("Editable")), Entry::new(TextAs::Outlines, tl!("Outlines"))];
