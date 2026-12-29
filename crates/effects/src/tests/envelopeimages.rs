@@ -95,7 +95,7 @@ fn kinds() -> [(&'static str, EnvelopeKind); 3] {
     [
         ("warp", squeeze()),
         ("mesh", EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles }),
-        ("top object", EnvelopeKind::TopObject { path: outline, corners: Some([0, 1, 2, 3]) }),
+        ("top object", EnvelopeKind::TopObject { path: outline, corners: Some([0, 1, 2, 3]), axes: None }),
     ]
 }
 

@@ -719,7 +719,7 @@ struct CanvasSpace {
     in_mask: bool,
     /// Counts the images that depend on the size they are drawn at.
     images: SizedImages,
-    /// Counts images of all-Lab freeform gradients in CMYK documents, gradients that mix spot inks there
+    /// Counts images of all-Lab freeform gradients in CMYK documents, gradients whose inks mix there
     /// ([`Writer::note_mask_mix`]), and uses of definitions that contain either.
     mask_images: usize,
 }
