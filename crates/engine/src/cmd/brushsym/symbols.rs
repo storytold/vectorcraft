@@ -696,11 +696,14 @@ fn break_link(d: &mut Document, id: NodeId) -> Result<Option<NodeId>> {
 fn break_links_within(d: &mut Document, ids: &[NodeId], left: &mut u64, cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
     take_costs(left, ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n)))?;
     let mut out = vec![];
-    for id in ids {
-        if let Some(art) = break_link(d, *id)? {
-            out.push((*id, art));
+    d.keep_envelope_sources(ids, |d| -> Result<()> {
+        for id in ids {
+            if let Some(art) = break_link(d, *id)? {
+                out.push((*id, art));
+            }
         }
-    }
+        Ok(())
+    })?;
     let made: Vec<NodeId> = out.iter().map(|(_, art)| *art).collect();
     crate::cmd::intertwine::check_placed(d, &made, cmd)?;
     Ok(out)
@@ -717,11 +720,13 @@ pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &
     if !instances_fit(d, &ids) {
         return Ok(false);
     }
-    let mut any = false;
-    for id in ids {
-        any |= if in_edited_dynamic_art(d, id) { break_link(d, id)?.is_some() } else { expand_in_place(d, id)? };
-    }
-    Ok(any)
+    d.keep_envelope_sources(&ids, |d| -> Result<bool> {
+        let mut any = false;
+        for &id in &ids {
+            any |= if in_edited_dynamic_art(d, id) { break_link(d, id)?.is_some() } else { expand_in_place(d, id)? };
+        }
+        Ok(any)
+    })
 }
 
 /// Whether the symbol instances `ids` of `d` together make at most [`MAX_EXPAND_NODES`] objects.
@@ -1173,10 +1178,13 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take) -> Option<N
         take.placed.push(art.id);
         return Some(art);
     }
+    // An envelope maps the art as it mapped the instances.
+    let source = if take.expand { vectorcraft_doc::live::envelope_source(&n) } else { None };
     if let Some(children) = n.children_mut() {
         let old = std::mem::take(children);
         *children = list_without_instances(d, old, take);
     }
+    vectorcraft_doc::live::keep_envelope_source(&mut n, source);
     Some(n)
 }
 

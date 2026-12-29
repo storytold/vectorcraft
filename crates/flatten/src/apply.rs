@@ -1750,20 +1750,22 @@ impl Kept {
                 self.outline_repeats.iter().copied().filter(|id| changes_shapes_in(d, *id)).collect()
             };
             applied.painted_over |= !before_targets(d, &next, vectorcraft_doc::live::max_generated())?.is_empty();
-            for repeat in &self.outline_repeats {
-                // Keep nested repeats live until their own placement is needed. In particular a
-                // clipping Repeat must remain a clipping holder for the outline step.
-                expansion.replace(d, *repeat, false)?;
-            }
+            // Keep nested repeats live until their own placement is needed. In particular a
+            // clipping Repeat must remain a clipping holder for the outline step.
+            d.keep_envelope_sources_each(&self.outline_repeats, |d, repeat| expansion.replace(d, repeat, false))?;
             // Placing copies gives the placed documents in them new IDs: they are found again.
             if self.outline_repeats.is_empty() {
-                for (id, file) in std::mem::take(&mut self.linked) {
-                    match d.node(id).map(|n| &n.kind) {
-                        Some(NodeKind::PlacedDocument(_)) => files.open(d, id, file)?,
-                        Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id, o)?,
-                        _ => {}
+                let linked = std::mem::take(&mut self.linked);
+                d.keep_envelope_sources(&next, |d| -> Result<()> {
+                    for (id, file) in linked {
+                        match d.node(id).map(|n| &n.kind) {
+                            Some(NodeKind::PlacedDocument(_)) => files.open(d, id, file)?,
+                            Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id, o)?,
+                            _ => {}
+                        }
                     }
-                }
+                    Ok(())
+                })?;
             }
             self = Self::of(d, self.id, o, files);
         }
@@ -1977,13 +1979,16 @@ pub fn place_selected_repeat_sources(
         }
         let changed: Vec<_> = by_repeat.keys().copied().filter(|id| changes_shapes_in(d, *id)).collect();
         expansion.painted_over |= !before_targets(d, &changed, vectorcraft_doc::live::max_generated())?.is_empty();
-        for (repeat, group) in by_repeat {
+        let ids: Vec<_> = by_repeat.keys().copied().collect();
+        d.keep_envelope_sources_each(&ids, |d, repeat| -> Result<()> {
+            let group = by_repeat.remove(&repeat).unwrap_or_default();
             let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().map(|id| (*id, vec![])).collect();
             expansion.replace_tracking(d, repeat, false, &mut tracked)?;
             for id in group {
                 remaining.extend(tracked.remove(&id).unwrap_or_default());
             }
-        }
+            Ok(())
+        })?;
         roots = remaining;
     }
 }

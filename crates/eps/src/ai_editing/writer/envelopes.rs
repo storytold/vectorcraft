@@ -87,9 +87,9 @@ fn record(
     frame: Affine,
 ) -> Option<Record> {
     // The reader reads Fidelity as a whole number from 0 to 100, and bounds margins only with
-    // Distort Appearance on.
+    // Distort Appearance on. It has no place for a box that is moved against the contents.
     let whole = (0.0..=100.0).contains(&fidelity) && fidelity.fract() == 0.0;
-    let margin_kept = !options.distort_appearance && options.bounds_margin != [0.0; 4];
+    let margin_kept = !options.distort_appearance && options.bounds_margin != [0.0; 4] || options.bounds_shift != [0.0; 4];
     if content.is_empty() || frame != Affine::IDENTITY || !whole || margin_kept {
         return None;
     }

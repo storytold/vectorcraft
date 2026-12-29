@@ -204,6 +204,9 @@ fn envelope_options_json(mut v: Value, o: &EnvelopeOptions, fidelity: f64) -> Va
     if o.bounds_margin != [0.0; 4] {
         v["boundsMargin"] = json!(o.bounds_margin);
     }
+    if o.bounds_shift != [0.0; 4] {
+        v["boundsShift"] = json!(o.bounds_shift);
+    }
     if o.keep_stroke_weight {
         v["keepStrokeWeight"] = json!(true);
     }
@@ -228,6 +231,7 @@ fn options_param(p: &Value, cmd: &str, cur: EnvelopeOptions) -> Result<EnvelopeO
         distort_linear_gradients: switch_or(p, "distortLinearGradients", cur.distort_linear_gradients, cmd)?,
         distort_pattern_fills: switch_or(p, "distortPatternFills", cur.distort_pattern_fills, cmd)?,
         bounds_margin: cur.bounds_margin,
+        bounds_shift: cur.bounds_shift,
         keep_stroke_weight: distort_appearance && switch_or(p, "keepStrokeWeight", cur.keep_stroke_weight, cmd)?,
     })
 }
@@ -479,12 +483,6 @@ pub(super) fn env_expand(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-/// The margins the strokes of `content` give in the axes of `frame` (none for content without
-/// width or height).
-fn stroke_margin(content: &[Arc<Node>], frame: Affine) -> [f32; 4] {
-    live::envelope_content_boxes(content, frame).and_then(|(stroked, plain)| live::envelope_stroke_margin(stroked, plain)).unwrap_or_default()
-}
-
 pub(super) fn env_edit_contents(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.editContents";
     let envs = selected_of(s, is_envelope);
@@ -500,7 +498,7 @@ pub(super) fn env_edit_contents(s: &mut Session, p: &Value) -> Result<Value> {
                 // Margins stay when the strokes reach as far as when Edit Contents began, whatever
                 // transforms the envelope took before that.
                 if options.bounds_margin != [0.0; 4] {
-                    let now = stroke_margin(content, **frame);
+                    let now = live::stroke_margin(content, **frame, *options);
                     if want {
                         began = start.filter(|_| *editing).or(Some(now));
                     } else if *editing && start != Some(now) {

@@ -214,6 +214,34 @@ fn repeated(n: Node) -> Node {
     Node::new(NodeId(112), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 2.0, 2.0)))
 }
 
+/// The art of an envelope for effects of its own bends the instance in it, as it bends the same paths without
+/// a symbol. The paths cover the square that stands for the instance, so both map from one box.
+#[test]
+fn the_art_of_an_envelope_bends_the_instances_in_it() {
+    type Art = fn(Option<&Document>, &Node, Option<&Node>) -> Option<Node>;
+    let path = |id, r| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(r), look))
+    };
+    let middle = Rect::new(-4.0, -4.0, 4.0, 4.0);
+    let paths = Node::group(NodeId(104), vec![path(102, Rect::new(-10.0, -10.0, 10.0, 10.0)), path(103, middle)]);
+    let mut doc = Document::new(400.0, 400.0);
+    doc.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(paths.clone()) });
+    let functions: [(&str, Art); _] = [("canvas_art", crate::canvas_art), ("outline_art", crate::outline_art)];
+    for options in [bending(), EnvelopeOptions::default()] {
+        for (what, art) in functions {
+            let drawn = art(Some(&doc), &squeezed(instance(), options), None).unwrap();
+            let plain = art(Some(&doc), &squeezed(paths.clone(), options), None).unwrap();
+            let mut instances = 0;
+            drawn.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+            assert_eq!((instances, painted(&plain).len()), (0, 2), "{what}");
+            let bent = painted(&plain)[1].0;
+            assert!((bent.height() - middle.height()).abs() + (bent.width() - middle.width()).abs() > 1.0, "{what}: bent to {bent:?}");
+            assert_moved(&drawn, &plain, 0.0, what);
+        }
+    }
+}
+
 /// An envelope in a repeat keeps the effect of its own when the group around the repeat has one too.
 #[test]
 fn an_effect_on_a_group_keeps_the_effects_of_an_envelope_in_a_repeat() {

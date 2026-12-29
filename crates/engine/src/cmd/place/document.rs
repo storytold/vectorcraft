@@ -1395,7 +1395,7 @@ pub(crate) fn expand_all(
         }
         files[file].push(id);
     }
-    files.iter().try_for_each(|copies| expand_copies(d, copies, passes, cmd, &mut charge))
+    d.keep_envelope_sources(ids, |d| files.iter().try_for_each(|copies| expand_copies(d, copies, passes, cmd, &mut charge)))
 }
 
 fn placed_document<'d>(d: &'d Document, id: NodeId, cmd: &str) -> Result<&'d PlacedDocument> {

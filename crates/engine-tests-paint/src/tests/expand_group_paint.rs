@@ -1314,6 +1314,52 @@ fn expanding_an_envelope_of_instances_keeps_its_look() {
     }
 }
 
+/// The art that takes the place of an instance in an envelope that stays has the place and size that the envelope gave the
+/// instance, also with a second envelope around that one. Native files hold the box that the envelope maps from.
+#[test]
+fn breaking_a_link_in_an_envelope_keeps_its_look() {
+    let envelope = envelope_around(102, Node::clone(&dot(103, 90.0, 20.0)));
+    let nested = envelope_around(110, Node::group(NodeId(109), vec![Arc::new(envelope.clone())]));
+    for (what, art, envelopes) in [("an envelope", envelope, 1), ("nested envelopes", nested, 2)] {
+        for command in ["symbol.breakLink", "object.expand", "symbol.delete"] {
+            let params = if command == "symbol.delete" { json!({"name": "Dot"}) } else { json!({}) };
+            let mut s = holding(vec![art.clone()], &[103]);
+            assert!(differing(&render(&holding(vec![], &[])), &render(&s), 64) > 500, "{what}: the art shows");
+            command_keeps_shapes(&mut s, command, params, &[], what);
+            assert_eq!((envelope_objects(&s), live_objects(&s)), (envelopes, (0, 0)), "{what}: {command} leaves the envelopes live");
+            let drawn = render(&s);
+            let saved = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+            *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = saved;
+            assert_eq!(differing(&drawn, &render(&s), 0), 0, "{what}: {command}, saved and opened");
+        }
+    }
+}
+
+/// The box of a turned Repeat is larger than that of its copies, so an envelope around it keeps the box it maps from
+/// when Repeat Expand or Expand puts the copies there, in the copies of another Repeat too.
+#[test]
+fn expanding_a_turned_repeat_in_an_envelope_keeps_its_look() {
+    let blue = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
+    let disk = Node::path(NodeId(104), shapes::ellipse(Rect::new(40.0, 60.0, 80.0, 100.0)), blue);
+    let mut turned = Node::new(NodeId(103), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(disk)], 90.0, 5.0)));
+    turned.transform(Affine::translate((60.0, -40.0)) * craft_geom::rotate_deg(30.0), true);
+    let envelope = envelope_around(102, turned);
+    for command in ["object.repeat.expand", "object.expand"] {
+        let mut s = holding(vec![envelope.clone()], &[103]);
+        assert!(differing(&render(&holding(vec![], &[])), &render(&s), 64) > 500, "the art shows");
+        command_keeps_shapes(&mut s, command, json!({}), &[], "in an envelope");
+        assert_eq!((envelope_objects(&s), live_objects(&s)), (1, (0, 0)), "{command} leaves the envelope live");
+    }
+    let mut s = holding(vec![envelope.clone()], &[102]);
+    command_keeps_shapes(&mut s, "object.expand", json!({}), &[], "the envelope");
+    assert_eq!((envelope_objects(&s), live_objects(&s)), (0, (0, 0)), "the envelope is expanded too");
+
+    let around = Node::new(NodeId(110), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(envelope)], 0.0, 5.0)));
+    let mut s = holding(vec![around], &[110]);
+    command_keeps_shapes(&mut s, "object.expand", json!({}), &[], "in a Repeat around the envelope");
+    assert_eq!(live_objects(&s), (0, 0), "both Repeats are expanded");
+}
+
 /// The envelopes in the copies of a Repeat map from the squares that stand for the instances in them too. Expand
 /// makes art of all of it, and Repeat Expand leaves the instances in the envelopes linked.
 #[test]

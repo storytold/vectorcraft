@@ -4203,6 +4203,39 @@ fn expanding_a_placed_document_keeps_the_results_of_random_effects() {
     }
 }
 
+/// The art of a placed file is smaller than its page, which the envelope around it maps from. Selected in the
+/// envelope and replaced by its art, it keeps its place and size, and the envelope stays.
+#[test]
+fn replacing_a_placed_document_in_an_envelope_keeps_its_look() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-in-envelope");
+    let mut d = Document::new(100.0, 50.0);
+    d.insert(Some(d.layers[0].id), 0, rect(502, 40.0, 60.0, look(RED))).unwrap();
+    d.raise_next_id(1000);
+    let src = dir.file("bar.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+    for command in ["object.expand", "links.embed"] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        // The placement covers x from 150 to 250.
+        let red = |s: &Session| {
+            let shown = picture(s);
+            (0..400).filter(|x| near(picture_at(&shown, *x, 150), RED)).collect::<Vec<_>>()
+        };
+        let before = red(&s);
+        assert_eq!((before.first(), before.last()), (Some(&190), Some(&209)), "{command}");
+        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let mut envelopes = 0;
+        doc.walk(|n| envelopes += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
+        assert_eq!((doc.has_placed(), envelopes), (false, 1), "{command}");
+        assert_eq!(red(&s), before, "{command}");
+    }
+}
+
 /// New values for a Transform effect whose random results an expansion kept make it a plain one, also
 /// when the values it had, `randomSettled` included, are given with them. Hiding it, or giving it the
 /// values it has, does not.
