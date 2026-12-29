@@ -822,6 +822,7 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
         .layout(LAYOUT)
         .wells(wells, Bind::given(active))
         .buttons(names[2].clone(), names[3].clone())
+        .default_colors(super::profile_default_colors(app))
         .edited(edited)
         .shown(rows)
         .recent(&chips)
