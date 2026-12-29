@@ -3294,7 +3294,6 @@ fn capabilities(_: &mut Session, params: &Value) -> Result<Value> {
         return Err(bad(C, "expected no parameters"));
     }
     use vectorcraft_plugins::{ABI_VERSION, Event, host, permissions};
-    let kinds = [Kind::Filter, Kind::Effect, Kind::Exporter, Kind::Importer, Kind::Generator, Kind::Panel, Kind::Tool].map(Kind::name);
     let imports: Vec<_> = host::IMPORTS
         .iter()
         .map(|entry| json!({"name": entry.name, "signature": entry.signature, "permission": entry.permission.name(), "minApi": entry.api}))
@@ -3302,7 +3301,7 @@ fn capabilities(_: &mut Session, params: &Value) -> Result<Value> {
     Ok(json!({
         "apiLevels": {"min": 1, "max": permissions::API_LEVEL},
         "wasmAbiVersion": ABI_VERSION,
-        "kinds": kinds,
+        "kinds": Kind::ALL.map(Kind::name),
         "permissions": permissions::ALL.map(permissions::Permission::name),
         "events": {"minApi": vectorcraft_plugins::events::EVENTS_API, "names": Event::ALL.map(Event::name)},
         "wasmHostImports": {"minApi": permissions::PROGRESS_API, "module": host::MODULE, "functions": imports},

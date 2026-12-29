@@ -5,7 +5,7 @@ arbitrary machine code and cannot work in the browser build. Instead, plug-ins a
 sandbox. One `.wasm` file works on macOS, Windows, Linux and the web. The design follows PhotoCraft's plug-in API (same
 sandbox, same manifest and parameter schema), extended for vector documents.
 
-There are five kinds of plug-in:
+There are seven kinds of plug-in:
 
 - **Object filters** read the selected paths and compound paths (geometry, fills, strokes, gradients, opacity)
   and return the objects to keep, change or add. A run is one undo step, and a run that changes nothing records
@@ -21,6 +21,8 @@ There are five kinds of plug-in:
   paths and compound paths, and at API level 4 also of point type, embedded images, layers and artboards ([importer
   output kinds](#importer-output-kinds)). File › Open lists their files, File › Open With lists the importers by name,
   and the host hands them the file's bytes.
+- **Generators** draw art from their parameters alone, into a generated art object that keeps the parameters so the art
+  can be drawn again with changed ones ([generators](#generators)).
 - **Panels** have a panel of their own in Window › Plug-ins. They declare what it shows and answer its events (it
   opened, a button was clicked, a field was set) with what it shows now and the commands their manifest lists, run as
   one undo step ([panels](#panels)).
