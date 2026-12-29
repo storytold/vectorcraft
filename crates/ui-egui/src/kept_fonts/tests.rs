@@ -181,6 +181,31 @@ fn a_picked_font_is_kept_once_and_a_kept_one_loads_at_the_next_visit() {
     assert_eq!(shelf.names().len(), 2);
 }
 
+/// Two copies of one file are one record, so the status line counts one.
+#[test]
+fn a_file_picked_twice_at_once_is_written_and_counted_once() {
+    if !in_own_process("kept_fonts::tests::a_file_picked_twice_at_once_is_written_and_counted_once") {
+        return;
+    }
+    let shelf = Rc::new(Shelf::default());
+    let (mut app, ctx) = visit(&shelf);
+    let first = file("Kept Twice Sans");
+    let copy = (KeptFont { name: "copy.ttf".into(), ..first.0.clone() }, first.1.clone());
+    let files = [first, copy];
+    assert_eq!(pick(&mut app, &files), json!({"added": 1, "skipped": []}));
+    frames(&mut app, &ctx);
+    assert_eq!(shelf.writes.get(), 1);
+    assert_eq!(shelf.names(), ["Kept Twice Sans.ttf"]);
+    assert!(app.ui.status.contains("Font files kept in this browser: 1"), "{}", app.ui.status);
+
+    // A later pick asks the store again: another tab can have removed the file.
+    shelf.records.borrow_mut().clear();
+    pick(&mut app, &files);
+    frames(&mut app, &ctx);
+    assert_eq!(shelf.writes.get(), 2);
+    assert_eq!(shelf.names(), ["Kept Twice Sans.ttf"]);
+}
+
 /// Type that names no version takes the version registered first, so the order of the picks holds at
 /// the next visit, whatever the names of the files are.
 #[test]

@@ -128,7 +128,10 @@ removed font stays in use until the page reloads. If the browser refuses the
 storage (it is full or turned off, or an `<iframe>` on another site may not use
 it), the font works until the page reloads and the status line says that it was
 not kept. A browser can delete a site's storage when the disk is nearly full,
-and a private window deletes it when the window closes.
+and a private window deletes it when the window closes. At startup, the app
+skips a kept font that is larger than what is left of the 256 MiB session budget
+(see below). The font stays in the browser, and the status line says "Kept fonts
+not loaded" with the number of fonts and the name and reason of the first one.
 
 A script running in the app's page can also register bytes it already has. These
 fonts last until the page reloads and are not kept in the browser, so the page

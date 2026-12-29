@@ -10,7 +10,7 @@
 //! Fonts the page adds with `vectorcraft.addFont` are not kept ([`crate::session_fonts::add`]).
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
 use serde_json::{Value, json};
@@ -256,6 +256,7 @@ pub(crate) fn add_picked(app: &mut VectorcraftApp, files: Vec<(String, Vec<u8>)>
     app.kept_fonts.next_batch += 1;
     let (mut added, mut left) = (0, 0);
     let mut skipped = Vec::new();
+    let mut written = HashSet::new();
     for (name, bytes) in files {
         let font = KeptFont { digest: session_fonts::digest(&bytes), size: bytes.len(), name };
         // The catalog takes the bytes, and only a font it took is kept.
@@ -271,7 +272,10 @@ pub(crate) fn add_picked(app: &mut VectorcraftApp, files: Vec<(String, Vec<u8>)>
                 continue;
             }
         }
-        if let (Some(store), Some(bytes)) = (&store, copy) {
+        // The same file picked twice at once, under two names, is one record: written and counted once.
+        if let (Some(store), Some(bytes)) = (&store, copy)
+            && written.insert(font.digest.clone())
+        {
             left += 1;
             let name = font.name.clone();
             store.write(&font, &bytes, app.kept_fonts.answer(move |result| Event::Wrote(id, name, result)));
