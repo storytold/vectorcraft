@@ -1956,6 +1956,19 @@ fn the_graph_section_needs_one_graph_selected() {
     assert_eq!(graph::shown(&*panel.app()), None, "series of two graphs");
 }
 
+#[test]
+fn liquify_intensity_accepts_zero_in_properties() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("0");
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.0));
+}
+
 /// A canvas press sets the Tool Options value being typed, unless what the field edits has changed or its section is
 /// no longer drawn.
 #[test]

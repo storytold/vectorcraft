@@ -32557,7 +32557,8 @@ The ranges are VectorCraft's own:
 | `radii` | `rectangle`, `configure` | four numbers, each as `radius`: `[tl, tr, br, bl]` |
 | `radius1` | `star` | pt, 0 or more |
 | `radius2` | `star` | 0.01 to 1 times `radius1` (half of it) |
-| `sides`, `points` | `polygon`, `star`, `configure` (`sides`) | a whole number from 3 to 1000 (6 sides, 5 points) |
+| `sides`, `points` | `polygon`, `star` | a whole number from 3 to 1000 (6 sides, 5 points) |
+| `sides` | `configure` | a whole number from 3 to 1000, or 2 if every polygon or star receiving `sides` ends up a star after applying `isStar` and `spokeRatio`. Converting a two-point star to a polygon without giving `sides` gives it three sides. |
 | `rounded`, `randomized` | `polygon`, `star`, `configure` | −10 to 10 (0) |
 | `spokeRatio` | `configure` | 0.01 to 1 |
 | `turns` | `spiral`, `configure` | 0.01 to 1024 (3) |

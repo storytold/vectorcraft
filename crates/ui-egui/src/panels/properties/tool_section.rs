@@ -260,8 +260,7 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
     Field::new(tl!("Intensity")).show(ui, |ui, _| {
         let field = NumberField::new(tl!("Intensity"), Bind::given(intensity))
             .unit_kind(UnitKind::Percent)
-            // The dialog's range.
-            .range(1.0..=100.0)
+            .range(0.0..=100.0)
             .whole_steps()
             .commit_decimals(0)
             .enabled(!pressure)
@@ -397,6 +396,10 @@ fn take_number_draft(app: &mut VectorcraftApp, options: &serde_json::Value, targ
     app.ui.properties_panel.tool_draft.take().filter(|draft| draft.matches(target, options))
 }
 
+/// Keeps a typed number for a canvas press and clears the field's draft when the edit ends or is rejected.
+/// The painted text can be a known plain number or known nonliteral input, which withdraws the pending value.
+/// A focused field with unseen text can keep its draft while nothing edits the text. With no focused text,
+/// the tracker uses the widget's update, if there is one.
 pub(crate) fn track_number_draft(
     draft: &mut Option<ToolDraft>,
     edit_target: EditTarget,

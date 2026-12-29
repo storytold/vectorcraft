@@ -240,7 +240,7 @@ fn number_field(setting: &Setting, tool: &str, shown: Option<f64>, lengths: Leng
                 None => field,
             }
         }
-        Kind::Whole(range) => NumberField::new(caption, given).range(range.clone()).whole_steps().commit_decimals(0),
+        Kind::Whole(range) => NumberField::new(caption, given).range(range.clone()).whole_steps().whole_only(true),
         Kind::Fraction(range) => NumberField::new(caption, given).unit_kind(UnitKind::Percent).range(range.clone()).whole_steps().commit_decimals(0),
         Kind::Fidelity => freehand::fidelity_number(shown, tool),
         Kind::Switch | Kind::Choice(_) => return None,
@@ -353,6 +353,51 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_canvas_press_saves_gap_length_only_while_its_field_is_available() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers, pos2, vec2};
+
+        use crate::tests::panel_harness::Panel;
+
+        for (change, expected) in [
+            (None, 17.0),
+            (Some(("window.control.options", json!({"group": "toolOptions", "visible": false}))), 3.0),
+            (Some(("tool.setOption", json!({"key": "gapDetection", "value": false}))), 3.0),
+        ] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
+            app.run("tool.setOption", json!({"values": {"gapDetection": true, "gapLength": 3}})).unwrap();
+            app.ui.control_bar = true;
+            let mut panel = Panel::new(app, |app, ui| {
+                let canvas_press = ui.input(|input| input.pointer.primary_pressed() && input.pointer.interact_pos().is_some_and(|pos| pos.y > 150.0));
+                if canvas_press {
+                    // Run the canvas press handler before a bar pass can retire the field.
+                    crate::panels::properties::commit_tool_draft_on_press(app, ui);
+                } else {
+                    show(app, ui);
+                }
+            });
+            panel.room(vec2(2200.0, 300.0));
+            panel.click_role("Gap Length", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("17 pt");
+            {
+                let mut app = panel.app();
+                if let Some((command, params)) = &change {
+                    app.run(command, params.clone()).unwrap();
+                }
+                assert_eq!(app.session.tool_options()["gapLength"].as_f64(), Some(3.0));
+                let draft = app.ui.properties_panel.bar_tool_draft.as_ref().unwrap();
+                assert_eq!((draft.key, draft.value), ("gapLength", Some(17.0)));
+            }
+            panel.press_at_next_frame(pos2(80.0, 200.0));
+            assert_eq!(panel.app().session.tool_options()["gapLength"].as_f64(), Some(expected), "{change:?}");
+            panel.release();
+        }
+    }
 
     /// Every setting is one its tool keeps, so a field cannot show a blank for a misspelled key.
     #[test]

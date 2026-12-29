@@ -9,7 +9,7 @@ use vectorcraft_engine_base::params::{bad, number_or, str_param};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 /// The sides of a polygon and the points of a star: whole numbers in this range.
-const COUNTS: RangeInclusive<f64> = 3.0..=1000.0;
+const COUNTS: RangeInclusive<u32> = 3..=1000;
 /// `rounded` and `randomized` of a polygon or star.
 pub const ROUNDING: RangeInclusive<f64> = -10.0..=10.0;
 /// A star's inner radius as a fraction of its outer radius.
@@ -37,9 +37,13 @@ pub fn ranged(p: &Value, key: &str, default: f64, range: &RangeInclusive<f64>, c
 /// The number of sides or points `p` gives for `key`, or `default` when `p` leaves it out.
 /// A fraction or a number outside [`COUNTS`] is an error.
 pub fn count(p: &Value, key: &str, default: u32, cmd: &str) -> Result<u32> {
+    count_from(p, key, default, *COUNTS.start(), cmd)
+}
+
+fn count_from(p: &Value, key: &str, default: u32, min: u32, cmd: &str) -> Result<u32> {
     let x = number_or(p, key, f64::from(default), cmd)?;
-    if x.fract() != 0.0 || !COUNTS.contains(&x) {
-        let (min, max) = (COUNTS.start(), COUNTS.end());
+    let max = *COUNTS.end();
+    if x.fract() != 0.0 || !(f64::from(min)..=f64::from(max)).contains(&x) {
         return Err(bad(cmd, format!("`{key}` must be a whole number between {min} and {max} (got {x})")));
     }
     Ok(x as u32)
@@ -101,7 +105,7 @@ pub fn arc_mode(p: &Value, cmd: &str) -> Result<Option<shapes::EllipseMode>> {
     }
 }
 
-/// Error unless every bounded value `p` gives is in its range, before any shape changes.
+/// Checks the ranges of the given values. The command checks whether each shape can take two sides.
 pub fn check_configure(p: &Value, c: &str) -> Result<()> {
     size_or(p, "radius", 0.0, c)?;
     let radii = radii_param(p, c)?;
@@ -110,7 +114,7 @@ pub fn check_configure(p: &Value, c: &str) -> Result<()> {
     }
     arc_mode(p, c)?;
     check_cut_whole(p, c)?;
-    count(p, "sides", 6, c)?;
+    count_from(p, "sides", 6, 2, c)?;
     ranged(p, "spokeRatio", 0.5, &SPOKE_RATIO, c)?;
     ranged(p, "rounded", 0.0, &ROUNDING, c)?;
     ranged(p, "randomized", 0.0, &ROUNDING, c)?;
@@ -205,6 +209,9 @@ fn apply_poly_params(
             *spoke_ratio = Some(spoke_ratio.or(kept).unwrap_or(0.5));
         } else if let Some(sr) = spoke_ratio.take() {
             *star_ratio = Some(sr);
+            if p.get("spokeRatio").is_none() {
+                *sides = (*sides).max(*COUNTS.start());
+            }
         }
         changed = true;
     }

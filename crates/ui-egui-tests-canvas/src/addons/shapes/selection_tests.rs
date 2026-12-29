@@ -90,12 +90,12 @@ fn selected_stars_show_and_take_their_own_values() {
     assert_eq!(number(&panel, "Points"), None, "the stars differ in their points");
     assert_eq!(number(&panel, "Ratio"), Some(0.5), "the stars share their ratio");
     let before = steps(&panel);
-    enter(&mut panel, "Points", "9");
-    assert_eq!([sides(&panel, five), sides(&panel, seven)], [9, 9]);
+    enter(&mut panel, "Points", "2");
+    assert_eq!([sides(&panel, five), sides(&panel, seven)], [2, 2]);
     assert_eq!(steps(&panel), before + 1, "one undo step for both stars");
-    assert_eq!(number(&panel, "Points"), Some(9.0));
+    assert_eq!(number(&panel, "Points"), Some(2.0));
     assert_eq!(panel.app().session.tool_options_of("star"), tool, "the Star tool keeps its options");
-    enter(&mut panel, "Points", "9");
+    enter(&mut panel, "Points", "2");
     assert_eq!(steps(&panel), before + 1, "the same value again records no step");
 }
 
@@ -190,6 +190,25 @@ fn whole_shapes_with_mixed_end_angles_cut_independently() {
     assert_eq!(arc(&panel, a), ((0.0, 90.0), EllipseMode::Whole));
     assert_eq!(arc(&panel, b), ((90.0, 180.0), EllipseMode::Slice));
     assert_eq!(steps(&panel), before + 1);
+}
+
+#[test]
+fn a_mode_change_keeps_the_slices_angles_and_undoes_both_shapes() {
+    let whole = ("addon.shapes.ellipse", json!({"x": 20, "y": 20, "width": 100, "height": 60}));
+    let slice = ("addon.shapes.ellipse", json!({"x": 200, "y": 20, "width": 100, "height": 60, "startAngle": 40, "endAngle": 120, "arcMode": "pie"}));
+    let (app, ids @ [a, b]) = drawn([whole, slice]);
+    let mut panel = bar(app);
+    select(&mut panel, &ids);
+    let before = steps(&panel);
+    let opening = [arc(&panel, a), arc(&panel, b)];
+    panel.click_role("Closed", Role::RADIO_BUTTON);
+    panel.frame();
+    assert_eq!(arc(&panel, a), ((0.0, 270.0), EllipseMode::Chord));
+    assert_eq!(arc(&panel, b), (opening[1].0, EllipseMode::Chord));
+    assert_eq!(steps(&panel), before + 1);
+
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!([arc(&panel, a), arc(&panel, b)], opening);
 }
 
 #[test]
@@ -307,6 +326,61 @@ fn an_unfinished_value_does_not_move_to_the_next_shape() {
         panel.frame();
         assert_eq!([sides(&panel, a), sides(&panel, b)], [5, 7], "{tool}: the star takes 7, not 3+7");
     }
+}
+
+#[test]
+fn changing_the_selected_shape_kind_drops_its_unfinished_count() {
+    let polygon = ("addon.shapes.polygon", json!({"cx": 100, "cy": 100, "radius": 50, "sides": 5}));
+    let (app, [id]) = drawn([polygon]);
+    let mut panel = bar(app);
+    select(&mut panel, &[id]);
+    assert_eq!(number(&panel, "Sides"), Some(5.0));
+    panel.click_role("Sides", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("3+");
+    panel.app().run("addon.shapes.configure", json!({"ids": [id], "isStar": true})).unwrap();
+    panel.frame();
+    assert_eq!(text(&panel, "Points").as_deref(), Some("5"));
+    panel.type_text("7");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(sides(&panel, id), 7);
+}
+
+#[test]
+fn changing_the_box_tools_shape_kind_drops_its_unfinished_count() {
+    let (mut app, _) = drawn([]);
+    app.run("tool.select", json!({"tool": "box3d"})).unwrap();
+    app.run("tool.setOption", json!({"values": {"shape": "polygon", "sides": 5, "points": 5}})).unwrap();
+    let mut panel = bar(app);
+    assert_eq!(number(&panel, "Sides"), Some(5.0));
+    panel.click_role("Sides", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("3+");
+    panel.app().run("tool.setOption", json!({"key": "shape", "value": "star"})).unwrap();
+    panel.frame();
+    assert_eq!(text(&panel, "Points").as_deref(), Some("5"));
+    panel.type_text("7");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options()["points"].as_u64(), Some(7));
+}
+
+#[test]
+fn a_clamped_shape_number_reports_its_range() {
+    use craft::ui::runtime::env::Env;
+    use craft::ui::text::TextWords;
+
+    let (app, [id]) = drawn([star(100.0, 5)]);
+    let mut panel = bar(app);
+    select(&mut panel, &[id]);
+    enter(&mut panel, "Ratio", "2");
+    let CustomShape::Polygon { spoke_ratio, .. } = shape(&panel, id) else { panic!("expected a star") };
+    assert_eq!(spoke_ratio, Some(1.0));
+    let env = Env::of_root(panel.ctx());
+    let words = env.words::<TextWords>();
+    let units = env.units();
+    let end = |n| units.number(n, 0..=2);
+    let expected = words.range_number.fill(&[("low", &end(0.01)), ("high", &end(1.0))]);
+    assert_eq!(panel.app().ui.status, expected);
 }
 
 /// The whole Control bar with a star or rectangle selected, in a window `width` points wide.

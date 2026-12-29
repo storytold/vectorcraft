@@ -170,6 +170,25 @@ fn settings_kept_outside_the_tool_are_set_where_their_dialogs_read_them() {
     assert_eq!(saved, vectorcraft_doc::BlendSpacing::Steps(9));
 }
 
+#[test]
+fn fractional_blend_steps_report_the_whole_number_range() {
+    use craft::ui::runtime::env::Env;
+    use craft::ui::text::TextWords;
+    use vectorcraft_doc::BlendSpacing;
+
+    let mut panel = bar_with("blend");
+    panel.app().run("object.blend.options", json!({"steps": 9, "defaults": true})).unwrap();
+    panel.frame();
+    enter(&mut panel, "Steps", &crate::tests::regional_text("3.6"));
+    assert_eq!(panel.app().session.prefs.blend_options.unwrap_or_default().spacing, BlendSpacing::Steps(4));
+    let env = Env::of_root(panel.ctx());
+    let words = env.words::<TextWords>();
+    let units = env.units();
+    let end = |n| units.number(n, 0..=0);
+    let expected = words.range_integer.fill(&[("low", &end(1.0)), ("high", &end(1000.0))]);
+    assert_eq!(panel.app().ui.status, expected);
+}
+
 /// The bar edits Blend defaults and leaves the settings button available while a blend is selected.
 #[test]
 fn blend_spacing_edits_defaults_across_selection_changes() {

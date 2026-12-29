@@ -418,15 +418,17 @@ impl CustomShape {
 
     /// Whether this shape uses extended add-on parameters beyond what `LiveShape` stores on its own.
     pub fn needs_extra_storage(&self) -> bool {
-        // A whole shape's `LiveShape` keeps no angles, so angles set for a later arc mode are
-        // stored with it.
-        let angles = match self {
-            CustomShape::Rectangle { pie, .. } | CustomShape::Ellipse { pie, .. } | CustomShape::Polygon { pie, .. } => *pie != (0.0, 360.0),
+        // Keep the mode of a cut shape even at the default angles. A whole shape keeps angles
+        // set for a later cut only when they differ from the defaults.
+        let arc = match self {
+            CustomShape::Rectangle { pie, arc_mode, .. }
+            | CustomShape::Ellipse { pie, arc_mode, .. }
+            | CustomShape::Polygon { pie, arc_mode, .. } => *arc_mode != EllipseMode::Whole || *pie != (0.0, 360.0),
             _ => false,
         };
         // A polygon's `LiveShape` keeps no star ratio either.
         let star_ratio = matches!(self, CustomShape::Polygon { star_ratio: Some(_), .. });
-        self.to_live_shape().is_none() || angles || star_ratio
+        self.to_live_shape().is_none() || arc || star_ratio
     }
 
     /// Write this shape's regenerated path, `LiveShape` (if standard) and `vc-shape-tools` attribute

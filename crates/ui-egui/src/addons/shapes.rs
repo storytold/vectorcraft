@@ -30,6 +30,7 @@ use crate::chrome::rank;
 use crate::edits::{self, EditPath};
 use crate::icons::ToolIcons;
 use crate::menus::cp;
+use crate::panels::properties::range_message;
 use crate::panels::transform::{set_pref, shape_edit_target};
 use crate::panels::{Live, live_run};
 
@@ -45,7 +46,7 @@ struct ShapeFields {
     values: Value,
     /// An edit also sets the active shape tool's options. With the Selection tool it only edits the selected shapes.
     sets_tool: bool,
-    /// What an unfinished value was typed for: a field drops it when the selection, the document or the tool changes.
+    /// The field drops an unfinished value when the selection, document, tool, or shape kind changes.
     target: IdSalt,
     /// When a narrow bar leaves the fields out.
     rank: u8,
@@ -90,12 +91,9 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let selected_custom: Option<CustomShape> = app.session.active().and_then(|st| {
         st.selection.objects.iter().find_map(|&id| st.doc.node(id).and_then(|n| CustomShape::read_for_update(n, active_shape == "spiral")))
     });
-    let fields = ShapeFields {
-        values: tool_values(&active_shape, &opts, selected_custom.as_ref()),
-        sets_tool: true,
-        target: IdSalt::new((shape_edit_target(app), tool.as_str())),
-        rank: rank::GROUP,
-    };
+    let values = tool_values(&active_shape, &opts, selected_custom.as_ref());
+    let target = IdSalt::new((shape_edit_target(app), tool.as_str(), active_shape.as_str(), values["polyIsStar"].as_bool()));
+    let fields = ShapeFields { values, sets_tool: true, target, rank: rank::GROUP };
 
     divider(ui, rank::GROUP);
     if tool == "box3d" {
@@ -134,7 +132,7 @@ pub(crate) fn selection_control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let fields = ShapeFields {
         values: Value::Object(values),
         sets_tool: false,
-        target: IdSalt::new((shape_edit_target(app), "selection")),
+        target: IdSalt::new((shape_edit_target(app), "selection", selected.kind)),
         rank: rank::SHAPE,
     };
     divider(ui, rank::SHAPE);
@@ -257,10 +255,18 @@ fn number(
     mut apply: impl FnMut(&mut VectorcraftApp, f64, Live, Option<&ShapeNumberGesture>),
 ) {
     member(ui, fields.rank, |ui| {
+        let mut range_status = None;
         let mut response: Option<EditResponse<Option<f64>>> = None;
         Field::new(caption_of(caption)).id_salt(("cb-shape", key)).side(SideLabel::new().scrub(true)).show(ui, |ui, _| {
-            response = Some(field(ui).edit_target(fields.target).scrub_by_label().show(ui).edit);
+            let out = field(ui).edit_target(fields.target).scrub_by_label().show(ui);
+            if let Some(alert) = out.out_of_range.as_ref().or(out.live_out_of_range.as_ref()) {
+                range_status = Some(range_message(alert, &Env::of(ui)));
+            }
+            response = Some(out.edit);
         });
+        if let Some(message) = range_status {
+            app.status(message);
+        }
         if let Some(response) = response {
             shape_number_edits(app, ui.ctx(), fields, key, &response, |app, value, phase, gesture| {
                 if let Some(value) = *value {
@@ -559,9 +565,10 @@ fn draw_polygon_controls(app: &mut VectorcraftApp, ui: &mut Ui, fields: &ShapeFi
         None => {}
     }
     let (corners, count) = if is_star { ("Points:", fields.number("points")) } else { ("Sides:", fields.number("sides")) };
-    let field = |ui: &Ui| plain(corners, count, None, 0, Some(3.0..=1000.0), ui);
+    let min = if is_star && !fields.sets_tool { 2 } else { 3 };
+    let field = |ui: &Ui| plain(corners, count, None, 0, Some(f64::from(min)..=1000.0), ui);
     number(app, ui, fields, "poly-corners", corners, field, |app, v, phase, _| {
-        let c = (v.round() as i64).clamp(3, 1000) as u32;
+        let c = (v.round() as i32).clamp(min, 1000) as u32;
         fields.edit(app, &[("sides", json!(c)), ("points", json!(c))], json!({ "sides": c }), phase);
     });
     if is_star {
