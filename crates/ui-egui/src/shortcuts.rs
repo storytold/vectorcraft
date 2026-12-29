@@ -144,14 +144,13 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
     // commands did. A window stopped after an error draws no canvas to end the gesture on: its commands save and close.
     // Behind an error in place of the canvas no Escape reaches the gesture, which a client started: the key ends it.
-    let waits = |app: &VectorcraftApp| {
-        fired.source == FireSource::Key
-            && fired.phase != FirePhase::Release
-            && !app.window_stopped()
-            && (crate::canvas::busy_tool(app) || crate::panels::retype::scan::dragging(app))
-            && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
-    };
-    if waits(app) && crate::doc_windows::current_stopped(app) {
+    // Text that a client loaded there from a port holds up no key, and the key drops it.
+    let may_wait = fired.source == FireSource::Key
+        && fired.phase != FirePhase::Release
+        && !app.window_stopped()
+        && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut");
+    let waits = |app: &VectorcraftApp| may_wait && (crate::canvas::busy_tool(app) || crate::panels::retype::scan::dragging(app));
+    if may_wait && (waits(app) || app.session.tool_holds_loaded_text()) && crate::doc_windows::current_stopped(app) {
         app.end_canvas_work();
         if crate::panels::retype::scan::dragging(app) {
             crate::panels::retype::scan::escape(app);
