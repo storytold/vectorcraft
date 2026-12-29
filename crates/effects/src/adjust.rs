@@ -625,9 +625,9 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
     let mut hook = |key: &str, map: &ColorMap, embedded: bool| -> Option<String> {
         let source = d.images.get(key)?;
         let from = source.bytes.clone();
-        // Shared copies are those made through the working profile.
+        // CMYK images use the embedded profile when requested in a non-CMYK document.
         let own_profile = embedded && color_mode != ColorMode::Cmyk && source.is_cmyk();
-        if !own_profile && let Some((_, copy)) = shared_copy(&from, map).filter(|(_, k)| k.as_ref().is_none_or(|k| d.images.contains_key(k))) {
+        if let Some((_, _, copy)) = shared_copy(&from, map, own_profile).filter(|(_, _, k)| k.as_ref().is_none_or(|k| d.images.contains_key(k))) {
             return copy;
         }
         // Only an image that is made takes from the allowance.
@@ -639,9 +639,7 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
         }
         let blob = recolored_blob(source, map, own_profile);
         let k = blob.as_ref().map(|b| b.content_key());
-        if !own_profile {
-            share_copy(&from, map, k.as_ref());
-        }
+        share_copy(&from, map, own_profile, k.as_ref());
         let (blob, k) = blob.zip(k)?;
         let to = &d
             .images
@@ -656,16 +654,18 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
         }
         Some(k)
     };
-    // Placements that use the working profile can share a recolored copy.
+    // Placements with the same adjustments and profile choice can share a recolored copy.
     sharing_recolored_images(|| adjust(src, None, &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key)))
 }
 
 /// Maximum number of recent copies cached per embedded image.
 const MAX_SHARED_COPIES_PER_IMAGE: usize = 64;
 
-/// The encoded bytes of an embedded image and its recent copies in insertion order. Each entry
-/// stores the adjustments and the copy's name, or `None` for the name if the image is unchanged.
-type SharedCopies = (Arc<Vec<u8>>, VecDeque<(ColorMap, Option<String>)>);
+/// The adjustments, whether the embedded profile is used, and the copy's name if one was made.
+type SharedCopy = (ColorMap, bool, Option<String>);
+
+/// The encoded bytes of an embedded image and its recent copies in insertion order.
+type SharedCopies = (Arc<Vec<u8>>, VecDeque<SharedCopy>);
 
 thread_local! {
     /// The cache for the outermost [`sharing_recolored_images`] call, keyed by the address of each
@@ -674,7 +674,8 @@ thread_local! {
 }
 
 /// Runs `f` with a cache of recent recolorings from [`adjust_in_document`]. Nearby steps of a blend
-/// can reuse copies with the same adjustments. An evicted copy can be recolored again.
+/// can reuse copies with the same adjustments and profile choice. Evicted copies can be recolored
+/// again.
 pub(crate) fn sharing_recolored_images<R>(f: impl FnOnce() -> R) -> R {
     struct End(bool);
     impl Drop for End {
@@ -688,9 +689,11 @@ pub(crate) fn sharing_recolored_images<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Finds the newest cached copy of `bytes` with matching adjustments and returns its entry.
-fn shared_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap) -> Option<(ColorMap, Option<String>)> {
-    SHARED.with_borrow(|shared| shared.as_ref()?.get(&Arc::as_ptr(bytes))?.1.iter().rev().find(|(with, _)| with == map).cloned())
+/// Finds the newest cached entry for `bytes` with matching adjustments and profile choice.
+fn shared_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap, own_profile: bool) -> Option<SharedCopy> {
+    SHARED.with_borrow(|shared| {
+        shared.as_ref()?.get(&Arc::as_ptr(bytes))?.1.iter().rev().find(|(with, profile, _)| with == map && *profile == own_profile).cloned()
+    })
 }
 
 /// Drops the cached copies of the image in `bytes`, which releases its bytes.
@@ -702,15 +705,16 @@ pub(crate) fn forget_shared_copies(bytes: &Arc<Vec<u8>>) {
     });
 }
 
-/// Caches the copy of `bytes` made with `map`, evicting the oldest entry when the cache is full for this image.
-fn share_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap, copy: Option<&String>) {
+/// Caches the copy of `bytes` made with `map` and the chosen profile, evicting the oldest entry
+/// when the cache is full for this image.
+fn share_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap, own_profile: bool, copy: Option<&String>) {
     SHARED.with_borrow_mut(|shared| {
         if let Some(shared) = shared {
             let (_, copies) = shared.entry(Arc::as_ptr(bytes)).or_insert_with(|| (bytes.clone(), VecDeque::new()));
             if copies.len() == MAX_SHARED_COPIES_PER_IMAGE {
                 copies.pop_front();
             }
-            copies.push_back((map.clone(), copy.cloned()));
+            copies.push_back((map.clone(), own_profile, copy.cloned()));
         }
     });
 }
@@ -725,7 +729,7 @@ thread_local! {
 
 /// Runs `f` while [`adjust_in_document`] calls `each` on this thread with the encoded bytes of
 /// every embedded image it recolors and those of the recolored copy it puts in the document, once in each
-/// call for an image and an adjustment.
+/// call for an image, adjustment, and profile choice.
 pub fn with_recolored_images<R>(each: RecoloredImage, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<RecoloredImage>);
     impl Drop for Restore {
@@ -758,11 +762,13 @@ mod tests {
         let adjustment = |brightness| map("adjust.brightnessContrast", json!({"brightness": brightness}));
         sharing_recolored_images(|| {
             for brightness in 0..=MAX_SHARED_COPIES_PER_IMAGE {
-                share_copy(&bytes, &adjustment(brightness), None);
+                share_copy(&bytes, &adjustment(brightness), false, None);
             }
-            assert!(shared_copy(&bytes, &adjustment(0)).is_none());
+            assert!(shared_copy(&bytes, &adjustment(0), false).is_none());
             for brightness in 1..=MAX_SHARED_COPIES_PER_IMAGE {
-                assert!(shared_copy(&bytes, &adjustment(brightness)).is_some());
+                let map = adjustment(brightness);
+                assert!(shared_copy(&bytes, &map, false).is_some());
+                assert!(shared_copy(&bytes, &map, true).is_none());
             }
         });
     }

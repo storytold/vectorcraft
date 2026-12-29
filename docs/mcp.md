@@ -22055,7 +22055,7 @@ whose instances it holds included, and not of placed images. Crop Marks on an ob
 where the canvas draws them. When a group in the art of a symbol has placed images and crop marks, a 3D effect, Vector
 Bevel or Vector Halftone, or other effects, fills or strokes of its own that do more than move them, PDF and SVG export write each instance of the symbol as a group in
 which those effects reshape the art before the images are made. Type in that group is written as outlines. An instance past the limits
-shows the images made for the art of the symbol. A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine group recolors the art before these
+and an inline graphic show the images made for the art of the symbol. A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine group recolors the art before these
 images are made, so the white background of Rasterize stays white. The images in a symbol instance past the limits of
 images, places and pixels are made of its moved and recolored art. When the art of the instance exceeds the object
 limit, the images are made of the art of the symbol before it is recolored. An instance of a symbol whose instances
