@@ -1122,6 +1122,14 @@ fn live_objects_leave_room_for_the_wider_character_strokes_of_unevenly_scaled_ty
     let (still, turned) = (crate::live::max_outset(&slanted, None), crate::live::max_outset_turned(&slanted, None, true));
     assert!((still - along).abs() < 1e-9, "copies that lie as their source: {still}, not {along}");
     assert!(along < 5.0 && (turned - 6.0).abs() < 1e-9, "copies that turn: {turned}, past {along}");
+    // Align to Path turns the steps of a blend, also along the lines between its keys.
+    let blend = |orientation| {
+        let spec = crate::BlendSpec { orientation, ..Default::default() };
+        let children = vec![slanted[0].clone(), slanted[0].clone()];
+        crate::live::max_outset(&[Arc::new(Node::new(NodeId(2), NodeKind::Blend { children, spec: Box::new(spec) }))], None)
+    };
+    let (still, turned) = (blend(crate::BlendOrientation::default()), blend(crate::BlendOrientation::AlignToPath));
+    assert!((still - along).abs() < 1e-9 && (turned - 6.0).abs() < 1e-9, "steps on the page: {still}, on the path: {turned}");
 }
 
 /// A live object leaves room for the strokes that a clip group in it draws: those of its clipping path,
