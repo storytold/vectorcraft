@@ -1643,8 +1643,9 @@ fn isolation_mode_dims_the_elements_of_a_knockout_group_around_the_isolated_obje
     let isolated: [(&str, Make); 4] = [
         ("a path", |_, n| n),
         ("a neutral group", |d, n| group(d, vec![n], 1.0, Blend::Normal, false)),
-        ("a neutral group of a group", |d, n| {
-            let inner = group(d, vec![n], 1.0, Blend::Normal, false);
+        ("a neutral group of one element", |d, n| {
+            let mut inner = group(d, vec![n], 1.0, Blend::Normal, false);
+            inner.knockout = Knockout::Off;
             group(d, vec![inner], 1.0, Blend::Normal, false)
         }),
         ("one element", |d, n| {
