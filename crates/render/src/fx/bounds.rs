@@ -1433,7 +1433,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
 }
 
 /// [`drawn_bounds`] of `n` grown by how far its own raster effects, and the dots of its Vector
-/// Halftone ([`effects::addons::halftone::with_dot_reach`]), paint past them. With Crop Marks, the
+/// Halftone ([`with_halftone_dots`]), paint past them. With Crop Marks, the
 /// bounds of its art: the marks, around the whole object or each copy, and the object, which paints its
 /// own raster effects inside the art.
 pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
@@ -1487,18 +1487,17 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
 }
 
 /// `b`, the box of what `n` paints, with the room of the dots of its Vector Halftone
-/// ([`effects::addons::halftone::with_dot_reach`]). `b` as it is in outline, and when the area the dots
-/// are laid out over ([`crate::addons::halftone::source_bounds`]), which counts the guides and template
-/// layers that the view leaves out, takes too many cells for dots.
+/// that nothing clips ([`crate::addons::halftone::leaves_dots_free`]). `b` as it is in outline, and when
+/// the area the dots are laid out over ([`crate::addons::halftone::source_bounds`]), which counts the
+/// guides and template layers that the view leaves out, takes too many cells for dots.
 fn with_halftone_dots(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
-    if draws_in_outline() {
+    let halftone = effects::addons::halftone::Halftone::of(n).filter(|h| !draws_in_outline() && h.plan(b).is_some());
+    let Some(h) = halftone.filter(|h| crate::addons::halftone::leaves_dots_free(symbols.document(), n, h)) else { return b };
+    if holds_view_items(symbols, n, ViewItems::EXPORT) && !makes_dots(symbols, n) {
         return b;
     }
-    let grown = effects::addons::halftone::with_dot_reach(symbols.document(), n, b);
-    if grown == b {
-        return b;
-    }
-    if !holds_view_items(symbols, n, ViewItems::EXPORT) || makes_dots(symbols, n) { grown } else { b }
+    let reach = h.unclipped_dot_reach();
+    b.inflate(reach, reach)
 }
 
 /// Does the Vector Halftone of `n` make dots over the area they are laid out over
@@ -1509,11 +1508,15 @@ fn makes_dots(symbols: &SymbolBoxes, n: &Node) -> bool {
     Halftone::of(n).is_some_and(|h| source().is_some_and(|area| h.plan(area).is_some()))
 }
 
-/// How far the dots that the Vector Halftone of `n` makes reach past the art
-/// ([`effects::addons::halftone::drawn_reach`]): 0 when it makes none.
+/// How far the dots that the Vector Halftone of `n` makes can reach past the art: 0 when it makes none or
+/// Clip to Art clips them ([`crate::addons::halftone::leaves_dots_free`]).
 pub(super) fn dots_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    let reach = effects::addons::halftone::drawn_reach(symbols.document(), n);
-    if reach > 0.0 && makes_dots(symbols, n) { reach } else { 0.0 }
+    use effects::addons::halftone::{Halftone, most_reach};
+    if most_reach(n) <= 0.0 || !makes_dots(symbols, n) {
+        return 0.0;
+    }
+    let free = Halftone::of(n).filter(|h| crate::addons::halftone::leaves_dots_free(symbols.document(), n, h));
+    free.map_or(0.0, |h| h.unclipped_dot_reach())
 }
 
 /// The outline the renderer clips `n`'s Feather, Inner Glow and Rasterize with Create Clipping

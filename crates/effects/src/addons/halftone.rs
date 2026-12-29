@@ -34,7 +34,7 @@ mod seams;
 mod strokes;
 
 use outline::Boundary;
-pub use outline::{BrushPieces, art_outline, inline_outward_contour};
+pub use outline::{BrushPieces, art_outline, holds_area, inline_outward_contour};
 pub use strokes::{Rules, Unstroked, paint_bounds, without_white_strokes};
 
 /// Vector Halftone, the live effect.
@@ -1839,31 +1839,33 @@ pub fn reach(n: &Node) -> f64 {
     Halftone::of(n).map_or(0.0, |h| h.dot_reach())
 }
 
-/// How far the dots of `n`'s halftone, drawn in `doc`, can reach past the art: 0 only when Clip to Art
-/// has an outline to clip them to ([`art_outline`]).
+/// How far the dots of `n`'s halftone, drawn in `doc`, can reach past the art: 0 when Clip to Art has an
+/// outline to clip them to ([`art_outline`]) and when the art is nothing but white strokes, which make
+/// no dots. Brushed strokes count as plain ones.
 pub fn drawn_reach(doc: &Document, n: &Node) -> f64 {
-    Halftone::of(n).filter(|h| !h.clip || lacks_outline(doc, n, h)).map_or(0.0, |h| h.unclipped_dot_reach())
+    Halftone::of(n).filter(|h| leaves_dots_free(doc, n, h)).map_or(0.0, |h| h.unclipped_dot_reach())
 }
 
-/// At least [`drawn_reach`], without working out the outline of the art.
+/// The farthest that the dots of `n`'s halftone can reach past the art, without working out the outline
+/// of the art.
 pub fn most_reach(n: &Node) -> f64 {
-    Halftone::of(n).filter(|h| !h.clip || !outline::holds_area(n)).map_or(0.0, |h| h.unclipped_dot_reach())
+    Halftone::of(n).filter(|h| !h.clip || !holds_area(n)).map_or(0.0, |h| h.unclipped_dot_reach())
 }
 
-/// Does the art that `h`, the halftone of `n`, samples have no outline to clip dots to, as a symbol
-/// instance has none? The white strokes, which are drawn beside the dots, do not count, except brushed
-/// ones. False when the art is nothing but white strokes, which make no dots.
-fn lacks_outline(doc: &Document, n: &Node, h: &Halftone) -> bool {
+/// Does `h`, the halftone of `n`, make dots that nothing clips: those without Clip to Art, and those of
+/// art that has no outline, such as a symbol instance? The white strokes, which are drawn beside the dots,
+/// do not count, except brushed ones.
+fn leaves_dots_free(doc: &Document, n: &Node, h: &Halftone) -> bool {
     use vectorcraft_doc::{AppearanceItem, StrokeLayer};
 
-    if outline::holds_area(n) {
-        return false;
+    if holds_area(n) {
+        return !h.clip;
     }
     let rules = Rules {
-        below: true,
+        below: h.clip || !h.invert,
         fills_clips: h.invert,
-        dot_reach: 0.0,
-        shadows: false,
+        dot_reach: h.dot_reach(),
+        shadows: !h.clip,
         whole: &|s| s.brush.is_none(),
         brush_reach: &|_, _| 0.0,
         symbol_brush_reach: |_, _, _, _, _| 0.0,
@@ -1877,7 +1879,7 @@ fn lacks_outline(doc: &Document, n: &Node, h: &Halftone) -> bool {
     };
     let measure = || {
         let Unstroked { art, shape, .. } = without_white_strokes(doc, vec![split(n).0], &rules);
-        !art.is_empty() && art_outline(doc, shape.as_ref().unwrap_or(&art), &solid_brush).is_none()
+        !art.is_empty() && (!h.clip || art_outline(doc, shape.as_ref().unwrap_or(&art), &solid_brush).is_none())
     };
     crate::measuring_effects(|| crate::stroke::without_lobe_fallback(measure))
 }
@@ -1971,6 +1973,19 @@ mod tests {
         let mut group = Node::group(NodeId(3), vec![Arc::new(instance), Arc::new(line)]);
         group.appearance.effects.push(halftone);
         assert_eq!(drawn_reach(&doc, &group), 0.0);
+    }
+
+    /// An opaque white stroke is drawn beside the dots, so a path with nothing else has no dots that could
+    /// reach past it. A black stroke makes dots.
+    #[test]
+    fn a_lone_white_stroke_has_no_dots_to_leave_room_for() {
+        let doc = Document::new(100.0, 100.0);
+        for (color, reach) in [(Color::WHITE, 0.0), (Color::BLACK, 7.2)] {
+            let look = Appearance::basic(Paint::None, Paint::solid(color), 2.0);
+            let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+            n.appearance.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 20, "clip": false}), visible: true });
+            assert!((drawn_reach(&doc, &n) - reach).abs() < 1e-9, "{color:?}");
+        }
     }
 
     #[test]
