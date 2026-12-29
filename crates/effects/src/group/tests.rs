@@ -10991,6 +10991,69 @@ fn a_compound_shape_of_members_too_complex_to_combine_draws_them() {
     }
 }
 
+/// A black path of 1,100 bars across, or down, the 550 pt square from the origin. The edges of the two
+/// cross 4,840,000 times, more than the path operations take.
+fn dense_bars(id: u64, across: bool) -> Arc<Node> {
+    let bar = |i: u32| {
+        let at = f64::from(i) * 0.5;
+        shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+    };
+    Arc::new(Node::path(NodeId(id), PathData::new((0..1100).flat_map(bar).collect()), black()))
+}
+
+/// Add on members that cross too often to combine leaves them as they are, and says so to an edit that
+/// requires whole effects. Around it, an operation takes the members with their own shapes.
+#[test]
+fn add_on_members_too_complex_to_combine_draws_them() {
+    let group =
+        with_effect(Node::group(NodeId(10), vec![dense_bars(1, true), dense_bars(2, false)]), effect("pathfinder.add", serde_json::json!({})));
+    let members = group.children().unwrap();
+    assert!(within_budget(members.iter().map(|c| &**c)), "the budget of the operation takes them");
+    assert_eq!(pathfinder_children(None, &group, None).as_ref(), Some(members));
+    assert!(leaves_members_apart(None, &group, None));
+    assert_eq!(crate::try_whole_effects(|| pathfinder_children(None, &group, None)), Err(crate::IncompleteEffect));
+    let drawn = evaluate_container(None, &group).unwrap().geometric_bounds();
+    assert_eq!(drawn, Some(Rect::new(0.0, 0.0, 550.0, 550.0)));
+    let taken: Vec<u64> = operands(&group, None).iter().map(|l| l.id.0).collect();
+    assert_eq!(taken, [1, 2], "the shapes that take part in an operation around it");
+}
+
+/// An operation leaves the members as they are when the shapes of one member that takes part as one
+/// shape, or of the object that Crop crops to, cannot be united.
+#[test]
+fn a_member_too_complex_to_unite_leaves_the_members_apart() {
+    let dense = |id: u64| Arc::new(Node::group(NodeId(id), vec![dense_bars(3, true), dense_bars(4, false)]));
+    let square = || sq(1, 0.0, Color::BLACK);
+    for id in ["pathfinder.subtract", "pathfinder.intersect", "pathfinder.exclude", "pathfinder.minusBack"] {
+        let group = with_effect(Node::group(NodeId(10), vec![square(), dense(2)]), effect(id, serde_json::json!({})));
+        assert_eq!(pathfinder_children(None, &group, None).as_ref(), group.children(), "{id}");
+        assert!(leaves_members_apart(None, &group, None), "{id}");
+    }
+    // The shapes of the object in front, two outlines of one object, are united before Crop crops to them.
+    let mut front = vec![(*dense_bars(3, true)).clone(), (*dense_bars(4, false)).clone()];
+    for l in &mut front {
+        l.extras_mut().shape_source = Some(vectorcraft_doc::ShapeSource { object: Some(1), stroke: true });
+    }
+    let cropped = operand_shapes(PathfinderOp::Crop, vec![vec![(*square()).clone()], front], Some(1), 0.01);
+    assert!(matches!(cropped, Err(po::PathOpsError::TooComplex)), "the object Crop crops to");
+}
+
+/// Members that can be combined are not reported as left apart, nor are those of Trap, which adds to
+/// them, or of a hidden effect.
+#[test]
+fn combined_members_are_not_left_apart() {
+    let members = || vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)];
+    let group =
+        |id: &str, visible: bool| with_effect(Node::group(NodeId(10), members()), Effect { id: id.into(), params: serde_json::json!({}), visible });
+    let add = group("pathfinder.add", true);
+    let area = pathfinder_children(None, &add, None).unwrap();
+    let [area] = area.as_slice() else { panic!("one shape: {area:?}") };
+    assert!((area.geometric_bounds().unwrap().width() - 15.0).abs() < 1e-6, "{area:?}");
+    for n in [add, group("pathfinder.trap", true), group("pathfinder.add", false)] {
+        assert!(!leaves_members_apart(None, &n, None), "{:?}", n.appearance.effects);
+    }
+}
+
 /// A compound shape's Transform effect turns its fill's drop shadow with the area it turns.
 #[test]
 fn a_compound_shapes_transform_turns_its_fills_shadow() {
