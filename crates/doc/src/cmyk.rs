@@ -943,8 +943,8 @@ enum SampleSlice<'a> {
 /// and, before any decoding, for samples of more than the decoder's limit (256 MiB), files with
 /// more than [`MAX_EXTRA_SAMPLES_PIXEL`] samples a pixel, files whose samples aren't unsigned
 /// integers (a SampleFormat other than 1) and ones whose samples with the row the decoder reads each
-/// strip or tile into ([`row_buffer`]) take more than [`crate::MAX_RASTER_ALLOC`]. An error when
-/// there isn't enough memory for them.
+/// strip or tile into ([`row_buffer`]) take more than [`crate::MAX_RASTER_ALLOC`] or
+/// [`crate::max_raster_alloc`]. An error when there isn't enough memory for them.
 fn read_samples_at_depth<R: std::io::Read + std::io::Seek>(
     d: &mut tiff::decoder::Decoder<R>,
     n: usize,
@@ -962,7 +962,8 @@ fn depth_buffers<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decode
     let bytes = u64::from(d.colortype().ok()?.bit_depth().div_ceil(8));
     let need = u64::try_from(n).ok()?.checked_mul(u64::try_from(per).ok()?)?.checked_mul(bytes)?;
     let decoded = u64::try_from(tiff::decoder::Limits::default().decoding_buffer_size).ok()?;
-    (need <= decoded && need.checked_add(row)? <= crate::MAX_RASTER_ALLOC).then_some((need, row))
+    let most = crate::MAX_RASTER_ALLOC.min(crate::max_raster_alloc());
+    (need <= decoded && need.checked_add(row)? <= most).then_some((need, row))
 }
 
 /// [`read_samples_at_depth`] without its checks, for a decoder that [`with_output_room`] made. Its tags
@@ -4116,6 +4117,20 @@ mod tests {
         let mut d = tiff::decoder::Decoder::new(Cursor::new(&bytes[..])).unwrap();
         assert_eq!(row_buffer(&mut d), Some(0), "unsigned: no extra row");
         assert_eq!(read_samples_at_depth(&mut d, 2, 1), Some(Ok(Samples::Eight(vec![64, 128]))));
+    }
+
+    /// The samples of an image and the decoder's row are held to the limit for one image together, not
+    /// to the usual limit alone.
+    #[test]
+    fn samples_at_their_depth_stay_within_the_limit_for_one_image() {
+        let held = |bytes: &[u8], n: usize, max: u64| {
+            let mut d = tiff::decoder::Decoder::new(Cursor::new(bytes)).unwrap();
+            crate::with_max_raster_alloc(max, || depth_buffers(&mut d, n, 4))
+        };
+        let inks = deep_strips(&[0; 16], 2, 0);
+        assert_eq!([held(&inks, 4, 32), held(&inks, 4, 31)], [Some((32, 0)), None], "4 pixels of four 16-bit samples");
+        let more = cmyk_header(2, 7, 16, &[0; 3]);
+        assert_eq!([held(&more, 2, 44), held(&more, 2, 43)], [Some((16, 28)), None], "2 pixels and a row of seven samples a pixel");
     }
 
     /// The copy that puts a planar file's samples pixel by pixel is allocated at its length, so
