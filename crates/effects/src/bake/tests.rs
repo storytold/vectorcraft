@@ -434,6 +434,24 @@ fn a_vector_bevel_on_an_instance_or_an_image_makes_no_facets_of_its_art() {
     }
 }
 
+/// The canvas makes a group of a symbol instance that Offset Path reshapes in a Repeat. That group takes no
+/// Vector Bevel, as the instance alone has no facets.
+#[test]
+fn a_repeated_instance_with_a_vector_bevel_has_no_facets_on_the_canvas() {
+    let effects = [("path.offsetPath", json!({"offset": 8.0})), (crate::VECTOR_BEVEL, json!({}))];
+    let repeat = grid(with_effects(instance(52, "Mark", craft_geom::Affine::IDENTITY), &effects));
+    let mut d = doc_with(repeat.clone());
+    add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+    let art = crate::canvas_art(Some(&d), &repeat, None).unwrap();
+    let (mut paths, mut beveled) = (0, 0);
+    art.walk(&mut |n| {
+        paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+        beveled += usize::from(crate::has_vector_bevel(n));
+    });
+    assert!(paths > 0, "the Repeat draws the square");
+    assert_eq!(beveled, 0);
+}
+
 /// An object whose fill has a color adjustment of its own is recolored before its 3D effect or Vector Bevel
 /// shades it. A hidden fill does not count.
 #[test]

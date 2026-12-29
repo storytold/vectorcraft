@@ -1207,10 +1207,15 @@ pub fn drop_instance_pathfinder(n: &Node, effects: &mut Vec<Effect>) {
     }
 }
 
-/// The effects of `n` that the group of art standing in for it keeps ([`drop_instance_pathfinder`]).
+/// The effects of `n` that the group of art standing in for it keeps: not its visible Pathfinder effects
+/// ([`drop_instance_pathfinder`]), and for a symbol instance not its visible Vector Bevel effects, which
+/// make no facets of an instance and would make them of that group.
 pub fn art_effects(n: &Node) -> Vec<Effect> {
     let mut effects = n.appearance.effects.clone();
     drop_instance_pathfinder(n, &mut effects);
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        effects.retain(|e| !(e.visible && e.id == "stylize.vectorBevel"));
+    }
     effects
 }
 
@@ -1263,15 +1268,21 @@ mod tests {
         }
     }
 
-    /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and
-    /// the art of any other object takes all of them.
+    /// The art of a symbol instance takes its effects without its visible Pathfinder and Vector Bevel
+    /// effects, and the art of any other object takes all of them.
     #[test]
-    fn the_art_of_an_instance_leaves_out_its_visible_pathfinder_effects() {
+    fn the_art_of_an_instance_leaves_out_its_visible_pathfinder_and_bevel_effects() {
         let fx = |id: &str, visible| Effect { id: id.into(), params: serde_json::json!({}), visible };
-        let effects = vec![fx("pathfinder.add", true), fx("stylize.dropShadow", true), fx("pathfinder.divide", false)];
+        let effects = vec![
+            fx("pathfinder.add", true),
+            fx("stylize.vectorBevel", true),
+            fx("stylize.dropShadow", true),
+            fx("pathfinder.divide", false),
+            fx("stylize.vectorBevel", false),
+        ];
         let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
         instance.appearance.effects = effects.clone();
-        assert_eq!(art_effects(&instance), effects[1..]);
+        assert_eq!(art_effects(&instance), effects[2..]);
         let mut group = Node::group(NodeId(2), vec![]);
         group.appearance.effects = effects.clone();
         assert_eq!(art_effects(&group), effects);
