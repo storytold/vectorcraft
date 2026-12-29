@@ -789,7 +789,7 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
     use std::sync::Arc;
 
     use craft_geom::{Affine, Rect};
-    use vectorcraft_doc::{Node, NodeKind};
+    use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
 
     fn copied(n: &mut Node) {
         n.opacity = 0.5;
@@ -843,6 +843,23 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         ("a hidden shape", Affine::IDENTITY, see_through, |n| n.visible = false, whole, [false, false]),
         ("too many copies of hidden art only", Affine::IDENTITY, |n| with_copies(n, |n| n.visible = false), |_| {}, whole, [true, true]),
         ("too many copies of clear art only", Affine::IDENTITY, |n| with_copies(n, |n| n.opacity = 0.0), |_| {}, whole, [true, true]),
+        ("too many copies on a guide", Affine::IDENTITY, |n| with_copies(n, guide), |_| {}, whole, [true, true]),
+        (
+            "too many copies on a hidden fill row",
+            Affine::IDENTITY,
+            |n| {
+                with_copies(n, |n| {
+                    n.opacity = 1.0;
+                    let mut fill = n.appearance.fill().unwrap().clone();
+                    fill.visible = false;
+                    fill.effects = std::mem::take(&mut n.appearance.effects);
+                    n.appearance.items.push(AppearanceItem::Fill(fill));
+                });
+            },
+            |_| {},
+            whole,
+            [true, true],
+        ),
         ("a clipping path", Affine::IDENTITY, see_through, clip, whole, [false, false]),
         ("a compound clipping path", Affine::IDENTITY, see_through, compound_clip, whole, [false, false]),
         ("a guide", Affine::IDENTITY, see_through, guide, whole, [false, false]),
@@ -872,31 +889,29 @@ fn compound(n: &mut vectorcraft_doc::Node) {
 
 #[test]
 fn transparent_pattern_expansion_keeps_a_compound_clipping_path() {
-    use std::sync::Arc;
+    for marked in [true, false] {
+        let (mut s, square) = green_pattern_over_blue(craft_geom::Affine::IDENTITY, |n| n.opacity = 0.5);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let clip = d.node_mut(square).unwrap();
+        compound(clip);
+        clip.set_clipping_path(marked);
 
-    use vectorcraft_doc::Node;
+        // The group of the two squares, with the pattern square at the bottom.
+        let group_id = d.parent_of(square).unwrap();
+        let group = d.node_mut(group_id).unwrap();
+        group.children_mut().unwrap().sort_by_key(|n| n.id != square);
+        group.set_clips(true);
+        let layer = d.layers[0].id;
 
-    let (mut s, square) = green_pattern_over_blue(craft_geom::Affine::IDENTITY, |n| n.opacity = 0.5);
-    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let clip = d.node_mut(square).unwrap();
-    compound(clip);
-    clip.set_clipping_path(true);
+        let changed = crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
 
-    let group_id = d.alloc_id();
-    let layer = Arc::make_mut(&mut d.layers[0]);
-    let children = layer.children_mut().unwrap();
-    let mut group = Node::group(group_id, std::mem::take(children));
-    group.set_clips(true);
-    children.push(Arc::new(group));
-    let layer = layer.id;
-
-    let changed = crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
-
-    assert_eq!(changed, 0);
-    let clip = d.node(group_id).unwrap().clipping_path().unwrap();
-    assert_eq!(clip.id, square);
-    assert!(clip.is_clipping_path());
-    assert!(!crate::cmd::expand::has_transparent_image_patterns(d, &Default::default(), &|_, _| true));
+        assert_eq!(changed, 0, "marked {marked}");
+        let clip = d.node(group_id).unwrap().clipping_path().unwrap();
+        assert_eq!(clip.id, square);
+        assert_eq!(clip.is_clipping_path(), marked);
+        assert!(!crate::cmd::expand::has_transparent_image_patterns(d, &Default::default(), &|_, _| true), "marked {marked}");
+        assert!(!crate::cmd::flatten::unexpanded_tiles_show_transparency(d, &crate::cmd::FlattenOptions::default(), &[]), "marked {marked}");
+    }
 }
 
 #[test]

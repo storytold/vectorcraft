@@ -356,7 +356,7 @@ pub(crate) fn expand_transparent_image_patterns_noting(
             if made.get() >= budget || !l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some()) {
                 return Ok(None);
             }
-            if l.is_clipping_path() || only_shapes(d, l) {
+            if l.is_clipping_path() || d.parent_of(l.id).and_then(|id| d.node(id)).is_some_and(|parent| parent.clips_by(l)) || only_shapes(d, l) {
                 return Ok(None);
             }
             // The expanded art would be shown.
@@ -430,7 +430,7 @@ fn holds_transparent_image_patterns_within(
     }
     match &n.kind {
         NodeKind::Path { guide: true, .. } => false,
-        _ if !painted_clips && n.is_clipping_path() => false,
+        _ if !painted_clips && (clip_child || n.is_clipping_path()) => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             let include_stroke = painted_clips && (clip_child || n.is_clipping_path());
             n.appearance.items.iter().any(|i| transparent_pattern_paint(d, n, i, see_through, colorize, levels, include_stroke))
@@ -470,7 +470,14 @@ pub(crate) fn keeps_transparent_tiles(
             };
             n.appearance.items.iter().any(keeps) && !only_shapes(d, n)
         }
-        _ => n.children().into_iter().flatten().any(|c| keeps_transparent_tiles(d, c, see_through, colorize, written)),
+        _ => {
+            let clip_at = n.clipping_path_index();
+            n.children()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .any(|(index, child)| clip_at != Some(index) && keeps_transparent_tiles(d, child, see_through, colorize, written))
+        }
     }
 }
 
@@ -528,9 +535,9 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
     fit(bounds) || pages.iter().map(|page| bounds.intersect(*page)).any(|area| area.area() > 0.0 && fit(area))
 }
 
-/// Tile art `n` without hidden or clear objects and paint rows. Blend members stay for the steps.
+/// Tile art `n` without guides or hidden or clear objects and paint rows. Blend members stay for the steps.
 fn without_undrawn(n: &Node) -> Option<Node> {
-    let mut n = (n.visible && n.opacity > 0.0).then(|| n.clone())?;
+    let mut n = (n.visible && n.opacity > 0.0 && !matches!(n.kind, NodeKind::Path { guide: true, .. })).then(|| n.clone())?;
     n.appearance.items.retain(|i| i.visible() && i.opacity() > 0.0);
     if !matches!(n.kind, NodeKind::Blend { .. })
         && let Some(children) = n.children_mut()
