@@ -6016,11 +6016,52 @@ fn stroke_pairings<'a>(a: &'a Appearance, b: &'a Appearance) -> Vec<Vec<&'a Stro
     pairings
 }
 
-/// Whether the steps between `a` and `b` can have a stroke whose reach depends on the direction of the
-/// segments of an open path, and of a closed one ([`StrokeLayer::turns_with_path`]).
-fn turning_strokes(a: &Appearance, b: &Appearance) -> [bool; 2] {
+/// Which strokes of the steps between two objects depend on the direction of the path ([`turning_strokes`]).
+#[derive(Clone, Copy, Default)]
+struct TurningStrokes {
+    /// Whether one turns with the segments of an open path ([`StrokeLayer::turns_with_path`]).
+    open: bool,
+    /// Whether one turns with the segments of a closed path.
+    closed: bool,
+    /// Whether one has an arrowhead with its tip on the end of the path ([`has_turning_tip_chord`]).
+    tip: bool,
+}
+
+impl TurningStrokes {
+    fn either(self, other: Self) -> Self {
+        Self { open: self.open || other.open, closed: self.closed || other.closed, tip: self.tip || other.tip }
+    }
+
+    fn turns(self, closed: bool) -> bool {
+        if closed { self.closed } else { self.open }
+    }
+}
+
+/// Which strokes between `a` and `b` follow segment directions or point along a trimmed chord.
+fn turning_strokes(a: &Appearance, b: &Appearance) -> TurningStrokes {
     let pairings = stroke_pairings(a, b);
-    [false, true].map(|closed| pairings.iter().flatten().any(|s| s.turns_with_path(closed)))
+    let strokes = || pairings.iter().flatten();
+    TurningStrokes {
+        open: strokes().any(|s| s.turns_with_path(false)),
+        closed: strokes().any(|s| s.turns_with_path(true)),
+        tip: strokes().any(|s| s.arrow_align == crate::ArrowAlign::Tip && (s.start_arrow.is_some() || s.end_arrow.is_some())),
+    }
+}
+
+/// A tip-aligned head follows the chord from the trim point to the tip. The chord can turn as
+/// lengths change, even when the control polygon legs keep their directions.
+fn has_turning_tip_chord(contour: &SubPath) -> bool {
+    if contour.closed {
+        return false;
+    }
+    let mut anchors = contour.anchors.iter();
+    match (anchors.next(), anchors.next(), anchors.next()) {
+        (Some(a), Some(b), None) => {
+            let chord = b.p - a.p;
+            if chord == Vec2::ZERO { a.h_out != a.p || b.h_in != b.p } else { chord.cross(a.h_out - a.p) != 0.0 || chord.cross(b.h_in - b.p) != 0.0 }
+        }
+        (_, _, third) => third.is_some(),
+    }
 }
 
 /// How far the strokes of the steps between `a` and `b` reach from their paths, without miters. A step can
@@ -6099,18 +6140,17 @@ fn moves_anchors(matches: &BlendPairMatches) -> bool {
 }
 
 /// Whether steps between `a` and `b` can have corners and ends in other directions than both objects
-/// ([`TurnedSteps`]). `round` says whether the strokes of the groups that hold the two turn with an open
-/// path and with a closed one ([`turning_strokes`]). `in_shape`: the two are in a compound shape, whose
+/// ([`TurnedSteps`]). `round` describes the strokes of the groups that hold the two
+/// ([`turning_strokes`]). `in_shape`: the two are in a compound shape, whose
 /// strokes are the only ones drawn. `reordered`: the contours can pair in another order than their anchors
 /// have, by the picked or the stored starts ([`BlendSpec::starts`], [`moves_anchors`]).
-fn may_turn_strokes(a: &Node, b: &Node, round: [bool; 2], in_shape: bool, reordered: bool) -> bool {
-    let either = |x: [bool; 2], y: [bool; 2]| [x[0] || y[0], x[1] || y[1]];
-    let own = |x: &Appearance, y: &Appearance| if in_shape { [false; 2] } else { turning_strokes(x, y) };
+fn may_turn_strokes(a: &Node, b: &Node, round: TurningStrokes, in_shape: bool, reordered: bool) -> bool {
+    let own = |x: &Appearance, y: &Appearance| if in_shape { TurningStrokes::default() } else { turning_strokes(x, y) };
     if let Some((clip, pairs)) = member_pairing(a, b) {
         let shape = in_shape || blends_as_compound_shape(a, b);
         // No stroke of a group round a compound shape goes along the members.
-        let outer = if shape == in_shape { round } else { [false; 2] };
-        let round = if clip { [false; 2] } else { either(own(&group_appearance(a, b), &group_appearance(b, a)), outer) };
+        let outer = if shape == in_shape { round } else { TurningStrokes::default() };
+        let round = if clip { TurningStrokes::default() } else { outer.either(own(&group_appearance(a, b), &group_appearance(b, a))) };
         let shown = if clip { 1 } else { pairs.len() };
         // A member without a counterpart keeps its corners.
         return pairs.into_iter().take(shown).any(|(i, j)| {
@@ -6121,13 +6161,17 @@ fn may_turn_strokes(a: &Node, b: &Node, round: [bool; 2], in_shape: bool, reorde
     if is_point_key(a) || is_point_key(b) {
         return false;
     }
-    let turning = either(round, own(&a.appearance, &b.appearance));
+    let turning = round.either(own(&a.appearance, &b.appearance));
     if !supplies_point_paint(a) || !supplies_point_paint(b) {
-        return Copies::between(a, b, turning[0]).is_some();
+        return Copies::between(a, b, turning.open).is_some();
     }
     let (x, y) = (contours(a), contours(b));
     let closed = x.iter().chain(&y).all(|contour| contour.closed);
-    turning[usize::from(closed)] && (reordered || x.len() != y.len() || !x.iter().zip(&y).all(|(p, q)| is_moved_copy(p, q)))
+    turning.turns(closed)
+        && (reordered
+            || x.len() != y.len()
+            || (turning.tip && x.iter().chain(&y).copied().any(has_turning_tip_chord))
+            || !x.iter().zip(&y).all(|(p, q)| is_moved_copy(p, q)))
 }
 
 /// The parts of two objects whose corners change in the steps that are scaled copies of the nearer one.
@@ -6180,12 +6224,12 @@ impl Copies {
 fn cornered_part(n: &Node, turning: &mut bool) -> Option<Node> {
     let members = match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-            *turning |= turning_strokes(&n.appearance, &n.appearance)[0];
+            *turning |= turning_strokes(&n.appearance, &n.appearance).open;
             return Some(n.clone());
         }
         NodeKind::Group { children, clip: true } => vec![Arc::new(cornered_part(crate::split_clipping_path(children)?.0, turning)?)],
         NodeKind::Group { children, clip: false } | NodeKind::Intertwine { children } => {
-            *turning |= turning_strokes(&n.appearance, &n.appearance)[0];
+            *turning |= turning_strokes(&n.appearance, &n.appearance).open;
             children.iter().filter_map(|child| cornered_part(child, turning)).map(Arc::new).collect()
         }
         _ => return None,
@@ -6209,13 +6253,36 @@ fn copy_placement((a, b): (Rect, Rect), near: Rect, t: f64) -> Affine {
     Affine::translate(c.to_vec2()) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-near.center().to_vec2())
 }
 
-/// The number of objects in `n` and of the anchors of their paths, those once for each of the `rows` round
-/// `n` and of the rows of the objects that hold them.
-fn copy_work(n: &Node, rows: usize) -> usize {
+/// The outline anchors that the custom heads of an appearance can add to a stroke path.
+fn custom_head_work(appearance: &Appearance) -> usize {
+    appearance
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            AppearanceItem::Stroke(s) => Some([s.start_arrow.as_ref(), s.end_arrow.as_ref()]),
+            _ => None,
+        })
+        .flatten()
+        .flatten()
+        .filter_map(|head| match head {
+            crate::Arrowhead::Custom(head) => Some(&head.path.subpaths),
+            _ => None,
+        })
+        .flatten()
+        .map(|contour| contour.anchors.len())
+        .fold(0, usize::saturating_add)
+}
+
+/// The work of measuring a copy: its objects, path anchors per appearance row, and custom heads
+/// on each stroke path. The counts passed in are for the appearances round `n`.
+fn copy_work(n: &Node, (rows, heads): (usize, usize)) -> usize {
     let rows = rows.saturating_add(n.appearance.items.len());
+    let heads = heads.saturating_add(custom_head_work(&n.appearance));
     let anchors = n.path_data().map_or(0, |path| path.subpaths.iter().map(|contour| contour.anchors.len()).sum::<usize>());
-    let members = n.children().into_iter().flatten().map(|child| copy_work(child, rows)).fold(1usize, usize::saturating_add);
-    anchors.saturating_mul(rows.max(1)).saturating_add(members)
+    let strokes_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let (local_heads, member_heads) = if strokes_path { (heads, 0) } else { (0, heads) };
+    let members = n.children().into_iter().flatten().map(|child| copy_work(child, (rows, member_heads))).fold(1usize, usize::saturating_add);
+    anchors.saturating_mul(rows.max(1)).saturating_add(local_heads).saturating_add(members)
 }
 
 /// List the miter spikes of the paths in `n`, those of its own strokes and of the strokes `around` it.
@@ -6327,16 +6394,20 @@ impl TurnedSteps<'_> {
         self.along.iter().copied().chain(self.own.then_some(self.pair)).map(|pair| (&*pair.a.appearance, &*pair.b.appearance))
     }
 
-    /// The anchors that one step is measured at, once for each row of the appearances that the step takes.
+    /// The path anchors per appearance row and the custom head outline anchors measured in one step.
     fn anchor_work(&self) -> usize {
-        let rows_of = |pair: &Lerp| pair.a.appearance.items.len().max(pair.b.appearance.items.len());
-        let rows = self.around.iter().copied().chain([self.pair]).map(rows_of).fold(0usize, usize::saturating_add);
+        let (rows, heads) = self.around.iter().copied().chain([self.pair]).fold((0usize, 0usize), |(rows, heads), pair| {
+            let (a, b) = (&pair.a.appearance, &pair.b.appearance);
+            (rows.saturating_add(a.items.len().max(b.items.len())), heads.saturating_add(custom_head_work(a)).saturating_add(custom_head_work(b)))
+        });
         let work = match &self.shapes {
             StepShapes::Paths(contours) => {
                 let anchors = contours.a.iter().map(|contour| contour.anchors.len()).fold(0usize, usize::saturating_add);
-                anchors.saturating_mul(rows.max(1))
+                anchors.saturating_mul(rows.max(1)).saturating_add(heads)
             }
-            StepShapes::Copies(copies) => [&copies.parts.0, &copies.parts.1].into_iter().flatten().map(|n| copy_work(n, rows)).fold(0, usize::max),
+            StepShapes::Copies(copies) => {
+                [&copies.parts.0, &copies.parts.1].into_iter().flatten().map(|n| copy_work(n, (rows, heads))).fold(0, usize::max)
+            }
         };
         work.saturating_add(self.around.len())
     }
@@ -6628,14 +6699,14 @@ impl Lerp {
     /// strokes of the shape are drawn. `rings` is [`BlendSpec::rings`]: ring steps have no paint outside
     /// their paths.
     fn turned_steps<'a>(&'a self, (along, around): (&[&'a Self], &[&'a Self]), in_shape: bool, rings: bool, out: &mut Vec<TurnedSteps<'a>>) {
-        let turning = if in_shape { [false; 2] } else { turning_strokes(&self.a.appearance, &self.b.appearance) };
+        let turning = if in_shape { TurningStrokes::default() } else { turning_strokes(&self.a.appearance, &self.b.appearance) };
         match &self.shape {
             Shape::Group { children, clip } => {
                 let shape = in_shape || blends_as_compound_shape(&self.a, &self.b);
                 // The clipping paths are the first pair. No stroke of a group round them or round a compound
                 // shape goes along the members.
                 let mut inside = if *clip || shape != in_shape { Vec::new() } else { along.to_vec() };
-                if turning[0] && !*clip {
+                if turning.open && !*clip {
                     inside.push(self);
                 }
                 let around: Vec<&Self> = around.iter().copied().chain([self]).collect();
@@ -6646,16 +6717,18 @@ impl Lerp {
             }
             Shape::Path { pair, .. } if self.heads_from.is_none() => {
                 let closed = pair.a.iter().chain(&pair.b).all(|contour| contour.closed);
-                let turns = |of: [bool; 2]| of[usize::from(closed)];
-                let own = turns(turning) && !(rings && ring_key_fill_side(&self.a, &self.b, self.closure).is_some());
-                let grouped = along.iter().any(|group| turns(turning_strokes(&group.a.appearance, &group.b.appearance)));
-                if (own || grouped) && !pair.a.iter().zip(&pair.b).all(|(p, q)| same_corners(p, q)) {
+                let own = turning.turns(closed) && !(rings && ring_key_fill_side(&self.a, &self.b, self.closure).is_some());
+                let grouped = along
+                    .iter()
+                    .fold(TurningStrokes::default(), |strokes, group| strokes.either(turning_strokes(&group.a.appearance, &group.b.appearance)));
+                let tip = ((own && turning.tip) || grouped.tip) && pair.a.iter().chain(&pair.b).any(has_turning_tip_chord);
+                if (own || grouped.turns(closed)) && (tip || !pair.a.iter().zip(&pair.b).all(|(p, q)| same_corners(p, q))) {
                     let (along, around) = (along.to_vec(), around.to_vec());
                     out.push(TurnedSteps { pair: self, shapes: StepShapes::Paths(pair), own, along, around });
                 }
             }
             Shape::Other if !is_point_key(&self.a) && !is_point_key(&self.b) => {
-                if let Some(copies) = Copies::between(&self.a, &self.b, turning[0] || !along.is_empty()) {
+                if let Some(copies) = Copies::between(&self.a, &self.b, turning.open || !along.is_empty()) {
                     let (along, around) = (along.to_vec(), around.to_vec());
                     out.push(TurnedSteps { pair: self, shapes: StepShapes::Copies(Box::new(copies)), own: !in_shape, along, around });
                 }
@@ -6750,7 +6823,8 @@ pub(crate) fn uneven_reach(
         let excess = walk.between(a, b, around);
         let starts = (spec.start(i), spec.start(i + 1));
         let matches = stored(i);
-        let turned = may_turn_strokes(a, b, [false; 2], false, starts != (None, None) || matches.is_some_and(moves_anchors));
+        let reordered = starts != (None, None) || matches.is_some_and(moves_anchors);
+        let turned = may_turn_strokes(a, b, TurningStrokes::default(), false, reordered);
         if excess.is_none() && !turned {
             continue;
         }
@@ -22469,6 +22543,27 @@ mod tests {
             let [bounds, painted, _] = blend_boxes(&beside(a), &beside(b), steps(1));
             assert!(bounds.inflate(1e-3, 1e-3).contains_rect(painted), "{what}: {bounds:?} holds {painted:?}");
             assert!(painted.inflate(1.0, 1.0).contains_rect(bounds), "{what}: {bounds:?} has little more room than {painted:?}");
+        }
+    }
+
+    /// An arrowhead with its tip on the end of the path points along the chord across a bend, although no
+    /// segment turns between two sizes of the path.
+    #[test]
+    fn a_blends_box_holds_tip_aligned_arrowheads_on_scaled_bends() {
+        let key = |size: f64, grouped| {
+            // The 6 pt inset crosses the bend only in the middle step. The short key uses the end
+            // direction because its path is shorter than the inset.
+            let contour = SubPath::polyline(&[Point::new(-size, -3.0 * size), Point::new(-size, 0.0), Point::ORIGIN], false);
+            let path = Node::path(NodeId(1), PathData::single(contour), Appearance::default());
+            let mut key = if grouped { group_of(vec![path]) } else { path };
+            key.appearance = arrowed(None, Some(Arrowhead::Triangle)).into();
+            key
+        };
+        for grouped in [false, true] {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            let [bounds, painted, keys] = blend_boxes(&key(1.0, grouped), &key(8.0, grouped), spec);
+            assert!(painted.x0 < keys.x0 - 0.5, "the middle head reaches past the keys");
+            assert!(bounds.inflate(1e-6, 1e-6).contains_rect(painted), "{bounds:?} holds {painted:?}");
         }
     }
 
