@@ -66,12 +66,12 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(C, "x and y must be finite numbers")),
     };
     let to = || at.ok_or_else(|| bad(C, "missing x, y"));
-    let start = match crate::cmd::text_param(p, "end", C)? {
+    let start = match crate::cmd::recorded_text(p, "end", C)? {
         None | Some("end") => false,
         Some("start") => true,
         Some(e) => return Err(bad(C, format!("unknown end {e:?}"))),
     };
-    let how = match crate::cmd::text_param(p, "from", C)? {
+    let how = match crate::cmd::recorded_text(p, "from", C)? {
         None => EndCurve::Keep,
         Some(f) => EndCurve::parse(f).ok_or_else(|| bad(C, format!("unknown from {f:?}")))?,
     };
