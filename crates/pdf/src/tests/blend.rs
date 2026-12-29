@@ -1562,6 +1562,54 @@ fn blending_warp_pieces_knock_out_the_pieces_below() {
     }
 }
 
+/// Pieces that all have one blend mode blend with the art below the warped image and not with each other,
+/// on the canvas and in the PDF opened again. The file has them in one group with that blend mode and no
+/// PDF knockout group.
+#[test]
+fn warp_pieces_with_one_blend_mode_are_one_blending_group() {
+    for (alpha, upper_want, lower_want) in [(255, [200, 0, 0], [0, 200, 0]), (128, [227, 127, 0], [127, 227, 0])] {
+        for masked in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            add(&mut d, rect(Rect::new(0.0, 0.0, 100.0, 100.0), (1.0, 1.0, 0.0)));
+            let mut lower = half_piece(&mut d, "lower", [0, 200, 200, alpha], masked, false);
+            let mut upper = half_piece(&mut d, "upper", [200, 0, 200, alpha], masked, true);
+            (lower.blend, upper.blend) = (BlendMode::Multiply, BlendMode::Multiply);
+            let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            add(&mut d, group);
+            let case = format!("alpha {alpha}, masked {masked}");
+            assert!(!text(&d).contains("/Ktrue"), "{case}");
+            let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+            for (what, drawn) in [("canvas", &d), ("file", &back)] {
+                let image = vectorcraft_testkit::raster::render_artboard(drawn);
+                // Where the pieces overlap, and the lower piece alone.
+                for (x, y, want) in [(15, 50, upper_want), (50, 85, lower_want)] {
+                    let got = image.over_white(x, y);
+                    let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                    assert!(off <= Some(4), "{case}, {what} at {x},{y}: {got:?}, want {want:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Beside another object, a piece over another is in the lower one's soft mask only when the image is
+/// partly transparent where they overlap: a mask over opaque pixels leaves a light line along the edge.
+#[test]
+fn opaque_warp_pieces_beside_another_object_take_no_soft_masks() {
+    for alpha in [255, 128] {
+        let mut d = Document::new(20.0, 20.0);
+        let mut members = warped_pieces(&mut d, &image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 200, alpha])), false);
+        let mut square = rect(Rect::new(12.0, 6.0, 16.0, 14.0), (0.0, 0.6, 0.0));
+        square.id = d.alloc_id();
+        members.push(square);
+        let mut group = Node::group(NodeId(0), members.into_iter().map(std::sync::Arc::new).collect());
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        assert_eq!(text(&d).contains("/Luminosity"), alpha < 255, "alpha {alpha}");
+    }
+}
+
 /// Beside a piece that blends, a half-transparent piece whose opacity and mask define its knockout
 /// shape still knocks out by its own alpha.
 #[test]
