@@ -330,6 +330,34 @@ fn an_expanded_neutral_object_in_a_knockout_group_keeps_its_shadow() {
     }
 }
 
+/// The art of an opacity mask or a pattern that is being edited takes no part in a page that is a knockout
+/// group.
+#[test]
+fn art_that_is_edited_apart_from_a_knockout_page_expands_without_knockout() {
+    for pattern in [false, true] {
+        let what = format!("in a pattern: {pattern}");
+        let mut s = session();
+        run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true}));
+        let base = square(&mut s, 0, 200, Color::BLACK);
+        select(&mut s, &[base]);
+        if pattern {
+            run(&mut s, "object.pattern.make", json!({"name": "Tile"}));
+        } else {
+            run(&mut s, "transparency.makeOpacityMask", json!({"ids": [base.0]}));
+        }
+        let (id, pair) = translucent_pair(&mut s);
+        cast_shadow(&mut s, id);
+        let d = &s.doc().unwrap().doc;
+        let edited = if pattern { d.pattern_edit.as_ref().unwrap().layer } else { d.mask_edit.unwrap().layer };
+        assert_eq!(d.layer_of(id), Some(edited), "{what}");
+        expand(&mut s, id);
+        let n = node(&s, id);
+        let image = &n.children().unwrap()[0];
+        assert!(matches!(image.kind, NodeKind::Image(_)), "{what}: {}", image.kind_label());
+        assert_eq!((n.knockout, &child_ids(&n)[1..]), (Knockout::Neutral, pair.as_slice()), "{what}");
+    }
+}
+
 /// The fills of a path blend with each other in a knockout group, and still do as objects of their own.
 #[test]
 fn an_expanded_path_stays_one_element_of_a_knockout_group() {

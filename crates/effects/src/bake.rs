@@ -3775,7 +3775,7 @@ pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
 /// `false` for an object that is not in the layers of `d`.
 fn knocked_out_in(d: &Document, n: &Node) -> bool {
     let Some(around) = d.ancestry(n.id) else { return false };
-    around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.page_knockout, |on, a| a.knocks_out(on))
+    around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.in_knockout_page(n.id), |on, a| a.knocks_out(on))
 }
 
 /// Does the canvas draw the fills or strokes of `clip`, the clipping path of a clip group, through
