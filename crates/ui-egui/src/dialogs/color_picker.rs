@@ -21,7 +21,7 @@
 //! Fields agents set with `ui.dialog.set`: the framework picker's (`color`, `mode`, `webColors`,
 //! `swatches`, `library`). `stroke`, `artboard` and `color` come from the opener.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
 
@@ -205,7 +205,11 @@ pub(crate) struct Open {
     /// The live preview of its colour on the target.
     pub preview: LivePreview,
     /// What its Color Swatches view listed when it opened.
+    /// The swatches of its drawing follow later renames ([`Open::follow_listed_swatches`]).
     pub view: ViewSwatches,
+    /// The places, among the drawing's swatches in `view`, of those that are gone, each with the removal that only its
+    /// exact history inverse takes back; `None` when that is not known.
+    detached: HashMap<usize, Option<u64>>,
     /// The Recolor Artwork row it opened for, as its `from` colors and its `to` color; `None`
     /// otherwise. OK answers nothing when the row at its key no longer matches.
     pub row: Option<Value>,
@@ -219,6 +223,35 @@ pub(crate) struct Open {
     profiles: OwnerProfiles,
     /// How it shows that drawing's inks and swatches; `None` with no drawing.
     through: Option<ShownThrough>,
+}
+
+impl Open {
+    /// Gives the listed swatches of the drawing the names they have after `edit`, and notes the ones that it removes or
+    /// brings back: a new swatch can have the name of one that is gone.
+    fn follow_listed_swatches(&mut self, edit: &SwatchEdit) {
+        let Some((.., swatches)) = self.view.iter_mut().find(|(key, ..)| key == swatchlib::DOCUMENT_SWATCHES) else { return };
+        for (at, swatch) in swatches.iter_mut().enumerate() {
+            let removal = self.detached.get(&at).copied();
+            match edit {
+                SwatchEdit::Rename { from, to } if removal.is_none() && swatch.name == *from => swatch.name.clone_from(to),
+                SwatchEdit::Presence { name, token, present: false } if removal.is_none() && swatch.name == *name => {
+                    self.detached.insert(at, Some(*token));
+                }
+                SwatchEdit::Presence { name, token, present: true } if removal == Some(Some(*token)) => {
+                    swatch.name.clone_from(name);
+                    self.detached.remove(&at);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Takes every listed swatch of the drawing as gone, after more swatch edits than the session keeps notices of.
+    fn forget_listed_swatches(&mut self) {
+        if let Some((.., swatches)) = self.view.iter().find(|(key, ..)| key == swatchlib::DOCUMENT_SWATCHES) {
+            self.detached = (0..swatches.len()).map(|at| (at, None)).collect();
+        }
+    }
 }
 
 /// What a picker shows of its drawing through profiles it took as it was built ([`follow_new_profiles`]).
@@ -358,11 +391,12 @@ impl Open {
 
 /// Forward committed swatch changes before either dialog consumes a picker answer. Only the
 /// link changes: the captured color still decides whether the user changed the opening color. The
-/// Swatches panel's selection follows the renames and deletions too.
+/// swatches a picker lists and the Swatches panel's selection follow the renames and deletions too.
 pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
     let (changes, lost) = app.session.take_swatch_notifications();
     if lost {
         for open in &mut app.color_dialogs.pickers {
+            open.forget_listed_swatches();
             if let Unchanged::Paint(paint) = &mut open.unchanged
                 && let Some(color) = paint.color()
             {
@@ -379,6 +413,9 @@ pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
         crate::panels::swatches::follow_swatch_edit(app, uid, &change.edit);
         crate::panels::find_replace_art::follow_swatch_edit(app, uid, &change.edit);
         for open in &mut app.color_dialogs.pickers {
+            if open.drawing == Some(uid) {
+                open.follow_listed_swatches(&change.edit);
+            }
             if matches!(&open.target, Target::Fill { document: Some(document), .. } | Target::Stroke { document: Some(document), .. } if *document == uid)
                 && let Unchanged::Paint(Paint::Solid { swatch: Some(name), .. }) = &mut open.unchanged
             {
@@ -742,15 +779,16 @@ fn swatch_color(view: &ViewSwatches, picked: PickedSwatch) -> Option<Color> {
     view.get(picked.library)?.2.get(picked.index)?.paint.color()
 }
 
-/// The swatch at `picked` in `view`, which the picker's view listed when it opened: linked to the swatch of the active
-/// document, or, for a swatch of a library and one that is gone, its color in its own model. `None` when `view` has no
+/// The swatch at `picked` in the view of the picker `open`, as the view listed it: linked to the swatch of the active
+/// document, or, for a swatch of a library and one that is gone, its color in its own model. `None` when the view has no
 /// such swatch.
-fn swatch_pick(app: &VectorcraftApp, view: &ViewSwatches, picked: PickedSwatch) -> Option<crate::color_fields::ColorPick> {
+fn swatch_pick(app: &VectorcraftApp, open: &Open, picked: PickedSwatch) -> Option<crate::color_fields::ColorPick> {
     use crate::color_fields::ColorPick;
 
-    let (key, _, swatches) = view.get(picked.library)?;
+    let (key, _, swatches) = open.view.get(picked.library)?;
     let swatch = swatches.get(picked.index)?;
-    let of_document = app.session.active().filter(|_| key == swatchlib::DOCUMENT_SWATCHES);
+    let linked = key == swatchlib::DOCUMENT_SWATCHES && !open.detached.contains_key(&picked.index);
+    let of_document = app.session.active().filter(|_| linked);
     of_document.and_then(|st| ColorPick::swatch(st.uid, &st.doc, &swatch.name, None)).or_else(|| swatch.paint.color().map(ColorPick::color))
 }
 
@@ -875,6 +913,7 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
         start,
         unchanged,
         swatch_deleted: None,
+        detached: HashMap::new(),
         start_model: None,
         preview: LivePreview::default(),
         view,
@@ -892,6 +931,8 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
 /// on black for a field that has none, where OK writes the color also when it is still black.
 pub(crate) fn open_for_find_replace_art(app: &mut VectorcraftApp, row_id: u64, is_replace: bool, color: Option<Color>) -> Result<Value, String> {
     let (document, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).ok_or("no document open")?;
+    // Queued session edits predate this picker and belong only to dialogs already open.
+    follow_swatch_renames(app);
     let target = Target::FindReplaceArt { document, reverts, row_id, is_replace };
     let unchanged = color.map_or(Unchanged::Write, Unchanged::Keep);
     let color = color.unwrap_or(Color::BLACK);
@@ -922,6 +963,7 @@ pub(crate) fn open_for_find_replace_art(app: &mut VectorcraftApp, row_id: u64, i
         start,
         unchanged,
         swatch_deleted: None,
+        detached: HashMap::new(),
         start_model: None,
         preview: LivePreview::default(),
         view,
@@ -968,6 +1010,7 @@ pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry: u64, color
         start,
         unchanged,
         swatch_deleted: None,
+        detached: HashMap::new(),
         start_model: None,
         preview: LivePreview::default(),
         view,
@@ -1094,6 +1137,7 @@ pub(crate) fn open_for_panel(app: &mut VectorcraftApp, request: ColorRequest, ro
         start,
         unchanged: Unchanged::Write,
         swatch_deleted: None,
+        detached: HashMap::new(),
         start_model: None,
         preview: LivePreview::default(),
         view,
@@ -1134,6 +1178,7 @@ pub(crate) fn open_for_script(
         start,
         unchanged: Unchanged::Write,
         swatch_deleted: None,
+        detached: HashMap::new(),
         start_model: None,
         preview: LivePreview::default(),
         view,
@@ -1567,6 +1612,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             start,
             unchanged: Unchanged::Write,
             swatch_deleted: None,
+            detached: HashMap::new(),
             start_model: own.as_ref().map(|(color, _)| model_values(color)),
             preview: LivePreview::default(),
             view,
@@ -1751,7 +1797,7 @@ fn finish(
         (Some(DialogResult::Ok(r)), _) => {
             // A field of Find & Replace Art keeps the link to a swatch of the document and the values of a library's.
             if let Target::FindReplaceArt { row_id, is_replace, .. } = open.target
-                && let Some(pick) = r.swatch.and_then(|picked| swatch_pick(app, &open.view, picked))
+                && let Some(pick) = r.swatch.and_then(|picked| swatch_pick(app, open, picked))
             {
                 crate::panels::find_replace_art::set_color(app, row_id, is_replace, pick);
                 return;

@@ -952,7 +952,9 @@ impl VectorcraftApp {
         self.ui.profile_defaults_warning = Some((self.ui.status.clone(), self.ui.status_sets));
     }
 
-    fn set_command_error(&mut self, id: &str, error: &str) {
+    /// Shows the error in the status bar unless an overwrite question is pending.
+    /// Records multiline font command errors separately for translation.
+    pub(super) fn set_command_error(&mut self, id: &str, error: &str) {
         if fileio::asks_about_taken() {
             return;
         }
@@ -960,6 +962,9 @@ impl VectorcraftApp {
             self.set_profile_defaults_status(error);
         } else {
             self.ui.status = error.to_string();
+            // The bar translates the sentence of the error apart from the glyph or character on its detail line.
+            let detailed = error.contains('\n') && crate::font_studio::is_font_command(id);
+            self.ui.status_font_error = detailed.then(|| (error.to_owned(), error.to_owned()));
             // New also when it repeats the message from before the work in progress.
             self.ui.status_before_work = None;
             crate::start_notices::error_shown(&mut self.ui);

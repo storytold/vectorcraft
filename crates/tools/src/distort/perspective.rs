@@ -277,24 +277,56 @@ impl PerspectiveGrid {
         Some(g)
     }
 
-    /// The document's grid, or the default two-point preset for the first artboard (hidden), with
-    /// [`Self::attached`] collected from the objects.
+    /// The document's grid with [`Self::attached`] collected from the objects.
+    /// A missing or unreadable grid gives the hidden default grid. [`Self::readable`] reports read errors.
     pub fn effective(doc: &Document) -> Self {
         let mut g = Self::current(doc);
         g.collect_attached(doc);
         g
     }
 
-    /// [`Self::effective`] without walking the document for attached objects (for drawing and
-    /// tools: ask single objects with [`Self::attachment_of`]).
+    /// Like [`Self::effective`], returns the hidden default grid when the grid is missing or unreadable.
+    /// Skips collecting attachments. [`Self::readable`] reports read errors.
     pub fn current(doc: &Document) -> Self {
-        Self::stored(doc).unwrap_or_else(|| Self { visible: false, ..Self::normal(2, define::first_artboard(doc)) })
+        Self::try_current(doc).unwrap_or_else(|_| Self::default_grid(doc))
     }
 
-    /// The grid as stored. Its `attached` holds what files from before attachments were kept on the
-    /// objects recorded.
+    /// The current grid without collecting attachments or falling back on a read error.
+    fn try_current(doc: &Document) -> serde_json::Result<Self> {
+        Ok(Self::read(doc).transpose()?.unwrap_or_else(|| Self::default_grid(doc)))
+    }
+
+    fn default_grid(doc: &Document) -> Self {
+        Self { visible: false, ..Self::normal(2, define::first_artboard(doc)) }
+    }
+
+    /// [`Self::effective`] for a command that needs the document's own grid: an error for the user when
+    /// the document stores a grid that can't be read, which the default grid must not replace.
+    pub fn readable(doc: &Document) -> Result<Self, String> {
+        Self::unreadable(doc).map_or_else(|| Ok(Self::effective(doc)), Err)
+    }
+
+    /// Why the grid that the document stores can't be read, for the user, or `None` when it can be or the
+    /// document stores none.
+    pub fn unreadable(doc: &Document) -> Option<String> {
+        let cause = Self::read(doc)?.err()?;
+        Some(format!("the perspective grid in this document can't be read ({cause}). Choose a grid preset or use Define Grid to replace it"))
+    }
+
+    /// The grid as stored, when it can be read. Its `attached` holds what files from before attachments
+    /// were kept on the objects recorded.
     fn stored(doc: &Document) -> Option<Self> {
-        doc.unknown.get(DOC_KEY).and_then(|v| serde_json::from_value(v.clone()).ok())
+        Self::read(doc)?.ok()
+    }
+
+    /// The value that the document stores for its grid, read as a grid of one to three vanishing points;
+    /// `None` without one.
+    fn read(doc: &Document) -> Option<serde_json::Result<Self>> {
+        let grid = Self::deserialize(doc.unknown.get(DOC_KEY)?);
+        Some(grid.and_then(|g| match g.kind {
+            1..=3 => Ok(g),
+            kind => Err(serde::de::Error::custom(format!("kind must be 1, 2 or 3, not {kind}"))),
+        }))
     }
 
     fn collect_attached(&mut self, doc: &Document) {
@@ -1869,6 +1901,30 @@ mod tests {
         }
         // Behind the viewer there is no plane.
         assert!(grid(2).homography_at(Plane::Left, -1.0e9).is_none());
+    }
+
+    /// A document without a grid has the default one. Any stored value that is not a grid is one that can't
+    /// be read, `null` included.
+    #[test]
+    fn a_stored_value_that_is_not_a_grid_cannot_be_read() {
+        let mut d = Document::new(800.0, 600.0);
+        assert_eq!(PerspectiveGrid::unreadable(&d), None);
+        assert_eq!(PerspectiveGrid::readable(&d).unwrap().kind, 2);
+        let with = |key: &str, value: Value| {
+            let mut stored = serde_json::to_value(grid(2)).unwrap();
+            stored[key] = value;
+            stored
+        };
+        for value in [Value::Null, json!({}), json!([1, 2]), with("kind", json!(4)), with("inferred", json!("corner"))] {
+            d.unknown.insert(DOC_KEY.into(), value.clone());
+            assert!(!PerspectiveGrid::end_positioning(&mut d));
+            assert_eq!(d.unknown[DOC_KEY], value);
+            let cause = PerspectiveGrid::unreadable(&d).unwrap_or_else(|| panic!("{value} was read"));
+            assert_eq!(PerspectiveGrid::readable(&d), Err(cause));
+        }
+        grid(3).store(&mut d);
+        assert_eq!(PerspectiveGrid::unreadable(&d), None);
+        assert_eq!(PerspectiveGrid::readable(&d).unwrap().kind, 3);
     }
 
     #[test]
