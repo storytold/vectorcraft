@@ -12,7 +12,7 @@ use vectorcraft_color::cms::{Cms, Intent, Model};
 use vectorcraft_color::gradient::{GradientMethod, MidpointCurve};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::inks::{spot_color, stop_inks};
+use vectorcraft_doc::inks::{shown_gradient, spot_color, stop_inks};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::{ColorMode, Document, Knockout, Node, OpacityMask};
 use vectorcraft_engine_art::doc_cms;
@@ -311,7 +311,10 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
     };
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
     let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
-    let fades = g.stops.windows(2).any(|w| w[0].offset < w[1].offset && (fades_apart(d, &cms, &w[0], &w[1]) || fades_apart(d, &cms, &w[1], &w[0])));
+    let fades = g
+        .stops
+        .windows(2)
+        .any(|w| w[0].offset < w[1].offset && (fades_apart(d, &cms, parts, &w[0], &w[1]) || fades_apart(d, &cms, parts, &w[1], &w[0])));
     let shifted = (links_to_plate(d, g) && !g.method.is_classic())
         || fades
         || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
@@ -321,7 +324,7 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
 /// Does the ink of stop `a` ([`has_plate`]) fade to a lighter tint or white at `b` in other colors than its
 /// tints? The canvas mixes the two ends on screen or as ink planes, and a tint is a mix in the model of
 /// the ink, such as Lab.
-fn fades_apart(d: &Document, cms: &Cms, a: &GradientStop, b: &GradientStop) -> bool {
+fn fades_apart(d: &Document, cms: &Cms, parts: InkParts, a: &GradientStop, b: &GradientStop) -> bool {
     let Some(name) = a.swatch.as_deref().filter(|name| has_plate(d, name)) else { return false };
     let end = match b.swatch.as_deref() {
         Some(other) if other == name => b.tint,
@@ -331,16 +334,23 @@ fn fades_apart(d: &Document, cms: &Cms, a: &GradientStop, b: &GradientStop) -> b
     if end == a.tint || a.plates.is_some() || b.plates.is_some() {
         return false;
     }
-    let shown = shown_between(d, cms, a, b);
-    let tint = d.tint_paint(name, (a.tint + end) / 2.0).and_then(|p| p.color());
-    tint.is_some_and(|tint| !same_color(d, &tint, &shown, 3.0))
+    let tint = (a.tint + end) / 2.0;
+    // The tints of an ink defined in RGB are mixes of that color, but a mesh patch mixes those of its points.
+    let made = if parts != InkParts::Steps && a.source_between(b, tint).is_some() {
+        let plain = |s: &GradientStop| GradientStop::new(s.offset, s.color);
+        Some(shown_between(d, cms, &plain(a), &plain(b)))
+    } else {
+        d.tint_paint(name, tint).and_then(|p| p.color())
+    };
+    made.is_some_and(|made| !same_color(d, &made, &shown_between(d, cms, a, b), 3.0))
 }
 
 /// The color the canvas shows halfway between stops `a` and `b` of a Classic gradient: mixed on screen, or
-/// as ink planes in a CMYK document.
+/// as ink planes in a CMYK document, and the tints of an ink as [`shown_gradient`] gives them.
 fn shown_between(d: &Document, cms: &Cms, a: &GradientStop, b: &GradientStop) -> Color {
-    let ends = [(0.0, a), (1.0, b)].map(|(offset, s)| GradientStop::new(offset, s.color)).to_vec();
+    let ends = [(0.0, a), (1.0, b)].map(|(offset, s)| GradientStop { offset, opacity: 1.0, midpoint: 0.5, ..s.clone() }).to_vec();
     let pair = Gradient::new(GradientKind::Linear, ends);
+    let pair = shown_gradient(d, &pair).unwrap_or(pair);
     if d.color_mode != ColorMode::Cmyk {
         return pair.sample(0.5).0;
     }

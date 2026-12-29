@@ -6,8 +6,7 @@ impl Gradient {
     /// The gradient at `t` as a stop with a centered midpoint: the color and opacity
     /// [`Self::sample_keep_model`] gives, with the swatch link, tint and process plates there. Between
     /// two stops these are mixed when the stops share an ink ([`GradientStop::shares_ink`]); the stop is
-    /// unlinked between others. A tint of an ink mixed from an RGB color has the color mixed from that
-    /// ([`GradientStop::source_between`]).
+    /// unlinked between others.
     pub fn stop_at(&self, t: f32) -> GradientStop {
         let (color, opacity) = self.sample_keep_model(t);
         let unlinked = GradientStop { opacity, ..GradientStop::new(t, color) };
@@ -20,7 +19,9 @@ impl Gradient {
         if t == b.offset {
             return on(b);
         }
-        a.mixed_with(b, self.method, (true, false), t, self.painted_midpoints().mix_at(a, b, t))
+        let mixed = a.mixed_with(b, self.method, (true, false), t, self.painted_midpoints().mix_at(a, b, t));
+        // The tint of an ink defined in RGB comes with another color, which doesn't meet that of the stops.
+        GradientStop { color, tints: None, ..mixed }
     }
 }
 
