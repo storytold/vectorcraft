@@ -930,6 +930,31 @@ struct Around<'a> {
 /// ([`Printed::live_brush_art`]).
 const LIVE_BRUSH_ART: usize = 200_000;
 
+/// The most times that one walk evaluates an operation with and without an object in it
+/// ([`Printed::is_left_out`]).
+const OPERATION_CHECKS: usize = 16;
+
+/// `around` with `n`, one of the objects in its groups and layers, hidden. `None` when `n` is not among
+/// them or is a clipping path, which clips while it is hidden too.
+fn with_member_hidden(around: &Node, n: &Node) -> Option<Node> {
+    if !matches!(around.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        return None;
+    }
+    let clip = around.clipping_path_index();
+    let mut members = around.children()?.iter().enumerate().filter(|(i, _)| Some(*i) != clip);
+    let (at, changed) = members.find_map(|(i, c)| {
+        if !std::ptr::eq(&**c, n) {
+            return with_member_hidden(c, n).map(|c| (i, c));
+        }
+        let mut hidden = n.clone();
+        hidden.visible = false;
+        Some((i, hidden))
+    })?;
+    let mut out = around.clone();
+    *out.children_mut()?.get_mut(at)? = Arc::new(changed);
+    Some(out)
+}
+
 /// The shared brush budget and source object IDs for a walk of reshaped art.
 struct ReshapedBrushes {
     room: Rc<vectorcraft_render::BrushRoom>,
@@ -953,6 +978,13 @@ struct Printed<'a> {
     ruby_omitted: BTreeSet<NodeId>,
     /// The art too complex to combine among what was walked so far. `None` when that is not checked.
     uncombined: Option<Uncombined>,
+    /// The compound shapes and the groups and layers with a Pathfinder effect around the object walked,
+    /// and what is left of [`OPERATION_CHECKS`], while [`Printed::uncombined`] is checked.
+    operations: Vec<Node>,
+    operation_checks: Cell<usize>,
+    /// The boxes in which the output shows the object walked next, where it is walked without areas
+    /// because a group around it paints its members. `None` when they are not known.
+    shown_in: Option<Rc<[Rect]>>,
     /// Whether the output writes the art in clip groups whole, also outside their clipping paths.
     unclipped: bool,
     /// Whether the walk is in a hidden object that the output writes.
@@ -1057,6 +1089,17 @@ impl PrintAreas<'_> {
     fn clip(&self) -> Option<Rect> {
         let Self::Clip(rect, parent) = *self else { return None };
         Some(parent.and_then(Self::clip).map_or(rect, |outer| rect.intersect(outer)))
+    }
+
+    /// The boxes of the sheets in the coordinates of the art asked about, cut to the clips around it.
+    fn boxes(&self) -> Vec<Rect> {
+        match *self {
+            Self::Sheet(rects) => rects.to_vec(),
+            Self::Clip(rect, None) => vec![rect],
+            Self::Clip(rect, Some(parent)) => parent.boxes().into_iter().map(|b| b.intersect(rect)).collect(),
+            Self::Translated(offset, parent) => parent.boxes().into_iter().map(|b| b + -offset).collect(),
+            Self::Knockout(_, _, parent) => parent.boxes(),
+        }
     }
 
     fn meets(&self, query: Rect) -> bool {
@@ -1208,6 +1251,9 @@ impl<'a> Printed<'a> {
             overflow: BTreeSet::new(),
             ruby_omitted: BTreeSet::new(),
             uncombined: None,
+            operations: Vec::new(),
+            operation_checks: Cell::new(OPERATION_CHECKS),
+            shown_in: None,
             unclipped: false,
             in_hidden: false,
             pages: &[],
@@ -1334,10 +1380,13 @@ impl<'a> Printed<'a> {
             let counted = (self.unbrushed, self.brushes_only.clone(), self.inline_art, self.placed);
             let in_hidden = self.in_hidden;
             self.in_hidden |= !n.visible;
+            let (shown_in, operations) = (self.shown_in.clone(), self.operations.len());
             // Without the brushes, nothing is left of a walk of the brushes alone.
             if !(self.unbrushed && self.brushes_only.is_some()) {
                 self.visible_contents(n, areas, in_effect);
             }
+            self.shown_in = shown_in;
+            self.operations.truncate(operations);
             (self.unbrushed, self.brushes_only, self.inline_art, self.placed) = counted;
             self.in_hidden = in_hidden;
         }
@@ -1417,6 +1466,7 @@ impl<'a> Printed<'a> {
 
     fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, enclosing_effect: bool) {
         // Masks and paint resources walk in their own context.
+        let shown_in = self.shown_in.take();
         let unbrushed = std::mem::take(&mut self.unbrushed);
         let reshaped_brushes = self.brushes_only.take();
         let brushes_only = reshaped_brushes.is_some();
@@ -1488,7 +1538,7 @@ impl<'a> Printed<'a> {
         self.live_brushes(n, areas);
         match &n.kind {
             NodeKind::Text(t) => {
-                self.note_uncombined(n, None, areas);
+                self.note_uncombined(n, None, areas, shown_in.as_deref());
                 self.text_contents(n, t, &drawn);
             }
             NodeKind::Image(im) => self.record_image(n, &self.d.shown_image(n, im)),
@@ -1558,7 +1608,8 @@ impl<'a> Printed<'a> {
                 }
                 // A hidden clipping path still clips, with its type's glyph outlines.
                 let mask = n.clipping_path().filter(|_| *clip);
-                self.note_uncombined(n, mask.map(|c| &**c), around);
+                self.note_uncombined(n, mask.map(|c| &**c), around, shown_in.as_deref());
+                self.enter_operation(n, offset, whole, around, shown_in.as_deref());
                 let hidden_clip = mask.filter(|c| !c.visible && self.hidden != HiddenArtwork::Included);
                 if whole {
                     match (hidden_clip, mask) {
@@ -1596,17 +1647,52 @@ impl<'a> Printed<'a> {
     }
 
     /// Notes in [`Printed::uncombined`] whether type, group or layer `n`, which `mask` clips, is too
-    /// complex to combine. One whose members are drawn apart outside `areas` is left out, and so is
+    /// complex to combine. One whose members are drawn apart outside `areas` or the boxes `shown_in`
+    /// ([`Printed::shown_in`]) is left out, and so are one that [does not show](Self::is_left_out) and
     /// reshaped art that is walked for its brushes alone.
-    fn note_uncombined(&mut self, n: &Node, mask: Option<&Node>, areas: Option<&PrintAreas<'_>>) {
+    fn note_uncombined(&mut self, n: &Node, mask: Option<&Node>, areas: Option<&PrintAreas<'_>>, shown_in: Option<&[Rect]>) {
         if self.brushes_only.is_some() {
             return;
         }
         let Some(mut found) = self.uncombined.filter(|found| self.in_hidden || !found.hidden_only) else { return };
-        let outside = || areas.is_some_and(|a| self.written_bounds(n).is_some_and(|b| !a.meets(b)));
+        let past = |b: Rect| areas.is_some_and(|a| !a.meets(b)) || shown_in.is_some_and(|boxes| !boxes.iter().any(|&shown| meets_rect(shown, b)));
+        let outside = || (areas.is_some() || shown_in.is_some()) && self.written_bounds(n).is_some_and(past);
         found.clip = found.clip || mask.is_some_and(clips_partly);
-        found.shape = found.shape || (leaves_members_apart(self.d, n) && !outside());
+        found.shape = found.shape || (leaves_members_apart(self.d, n) && !outside() && !self.is_left_out(n));
         self.uncombined = Some(found);
+    }
+
+    /// Whether a compound shape or Pathfinder effect around `n` leaves the same art without `n`, as a Crop
+    /// does whose front object `n` is not part of. It is not looked at for more than
+    /// [`OPERATION_CHECKS`] such pairs, nor for a hidden object.
+    fn is_left_out(&self, n: &Node) -> bool {
+        use vectorcraft_render::effects::{measuring_effects, outline_object, pathfinder_children, stroke::without_lobe_fallback};
+
+        let hook = |c: &Node| outline_object(Some(self.d), c);
+        let art = |around: &Node| without_lobe_fallback(|| measuring_effects(|| pathfinder_children(Some(self.d), around, Some(&hook))));
+        !self.in_hidden
+            && self.operations.iter().any(|around| {
+                let Some(without) = with_member_hidden(around, n) else { return false };
+                let Some(left) = self.operation_checks.get().checked_sub(1) else { return false };
+                self.operation_checks.set(left);
+                art(around) == art(&without)
+            })
+    }
+
+    /// Before the walk of the members of group or layer `n`, which lies in `areas` and in the boxes
+    /// `shown_in` around it: keeps an operation of `n` for [`Printed::operations`], and where its members
+    /// show for [`Printed::shown_in`]. That is known when `n` only moves its members by `offset` and fills
+    /// them. `whole`: they are walked without areas.
+    fn enter_operation(&mut self, n: &Node, offset: Option<Vec2>, whole: bool, areas: Option<&PrintAreas<'_>>, shown_in: Option<&[Rect]>) {
+        if self.uncombined.is_none() {
+            return;
+        }
+        if vectorcraft_render::effects::cuts_members(n) {
+            self.operations.push(n.clone());
+        }
+        let only_fills = !n.appearance.has_drawn_stroke() && n.appearance.items.iter().all(|i| i.effects().iter().all(|e| !e.visible));
+        let boxes = shown_in.map(<[Rect]>::to_vec).or_else(|| areas.filter(|_| whole).map(PrintAreas::boxes));
+        self.shown_in = offset.filter(|_| only_fills).zip(boxes).map(|(offset, boxes)| boxes.into_iter().map(|b| b + -offset).collect());
     }
 
     /// The art that the fills, strokes and effects of `n` draw, whose characters `runs` draw, and that of
@@ -3867,6 +3953,79 @@ mod tests {
             let pages = [Rect::new(0.0, 0.0, 600.0, 600.0), Rect::new(700.0, 0.0, 1300.0, 600.0)];
             let warned = pages.map(|page| export_type_warnings(doc, &doc.layers, Some(&[page])).iter().any(|w| w == MEMBERS_APART));
             assert_eq!(warned, [expected, false], "{count} bars each way, {id}, visible {visible}");
+        }
+    }
+
+    /// Whether an export of `page`, with `n` as the only object of `doc`, says that the members of an
+    /// operation are apart.
+    fn warns_of_members_apart(doc: &mut Document, n: &Node, page: Rect) -> bool {
+        *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![Arc::new(n.clone())];
+        export_type_warnings(doc, &doc.layers, Some(&[page])).iter().any(|w| w == MEMBERS_APART)
+    }
+
+    /// A black path over `rects`.
+    fn black_boxes(id: u64, rects: impl IntoIterator<Item = Rect>) -> Arc<Node> {
+        let black = vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
+        let subpaths = rects.into_iter().flat_map(|r| craft_geom::shapes::rectangle(r).subpaths).collect();
+        Arc::new(Node::path(NodeId(id), PathData::new(subpaths), black))
+    }
+
+    fn pathfinder(id: &str, params: Value) -> Effect {
+        Effect { id: id.into(), params, visible: true }
+    }
+
+    /// Group 1000 with an Add effect on 1,100 bars across and 1,100 down, from 0 to 550 pt, too many to
+    /// combine.
+    fn refused_add() -> Arc<Node> {
+        let at = |i: u32| f64::from(i) * 0.5;
+        let across = black_boxes(1001, (0..1100).map(|i| Rect::new(0.0, at(i), 550.0, at(i) + 0.25)));
+        let down = black_boxes(1002, (0..1100).map(|i| Rect::new(at(i), 0.0, at(i) + 0.25, 550.0)));
+        let mut add = Node::group(NodeId(1000), vec![across, down]);
+        add.appearance.effects.push(pathfinder("pathfinder.add", json!({})));
+        Arc::new(add)
+    }
+
+    /// An operation too complex to combine in a group with a fill is reported for the page that shows it
+    /// and not for the one that shows only another member, also when the group is moved. With a stroke of
+    /// the group, which can reach the page, it is reported for both.
+    #[test]
+    fn an_operation_off_the_page_in_a_filled_group_is_not_reported() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut filled = Node::group(NodeId(1003), vec![refused_add(), black_boxes(1004, [Rect::new(700.0, 0.0, 750.0, 50.0)])]);
+        filled.appearance = black_boxes(1005, []).appearance.clone();
+        let mut moved = filled.clone();
+        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 1000}), visible: true });
+        let mut stroked = filled.clone();
+        stroked.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(vectorcraft_doc::color::Color::BLACK), 2.0)));
+        for (what, n, x, expected) in
+            [("filled", &filled, 0.0, [true, false]), ("moved", &moved, 1000.0, [true, false]), ("stroked", &stroked, 0.0, [true, true])]
+        {
+            let pages = [Rect::new(x, 0.0, x + 600.0, 600.0), Rect::new(x + 690.0, 0.0, x + 800.0, 600.0)];
+            assert_eq!(pages.map(|page| warns_of_members_apart(doc, n, page)), expected, "{what}");
+            let around = Node::group(NodeId(1006), vec![Arc::new(n.clone())]);
+            assert_eq!(pages.map(|page| warns_of_members_apart(doc, &around, page)), expected, "{what}, in a group");
+        }
+    }
+
+    /// An operation too complex to combine is not reported when the one around it leaves nothing of it:
+    /// Crop that applies after the paint keeps only the filled object in front.
+    #[test]
+    fn an_operation_that_the_one_around_it_removes_is_not_reported() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let front = black_boxes(1003, [Rect::new(20.0, 20.0, 60.0, 60.0)]);
+        let nested = Arc::new(Node::group(NodeId(1004), vec![refused_add()]));
+        for (what, behind) in [("a member", refused_add()), ("in a member", nested)] {
+            for (cropped, expected) in [(true, false), (false, true)] {
+                let mut group = Node::group(NodeId(1005), vec![behind.clone(), front.clone()]);
+                let crop = pathfinder("pathfinder.crop", json!({"afterPaint": true}));
+                group.appearance.effects.push(Effect { visible: cropped, ..crop });
+                let page = Rect::new(0.0, 0.0, 600.0, 600.0);
+                assert_eq!(warns_of_members_apart(doc, &group, page), expected, "{what}, cropped {cropped}");
+            }
         }
     }
 

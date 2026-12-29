@@ -4141,12 +4141,12 @@ impl SymbolNodes {
     }
 
     /// Save the current symbol art count before an attempt that may be discarded.
-    fn count(&self) -> u64 {
+    pub(crate) fn count(&self) -> u64 {
         self.count.get()
     }
 
     /// Restore a saved count from before a discarded attempt if it was within the allowance.
-    fn restore(&self, count: u64) {
+    pub(crate) fn restore(&self, count: u64) {
         if count <= SYMBOL_ART_MAX_NODES {
             self.count.set(count);
         }
