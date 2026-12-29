@@ -98,7 +98,10 @@ The signer reads the policy from `nightly-signer`, so a candidate is admitted on
   `nightly-signer` alongside `release` before the first dispatch.
 - `.github/workflows/nightly-dispatch.yml`: transport only, never authorization. It forwards only
   a first-attempt scheduled producer to `nightly-sign.yml` on `nightly-signer`, after the
-  SonarCloud check on the producer's commit has completed.
+  SonarCloud check on the producer's commit has completed. When the first attempt of the SonarCloud
+  run failed, timed out or was canceled and the check has not completed 10 minutes after the
+  dispatcher first saw the run ended, it asks GitHub once to rerun that run's failed jobs and waits
+  for the check again. The whole wait is at most 340 minutes.
 - `.github/workflows/sonarcloud.yml`: analyzes main only at the commit a nightly builds. It starts
   when the producer starts and fails when main has moved past the producer's commit. Pull requests
   are not analyzed; a person can start an analysis of a branch by hand.
@@ -121,7 +124,8 @@ The signer reads the policy from `nightly-signer`, so a candidate is admitted on
   is `release.yml`.
 - `nightly-dispatch.yml` keeps its exact context guard, a `workflow_run`-only trigger and a
   `refs/heads/nightly-signer` request, and sends that request only after the SonarCloud check on
-  the producer's commit has completed.
+  the producer's commit has completed. It asks for at most one rerun of that commit's failed
+  SonarCloud run.
 
 ## The app side of a Nightly build
 
