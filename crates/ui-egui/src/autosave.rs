@@ -15,7 +15,8 @@
 //! automatic save or for File → Save, the document is not saved automatically while the file stays
 //! the version it was asked about; a newer change to the file is asked about again. A location
 //! that refuses the write is reported once, as any failed save is but without File → Save's Save As
-//! offer, and that document is not saved automatically to that file again until a save the user asks for. A round waits
+//! offer, and that document is not saved automatically to that file again until a save the user or
+//! an agent asks for writes that file, or File → Save or a save panel starts a save of it. A round waits
 //! while an agent's request runs, and says so once on the status bar. While the file of a save
 //! started here is compared, anything that would make the save wait (another document in front, a
 //! Close or Quit, a dialog or file picker, a recording, script, plug-in run or undo group) cancels
@@ -96,6 +97,28 @@ pub(crate) fn save_ended(app: &mut VectorcraftApp, uid: u64, path: &str, failed:
     false
 }
 
+/// A save of document `uid` wrote the file at `path`: when its automatic save to that file was
+/// refused, the document is saved automatically to it again. Every save that the app's save plan
+/// writes ends here, so this covers the ones that do not start through [`hand_over`]: an agent's
+/// `file.save`, a save to a given path, and the saves of Close, Quit and Package. A copy written to
+/// another file leaves the refusal in place. The engine's `document.save` ends at
+/// [`io::save::engine_saves`].
+pub(crate) fn save_written(app: &mut VectorcraftApp, uid: u64, path: &str) {
+    app.autosave.refused.retain(|(u, f)| *u != uid || !same_file(f, path));
+}
+
+/// Whether `a` and `b` name the same file, also through a relative path, `..` or a link.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_file(a: &str, b: &str) -> bool {
+    io::save::same_file(Path::new(a), Path::new(b))
+}
+
+/// The web version makes no automatic saves, so it refuses none.
+#[cfg(target_arch = "wasm32")]
+fn same_file(a: &str, b: &str) -> bool {
+    a == b
+}
+
 /// The changed-on-disk question about document `uid`'s file at `path` was canceled, asked when the
 /// file had `stamp`: the save ended without writing, and the document is not saved automatically
 /// while the file keeps that stamp. A file that could not be stamped is not remembered.
@@ -122,15 +145,19 @@ fn still_declined(app: &VectorcraftApp, uid: u64, path: &str) -> bool {
 }
 
 /// Whether document `uid`'s automatic save, started while nothing was under way, has been
-/// overtaken since: the preference is off, agents can control the window, another document is in front, or a drag, recording, undo group, plug-in run, script,
-/// dialog, file picker, Close or Quit has begun. The save flow holds such a save ([`io::save`]) and
-/// the next [`frame`] cancels it, so it never resumes on a comparison of the file that has gone stale.
+/// overtaken since: the preference is off, agents can control the window, another document is in
+/// front, the save would wait for fonts or end typing ([`fonts_hold`]), or a drag, recording, undo
+/// group, plug-in run, script, dialog, file picker, Close or Quit has begun. The save flow holds
+/// such a save ([`io::save`]) and the next [`frame`] cancels it, so it never resumes on a comparison
+/// of the file that has gone stale.
 pub(crate) fn overtaken(app: &VectorcraftApp, uid: u64) -> bool {
     !app.session.prefs.save_to_file_automatically
         || agents_can_act(app)
+        || fonts_hold(app)
         || app.session.active().map(|d| d.uid) != Some(uid)
         || app.ui.recording.is_some()
         || app.closing.is_some()
+        || app.close_waits.any()
         || app.dialog_has_keys()
         || app.file_dialog_open()
         || app.session.script_running()
@@ -153,6 +180,7 @@ const RETRY: f64 = 1.0;
 /// passed and it can be saved without asking → in how many seconds the timer wants the next frame
 /// (none while the preference is off).
 pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
+    io::save::engine_saves(app);
     let pending = std::mem::take(&mut app.autosave.started);
     for uid in pending {
         if !io::save::checking(app, uid) {
@@ -201,13 +229,21 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     Some(interval)
 }
 
+/// Whether a save now would wait for the installed fonts' first scan, or end typing to lay the
+/// document out again in changed fonts ([`vectorcraft_engine::Session::finish_fonts`]).
+fn fonts_hold(app: &VectorcraftApp) -> bool {
+    app.session.awaits_fonts() || (app.session.typing_in_progress() && app.session.type_out_of_date())
+}
+
 /// Whether something under way would be cut into by a save now. Typing (the Type tool's open
-/// interaction) is not: File → Save saves it too.
+/// interaction) is not, unless the save would end it ([`fonts_hold`]): File → Save saves it too.
 fn busy(app: &VectorcraftApp) -> bool {
     agents_can_act(app)
         || app.closing.is_some()
+        || app.close_waits.any()
         || app.ui.recording.is_some()
         || app.session.plugin_calls_open()
+        || fonts_hold(app)
         || crate::plugin_runs::any_running(app)
         || app.dialog_has_keys()
         || app.file_dialog_open()
@@ -273,7 +309,7 @@ pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
     if !app.session.active().is_some_and(|st| st.is_dirty()) {
         // `saves_quietly` allowed the save for the pending draft alone. Nothing to validate: the
         // save that follows is File → Save's in-place one, which `saves_quietly` has checked.
-        let _ = crate::panels::svg_source::flush_for_save(app, |_| Ok(()));
+        let _ = crate::panels::svg_source::prepare_for_save(app, |_| Ok(()));
         if !app.session.active().is_some_and(|st| st.is_dirty()) {
             return false;
         }

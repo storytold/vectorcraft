@@ -164,7 +164,7 @@ mod tests {
         assert!(at.join("LICENSE.txt").exists() && !at.join("LICENSE.html").exists());
     }
 
-    /// The real hook on the real list: every `startup` and `demand` face (Gujarati and Lao included) lands
+    /// The real hook on the real list: every listed interface face lands
     /// in the packaged site under its content-addressed URL, byte for byte the file the manifest
     /// hashes. Needs a craft-fonts checkout in `CRAFT_FONTS_DIR`; skips without one unless
     /// `CRAFT_FONTS_REQUIRED=1`.
@@ -184,19 +184,24 @@ mod tests {
         let list = std::fs::read_to_string(root.join("crates/text/web-fonts.txt")).unwrap();
         let manifest = std::fs::read_to_string(dir.join("fonts/manifest.txt")).unwrap();
         let mut checked = Vec::new();
-        for e in list::parse_list(&list).unwrap().into_iter().filter(|e| e.startup || e.demand) {
+        for e in list::parse_list(&list).unwrap().into_iter().filter(|e| e.interface) {
             let row = manifest
                 .lines()
                 .map(|l| l.split(" | ").map(str::trim).collect::<Vec<_>>())
                 .find(|r| r.first() == Some(&e.family) && r.get(1) == Some(&e.style));
             let Some(row) = row else { continue }; // an older craft-fonts lacks it; build.rs skips it too
             let url = list::url(row[6], row[2]);
-            let bytes = std::fs::read(site.path().join(&url)).unwrap_or_else(|err| panic!("{url}: {err}"));
+            let dest = site.path().join(&url);
+            let bytes = std::fs::read(&dest).unwrap_or_else(|err| panic!("{url}: {err}"));
             assert_eq!(sha256::hex(&bytes), row[6], "{url} differs from the manifest");
+            let licence = Path::new(row[5]).file_stem().unwrap().to_string_lossy();
+            let published = std::fs::read(dest.with_file_name(format!("{licence}.txt"))).unwrap();
+            assert_eq!(published, std::fs::read(dir.join(row[5])).unwrap(), "{url}: adjacent licence");
             checked.push(e.family.to_owned());
         }
-        // An older craft-fonts without the Gujarati, Lao, Hebrew or Tamil face stays valid; one that has it must publish it.
-        for family in ["Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil"] {
+        // An older craft-fonts may lack a face. One that provides it must
+        // publish it.
+        for family in ["NanumGothic", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans CJK SC"] {
             if manifest.lines().any(|l| l.starts_with(&format!("{family} | Regular |"))) {
                 assert!(checked.iter().any(|f| f == family), "{family} was not published: {checked:?}");
             }

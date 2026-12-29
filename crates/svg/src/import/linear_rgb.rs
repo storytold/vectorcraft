@@ -37,21 +37,33 @@ pub(super) fn linear_rgb_ids(xml: &roxmltree::Document, tree: &usvg::Tree) -> Ha
     if linear.is_empty() {
         return linear;
     }
+    let copies = for_copies(tree, &named, |id| linear.contains(id).then_some(()));
+    linear.extend(copies.into_iter().map(|(id, ())| id));
+    linear
+}
+
+/// The ids of the copies usvg made of the gradients of the file, whose ids are `named`, each with
+/// what `own` gives for the id of the gradient it is a copy of: the ones with the same stops and
+/// geometry, when `own` gives one thing for all of them.
+pub(super) fn for_copies<T: Clone + PartialEq>(tree: &usvg::Tree, named: &HashSet<&str>, own: impl Fn(&str) -> Option<T>) -> Vec<(String, T)> {
     let gradients = || {
         let lin = tree.linear_gradients().iter().map(|g| (g.id(), signature(g, &[g.x1(), g.y1(), g.x2(), g.y2()])));
         let rad = tree.radial_gradients().iter().map(|g| (g.id(), signature(g, &[g.cx(), g.cy(), g.r().get(), g.fx(), g.fy(), g.fr().get()])));
         lin.chain(rad)
     };
-    // Each original gradient's look → whether all the originals that look so are linearRGB.
-    let mut by_look: HashMap<Vec<u32>, bool> = HashMap::new();
+    let mut by_look: HashMap<Vec<u32>, Option<T>> = HashMap::new();
     for (id, sig) in gradients().filter(|(id, _)| named.contains(id)) {
-        let is_linear = linear.contains(id);
-        by_look.entry(sig).and_modify(|v| *v &= is_linear).or_insert(is_linear);
+        let given = own(id);
+        by_look
+            .entry(sig)
+            .and_modify(|v| {
+                if *v != given {
+                    *v = None;
+                }
+            })
+            .or_insert_with(|| given.clone());
     }
-    let copies: Vec<String> =
-        gradients().filter(|(id, sig)| !named.contains(id) && by_look.get(sig) == Some(&true)).map(|(id, _)| id.to_string()).collect();
-    linear.extend(copies);
-    linear
+    gradients().filter(|(id, _)| !named.contains(id)).filter_map(|(id, sig)| Some((id.to_string(), by_look.get(&sig)?.clone()?))).collect()
 }
 
 /// What tells two usvg gradients apart but for their id, units and transform (what usvg changes
@@ -72,8 +84,8 @@ fn signature(g: &usvg::BaseGradient, geom: &[f32]) -> Vec<u32> {
 }
 
 /// `stops`, mixed in linear light: between each two stops, stops where the display-RGB line
-/// strays from the linear-light mix (opacity still mixes evenly). Spans with a moved midpoint
-/// (only our own export writes those, never with linearRGB) keep their midpoint unbaked.
+/// strays from the linear-light mix (opacity still mixes evenly). Spans with a moved midpoint keep
+/// it unbaked; the import leaves the stops of such midpoints as they are in a linearRGB gradient.
 pub(super) fn bake(stops: Vec<GradientStop>) -> Vec<GradientStop> {
     let mut out: Vec<GradientStop> = Vec::with_capacity(stops.len());
     let mut it = stops.into_iter().peekable();
@@ -81,35 +93,35 @@ pub(super) fn bake(stops: Vec<GradientStop>) -> Vec<GradientStop> {
         let next = it.peek().cloned();
         out.push(a.clone());
         let Some(b) = next else { break };
-        if b.offset <= a.offset || (a.midpoint - 0.5).abs() > 1e-6 || a.color.to_rgb() == b.color.to_rgb() {
+        let (p, q) = (a.color.to_rgb(), b.color.to_rgb());
+        if b.offset <= a.offset || (a.midpoint - 0.5).abs() > 1e-6 || p == q {
             continue;
         }
         let mut ts = Vec::new();
-        steps(&a.color, &b.color, (0.0, 1.0), 1, &mut ts);
+        steps(p, q, (0.0, 1.0), 1, &mut ts);
         let room = MAX_STOPS.saturating_sub(out.len() + it.len());
         for t in ts.into_iter().take(room) {
             let opacity = a.opacity + (b.opacity - a.opacity) * t;
-            out.push(GradientStop { opacity, ..GradientStop::new(a.offset + (b.offset - a.offset) * t, mix(&a.color, &b.color, t)) });
+            let color = Color::from_display_rgb(mix(p, q, t));
+            out.push(GradientStop { opacity, ..GradientStop::new(a.offset + (b.offset - a.offset) * t, color) });
         }
     }
     out
 }
 
-/// `a` and `b` mixed at `t` (0..1) in linear light, as display RGB.
-fn mix(a: &Color, b: &Color, t: f32) -> Color {
-    let (p, q) = (a.to_rgb(), b.to_rgb());
-    let ch = |k: usize| {
-        let (x, y) = (srgb_to_linear(p[k]), srgb_to_linear(q[k]));
+/// The display colors `a` and `b` mixed at `t` (0..1) in linear light, as a display color.
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [0, 1, 2].map(|k| {
+        let (x, y) = (srgb_to_linear(a[k]), srgb_to_linear(b[k]));
         let v = linear_to_srgb(x + (y - x) * t);
         if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
-    };
-    Color::rgb(ch(0), ch(1), ch(2))
+    })
 }
 
 /// The mix positions (after `t0`, before `t1`) between which display RGB mixed straight stays
-/// within [`TOLERANCE`] of the linear-light mix of `a` and `b`, in order.
-fn steps(a: &Color, b: &Color, (t0, t1): (f32, f32), depth: u32, out: &mut Vec<f32>) {
-    let at = |t: f32| mix(a, b, t).to_rgb();
+/// within [`TOLERANCE`] of the linear-light mix of the display colors `a` and `b`, in order.
+fn steps(a: [f32; 3], b: [f32; 3], (t0, t1): (f32, f32), depth: u32, out: &mut Vec<f32>) {
+    let at = |t: f32| mix(a, b, t);
     let (c0, c1) = (at(t0), at(t1));
     let stray = [0.25, 0.5, 0.75]
         .into_iter()
@@ -149,6 +161,23 @@ mod tests {
         assert!(baked.windows(2).all(|w| w[0].offset <= w[1].offset));
     }
 
+    /// Under a working RGB space other than sRGB, the added stops show the linear-light mix of the
+    /// colors the gradient's own stops show.
+    #[test]
+    fn baked_stops_show_the_mix_under_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let (a, b) = (Color::rgb(0.1, 0.15, 0.2), Color::rgb(0.6, 0.5, 0.4));
+            let baked = bake(vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+            assert!(baked.len() > 2, "{}", baked.len());
+            for s in &baked {
+                let (got, want) = (s.color.to_rgb(), mix(a.to_rgb(), b.to_rgb(), s.offset));
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "at {}: {got:?}, not {want:?}", s.offset);
+            }
+        });
+    }
+
     #[test]
     fn equal_colours_and_moved_midpoints_stay_as_they_are() {
         let same = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)];
@@ -161,7 +190,7 @@ mod tests {
     fn opacity_mixes_evenly_and_the_stop_count_is_capped() {
         let a = GradientStop { opacity: 0.0, ..GradientStop::new(0.0, Color::BLACK) };
         let baked = bake(vec![a, GradientStop::new(1.0, Color::WHITE)]);
-        assert!(baked.iter().all(|s| (s.opacity - s.offset).abs() < 1e-5));
+        assert!(baked.len() > 1 && baked.iter().all(|s| (s.opacity - s.offset).abs() < 1e-5));
         let many: Vec<GradientStop> =
             (0..3000).map(|i| GradientStop::new(i as f32 / 2999.0, if i % 2 == 0 { Color::BLACK } else { Color::WHITE })).collect();
         let baked = bake(many);

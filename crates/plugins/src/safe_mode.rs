@@ -616,6 +616,7 @@ mod marker {
         }
         *PREVIOUS.lock().unwrap_or_else(|e| e.into_inner()) = previous.clone();
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        // test-lint: allow random-source it names this launch's files, and the lock tells whether the launch still runs
         let token = format!("{}-{nanos:x}", std::process::id());
         let lock = std::fs::create_dir_all(dir)
             .and_then(|()| File::options().create(true).truncate(false).read(true).write(true).open(lock_path(dir, &token)));

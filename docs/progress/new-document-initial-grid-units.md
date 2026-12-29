@@ -1,0 +1,1 @@
+New Document seeds its session memory from the units actually shown before its first frame. Registered unit edits now apply the same pixel-grid transition before drawing as they do afterward, while preserving later explicit grid choices and the Recent entry's identity units.

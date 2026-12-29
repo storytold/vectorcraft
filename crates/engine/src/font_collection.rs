@@ -1,9 +1,8 @@
 use crate::cmd::{bad, fileio};
-use crate::font_export::{Style, export_saved, saved_family_style};
+use crate::font_export::{Style, export_saved, saved_family, saved_family_style};
 use serde_json::{Value, json};
+pub use vectorcraft_font::MAX_FONT_COLLECTION_BYTES;
 
-/// The largest TTC or OTC file `document.exportFontCollection` writes.
-pub const MAX_FONT_COLLECTION_BYTES: usize = 128 * 1024 * 1024;
 const CMD: &str = "document.exportFontCollection";
 /// The family styles a collection can hold, in face order.
 pub const STYLES: [Style; 4] = [Style::Regular, Style::Italic, Style::Bold, Style::BoldItalic];
@@ -16,17 +15,32 @@ pub struct FontCollection {
     pub styles: Vec<Style>,
 }
 
+/// Reads the saved family and style, naming the drawing in any error's detail line.
+fn drawing_family_style(drawing: &crate::DocState) -> Result<(String, Style), String> {
+    saved_family_style(&drawing.doc).map_err(|mut error| {
+        let title = drawing.title();
+        if let Some((message, detail)) = error.split_once('\n') {
+            let end = message.len() + 1 + detail.find('\n').unwrap_or(detail.len());
+            error.insert_str(end, &format!(" ({title})"));
+        } else {
+            error.push_str(&format!("\n({title})"));
+        }
+        error
+    })
+}
+
 /// The open drawings that make up the active drawing's family: every drawing whose saved family
-/// matches the active drawing's, ordered Regular, Italic, Bold and Bold Italic.
+/// matches the active drawing's, ordered Regular, Italic, Bold and Bold Italic. An error when the
+/// other font settings of one of them cannot be read.
 fn family_documents(session: &crate::Session) -> Result<Vec<usize>, String> {
     let active = session.doc().map_err(|e| e.to_string())?;
-    let (family, _) = saved_family_style(&active.doc).ok_or("Save font settings in each drawing of the collection.")?;
-    let mut members: Vec<(Style, usize)> = session
-        .documents()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, st)| saved_family_style(&st.doc).filter(|(name, _)| *name == family).map(|(_, style)| (style, index)))
-        .collect();
+    let (family, _) = drawing_family_style(active)?;
+    let mut members: Vec<(Style, usize)> = Vec::new();
+    for (index, st) in session.documents().iter().enumerate() {
+        if saved_family(&st.doc) == Some(family.as_str()) {
+            members.push((drawing_family_style(st)?.1, index));
+        }
+    }
     members.sort_by_key(|&(style, index)| (STYLES.iter().position(|&s| s == style), index));
     Ok(members.into_iter().map(|(_, index)| index).collect())
 }
@@ -60,7 +74,7 @@ pub fn collection_documents(session: &crate::Session, format: &str, documents: O
     let mut styles = Vec::with_capacity(documents.len());
     for &index in &documents {
         let st = session.documents().get(index).ok_or("Choose open drawings for the collection.")?;
-        let (name, style) = saved_family_style(&st.doc).ok_or("Save font settings in each drawing of the collection.")?;
+        let (name, style) = drawing_family_style(st)?;
         if family.get_or_insert_with(|| name.clone()) != &name {
             return Err("Use the same family name in each drawing of the collection.".into());
         }
@@ -93,8 +107,11 @@ pub fn export_collection(session: &crate::Session, format: &str, documents: Opti
     Ok(FontCollection { bytes, documents, styles })
 }
 
-pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+/// Checks the format, `acknowledgeLoss` and `documents` that `p` gives, as the command does before
+/// it reads any drawing, and returns the format and the listed drawing indices.
+fn options(p: &Value) -> crate::Result<(&str, Option<Vec<usize>>)> {
     let format = p.get("format").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(|| bad(CMD, "Specify a font collection format."))?;
+    face_format(format).map_err(|e| bad(CMD, e))?;
     if p.get("acknowledgeLoss").is_some_and(|v| !v.is_boolean()) {
         return Err(bad(CMD, "acknowledgeLoss must be a boolean."));
     }
@@ -116,6 +133,16 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
             Ok(indices)
         })
         .transpose()?;
+    Ok((format, documents))
+}
+
+/// Checks the options a batch step gives before the batch opens a source file or selects a data set.
+pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
+    options(p).map(|_| ())
+}
+
+pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    let (format, documents) = options(p)?;
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "Specify a nonempty path."))).transpose()?;
     if let Some(dest) = path {
         crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
@@ -135,12 +162,17 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
     }
     let collection = export_collection(session, format, documents.as_deref()).map_err(|e| bad(CMD, e))?;
     let styles: Vec<_> = collection.styles.iter().map(|style| style.label()).collect();
-    fileio::write_or_return(path, &collection.bytes, json!({"format":format,"documents":collection.documents,"styles":styles}))
+    let result = fileio::write_or_return(path, &collection.bytes, json!({"format":format,"documents":collection.documents,"styles":styles}))?;
+    if path.is_some() {
+        session.journal_query();
+    }
+    Ok(result)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::font_export::{KEY, UNREADABLE_SETTINGS};
     use craft_geom::{Affine, PathData, Rect, Shape};
     use vectorcraft_doc::{Appearance, Document, Node};
 
@@ -164,14 +196,15 @@ mod tests {
         Ok(())
     }
 
-    fn faces(data: &[u8]) -> Vec<(String, usize)> {
+    fn faces(data: &[u8]) -> crate::Result<Vec<(String, usize)>> {
         let count = ttf_parser::fonts_in_collection(data).unwrap_or(0);
         (0..count)
-            .filter_map(|index| {
-                let face = ttf_parser::Face::parse(data, index).ok()?;
-                let name = face.names().into_iter().find(|record| record.name_id == 4).and_then(|record| record.to_string())?;
+            .map(|index| {
+                let face = ttf_parser::Face::parse(data, index).map_err(|e| bad(CMD, e.to_string()))?;
+                let name = face.names().into_iter().find(|record| record.name_id == 4).and_then(|record| record.to_string());
+                let name = name.ok_or_else(|| bad(CMD, "a face without a full name"))?;
                 let glyf = face.raw_face().table(ttf_parser::Tag::from_bytes(b"glyf")).map_or(0, |table| table.as_ptr() as usize);
-                Some((name, glyf))
+                Ok((name, glyf))
             })
             .collect()
     }
@@ -190,11 +223,45 @@ mod tests {
         assert_eq!(result["documents"], json!([1, 0]));
         let data = decoded(&result);
         assert!(data.starts_with(b"ttcf"));
-        let faces = faces(&data);
+        let faces = faces(&data)?;
         let names: Vec<_> = faces.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["Poster Regular", "Poster Bold"]);
         assert_ne!(faces[0].1, 0);
         assert_eq!(faces[0].1, faces[1].1, "identical outlines share one glyf table");
+        Ok(())
+    }
+
+    #[test]
+    fn only_successful_collection_file_exports_are_recorded_as_actions() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        drawing(&mut session, "Poster", "regular")?;
+        drawing(&mut session, "Poster", "bold")?;
+        drawing(&mut session, "Other", "regular")?;
+        drawing(&mut session, "Other", "bold")?;
+        session.set_active(0);
+        let folder = vectorcraft_testkit::TempDir::new("font-collection-journal");
+        let start = session.journal.len();
+        let mut params = json!({"format": "ttc", "documents": [0, 1]});
+
+        assert!(session.execute(CMD, &params)?["dataBase64"].is_string());
+        assert!(session.journal_for_action(start).is_empty());
+
+        params["path"] = json!(folder.join("missing").join("poster.ttc"));
+        assert!(session.execute(CMD, &params).is_err());
+        assert!(session.journal_for_action(start).is_empty());
+
+        let path = folder.join("poster.ttc");
+        params["path"] = json!(path);
+        session.execute(CMD, &params)?;
+        assert!(path.is_file());
+        let step = json!({"format": "ttc", "path": path});
+        assert_eq!(session.journal_for_action(start), [(CMD.to_owned(), step.clone())], "the step leaves out the drawing indices");
+
+        // Played with a drawing of another family active, the step exports that family.
+        session.set_active(3);
+        assert_eq!(session.execute(CMD, &step)?["documents"], json!([2, 3]));
+        let names: Vec<_> = faces(&std::fs::read(&path).map_err(|e| bad(CMD, e.to_string()))?)?.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["Other Regular", "Other Bold"]);
         Ok(())
     }
 
@@ -207,7 +274,7 @@ mod tests {
         let result = session.execute(CMD, &json!({"format":"otc","documents":[2, 0]}))?;
         assert_eq!(result["styles"], json!(["Bold Italic", "Regular"]));
         let data = decoded(&result);
-        let names: Vec<_> = faces(&data).into_iter().map(|(name, _)| name).collect();
+        let names: Vec<_> = faces(&data)?.into_iter().map(|(name, _)| name).collect();
         assert_eq!(names, ["Poster Bold Italic", "Poster Regular"]);
         for index in 0..2 {
             let face = ttf_parser::Face::parse(&data, index).map_err(|e| bad(CMD, e.to_string()))?;
@@ -266,6 +333,24 @@ mod tests {
         assert!(error(&mut session, json!({"format":"ttf","documents":[0, 2]})).contains("TTC or OTC"));
         assert!(error(&mut session, json!({"format":"ttc","documents":[0, 1, 2, 3, 3]})).contains("two to four drawings"));
         assert!(error(&mut session, json!({"format":"ttc","sample":"AB"})).contains("unknown parameter `sample`"));
+        Ok(())
+    }
+
+    /// A drawing of the family whose other settings cannot be read stops the collection instead of being left out.
+    #[test]
+    fn a_family_drawing_with_unreadable_settings_stops_the_collection() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        drawing(&mut session, "Poster", "bold")?;
+        let mut unreadable = session.doc()?.doc.as_ref().clone();
+        unreadable.title = "Poster Bold".into();
+        unreadable.unknown.insert(KEY.into(), json!({"family": "Poster", "margin": "wide"}));
+        session.add_document(unreadable, None);
+        drawing(&mut session, "Poster", "regular")?;
+        for params in [json!({"format": "ttc"}), json!({"format": "ttc", "documents": [1, 2]})] {
+            let error = session.execute(CMD, &params).err().map(|error| error.to_string()).unwrap_or_default();
+            assert!(error.contains(UNREADABLE_SETTINGS), "{error}");
+            assert!(error.lines().nth(1).is_some_and(|detail| detail.contains("wide") && detail.ends_with(" (Poster Bold)")), "{error}");
+        }
         Ok(())
     }
 }

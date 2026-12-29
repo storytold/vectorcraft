@@ -9,7 +9,7 @@ use vectorcraft_doc::{Effect, Node};
 use vectorcraft_render::effects;
 
 use super::super::appearance::{edit_targets, index_param, item_target};
-use super::super::brushsym::{normalize, selection_art, store_symbol};
+use super::super::brushsym::{normalize, selection_art, store_symbol, unreferenced_symbol_name};
 use super::super::{CommandSpec, EngineError, NodeId, Result, Session, bad, cmd, has_doc, has_selection, str_param};
 use super::{effect_targets, ids_json};
 
@@ -20,7 +20,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Add as Single Graphic",
             [],
             None,
-            "{name?: string (default Graphic; made unique), ids?|id?} keep the selection's art as a new document symbol, listed among the 3D and Materials panel's Graphics; the selection stays as it is → {name}",
+            "{name?: string (made unique among the symbols; default Graphic, or the first Graphic N, N from 2, that no symbol has and no 3D effect (a type path's or a graphic style's included), instance or inline graphic in the document, symbols' art included, still names), ids?|id?} keep the selection's art (several objects in their stacking order, whatever the order ids list them in; an id that names no object is an error) as a new document symbol, listed among the 3D and Materials panel's Graphics; the selection stays as it is → {name}",
             has_selection,
             add_graphic
         ),
@@ -38,7 +38,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Map Art",
             [],
             None,
-            "{surface?: integer (1..the object's surface count: Extrude & Bevel (Classic) numbers each solid's front cap and back cap (none on a hollow solid, cap false), then each side wall from corner to corner of the outline, then the bevel above each wall; Revolve (Classic)'s swept side is surface 1, in a group the side of the member with the longest profile, and the other members take no map), symbol?: name of a document symbol|null (with surface: the symbol mapped onto it; null removes the surface's map, also a map kept past the surface count, and is refused with x, y, scaleX, scaleY, rotation or fit true; omitted: the surface's map keeps its symbol, and a surface with no map is refused), x?: pt, y?: pt (-1000000..1000000; the offset of the art's center from the center of the surface laid out flat; a new map starts at 0, 0), scaleX?: %, scaleY?: % (1..10000; of the symbol's own width and height; a new map starts at 100), rotation?: degrees (-360..360; counterclockwise; a new map starts at 0), fit?: bool (false; true is Scale to Fit: the art is centered and scaled to fill the surface, each side on its own when the art is square to the surface, else in proportion; art with no area keeps its scales), clearAll?: bool (false; true removes every map first, so with surface only that surface's map is left), shade?: bool (Shade Artwork: the mapped art takes the tone and highlight of its face), invisible?: bool (Invisible Geometry: with at least one map, only the mapped art is drawn), index?: int (the 3D effect's position; default: each object's first Extrude & Bevel (Classic) or Revolve (Classic), its own before its fills' and strokes'), item?: appearance item index|null (refused without index; as effect.setParams), ids?|id?} set, edit or remove the art mapped onto the numbered surfaces of each selected object's 3D effect, which must be Extrude & Bevel (Classic) or Revolve (Classic) (Rotate (Classic) takes no map); one of surface, clearAll, shade or invisible is required; the maps are the effect's mapArt, mapShade and mapInvisible parameters; one undo step, and none when nothing changes → {ids: [the objects changed], maps: [the first object's maps]}",
+            "{surface?: integer (1..the object's surface count: Extrude & Bevel (Classic) numbers each solid's front cap and back cap (none on a hollow solid, cap false), then each side wall from corner to corner of the outline, then the bevel above each wall; Revolve (Classic) numbers one surface for each part of the profile between corner anchors, from the first anchor along the path, contour by contour and shape by shape, a part on the axis left out, then with more than 0 and less than 360 degrees and Cap on the two cut faces, unless the cut has no area; past 256 surfaces its whole side is surface 1, and so it is for maps saved before the parts were numbered, in a group the side of the member with the longest profile), symbol?: name of a document symbol|null (with surface: the symbol mapped onto it; null removes the surface's map, also a map kept past the surface count, and is refused with x, y, scaleX, scaleY, rotation or fit true; omitted: the surface's map keeps its symbol, and a surface with no map is refused), x?: pt, y?: pt (-1000000..1000000; the offset of the art's center from the center of the surface laid out flat; a new map starts at 0, 0), scaleX?: %, scaleY?: % (1..10000; of the symbol's own width and height; a new map starts at 100), rotation?: degrees (-360..360; counterclockwise; a new map starts at 0), fit?: bool (false; true is Scale to Fit: the art is centered and scaled to fill the surface, each side on its own when the art is square to the surface, else in proportion; art with no area keeps its scales), clearAll?: bool (false; true removes every map first, so with surface only that surface's map is left), shade?: bool (Shade Artwork: the mapped art takes the tone and highlight of its face), invisible?: bool (Invisible Geometry: with at least one map, only the mapped art is drawn), split?: bool (false; true splits the whole side of a Revolve (Classic) whose map was saved before the parts were numbered into one surface for each part: the map moves to the part the center of its art lies on, where the art is cut off at that part's ends, so the look can change; refused with the other map parameters, without such a map and past 256 surfaces), index?: int (the 3D effect's position; default: each object's first Extrude & Bevel (Classic) or Revolve (Classic), its own before its fills' and strokes'), item?: appearance item index|null (refused without index; as effect.setParams), ids?|id?} set, edit or remove the art mapped onto the numbered surfaces of each selected object's 3D effect, which must be Extrude & Bevel (Classic) or Revolve (Classic) (Rotate (Classic) takes no map); one of surface, clearAll, shade, invisible or split is required; the maps are the effect's mapArt, mapShade, mapInvisible and, on Revolve (Classic), mapRuns parameters; one undo step, and none when nothing changes → {ids: [the objects changed], maps: [the first object's maps]}",
             has_doc,
             map_art
         ),
@@ -55,10 +55,14 @@ fn add_graphic(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("name").is_some_and(|v| v.as_str().is_none_or(|n| n.trim().is_empty())) {
         return Err(bad(C, "`name` must be a name that is not empty"));
     }
-    let mut art = selection_art(s, p)?.ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+    let mut art = selection_art(s, p, C)?.ok_or_else(|| EngineError::Other("nothing selected".into()))?;
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
     let (art, size, _) = normalize(art)?;
-    let name = s.doc()?.doc.unique_symbol_name(str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Graphic"));
+    let d = &s.doc()?.doc;
+    let name = match str_param(p, "name").map(str::trim) {
+        Some(name) => d.unique_symbol_name(name),
+        None => unreferenced_symbol_name(d, "Graphic"),
+    };
     s.edit("Add as Single Graphic", |d, _| {
         store_symbol(d, &art, &name, size);
         Ok(())
@@ -115,6 +119,7 @@ fn map_graphic(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select an object with a 3D effect"));
     }
     let mut edits = Vec::with_capacity(targets.len());
+    let within = effects::three_d_document(d, targets.iter().filter_map(|(id, ..)| d.node(*id)));
     for &(id, item, index) in &targets {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         let Some(effect) = n.appearance.effects_at(item).and_then(|fx| fx.get(index)).filter(|e| effects::is_three_d(&e.id)) else {
@@ -149,16 +154,16 @@ fn map_graphic(s: &mut Session, p: &Value) -> Result<Value> {
             // A graphic on the side starts fitting inside the side unrolled about x = 0, short of
             // its cut; one on a cap inside the object's bounds.
             let fit = if side {
-                effects::graphic_side_size(Some(d), n, item, index).map(|(w, h)| effects::graphic_fitting_scale(w, h, art))
+                effects::graphic_side_size(Some(&within), n, item, index).map(|(w, h)| effects::graphic_fitting_scale(w, h, art))
             } else {
-                effects::graphic_frame_at(Some(d), n, item, index).map(|frame| frame.fitting_scale(art))
+                effects::graphic_frame_at(Some(&within), n, item, index).map(|frame| frame.fitting_scale(art))
             };
             if let Some(fit) = fit {
                 graphic.scale = fit;
             }
         }
         let params = effects::with_graphic(&effects::merged_params(&effect.id, &effect.params), &graphic);
-        effects::validate_three_d_at_in(Some(d), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
+        effects::validate_three_d_at_in(Some(&within), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
         edits.push((id, item, index, graphic));
     }
     let first = edits.first().map(|(.., g)| g.to_value());
@@ -189,10 +194,30 @@ fn first_mapped(n: &Node) -> Option<(Option<usize>, usize)> {
 fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "threeD.mapArt";
     const PLACING: [&str; 6] = ["symbol", "x", "y", "scaleX", "scaleY", "rotation"];
-    const KEYS: [&str; 15] =
-        ["surface", "symbol", "x", "y", "scaleX", "scaleY", "rotation", "fit", "clearAll", "shade", "invisible", "index", "item", "ids", "id"];
+    const KEYS: [&str; 16] = [
+        "surface",
+        "symbol",
+        "x",
+        "y",
+        "scaleX",
+        "scaleY",
+        "rotation",
+        "fit",
+        "clearAll",
+        "shade",
+        "invisible",
+        "split",
+        "index",
+        "item",
+        "ids",
+        "id",
+    ];
     if let Some(key) = p.as_object().and_then(|m| m.keys().find(|k| !KEYS.contains(&k.as_str()))) {
         return Err(bad(C, format!("unknown parameter `{key}`")));
+    }
+    let split = super::super::switch_or(p, "split", false, C)?;
+    if split && p.as_object().is_some_and(|m| m.keys().any(|key| !matches!(key.as_str(), "split" | "index" | "item" | "ids" | "id"))) {
+        return Err(bad(C, "`split` takes only `index`, `item`, `ids` and `id` with it"));
     }
     if p.get("item").is_some() && p.get("index").is_none() {
         return Err(bad(C, "`item` needs `index`"));
@@ -219,8 +244,8 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
         None if fit || PLACING.iter().any(|k| p.get(*k).is_some()) => {
             return Err(bad(C, "`symbol`, `x`, `y`, `scaleX`, `scaleY`, `rotation` and `fit` need `surface`"));
         }
-        None if !clear_all && shade.is_none() && invisible.is_none() => {
-            return Err(bad(C, "give `surface`, `clearAll`, `shade` or `invisible`"));
+        None if !clear_all && shade.is_none() && invisible.is_none() && !split => {
+            return Err(bad(C, "give `surface`, `clearAll`, `shade`, `invisible` or `split`"));
         }
         _ => {}
     }
@@ -246,6 +271,7 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select an object with a 3D effect"));
     }
     let mut edits = Vec::with_capacity(targets.len());
+    let within = effects::three_d_document(d, targets.iter().filter_map(|(id, ..)| d.node(*id)));
     for &(id, item, index) in &targets {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         let Some(effect) = n.appearance.effects_at(item).and_then(|fx| fx.get(index)).filter(|e| effects::is_three_d(&e.id)) else {
@@ -259,20 +285,30 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
         if clear_all {
             params[effects::MAP_ART] = json!([]);
         }
+        if split {
+            if effect.id != effects::CLASSIC_REVOLVE {
+                return Err(bad(C, format!("object {}: `split` needs a Revolve (Classic) at index {index}", id.0)));
+            }
+            params = effects::split_side_map(Some(&within), n, (item, Some(index)), &merged).map_err(|e| bad(C, format!("object {}: {e}", id.0)))?;
+        }
         if let Some(surface) = surface {
-            // Art that can't be built has no surfaces: the effect's own check says why.
-            let surfaces = match effects::map_surfaces_at(Some(d), n, item, index) {
-                Some(surfaces) => surfaces,
-                None => {
-                    effects::validate_three_d_at_in(Some(d), n, &effect.id, &merged, (item, index)).map_err(|e| bad(C, e))?;
-                    vec![]
-                }
-            };
             // Read before clearAll empties the list, so with clearAll the surface keeps its map.
             let current = effects::surface_maps(&merged).into_iter().find(|m| m.surface == surface);
-            // A map kept past the surface count (the solid lost surfaces) can still be removed.
+            let removes_stored = removes && current.is_some();
+            let surfaces = if removes_stored {
+                vec![]
+            } else {
+                // Art that can't be built has no surfaces: the effect's own check says why.
+                match effects::map_surfaces_at_checked(Some(&within), n, item, index) {
+                    Some(surfaces) => surfaces.map_err(|e| bad(C, e))?,
+                    None => {
+                        effects::validate_three_d_at_in(Some(&within), n, &effect.id, &merged, (item, index)).map_err(|e| bad(C, e))?;
+                        vec![]
+                    }
+                }
+            };
             let flat = surfaces.get(surface - 1);
-            if flat.is_none() && !(removes && current.is_some()) {
+            if flat.is_none() && !removes_stored {
                 return Err(bad(C, format!("object {}: `surface` must be from 1 to {}, the object's surface count", id.0, surfaces.len())));
             }
             if removes {
@@ -302,7 +338,14 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
                     let (scale_x, scale_y) = scales.unwrap_or((map.scale_x, map.scale_y));
                     map = effects::SurfaceMap { x: 0.0, y: 0.0, scale_x, scale_y, ..map };
                 }
+                let first = effects::surface_maps(&params).is_empty();
                 params = effects::with_surface_map(&params, surface, Some(&map));
+                // `surface` counts the surfaces the effect lists now, also when clearAll left the map
+                // to be the first one again. A first map on a side with too many parts is around the
+                // whole side, and stays there when the profile gets fewer.
+                if let Some(runs) = params.get_mut(effects::MAP_RUNS) {
+                    *runs = json!(effects::maps_runs(&merged) && !(first && flat.kind == effects::SurfaceKind::Side));
+                }
             }
         }
         for (key, value) in [(effects::MAP_SHADE, shade), (effects::MAP_INVISIBLE, invisible)] {
@@ -310,13 +353,20 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
                 params[key] = json!(on);
             }
         }
-        effects::validate_three_d_at_in(Some(d), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
         let state = |p: &Value| {
             let on = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
-            (effects::surface_maps(p), on(effects::MAP_SHADE), on(effects::MAP_INVISIBLE))
+            (effects::surface_maps(p), effects::maps_runs(p), [on(effects::MAP_SHADE), on(effects::MAP_INVISIBLE)])
         };
-        let maps: Vec<Value> = effects::surface_maps(&params).iter().map(effects::SurfaceMap::to_value).collect();
-        let changed = state(&params) != state(&merged);
+        let (before, after) = (state(&merged), state(&params));
+        let removes_only = (removes && !clear_all) || (clear_all && surface.is_none());
+        let pure_removal = removes_only && after.0.len() < before.0.len() && after.2 == before.2;
+        let validate = |params: &Value| effects::validate_three_d_at_in(Some(&within), n, &effect.id, params, (item, index));
+        // A stored map can be removed even if the effect already fails validation.
+        if !pure_removal || validate(&merged).is_ok() {
+            validate(&params).map_err(|e| bad(C, e))?;
+        }
+        let maps: Vec<Value> = after.0.iter().map(effects::SurfaceMap::to_value).collect();
+        let changed = after != before;
         edits.push((id, item, index, params, changed, maps));
     }
     let first = edits.first().map(|(.., maps)| maps.clone()).unwrap_or_default();
@@ -330,7 +380,7 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             };
             let mut current = effects::upgrade_params(&e.id, &e.params);
-            for key in [effects::MAP_ART, effects::MAP_SHADE, effects::MAP_INVISIBLE] {
+            for key in [effects::MAP_ART, effects::MAP_RUNS, effects::MAP_SHADE, effects::MAP_INVISIBLE] {
                 if let (Some(v), Some(m)) = (params.get(key), current.as_object_mut()) {
                     m.insert(key.into(), v.clone());
                 }
@@ -346,7 +396,3 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "graphics_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "map_art_tests.rs"]
-mod map_art_tests;

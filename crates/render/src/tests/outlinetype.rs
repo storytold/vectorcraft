@@ -259,6 +259,53 @@ fn outline_view_leaves_inline_graphics_of_type_with_effects_hollow() {
     assert!(square.iter().all(|&(x, y)| white(outline.pixel(x, y))), "the inline graphic is hollow");
 }
 
+/// Type drawn through a projection fills its characters, and those of type in the art of its inline
+/// graphic, in Outline view, as it fills live type, and leaves the paths of the graphic hollow.
+#[test]
+fn outline_view_draws_inline_graphics_of_projected_type_hollow() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let interior = deep_inside(&outlined_h());
+    let page = |outline: bool, typed: bool| {
+        let mut d = Document::new(f64::from(SIDE), f64::from(SIDE));
+        let art = if typed {
+            text(&mut d)
+        } else {
+            let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, -10.0, 10.0, 0.0)), black)
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        let mut t = live_h();
+        let style = t.runs[0].style.clone();
+        let graphic = vectorcraft_doc::text::InlineArt { scale: 0.5, ..vectorcraft_doc::text::InlineArt::new("S") };
+        t.runs.push(vectorcraft_doc::text::TextRun::inline(graphic, style));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        // The projection keeps every point where it is.
+        let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);
+        plane.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(plane));
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        d.resolve_inline_art();
+        let opts = RenderOptions { outline, background: Some([255; 4]), ..Default::default() };
+        Renderer::new().render(&d, SIDE, SIDE, Affine::IDENTITY, &opts)
+    };
+    let x_from = interior.iter().map(|p| p.0).max().unwrap_or(SIDE) + 8;
+    for typed in [false, true] {
+        let preview = page(false, typed);
+        let inside = |x: u32, y: u32| x < SIDE && y < SIDE && dark(preview.pixel(x, y));
+        // The stems of the graphic's characters are thinner than the square.
+        let edge = if typed { 1 } else { 2 };
+        let graphic: Vec<(u32, u32)> = (edge..SIDE)
+            .flat_map(|y| (x_from..SIDE).map(move |x| (x, y)))
+            .filter(|&(x, y)| (x - edge..=x + edge).all(|xx| inside(xx, y)) && (y - edge..=y + edge).all(|yy| inside(x, yy)))
+            .collect();
+        assert!(interior.len() > 50 && graphic.len() > 20, "{} and {} pixels, typed {typed}", interior.len(), graphic.len());
+        let outline = page(true, typed);
+        assert!(interior.iter().all(|&(x, y)| dark(outline.pixel(x, y))), "the type is filled, typed {typed}");
+        let drawn = if typed { dark } else { white };
+        assert!(graphic.iter().all(|&(x, y)| drawn(outline.pixel(x, y))), "typed {typed}");
+    }
+}
+
 /// An envelope fills its live characters and leaves neighboring paths hollow.
 #[test]
 fn outline_view_fills_live_type_in_an_envelope() {
@@ -305,7 +352,7 @@ fn outline_view_fills_live_color_glyphs_without_filling_inlines() {
         }
     }
     let mut glyph = BezPath::new();
-    for (_, art) in &geom.colours {
+    for art in geom.colours.iter() {
         paths(art, &mut glyph);
     }
     glyph.apply_affine(t.xf);
@@ -358,7 +405,7 @@ fn outline_view_leaves_color_glyph_clip_boxes_hollow() {
         }
     }
     let (mut clips, mut layers) = (BezPath::new(), BezPath::new());
-    for (_, art) in &geom.colours {
+    for art in geom.colours.iter() {
         paths(art, &mut clips, &mut layers);
     }
     clips.apply_affine(t.xf);
@@ -393,7 +440,7 @@ fn outline_view_clips_color_glyph_layers_to_their_clip_box() {
         }
     }
     let (mut clips, mut layers) = (BezPath::new(), BezPath::new());
-    for (_, art) in &geom.colours {
+    for art in geom.colours.iter() {
         paths(art, &mut clips, &mut layers);
     }
     clips.apply_affine(t.xf);
@@ -506,6 +553,23 @@ fn outline_view_draws_area_type_frames() {
     assert!(filled > 500, "the character stays filled: {filled} dark pixels");
 }
 
+/// An unpainted frame uses the same visible-band outline path as ordinary shapes at a deep zoom.
+#[test]
+fn outline_view_cuts_area_type_frames_to_the_visible_band() {
+    let mut d = Document::new(5000.0, 5000.0);
+    let zoom = 512.0;
+    let frame = craft_geom::shapes::rectangle(Rect::new(10.5 / zoom, 10.5 / zoom, 4000.0, 4000.0));
+    let n = typed(&mut d, "", vectorcraft_doc::TextKind::Area { frame });
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let opts = RenderOptions { outline: true, background: Some([255; 4]), ..Default::default() };
+    let before = crate::renderer::SHAPES_CUT.with(std::cell::Cell::get);
+    let img = Renderer::new().render(&d, SIDE, SIDE, Affine::scale(zoom), &opts);
+    assert!(crate::renderer::SHAPES_CUT.with(std::cell::Cell::get) > before);
+    assert!(dark(img.pixel(10, 80)));
+    assert!(dark(img.pixel(80, 10)));
+    assert!(white(img.pixel(80, 80)));
+}
+
 /// Area type whose object has effects of its own (a geometry effect, a raster effect) still shows
 /// its unpainted frame in Outline view, where the frame is.
 #[test]
@@ -582,4 +646,58 @@ fn outline_view_draws_no_box_for_point_type() {
     let img = outline_view(|d| typed(d, "", vectorcraft_doc::TextKind::Point));
     let marked = (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| (x, y))).filter(|&(x, y)| !white(img.pixel(x, y))).count();
     assert_eq!(marked, 0, "a blank page");
+}
+
+/// Generated glyph art, two filled layers in a clip group, in Outline view: the clipping path sits
+/// at `index` among them, with or without its mark, and clips to nothing unless `usable`.
+fn generated_glyph_clip(index: usize, marked: bool, usable: bool) -> Rendered {
+    let mut d = Document::new(100.0, 100.0);
+    let crop = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0));
+    let mut mask = Node::path(d.alloc_id(), crop.clone(), Appearance::default());
+    if !usable {
+        let source = Node::path(d.alloc_id(), crop, Appearance::default_art());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "crop".into(), art: Arc::new(source) });
+        mask.kind = NodeKind::SymbolInstance { symbol: "crop".into(), xf: Affine::IDENTITY };
+    }
+    mask.set_clipping_path(marked);
+    let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(30.0, 30.0, 90.0, 90.0)), Appearance::default_art());
+    let outside = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(70.0, 70.0, 80.0, 80.0)), Appearance::default_art());
+    let mut children = vec![Arc::new(art), Arc::new(outside)];
+    children.insert(index, Arc::new(mask));
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    d.insert(d.default_layer(), 0, group).unwrap();
+    let mut renderer = Renderer::new();
+    // Generated glyph art uses filled layers with a hollow clipping outline.
+    renderer.outline_type = true;
+    renderer.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { outline: true, background: Some([255; 4]), ..Default::default() })
+}
+
+fn assert_blank_generated_glyph(img: &Rendered) {
+    assert!(!img.pixels.is_empty(), "the renderer must produce an image");
+    let marked = (0..100).flat_map(|y| (0..100).map(move |x| (x, y))).find(|&(x, y)| !white(img.pixel(x, y)));
+    assert_eq!(marked, None, "the glyph clip must hide all art");
+}
+
+#[test]
+fn generated_glyph_clips_follow_mask_identity_in_outline_view() {
+    for (index, marked) in [(0, false), (0, true), (1, true), (2, true)] {
+        let img = generated_glyph_clip(index, marked, true);
+        assert!(dark(img.pixel(40, 40)), "the glyph layer fills inside its mask");
+        assert!(white(img.pixel(80, 30)), "the art outline outside the mask stays hidden");
+        assert!(white(img.pixel(75, 75)), "a glyph layer wholly outside the mask stays hidden");
+    }
+}
+
+#[test]
+fn generated_glyph_clips_hide_layers_without_a_clipping_outline() {
+    for (index, marked) in [(0, false), (0, true), (1, true), (2, true)] {
+        assert_blank_generated_glyph(&generated_glyph_clip(index, marked, false));
+    }
+    let mut d = Document::new(100.0, 100.0);
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![], clip: true });
+    d.insert(d.default_layer(), 0, group).unwrap();
+    let mut renderer = Renderer::new();
+    renderer.outline_type = true;
+    let img = renderer.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { outline: true, background: Some([255; 4]), ..Default::default() });
+    assert_blank_generated_glyph(&img);
 }

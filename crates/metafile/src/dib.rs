@@ -107,6 +107,7 @@ mod tests {
         assert_eq!((f.width, f.height), (MAX_SIDE, 2));
         let m = |c: u8, a: u8| (u16::from(c) * u16::from(a) / 255) as u8;
         for p in f.rgba.as_chunks::<4>().0 {
+            // test-lint: allow all-unguarded 3 color channels against a pixel of [u8; 4]
             assert!(p[3] > 0 && [200, 30, 30].iter().zip(p).all(|(&want, &c)| m(c, p[3]).abs_diff(m(want, p[3])) <= 1), "{p:?}");
         }
     }

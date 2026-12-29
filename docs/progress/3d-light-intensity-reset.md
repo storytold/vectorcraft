@@ -1,0 +1,1 @@
+Resetting a 3D light's Intensity gives the default the light is drawn with: 80% in the 3D effects and for every light in a list, and 100% for the single light of the classic effects. Add Light starts a classic effect's new light at 80% too.

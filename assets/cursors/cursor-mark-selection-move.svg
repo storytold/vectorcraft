@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48" fill="none">
+  <path id="outline" d="M27 33H34.2M30.6 29.4V36.6M28.5 31.5L27 33L28.5 34.5M32.7 31.5L34.2 33L32.7 34.5M29.1 30.9L30.6 29.4L32.1 30.9M29.1 35.1L30.6 36.6L32.1 35.1" stroke="#000" stroke-width="3.6" stroke-linecap="square" stroke-linejoin="miter"/>
+  <path id="shape" d="M27 33H34.2M30.6 29.4V36.6M28.5 31.5L27 33L28.5 34.5M32.7 31.5L34.2 33L32.7 34.5M29.1 30.9L30.6 29.4L32.1 30.9M29.1 35.1L30.6 36.6L32.1 35.1" stroke="#fff" stroke-width="1.2" stroke-linecap="square" stroke-linejoin="miter"/>
+</svg>

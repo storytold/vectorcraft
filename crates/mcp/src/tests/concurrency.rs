@@ -307,6 +307,7 @@ fn cancelling_an_unknown_or_finished_request_changes_nothing() {
     rig.notify("notifications/cancelled", json!("junk"));
     rig.run(2, "quick");
     assert!(rig.reply(2, WAIT).unwrap().get("result").is_some());
+    assert_eq!(*rig.log.lock().unwrap(), ["done quick", "done quick"]);
     rig.finish();
 }
 
@@ -315,7 +316,7 @@ fn initialize_cannot_be_cancelled() {
     let mut rig = Rig::new(Duration::from_secs(60));
     rig.request(1, "initialize", json!({}));
     rig.notify("notifications/cancelled", json!({"requestId": 1}));
-    assert!(rig.reply(1, WAIT).unwrap().get("result").is_some());
+    assert_eq!(rig.reply(1, WAIT).unwrap()["result"]["serverInfo"]["name"], "vectorcraft");
     rig.finish();
 }
 
@@ -428,7 +429,7 @@ fn a_remote_call_stops_waiting_for_the_app_when_cancelled() {
     let (asked, request_read) = mpsc::channel::<()>();
     let app = std::thread::spawn(move || {
         let (conn, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(conn.try_clone().unwrap());
+        let mut reader = BufReader::new(&conn);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let auth: Value = serde_json::from_str(&line).unwrap();

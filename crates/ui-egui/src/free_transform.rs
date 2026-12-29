@@ -2,7 +2,7 @@
 //! at the canvas's top left with Constrain (as holding Shift: proportional scaling, moves and
 //! rotations by 45°, and Free Distort corners kept on their diagonal) over the tool's three modes,
 //! Free Transform, Perspective Distort and Free Distort. It sets the tool's options through `tool.setOption` (`constrain`, `mode`), as agents
-//! do; the modifier keys keep working while dragging.
+//! do; the modifier keys keep working while dragging. The Contextual Task Bar shows the same buttons under the selection.
 
 use craft::behavior::IconId;
 use craft::ui::bars::{Bar, BarKind};
@@ -32,14 +32,45 @@ fn modes() -> [(&'static str, &'static str, &'static str); 3] {
     ]
 }
 
-/// Show the widget at the top left of the canvas while the Free Transform tool is active.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
+/// The tool's mode and whether Constrain is on, while the Free Transform tool is active.
+pub(crate) fn options(app: &VectorcraftApp) -> Option<(String, bool)> {
     if app.session.tool_id() != TOOL {
-        return;
+        return None;
     }
     let opts = app.session.tool_options();
-    let mode = opts["mode"].as_str().unwrap_or("free").to_string();
-    let constrain = opts["constrain"].as_bool().unwrap_or(false);
+    Some((opts["mode"].as_str().unwrap_or("free").to_owned(), opts["constrain"].as_bool().unwrap_or(false)))
+}
+
+/// The Constrain button, on while `on`: returns the value a click asks for. Constrain shapes what the Free Transform
+/// and Free Distort modes do, so it is dimmed while `mode` is Perspective Distort.
+pub(crate) fn constrain_toggle(ui: &mut Ui, on: bool, mode: &str) -> Option<bool> {
+    ToggleButton::new(tl!("Constrain"), Bind::given(on))
+        .icon(IconId::new("link"))
+        .icon_only()
+        .tooltip(tl!("Constrain"))
+        .enabled(mode != "perspective")
+        .show(ui)
+        .events
+        .committed()
+        .copied()
+}
+
+/// The buttons of the tool's three modes, the one of `mode` on: returns the mode a click asks for.
+pub(crate) fn mode_buttons(ui: &mut Ui, mode: &str) -> Option<&'static str> {
+    let mut picked = None;
+    for (name, icon, tip) in modes() {
+        let button = ToggleButton::new(tip, Bind::given(mode == name)).icon(IconId::new(icon)).icon_only().tooltip(tip).show(ui);
+        // A click on the mode that is on turns it off in the button; the option stays.
+        if button.events.committed() == Some(&true) && mode != name {
+            picked = Some(name);
+        }
+    }
+    picked
+}
+
+/// Show the widget at the top left of the canvas while the Free Transform tool is active.
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
+    let Some((mode, constrain)) = options(app) else { return };
     let canvas = crate::canvas::clear_of_scroll_bars(app, ui, space.view.rect);
     // A canvas this small has no room for the toolbar.
     if !canvas.is_positive() {
@@ -53,23 +84,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
         .show(ui, |ui, _| {
             let _ =
                 Bar::new("Free Transform", BarKind::Tool).surface(SurfaceKind::Floating).rows(NonZeroU8::MIN.saturating_add(3)).show(ui, |ui, _| {
-                    // Constrain shapes what the Free Transform and Free Distort modes do.
-                    let toggle = ToggleButton::new(tl!("Constrain"), Bind::given(constrain))
-                        .icon(IconId::new("link"))
-                        .icon_only()
-                        .tooltip(tl!("Constrain"))
-                        .enabled(mode != "perspective")
-                        .show(ui);
-                    if let Some(on) = toggle.events.committed() {
+                    if let Some(on) = constrain_toggle(ui, constrain, &mode) {
                         set = Some(("constrain", json!(on)));
                     }
                     let _ = Divider::horizontal().show(ui);
-                    for (name, icon, tip) in modes() {
-                        let button = ToggleButton::new(tip, Bind::given(mode == name)).icon(IconId::new(icon)).icon_only().tooltip(tip).show(ui);
-                        // A click on the mode that is on turns it off in the button; the option stays.
-                        if button.events.committed() == Some(&true) && mode != name {
-                            set = Some(("mode", json!(name)));
-                        }
+                    if let Some(picked) = mode_buttons(ui, &mode) {
+                        set = Some(("mode", json!(picked)));
                     }
                 });
         });
