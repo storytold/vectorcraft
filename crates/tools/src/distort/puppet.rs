@@ -20,12 +20,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use craft_geom::{BezPath, Point, Rect};
+use craft_geom::{Affine, BezPath, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, PuppetPin, PuppetPins};
 
 use super::arap::{self, Mesh, MeshOptions, default_pins};
-use super::{BLUE, collect_points, warp_node_with};
+use super::{BLUE, collect_points, start_warp_corner_axes, warp_node};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// Outlines and bounds of the given objects (what the mesh is built over).
@@ -150,6 +150,7 @@ impl PinSet {
 /// start again from it.
 pub fn warp_from_rest(doc: &mut Document, ids: &[NodeId], pins: Vec<PuppetPin>, expand: f64) -> Result<(), String> {
     let (rest, _) = rest_and_pins(doc, ids).ok_or("nothing to warp")?;
+    let moved = !at_rest(&pins);
     let rest = if pins.is_empty() {
         ids.iter().map(|id| doc.node_arc(*id).cloned()).collect::<Option<Vec<_>>>().ok_or("nothing to warp")?
     } else {
@@ -159,9 +160,17 @@ pub fn warp_from_rest(doc: &mut Document, ids: &[NodeId], pins: Vec<PuppetPin>, 
         }
         let deformed = arap::deform(&mesh, &solver_pins(&pins));
         let f = |q: Point| mesh.map(&deformed, q);
+        // Blends draw the rest shapes where they drew them before the first warp.
+        for (id, r) in ids.iter().zip(&rest) {
+            *doc.node_mut(*id).ok_or("the artwork is gone")? = Node::clone(r);
+        }
+        let placements = doc.corner_placements(ids.iter().copied().filter(|_| moved));
         for (id, r) in ids.iter().zip(&rest) {
             let mut n = Node::clone(r);
-            warp_node_with(&mut n, &f);
+            if moved {
+                start_warp_corner_axes(&mut n, placements.get(id).copied().unwrap_or(Affine::IDENTITY), None);
+            }
+            warp_node(&mut n, &f, None, None);
             *doc.node_mut(*id).ok_or("the artwork is gone")? = n;
         }
         rest

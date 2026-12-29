@@ -206,8 +206,12 @@ fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corner
     sc.patterns = transform_patterns(s, &p, &ids)?;
     s.edit_with_mesh_transforms(label, |d, _, record| {
         let on_area_before = on_drawing_area(d, &ids);
+        let placements = d.corner_placements(ids.iter().copied());
         for (id, xf) in xfs {
             if let Some(n) = d.node_mut(*id) {
+                if let Some(placement) = placements.get(id) {
+                    n.start_corner_axes(*placement, Some((*xf, sc.repeater_extent)));
+                }
                 transform_node(n, *xf, sc, true);
                 record(*id, *xf, sc);
             }
@@ -683,9 +687,13 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
         for id in unchanged {
             record(id, Affine::IDENTITY, sc);
         }
+        let placements = d.corner_placements(ids.iter().copied());
         for &(id, xf) in &xfs {
             let mut applied = xf;
             if let Some(n) = d.node_mut(id) {
+                if let Some(placement) = placements.get(&id) {
+                    n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
+                }
                 transform_node(n, xf, sc, true);
             }
             // A live effect that moves the art in page space (a Transform effect's offset) does
@@ -784,8 +792,10 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     let how = s.bounds_measure();
     let d = &s.doc()?.doc;
     let Some(n) = d.node(id) else { return Ok(None) };
+    let placement = d.corner_placement(id);
     let moved = |xf: Affine| {
         let mut n = n.clone();
+        n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
         n.transform(xf, sc.for_edit());
         n
     };

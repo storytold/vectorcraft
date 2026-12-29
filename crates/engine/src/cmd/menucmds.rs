@@ -821,6 +821,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         let tiles_only = !objects && sc.patterns;
         let drawn: HashMap<NodeId, Affine> =
             if tiles_only { drawn_transforms(d, targets.iter().copied()).into_iter().collect() } else { HashMap::new() };
+        let corners = d.corner_placements(targets.iter().copied().filter(|_| objects));
         let mut moves = vec![];
         for ((id, b), own) in targets.iter().zip(boxes).zip(own) {
             let Some(b) = b else { continue };
@@ -869,6 +870,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             let stretch = super::object::can_resize_repeater_extent(m);
             let sc = if stretch { sc } else { sc.with_repeaters_whole() };
             if let Some(n) = d.node_mut(*id) {
+                if let Some(placement) = corners.get(id) {
+                    n.start_corner_axes(*placement, Some((m, sc.repeater_extent)));
+                }
                 super::object::transform_node(n, m, sc, objects);
                 if objects && stretch {
                     extent_targets.push(*id);
