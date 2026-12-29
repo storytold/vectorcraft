@@ -436,6 +436,9 @@ pub(super) struct Writer<'a> {
     /// read back ([`vectorcraft_doc::MAX_DEPTH`]). The art of a symbol, a pattern or a brush is
     /// counted from its own definition.
     depth: usize,
+    /// The objects written with their names so far in the parts a clipping path paints, while those
+    /// are written ([`Self::clip_part`]).
+    named: Option<HashSet<NodeId>>,
     /// The XML ids objects are named with so far.
     ids: HashSet<String>,
     /// The number the next object named after each XML id tries first.
@@ -1122,6 +1125,7 @@ impl<'a> Writer<'a> {
             knocks_out: false,
             pattern_depth: 0,
             depth: 0,
+            named: None,
             ids: HashSet::new(),
             next: HashMap::new(),
             brushes: None,
@@ -2771,6 +2775,9 @@ impl<'a> Writer<'a> {
         if has_id {
             let id = self.take_id(name.as_deref().unwrap_or("XMLID"));
             let _ = writeln!(self.body, "%_/XMLUID : {} ; (AI10_ArtUID) ,", ps::bytes(id.as_bytes()));
+            if let Some(named) = self.named.as_mut().filter(|_| name.is_some()) {
+                named.insert(n.id);
+            }
             if name.is_none() {
                 // The XML id names the object unless the dictionary gives it another name.
                 self.body.push_str("%_() /String (AIArtName) ,\n");
@@ -3205,30 +3212,57 @@ impl<'a> Writer<'a> {
     fn clip_contents(&mut self, children: &[Arc<Node>]) {
         let Some((first, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
         self.object_carrier(first);
-        // Its fills and strokes have its id: an art style would write the whole object for each part.
-        self.styled.remove(&first.id);
+        // Its fills and strokes have its id, and those of its members have theirs: an art style would
+        // write the whole object for each part.
+        first.walk(&mut |n| {
+            self.styled.remove(&n.id);
+        });
         // Nothing to clip by hides the clipped art.
         let mut paint = first.clip_paint();
         for part in [&mut paint.background, &mut paint.fill, &mut paint.stroke].into_iter().flatten() {
             part.extras_mut().wrap = None;
             part.name = None;
         }
-        if let Some(background) = &paint.background {
-            self.node(background);
+        let mut named = HashSet::new();
+        if let Some(background) = paint.background {
+            self.clip_part(background, &mut named);
         }
         let Some((outline, rule)) = vectorcraft_effects::clip_outline(first) else { return };
         let outer = self.clip.clone();
         let region = self.cut(&PathData::from_bezpath(&outline), rule);
         self.clip = Some(region);
-        if let Some(fill) = &paint.fill {
-            self.node(fill);
+        if let Some(fill) = paint.fill {
+            self.clip_part(fill, &mut named);
         }
         for c in rest {
             self.node(c);
         }
         self.clip = outer;
-        if let Some(stroke) = &paint.stroke {
-            self.node(stroke);
+        if let Some(stroke) = paint.stroke {
+            self.clip_part(stroke, &mut named);
+        }
+    }
+
+    /// `part`, what a clipping path paints behind or over the art it cuts. The members of a group are
+    /// in more than one part: each is written with its name once, and `named` holds those that were.
+    fn clip_part(&mut self, mut part: Node, named: &mut HashSet<NodeId>) {
+        fn unname(n: &mut Node, named: &HashSet<NodeId>) {
+            if named.contains(&n.id) {
+                n.name = None;
+            }
+            for c in n.children_mut().into_iter().flatten() {
+                unname(Arc::make_mut(c), named);
+            }
+        }
+        if !named.is_empty() {
+            unname(&mut part, named);
+        }
+        let outer = self.named.replace(std::mem::take(named));
+        self.node(&part);
+        *named = std::mem::replace(&mut self.named, outer).unwrap_or_default();
+        // The part around this one can be written again with the same members.
+        if let Some(outer) = &mut self.named {
+            outer.extend(named.iter().copied());
         }
     }
 

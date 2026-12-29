@@ -551,6 +551,37 @@ fn content_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank
     b
 }
 
+/// The stroked [`content_box_in`] of what clipping path `n` shapes and paints
+/// ([`Node::strokes_past_clip`]). Of a group of a clipping path's pieces, only the members that shape
+/// the region count, as hidden ones neither clip nor paint. A clip group among them without fills and
+/// strokes of its own gives only the region that it clips to.
+fn painted_clip_box(n: &Arc<Node>, to: Affine, typed: &Typed, blank_type_box: bool) -> Option<Rect> {
+    if !n.has_clip_shapes() {
+        return None;
+    }
+    if n.clips() && !n.appearance.paints_members() {
+        // Around a nested clip group, the shapes of an overlap add up (`Node::clip_shapes`).
+        return region_box(n.clip_sources()?, to, typed, blank_type_box);
+    }
+    if n.clips() || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        return content_box_in(n, true, to, typed, blank_type_box);
+    }
+    let shown = n.editing_children().iter().filter(|c| c.visible);
+    shown.fold(None, |acc, c| craft_geom::union_opt(acc, painted_clip_box(c, to, typed, blank_type_box)))
+}
+
+/// The box of the region that `objects`, the ones that shape it, make together. A live one that clips
+/// only in part counts by the shapes it clips by, which `typed` does not know.
+fn region_box(objects: Vec<&Arc<Node>>, to: Affine, typed: &Typed, blank_type_box: bool) -> Option<Rect> {
+    objects.into_iter().fold(None, |acc, n| {
+        let b = match n.evaluated_clip() {
+            Some(shapes) => content_set_box(&shapes.sources, false, to, blank_type_box),
+            None => content_box_in(n, false, to, typed, blank_type_box),
+        };
+        craft_geom::union_opt(acc, b)
+    })
+}
+
 /// [`content_box_in`] of `n`, which holds type.
 fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_type_box: bool) -> Option<Rect> {
     let moved = || moved_into(n, to);
@@ -582,24 +613,15 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             // A clipping path that paints strokes over the clip edge, as in `Node::visual_bounds`.
             let (clip, _) = crate::split_clipping_path(children)?;
-            let stroked = stroked && matches!(clip.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
-            let measure = |n: &Arc<Node>| content_box_in(n, stroked, to, typed, blank_type_box);
-            if stroked {
-                return measure(clip);
+            if stroked && clip.strokes_past_clip() {
+                return painted_clip_box(clip, to, typed, blank_type_box);
             }
             if clip.clips_by_overlap() && !typed.holds.contains(&(Arc::as_ptr(clip) as usize)) {
                 return moved_into(clip, to).clip_box(None);
             }
             // Type in the clipping path is measured by its glyphs. Only the objects that shape the
-            // region count, as in `Node::clip_box`, and a live one that clips only in part counts by
-            // the shapes it clips by, which `typed` does not know.
-            clip.clip_objects().into_iter().fold(None, |acc, n| {
-                let b = match n.evaluated_clip() {
-                    Some(shapes) => content_set_box(&shapes.sources, false, to, blank_type_box),
-                    None => measure(n),
-                };
-                craft_geom::union_opt(acc, b)
-            })
+            // region count, as in `Node::clip_box`.
+            region_box(clip.clip_objects(), to, typed, blank_type_box)
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             let layer = matches!(n.kind, NodeKind::Layer { .. });
@@ -1270,6 +1292,32 @@ mod tests {
             nested = Arc::new(Node::group(NodeId(10 + i), vec![nested]));
         }
         assert!(content_box(&nested, false, Affine::IDENTITY, true).is_some());
+    }
+
+    /// A clip group is measured with the character strokes of its clipping type, also when a group of
+    /// type that paints as a clipping path holds that type. Hidden type in that group adds nothing.
+    #[test]
+    fn a_clip_group_is_measured_with_the_strokes_of_its_painted_clipping_type() {
+        let mut stroked = (*type_node(1, "Clip")).clone();
+        let NodeKind::Text(t) = &mut stroked.kind else { panic!("type") };
+        (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (vectorcraft_color::Paint::solid(Color::BLACK), 20.0);
+        let mut hidden = stroked.clone();
+        hidden.id = NodeId(2);
+        hidden.visible = false;
+        hidden.transform(Affine::translate((500.0, 0.0)), true);
+        let mut pieces = Node::group(NodeId(3), vec![Arc::new(stroked.clone()), Arc::new(hidden)]);
+        pieces.extras_mut().clip_pieces = true;
+        let clipped = |clip: Node| Arc::new(Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(clip)], clip: true }));
+        // A clip group in the clipping path gives only the region of its own clipping type.
+        let mut region =
+            Node::group(NodeId(5), vec![Arc::new(Node::new(NodeId(6), NodeKind::Group { children: vec![Arc::new(stroked.clone())], clip: true }))]);
+        region.extras_mut().clip_pieces = true;
+        let (one, group, region) = (clipped(stroked), clipped(pieces), clipped(region));
+        let measure = |n: &Arc<Node>, strokes| content_box(n, strokes, Affine::IDENTITY, true).expect("the type has a box");
+        assert_eq!(measure(&region, true), measure(&region, false));
+        let (plain, want) = (measure(&one, false), measure(&one, true));
+        assert!(want.x0 < plain.x0 && want.x1 > plain.x1, "the strokes widen the box: {want:?} from {plain:?}");
+        assert_eq!(measure(&group, true), want);
     }
 
     /// A group of type and a square with its own 10 pt miter-joined stroke reaches 5 pt past the
