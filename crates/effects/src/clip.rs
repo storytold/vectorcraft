@@ -1552,12 +1552,12 @@ fn linked_warp_preview(doc: &Document, piece: &Node) -> bool {
     shows_linked_stand_in(doc, im)
 }
 
-/// Whether the image of each of `pieces`, the pieces of one mesh, covers its knockout outline
+/// Whether the image of each of `pieces`, the pieces of one or more meshes, covers its knockout outline
 /// ([`image_reaches_outline`]). The outline of a piece that does not hold the triangle it was cut with
 /// ([`vectorcraft_doc::NodeExtras::warp_outline`]) can also reach past the image by the overlap that the
 /// mesh was cut with ([`vectorcraft_doc::live::grown_cell_overlap`]). That is the overlap in the middle of
-/// those of all such pieces, when at least two of them share it. A piece whose image was shrunk has a
-/// larger one, and one whose image was moved has none, which counts as the largest.
+/// those of all such pieces of the same image, when at least two of them share it. A piece whose image was
+/// shrunk has a larger one, and one whose image was moved has none, which counts as the largest.
 fn images_reach_outlines(pieces: &[&Node]) -> Vec<bool> {
     /// The largest ratio of two overlaps that count as the same.
     const SAME: f64 = 1.01;
@@ -1565,14 +1565,20 @@ fn images_reach_outlines(pieces: &[&Node]) -> Vec<bool> {
     if !whole.contains(&false) {
         return whole;
     }
-    let overlaps: Vec<Option<f64>> =
-        pieces.iter().map(|piece| piece.extras().warp_outline.is_none().then(|| outline_overlap(piece).unwrap_or(f64::INFINITY))).collect();
-    let mut sorted: Vec<f64> = overlaps.iter().flatten().copied().collect();
-    sorted.sort_unstable_by(f64::total_cmp);
-    let Some(&shared) = sorted.get(sorted.len().saturating_sub(1) / 2) else { return whole };
-    if shared.is_finite() && sorted.iter().filter(|&&overlap| overlap <= shared * SAME && shared <= overlap * SAME).nth(1).is_some() {
-        for (whole, overlap) in whole.iter_mut().zip(overlaps) {
-            *whole |= overlap.is_some_and(|overlap| overlap <= shared * SAME);
+    // The overlaps of the pieces of each image, each with the place of its piece.
+    let mut images: HashMap<&str, Vec<(f64, usize)>> = HashMap::new();
+    for (at, piece) in pieces.iter().enumerate().filter(|(_, piece)| piece.extras().warp_outline.is_none()) {
+        let Some(NodeKind::Image(im)) = piece.warp_piece_image().map(|image| &image.kind) else { continue };
+        images.entry(im.key.as_str()).or_default().push((outline_overlap(piece).unwrap_or(f64::INFINITY), at));
+    }
+    for overlaps in images.values_mut() {
+        overlaps.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let Some(&(shared, _)) = overlaps.get(overlaps.len().saturating_sub(1) / 2) else { continue };
+        let same = |overlap: f64| overlap <= shared * SAME && shared <= overlap * SAME;
+        if shared.is_finite() && overlaps.iter().filter(|(overlap, _)| same(*overlap)).nth(1).is_some() {
+            for &(_, at) in overlaps.iter().take_while(|(overlap, _)| *overlap <= shared * SAME) {
+                whole[at] = true;
+            }
         }
     }
     whole
@@ -2070,7 +2076,8 @@ pub struct ElementSeams<'a> {
     /// Each element maps to its place among the pieces.
     pieces: Vec<Option<usize>>,
     sources: Vec<ElementSeamSource<'a>>,
-    /// The coverage check uses the group to infer the overlap of pieces without stored cuts.
+    /// The coverage check infers the overlap of pieces without stored cuts from the group's pieces of the
+    /// same image.
     whole: OnceCell<Vec<bool>>,
     /// Counts the remaining pair comparisons.
     left: Cell<usize>,
@@ -2441,24 +2448,55 @@ mod warp_tests {
         im.xf = Affine::translate(center) * Affine::scale(by) * Affine::translate(-center) * im.xf;
     }
 
-    /// Two pieces with the same overlap whose images were shrunk by the same amount do not count as covered.
-    /// Without the triangles they were cut with, the overlap that they share counts as that of the mesh.
-    #[test]
-    fn equally_shrunken_images_leave_their_outlines_uncovered() {
+    /// The two pieces of image `key`, 400 points along each side, whose triangles reach `overlap` points past
+    /// their cells. Each piece holds its triangle.
+    fn halves(key: &str, overlap: f64) -> Vec<Node> {
         let xf = Affine::scale(4.0);
-        let im = ImageObject { key: "pic".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+        let im = ImageObject { key: key.into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
         let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
         let mesh = live::mesh_warp_image(&n, &im, &|p| p, 1, false, false);
         let mut pieces: Vec<Node> = mesh.children().unwrap().iter().map(|piece| (**piece).clone()).collect();
         let cells = [[(0.0, 0.0), (400.0, 0.0), (400.0, 400.0)], [(0.0, 0.0), (400.0, 400.0), (0.0, 400.0)]];
         assert_eq!(pieces.len(), cells.len());
         for (piece, cell) in pieces.iter_mut().zip(cells) {
-            let triangle = inset_triangle(cell.map(Point::from), -0.5);
+            let triangle = inset_triangle(cell.map(Point::from), -overlap);
             let clip = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[0]);
             let NodeKind::Path { path, .. } = &mut clip.kind else { panic!("a clipping path") };
             *path = PathData::single(SubPath::polyline(&triangle, true));
             piece.extras_mut().warp_outline = Some(triangle.map(|p| [(p.x / 400.0) as f32, (p.y / 400.0) as f32]));
         }
+        pieces
+    }
+
+    /// Pieces that do not hold the triangles they were cut with are compared with the overlap of their own
+    /// image, whichever of two images in the group has more pieces. In each image, the one piece whose image
+    /// was shrunk does not count as covered.
+    #[test]
+    fn each_image_has_its_own_shared_overlap() {
+        let pieces = |key: &str, overlap: f64, copies: usize| {
+            let mut pieces: Vec<Node> = (0..copies).flat_map(|_| halves(key, overlap)).collect();
+            for piece in &mut pieces {
+                piece.extras_mut().warp_outline = None;
+            }
+            // The outline of this piece then reaches a little more than two points further past its image.
+            shrink_image(&mut pieces[0], 0.98);
+            pieces
+        };
+        for (narrow, wide) in [(2, 4), (4, 2)] {
+            let mut group = pieces("narrow", 1.0, narrow);
+            let at = group.len();
+            group.extend(pieces("wide", 5.0, wide));
+            let mut want = vec![true; group.len()];
+            (want[0], want[at]) = (false, false);
+            assert_eq!(images_reach_outlines(&group.iter().collect::<Vec<_>>()), want, "{narrow} and {wide} copies");
+        }
+    }
+
+    /// Two pieces with the same overlap whose images were shrunk by the same amount do not count as covered.
+    /// Without the triangles they were cut with, the overlap that they share counts as that of the mesh.
+    #[test]
+    fn equally_shrunken_images_leave_their_outlines_uncovered() {
+        let mut pieces = halves("pic", 0.5);
         let whole = |pieces: &[Node]| images_reach_outlines(&pieces.iter().collect::<Vec<_>>());
         assert_eq!(whole(&pieces), [true, true]);
         for piece in &mut pieces {
@@ -2551,6 +2589,8 @@ mod warp_tests {
         assert_eq!(seams.masking(0, vec![1, 2], |_| false, |_, _| false), [1, 2]);
     }
 
+    /// A piece of an image with a transparent pixel away from the overlap covers the lower piece, unless the
+    /// image is resampled or the group has no comparisons or pixels left.
     #[test]
     fn resampled_images_must_be_opaque_away_from_the_overlap() {
         let mut doc = Document::new(100.0, 100.0);
@@ -2573,6 +2613,17 @@ mod warp_tests {
         let [lower, upper] = mesh.children().unwrap().as_slice() else { panic!("two pieces") };
         assert!(ElementSeams::new(&doc, &[lower, upper], None, false, false).covers(0, 1));
         assert!(!ElementSeams::new(&doc, &[lower, upper], None, false, true).covers(0, 1));
+
+        // Without room for another comparison, or for the pixels it reads, the piece stays in the mask.
+        let masking = |pairs: usize, pixels: usize| {
+            let seams = ElementSeams::new(&doc, &[lower, upper], None, false, false);
+            seams.left.set(pairs);
+            seams.pixels.set(pixels);
+            seams.masking(0, vec![1], |_| false, |_, _| false)
+        };
+        assert_eq!(masking(1, ElementSeams::MAX_PIXELS), [0_usize; 0]);
+        assert_eq!(masking(0, ElementSeams::MAX_PIXELS), [1]);
+        assert_eq!(masking(1, 0), [1]);
     }
 
     #[test]

@@ -1012,6 +1012,47 @@ fn warp_pieces_with_one_blend_mode_blend_with_the_art_below() {
     }
 }
 
+/// Pieces with one blend mode do not blend with the art below a warped image that is isolated, or that is
+/// over a green square in a knockout group that is isolated, on the canvas and in the file.
+#[test]
+fn warp_pieces_with_one_blend_mode_blend_with_nothing_below_an_isolated_group() {
+    // Whether the warped image is in a knockout group with the square, the alpha of its pixels, and the colors
+    // where the pieces overlap and of the lower piece alone.
+    for (over_square, alpha, upper_want, lower_want) in
+        [(false, 255, [200, 0, 200], [0, 200, 200]), (false, 128, [227, 127, 100], [127, 227, 100]), (true, 255, [200, 0, 200], [0, 200, 200])]
+    {
+        for masked in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut lower = half_piece(&mut d, "lower", [0, 200, 200, alpha], masked, false);
+            let mut upper = half_piece(&mut d, "upper", [200, 0, 200, alpha], masked, true);
+            (lower.blend, upper.blend) = (BlendMode::Multiply, BlendMode::Multiply);
+            let mut group = Node::group(d.alloc_id(), vec![lower.into(), upper.into()]);
+            group.knockout = Knockout::On;
+            let mut square = |rgb: [u8; 3]| {
+                let fill = Appearance::basic(Paint::solid(Color::rgb8(rgb[0], rgb[1], rgb[2])), Paint::None, 0.0);
+                Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), fill)
+            };
+            let (yellow, green) = (square([255, 255, 0]), square([0, 160, 0]));
+            if over_square {
+                group = Node::group(d.alloc_id(), vec![green.into(), group.into()]);
+                group.knockout = Knockout::On;
+            }
+            group.isolate = true;
+            d.insert(d.default_layer(), 0, yellow).unwrap();
+            d.insert(d.default_layer(), 1, group).unwrap();
+            let svg = export_full(&d, &ExportOptions::default(), None).svg;
+            let case = format!("over a square {over_square}, alpha {alpha}, masked {masked}");
+            for (what, image) in [("file", over_paper(&svg)), ("canvas", render_artboard(&d))] {
+                for (x, y, want) in [(15, 50, upper_want), (50, 85, lower_want)] {
+                    let got = image.over_white(x, y);
+                    let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                    assert!(off <= Some(4), "{case}, {what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn editor_markers_keep_the_blend_mode_on_each_warp_piece() {
     let mut d = Document::new(100.0, 100.0);
