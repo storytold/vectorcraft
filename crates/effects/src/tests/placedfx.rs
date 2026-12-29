@@ -765,6 +765,100 @@ fn a_placed_document_forgets_the_effects_that_are_gone_from_around_it() {
     }
 }
 
+/// Placed documents in opacity masks and in the art of symbols, graph designs and patterns forget the
+/// effects that are gone from around them too.
+#[test]
+fn placed_documents_in_masks_and_definitions_forget_the_effects_that_are_gone() {
+    use vectorcraft_doc::{Document, GraphDesign, NodeKind, OpacityMask, PatternDef, Symbol};
+
+    let made = placed_group(&placed_in_a_turned_group(), Affine::scale_non_uniform(4.0, 1.0));
+    let mut cleared = made.clone();
+    cleared.appearance.effects.clear();
+    for place in ["mask", "symbol", "graph design", "pattern"] {
+        let with = |root: &Node| {
+            let mut d = Document::new(120.0, 100.0);
+            let art = Arc::new(root.clone());
+            match place {
+                "mask" => {
+                    let mut masked = Node::path(NodeId(30), triangle(10.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+                    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(root.clone(), true)));
+                    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(masked));
+                }
+                "symbol" => d.symbols.push(Symbol { name: "Badge".into(), art, dynamic: false }),
+                "graph design" => d.graph_designs.push(GraphDesign { name: "Badge".into(), art }),
+                _ => d.patterns.push(PatternDef::new("Badge", vec![art])),
+            }
+            d
+        };
+        for (root, want) in [(&made, true), (&cleared, false)] {
+            let mut d = with(root);
+            crate::drop_stale_around(&with(&made), &mut d);
+            let mut kept = vec![];
+            d.visit_stored(|n, _| {
+                if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                    kept.push(n.extras().placed_around.is_some());
+                }
+            });
+            assert_eq!(kept, [want], "{place}");
+        }
+    }
+}
+
+/// A placed document that was scaled on its own becomes objects. The placed document in its art keeps what
+/// the effects around both do to it, also those that were added to the outer one later, until one of them
+/// is gone.
+#[test]
+fn a_placed_document_in_a_scaled_one_that_becomes_objects_keeps_the_effects_around_it() {
+    use vectorcraft_doc::{Document, NodeKind, Scaling, pattern::place_art};
+
+    let with = |root: Node| {
+        let mut d = Document::new(120.0, 100.0);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(root));
+        d
+    };
+    let kept = |d: &Document| {
+        let mut kept = vec![];
+        d.walk(|n| kept.extend(matches!(n.kind, NodeKind::PlacedDocument(_)).then(|| n.extras().placed_around.is_some())));
+        kept
+    };
+    let mut made = placed_group(&placed_in_a_turned_group(), Affine::scale_non_uniform(4.0, 1.0));
+    made.id = NodeId(21);
+    for added in [false, true] {
+        let mut group = made.clone();
+        let outer = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+        outer.id = NodeId(22);
+        let NodeKind::PlacedDocument(p) = &mut outer.kind else { panic!("a placed document") };
+        p.xf = Affine::scale_non_uniform(1.0, 3.0) * p.xf;
+        let xf = p.xf;
+        if added {
+            outer.appearance.effects.push(transform(json!({"rotate": 20})));
+        }
+        let outer = outer.clone();
+        let before = with(group.clone());
+
+        // The art of the outer document: another one in a turned group.
+        let mut art = placed_in_a_turned_group();
+        art.id = NodeId(31);
+        Arc::make_mut(&mut art.children_mut().unwrap()[0]).id = NodeId(32);
+        crate::place_as_objects(&mut art, &before, xf, Some(&outer), |n, scale| {
+            place_art(n, xf, Scaling { strokes: true, effects: Some(scale), ..Default::default() });
+        });
+        let mut objects = Node::group(outer.id, vec![Arc::new(art)]);
+        objects.appearance = outer.appearance.clone();
+        group.children_mut().unwrap()[0] = Arc::new(objects);
+
+        let mut d = with(group.clone());
+        crate::drop_stale_around(&before, &mut d);
+        assert_eq!(kept(&d), [true], "effect added: {added}");
+
+        let objects = d.clone();
+        group.appearance.effects.clear();
+        d = with(group);
+        crate::drop_stale_around(&objects, &mut d);
+        assert_eq!(kept(&d), [false], "turn removed, effect added: {added}");
+    }
+}
+
 /// The art of a placed document that becomes objects follows the effects around the document, when it is
 /// told which document shows it.
 #[test]

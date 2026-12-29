@@ -159,8 +159,8 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
 /// canvas draws those of a placed document ([`live_art`]). `place` moves the art and scales the distances
 /// of its effects by the function it gets. `doc` has the resources that the art uses. `within` is the
 /// placed document that shows the art, when the effects around it or its own reshape the art: the effects
-/// in the art then follow those too ([`vectorcraft_doc::NodeExtras::placed_around`]). Returns whether paths
-/// became the art of their effects, whose pieces share ids.
+/// in the art then follow those too ([`vectorcraft_doc::NodeExtras::placed_around`]), and `doc` holds that
+/// document. Returns whether paths became the art of their effects, whose pieces share ids.
 pub fn place_as_objects(
     n: &mut Node,
     doc: &Document,
@@ -169,10 +169,10 @@ pub fn place_as_objects(
     place: impl FnOnce(&mut Node, fn(&mut Effect, f64)),
 ) -> bool {
     let linear = xf.with_translation(Vec2::ZERO);
-    let around = match within.map(|shown| (&shown.kind, shown.extras().placed_around.as_deref())) {
-        Some((NodeKind::PlacedDocument(p), around)) => Later::on_art(around.copied(), p, xf),
+    let around = within.map_or(Later::NONE, |shown| match &shown.kind {
+        NodeKind::PlacedDocument(p) => Later::on_art(saved_around(doc, shown), p, xf),
         _ => Later::NONE,
-    };
+    });
     let follows =
         if around == Later::NONE { linear != Affine::IDENTITY && holds_placeable_effect(n) } else { holds_placeable_effect(n) || holds_placed(n) };
     if !follows {
@@ -585,6 +585,9 @@ const SAME: f64 = 1e-9;
 pub(crate) struct Later {
     file: Affine,
     placed: Affine,
+    /// The linear part of the maps that the effects have in the document. `placed` differs from it when
+    /// the placed document they are around was turned or scaled on its own ([`Self::on_art`]).
+    made: Affine,
     /// Whether raster effects are left as they are: the art is placed once its geometry effects are
     /// applied, and its raster effects then take the scale of the placement ([`file_art`]).
     geometry_only: bool,
@@ -594,7 +597,7 @@ impl Later {
     pub(crate) const NONE: Self = Self::new(Affine::IDENTITY, Affine::IDENTITY);
 
     const fn new(file: Affine, placed: Affine) -> Self {
-        Self { file, placed, geometry_only: false }
+        Self { file, placed, made: placed, geometry_only: false }
     }
 
     /// What the Transform effects around the placed document of `file` do to its art when another
@@ -606,9 +609,9 @@ impl Later {
     /// What `around`, the [`vectorcraft_doc::NodeExtras::placed_around`] of placed document `p`, does to
     /// its art, in the coordinates of the file, whose art `xf` places.
     fn on_art(around: Option<[Affine; 3]>, p: &PlacedDocument, xf: Affine) -> Self {
-        let Some([map, placed, _]) = around else { return Self::NONE };
+        let Some([map, placed, made]) = around else { return Self::NONE };
         let to_document = p.xf.inverse();
-        let around = Self::new(seen_from(map, to_document * xf), seen_from(placed, to_document));
+        let around = Self { made, ..Self::new(seen_from(map, to_document * xf), seen_from(placed, to_document)) };
         if around.file.is_finite() && around.placed.is_finite() { around } else { Self::NONE }
     }
 
@@ -626,20 +629,21 @@ impl Later {
         {
             file = file * own_placed.inverse() * own_file;
         }
-        (file.is_finite() && placed.is_finite()).then(|| Box::new([file, placed, self.placed]))
+        let around = [file, placed, self.made];
+        around.iter().all(|map| map.is_finite()).then(|| Box::new(around))
     }
 
     /// These effects, whose `file` is in the coordinates of a file that `xf` places, for art that
     /// `xf` places after the geometry effects before them are applied.
     fn placed_in(self, xf: Affine) -> Self {
         let placed = seen_from(self.placed, xf);
-        let placed = if placed.is_finite() { Self::new(self.file, placed) } else { Self::NONE };
+        let placed = if placed.is_finite() { Self { placed, ..self } } else { Self::NONE };
         Self { geometry_only: true, ..placed }
     }
 
     /// These effects after those of `inner`.
     fn after(self, inner: Self) -> Self {
-        Self { file: self.file * inner.file, placed: self.placed * inner.placed, ..self }
+        Self { file: self.file * inner.file, placed: self.placed * inner.placed, made: self.made * inner.made, ..self }
     }
 
     /// The linear map an effect before them takes to draw, once they have transformed it, as `a`
@@ -923,20 +927,35 @@ fn own_step(n: &Node) -> Affine {
     crate::raster::contents_step(&n.appearance.effects, n.id.0).unwrap_or(Affine::IDENTITY)
 }
 
+/// The first of `steps` that starts some in a row that make the map `made`.
+fn first_making(steps: &[Affine], made: Affine) -> Option<usize> {
+    let makes = |first: &usize| {
+        let mut map = Affine::IDENTITY;
+        steps.iter().skip(*first).any(|step| {
+            map *= *step;
+            same_linear(map, made)
+        })
+    };
+    (0..steps.len()).find(makes)
+}
+
 /// Whether placed document `n` keeps what Transform effects around it did to its art, and those are gone
 /// or changed. `steps` has the [`own_step`] of the objects around `n`, outermost first, and its own: some
 /// of them in a row make the map that was kept, also with other Transform effects around those.
 fn is_stale(n: &Node, steps: &[Affine]) -> bool {
     let around = n.extras().placed_around.as_deref().filter(|_| matches!(n.kind, NodeKind::PlacedDocument(_)));
-    let Some(&[_, _, made]) = around else { return false };
-    let makes = |first: usize| {
-        let mut map = Affine::IDENTITY;
-        steps.iter().skip(first).any(|step| {
-            map *= *step;
-            same_linear(map, made)
-        })
-    };
-    !(0..steps.len()).any(makes)
+    around.is_some_and(|&[_, _, made]| first_making(steps, made).is_none())
+}
+
+/// The [`vectorcraft_doc::NodeExtras::placed_around`] of placed document `shown` of `doc` for the objects
+/// that its art becomes. The last map is that of all the Transform effects from the first one it was kept
+/// for to those of `shown`: other ones added between them are around the objects too.
+fn saved_around(doc: &Document, shown: &Node) -> Option<[Affine; 3]> {
+    let [file, placed, made] = shown.extras().placed_around.as_deref().copied()?;
+    let mut steps: Vec<Affine> = doc.stored_ancestors(shown.id).into_iter().map(own_step).collect();
+    steps.push(own_step(shown));
+    let all = first_making(&steps, made).map_or(made, |first| steps.iter().skip(first).fold(Affine::IDENTITY, |map, step| map * *step));
+    Some([file, placed, all])
 }
 
 /// Whether an object in `n`, itself and opacity masks included, [`is_stale`]. `steps` has those of the

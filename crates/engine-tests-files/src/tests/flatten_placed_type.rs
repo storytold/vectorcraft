@@ -311,6 +311,86 @@ fn a_file_that_replaces_a_stretched_placed_document_keeps_its_stretched_strokes(
     }
 }
 
+/// PDF, `.ai`, EPS and PostScript files placed without a link have the stretched strokes too, and so have
+/// those that replace a stretched image. Each file draws the same frame in the middle of its page.
+#[test]
+fn page_files_that_replace_stretched_art_keep_their_stretched_strokes() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let _g = settings_lock();
+    let dir = Folder::new("replaced-stretched-pages");
+    let (src, image) = (dir.file("frame.vectorcraft"), dir.file("image.png"));
+    source(&src, "replaced-stretched-page", |d| {
+        let mut n = frame(d);
+        n.appearance = Appearance::basic(solid(BLUE), solid(RED), 8.0).into();
+        vec![n]
+    });
+    write(&image, &png(200, 100, RED));
+    let [red, blue] = [RED, BLUE].map(|c| c.map(|v| format!("{:.4}", f64::from(v) / 255.0)).join(" "));
+    let page = pdf(&[PdfPage::new(200.0, 100.0, &format!("{blue} rg {red} RG 8 w 20 20 160 60 re B"))], None);
+    // `corner` is that of the frame on the page.
+    let postscript = |head: &str, corner: &str| {
+        let path = format!("newpath {corner} moveto 160 0 rlineto 0 60 rlineto -160 0 rlineto closepath");
+        format!("{head}\n%%EndComments\n{path} gsave {blue} setrgbcolor fill grestore\n{red} setrgbcolor 8 setlinewidth stroke\nshowpage\n%%EOF\n")
+    };
+    let eps = postscript("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 200 100", "20 20");
+    // Without a bounding box, the page is 612 × 792 pt.
+    let ps = postscript("%!PS-Adobe-3.0\n%%Pages: 1", "226 366");
+    let files = [("frame.pdf", page.as_slice()), ("frame.ai", page.as_slice()), ("frame.eps", eps.as_bytes()), ("frame.ps", ps.as_bytes())];
+    for (name, bytes) in files {
+        let file = dir.file(name);
+        write(&file, bytes);
+        let mut s = session();
+        place(&mut s, &src);
+        s.execute("object.scale", &json!({"sx": 50, "sy": 200})).unwrap();
+        let before = picture(&s);
+        for replaced in [&src, &image] {
+            let case = format!("{name} in place of {replaced}");
+            s = session();
+            place(&mut s, replaced);
+            s.execute("object.scale", &json!({"sx": 50, "sy": 200})).unwrap();
+            s.execute("file.place", &json!({"path": file, "link": false, "replace": true})).unwrap();
+            let found = tally(doc(&s));
+            assert_eq!((found.placed, found.images, found.strokes), (0, 0, 0), "{case}");
+            assert_looks_like(&s, &before, &case);
+        }
+    }
+}
+
+/// The strokes of a file that replaces a stretched placed document stay strokes in a group with an effect
+/// that reshapes its members, where the canvas draws them in the mean scale. So do those of art that
+/// becomes a clipping path.
+#[test]
+fn new_art_in_a_reshaped_group_or_for_a_clipping_path_keeps_its_strokes() {
+    let _g = settings_lock();
+    let dir = Folder::new("replaced-reshaped-strokes");
+    let src = dir.file("frame.vectorcraft");
+    source(&src, "replaced-reshaped-stroke", |d| vec![frame(d)]);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    s.execute("object.scale", &json!({"sx": 50, "sy": 200})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let group = doc(&s).parent_of(id).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [group.0], "params": {"rotate": 15}})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let before = picture(&s);
+    let r = s.execute("file.place", &json!({"path": src, "link": false, "replace": true})).unwrap();
+    let found = tally(doc(&s));
+    assert_eq!((found.placed, found.strokes, &r["warnings"]), (0, 1, &json!([])));
+    assert_looks_like(&s, &before, "in a reshaped group");
+
+    for clips in [false, true] {
+        let mut d = Document::new(400.0, 300.0);
+        let layer = d.layers[0].id;
+        let n = frame(&mut d);
+        let art = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        let stretch = Affine::scale_non_uniform(0.5, 2.0);
+        let (placed, kept) = vectorcraft_flatten::placed::place_new_art(&mut d, (Some(layer), clips), art, stretch).unwrap();
+        d.insert(Some(layer), usize::MAX, placed).unwrap();
+        assert_eq!((tally(&d).strokes, kept), (usize::from(clips), false), "clipping path: {clips}");
+    }
+}
+
 /// Strokes stay live through an uneven stretch when an effect reshapes the placed document or a 3D
 /// effect reshapes the stroked path itself.
 #[test]

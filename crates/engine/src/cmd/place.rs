@@ -2616,7 +2616,7 @@ fn placed_in(
     vector: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> Result<Node> {
-    if !matches!(vector, Some("vectorcraft" | "template" | "pdf" | "ai" | "ait" | "eps")) {
+    if !matches!(vector, Some("vectorcraft" | "template" | "pdf" | "ai" | "ait" | "eps" | "ps")) {
         return Ok(placed(node, m));
     }
     let (node, strokes_kept) = vectorcraft_flatten::placed::place_new_art(d, (parent, clips), node, m)?;
