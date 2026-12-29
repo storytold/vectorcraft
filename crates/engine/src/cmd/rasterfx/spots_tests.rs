@@ -206,7 +206,7 @@ fn a_type_frame_in_a_stained_instance_overprints_as_its_stained_color_does() {
         (black.clone(), white.clone(), 1.0, [false, false]),
         (white.clone(), black.clone(), 1.0, [true, false]),
         (black.clone(), white.clone(), 0.5, [true, false]),
-        (black.clone(), ink(), 0.5, [false, false]),
+        (black.clone(), ink(), 0.5, [true, false]),
         (black.clone(), ink(), 1.0, [false, true]),
     ] {
         let mut frame = Appearance::basic(source.clone(), Paint::None, 0.0);
@@ -244,7 +244,7 @@ fn repainted_symbol_instances_overprint_as_their_own_paint_does() {
         (black.clone(), white.clone(), Some(1.0), [false, false]),
         (white.clone(), black.clone(), Some(1.0), [true, false]),
         (black.clone(), white.clone(), Some(0.5), [true, false]),
-        (black.clone(), ink(), Some(0.5), [false, false]),
+        (black.clone(), ink(), Some(0.5), [true, false]),
         (black.clone(), ink(), Some(1.0), [false, true]),
     ] {
         let mut art = square(source.clone());
@@ -270,6 +270,51 @@ fn repainted_symbol_instances_overprint_as_their_own_paint_does() {
             assert_eq!(shown_overprint(&out, &members[1]), right[i], "{what}");
             assert_eq!(shown_overprint(&out, &members[2]), plain[i], "{what}: the symbol's own paint");
         }
+    }
+}
+
+/// The image of a spot ink holds what a stained instance prints in that ink: all of a full stain in
+/// it, and nothing of a half stain, which mixes the art into process colors. The process image shows
+/// that mix. An instance around the stained one passes its own full stain on to it.
+#[test]
+fn a_stained_instance_is_in_the_image_of_the_ink_it_prints_in() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let black = Paint::solid(Color::BLACK);
+    let stained = |id, symbol: &str, paint: &Paint, opacity: f32| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut fill = FillLayer::new(paint.clone());
+        fill.opacity = opacity;
+        n.appearance.items.push(AppearanceItem::Fill(fill));
+        n
+    };
+    for (source, paint, opacity, around, covered) in [
+        (ink(), black.clone(), 0.5, None, false),
+        (black.clone(), ink(), 0.5, None, false),
+        (black.clone(), ink(), 1.0, None, true),
+        (ink(), black.clone(), 1.0, None, false),
+        // The nested half stain mixes black into the ink that the outer stain gives it.
+        (black.clone(), black.clone(), 0.5, Some(ink()), false),
+        (black.clone(), black.clone(), 1.0, Some(ink()), true),
+    ] {
+        let what = format!("{paint:?} at {opacity} on {source:?} in {around:?}");
+        let mut shown = stained(101, "Mark", &paint, opacity);
+        d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(square(source)), dynamic: false }];
+        if let Some(around) = around {
+            d.symbols.push(Symbol { name: "Card".into(), art: Arc::new(shown), dynamic: false });
+            shown = stained(102, "Card", &around, 1.0);
+        }
+        // A corner in the ink keeps its image in every case.
+        let corner = Node::path(NodeId(104), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::basic(ink(), Paint::None, 0.0));
+        let art = Node::group(NodeId(103), vec![Arc::new(corner), Arc::new(shown)]);
+        let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+        let (plate, plate_art) = found.plate(&d, &art, "Ink");
+        let coverage = coverage_at(&plate, plate_art);
+        assert!(if covered { coverage > 250 } else { coverage < 5 }, "{what}: the ink covers {coverage}");
+        // White where the art is in the ink. The mix of black and the ink, or black, is darker than the ink.
+        let (process, process_art) = found.process(&d, &art);
+        let dark = coverage_at(&process, process_art);
+        assert_eq!(dark > 100, !covered, "{what}: the process image is {dark} dark");
     }
 }
 

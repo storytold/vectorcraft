@@ -1,0 +1,13 @@
+# Separation plates of a stained symbol
+
+The visible fill of a symbol instance stains the solid paints of its symbol. The art prints on the plates of the paint it shows, whether the instance stays an instance, is placed for printing, or is reshaped by an effect. One function decides that paint, `symbol_overrides::stained_paint` in `crates/doc/src/symbol_overrides.rs`:
+
+- A full stain (100% opacity) gives the art its own paint, with its color model and swatch link. A stain in a spot ink prints on the plate of that ink alone, and a stain in black ink alone overprints with Overprint Black.
+- A partial stain mixes the two colors in the color model they share, or in RGB when the models differ. The mix prints in process inks, and no spot plate holds a part of it. Black over black stays black ink alone.
+- Two tints of one swatch mix into a tint of that swatch.
+
+The mix is made from the art's own colors before a plate separates them. Separations, Separations Preview and the spot ink images of raster effects all do this. A tint that an instance gives one object of a dynamic symbol follows the same rule.
+
+In an image of a raster effect, an instance in a live blend, or in a Repeater that samples its colors, still mixes the amounts of each ink on the plate. So does an instance past the limit of 200,000 copied objects.
+
+Tests: `crates/doc/src/symbol_overrides.rs`, `crates/pdf/src/tests/mesh_plates.rs`, `crates/engine-tests-files/src/tests/overprint.rs` and `crates/engine/src/cmd/rasterfx/spots_tests.rs`.

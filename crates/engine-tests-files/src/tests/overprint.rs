@@ -416,10 +416,15 @@ fn page_with(mut d: Document, n: Node) -> Document {
 /// Every plate of `doc` ([`spot_page`]) in Separations Preview is the plate that separations print,
 /// and together they show the art. Returns the pixels with ink on each plate.
 fn previews_as_printed(doc: &Document, what: &str) -> std::collections::BTreeMap<&'static str, usize> {
+    previews_as_printed_by(doc, &vectorcraft_pdf::PrintSettings::default(), what)
+}
+
+/// [`previews_as_printed`] with the separations that a job with settings `set` prints.
+fn previews_as_printed_by(doc: &Document, set: &vectorcraft_pdf::PrintSettings, what: &str) -> std::collections::BTreeMap<&'static str, usize> {
     let mut inked = std::collections::BTreeMap::new();
     for name in ["Cyan", "Magenta", "Yellow", "Black", "Red Ink", "Blue Ink"] {
         let shown = plate(doc, name);
-        let printed = vectorcraft_pdf::plate_document(doc, &vectorcraft_pdf::PrintSettings::default(), name);
+        let printed = vectorcraft_pdf::plate_document(doc, set, name);
         let mut r = Renderer::new();
         r.threads = 0;
         let opts = RenderOptions { background: Some([255, 255, 255, 255]), overprint_preview: true, ..Default::default() };
@@ -530,6 +535,80 @@ fn separations_preview_keeps_the_spot_ink_of_a_stained_symbol_with_3d_art() {
     let at = 15 * 100 + 15;
     assert_eq!(plate(&doc, "Blue Ink")[at], 0);
     assert_eq!(plate(&doc, "Cyan")[at], 255);
+}
+
+/// Separations Preview shows a stained symbol on the plates a job prints it on. A half stain mixes the
+/// colors of the art and the stain into process colors, so neither spot ink holds a part of it. A full
+/// stain in a spot ink is on the plate of that ink alone, also when an effect reshapes the instance.
+#[test]
+fn separations_preview_shows_a_stained_symbol_on_the_plates_it_prints_on() {
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    let instance = |d: &mut Document, symbol: &str, stain: Option<f32>| {
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        if let Some(opacity) = stain {
+            n.appearance = Appearance::basic(spot("Blue Ink"), Paint::None, 0.0).into();
+            n.appearance.fill_mut().unwrap().opacity = opacity;
+        }
+        n
+    };
+    // The stain, the stain of the symbol around it if there is one, and whether an effect moves the art.
+    for (stain, outer, moved, on_blue) in [
+        (0.5, None, false, false),
+        (0.5, None, true, false),
+        (0.5, Some(None), false, false),
+        (0.5, Some(Some(1.0)), false, false),
+        (1.0, None, false, true),
+        (1.0, None, true, true),
+        (1.0, Some(Some(1.0)), false, true),
+    ] {
+        let what = format!("a stain at {stain} in a symbol {outer:?}, moved {moved}");
+        let mut d = spot_page();
+        let mark = square(&mut d, spot("Red Ink"), None);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let mut n = instance(&mut d, "Mark", Some(stain));
+        if moved {
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+        }
+        if let Some(outer) = outer {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: Arc::new(n) });
+            n = instance(&mut d, "Card", outer);
+        }
+        let inked = previews_as_printed_by(&page_with(d, n), &set, &what);
+        assert_eq!(inked["Red Ink"], 0, "{what}: {inked:?}");
+        assert_eq!(inked["Blue Ink"] > 300, on_blue, "{what}: {inked:?}");
+        assert_eq!(inked["Cyan"] + inked["Magenta"] + inked["Yellow"] > 300, !on_blue, "{what}: {inked:?}");
+    }
+
+    // The step between an unstained and a stained instance has half the stain, in the swatch of both.
+    let mut d = spot_page();
+    let mark = square(&mut d, spot("Blue Ink"), None);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    // The keys are at the sides of the step, which is where the symbol is.
+    let children = [(0.0, -32.0), (1.0, 32.0)]
+        .map(|(stain, x)| {
+            let mut key = instance(&mut d, "Mark", Some(stain));
+            key.transform(Affine::translate((x, 0.0)), vectorcraft_doc::Scaling::default());
+            Arc::new(key)
+        })
+        .to_vec();
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+    let page = page_with(d, blend);
+    let inked = previews_as_printed_by(&page, &set, "a blend");
+    assert_eq!((inked["Cyan"], inked["Magenta"], inked["Yellow"]), (0, 0, 0), "a blend: {inked:?}");
+    assert!(plate(&page, "Blue Ink")[50 * 100 + 45] < 5, "the step is in the ink of both keys");
+
+    // An instance around a nested one gives the empty half fill of that one a color.
+    let mut d = spot_page();
+    let mark = square(&mut d, spot("Red Ink"), None);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    let mut nested = instance(&mut d, "Mark", Some(0.5));
+    nested.appearance.fill_mut().unwrap().paint = Paint::None;
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Card".into(), art: Arc::new(nested) });
+    let mut n = instance(&mut d, "Card", None);
+    n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { fill: Some(spot("Blue Ink")), ..Default::default() }];
+    let inked = previews_as_printed_by(&page_with(d, n), &set, "a fill for a nested instance");
+    assert_eq!((inked["Red Ink"], inked["Blue Ink"]), (0, 0), "a fill for a nested instance: {inked:?}");
 }
 
 /// Asserts that `doc` ([`spot_page`]), whose art uses Blue Ink alone, shows nothing on the Red Ink

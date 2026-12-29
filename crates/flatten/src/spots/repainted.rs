@@ -1,8 +1,9 @@
 //! Copies of the symbols whose art an instance repaints, with its own fills and strokes for objects
-//! of a dynamic symbol or a stain. Whether art overprints on a plate depends on the paint it shows,
-//! so an instance that repaints overprinting art draws a copy whose overprints fit its own paints.
+//! of a dynamic symbol or a stain. Whether art overprints on a plate depends on the paint it shows, and
+//! a stain mixes with the art's own colors rather than with their amounts on a plate. An instance that
+//! repaints such art therefore draws a copy that holds the paints it shows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use vectorcraft_color::Paint;
@@ -12,89 +13,54 @@ use vectorcraft_doc::{Document, Node, NodeKind, Symbol, symbol_overrides};
 use super::Spots;
 
 /// How many objects all the copies hold at most. Instances past that keep the overprints of their
-/// symbol's art.
+/// symbol's art, and mix their stain with its amounts on a plate.
 const MAX_COPIED_OBJECTS: usize = 200_000;
 
-/// The color that an instance's fill mixes into the solid paints of its symbol's art
-/// ([`symbol_overrides::stain`]).
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Stain {
-    /// The paints that make it: the instance's fill, with those of the stains around it.
-    paints: Vec<Paint>,
-    /// Whether it replaces the paints of the art.
-    covers: bool,
-}
-
-impl Stain {
-    /// The stain of instance `n` in art stained by `outer`.
-    fn of(n: &Node, outer: Option<&Self>) -> Option<Self> {
-        let (_, amount) = symbol_overrides::stain(n)?;
-        Some(Self { paints: Self::mixed(outer, &n.appearance.fill_paint()), covers: amount >= 1.0 })
-    }
-
-    /// The paints that paint `p` of art stained by `stain` shows.
-    pub fn mixed(stain: Option<&Self>, p: &Paint) -> Vec<Paint> {
-        let Some(stain) = stain.filter(|_| matches!(p, Paint::Solid { .. })) else { return vec![p.clone()] };
-        let mut paints = stain.paints.clone();
-        if !stain.covers && !paints.contains(p) {
-            paints.push(p.clone());
-        }
-        paints
-    }
-}
-
 /// Give the instances in `art` and in the symbols and patterns it shows (those of `spots`) that
-/// repaint overprinting art copies of their symbols in `out`, a clone of `d`. The copies have the
-/// instances' own fills and strokes in place. Returns the stain of each copy, by name.
-pub(super) fn copy_symbols(d: &Document, spots: &Spots, out: &mut Document, art: &mut Node) -> BTreeMap<String, Option<Stain>> {
-    let mut copies = Copies { d, names: BTreeMap::new(), overprinting: BTreeMap::new(), pending: vec![], objects_left: MAX_COPIED_OBJECTS };
-    copies.visit(art, None);
+/// repaint art whose plates depend on the paints it shows copies of their symbols in `out`, a clone of
+/// `d`. The copies have the paints that the instances show. Returns the names of the copies.
+pub(super) fn copy_symbols(d: &Document, spots: &Spots, out: &mut Document, art: &mut Node) -> BTreeSet<String> {
+    let mut copies = Copies { d, names: BTreeMap::new(), depends_on_paints: BTreeMap::new(), pending: vec![], objects_left: MAX_COPIED_OBJECTS };
+    copies.visit(art);
     for s in out.symbols.iter_mut().filter(|s| spots.symbols.contains(&s.name)) {
-        copies.visit_shown(Arc::make_mut(&mut s.art), None);
+        copies.visit_shown(Arc::make_mut(&mut s.art));
     }
     for n in out.patterns.iter_mut().filter(|p| spots.patterns.contains(&p.name)).flat_map(|p| &mut p.art) {
-        copies.visit(Arc::make_mut(n), None);
+        copies.visit(Arc::make_mut(n));
     }
-    let mut stains = BTreeMap::new();
-    while let Some(SymbolCopy { from, mut symbol, stain }) = copies.pending.pop() {
-        copies.visit_shown(Arc::make_mut(&mut symbol.art), stain.as_ref());
+    let mut made = BTreeSet::new();
+    while let Some((from, mut symbol)) = copies.pending.pop() {
+        copies.visit_shown(Arc::make_mut(&mut symbol.art));
         out.copy_symbol_placement(d, &from, &symbol.name);
-        stains.insert(symbol.name.clone(), stain);
+        made.insert(symbol.name.clone());
         out.symbols.push(symbol);
     }
-    stains
-}
-
-struct SymbolCopy {
-    /// The name of the symbol it is a copy of.
-    from: String,
-    symbol: Symbol,
-    stain: Option<Stain>,
+    made
 }
 
 struct Copies<'a> {
     d: &'a Document,
     /// The copy for each symbol and what an instance does to it.
     names: BTreeMap<(String, String), String>,
-    /// Whether each symbol's art overprints ([`overprints`]), by its name and whether it is stained.
-    overprinting: BTreeMap<(String, bool), bool>,
-    /// Copies whose own art is still to be visited.
-    pending: Vec<SymbolCopy>,
+    /// Whether the plates of each symbol's art depend on the paints it shows ([`depends_on_paints`]).
+    depends_on_paints: BTreeMap<String, bool>,
+    /// Copies whose own art is still to be visited, each with the name of the symbol it is a copy of.
+    pending: Vec<(String, Symbol)>,
     objects_left: usize,
 }
 
 impl Copies<'_> {
-    /// Point the instances shown in `n`, art stained by `stain`, at copies of their symbols.
-    fn visit(&mut self, n: &mut Node, stain: Option<&Stain>) {
+    /// Point the instances shown in `n` at copies of their symbols.
+    fn visit(&mut self, n: &mut Node) {
         if n.visible {
-            self.visit_shown(n, stain);
+            self.visit_shown(n);
         }
     }
 
     /// [`Self::visit`] for `n` hidden or not, as an instance shows the root of its symbol's art.
-    fn visit_shown(&mut self, n: &mut Node, stain: Option<&Stain>) {
+    fn visit_shown(&mut self, n: &mut Node) {
         if symbol_overrides::repaints(n) && n.extras().repeater_color.is_none() {
-            self.point_at_copy(n, stain);
+            self.point_at_copy(n);
         }
         let left = match &n.kind {
             // The steps between two instances of one symbol differ from those between two symbols.
@@ -107,18 +73,20 @@ impl Copies<'_> {
             return;
         }
         for c in n.children_mut().into_iter().flatten() {
-            self.visit(Arc::make_mut(c), stain);
+            self.visit(Arc::make_mut(c));
         }
     }
 
-    fn point_at_copy(&mut self, n: &mut Node, outer: Option<&Stain>) {
+    fn point_at_copy(&mut self, n: &mut Node) {
         let NodeKind::SymbolInstance { symbol: from, .. } = &n.kind else { return };
         let Some(source) = self.d.symbol(from) else { return };
-        let stain = Stain::of(n, outer);
-        if !*self.overprinting.entry((from.clone(), stain.is_some())).or_insert_with(|| overprints(&source.art, stain.is_some())) {
+        let mixes = symbol_overrides::mixes_paints(n);
+        if !mixes && !*self.depends_on_paints.entry(from.clone()).or_insert_with(|| depends_on_paints(&source.art)) {
             return;
         }
-        let key = (from.clone(), format!("{:?}", (&n.extras().symbol_overrides, &stain)));
+        let stain = symbol_overrides::stain(n).and_then(|(_, amount)| Some((amount, n.appearance.fill()?)));
+        let stained_by = stain.map(|(amount, fill)| (&fill.paint, &fill.source_inks, amount));
+        let key = (from.clone(), format!("{:?}", (&n.extras().symbol_overrides, stained_by)));
         let name = if let Some(name) = self.names.get(&key) {
             name.clone()
         } else {
@@ -128,12 +96,15 @@ impl Copies<'_> {
             while self.d.symbol(&name).is_some() {
                 name.push('+');
             }
-            let mut symbol = Symbol { name: name.clone(), ..source.clone() };
-            symbol_overrides::apply(Arc::make_mut(&mut symbol.art), &n.extras().symbol_overrides);
-            self.pending.push(SymbolCopy { from: from.clone(), symbol, stain });
+            let symbol = Symbol { name: name.clone(), art: Arc::new(repainted(&source.art, n)), ..source.clone() };
+            self.pending.push((from.clone(), symbol));
             self.names.insert(key, name.clone());
             name
         };
+        // The copy holds the mix of a partial stain. A full one stays: it gives the copy the paint it has.
+        if stain.is_some_and(|(amount, _)| amount < 1.0) {
+            drop_stain(n);
+        }
         // A Template Repeater finds the areas it fills by the names of the objects in it.
         let area = template_name_in(n, Some(self.d)).map(str::to_owned);
         n.name = area;
@@ -144,14 +115,31 @@ impl Copies<'_> {
     }
 }
 
-/// Whether symbol art `n` holds a color that overprints or, when it is `stained`, an instance whose
-/// art the stain reaches.
-fn overprints(n: &Node, stained: bool) -> bool {
+/// Symbol art `art` in the paints that instance `n` shows it in. The instance still scales the strokes
+/// of the copy and counts its images.
+fn repainted(art: &Node, n: &Node) -> Node {
+    let mut paints = Node::new(n.id, n.kind.clone());
+    paints.appearance = n.appearance.clone();
+    paints.extras_mut().symbol_overrides.clone_from(&n.extras().symbol_overrides);
+    symbol_overrides::instance_art(art, &paints)
+}
+
+/// Take the stain off instance `n`. Its fill stays without a paint, for the effects of the fill, which
+/// reshape the art.
+fn drop_stain(n: &mut Node) {
+    if let Some(fill) = n.appearance.fill_mut() {
+        fill.paint = Paint::None;
+    }
+}
+
+/// Whether the plates of symbol art `n` depend on the paints that an instance gives it: it holds a color
+/// that overprints, or an instance that mixes the paints it is given with those of its own symbol.
+fn depends_on_paints(n: &Node) -> bool {
     let mut found = n.has_overprint();
     n.walk(&mut |n| {
         found |= match &n.kind {
             NodeKind::Text(t) => t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke),
-            NodeKind::SymbolInstance { .. } => stained && symbol_overrides::stain(n).is_some(),
+            NodeKind::SymbolInstance { .. } => true,
             _ => false,
         };
     });

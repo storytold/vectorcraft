@@ -245,9 +245,39 @@ pub(crate) struct PlacedEntry {
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
     /// function that made it.
     pub(crate) slice: Option<PlacedSlice>,
-    /// The stain of the instance before the visible plates changed it, which brushed strokes in the
-    /// art keep: two stains can look the same on a plate.
-    pub(crate) plate_stain: Option<Paint>,
+    /// The paints that stain the art ([`StainPaints::of`]), which a full stain gives it with their
+    /// swatches.
+    pub(crate) stains: StainPaints<Paint>,
+}
+
+/// The paints that a symbol instance stains its art with. Stains of one color can link to different
+/// swatches, and two stains can look the same on a plate.
+#[derive(Clone, PartialEq)]
+pub(crate) struct StainPaints<P> {
+    /// The instance's fill.
+    own: Option<P>,
+    /// Its fill before the visible plates changed it, which brushed strokes in the art keep.
+    before_plates: Option<P>,
+}
+
+impl<'a> StainPaints<&'a Paint> {
+    /// The paints that `inst` stains its art with, none for art without an instance.
+    pub(crate) fn of(inst: Option<&'a Node>) -> Self {
+        Self {
+            own: inst.and_then(|i| vectorcraft_brush::stain(i).and(i.appearance.fill())).map(|fill| &fill.paint),
+            before_plates: inst.and_then(|i| i.extras().plate_stain.as_deref()),
+        }
+    }
+
+    pub(crate) fn cloned(&self) -> StainPaints<Paint> {
+        StainPaints { own: self.own.cloned(), before_plates: self.before_plates.cloned() }
+    }
+}
+
+impl StainPaints<Paint> {
+    pub(crate) fn as_ref(&self) -> StainPaints<&Paint> {
+        StainPaints { own: self.own.as_ref(), before_plates: self.before_plates.as_ref() }
+    }
 }
 
 /// What symbol art kept by [`Renderer::sliced_art`] was placed with.

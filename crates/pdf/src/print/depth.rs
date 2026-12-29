@@ -131,6 +131,8 @@ pub(super) struct PlacementDepth {
     patterns: HashMap<String, usize>,
     structural_symbols: HashMap<usize, StructuralHeight>,
     source_counts: RefCell<HashMap<String, (Weak<Node>, usize)>>,
+    /// The art of each symbol before placement changes it.
+    sources: HashMap<String, Arc<Node>>,
     drawn_definitions: RefCell<Option<Vec<DefinitionRoot>>>,
     definition_revision: usize,
     starts_over_depth: bool,
@@ -153,9 +155,17 @@ impl PlacementDepth {
         count
     }
 
+    /// The art of `symbol` for its instance `n`: `placed`, its definition with the placements made so
+    /// far, or its own art when `n` repaints it. A stain on `n` also colors the stains of the instances
+    /// in that art, which `placed` can have mixed into theirs already.
+    pub(super) fn source_for<'a>(&'a self, symbol: &str, placed: &'a Arc<Node>, n: &Node) -> &'a Arc<Node> {
+        self.sources.get(symbol).filter(|_| vectorcraft_doc::symbol_overrides::repaints(n)).unwrap_or(placed)
+    }
+
     pub(super) fn of(doc: &Document) -> Self {
         let mut out = Self::default();
         for (i, symbol) in doc.symbols.iter().enumerate() {
+            out.sources.entry(symbol.name.clone()).or_insert_with(|| symbol.art.clone());
             let id = out.add_art();
             out.symbols.entry(symbol.name.clone()).or_insert(id);
             out.symbol_art.push(id);

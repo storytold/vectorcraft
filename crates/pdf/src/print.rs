@@ -72,7 +72,7 @@ pub fn print_holds_jpeg(image: &vectorcraft_doc::ImageBlob) -> bool {
 }
 
 const SEPARATION_PLACEMENT_WARNING: &str =
-    "Separation art exceeded the placement limits. Sampled Repeater colors or black overprints may be incorrect.";
+    "Separation art exceeded the placement limits. Sampled Repeater colors, partly stained symbols or black overprints may be incorrect.";
 
 /// A print job: the settings plus what one run decides.
 #[derive(Clone, Debug, Default)]
@@ -422,11 +422,14 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
     SeparationLosses { placement_limited, undistorted: placing.undistorted, mesh_inks: false }
 }
 
-/// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with
-/// its fill's stain or a generated Repeater color?
+/// Must the art of symbol instance `n` be placed before the inks are separated? A generated Repeater
+/// color replaces its paints, and a partial stain mixes with them in their own colors
+/// ([`vectorcraft_doc::symbol_overrides::mixes_paints`]). Overprint Black reads the paints that any
+/// fill or stroke change or stain gives the art.
 fn repaints(n: &Node, overprint_black: bool) -> bool {
+    use vectorcraft_doc::symbol_overrides;
     matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && (n.extras().repeater_color.is_some() || (overprint_black && vectorcraft_doc::symbol_overrides::repaints(n)))
+        && (n.extras().repeater_color.is_some() || symbol_overrides::mixes_paints(n) || (overprint_black && symbol_overrides::repaints(n)))
 }
 
 fn repeat_draws_copies(doc: &Document, repeat: &vectorcraft_doc::RepeatSpec) -> bool {
@@ -458,7 +461,8 @@ fn holds_repaint_in(doc: &Document, n: &Node, holders: &HashSet<String>, overpri
     if let NodeKind::Repeat(repeat) = &n.kind {
         return repeat_holds_repaint(doc, n, repeat, holders, overprint_black) && repeat_draws_copies(doc, repeat);
     }
-    repaints(n, overprint_black) || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if holders.contains(symbol)) || {
+    // A step between two keys can have part of the stain of either.
+    repaints(n, overprint_black || blend_step) || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if holders.contains(symbol)) || {
         // Generated Blend steps make their keys and interpolated group members visible.
         let blend_step = matches!(n.kind, NodeKind::Blend { .. }) || (blend_step && matches!(n.kind, NodeKind::Group { .. }));
         n.children().is_some_and(|c| c.iter().any(|c| holds_repaint_in(doc, c, holders, overprint_black, false, blend_step)))
@@ -774,14 +778,15 @@ impl Placing {
         self.check_limit(
             (self.budget > 0 && self.generation_left > 0 && level.is_none_or(|at| at <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()),
         )?;
-        let source_count = self.heights.source_count(symbol, &sym.art);
+        let source = self.heights.source_for(symbol, &sym.art, n).clone();
+        let source_count = self.heights.source_count(symbol, &source);
         let slice = doc.symbol_slice_map(symbol, *xf);
         if slice.is_none() {
             self.check_limit((source_count as i128 <= self.budget).then_some(()))?;
         }
         let generation_left = self.check_limit(self.generation_left.checked_sub(source_count))?;
         self.generation_left = generation_left;
-        let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+        let art = vectorcraft_doc::symbol_overrides::instance_art(&source, n);
         // Placing can split the repainted art at its slice guides. Charge the larger count
         // before cloning the placed art so a rejected instance still spends generation work.
         let most = slice.map_or(source_count as u64, |m| m.most_placed(&art, doc));

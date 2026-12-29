@@ -3762,15 +3762,16 @@ type SharedArtKey = (SharedArt, String, Option<u32>);
 /// The name of the stain instance `n` puts on its symbol's art
 /// ([`vectorcraft_doc::symbol_overrides::stain`]), as far as it decides which of the symbol's paints
 /// are white: one name for every stain that leaves no white, nor a color close to white, and the
-/// color and amount of another one. A color close to white can round to white where an instance in
+/// paint, with its swatch, and amount of another one. A color close to white can round to white where an instance in
 /// the symbol's art stains with it in turn.
 fn stain_name(n: &Node) -> Option<String> {
     use vectorcraft_color::Color;
-    let (color, amount) = vectorcraft_doc::symbol_overrides::stain(n)?;
-    let amount = amount.clamp(0.0, 1.0);
+    let (_, amount) = vectorcraft_doc::symbol_overrides::stain(n)?;
+    let (stain, amount) = (n.appearance.fill_paint(), amount.clamp(0.0, 1.0));
     let whites = [Color::WHITE, Color::cmyk(0.0, 0.0, 0.0, 0.0), Color::gray(0.0), Color::lab(100.0, 0.0, 0.0)];
-    let stays = whites.iter().any(|w| w.lerp(&color, amount).to_rgb().iter().all(|&v| v > 0.99));
-    Some(if stays { format!("{color:?} {amount}") } else { "tints".into() })
+    let shown = |white: Color| vectorcraft_doc::symbol_overrides::stained_paint(&Paint::solid(white), &stain, amount);
+    let stays = whites.into_iter().any(|w| shown(w).color().is_some_and(|c| c.to_rgb().iter().all(|&v| v > 0.99)));
+    Some(if stays { format!("{stain:?} {amount}") } else { "tints".into() })
 }
 
 /// A search for the brushed strokes drawing an object draws, whose brush art can hold many more

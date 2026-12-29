@@ -20,7 +20,7 @@ use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
-use repainted::{Stain, copy_symbols};
+use repainted::copy_symbols;
 
 use crate::inks::{InkPixels, divided};
 use crate::options::FlattenOptions;
@@ -495,33 +495,29 @@ impl Spots {
 
     fn recolored(&self, d: &Document, art: &Node, ink: Option<&str>) -> (Document, Node) {
         let (mut out, mut art) = (d.clone(), art.clone());
-        // Whether a color overprints depends on the paint it shows.
-        let copies = if self.overprints() { copy_symbols(d, self, &mut out, &mut art) } else { BTreeMap::new() };
+        // The plates of a color depend on the paint it shows.
+        let copies = copy_symbols(d, self, &mut out, &mut art);
         let mut images = BTreeMap::new();
-        let mut change = |n: &mut Node, stain: Option<&Stain>| {
+        let mut change = |n: &mut Node| {
             if let Some(discard_white) = &self.overprints {
                 keep_overprints(n, &|p, place| {
-                    let shown = Stain::mixed(stain.filter(|_| place != Place::Image), p);
-                    !shown.iter().all(|p| discard_white.discards(p))
+                    !discard_white.discards(p)
                         && match ink {
-                            Some(ink) => place == Place::Image || !shown.iter().any(|p| self.solid_in_ink(p, ink)),
+                            Some(ink) => place == Place::Image || !self.solid_in_ink(p, ink),
                             // Flattened art holds what it covers, so its process inks print over those below.
-                            None => self.image_plates || shown.iter().all(|p| self.no_process_ink(d, p, discard_white)),
+                            None => self.image_plates || self.no_process_ink(d, p, discard_white),
                         }
                 });
             }
             self.recolor(d, n, ink, &mut images);
         };
-        for s in &mut out.symbols {
-            let copy = copies.get(&s.name);
-            if copy.is_some() || self.symbols.contains(&s.name) {
-                change(Arc::make_mut(&mut s.art), copy.and_then(Option::as_ref));
-            }
+        for s in out.symbols.iter_mut().filter(|s| copies.contains(&s.name) || self.symbols.contains(&s.name)) {
+            change(Arc::make_mut(&mut s.art));
         }
         for n in out.patterns.iter_mut().filter(|p| self.patterns.contains(&p.name)).flat_map(|p| &mut p.art) {
-            change(Arc::make_mut(n), None);
+            change(Arc::make_mut(n));
         }
-        change(&mut art, None);
+        change(&mut art);
         if self.overprints.is_some() {
             // The setting has been applied to the art's own colors: white is now where an ink is absent.
             out.setup.discard_white_overprint = false;
@@ -1052,8 +1048,7 @@ fn leave_knockouts_out(n: &mut Node, prints: &dyn Fn(&str) -> bool, overprinting
 /// Where [`keep_overprints`] finds a paint.
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
-    /// A fill, stroke or character, which a symbol instance's stain changes, also of an area type
-    /// frame or a type path.
+    /// A fill, stroke or character, also of an area type frame or a type path.
     Row,
     /// The color of an image.
     Image,
