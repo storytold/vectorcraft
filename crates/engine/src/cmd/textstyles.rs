@@ -27,7 +27,7 @@ use vectorcraft_text::edit::restyle_paragraphs;
 
 use super::clipboard::resources::{Imported, import_text_styles};
 use super::typecmd::{refresh_bounds, text_targets};
-use super::{CommandSpec, Result, Run, Session, bad, bool_or, has_doc, index, object_param, ok, str_param};
+use super::{CommandSpec, Result, Run, Session, bad, has_doc, index, object_param, ok, recorded_switch_or, str_param};
 
 /// What a style sets: a character style's character attributes or a paragraph style's paragraph
 /// attributes in `attrs`, and the character attributes a paragraph style gives its characters in
@@ -1497,7 +1497,7 @@ fn new_from(s: &mut Session, p: &Value, kind: Kind, copied: Option<&StyleAttrs>)
         },
     };
     let d = &s.doc()?.doc;
-    let name = match super::text_param(p, "name", &c)? {
+    let name = match super::recorded_text(p, "name", &c)? {
         Some(n) => n.trim().to_string(),
         None => new_style_name(d, kind == Kind::Para),
     };
@@ -1521,7 +1521,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let d = &s.doc()?.doc;
     let attrs = kind.attrs(d, &name).ok_or_else(|| bad(&c, format!("no style `{name}`")))?;
     let normal = kind.attrs(d, kind.normal()).unwrap_or_default();
-    let clear = bool_or(p, "clearOverrides", false);
+    let clear = recorded_switch_or(p, "clearOverrides", false, &c)?;
     // The style sets a leading, or clearing overrides gives the text Normal's.
     let sets_leading = kind == Kind::Char && (attrs.contains_key("leading") || (clear && normal.contains_key("leading")));
     let style_name = (name != kind.normal()).then(|| name.clone());
