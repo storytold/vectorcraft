@@ -837,6 +837,7 @@ When nothing the user can see is lost, or another command warned already, write 
 | `io::file_url` in `ui-egui` and `ui-dialogs`, for a file to open in the browser | `io::save::view_written` in `ui-egui`, which opens a written file only for a person; a dialog leaves the opening to `ui-egui` |
 | `RandomState::new`, `RandomState::default` of the standard library | `getrandom::fill` or `getrandom::u64`. In the web app `RandomState` has the same keys at each load, and it reports no error when the system has no random numbers |
 | `LinkBase::default()`, and the encoders of `fileio` without a base: `encode`, `encode_all`, `encode_with_notes`, `encode_with_warnings` and `pdf::encode` | `encode_all_with_base` and the others that take a base, with `LinkBase::of(st)`, or with `LinkBase::file(path)` for a file that is not open. Without a base, a linked file is not looked for beside the document, and the output gets its preview |
+| `craft_pathops::area` in shipped code; tests may use it | `craft_pathops::try_area`, which gives an error for a path it cannot measure, where `area` gives 0. Decide what the error means at the call: a check that must not lose art takes the path to have an area |
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 
