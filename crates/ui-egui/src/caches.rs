@@ -224,9 +224,14 @@ pub struct CanvasCache {
     pub content_bounds: Vec<((u64, u64), Option<craft_geom::Rect>)>,
     /// Drawing snapshots corresponding to the values in `content_bounds`.
     pub(crate) content_bounds_sources: HashMap<u64, ContentBoundsSource>,
-    /// Whether the 3D and Materials panel's Export 3D Object button is available (a selected
-    /// object has a 3D effect that `assets.add3D` exports) for (document uid, revision).
+    /// Whether the 3D and Materials panel's Export 3D Object and Expand as Wireframes buttons are available (a
+    /// selected object has a 3D effect that `assets.add3D` exports) for (document uid, revision).
     pub three_d_exportable: Option<((u64, u64), bool)>,
+    /// The render settings of the selected objects' 3D effects, which the 3D and Materials panel shows, for (document
+    /// uid, revision).
+    pub(crate) three_d_renders: Option<((u64, u64), crate::panels::three_d::Renders)>,
+    /// Whether the 3D and Materials panel's Clear Material button is available for (document uid, revision).
+    pub(crate) three_d_clearable: Option<((u64, u64), bool)>,
     /// The Transform panel's Align to Pixel Grid state (on, off or mixed, and whether every
     /// selected object can be aligned) for (document uid, revision).
     pub pixel_aligned: Option<((u64, u64), Option<PixelAligned>)>,

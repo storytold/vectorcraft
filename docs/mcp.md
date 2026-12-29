@@ -13104,8 +13104,12 @@ on the object or on a fill or stroke, reshape its edges as they reshape the draw
 black stroke with round joins and no fill (VectorCraft's own choice). The group keeps the object's place, id, name,
 visibility, lock, opacity, blending mode, knockout, opacity mask, attributes, slice and text wrap, and the groups
 are selected.
-A layer in `ids` stays a layer: its members are replaced by the edges, which are selected, and its ruler guides and paths made into guides stay. A path inside a compound path in `ids` stands for the compound path. Objects without a visible 3D effect do not change. It is one undo step and
-returns `{ids}`, the groups. It is an error, and nothing changes, when nothing is selected or given, when no object
+A layer in `ids` stays a layer: its members are replaced by the edges, which are selected, and its ruler guides and
+paths made into guides stay.
+A selected member of a compound shape that has a visible 3D effect stands for the compound shape, unless
+the member is targeted by its circle in the Layers panel.
+Paths of a compound path always stand for the compound path. Objects without a visible 3D effect do not change.
+It is one undo step and returns `{ids}`, the groups. It is an error, and nothing changes, when nothing is selected or given, when no object
 has a visible 3D effect, when an object's solid can't be built or the canvas draws its source art in its place, or when one object's wireframe has more than
 1,000,000 edges.
 
@@ -25504,8 +25508,12 @@ Asset Export's menu item Export 3D Object and the 3D and Materials panel's Expor
 that carries Extrude & Bevel, Revolve, Inflate or Rotate as a 3D asset, named after the object; an object already
 collected as a 3D asset keeps it. An object in `ids` without such an effect is refused. Without `ids`, the selected
 objects without one are left out, and so are a group or layer whose 3D effect is on a fill or stroke (it draws nothing
-to export) and a selected object inside another selected 3D object; the command is refused when no selected object is
-left. A 3D asset's Format is `usda`, `usdz`, `gltf` or `obj`. New assets default to `usda`, or `gltf`
+to export) and a selected object inside another selected 3D object.
+Without `ids`, a selected member of a compound shape with a 3D effect that can be exported stands for the compound
+shape, unless the member is targeted by its circle in the Layers panel. A selected path inside a compound path
+stands for the compound path. With `ids`, each id is taken as given, including the id of a path inside a compound
+path. The command is refused when no selected object is left.
+A 3D asset's Format is `usda`, `usdz`, `gltf` or `obj`. New assets default to `usda`, or `gltf`
 when the object uses a library surface. The panel shows a Format row for the 3D assets it would export, and
 `assets.set3DFormat {assets, format}` sets it (an undo step only when the format changes). `assets.list` gives each
 asset's `format3D` (null for a picture asset).

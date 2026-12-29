@@ -188,6 +188,8 @@ impl VectorcraftApp {
                 content_bounds_sources: Default::default(),
                 variable_rows: None,
                 three_d_exportable: None,
+                three_d_renders: None,
+                three_d_clearable: None,
                 pixel_aligned: None,
                 symbol_instances: None,
                 plugin_keys: Default::default(),

@@ -202,6 +202,19 @@ impl DocState {
         Some(if self.selection.is_type_paths() { node } else { selected_appearance_owner(self, node) })
     }
 
+    /// Resolves the selected object `id` for Export 3D Object and Expand as Wireframes. A path first stands for its
+    /// compound path. The Layers target circle keeps that object. Otherwise, the outermost compound takes its place
+    /// when its 3D effect draws solids ([`vectorcraft_render::effects::exports_three_d`]).
+    pub fn three_d_subject(&self, id: NodeId) -> Option<&Node> {
+        let whole = |id| super::path::compound_or_self(&self.doc, id);
+        let own = self.doc.node(whole(id))?;
+        if self.selection.target.is_some_and(|target| whole(target) == own.id) {
+            return Some(own);
+        }
+        let owner = super::appearance_owner(&self.doc, own);
+        Some(if vectorcraft_render::effects::exports_three_d(owner) { owner } else { own })
+    }
+
     /// The distinct stacks listed by the Appearance panel, in selection order. A selected
     /// descendant is omitted when its ancestor is also an edit target, unless the ancestor
     /// delegates its row edits to that graph member. Type paths keep their own selected stacks,

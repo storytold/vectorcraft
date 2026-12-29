@@ -18,7 +18,7 @@ use egui::{Pos2, Response, Ui, Vec2};
 use serde_json::{Map, Value};
 use vectorcraft_effects::{GRAPHICS, GraphicFrame, MappedGraphic};
 
-use super::{Target, find, send, set_selected_graphic};
+use super::{Target, find, send, set_selected_graphic, subject_ids, subjects};
 use crate::VectorcraftApp;
 use crate::panels::Live;
 
@@ -40,11 +40,12 @@ const HANDLE: PartKey = PartKey::new("graphic");
 /// and page point.
 type Handles = (Arc<Option<GraphicFrame>>, Vec<MappedGraphic>, Vec<(usize, Point)>);
 
-/// The active document's uid and its selected objects' ids: what a handle drag moves graphics for.
+/// The active document's uid and the ids of the [`subjects`]: what a handle drag moves graphics for.
 type Owner = (u64, Vec<u64>);
 
-fn drag_owner(app: &VectorcraftApp) -> Owner {
-    app.session.active().map(|st| (st.uid, st.selection.objects.iter().map(|id| id.0).collect())).unwrap_or_default()
+/// The [`Owner`] of a handle drag that starts now.
+pub(super) fn drag_owner(app: &VectorcraftApp) -> Owner {
+    app.session.active().map(|st| (st.uid, subject_ids(app))).unwrap_or_default()
 }
 
 /// The handles of the graphics mapped onto the first selected object, while the Materials page is
@@ -56,7 +57,7 @@ pub(super) fn graphic_handles(app: &mut VectorcraftApp) -> Option<Handles> {
         return None;
     }
     let st = app.session.active()?;
-    let n = st.selection.objects.first().and_then(|id| st.doc.node(*id))?;
+    let n = subjects(app).next()?;
     let t = find(n)?;
     // A hidden fill or stroke draws no solid and no graphics, so its graphics get no handles.
     if t.item.is_some_and(|k| n.appearance.items.get(k).is_none_or(|it| !it.visible())) {
@@ -66,7 +67,7 @@ pub(super) fn graphic_handles(app: &mut VectorcraftApp) -> Option<Handles> {
     // graphics away from their places in the frame: no handles, so a drag does not put a graphic
     // away from the pointer.
     let reshaped = |n: &vectorcraft_doc::Node| find(n).is_some_and(|t| vectorcraft_effects::graphics_reshaped_after(n, t.item, t.index));
-    if st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).any(reshaped) {
+    if subjects(app).any(reshaped) {
         return None;
     }
     let graphics_of = |t: &Target| vectorcraft_effects::mapped_graphics(&vectorcraft_effects::merged_params(&t.effect, &t.params));
@@ -76,7 +77,7 @@ pub(super) fn graphic_handles(app: &mut VectorcraftApp) -> Option<Handles> {
         return None;
     }
     // Selected objects with different graphics show no handles: a drag sends the whole list.
-    if st.selection.objects.iter().skip(1).filter_map(|id| find(st.doc.node(*id)?)).any(|o| graphics_of(&o) != list) {
+    if subjects(app).skip(1).filter_map(find).any(|o| graphics_of(&o) != list) {
         return None;
     }
     let reads = vectorcraft_doc::placed_document::reads_revision();

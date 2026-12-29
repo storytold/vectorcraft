@@ -49,7 +49,9 @@ pages describe it.
   for the type it leaves (keyed by document, object and effect), and switching back seeds them again, but only
   the settings the type left does not take: shared settings such as rotation stay as the conversion left them,
   and lights and mapped graphics stay with the conversion. The memory lasts while the document is open. One
-  click is one undo step, and an object whose effect already has the type does not change.
+  click is one undo step, and an object whose effect already has the type does not change. Selected members of a
+  compound path or compound shape stand for the compound that draws them, here and in the rest of the panel. A member
+  targeted by its circle in the Layers panel keeps its own settings.
 - **Render Settings › Wireframe**, under the object types, draws each selected 3D object as the edges of its
   faces instead of its shaded surface, as the public
   [Render 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/render-3d-vector-artwork.html)
