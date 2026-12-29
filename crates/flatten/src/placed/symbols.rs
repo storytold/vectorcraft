@@ -17,7 +17,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, ChangedMasks, Document, InstancePieces, NineSliceMap, Node, NodeId, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes,
     SymbolNineSlice, name_template_sources_in_with, name_template_sources_with,
 };
-use vectorcraft_engine_art::{is_tiled, overrides_tiles, place_override_tiles};
+use vectorcraft_engine_art::{each_mut_with, is_tiled, overrides_tiles, place_override_tiles};
 use vectorcraft_engine_base::{Result, bad};
 use vectorcraft_render::effects::scale_effect;
 
@@ -202,14 +202,15 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
         options.give(src, name);
     }
     let renames: BTreeMap<String, String> = names.iter().cloned().zip(last).collect();
+    let mut masks = ChangedMasks::default();
     for s in &mut src.symbols {
         if let Some(name) = renames.get(&s.name) {
             s.name.clone_from(name);
-            rename_instances(Arc::make_mut(&mut s.art), &renames);
+            rename_instances(Arc::make_mut(&mut s.art), &renames, &mut masks);
         }
     }
     for n in nodes.iter_mut().chain(&mut fitted.carriers) {
-        rename_instances(n, &renames);
+        rename_instances(n, &renames, &mut masks);
     }
     Ok(fitted)
 }
@@ -259,9 +260,10 @@ fn free_names(originals: &[String], mut taken: BTreeSet<String>) -> Vec<String> 
     names
 }
 
-/// Point the symbol instances in `n` that show a symbol of `names` at its new name.
-fn rename_instances(n: &mut Node, names: &BTreeMap<String, String>) {
-    each_mut(n, &mut |n| {
+/// Point the symbol instances in `n` that show a symbol of `names` at its new name. `masks` is for all the trees of
+/// one pass, whose objects go on sharing their opacity masks.
+fn rename_instances(n: &mut Node, names: &BTreeMap<String, String>, masks: &mut ChangedMasks) {
+    each_mut_with(n, masks, &mut |n| {
         if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind
             && let Some(new) = names.get(symbol)
         {
@@ -271,17 +273,93 @@ fn rename_instances(n: &mut Node, names: &BTreeMap<String, String>) {
 }
 
 /// Point each symbol instance in `nodes`, in the order [`each_mut`] visits them, at the copy
-/// `shown` gives it, `names` naming the copies.
+/// `shown` gives it, `names` naming the copies. Objects that share an opacity mask go on sharing it
+/// when its instances show the same copies for them.
 fn show_copies(nodes: &mut [Node], shown: &[Option<usize>], names: &[String]) {
-    let mut shown = shown.iter();
+    let mut copies = ShownCopies { names, counts: HashMap::new(), masks: HashMap::new() };
+    let mut left = shown;
     for n in nodes {
-        each_mut(n, &mut |n| {
-            if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind
-                && let Some(Some(copy)) = shown.next()
-            {
-                symbol.clone_from(&names[*copy]);
+        copies.show(n, &mut left);
+    }
+}
+
+/// One pass of [`show_copies`].
+struct ShownCopies<'a> {
+    names: &'a [String],
+    /// The number of instances in the art of each opacity mask read, by the art's address.
+    counts: HashMap<*const Node, usize>,
+    masks: HashMap<ShownMask<'a>, MaskCopy>,
+}
+
+/// The address of the art of an opacity mask, and the copies that its instances show.
+type ShownMask<'a> = (*const Node, &'a [Option<usize>]);
+
+struct MaskCopy {
+    /// The art before, kept so that no other art gets its address.
+    _was: Arc<Node>,
+    art: Arc<Node>,
+}
+
+impl<'a> ShownCopies<'a> {
+    /// Point the instances in `n` at the first copies of `left`, and take those off it.
+    fn show(&mut self, n: &mut Node, left: &mut &'a [Option<usize>]) {
+        let given = *left;
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind
+            && let Some((copy, rest)) = given.split_first()
+        {
+            *left = rest;
+            if let Some(copy) = copy {
+                symbol.clone_from(&self.names[*copy]);
             }
-        });
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+            && let Some(art) = self.mask(&mask.art, left)
+        {
+            mask.art = art;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            self.show(Arc::make_mut(c), left);
+        }
+    }
+
+    /// [`Self::show`] for `art`, the art of an opacity mask. `None` when its instances stay as they are.
+    fn mask(&mut self, art: &Arc<Node>, left: &mut &'a [Option<usize>]) -> Option<Arc<Node>> {
+        let given = *left;
+        let (mut own, rest) = given.split_at(self.instances_of_mask(art).min(given.len()));
+        *left = rest;
+        if own.iter().all(Option::is_none) {
+            return None;
+        }
+        let key = (Arc::as_ptr(art), own);
+        if let Some(known) = self.masks.get(&key) {
+            return Some(Arc::clone(&known.art));
+        }
+        let mut copy = (**art).clone();
+        self.show(&mut copy, &mut own);
+        let copy = Arc::new(copy);
+        self.masks.insert(key, MaskCopy { _was: Arc::clone(art), art: Arc::clone(&copy) });
+        Some(copy)
+    }
+
+    /// The number of instances in `art`, the art of an opacity mask, those in its own masks included.
+    fn instances_of_mask(&mut self, art: &Arc<Node>) -> usize {
+        if let Some(known) = self.counts.get(&Arc::as_ptr(art)) {
+            return *known;
+        }
+        let count = self.instances(art);
+        self.counts.insert(Arc::as_ptr(art), count);
+        count
+    }
+
+    fn instances(&mut self, n: &Node) -> usize {
+        let mut count = usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        if let Some(mask) = n.extras().mask.as_deref() {
+            count = count.saturating_add(self.instances_of_mask(&mask.art));
+        }
+        for c in n.children().into_iter().flatten() {
+            count = count.saturating_add(self.instances(c));
+        }
+        count
     }
 }
 
@@ -848,6 +926,63 @@ mod tests {
         assert_eq!([&nodes[1], &nodes[2], &*d.symbols[2].art].map(|n| Arc::ptr_eq(&art(n), &named)), [true; 3]);
         let NodeKind::Repeat(repeat) = &named.kind else { panic!("expected a Repeater") };
         assert_eq!(repeat.source[0].name.as_deref(), Some("Card"));
+    }
+
+    /// `count` objects that share an opacity mask, whose art is `art`.
+    fn masked(d: &mut Document, count: usize, art: Node) -> Vec<Node> {
+        let mask = OpacityMask::new(art, true);
+        (0..count).map(|_| square(d, Paint::None).with_mask(Some(Box::new(mask.clone())))).collect()
+    }
+
+    fn mask_art(n: &Node) -> &Arc<Node> {
+        &n.extras().mask.as_deref().unwrap().art
+    }
+
+    /// Objects whose shared opacity mask shows a symbol that is copied and renamed for the placement go on sharing it.
+    #[test]
+    fn objects_that_show_fitted_symbols_go_on_sharing_an_opacity_mask() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut blurred = square(&mut d, Paint::solid(Color::BLACK));
+        blurred.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+        symbol(&mut d, "Dot", blurred);
+        let tile = instance(&mut d, "Dot");
+        d.patterns.push(PatternDef::new("Dots", vec![Arc::new(tile)]));
+        let shown = instance(&mut d, "Dot");
+        let mut renamed = masked(&mut d, 2, shown);
+        // A placed tile shows the symbol too, so the instances show the copy under another name.
+        let mut nodes = renamed.clone();
+        nodes.push(square(&mut d, pattern_paint("Dots")));
+        let mut kept = d.clone();
+
+        fit(&mut d, &mut renamed, Affine::scale(2.0));
+        fit(&mut kept, &mut nodes, Affine::scale(2.0));
+        assert_eq!([&renamed, &nodes].map(|nodes| shows(mask_art(&nodes[0]))), ["Dot", "Dot 2"]);
+        assert_eq!([&renamed, &nodes].map(|nodes| Arc::ptr_eq(mask_art(&nodes[0]), mask_art(&nodes[1]))), [true; 2]);
+    }
+
+    /// Objects that share an opacity mask, nested masks included, share its copy when its instances show the same
+    /// copies for them, and the instances after the masks take their own.
+    #[test]
+    fn a_shared_opacity_mask_is_copied_for_the_copies_it_shows() {
+        let mut d = Document::new(100.0, 100.0);
+        let inner = instance(&mut d, "A");
+        let inner = Node::group(d.alloc_id(), masked(&mut d, 2, inner).into_iter().map(Arc::new).collect());
+        let mut nodes = masked(&mut d, 4, inner);
+        nodes.push(instance(&mut d, "A"));
+        let same = mask_art(&nodes[3]).clone();
+        let names = ["B", "C"].map(String::from);
+
+        let (b, c) = (Some(0), Some(1));
+        show_copies(&mut nodes, &[b, b, b, c, b, b, None, None, c], &names);
+
+        let inner = |n: &Node| [0, 1].map(|i| mask_art(&mask_art(n).children().unwrap()[i]).clone());
+        let shown: Vec<_> = nodes[..4].iter().map(|n| inner(n).map(|art| shows(&art).to_string())).collect();
+        assert_eq!(shown, [["B", "B"], ["B", "C"], ["B", "B"], ["A", "A"]]);
+        assert_eq!(shows(&nodes[4]), "C");
+        let [first, second] = inner(&nodes[0]);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!([1, 2].map(|i| Arc::ptr_eq(mask_art(&nodes[0]), mask_art(&nodes[i]))), [false, true]);
+        assert!(Arc::ptr_eq(mask_art(&nodes[3]), &same));
     }
 
     fn shows(n: &Node) -> &str {

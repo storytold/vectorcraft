@@ -46,7 +46,9 @@ fn south_label(n: &Node) -> Option<Paint> {
 
 fn pie_with_wedge_labels() -> Node {
     let mut s = session();
-    let g = id_of(&s.execute("graph.create", &json!({"type": "pie", "width": 200, "height": 200, "csv": ",North,South\nP,1,1"})).unwrap());
+    let g = id_of(
+        &s.execute("graph.create", &json!({"type": "pie", "x": 50, "y": 50, "width": 200, "height": 200, "csv": ",North,South\nP,1,1"})).unwrap(),
+    );
     s.execute("graph.setType", &json!({"id": g.0, "pieLegend": "wedges"})).unwrap();
     node(&s, g).clone()
 }
@@ -69,21 +71,22 @@ fn a_pie_in_a_shared_mask_follows_its_wedges_in_each_tree() {
     use std::sync::Arc;
     use vectorcraft_doc::OpacityMask;
 
-    let mut pie = pie_with_wedge_labels();
-    let g = pie.id;
-    let was = wedge_shades(&pie)[&(vec![], g)].clone();
-    set_south_wedge_black(&mut pie);
-    let mut beside = pie.clone();
-    beside.id = NodeId(9000);
-    let beside_was = [((vec![], beside.id), was.clone())].into();
-    let mask = OpacityMask::new(pie, true);
-    let tree = |id, children| Node::group(NodeId(id), children).with_mask(Some(Box::new(mask.clone())));
-    let mut trees = [tree(9001, vec![Arc::new(beside)]), tree(9002, vec![]), tree(9003, vec![])];
+    let light = pie_with_wedge_labels();
+    let mut dark = light.clone();
+    set_south_wedge_black(&mut dark);
+    let beside = |pie: &Node| {
+        let mut beside = pie.clone();
+        beside.id = NodeId(9000);
+        vec![Arc::new(beside)]
+    };
+    let [light_mask, dark_mask] = [&light, &dark].map(|pie| OpacityMask::new(pie.clone(), true));
+    let tree = |id, children, mask: &OpacityMask| Node::group(NodeId(id), children).with_mask(Some(Box::new(mask.clone())));
+    // Only the pie beside the mask changes in the first tree.
+    let before = [tree(9001, beside(&light), &dark_mask), tree(9002, vec![], &light_mask), tree(9003, vec![], &light_mask)];
+    let mut trees = [tree(9001, beside(&dark), &dark_mask), tree(9002, vec![], &dark_mask), tree(9003, vec![], &dark_mask)];
     let mut masks = RestoredMasks::default();
-    let second_was = [((vec![trees[1].id], g), was.clone())].into();
-    let third_was = [((vec![trees[2].id], g), was)].into();
-    for (tree, was) in trees.iter_mut().zip([&beside_was, &second_was, &third_was]) {
-        follow_wedge_shades(tree, was, vectorcraft_doc::ColorMode::Rgb, &mut masks);
+    for (tree, before) in trees.iter_mut().zip(&before) {
+        follow_wedge_shades(tree, &wedge_shades(before), vectorcraft_doc::ColorMode::Rgb, &mut masks);
     }
     let arts = trees.map(|tree| Arc::clone(&tree.extras().mask.as_deref().unwrap().art));
     let [black, white] = [Color::BLACK, Color::WHITE].map(|color| Some(Paint::solid(color)));
@@ -91,7 +94,8 @@ fn a_pie_in_a_shared_mask_follows_its_wedges_in_each_tree() {
     assert!(Arc::ptr_eq(&arts[1], &arts[2]));
 }
 
-/// A pie beside the masked objects that has the id of the pie in their mask does not hide that pie's change.
+/// A pie beside the masked objects that has the id of the pie in their mask does not hide that pie's change, and keeps
+/// its own labels. The pie's labels follow in each object that had the mask, whether the change left it shared or not.
 #[test]
 fn a_pie_in_a_shared_mask_follows_its_wedges_when_a_plain_pie_has_the_same_id() {
     use crate::cmd::graph::{RestoredMasks, follow_wedge_shades, wedge_shades};
@@ -104,16 +108,22 @@ fn a_pie_in_a_shared_mask_follows_its_wedges_when_a_plain_pie_has_the_same_id() 
     set_south_wedge_black(&mut plain);
     let mut mask = OpacityMask::new(pie, true);
     let masked = |id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
-    let mut tree = Node::group(NodeId(9000), vec![masked(9001), Arc::new(plain), masked(9002)]);
-    let was = wedge_shades(&tree);
+    let before = Node::group(NodeId(9000), vec![masked(9001), Arc::new(plain), masked(9002)]);
+    let was = wedge_shades(&before);
 
     set_south_wedge_black(Arc::make_mut(&mut mask.art));
-    for child in tree.children_mut().unwrap().iter_mut().filter(|child| child.extras().mask.is_some()) {
-        Arc::make_mut(child).extras_if_any().unwrap().mask.as_mut().unwrap().art = Arc::clone(&mask.art);
-    }
-    follow_wedge_shades(&mut tree, &was, vectorcraft_doc::ColorMode::Rgb, &mut RestoredMasks::default());
+    for shared in [true, false] {
+        let mut tree = before.clone();
+        for child in tree.children_mut().unwrap().iter_mut().filter(|child| child.extras().mask.is_some()) {
+            let art = if shared { Arc::clone(&mask.art) } else { Arc::new((*mask.art).clone()) };
+            Arc::make_mut(child).extras_if_any().unwrap().mask.as_mut().unwrap().art = art;
+        }
+        follow_wedge_shades(&mut tree, &was, vectorcraft_doc::ColorMode::Rgb, &mut RestoredMasks::default());
 
-    let children = tree.children().unwrap();
-    let masked_pie = &children[0].extras().mask.as_ref().unwrap().art;
-    assert_eq!(south_label(masked_pie), Some(Paint::solid(Color::WHITE)));
+        let children = tree.children().unwrap();
+        let [first, second] = [0, 2].map(|i| &children[i].extras().mask.as_ref().unwrap().art);
+        let labels = [&**first, &*children[1], &**second].map(south_label);
+        assert_eq!(labels, [Color::WHITE, Color::BLACK, Color::WHITE].map(|color| Some(Paint::solid(color))), "shared: {shared}");
+        assert_eq!(Arc::ptr_eq(first, second), shared);
+    }
 }

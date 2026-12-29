@@ -741,7 +741,7 @@ impl AddedWrap {
     fn resolve_with_inline(&mut self, doc: &mut Document, added: impl Fn(&mut Document, &mut dyn FnMut(&mut Arc<Node>)), size_inline: bool) {
         let (mut wraps, mut inline) = (false, false);
         added(doc, &mut |art| {
-            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
                 wraps |= n.extras().wrap.is_some();
                 if let NodeKind::Text(t) = &n.kind {
                     inline |= t.runs.iter().any(|run| run.inline.is_some());
