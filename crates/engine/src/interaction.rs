@@ -68,6 +68,8 @@ pub struct Interaction {
     pub(crate) tool_preview: bool,
     /// The drag lost all its targets. Release can still close the interaction.
     pub(crate) tool_targets_lost: bool,
+    /// The drag's baseline before its first outside edit.
+    pub(crate) tool_start_doc: Option<Arc<Document>>,
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,

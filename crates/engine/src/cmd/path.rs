@@ -333,7 +333,7 @@ fn snap_undoes(
     Ok(doc == *st.doc)
 }
 
-/// An error when the Pen draws on for `cmd` on the path `id`, which a command or a patch hid or locked during the drag.
+/// Refuses tool actions on a hidden or locked path.
 fn check_drawn_path(s: &Session, id: NodeId, cmd: &str) -> Result<()> {
     if s.in_tool_actions { super::edit::check_editable(&s.doc()?.doc, &[id], cmd) } else { Ok(()) }
 }

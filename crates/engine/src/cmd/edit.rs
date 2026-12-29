@@ -1304,6 +1304,7 @@ pub(crate) fn selected_roots_to_transform(s: &Session) -> Result<Vec<NodeId>> {
     Ok(transform_roots(&st.doc, &st.selection))
 }
 
+/// Returns the selected transform roots in paint order, without checking for a selected symbol part.
 pub(crate) fn transform_roots(doc: &Document, selection: &Selection) -> Vec<NodeId> {
     let (ids, paths) = placed_in_paint_order(doc, &selection.objects);
     roots_placed(doc, ids, &paths, |_, _| true)

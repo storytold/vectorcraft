@@ -3516,7 +3516,8 @@ impl Session {
         // The frame a `text.paste` of these actions pasted into, and the byte of its story where the
         // pasted text ends.
         let mut pasted = None;
-        for mut a in acts {
+        for a in acts {
+            let mut a = a;
             if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held))
                 && let Err(error) = self.run_preview(&cmd, &p, &mut ui)
             {
@@ -3677,11 +3678,12 @@ impl Session {
         if it.tool_targets_lost || (cmd == "object.setBounds" && it.selection.objects.is_empty()) {
             return false;
         }
-        if cmd != "path.moveHandles" && !["items", "with", "meshPoints"].iter().any(|key| p.get(*key).is_some_and(Value::is_array)) {
+        let Some(start) = &it.tool_start_doc else { return true };
+        if cmd != "path.moveHandles" && !["ids", "items", "with", "meshPoints"].iter().any(|key| p.get(*key).is_some_and(Value::is_array)) {
             return true;
         }
-        let editable = it.doc.editable();
-        crate::session::retain_drag_items(p, |id| editable(id))
+        let (was, now) = (start.editable(), it.doc.editable());
+        crate::session::retain_drag_items(p, |id| now(id) || !was(id))
     }
 
     /// With Alt-Drag Keeps the Copy When Alt Is Released First on, whether a drag can show a copy decides

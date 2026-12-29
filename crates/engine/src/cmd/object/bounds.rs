@@ -232,19 +232,20 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
 }
 
 impl Session {
-    /// Compares the geometric and visual boxes that a resize uses on each baseline.
-    pub(crate) fn resize_bounds_changed(&self, p: &Value, before: &Document, after: &Document, selection: &vectorcraft_doc::Selection) -> bool {
-        let how = self.bounds_measure();
-        let geometric = effects::preview::Measure { preview: false, ..how };
-        let page = p["basis"] == "page";
-        let measure = |doc: &Document| {
-            let ids = crate::cmd::edit::transform_roots(doc, selection);
-            let shown = if is_drawn(p) { vectorcraft_doc::hit::drawn_document(doc, ids.iter().copied()) } else { Cow::Borrowed(doc) };
-            let geometry = basis_box(&shown, &ids, geometric, page).ok();
-            let visual = how.preview.then(|| basis_box(&shown, &ids, how, page).ok());
-            (geometry, visual)
-        };
-        measure(before) != measure(after)
+    /// Checks whether the patched baseline needs a different resize matrix.
+    pub(crate) fn resize_bounds_changed(&mut self) -> bool {
+        let Some(st) = self.active_mut() else { return false };
+        let Some(it) = &st.interaction else { return false };
+        let (Some((cmd, request)), Some((_, preview))) = (&it.preview_request, &it.preview) else { return false };
+        let (cmd, request, matrix) = (cmd.clone(), request.clone(), preview["matrix"].clone());
+        let doc = std::mem::replace(&mut st.doc, it.doc.clone());
+        let selection = std::mem::replace(&mut st.selection, (*it.selection).clone());
+        let fit = bounds_rewrite(self, &cmd, &request);
+        if let Some(st) = self.active_mut() {
+            st.doc = doc;
+            st.selection = selection;
+        }
+        !matches!(fit, Ok(Some((_, params, _, _))) if params["matrix"] == matrix)
     }
 }
 
