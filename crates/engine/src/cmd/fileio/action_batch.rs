@@ -735,7 +735,7 @@ const CUT_EXPORT: &str = "cut.export";
 /// first makes each data set's file the document's own. A step that the batch does not point into `destinationFolder` writes the
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
 /// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
-/// Documents, Export Cut File, Export CSS or Print step that gives a `path` (Print with `maxPages: 0` only counts pages);
+/// Documents, Export Cut File, Export CSS, Save Color Table, Unembed or Print step that gives a `path` (Print with `maxPages: 0` only counts pages);
 /// a Save step without a `path` when the document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
 /// the document's own; a Save step that puts the document back into the library graphic or text item it
@@ -770,8 +770,9 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             "file.saveCopy" | "file.saveAsTemplate" => path,
             id if redirects_export_file(id) => !export && path,
             // The batch does not point these into `destinationFolder`: pictures that a style sheet
-            // refers to are named after the objects, and a print is no export.
-            "css.export" => path,
+            // refers to are named after the objects, a color table goes with an image, an unembedded image
+            // is linked at its path, and a print is no export.
+            "css.export" | "document.exportForWeb.saveColorTable" | "links.unembed" => path,
             "file.print" => path && params.get("maxPages").and_then(Value::as_u64) != Some(0),
             // Override Export gives a folder export a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),

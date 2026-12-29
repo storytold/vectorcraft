@@ -5,6 +5,8 @@ use vectorcraft_engine::{Result, Session, cmd::fileio::batch_overwrites_one_file
 
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use serde_json::json;
 
@@ -3877,11 +3879,50 @@ mod tests {
             assert!(with(json!({"commands": step})), "{id} keeps its path without a destination folder");
             assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");
         }
-        for id in ["css.export", "file.print"] {
+        for id in ["css.export", "document.exportForWeb.saveColorTable", "links.unembed", "file.print"] {
             let step = json!([{"command": id, "params": {"path": "/x/a.out"}}]);
             assert!(with(json!({"destination": "folder", "destinationFolder": "/out", "commands": step})), "{id} keeps its path");
         }
-        assert!(!with(json!({"commands": [{"command": "css.export", "params": {}}]})), "CSS without a path: the data comes back");
+        for id in ["css.export", "document.exportForWeb.saveColorTable", "links.unembed"] {
+            assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");
+        }
+    }
+
+    /// Every command that writes a file at its `path` is one that the batch points into the destination
+    /// folder or warns about, or is listed here because no data set changes what it writes. A new
+    /// command that writes the art goes into `redirects_export_file` or `batch_overwrites_one_file`.
+    #[test]
+    fn every_command_that_writes_a_file_at_its_path_is_covered_or_is_the_same_for_each_data_set() {
+        const SAME_FOR_EACH_DATA_SET: &[&str] = &[
+            // Libraries, presets, preferences and settings.
+            "brush.saveLibrary",
+            "document.exportPresets.export",
+            "file.info.saveTemplate",
+            "flattener.presets.export",
+            "graphicStyle.saveLibrary",
+            "imageTrace.presets.export",
+            "library.export",
+            "material.export",
+            "pdf.preset.export",
+            "perspective.presets.export",
+            "prefs.export",
+            "print.presets.export",
+            "swatch.library.save",
+            "symbol.saveLibrary",
+            "type.compositeFonts.export",
+            "type.mojikumiSets.export",
+            "view.proofSetup.save",
+            // Every data set in one file.
+            "dataset.export",
+            "variable.saveLibrary",
+        ];
+        let session = with_data_sets(&["A", "B"]);
+        let warns = |id: &str| {
+            let step = json!({"command": id, "params": {"path": "/x/a.out"}});
+            batch_overwrites_one_file(&session, &json!({"source": "datasets", "commands": [step]}))
+        };
+        let not_covered: BTreeSet<&str> = vectorcraft_testkit::path_roots::write_a_file_at_path().filter(|id| !warns(id)).collect();
+        assert_eq!(not_covered, SAME_FOR_EACH_DATA_SET.iter().copied().collect::<BTreeSet<&str>>());
     }
 
     /// An asset export that names a folder writes every data set there unless Override Export gives
