@@ -120,6 +120,7 @@ fn a_focal_offset_places_the_focal_point_on_each_object() {
         json!({"kind": "radial", "focalOffset": [0.4]}),
         json!({"kind": "radial", "focalOffset": [0.4, "x"]}),
         json!({"kind": "radial", "start": [0, 0], "end": [10, 0], "focalOffset": [0.4, 0]}),
+        json!({"kind": "radial", "focal": [10, 0], "focalOffset": [0.4, 0]}),
     ] {
         let e = s.execute("paint.setFill", &json!({"ids": [b.0], "gradient": bad})).unwrap_err().to_string();
         assert!(e.contains("focalOffset"), "{e}");

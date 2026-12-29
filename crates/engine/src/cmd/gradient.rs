@@ -1004,7 +1004,7 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     if matches!(kind, GradientKind::Conic | GradientKind::Diamond) {
         no_focal(&geom)?;
     }
-    let offset = focal_offset_param(g, kind, geom.vector.is_some())?;
+    let offset = focal_offset_param(g, kind, &geom)?;
     if geom.vector.is_none() && kind.is_centered() {
         // Without a vector, each object the gradient fits has the aspect ratio and focal point.
         let mut shape = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: aspect.unwrap_or(1.0), focal: None };
@@ -1035,13 +1035,13 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
 
 /// The `focalOffset` param of a radial gradient without a vector: where its focal point lies from the
 /// center, in fractions of the radius along the vector and of the radius across it.
-fn focal_offset_param(g: &Value, kind: GradientKind, has_vector: bool) -> Parsed<Option<Point>> {
+fn focal_offset_param(g: &Value, kind: GradientKind, e: &GeomEdit) -> Parsed<Option<Point>> {
     let Some(v) = super::given(g, "focalOffset") else { return Ok(None) };
     if kind != GradientKind::Radial {
         return Err("`focalOffset` applies to radial gradients".into());
     }
-    if has_vector {
-        return Err("`focalOffset` applies to a gradient without `start` and `end`: give `focal` with them".into());
+    if e.vector.is_some() || e.focal.is_some() {
+        return Err("`focalOffset` applies to a gradient without `start`, `end` and `focal`".into());
     }
     let number = |i: usize| v.get(i).and_then(Value::as_f64).filter(|n| n.is_finite());
     match (v.as_array().map(Vec::len), number(0), number(1)) {

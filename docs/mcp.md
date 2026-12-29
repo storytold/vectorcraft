@@ -4644,8 +4644,8 @@ radial shadings:
 A radial `gradient` given to `paint.setFill`, `paint.setStroke` or another command that takes a paint, without `start` and
 `end`, fits each object. Its `focalOffset`, `[along, across]`, places the focal point there: `along` is a fraction of the
 radius along the vector and `across` a fraction of the radius across it, 90 degrees clockwise from the vector. A point
-outside the ellipse is pulled inside. `focalOffset` is an error with `start` and `end` and for the other kinds. New art
-takes the gradient without the aspect ratio and focal point, unless a swatch gives them. A radial
+outside the ellipse is pulled inside. `focalOffset` is an error with `start` and `end`, with `focal` and for the
+other kinds. New art takes the gradient without the aspect ratio and focal point, unless a swatch gives them. A radial
 gradient dragged from the Gradient panel or a Fill/Stroke proxy onto art keeps its focal point and aspect ratio this way:
 
 ```json
