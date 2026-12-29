@@ -101,11 +101,12 @@ const DIRECT: &[Direct<'_>] = &[
         &[
             ("check", 3),
             ("file_identity", 2),
-            ("listed_entry", 1),
             ("listed_name", 2),
             ("name_in_folder", 2),
+            ("named_entry", 1),
             ("of", 1),
             ("open_font_source", 1),
+            ("same_entry", 1),
             ("same_file", 6),
             ("same_folder", 1),
         ],
@@ -128,7 +129,7 @@ const DIRECT: &[Direct<'_>] = &[
     ("crates/engine/src/cmd/fontfiles.rs", &[("worth_reading", 1)], "a file that a search found in a folder it checked"),
     (
         "crates/engine/src/cmd/library.rs",
-        &[("changed_in_file", 1), ("file_exists", 1), ("library_entries", 1), ("library_paths", 1), ("links_to", 2), ("remove_file", 1)],
+        &[("file_exists", 1), ("library_entries", 1), ("library_paths", 1), ("links_to", 2), ("remove_file", 1)],
         "the libraries in the app's own folder",
     ),
     ("crates/engine/src/cmd/linkfiles.rs", &[("items_until", 2)], "a file that a search found in a folder it checked"),

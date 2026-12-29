@@ -50,7 +50,7 @@ getrandom = "0.4"
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }
-# Opens the files View PDF after Saving and Show in Browser wrote in the default web browser
+# Opens the files Show in Browser wrote in the default web browser
 # (src/host_services.rs). MIT OR Apache-2.0.
 webbrowser = "1.2"
 
@@ -207,6 +207,13 @@ vectorcraft-ui-egui = { workspace = true, features = ["testing"] }
 # The compositor in the Caps Lock tests' process (src/caps_lock.rs). MIT, already in the build through xcap.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 wayland-server = "0.31"
+
+# On Windows, the features that the command line, the thumbnail handler and other crates' tests turn
+# on, for the reason given above. Each package is already in the build through the engine or eframe.
+[target.'cfg(windows)'.dev-dependencies]
+uuid = "1"
+windows = { version = "0.62", features = ["Win32_System_IO", "Win32_System_JobObjects", "Win32_UI_Shell_PropertiesSystem"] }
+winsafe = { version = "0.0.29", default-features = false, features = ["psapi"] }
 
 # The file of another crate that this crate compiles, for CI's test selection.
 [package.metadata.craft]
