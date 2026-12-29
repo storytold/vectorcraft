@@ -99,9 +99,9 @@ and the `nightly.sh` scripts take it.
 
 - For every stage except `all`, `CARGO_TARGET_DIR` must be an absolute path when it is set.
   The `nightly.sh` scripts require an absolute `CARGO_TARGET_DIR` in every stage.
-- Every stage needs the same commit, version, build date, channel and target. Set
-  `VECTORCRAFT_BUILD_DATE` when the jobs can run on different days. A stage fails when the stage
-  before it has not finished in the target folder for the same values.
+- Every stage needs the same commit, version, build date, channel, fonts folder (`CRAFT_FONTS_DIR`)
+  and target. Set `VECTORCRAFT_BUILD_DATE` when the jobs can run on different days. A stage fails
+  when the stage before it has not finished in the target folder for the same values.
 - Between two jobs, hand over the target folder with its file times, and Cargo's build folder when
   `build.build-dir` puts it elsewhere. The checkout and Cargo's home
   folder need the same paths and file times in both jobs.

@@ -15,7 +15,8 @@
 # those of the sources, so the checkout and Cargo's home folder need the same paths and file times
 # too. link and link-package fail when Cargo compiles a library crate again. A stage also fails when
 # the stage before it has not finished in this target folder for the same commit, version, date,
-# channel and cargo arguments. package also fails when a program changed after the link stage.
+# channel, fonts folder (CRAFT_FONTS_DIR) and cargo arguments. package also fails when a program
+# changed after the link stage.
 
 BUILD_STAGE=all
 STAGE_RECORD=
@@ -45,7 +46,8 @@ stage_wrapper() {
 }
 
 # Run cargo build for one stage: stage_cargo libraries|link <folder> <cargo arguments...>
-# A rustc wrapper that the environment names still runs; one from a Cargo configuration file does not.
+# A rustc wrapper named by the environment must be a command name or an absolute path. A wrapper
+# from a Cargo configuration file does not run.
 stage_cargo() {
   local stage="$1" folder="$2" inner="${RUSTC_WRAPPER-${CARGO_BUILD_RUSTC_WRAPPER:-}}" wrapper
   shift 2
@@ -57,7 +59,7 @@ stage_cargo() {
 stage_require() {
   [[ -f "$STAGE_RECORD.$1" ]] || stage_die "--stage $2 needs a finished --stage $1 in $CARGO_TARGET_DIR"
   [[ "$(cat "$STAGE_RECORD.$1")" == "$STAGE_IDENTITY" ]] ||
-    stage_die "--stage $1 ran for another commit, version, date, channel or cargo arguments than this --stage $2"
+    stage_die "--stage $1 ran for another commit, version, date, channel, fonts folder or cargo arguments than this --stage $2"
 }
 
 # Print the SHA-256 of every file of STAGE_PROGRAMS, one per line.
@@ -84,7 +86,7 @@ stage_build() {
   mkdir -p "$folder"
   STAGE_RECORD="$folder/$name"
   STAGE_IDENTITY="$(printf '%s\n' "$commit" "$VERSION" "${VECTORCRAFT_BUILD_SHA:-}" \
-    "$VECTORCRAFT_BUILD_DATE" "${VECTORCRAFT_BUILD_CHANNEL:-}" "$*")"
+    "$VECTORCRAFT_BUILD_DATE" "${VECTORCRAFT_BUILD_CHANNEL:-}" "${CRAFT_FONTS_DIR:-}" "$*")"
   case "$BUILD_STAGE" in
     libraries)
       rm -f "$STAGE_RECORD.libraries" "$STAGE_RECORD.link"

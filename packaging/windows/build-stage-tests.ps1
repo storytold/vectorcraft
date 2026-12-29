@@ -41,8 +41,9 @@ inherits = "release"
   'handler/Cargo.toml' = "[package]`nname = `"vectorcraft-thumbnail-handler`"`nversion = `"1.2.3`"`nedition = `"2021`"`n`n[lib]`ncrate-type = [`"cdylib`"]`n`n[dependencies]`nfixture-core = { path = `"../core`" }`n"
   'handler/src/lib.rs' = '#[no_mangle] pub extern "C" fn length() -> usize { fixture_core::word().len() }'
 }
-$names = 'CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET', 'DIST', 'RUSTC_WRAPPER', 'VECTORCRAFT_VERSION', 'VECTORCRAFT_BUILD_SHA', 'VECTORCRAFT_BUILD_DATE',
-  'VECTORCRAFT_BUILD_CHANNEL', 'VECTORCRAFT_PACKAGED', 'VECTORCRAFT_REQUIRE_WINRES', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS'
+$names = 'CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET', 'CRAFT_FONTS_DIR', 'DIST', 'RUSTC_WRAPPER', 'VECTORCRAFT_VERSION',
+  'VECTORCRAFT_BUILD_SHA', 'VECTORCRAFT_BUILD_DATE', 'VECTORCRAFT_BUILD_CHANNEL', 'VECTORCRAFT_PACKAGED',
+  'VECTORCRAFT_REQUIRE_WINRES', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS'
 $saved = @{}
 foreach ($name in $names) {
   $saved[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -83,13 +84,20 @@ try {
   git -c user.name=fixture -c user.email=fixture@invalid -c commit.gpgsign=false commit -q --allow-empty -m fixture
   if ($LASTEXITCODE -ne 0) { throw 'cannot advance the git fixture' }
   Assert-Refused 'ran for another commit' { & $run 'link' }
+  $fonts = Join-Path $base 'fonts'
+  New-Item -ItemType Directory -Path $fonts | Out-Null
+  $env:CRAFT_FONTS_DIR = $fonts
   & $run 'libraries'
   & $run 'link'
   Assert ((& $app) -ceq 'fixture') 'the link stage did not build the program'
+  $env:CRAFT_FONTS_DIR = $null
+  Assert-Refused 'ran for another commit' { & $run 'package' }
+  $env:CRAFT_FONTS_DIR = $fonts
   & $run 'package'
   # Another build in the same target folder replaced a program.
   [IO.File]::WriteAllText($cli, 'other')
   Assert-Refused 'the programs changed after -BuildStage link' { & $run 'package' }
+  $env:CRAFT_FONTS_DIR = $null
   & $run 'libraries'
   Assert-Refused 'needs a finished -BuildStage link' { & $run 'package' }
   & $run 'link-package'

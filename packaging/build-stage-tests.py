@@ -163,6 +163,17 @@ class StageBuild(Fixture):
         self.commit(allow_empty=True)
         self.run_refused("ran for another commit", *self.driver("link"))
 
+    def test_the_package_stage_requires_the_same_fonts_folder(self):
+        fonts = self.base / "fonts"
+        fonts.mkdir()
+        self.env["CRAFT_FONTS_DIR"] = str(fonts)
+        self.run_ok(*self.driver("libraries"))
+        self.run_ok(*self.driver("link"))
+        del self.env["CRAFT_FONTS_DIR"]
+        self.run_refused("ran for another commit", *self.driver("package"))
+        self.env["CRAFT_FONTS_DIR"] = str(fonts)
+        self.assertIn("packaged", self.run_ok(*self.driver("package")))
+
     def test_the_package_stage_refuses_programs_of_another_build(self):
         self.run_ok(*self.driver("libraries"))
         self.run_ok(*self.driver("link"))

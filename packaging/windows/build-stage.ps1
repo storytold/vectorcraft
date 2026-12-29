@@ -5,7 +5,8 @@
   -BuildStage <name> runs a part of the build: all (the default), libraries, link, package or
   link-package. link and link-package fail when Cargo compiles a library crate again. A stage also
   fails when the stage before it has not finished in this target folder for the same commit, version,
-  date, channel and cargo arguments. package also fails when a program changed after the link stage.
+  date, channel, fonts folder (CRAFT_FONTS_DIR) and cargo arguments. package also fails when a
+  program changed after the link stage.
 #>
 
 # Whether the stage ends before packaging.
@@ -41,7 +42,7 @@ function Assert-StageFinished([string] $Record, [string] $Needed, [string] $Buil
   $path = "$Record.$Needed"
   if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "-BuildStage $BuildStage needs a finished -BuildStage $Needed ($path is missing)" }
   if ([IO.File]::ReadAllText($path) -cne $Identity) {
-    throw "-BuildStage $Needed ran for another commit, version, date, channel or cargo arguments than this -BuildStage $BuildStage"
+    throw "-BuildStage $Needed ran for another commit, version, date, channel, fonts folder or cargo arguments than this -BuildStage $BuildStage"
   }
 }
 
@@ -65,7 +66,8 @@ function Invoke-StageBuild([string] $BuildStage, [string] $Name, [string] $Root,
   $record = Join-Path $folder $Name
   $head = git -C $Root rev-parse HEAD
   if ($LASTEXITCODE -ne 0) { throw 'cannot read the checked-out commit' }
-  $identity = @($head, $Version, $env:VECTORCRAFT_BUILD_SHA, $env:VECTORCRAFT_BUILD_DATE, $env:VECTORCRAFT_BUILD_CHANNEL, ($CargoArguments -join ' ')) -join "`n"
+  $identity = @($head, $Version, $env:VECTORCRAFT_BUILD_SHA, $env:VECTORCRAFT_BUILD_DATE,
+    $env:VECTORCRAFT_BUILD_CHANNEL, $env:CRAFT_FONTS_DIR, ($CargoArguments -join ' ')) -join "`n"
   switch ($BuildStage) {
     'libraries' {
       Remove-StageRecord "$record.libraries"
