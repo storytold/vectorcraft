@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Rect};
+use craft_geom::{Affine, BezPath, PathData, Rect};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, MAX_TILE_WORK, PatternDef, art_size, place_art};
@@ -309,8 +309,8 @@ pub fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
 /// this art counts when it, a group in the tile art, the fill, the shape or a group the shape is in has
 /// opacity or a blending mode. Blends, envelopes, repeats and Intertwine groups that hold such a fill are
 /// expanded first ([`expand_live_with_transparent_image_patterns`]). Hidden shapes and shapes in hidden
-/// groups or layers and in template layers stay as they are. Members of compound paths and shapes
-/// stay as they are too ([`only_shapes`]). A pattern fill in tile art counts
+/// groups or layers and in template layers stay as they are. Clipping paths stay too, as do members
+/// of compound paths and shapes ([`only_shapes`]). A pattern fill in tile art counts
 /// too, down to the [`MAX_TILE_DEPTH`] tiles the canvas draws one inside another, and the tile art
 /// the expansion makes is expanded again for it. The patterns inside that many tiles stay in one
 /// paint ([`PatternDef::stand_in_paint`]). A pattern fill stays, and a live object stays live, when
@@ -357,7 +357,7 @@ pub(crate) fn expand_transparent_image_patterns_noting(
             if made.get() >= budget || !l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some()) {
                 return Ok(None);
             }
-            if only_shapes(d, l) {
+            if l.is_clipping_path() || d.parent_of(l.id).and_then(|id| d.node(id)).is_some_and(|parent| parent.clips_by(l)) || only_shapes(d, l) {
                 return Ok(None);
             }
             // The expanded art would be shown.
@@ -431,7 +431,7 @@ fn holds_transparent_image_patterns_within(
     }
     match &n.kind {
         NodeKind::Path { guide: true, .. } => false,
-        NodeKind::Path { clipping: true, .. } if !painted_clips => false,
+        _ if !painted_clips && (clip_child || n.is_clipping_path()) => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             let include_stroke = painted_clips && (clip_child || n.is_clipping_path());
             n.appearance.items.iter().any(|i| transparent_pattern_paint(d, n, i, see_through, colorize, levels, include_stroke))
@@ -443,6 +443,111 @@ fn holds_transparent_image_patterns_within(
             })
         }
     }
+}
+
+/// Whether `n`, art of `d` with its transparent pattern fills expanded as far as they can be
+/// ([`expand_transparent_image_patterns`]), is or holds a path or compound path that still draws such a
+/// fill as tiles, as `written` says: one whose tiles cannot be placed ([`pattern_tiles`]) or make too
+/// many objects. Clipping paths and the members of compound paths and shapes are never expanded and do
+/// not count.
+pub(crate) fn keeps_transparent_tiles(
+    d: &Document,
+    n: &Node,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+    written: TilesWritten<'_>,
+) -> bool {
+    if !drawn(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { guide: true, .. } => false,
+        _ if n.is_clipping_path() => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let keeps = |i: &AppearanceItem| {
+                pattern_fill(d, i).is_some()
+                    && transparent_pattern_paint(d, n, i, see_through, colorize, MAX_TILE_DEPTH, false)
+                    && lays_tiles(d, n, i, written)
+            };
+            n.appearance.items.iter().any(keeps) && !only_shapes(d, n)
+        }
+        _ => {
+            let clip_at = n.clipping_path_index();
+            n.children()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .any(|(index, child)| clip_at != Some(index) && keeps_transparent_tiles(d, child, see_through, colorize, written))
+        }
+    }
+}
+
+/// Which pattern fills a writer draws as their tiles. It draws the others in one paint, with a warning.
+#[derive(Clone, Copy)]
+pub(crate) enum TilesWritten<'a> {
+    /// Every fill, as a pattern of the file, also one of more tiles than a fill places.
+    All,
+    /// Those of no more tiles than a fill places, when the tiles over the whole shape, or those over one of
+    /// these pages, hold no more than a page can ([`TileWork`](vectorcraft_render::effects::TileWork)).
+    WithinLimits(&'a [Rect]),
+}
+
+/// Whether pattern fill `item` of path `l` lays tiles over the shape it paints that `written` says are
+/// written. The copies that the effects of the tiles make count.
+fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritten<'_>) -> bool {
+    use vectorcraft_brush::BrushLookup;
+    use vectorcraft_render::effects::{TileWork, TileWriter, TypeStrokes, copied_size};
+
+    let reshaped = reshaped(d, l);
+    let l = reshaped.as_ref().unwrap_or(l);
+    let bounds = node_path(l).and_then(|(path, _)| {
+        let bounds = path.bounds()?;
+        fill_shape(d, l, item, &path, bounds).map(|(_, _, bounds, _)| bounds)
+    });
+    let (Some((_, def, xf)), Some(bounds)) = (pattern_fill(d, item), bounds) else { return false };
+    let too_many = def.exceeds_tile_limit(xf, bounds);
+    let TilesWritten::WithinLimits(pages) = written else {
+        return too_many || !def.offsets_covering(xf.inverse().transform_rect_bbox(bounds)).is_empty();
+    };
+    if too_many {
+        return false;
+    }
+    let mut work = TileWork::default();
+    let room = work.left();
+    let copied = def.art.iter().filter_map(|a| without_undrawn(a)).map(|a| copied_size(&a)).fold(0, usize::saturating_add);
+    // Print jobs can write type as text, which holds less than its outlines.
+    let writer = TileWriter {
+        type_strokes: TypeStrokes::InType,
+        trimmed_outlines: true,
+        clipped_strokes: true,
+        diamond_quadrants: true,
+        ..TileWriter::default()
+    }
+    .drawn_under(xf);
+    let brushes = BrushLookup::default();
+    let mut brush_art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+        let (brush, path) = (brushes.stroke(d, st)?, path?);
+        Some(vectorcraft_brush::stroke_pieces_within(d, &brush, path, st, left))
+    };
+    let mut fit = |area: Rect| {
+        let count = def.offsets_covering(xf.inverse().transform_rect_bbox(area)).len();
+        count > 0 && copied.saturating_mul(count) <= room && work.reserve(d, def, count, writer, &mut brush_art)
+    };
+    fit(bounds) || pages.iter().map(|page| bounds.intersect(*page)).any(|area| area.area() > 0.0 && fit(area))
+}
+
+/// Tile art `n` without guides or hidden or clear objects and paint rows. Blend members stay for the steps.
+fn without_undrawn(n: &Node) -> Option<Node> {
+    let mut n = (n.visible && n.opacity > 0.0 && !matches!(n.kind, NodeKind::Path { guide: true, .. })).then(|| n.clone())?;
+    // An overprinting row without a paint is written on separation plates.
+    let written = |i: &AppearanceItem| i.visible() && i.opacity() > 0.0 && (!i.paint().is_none() || i.overprint());
+    n.appearance.items.retain(written);
+    if !matches!(n.kind, NodeKind::Blend { .. })
+        && let Some(children) = n.children_mut()
+    {
+        *children = children.iter().filter_map(|c| without_undrawn(c)).map(Arc::new).collect();
+    }
+    Some(n)
 }
 
 /// Whether `n` is shown and isn't a template layer.
@@ -641,7 +746,7 @@ impl<'a> TileSearch<'a> {
     /// [`brush_art_shows_transparency`](crate::brush_art_shows_transparency).
     fn art(&self, n: &Node, on: bool, levels: u32) -> bool {
         let (d, colorize) = (self.d, self.colorize);
-        if !n.visible {
+        if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
             return false;
         }
         let on = on || blended(n) || n.extras().mask.as_ref().is_some_and(|m| !m.disabled);

@@ -4250,6 +4250,23 @@ pub fn has_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> bool {
     !doc.patterns.is_empty() && crate::expand::has_transparent_image_patterns(doc, keys, &colorize)
 }
 
+/// Whether `doc`, whose pattern fills are expanded already ([`expand_transparent_tile_images`]), still
+/// draws one with transparency that `o` flattens in its tiles
+/// ([`keeps_transparent_tiles`](crate::expand::keeps_transparent_tiles)). The EPS and PostScript writers,
+/// which [`FlattenOptions::over_white`] is for, draw a fill of too many or too detailed tiles in one paint
+/// with a warning, so such a fill does not count for them. They write the tiles of one that is too detailed
+/// as a whole when those on one of `pages` fit.
+pub fn unexpanded_tiles_show_transparency(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -> bool {
+    use crate::expand::{TilesWritten, keeps_transparent_tiles};
+
+    let empty = BTreeSet::new();
+    let keys = o.see_through_keys().unwrap_or(&empty);
+    let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
+    let written = if o.over_white.is_some() { TilesWritten::WithinLimits(pages) } else { TilesWritten::All };
+    let keeps = |l: &Arc<Node>| keeps_transparent_tiles(doc, l, keys, &colorize, written);
+    !doc.patterns.is_empty() && doc.layers.iter().any(keeps)
+}
+
 /// A document whose pattern fills with image tiles that need transparency flattening are expanded.
 pub struct ExpandedTiles {
     pub doc: Document,
@@ -5535,6 +5552,7 @@ fn flatten_expanded_with(
         || doc.layers.iter().any(|l| {
             (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
         })
+        || unexpanded_tiles_show_transparency(doc, o, note_regions.unwrap_or_default())
         || placed_art_shows_transparency(doc, o)
         || symbol_art_shows_transparency(doc, o)
         || brush_art_shows_transparency(doc, o);

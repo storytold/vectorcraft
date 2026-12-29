@@ -149,13 +149,18 @@ fn flattening_over_white_leaves_fading_colorized_pattern_tile_images_alone() {
     }
 }
 
-/// EPS export expands pattern tile images once: flattening the expanded
-/// document leaves the patterns the expansion kept, past its object limit, as they are.
+/// EPS export expands pattern tile images once. Flattening the expanded document also flattens the pattern
+/// fills that the expansion kept.
 #[test]
-fn flattening_an_expanded_document_does_not_expand_patterns_again() {
+fn flattening_an_expanded_document_flattens_the_pattern_fills_left_in_it() {
     let s = colorized_pattern_over_blue();
     let d = &s.doc().unwrap().doc;
-    assert!(crate::cmd::flatten::flatten_expanded(d, &crate::cmd::FlattenOptions::default()).unwrap().is_none());
+
+    let flat = crate::cmd::flatten::flatten_expanded(d, &crate::cmd::FlattenOptions::default()).unwrap().expect("the fill is flattened");
+
+    assert_eq!(filling_patterns(&flat), Vec::<String>::new());
+    let (before, after) = (tile_halves(d), tile_halves(&flat));
+    assert!(same_halves(after, before), "{after:?}, not {before:?}");
 }
 
 #[test]
@@ -717,6 +722,222 @@ fn a_pattern_tile_counts_the_transparency_that_its_type_draws() {
         let (s, _) = type_pattern_over_blue(edit);
         let d = &s.doc().unwrap().doc;
         assert_eq!(crate::cmd::expand::has_transparent_image_patterns(d, &Default::default(), &|_, _| true), counts, "{case}");
+    }
+}
+
+/// [`colorized_pattern_over_blue`] with the square filled with a pattern placed by `xf`, whose 32 pt tile
+/// has only a green path over its top half, as `edit` changes it.
+fn green_pattern_over_blue(xf: craft_geom::Affine, edit: impl FnOnce(&mut vectorcraft_doc::Node)) -> (Session, vectorcraft_doc::NodeId) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, PatternDef};
+
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let top = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 32.0, 16.0));
+    let mut top = Node::path(d.alloc_id(), top, Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0));
+    edit(&mut top);
+    let tile = craft_geom::Rect::new(0.0, 0.0, 32.0, 32.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("Green", vec![std::sync::Arc::new(top)]) });
+    *d.node_mut(square).unwrap().appearance.items[0].paint_mut() = Paint::Pattern { pattern: "Green".into(), xf };
+    (s, square)
+}
+
+/// Blur `n` a little.
+fn blur(n: &mut vectorcraft_doc::Node) {
+    n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+}
+
+/// The tiles of a rotated pattern cannot be placed one by one when their art is blurred. The fill is
+/// flattened all the same, also as the only see-through art of the document.
+#[test]
+fn pdf13_flattens_a_rotated_pattern_fill_with_a_blurred_path_in_its_tile() {
+    let (mut s, _) = green_pattern_over_blue(craft_geom::rotate_deg(90.0), blur);
+    let d = &s.doc().unwrap().doc;
+    let halves = tile_halves(d);
+    assert!(same_halves(halves, [[0, 0, 255], [0, 255, 0]]), "the tile over the blue square: {halves:?}");
+    let flat = crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().expect("the fill is flattened");
+    assert_eq!(filling_patterns(&flat), Vec::<String>::new());
+
+    assert_pdf13_draws_pattern_square_as_canvas(&mut s);
+
+    let r = s.execute("document.exportPdf", &json!({"compatibility": "1.3"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("/SMask"));
+}
+
+/// EPS flattens a fill whose tiles cannot be placed one by one. One of more tiles than a fill places stays a
+/// pattern fill, which the writer draws in one paint and says so.
+#[test]
+fn eps_flattens_unexpanded_pattern_fills_that_it_writes_as_tiles() {
+    for (xf, flattened) in [(craft_geom::rotate_deg(90.0), true), (craft_geom::Affine::scale(1e-3), false)] {
+        let (s, _) = green_pattern_over_blue(xf, blur);
+        let d = &s.doc().unwrap().doc;
+
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(d, "eps", &json!({})).unwrap();
+
+        assert_eq!(warnings.iter().any(|w| w.contains("flattened")), flattened, "{xf:?}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w.ends_with("written as one color")), !flattened, "{xf:?}: {warnings:?}");
+    }
+}
+
+/// Which unexpanded pattern fills need flattening for a file without transparency, and for EPS, which draws
+/// a fill of too many or too detailed tiles in one paint.
+#[test]
+fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
+    use crate::cmd::flatten::{FlattenOptions, OverWhite, unexpanded_tiles_show_transparency};
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+
+    fn copied(n: &mut Node) {
+        n.opacity = 0.5;
+        let params = json!({"moveH": 0.01, "copies": 900});
+        let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+        n.appearance.effects.extend([copies.clone(), copies]);
+    }
+    fn clip(n: &mut Node) {
+        n.set_clipping_path(true);
+    }
+    fn compound_clip(n: &mut Node) {
+        compound(n);
+        clip(n);
+    }
+    fn guide(n: &mut Node) {
+        let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("a path") };
+        *guide = true;
+    }
+    fn empty(n: &mut Node) {
+        let NodeKind::Path { path, live, .. } = &mut n.kind else { panic!("a path") };
+        (*path, *live) = (Default::default(), None);
+    }
+    /// A group of a see-through path and an edited path that has [`copied`]'s copies.
+    fn with_copies(n: &mut Node, edit: fn(&mut Node)) {
+        let mut other = n.clone();
+        copied(&mut other);
+        edit(&mut other);
+        n.opacity = 0.5;
+        *n = Node::group(vectorcraft_doc::NodeId(9001), vec![Arc::new(n.clone()), Arc::new(other)]);
+    }
+    /// A compound path without paint, whose member has the fill of `n`.
+    fn compound_member(n: &mut Node) {
+        let member = Node { id: vectorcraft_doc::NodeId(9002), ..n.clone() };
+        n.appearance = Default::default();
+        n.kind = NodeKind::Compound { children: vec![Arc::new(member)], rule: Default::default() };
+    }
+    type Edit = fn(&mut Node);
+    /// What the case is, where the pattern is placed, its tile, its shape, the page, and whether the fill
+    /// counts for a file without transparency and for EPS.
+    type Case = (&'static str, Affine, Edit, Edit, Rect, [bool; 2]);
+    let see_through: Edit = |n| n.opacity = 0.5;
+    // The whole square, and part of one tile.
+    let (whole, part) = (Rect::new(0.0, 0.0, 200.0, 200.0), Rect::new(72.0, 72.0, 73.0, 73.0));
+    let cases: [Case; _] = [
+        ("see-through tiles", Affine::IDENTITY, see_through, |_| {}, whole, [true, true]),
+        ("opaque tiles", Affine::IDENTITY, |_| {}, |_| {}, whole, [false, false]),
+        ("more tiles than a fill places", Affine::scale(1e-3), see_through, |_| {}, whole, [true, false]),
+        ("tiles whose effects make too many copies", Affine::IDENTITY, copied, |_| {}, whole, [true, false]),
+        ("such tiles with one on the page", Affine::IDENTITY, copied, |_| {}, part, [true, true]),
+        ("a placement that cannot be inverted", Affine::scale(0.0), see_through, |_| {}, whole, [false, false]),
+        ("a hidden shape", Affine::IDENTITY, see_through, |n| n.visible = false, whole, [false, false]),
+        ("too many copies of hidden art only", Affine::IDENTITY, |n| with_copies(n, |n| n.visible = false), |_| {}, whole, [true, true]),
+        ("too many copies of clear art only", Affine::IDENTITY, |n| with_copies(n, |n| n.opacity = 0.0), |_| {}, whole, [true, true]),
+        ("too many copies on a guide", Affine::IDENTITY, |n| with_copies(n, guide), |_| {}, whole, [true, true]),
+        (
+            "too many copies on a hidden fill row",
+            Affine::IDENTITY,
+            |n| {
+                with_copies(n, |n| {
+                    n.opacity = 1.0;
+                    let mut fill = n.appearance.fill().unwrap().clone();
+                    fill.visible = false;
+                    fill.effects = std::mem::take(&mut n.appearance.effects);
+                    n.appearance.items.push(AppearanceItem::Fill(fill));
+                });
+            },
+            |_| {},
+            whole,
+            [true, true],
+        ),
+        (
+            "too many copies on a fill row without paint",
+            Affine::IDENTITY,
+            |n| {
+                with_copies(n, |n| {
+                    n.opacity = 1.0;
+                    let mut fill = n.appearance.fill().unwrap().clone();
+                    fill.paint = vectorcraft_color::Paint::None;
+                    fill.effects = std::mem::take(&mut n.appearance.effects);
+                    n.appearance.items.push(AppearanceItem::Fill(fill));
+                });
+            },
+            |_| {},
+            whole,
+            [true, true],
+        ),
+        (
+            "a see-through guide in the tiles",
+            Affine::IDENTITY,
+            |n| {
+                n.opacity = 0.5;
+                guide(n);
+            },
+            |_| {},
+            whole,
+            [false, false],
+        ),
+        ("a clipping path", Affine::IDENTITY, see_through, clip, whole, [false, false]),
+        ("a compound clipping path", Affine::IDENTITY, see_through, compound_clip, whole, [false, false]),
+        ("a guide", Affine::IDENTITY, see_through, guide, whole, [false, false]),
+        ("a path without points", Affine::IDENTITY, see_through, empty, whole, [false, false]),
+        ("a compound path", Affine::IDENTITY, see_through, compound, whole, [true, true]),
+        ("a member of a compound path", Affine::IDENTITY, see_through, compound_member, whole, [false, false]),
+    ];
+    for (case, xf, tile, shape, page, counts) in cases {
+        let (mut s, square) = green_pattern_over_blue(xf, tile);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        shape(d.node_mut(square).unwrap());
+        let eps = FlattenOptions { over_white: Some(OverWhite::of(d, true).unwrap()), ..Default::default() };
+
+        let found = [FlattenOptions::default(), eps].map(|o| unexpanded_tiles_show_transparency(d, &o, &[page]));
+
+        assert_eq!(found, counts, "{case}");
+    }
+}
+
+/// A compound path of `n`, which has the fill.
+fn compound(n: &mut vectorcraft_doc::Node) {
+    use vectorcraft_doc::{Node, NodeId, NodeKind};
+
+    let member = Node { id: NodeId(9002), appearance: Default::default(), ..n.clone() };
+    n.kind = NodeKind::Compound { children: vec![std::sync::Arc::new(member)], rule: Default::default() };
+}
+
+#[test]
+fn transparent_pattern_expansion_keeps_a_compound_clipping_path() {
+    for marked in [true, false] {
+        let (mut s, square) = green_pattern_over_blue(craft_geom::Affine::IDENTITY, |n| n.opacity = 0.5);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let clip = d.node_mut(square).unwrap();
+        compound(clip);
+        clip.set_clipping_path(marked);
+
+        // The group of the two squares, with the pattern square at the bottom.
+        let group_id = d.parent_of(square).unwrap();
+        let group = d.node_mut(group_id).unwrap();
+        group.children_mut().unwrap().sort_by_key(|n| n.id != square);
+        group.set_clips(true);
+        let layer = d.layers[0].id;
+
+        let changed = crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+        assert_eq!(changed, 0, "marked {marked}");
+        let clip = d.node(group_id).unwrap().clipping_path().unwrap();
+        assert_eq!(clip.id, square);
+        assert_eq!(clip.is_clipping_path(), marked);
+        assert!(!crate::cmd::expand::has_transparent_image_patterns(d, &Default::default(), &|_, _| true), "marked {marked}");
+        assert!(!crate::cmd::flatten::unexpanded_tiles_show_transparency(d, &crate::cmd::FlattenOptions::default(), &[]), "marked {marked}");
     }
 }
 
