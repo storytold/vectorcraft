@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
+use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind};
 
 use crate::addons::duotone::{Duotone, SwatchKinds};
@@ -502,67 +503,119 @@ fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
     }
 }
 
-/// Do the color adjustments of group or layer `n` recolor the art that its geometry and Pathfinder effects
-/// make, as the canvas draws it ([`adjust_evaluated_art`])? That art holds what the effects make of the
+/// Does `n` show art that [`recolor_node`] leaves as it is until effects make paths of it: a symbol
+/// instance, a placed document or type with inline graphics, in its opacity masks included?
+fn holds_unrecolored(n: &Node) -> bool {
+    let mut found = false;
+    walk_with_masks(n, &mut |n| {
+        found |= matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)) || has_inline_graphics(n);
+    });
+    found
+}
+
+/// Is `n` type with inline graphics?
+pub(crate) fn has_inline_graphics(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+}
+
+/// Does a 3D effect of `n` make shaded faces, whose colors depend on the light as well as on the paints? In
+/// rendered mode it makes an image when eligible, which [`recolor_node`] leaves as it is.
+fn shades_solids(doc: Option<&Document>, n: &Node) -> bool {
+    crate::exports_three_d(n) && !crate::rendered::makes_image(doc, n)
+}
+
+/// Do the color adjustments of `n` recolor the shaded paths of its own 3D effect ([`shades_solids`]) or Vector
+/// Bevel? An object with adjustments on its fills and strokes too is recolored first, as the shaded paths do
+/// not take those.
+fn adjusts_shaded_paths(doc: Option<&Document>, n: &Node) -> bool {
+    n.appearance.effects.iter().any(visible_adjustment)
+        && !n.appearance.items.iter().any(|i| i.effects().iter().any(visible_adjustment))
+        && (crate::has_vector_bevel(n) || shades_solids(doc, n))
+}
+
+/// Is `n` type with inline graphics, a placed document, or a live object that shows such art or a symbol
+/// instance, and do geometry effects of its own make paths of that art?
+fn outlines_unrecolored(n: &Node) -> bool {
+    let kind = matches!(n.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)) || vectorcraft_doc::live::is_live(n);
+    kind && crate::has_geometry(&n.appearance.effects) && holds_unrecolored(n)
+}
+
+/// Do the color adjustments of `n` recolor the art that its effects make, as the canvas draws it
+/// ([`adjust_evaluated_art`])? They do for an object with a 3D effect or Vector Bevel of its own
+/// ([`adjusts_shaded_paths`]), and for type, placed documents and live objects whose geometry effects make
+/// paths of art that [`recolor_node`] leaves as it is ([`outlines_unrecolored`]). The dots of a Vector
+/// Halftone have the colors of the recolored object.
+///
+/// The art of the geometry and Pathfinder effects of group or layer `n` holds what the effects make of the
 /// symbol instances in `n`, which [`recolor_node`] leaves as they are, and a Pathfinder effect combines the
 /// members by their own colors. Transform effects alone move the recolored members, whose type can then stay
 /// type. They move evaluated art, which the adjustments then recolor, when `n` holds one of these at any
-/// depth: a group or layer with a Pathfinder or reshaping effect, a symbol instance that its own geometry
-/// effects turn into paths, or an instance in an envelope, in a live object with a reshaping effect, in a
-/// distorted Repeater whose boundary has one, or in an object with a 3D effect. The members are recolored
-/// all the same in a group whose copies carry Crop Marks and can keep type as type: the marks above such
-/// copies are not told apart from the art, and would take the adjustments. A 3D effect, a Vector Bevel and a
-/// Vector Halftone of `n` itself are made from the recolored members.
-pub fn adjusts_evaluated_art(n: &Node) -> bool {
+/// depth: a group or layer with a Pathfinder or reshaping effect, type with inline graphics, a symbol instance
+/// or placed document that its own geometry effects turn into paths, an instance, a placed document or an
+/// inline graphic in an envelope, in a live object with a reshaping effect or in a distorted Repeater whose
+/// boundary has one, or an object with a 3D effect. A member with a Vector Bevel is recolored first: its
+/// bevel is made after the effects around it. The members are recolored all the same in a group whose copies
+/// carry Crop Marks and can keep type as type: the marks above such copies are not told apart from the art,
+/// and would take the adjustments.
+///
+/// Without a document, only a later path-only effect identifies a Rendered fallback.
+pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
     /// Is `n` a group or layer with an effect that combines its members or reshapes the instances in it?
     fn reshapes(n: &Node) -> bool {
         matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
             && (crate::has_pathfinder(n) || crate::reshape::reshapes_instance_art(&n.appearance.effects))
     }
-    /// Is `n` a symbol instance that its own geometry effects, or those of its active fill or stroke, turn
-    /// into paths, when the objects around it give it the places `around`? One whose Transform effects place
-    /// its Rasterize image stays an instance.
+    /// Is `n` type with inline graphics, a placed document that its own geometry effects turn into paths, or a
+    /// symbol instance that they, or those of its active fill or stroke, turn into paths when the objects
+    /// around it give it the places `around`? An instance whose Transform effects place its Rasterize image
+    /// stays one.
     fn becomes_paths(n: &Node, around: Spread) -> bool {
-        matches!(n.kind, NodeKind::SymbolInstance { .. })
-            && crate::reshape::has_own_effects_art(n)
-            && !crate::member_images::may_place_own_images(n, around)
+        match n.kind {
+            NodeKind::SymbolInstance { .. } => crate::reshape::has_own_effects_art(n) && !crate::member_images::may_place_own_images(n, around),
+            NodeKind::PlacedDocument(_) => crate::has_geometry(&n.appearance.effects),
+            _ => has_inline_graphics(n),
+        }
     }
-    /// Is `n`, with symbol instances in it or an instance itself, drawn as a solid, or is it a live object
-    /// that reshapes those instances?
-    fn reshapes_shown(n: &Node) -> bool {
+    /// Is `n` drawn as shaded faces, or as a solid that shows art which [`recolor_node`] leaves as it is, or
+    /// is it a live object that reshapes such art?
+    fn reshapes_shown(doc: Option<&Document>, n: &Node) -> bool {
         let reshapes_live = || {
             matches!(n.kind, NodeKind::Envelope { .. })
                 || crate::reshape::reshapes_instance_art(&n.appearance.effects)
                 || crate::reshape::boundary_effects(n).is_some_and(crate::reshape::reshapes_instance_art)
         };
         let solid = crate::has_solid(n) || crate::has_revolve(n);
-        (solid || vectorcraft_doc::live::is_live(n) && reshapes_live()) && crate::placed::holds_instance(n)
+        shades_solids(doc, n) || ((solid || vectorcraft_doc::live::is_live(n) && reshapes_live()) && holds_unrecolored(n))
     }
     /// Does `n`, with the places `around` that the objects around it give it, hold such an object?
-    fn holds_reshaped(n: &Node, around: Spread) -> bool {
+    fn holds_reshaped(doc: Option<&Document>, n: &Node, around: Spread) -> bool {
         // An instance in a live object places no images.
         let around = if vectorcraft_doc::live::is_live(n) { Spread::MANY } else { around.in_group(n) };
-        n.children().into_iter().flatten().any(|c| reshapes(c) || becomes_paths(c, around) || reshapes_shown(c) || holds_reshaped(c, around))
+        n.children()
+            .into_iter()
+            .flatten()
+            .any(|c| reshapes(c) || becomes_paths(c, around) || reshapes_shown(doc, c) || holds_reshaped(doc, c, around))
     }
     let moves_reshaped = || {
         matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
             && crate::has_geometry(&n.appearance.effects)
             && !(crate::marks::has_carried_crop_marks(n) && crate::bake::may_keep_moved_type(n))
-            && holds_reshaped(n, Spread::ONE)
+            && holds_reshaped(doc, n, Spread::ONE)
     };
-    has_adjustment(n)
-        && (reshapes(n) || moves_reshaped())
-        && !crate::has_solid(n)
-        && !crate::has_revolve(n)
-        && !crate::has_vector_bevel(n)
-        && !crate::addons::halftone::has_halftone(n)
+    if !has_adjustment(n) || crate::addons::halftone::has_halftone(n) {
+        return false;
+    }
+    if crate::has_solid(n) || crate::has_revolve(n) || crate::has_vector_bevel(n) {
+        return adjusts_shaded_paths(doc, n);
+    }
+    reshapes(n) || moves_reshaped() || outlines_unrecolored(n)
 }
 
 /// Does group or layer `n`, whose color adjustments recolor its evaluated art ([`adjusts_evaluated_art`]),
 /// move symbol instances whose Transform effects place their Rasterize images
 /// ([`crate::member_images::may_place_own_images`])? The canvas keeps those instances, and with them the
 /// colors of their symbols, so the art to recolor is that of [`crate::drawn_container`].
-pub(crate) fn adjusts_placed_instances(n: &Node) -> bool {
+pub(crate) fn adjusts_placed_instances(doc: Option<&Document>, n: &Node) -> bool {
     /// Does `n`, with the places `around` that the objects around it give it, hold such an instance outside
     /// live objects?
     fn holds_placed(n: &Node, around: Spread) -> bool {
@@ -575,8 +628,8 @@ pub(crate) fn adjusts_placed_instances(n: &Node) -> bool {
     }
     !crate::has_pathfinder(n)
         && !crate::reshape::reshapes_instance_art(&n.appearance.effects)
-        && adjusts_evaluated_art(n)
         && holds_placed(n, Spread::ONE)
+        && adjusts_evaluated_art(doc, n)
 }
 
 /// The art that the effects of group or layer `n` make of it ([`crate::evaluate_container`]), for
@@ -584,7 +637,7 @@ pub(crate) fn adjusts_placed_instances(n: &Node) -> bool {
 /// effects place its Rasterize image then stays an instance in the art, as on the canvas
 /// ([`crate::drawn_container`]), so the color adjustments leave the colors of its symbol.
 pub fn evaluate_to_adjust(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    if adjusts_placed_instances(n) { crate::drawn_container(doc, n) } else { crate::evaluate_container(doc, n) }
+    if adjusts_placed_instances(doc, n) { crate::drawn_container(doc, n) } else { crate::evaluate_container(doc, n) }
 }
 
 /// `art`, what the effects of `n` make of it, with the visible color adjustments of `n` itself in place of

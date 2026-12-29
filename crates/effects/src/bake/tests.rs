@@ -193,9 +193,9 @@ fn a_pathfinder_result_takes_the_groups_adjustment_and_not_its_members() {
     }
 }
 
-/// The adjustment of a group recolors the art of its geometry and Pathfinder effects. It recolors the members
-/// where the group has a 3D effect, and where Transform effects alone move them, unless a group among them
-/// has such effects.
+/// The adjustment of a group recolors the art of its geometry, Pathfinder, Vector Bevel and shaded 3D effects.
+/// It recolors the members where a 3D effect makes an image, and where Transform effects alone move them,
+/// unless a group among them has such effects.
 #[test]
 fn a_groups_adjustment_recolors_the_art_of_its_effects_or_its_members() {
     let copies = ("distort.transform", json!({"moveH": 200, "copies": 1}));
@@ -208,16 +208,19 @@ fn a_groups_adjustment_recolors_the_art_of_its_effects_or_its_members() {
         (vec![copies.clone()], [false, true]),
         (vec![marks.clone(), copies.clone()], [false, true]),
         (vec![marks, copies, offset.clone()], [true, true]),
-        (vec![offset.clone(), ("threeD.extrude", json!({"depth": 10}))], [false, false]),
+        (vec![offset.clone(), ("threeD.extrude", json!({"depth": 10}))], [true, true]),
+        (vec![("threeD.extrude", json!({"depth": 10, "render": {"mode": "rendered"}}))], [false, false]),
+        (vec![("threeD.extrude", json!({"depth": 10, "render": {"mode": "rendered"}})), offset.clone()], [true, true]),
+        (vec![("stylize.vectorBevel", json!({}))], [true, true]),
     ];
     let plain = blue_square(52, 100.0);
     let reshaped = with_effects(Node::group(NodeId(51), vec![Arc::new(plain.clone())]), &[offset]);
     for (effects, art) in cases {
         for (member, art) in [&plain, &reshaped].into_iter().zip(art) {
             let mut group = with_effects(Node::group(NodeId(50), vec![Arc::new(member.clone())]), &effects);
-            assert!(!adjusts_evaluated_art(&group), "{effects:?}: no adjustment");
+            assert!(!adjusts_evaluated_art(None, &group), "{effects:?}: no adjustment");
             group.appearance.effects.push(fx(crate::addons::color::INVERT, json!({})));
-            assert_eq!(adjusts_evaluated_art(&group), art, "{effects:?} around {}", member.id.0);
+            assert_eq!(adjusts_evaluated_art(None, &group), art, "{effects:?} around {}", member.id.0);
         }
     }
 }
@@ -284,9 +287,10 @@ fn a_placed_image_of_an_instance_keeps_its_colors_beside_a_recolored_one() {
 }
 
 /// In a group that Transform effects move, the adjustment recolors the evaluated art when a symbol instance
-/// becomes paths in it. An instance that stays one, as it does when its Transform effect places at most 64
+/// becomes paths in it, when type with an inline graphic or a placed document does, and when a 3D effect
+/// shades a member. An instance that stays one, as it does when its Transform effect places at most 64
 /// Rasterize images of it or when the boundary of a Repeater only moves its copies, does not count, and
-/// neither does a live object or a solid without instances.
+/// neither does a live object without instances.
 #[test]
 fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     let mark = instance(52, "Mark", craft_geom::Affine::IDENTITY);
@@ -295,7 +299,9 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     let copies = ("distort.transform", json!({"moveH": 30, "copies": 64}));
     let flat = ("distort.transform", json!({"scaleH": 0, "copies": 1}));
     let extrude = ("threeD.extrude", json!({"depth": 10}));
+    let rendered = ("threeD.extrude", json!({"depth": 10, "render": {"mode": "rendered"}}));
     let offset = ("path.offsetPath", json!({"offset": 8.0}));
+    let file = placed_with_small_art("moved-adjusted-file", 52, 0.0);
     let warped = |n: Node| {
         let warp = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
         let kind = NodeKind::Envelope {
@@ -321,7 +327,14 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         ("a flattened image of an instance", with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), flat.clone()]), true),
         ("a turned image in a flattened copy of a group", with_effects(Node::group(NodeId(51), vec![Arc::new(image)]), &[flat]), true),
         ("a solid of an instance", with_effects(mark.clone(), std::slice::from_ref(&extrude)), true),
-        ("a solid of a path", with_effects(blue_square(53, 10.0), &[extrude]), false),
+        ("a solid of a path", with_effects(blue_square(53, 10.0), &[extrude]), true),
+        ("a rendered solid of a path", with_effects(blue_square(53, 10.0), &[rendered]), false),
+        ("a beveled path", with_effects(blue_square(53, 10.0), &[(crate::VECTOR_BEVEL, json!({}))]), false),
+        ("type", type_node(52), false),
+        ("type with an inline graphic", graphic_type(52), true),
+        ("a placed document", file.clone(), false),
+        ("a reshaped placed document", with_effects(file.clone(), std::slice::from_ref(&offset)), true),
+        ("an envelope of a placed document", warped(file), true),
         ("an envelope of an instance", warped(mark.clone()), true),
         ("an envelope of a path", warped(blue_square(53, 10.0)), false),
         ("a blend of an instance", blend(mark.clone()), false),
@@ -331,7 +344,142 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
     for (what, member, art) in cases {
         let group = with_effects(Node::group(NodeId(50), vec![Arc::new(member)]), &effects);
-        assert_eq!(adjusts_evaluated_art(&group), art, "{what}");
+        assert_eq!(adjusts_evaluated_art(None, &group), art, "{what}");
+    }
+}
+
+/// Point type with no text that shows the symbol "Mark" as an inline graphic.
+fn graphic_type(id: u64) -> Node {
+    let mut text = TextObject::point(Point::new(20.0, 60.0), "", CharStyle::default());
+    text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Mark"), CharStyle::default()));
+    Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+}
+
+/// Offset Path makes paths of an inline graphic, of a placed document's art and of an instance in a live
+/// object, and Invert Colors recolors them, on the object itself and on a moved group around it.
+#[test]
+fn an_adjustment_recolors_the_art_that_offset_path_makes_paths_of() {
+    let mark = || Arc::new(instance(61, "Mark", craft_geom::Affine::IDENTITY));
+    let blend = NodeKind::Blend { children: vec![mark(), Arc::new(blue_square(62, 100.0))], spec: Default::default() };
+    let cases = [
+        ("inline graphic", graphic_type(52), "#ffff00"),
+        ("placed document", placed_with_small_art("adjusted-offset-file", 52, 0.0), "#000000"),
+        ("blend", Node::new(NodeId(52), blend), "#ffff00"),
+        ("Repeat", Node::new(NodeId(52), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![mark()], 0.0, 0.0))), "#ffff00"),
+    ];
+    let invert = (crate::addons::color::INVERT, json!({}));
+    let moved = ("distort.transform", json!({"moveH": 30.0}));
+    for (what, object, want) in cases {
+        let own = with_effects(wide(object.clone()), std::slice::from_ref(&invert));
+        let around = with_effects(Node::group(NodeId(50), vec![Arc::new(wide(object))]), &[moved.clone(), invert.clone()]);
+        for (owner, n) in [("object", own), ("group", around)] {
+            assert!(adjusts_evaluated_art(None, &n), "{what}, {owner}");
+            let mut d = doc_with(n);
+            add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+            d.resolve_inline_art();
+            let baked = bake_document(&d).unwrap();
+            let fills: std::collections::BTreeSet<String> = path_fills(&baked).iter().map(Color::to_hex).collect();
+            assert_eq!(Vec::from_iter(fills), [want], "{what}, {owner}");
+        }
+    }
+}
+
+/// Invert Colors on an object or group with a 3D effect or Vector Bevel, and on a moved group around a solid,
+/// inverts the shades of its faces: the faces are those of the object without it, in the inverse colors.
+#[test]
+fn an_adjustment_recolors_the_shaded_faces_of_3d_and_vector_bevel() {
+    let invert = (crate::addons::color::INVERT, json!({}));
+    let moved = ("distort.transform", json!({"moveH": 30.0}));
+    let faces = |n: Node| -> Vec<[f32; 3]> { path_fills(&bake_document(&doc_with(n)).unwrap()).iter().map(Color::to_rgb).collect() };
+    for effect in [("threeD.extrude", json!({"depth": 10})), ("stylize.vectorBevel", json!({}))] {
+        let square = with_effects(blue_square(52, 100.0), std::slice::from_ref(&effect));
+        let group = with_effects(Node::group(NodeId(50), vec![Arc::new(blue_square(52, 100.0))]), std::slice::from_ref(&effect));
+        let around = with_effects(Node::group(NodeId(50), vec![Arc::new(square.clone())]), std::slice::from_ref(&moved));
+        for (what, plain) in [("path", square), ("group", group), ("moved group", around)] {
+            // The bevel of a member is made after the effects of the group, from the recolored member.
+            if what == "moved group" && effect.0 == crate::VECTOR_BEVEL {
+                continue;
+            }
+            let what = format!("{} on a {what}", effect.0);
+            let inverted = faces(with_effects(plain.clone(), std::slice::from_ref(&invert)));
+            let plain = faces(plain);
+            let shades: std::collections::BTreeSet<String> = plain.iter().map(|[r, g, b]| Color::rgb(*r, *g, *b).to_hex()).collect();
+            assert!(shades.len() > 1, "{what}: {shades:?}");
+            assert_eq!(inverted.len(), plain.len(), "{what}");
+            for (got, from) in inverted.iter().zip(&plain) {
+                let off = got.iter().zip(from).map(|(a, b)| (a + b - 1.0).abs()).fold(0.0, f32::max);
+                assert!(off < 1e-3, "{what}: {from:?} became {got:?}");
+            }
+        }
+    }
+}
+
+/// The adjustment waits for the object's own shaded Extrude. When two fills use Rendered Extrude,
+/// it recolors both fills first even if the gradient falls back to shaded faces.
+#[test]
+fn rendered_fills_defer_to_object_extrude_and_keep_adjustments_when_one_falls_back() {
+    let rendered = fx("threeD.extrude", json!({"depth": 10, "render": {"mode": "rendered", "quality": "low"}}));
+    let mut square = with_effects(blue_square(52, 100.0), &[(crate::addons::color::INVERT, json!({}))]);
+    square.appearance.fill_mut().unwrap().effects.push(rendered.clone());
+
+    let shaded = with_effects(square.clone(), &[("threeD.extrude", json!({"depth": 10}))]);
+    let d = doc_with(shaded.clone());
+    assert!(adjusts_evaluated_art(Some(&d), &shaded));
+
+    let mut gradient = FillLayer::new(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()))));
+    gradient.effects.push(rendered);
+    square.appearance.items.push(AppearanceItem::Fill(gradient));
+    let d = doc_with(square.clone());
+    assert!(crate::own_rendered_warning(&d, &square).is_some());
+    assert!(!adjusts_evaluated_art(Some(&d), &square));
+}
+
+/// A see-through member makes Rendered Revolve fall back to shaded faces. The adjustment inverts
+/// their shades on the solid itself and on the moved group around it.
+#[test]
+fn an_adjustment_recolors_the_fallback_faces_of_rendered_revolve() {
+    let mut square = blue_square(52, 100.0);
+    square.opacity = 0.5;
+    let solid =
+        with_effects(Node::group(NodeId(51), vec![Arc::new(square)]), &[(crate::REVOLVE, json!({"render": {"mode": "rendered", "quality": "low"}}))]);
+    let d = doc_with(solid.clone());
+    assert!(crate::own_rendered_warning(&d, &solid).is_some());
+    let moved = with_effects(Node::group(NodeId(50), vec![Arc::new(solid.clone())]), &[("distort.transform", json!({"moveH": 30.0}))]);
+
+    for plain in [solid, moved] {
+        let adjusted = with_effects(plain.clone(), &[(crate::addons::color::INVERT, json!({}))]);
+        let d = doc_with(adjusted.clone());
+        assert!(adjusts_evaluated_art(Some(&d), &adjusted));
+        let inverted = path_fills(&bake_document(&d).unwrap());
+        let plain = path_fills(&bake_document(&doc_with(plain)).unwrap());
+        let shades: std::collections::BTreeSet<_> = plain.iter().map(Color::to_hex).collect();
+        assert!(shades.len() > 1, "{shades:?}");
+        assert_eq!(inverted.len(), plain.len());
+        for (got, from) in inverted.iter().zip(&plain) {
+            let off = got.to_rgb().into_iter().zip(from.to_rgb()).map(|(a, b)| (a + b - 1.0).abs()).fold(0.0, f32::max);
+            assert!(off < 1e-3, "{from:?} became {got:?}");
+        }
+    }
+}
+
+/// An image makes no solids and no bevel facets, so its 3D effect or Vector Bevel leaves it to be recolored
+/// as an image.
+#[test]
+fn an_adjustment_recolors_an_image_whose_3d_effect_or_bevel_makes_no_art() {
+    for effect in ["threeD.extrude", crate::VECTOR_BEVEL] {
+        let mut d = adjusted_image_blend();
+        let photo = d.node(NodeId(820)).unwrap().clone();
+        let photo = with_effects(photo, &[(effect, json!({}))]);
+        assert!(adjusts_evaluated_art(None, &photo), "{effect}");
+        let baked = bake_object(&mut d, &photo).unwrap();
+        let mut keys = vec![];
+        baked.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                keys.push(im.key.clone());
+            }
+        });
+        assert_eq!(keys.len(), 1, "{effect}");
+        assert_ne!(keys[0], "photo", "{effect}");
     }
 }
 
@@ -383,7 +531,7 @@ fn type_in_copies_with_crop_marks_has_the_members_recolored_first() {
     for (what, text, art) in [("type", type_node(53), false), ("adjusted type", adjusted, false), ("hidden type", hidden, true)] {
         let members = vec![Arc::new(wide(instance(52, "Mark", craft_geom::Affine::IDENTITY))), Arc::new(text)];
         let group = with_effects(Node::group(NodeId(50), members), &effects);
-        assert_eq!(adjusts_evaluated_art(&group), art, "{what}");
+        assert_eq!(adjusts_evaluated_art(None, &group), art, "{what}");
     }
 }
 
