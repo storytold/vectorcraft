@@ -2670,10 +2670,10 @@ fn staged_masks(out: &mut Document, n: &mut Node, report: &mut FlattenReport) ->
 fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
     let clip_at = n.clipping_path_index();
     let clipped: Vec<Arc<Node>> = n.children_over_clipping_path().skip(usize::from(clip_at.is_some())).cloned().collect();
-    let enclosing = report.knocked_out;
-    let knocked_out = n.knocks_out(enclosing);
+    let enclosing = (report.knocked_out, report.reshaping);
+    let around = (n.knocks_out(report.knocked_out), report.reshaping || (report.groups_live && reshapes_outlines(n)));
     let Some(members) = n.children_mut() else { return false };
-    report.knocked_out = knocked_out;
+    (report.knocked_out, report.reshaping) = around;
     let mut changed = false;
     if let Some(clip) = clip_at.and_then(|at| members.get_mut(at)).filter(|c| c.visible && c.extras().mask.is_some()) {
         changed = staged_mask(out, Arc::make_mut(clip), report);
@@ -2685,8 +2685,17 @@ fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) 
         *members = ch;
         changed = true;
     }
-    report.knocked_out = enclosing;
+    (report.knocked_out, report.reshaping) = enclosing;
     changed
+}
+
+/// Does group or layer `n` reshape or combine the outlines of its members, or paint on them? An image in
+/// place of a live object would give such an effect, fill or stroke the image's frame. A Transform effect
+/// moves an image as it moves the outlines.
+fn reshapes_outlines(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible && effects::is_geometry(&e.id) && e.id != "distort.transform")
+        || effects::has_pathfinder(n)
+        || n.appearance.items.iter().any(effects::paints)
 }
 
 /// Group or layer `n` with its own geometry and Pathfinder effects, fills and strokes evaluated as the
@@ -2818,10 +2827,11 @@ fn strip_live_images(n: &mut Node, report: &mut FlattenReport) {
 /// a group does. The color adjustments of `n` recolor the objects in the group. A repeat or an Intertwine
 /// group stays one element of a knockout group around it. `None` for any other object, and when expansion
 /// or the members' images exceed the export's remaining work: [`staged`] then leaves these images out
-/// ([`strip_member_images`]). `None` for one that [`stays_live`], too, whose members keep their effects.
+/// ([`strip_member_images`]). `None`, too, for one that [`stays_live`], and in a group whose live effects
+/// still have to reshape the outlines of `n` ([`FlattenReport::reshaping`]): the members keep their effects.
 /// The flag tells the caller whether to stage the group's own effects.
 fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<(Node, bool)> {
-    if !moves_live_images(n) || stays_live(out, n, report) {
+    if report.reshaping || !moves_live_images(n) || stays_live(out, n, report) {
         return None;
     }
     let Some(mut group) = reserve_live_images_group(out, n, report) else {
@@ -2890,7 +2900,7 @@ fn reserve_stage_images(
     if let Some(frame) = n.type_path_shape() {
         reserve_stage_images(out, &frame, copies, spot_plates, budget)?;
     }
-    if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+    if let Some(mask) = n.extras().mask.as_ref().filter(|m| budget.masks && !m.disabled) {
         reserve_stage_images(out, &mask.drawn_art(), copies, None, budget)?;
     }
     let placed = stage_own.then(|| effects::placed_image_group(n)).flatten();
@@ -2922,7 +2932,7 @@ fn reserve_stage_members(
     budget: &mut LiveRasterBudget,
 ) -> Option<()> {
     // Only the opacity mask of a clipping path is staged ([`staged_members`]).
-    if let Some(mask) = n.clipping_path().filter(|c| c.visible).and_then(|c| c.extras().mask.as_ref()).filter(|m| !m.disabled) {
+    if let Some(mask) = n.clipping_path().filter(|c| budget.masks && c.visible).and_then(|c| c.extras().mask.as_ref()).filter(|m| !m.disabled) {
         reserve_stage_images(out, &mask.drawn_art(), copies, None, budget)?;
     }
     n.children_over_clipping_path()
@@ -4462,6 +4472,65 @@ mod tests {
         }
     }
 
+    /// The images in the opacity masks of an object and of a clipping path count only for files that have
+    /// masks: SVG Tiny 1.2 has none.
+    #[test]
+    fn staging_reserves_no_images_for_the_masks_that_svg_tiny_leaves_out() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node, OpacityMask};
+
+        for clip in [false, true] {
+            let (mut doc, turned) = turned_square();
+            let mask = Some(Box::new(OpacityMask::new(doc.reid(&turned), true)));
+            let mut member = turned;
+            let object = if clip {
+                let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+                let mut path = Node::path(doc.alloc_id(), square, Appearance::default_art());
+                path.extras_mut().mask = mask;
+                Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(path), Arc::new(member)], clip })
+            } else {
+                member.extras_mut().mask = mask;
+                member
+            };
+            for (filters, images) in [(true, 2), (false, 1)] {
+                let mut budget = super::FlattenReport::new(super::Which::Pixel { cmyk: false, filters }, &doc).live_raster;
+                let full = budget.images;
+                super::reserve_stage_images(&doc, &object, 1, None, &mut budget).unwrap();
+                assert_eq!(full - budget.images, images, "clip: {clip}, filters: {filters}");
+            }
+        }
+    }
+
+    /// A repeat in a symbol's group stays live under an effect of the group that reshapes outlines, at any
+    /// depth, and one with a geometry effect of its own does, too. Under a Transform effect, which moves
+    /// images as well, its members become images.
+    #[test]
+    fn a_repeat_that_a_symbols_group_reshapes_keeps_its_members() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, RepeatSpec};
+
+        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true };
+        let transform = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+        for (on_group, on_repeat, stays) in
+            [(None, None, false), (Some(transform), None, false), (Some(offset.clone()), None, true), (None, Some(offset), true)]
+        {
+            let (mut doc, turned) = turned_square();
+            let case = format!("group: {on_group:?}, repeat: {on_repeat:?}");
+            let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(turned)], 40.0, 40.0)));
+            repeat.appearance.effects.extend(on_repeat);
+            let inner = Node::group(doc.alloc_id(), vec![Arc::new(repeat)]);
+            let mut art = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+            art.appearance.effects.extend(on_group);
+
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            let staged = super::staged_symbol(&mut doc, &art, &mut report);
+            let mut images = 0;
+            staged.as_ref().unwrap_or(&art).walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+            assert_eq!(images == 0, stays, "{case}: {images} images");
+            assert!(!report.reshaping, "{case}");
+        }
+    }
+
     /// Past the export's image limit, a recolored instance is the group of its recolored art, whose
     /// Rasterize and Transform effects are left for the bake.
     #[test]
@@ -4673,7 +4742,7 @@ mod tests {
         let drawn: u64 =
             made.iter().map(|image| if let NodeKind::Image(im) = &image.kind { u64::from(im.width) * u64::from(im.height) } else { 0 }).sum();
         let pixels = 2 * super::raster_pixels(&d, &n, true, false) - 1;
-        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, clips: true, inks: true };
+        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, clips: true, inks: true, masks: true };
         let before = budget.pixels;
         super::reserve_images(&mut d, &n, super::Which::All, &Default::default(), &mut budget).unwrap();
         assert!(drawn > 0);

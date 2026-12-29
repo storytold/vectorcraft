@@ -91,8 +91,8 @@ pub(super) struct FlattenReport {
     /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
-    /// Whether the object being walked is a member of an object whose own live effects reshape its
-    /// members ([`super::reshapes_members`]).
+    /// Whether the object being looked at is a member of an object whose own live effects reshape its
+    /// members: [`super::reshapes_outlines`] in staging, and [`super::reshapes_members`] in the walk after it.
     pub reshaping: bool,
     pub blends_lost: BlendLosses,
     /// The object being staged whose image has nothing under it in an object that isolates its
@@ -136,6 +136,8 @@ pub(super) struct LiveRasterBudget {
     pub clips: bool,
     /// Can the images hold ink amounts, whose transparency is an opacity mask of its own?
     pub inks: bool,
+    /// Does staging make the images in opacity masks ([`Which::writes_masks`])?
+    pub masks: bool,
 }
 
 impl LiveRasterBudget {
@@ -273,6 +275,7 @@ impl FlattenReport {
                 placements: super::effects::MAX_IMAGE_DRAWS,
                 clips: true,
                 inks: which == Which::All,
+                masks: which.writes_masks(),
             },
             unstaged: Default::default(),
             live_groups: Default::default(),
@@ -307,7 +310,7 @@ impl FlattenReport {
         self.placed_rasters.clear();
         self.clear_prepared_masks();
         let enclosing = (self.defining, self.keeps_parts);
-        (self.defining, self.keeps_parts) = (true, self.overridden_symbols.contains(name));
+        (self.defining, self.keeps_parts) = (true, !pattern && self.overridden_symbols.contains(name));
         let source = if self.staging && !pattern { self.sized_from.get(name) } else { None };
         let definition = Definition { staged: self.staging, key: (pattern, source.map_or_else(|| name.to_owned(), String::clone)) };
         let around = self.definition.replace(definition);
@@ -611,6 +614,16 @@ mod tests {
         let (limited, _) =
             vectorcraft_doc::live::with_copy_room(10, || report.prepare_mask(&mask, |_| Some(Node::group(NodeId(5), vec![]))).unwrap());
         assert_eq!(limited.id, NodeId(5));
+    }
+
+    /// A pattern with the name of a symbol whose instances change its parts does not keep its parts.
+    #[test]
+    fn a_pattern_named_like_an_overridden_symbol_does_not_keep_its_parts() {
+        let mut report = FlattenReport::new(Which::All, &Document::new(10.0, 10.0));
+        report.overridden_symbols.insert("Mark".into());
+        assert!(report.in_definition(false, "Mark", |report| report.keeps_parts));
+        assert!(!report.in_definition(true, "Mark", |report| report.keeps_parts));
+        assert!(!report.keeps_parts);
     }
 
     #[test]
