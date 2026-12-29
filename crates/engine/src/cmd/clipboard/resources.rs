@@ -2848,8 +2848,8 @@ impl Clipboard {
     }
 
     /// Image blobs: a different blob under a key the document uses gets a new key. So does a placed file
-    /// under a key that shows an equal file in another folder, when the file links to files
-    /// ([`PastedFolders`]).
+    /// under a key that shows an equal file in another folder, or that no placed document shows and that
+    /// stores another preview, when the file links to files ([`PastedFolders`]).
     fn import_images(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) -> Result<()> {
         if self.images.is_empty() {
             return Ok(());
@@ -2873,8 +2873,10 @@ impl Clipboard {
             if rewritten.is_some() {
                 out.relink.plate_names.insert(key.clone(), names);
             }
-            let blob = rewritten.as_ref().unwrap_or(original);
             let reuse_source = same_doc && rewritten.is_none();
+            let of_folder = if reuse_source { folders.of_folder(key, image_copies(&d.images, key)) } else { BTreeSet::new() };
+            let made_again = if reuse_source && of_folder.is_empty() { folders.made_again(d, key, original) } else { None };
+            let blob = made_again.as_ref().or(rewritten.as_ref()).unwrap_or(original);
             let final_mappings: Option<BTreeSet<_>> = used.mapped_images.get(key).map(|maps| {
                 maps.iter()
                     .map(|(names, absent)| {
@@ -2884,12 +2886,17 @@ impl Clipboard {
                     })
                     .collect()
             });
-            let reusable = |k: &str| (reuse_source && k == key.as_str()) || d.images.get(k) == Some(blob);
-            let apart = folders.apart(key, blob, image_copies(&d.images, key).filter(|&k| reusable(k)));
+            let reusable = |k: &str| (reuse_source && k == key.as_str()) || of_folder.contains(k) || d.images.get(k) == Some(blob);
+            let apart = folders.apart(d, key, blob, image_copies(&d.images, key).filter(|&k| reusable(k)));
             let candidates = image_copies(&d.images, key)
                 .filter(|k| !apart.contains(*k))
                 .filter(|k| final_mappings.as_ref().is_none_or(|maps| destination_mappings.get(*k) == Some(maps)));
-            let found = existing(key, candidates, reuse_source, |k| d.images.get(k) == Some(blob));
+            let found = existing(key, candidates, reuse_source, reusable).or_else(|| {
+                let content = folders.unnumbered(key)?;
+                let equal: Vec<&str> = image_copies(&d.images, content).filter(|k| *k != key.as_str() && d.images.get(*k) == Some(blob)).collect();
+                let apart = folders.apart(d, key, blob, equal.iter().copied());
+                equal.into_iter().find(|k| !apart.contains(*k)).map(|k| Placed::found(key, k))
+            });
             let p = found.unwrap_or_else(|| {
                 let k = unique_name(key, |n| d.images.contains_key(n));
                 d.images.insert(k.clone(), blob.clone());

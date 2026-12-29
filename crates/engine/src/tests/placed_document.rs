@@ -938,6 +938,27 @@ fn a_pasted_placed_file_that_links_to_files_has_a_key_for_its_folder() {
     assert_eq!(pasted, [own.clone(), own]);
 }
 
+/// A placed file pasted into another document, where it gets a numbered key, and pasted back from there
+/// has the key that its first document shows the folder under.
+#[test]
+fn a_placed_file_pasted_there_and_back_shares_the_key_of_its_folder() {
+    let dir = Folder::new("placed-pasted-back");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted there and back", "photo.png"));
+    let mut s = session();
+    let first = place(&mut s, &cards[0]);
+    let key = placed(&s, first).key;
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let second = place(&mut s, &cards[1]);
+    copy(&mut s, second);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let (there, p) = paste(&mut s);
+    assert_eq!(p.key, format!("{key} 2"));
+    copy(&mut s, there);
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!(paste(&mut s).1.key, key);
+    assert_eq!(s.doc().unwrap().doc.images.keys().collect::<Vec<_>>(), [&key]);
+}
+
 /// Equal files that link to no file share one key in a document they are pasted into.
 #[test]
 fn a_pasted_placed_file_without_links_shares_the_key_of_another_folder() {
@@ -949,16 +970,136 @@ fn a_pasted_placed_file_without_links_shares_the_key_of_another_folder() {
     assert_eq!(pasted, [key.clone(), key]);
 }
 
-/// A placed file copied, relinked to an equal file in another folder and pasted back shows the images of
-/// the folder it was copied with.
+/// A pasted symbol, pattern or brush with a placed file in its art has a key of its own for that file
+/// when the document shows an equal file from another folder.
 #[test]
-fn a_placed_file_pasted_after_a_relink_shows_the_images_of_its_own_folder() {
-    let dir = Folder::new("placed-pasted-relinked");
-    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted after a relink", "photo.png"));
+fn a_placed_file_in_a_pasted_definition_has_a_key_for_its_folder() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let dir = Folder::new("placed-pasted-definitions");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted in definitions", "photo.png"));
+    let mut s = session();
+    let id = place(&mut s, &cards[1]);
+    let PlacedDocument { key, link, .. } = placed(&s, id);
+    let line = NodeId(s.execute("shape.line", &json!({"x1": 20, "y1": 150, "x2": 380, "y2": 150})).unwrap()["id"].as_u64().unwrap());
+    let art = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let [instance, filled] = {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        vectorcraft_brush::store(
+            d,
+            &[Brush { name: "Card Dots".into(), kind: BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }) }],
+        );
+        let art = std::sync::Arc::new(art);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: art.clone() });
+        d.patterns
+            .push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 50.0), ..vectorcraft_doc::PatternDef::new("Card", vec![art]) });
+        let layer = d.layers[0].id;
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY });
+        let fill = Appearance::basic(Paint::Pattern { pattern: "Card".into(), xf: Default::default() }, Paint::None, 0.0);
+        let filled = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), fill);
+        [instance, filled].map(|n| {
+            let id = n.id;
+            d.insert(Some(layer), 0, n).unwrap();
+            id
+        })
+    };
+    s.execute("brush.apply", &json!({"name": "Card Dots", "ids": [line.0]})).unwrap();
+
+    for (kind, copied) in [("symbol", instance), ("pattern", filled), ("brush", line)] {
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        copy(&mut s, copied);
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let first = place(&mut s, &cards[0]);
+        let path = placed(&s, first).link.path;
+        s.execute("edit.paste", &json!({})).unwrap();
+        let mut shown = std::collections::BTreeSet::new();
+        cmd::links::with_brush_art(&s.doc().unwrap().doc).visit_placed(|_, p| {
+            shown.insert((p.link.path.clone(), p.key.clone()));
+        });
+        let own = [(path, key.clone()), (link.path.clone(), format!("{key} 2"))];
+        assert_eq!(shown, std::collections::BTreeSet::from(own), "{kind}");
+    }
+}
+
+/// Writes a card into folders a and b of `dir`, each with another photo under the name the card links to.
+/// Returns the paths of the cards and the photos.
+fn two_cards_with_photos(dir: &Folder, title: &str) -> ([String; 2], [Vec<u8>; 2]) {
+    let cards = two_cards(dir, &card_with_unread_photo(dir, title, "photo.png"));
     let photos = [crate::tests_links::png(8, 4, RED), crate::tests_links::png(12, 6, BLUE)];
     for (folder, photo) in ["a", "b"].into_iter().zip(&photos) {
         write(&dir.file(&format!("{folder}/photo.png")), photo);
     }
+    (cards, photos)
+}
+
+/// A placed file pasted after the object it was copied from was relinked to an equal file in another
+/// folder and deleted has the preview it was copied with, not the one the document still stores under
+/// its key.
+#[test]
+fn a_placed_file_pasted_after_its_relinked_object_is_deleted_keeps_its_preview() {
+    let dir = Folder::new("placed-pasted-deleted");
+    let (cards, photos) = two_cards_with_photos(&dir, "pasted after a relink and a delete");
+    let mut s = session();
+    let id = place(&mut s, &cards[0]);
+    let PlacedDocument { key, link, .. } = placed(&s, id);
+    let preview = |s: &Session, key: &str| s.doc().unwrap().doc.images[key].proxy.clone().unwrap();
+    let copied = preview(&s, &key);
+    copy(&mut s, id);
+    s.execute("links.relink", &json!({"ids": [id.0], "path": cards[1]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    assert!(preview(&s, &key) != copied, "the key has the preview of the other folder");
+    let (pasted, p) = paste(&mut s);
+    assert_eq!((&p.link.path, &p.key), (&link.path, &format!("{key} 2")));
+    assert!(preview(&s, &p.key) == copied, "the preview it was copied with");
+    assert_eq!(photos_shown(&s, pasted, &photos), [0]);
+    let again = paste(&mut s).1;
+    assert_eq!(again.key, p.key, "a second paste shares the key");
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.images.get_mut(&p.key).unwrap().proxy = Some(std::sync::Arc::new(crate::tests_links::png(6, 3, BLUE)));
+    let again = paste(&mut s).1;
+    assert_eq!(again.key, p.key, "also when its preview was made again since");
+}
+
+/// A placed file pasted after a profile was assigned, the file was placed again from the same folder and
+/// both objects were deleted keeps its key, with the preview in the document's colors.
+#[test]
+fn a_placed_file_pasted_after_its_preview_was_made_again_keeps_its_key() {
+    if !crate::tests::in_own_process("tests::placed_document::a_placed_file_pasted_after_its_preview_was_made_again_keeps_its_key") {
+        return;
+    }
+    let dir = Folder::new("placed-pasted-same-folder");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let key = placed(&s, id).key;
+    let preview = |s: &Session| s.doc().unwrap().doc.images[&key].proxy.clone().unwrap();
+    let copied = preview(&s);
+    copy(&mut s, id);
+    s.execute("edit.assignProfile", &json!({"cmyk": vectorcraft_color::cms::DEVICE_CMYK})).unwrap();
+    let again = place(&mut s, &card);
+    let current = preview(&s);
+    assert!(current != copied, "the inks show in other colors");
+    s.execute("edit.clear", &json!({"ids": [id.0, again.0]})).unwrap();
+    let (pasted, p) = paste(&mut s);
+    assert_eq!(p.key, key);
+    assert!(preview(&s) == current, "the preview in the document's colors");
+
+    // A copy from a document that stores only the preview.
+    s.execute("edit.clear", &json!({"ids": [pasted.0]})).unwrap();
+    let mut only_preview = vectorcraft_doc::ImageBlob::new("image/png", copied.to_vec());
+    only_preview.proxy = Some(only_preview.bytes.clone());
+    s.clipboard.images.insert(key.clone(), only_preview);
+    assert_eq!(paste(&mut s).1.key, key, "only the preview is copied");
+    assert!(!s.doc().unwrap().doc.images[&key].is_proxy(), "the document keeps the file");
+}
+
+/// A placed file copied, relinked to an equal file in another folder and pasted back shows the images of
+/// the folder it was copied with. The paste reads the file under its new key.
+#[test]
+fn a_placed_file_pasted_after_a_relink_shows_the_images_of_its_own_folder() {
+    let dir = Folder::new("placed-pasted-relinked");
+    let (cards, photos) = two_cards_with_photos(&dir, "pasted after a relink");
     let mut s = session();
     let id = place(&mut s, &cards[0]);
     let PlacedDocument { key, link, .. } = placed(&s, id);
@@ -966,6 +1107,8 @@ fn a_placed_file_pasted_after_a_relink_shows_the_images_of_its_own_folder() {
     s.execute("links.relink", &json!({"ids": [id.0], "path": cards[1]})).unwrap();
     assert_eq!(placed(&s, id).key, key, "no other object shows the key");
     let (pasted, p) = paste(&mut s);
+    let bytes = &s.doc().unwrap().doc.images[&p.key].bytes;
+    assert!(vectorcraft_doc::placed_document::read_cached_file(&p, bytes).is_some(), "its art is at hand");
     assert_eq!((p.link.path, p.key), (link.path, format!("{key} 2")));
     assert_eq!([id, pasted].map(|id| photos_shown(&s, id, &photos)), [vec![1], vec![0]]);
 }
@@ -1031,10 +1174,16 @@ fn a_pasted_instance_of_a_relinked_symbol_adds_no_placed_file() {
 /// A document in which each of `keys`, with the content `blob`, is placed from folder a and from folder b.
 fn placed_from_two_folders(keys: &[String], blob: &vectorcraft_doc::ImageBlob) -> Document {
     let mut d = Document::new(100.0, 100.0);
+    place_from(&mut d, keys, blob, &["a", "b"]);
+    d
+}
+
+/// Places in `d` each of `keys`, with the content `blob`, from each of `folders`, which do not exist.
+fn place_from(d: &mut Document, keys: &[String], blob: &vectorcraft_doc::ImageBlob, folders: &[&str]) {
     let layer = d.layers[0].id;
     for key in keys {
         d.images.insert(key.clone(), blob.clone());
-        for folder in ["a", "b"] {
+        for folder in folders {
             let placed = PlacedDocument {
                 link: vectorcraft_doc::LinkInfo::new(format!("/no-such-folder/{folder}/card.vectorcraft")),
                 key: key.clone(),
@@ -1049,7 +1198,50 @@ fn placed_from_two_folders(keys: &[String], blob: &vectorcraft_doc::ImageBlob) -
             d.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
         }
     }
-    d
+}
+
+/// Pastes the files `keys`, with the content `blob`, placed from folder b into a document that has them
+/// placed from folder a. Returns that document.
+fn pasted_from_folder_b(keys: &[String], blob: &vectorcraft_doc::ImageBlob) -> Document {
+    let mut s = session();
+    place_from(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), keys, blob, &["b"]);
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    place_from(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), keys, blob, &["a"]);
+    let pasted = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(pasted["ids"].as_array().unwrap().len(), keys.len());
+    Document::clone(&s.doc().unwrap().doc)
+}
+
+/// Pasted files are checked for links up to the read limit. One past it gets a key for its folder, though
+/// it links to nothing.
+#[test]
+fn pasted_files_without_links_share_keys_up_to_the_read_limit() {
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let bytes = vectorcraft_format::save_file(&Document::new(40.0, 20.0));
+    let blob = vectorcraft_doc::ImageBlob::new("application/octet-stream", bytes);
+    let keys: Vec<String> = (0..=MAX_PLACED_READS).map(|i| format!("no-links-pasted-{i:04}")).collect();
+    let d = pasted_from_folder_b(&keys, &blob);
+    let added: Vec<&String> = d.images.keys().filter(|key| !keys.contains(key)).collect();
+    assert_eq!(added, [&format!("{} 2", keys[MAX_PLACED_READS])]);
+}
+
+/// A pasted file that can't be read gets a key for its folder, with the preview that was copied.
+#[test]
+fn a_pasted_file_that_cannot_be_read_has_a_key_for_its_folder() {
+    let mut preview = vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(4, 2, RED));
+    preview.proxy = Some(preview.bytes.clone());
+    let d = pasted_from_folder_b(&["unreadable-pasted".into()], &preview);
+    let mut shown = std::collections::BTreeMap::new();
+    d.visit_placed(|_, p| {
+        shown.insert(p.key.clone(), p.link.path.clone());
+    });
+    let expected = [("unreadable-pasted", "a"), ("unreadable-pasted 2", "b")]
+        .map(|(key, folder)| (key.to_owned(), format!("/no-such-folder/{folder}/card.vectorcraft")));
+    assert_eq!(shown, std::collections::BTreeMap::from(expected));
+    assert!(d.images["unreadable-pasted 2"] == preview, "the preview that was copied");
 }
 
 /// A file that links to nothing keeps one key for two folders. That is checked for a limited number of

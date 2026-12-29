@@ -980,13 +980,45 @@ impl PastedFolders {
         Self { pasted, held, checks: LinkChecks::new() }
     }
 
-    /// Which of `keys`, under which the document stores the same as `blob`, the content of `key` in the
-    /// pasted art, belong to placed documents that link to another folder. None when the file links to no
-    /// file, which is read only when the folders differ.
-    pub(in crate::cmd) fn apart<'k>(&mut self, key: &str, blob: &ImageBlob, keys: impl Iterator<Item = &'k str>) -> BTreeSet<String> {
+    /// The key without copy numbers of `key`, when that has some and placed documents in the pasted art
+    /// show it: another document can show the same file under any of its numbers.
+    pub(in crate::cmd) fn unnumbered<'k>(&self, key: &'k str) -> Option<&'k str> {
+        let content = super::super::links::without_copy_numbers(key);
+        (content != key && self.pasted.contains_key(key)).then_some(content)
+    }
+
+    /// Which of `keys`, keys in the document, only placed documents of the one folder that `key` has in the
+    /// pasted art show, as [`own_key`] finds the key of a folder, whatever preview is stored under it.
+    pub(in crate::cmd) fn of_folder<'k>(&self, key: &str, keys: impl Iterator<Item = &'k str>) -> BTreeSet<String> {
+        let folders = self.pasted.get(key).map(|(_, folders)| folders).filter(|folders| folders.len() == 1);
+        keys.filter(|k| folders.is_some() && self.held.get(*k) == folders).map(str::to_owned).collect()
+    }
+
+    /// `blob`, the content of `key` in the pasted art, with its preview made again from the file, when no
+    /// placed document of `d` shows `key` and `d` stores another preview under it. That one can be a newer
+    /// one of the same folder, which this one then equals, or one of another folder. `None` in other
+    /// cases, and when the file can't be read with every file it links to.
+    pub(in crate::cmd) fn made_again(&mut self, d: &Document, key: &str, blob: &ImageBlob) -> Option<ImageBlob> {
+        let (placed, folders) = self.pasted.get(key)?;
+        if folders.len() != 1 || self.held.contains_key(key) || saved_preview(d.images.get(key)?) == saved_preview(blob) {
+            return None;
+        }
+        self.checks.remaining = self.checks.remaining.checked_sub(1)?;
+        let preview = full_bytes(placed, blob).and_then(|_| current_preview(placed, blob, &cms::active()))?;
+        Some(with_preview(blob, preview))
+    }
+
+    /// Which of `keys`, keys in the document `d`, can't show `blob`, the content of `key` in the pasted
+    /// art: those of placed documents that link to another folder, and those that no placed document
+    /// shows and that store another preview, which can be of another folder's images. None when the file
+    /// links to no file, which is read only when there is such a key.
+    pub(in crate::cmd) fn apart<'k>(&mut self, d: &Document, key: &str, blob: &ImageBlob, keys: impl Iterator<Item = &'k str>) -> BTreeSet<String> {
         let Self { pasted, held, checks } = self;
         let Some((placed, folders)) = pasted.get(key) else { return BTreeSet::new() };
-        let others: BTreeSet<String> = keys.filter(|k| held.get(*k).is_some_and(|held| !folders.is_subset(held))).map(str::to_owned).collect();
+        // The document can store the whole file under the key when the pasted art has only its preview.
+        let other_preview = |k: &str| d.images.get(k).and_then(saved_preview) != saved_preview(blob);
+        let differs = |k: &str| held.get(k).map_or_else(|| other_preview(k), |held| !folders.is_subset(held));
+        let others: BTreeSet<String> = keys.filter(|k| differs(k)).map(str::to_owned).collect();
         if others.is_empty() || checks.links_to_none(placed, Some(blob)) { BTreeSet::new() } else { others }
     }
 
