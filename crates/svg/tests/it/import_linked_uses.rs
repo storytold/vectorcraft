@@ -321,6 +321,51 @@ fn an_undrawn_linked_switch_branch_can_warn_about_html_content() {
     assert_eq!(left_out(&opened.warnings), ["1 object with HTML content (foreignObject) was left out"]);
 }
 
+/// The image files of a `<switch>` branch copied only for the warning about HTML content aren't read, nor are
+/// those of its filters. An image of the branch that a `<use>` shows is read.
+#[test]
+fn the_images_of_an_undrawn_switch_branch_beside_html_content_are_not_read() {
+    let html = r#"<foreignObject width="9" height="9">text</foreignObject>"#;
+    let image = r#"<image id="i" href="unused.svg" width="9" height="9"/>"#;
+    let filtered = r##"<filter id="f"><feImage href="unused.svg"/></filter><rect width="9" height="9" filter="url(#f)"/>"##;
+    let html_left_out = "1 object with HTML content (foreignObject) was left out";
+    for (branches, more, asked, warnings) in [
+        (format!(r#"<g requiredFeatures="unsupported">{html}{image}{filtered}</g><g/>"#), "", &["art/sheet.svg"][..], &[html_left_out][..]),
+        (format!(r#"<g requiredFeatures="unsupported">{image}</g>{html}<g/>"#), "", &["art/sheet.svg"], &[]),
+        (
+            format!(r#"<g requiredFeatures="unsupported">{html}{image}</g><g/>"#),
+            r##"<use href="#i"/>"##,
+            &["art/sheet.svg", "art/unused.svg"],
+            &[html_left_out],
+        ),
+    ] {
+        let sheet = svg(&format!(r#"<g id="art"><switch>{branches}</switch>{more}</g>"#));
+        let opened = open(&svg(r##"<use href="sheet.svg#art"/>"##), &[("sheet.svg", sheet), ("unused.svg", svg(&rect(8)))]);
+        assert_eq!(opened.asked, asked);
+        assert_eq!(left_out(&opened.warnings), warnings, "{asked:?}");
+    }
+}
+
+/// The image of such a branch is read when the last of the files that are followed shows it.
+#[test]
+fn an_image_of_an_undrawn_switch_branch_that_the_last_file_shows_is_read() {
+    let html = r#"<foreignObject width="9" height="9">text</foreignObject>"#;
+    let sheet =
+        format!(r#"<switch id="art"><g requiredFeatures="unsupported">{html}<image id="i" href="shown.svg" width="9" height="9"/></g><g/></switch>"#);
+    let to = |link: &str| svg(&format!(r#"<use id="a" href="{link}"/>"#));
+    let files = [
+        ("one.svg", to("two.svg#a")),
+        ("two.svg", to("three.svg#a")),
+        ("three.svg", to("four.svg#a")),
+        ("four.svg", to("sheet.svg#i")),
+        ("sheet.svg", svg(&sheet)),
+        ("shown.svg", svg(&rect(8))),
+    ];
+    let opened = open(&svg(r#"<use href="sheet.svg#art"/><use href="one.svg#a"/>"#), &files);
+    assert_eq!(opened.asked, ["sheet", "one", "two", "three", "four", "shown"].map(|name| format!("art/{name}.svg")));
+    assert_eq!(widths(&opened.doc).len(), 1);
+}
+
 #[test]
 fn a_circle_through_an_undrawn_switch_branch_leaves_nothing_out() {
     let main = svg(r##"<use href="two.svg#b"/><g id="a"><rect width="8" height="8"/><use href="two.svg#b" x="20"/></g>"##);
