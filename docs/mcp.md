@@ -5693,8 +5693,9 @@ message is like `` `radius` must be 0 or more, not -5 ``: `radius` in `shape.rec
 `object.mesh.create` and `object.mesh.addLine`; `tol` in `path.reshape`;
 `offset`, `length`, `bleed` and `weight` in `object.createTrimMarks`; `spacingX` and `spacingY` in
 `object.createObjectMosaic`; and `width` and `height` in `graph.create` (1 or more). For a numeric count
-(`sides`, `points`, `segments`, `rays`, `rings`, grid-repeat `rows` and `cols`, or grid dividers) that is fractional or
-negative, the message is like `` `sides` must be a whole number of at least 0, not 2.5 ``. During playback, a number
+(`sides`, `points`, `segments`, `rays`, `rings` or grid dividers) that is fractional or
+negative, the message is like `` `sides` must be a whole number of at least 0, not 2.5 ``. A fractional grid-repeat `rows` or
+`cols` gets one like `` `rows` must be a whole number from 1 to 500, not 2.5 ``. During playback, a number
 outside the range uses the nearest end if it passes the other checks. Fractional or negative counts for shapes, flares and
 grid dividers are still refused. A negative `width` or `height` in a saved `graph.create` step is read without its sign. Only
 grid-repeat counts are cut to a whole number before applying the range during playback.
