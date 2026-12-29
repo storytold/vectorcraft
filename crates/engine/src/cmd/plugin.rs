@@ -1217,7 +1217,7 @@ fn find_place(p: &Plugin, c: &Command) -> Option<&'static [&'static str]> {
 }
 
 /// Additional labels reserved by the browser's built-in menus.
-pub const WEB_MENU_ITEMS: &[(&[&str], &str)] = &[(&["Type"], "Add Font Files…")];
+pub const WEB_MENU_ITEMS: &[(&[&str], &str)] = &[(&["Type"], "Add Font Files…"), (&["Type"], "Added Fonts…")];
 
 /// The labels of the desktop app's own items (not engine commands) in the menus of
 /// [`vectorcraft_plugins::manifest::MENU_PLACES`], with both labels of an item that switches
