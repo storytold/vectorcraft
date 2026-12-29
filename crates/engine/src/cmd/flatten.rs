@@ -26,7 +26,7 @@ pub use vectorcraft_flatten::{FlattenOptions, FlattenReport, FlattenerPreset, Hi
 #[cfg(feature = "craft-objects")]
 pub(crate) use vectorcraft_flatten::{draws_faces, instance_group, outlined_text, outlined_text_with_marked_graphics};
 
-use super::edit::{outermost, roots_of};
+use super::edit::{outermost, roots_in_paint_order};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, named_ids, str_param, switch_or, targets, unique_name_from};
 
 mod commands;

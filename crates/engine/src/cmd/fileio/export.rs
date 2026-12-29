@@ -225,7 +225,7 @@ pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document
     if !switch_or(p, "selectedOnly", false, "document.export")? {
         return Ok(Cow::Borrowed(&*st.doc));
     }
-    let keep: HashSet<NodeId> = edit::roots_of(&st.doc, st.selection.in_paint_order(&st.doc)).into_iter().collect();
+    let keep: HashSet<NodeId> = edit::roots_in_paint_order(&st.doc, &st.selection.objects).into_iter().collect();
     if keep.is_empty() {
         return Err(bad("document.export", "select something to export (or turn off selectedOnly)"));
     }
@@ -1802,7 +1802,7 @@ pub(crate) fn selected_artwork(s: &Session) -> Result<Vec<NodeId>> {
 
 /// [`selected_artwork`] of document `st`.
 fn artwork_of(st: &DocState) -> Vec<NodeId> {
-    let ids = edit::roots_of(&st.doc, st.selection.in_paint_order(&st.doc));
+    let ids = edit::roots_in_paint_order(&st.doc, &st.selection.objects);
     let is_template = |id| st.doc.node(id).is_some_and(|l| matches!(l.kind, NodeKind::Layer { template: true, .. }));
     // On a template layer or sublayer, at any depth.
     let on_template = |id| st.doc.ancestry(id).is_some_and(|a| a.into_iter().any(is_template));

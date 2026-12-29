@@ -1327,8 +1327,7 @@ pub(crate) fn selected_roots_for_pathfinder(s: &Session) -> Result<Vec<NodeId>> 
 
 /// The objects of `objects` that are in `doc`, in paint order as
 /// [`vectorcraft_doc::Selection::in_paint_order`] gives them, with their places in the tree. One
-/// walk finds the places for both the order and [`roots_placed`] ([`roots_within`] after
-/// `in_paint_order` walks the tree twice).
+/// walk finds the places for both the order and [`roots_placed`].
 fn placed_in_paint_order(doc: &Document, objects: &[NodeId]) -> (Vec<NodeId>, HashMap<NodeId, Vec<usize>>) {
     let paths = doc.index_paths(objects.iter().copied());
     let mut ids: Vec<NodeId> = objects.iter().copied().filter(|id| paths.contains_key(id)).collect();
@@ -1350,14 +1349,9 @@ pub(crate) fn selected_roots_inside(s: &Session, root: NodeId, members: bool) ->
     Ok(roots_placed(&st.doc, ids, &paths, |compound, _| members || compound == root))
 }
 
-/// The top-level objects among `ids` (in paint order): compound-path members stand for their
-/// compound, and ids whose ancestor is also listed, and layers, are dropped.
-pub(crate) fn roots_of(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
-    roots_within(doc, ids, |_, _| false)
-}
-
-/// [`roots_of`] the objects of `ids` that are in `doc`, in paint order whatever the order they are
-/// listed in.
+/// The top-level objects among the `ids` that are in `doc`, in paint order whatever the order they
+/// are listed in: compound-path members stand for their compound, and ids whose ancestor is also
+/// listed, and layers, are dropped.
 pub(crate) fn roots_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let (ids, paths) = placed_in_paint_order(doc, ids);
     roots_placed(doc, ids, &paths, |_, _| false)
@@ -1394,15 +1388,9 @@ pub(crate) fn editable_roots(doc: &Document, ids: &[NodeId], cmd: &str) -> Resul
     Ok(roots_in_paint_order(doc, ids))
 }
 
-/// [`roots_of`]; a compound path's member listed stays itself when `keep_member` holds for the
-/// compound's id or the member's id.
-fn roots_within(doc: &Document, ids: Vec<NodeId>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
-    // Every id's place in the tree, found in one walk (a lookup per id is a walk per id).
-    let paths = doc.index_paths(ids.iter().copied());
-    roots_placed(doc, ids, &paths, keep_member)
-}
-
-/// [`roots_within`] with `paths`, the places of `ids` in `doc`'s tree, found already.
+/// The top-level objects among `ids`, which are in paint order with their places in `doc`'s tree in
+/// `paths` ([`placed_in_paint_order`]), as [`roots_in_paint_order`] gives them. A compound path's
+/// member listed stays itself when `keep_member` holds for the compound's id and the member's.
 fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &HashMap<NodeId, Vec<usize>>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
     without_inner(doc, compounds_placed(doc, ids, paths, keep_member))
         .filter(|(_, path)| path.as_deref().and_then(|p| doc.node_at(p)).is_some_and(|n| !n.is_layer()))
@@ -1411,8 +1399,8 @@ fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &HashMap<NodeId, Vec<us
 }
 
 /// The objects and layers of `ids` that are in `doc`, each once, in paint order, less those whose
-/// ancestor is also listed. A compound path's member stands for its compound, as in [`roots_of`],
-/// which drops the layers.
+/// ancestor is also listed. A compound path's member stands for its compound, as in
+/// [`roots_in_paint_order`], which drops the layers.
 pub(crate) fn outermost_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let (ids, paths) = placed_in_paint_order(doc, ids);
     without_inner(doc, compounds_placed(doc, ids, &paths, |_, _| false)).map(|(id, _)| id).collect()
@@ -1443,9 +1431,9 @@ fn compounds_placed(
 }
 
 /// `ids` in the order given, less those whose ancestor is also listed: an object listed with a
-/// group that holds it is dropped, as [`roots_of`] drops it from a selection. Nothing else is
-/// dropped or replaced: unlike `roots_of`, it keeps layers, ids that aren't in the document and
-/// compound-path members.
+/// group that holds it is dropped, as [`roots_in_paint_order`] drops it from a selection. Nothing
+/// else is dropped or replaced: unlike `roots_in_paint_order`, it keeps layers, ids that aren't in
+/// the document and compound-path members.
 pub(crate) fn outermost(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
     let paths = doc.index_paths(ids.iter().copied());
     let placed = ids.into_iter().map(|id| (id, paths.get(&id).cloned())).collect();

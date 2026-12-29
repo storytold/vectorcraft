@@ -182,6 +182,8 @@
 //!   every command refuses, or to an effect that does not take it ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
+//! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
+//!   it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
 //!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
 //!   workspace.
@@ -451,6 +453,7 @@ mod unheld_answer;
 mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
+mod unread_params;
 mod unseeded_random;
 mod unseen_move;
 mod value_skip;
@@ -543,6 +546,7 @@ pub enum Rule {
     UnseenMove,
     CacheKey,
     UnlistedParam,
+    UnreadParams,
     UnknownCommand,
     SessionFonts,
     BareRefusal,
@@ -646,6 +650,7 @@ impl Rule {
         Rule::UnseenMove,
         Rule::CacheKey,
         Rule::UnlistedParam,
+        Rule::UnreadParams,
         Rule::UnknownCommand,
         Rule::SessionFonts,
         Rule::BareRefusal,
@@ -749,6 +754,7 @@ impl Rule {
             Rule::UnseenMove => "unseen-move",
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
+            Rule::UnreadParams => "unread-params",
             Rule::UnknownCommand => "unknown-command",
             Rule::SessionFonts => "session-fonts",
             Rule::BareRefusal => "bare-refusal",
@@ -894,6 +900,9 @@ impl Rule {
             }
             Rule::UnlistedParam => {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
+            }
+            Rule::UnreadParams => {
+                "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. The app does not check the parameters of a command whose text cannot be read"
             }
             Rule::UnknownCommand => {
                 "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
@@ -1207,9 +1216,9 @@ fn was_reported(hit: &Hit, origin: Option<&Origin>, base: &HashMap<String, Optio
     let Some(Origin { path, lines: (first, last), moved }) = origin else { return false };
     let Some(Some(hits)) = base.get(path) else { return true };
     let lines = *first..=*last;
-    // The note names the parameter, of which one line can give several, or the bytes that are copied: a
-    // local can start to borrow another field.
-    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam | Rule::CopiedFile);
+    // The note names the parameter, of which one line can give several, the command, of which one use of a
+    // macro can declare several, or the bytes that are copied: a local can start to borrow another field.
+    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam | Rule::UnreadParams | Rule::CopiedFile);
     let same = |h: &Hit| h.rule == hit.rule && (*moved || h.column == hit.column) && (!named || h.note == hit.note);
     // `plugin-time` gives one hit for all the places of a file, which its gates cover.
     let is_there = |h: &Hit| lines.contains(&h.line) || (h.rule == Rule::PluginTime && h.gates.iter().any(|l| lines.contains(l)));
@@ -3871,6 +3880,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unseen_move::hits(&file));
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
+    hits.extend(unread_params::hits(&file));
     hits.extend(session_fonts::hits(&file));
     hits.extend(bare_refusal::hits(&file));
     hits.extend(set_compare::hits(&file));

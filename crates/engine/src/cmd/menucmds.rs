@@ -1255,7 +1255,7 @@ fn rasterize_art_showing(
 
 /// The objects `ids` names for Rasterize, in paint order: each an object of the active document,
 /// listed once, with no locks on it, its descendants, or a layer or group it is in. An object
-/// inside another listed one is left out, as `edit::roots_of` leaves it out of a selection.
+/// inside another listed one is left out, as `edit::roots_in_paint_order` leaves it out of a selection.
 fn rasterize_sources(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     let ids = super::checked_ids_param(s, p, "ids", cmd)?;
     let d = &s.doc()?.doc;

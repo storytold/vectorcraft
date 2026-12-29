@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, ExportAsset, NodeId, cancel};
 use vectorcraft_render::effects::SolidMesh;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
-use super::edit::{refuse_symbol_part, roots_of, selected_roots};
+use super::edit::{refuse_symbol_part, roots_in_paint_order, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget,
     TextureReads, check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_screens, first_screen_folders, image_maps, lossy_source,
@@ -156,7 +156,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             art_under(d, *id, &mut art);
         }
-        roots_of(d, d.paint_order(art))
+        roots_in_paint_order(d, &art)
     } else {
         selected_roots(s)?
     };
