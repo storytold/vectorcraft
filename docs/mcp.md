@@ -16008,7 +16008,7 @@ shape keeps its gradient and pattern fills, which the compound shape does not pa
 and those of the object shape the outline of the clip group, the gradient fits that outline and the tiles reach its
 box, as the canvas paints the fill; the expanded art does not keep them. With `fill: false` gradient and pattern fills
 stay live. `object.expand.info` answers which options have something to expand in the selection
-(`{object, fill, stroke, gradient, appearance, symbolArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
+(`{object, fill, stroke, gradient, appearance, symbolArt?, strokeArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
 Gradient To applies to, that it turns into art: it is false when every such fill repeats or reflects in more than 256
 runs across the box it fills, which for type, symbol art included, is the box of each outline Object makes of a character,
 ruby character, underline or strikethrough, and for a fill of the type object itself the box of its whole outline;
@@ -16017,7 +16017,9 @@ only when the type has an outline, which type of only spaces does not); `appeara
 for which Object → Expand… is dimmed in the menus; `symbolArt: {fill, stroke, gradient}`, present when the selection
 holds symbol instances that `object` expands, or when a group whose own fills and strokes `object` turns into paths adds
 a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
-only their art or that group holds it, which Fill and Stroke reach only with `object` on), and `object.mesh.create` on a gradient-filled object colours the
+only their art or that group holds it, which Fill and Stroke reach only with `object` on;
+`strokeArt: {fill, gradient}`, present when only a compound shape with a stroke of its own holds such a fill, which Fill
+expands only with `stroke` on, since that makes the shape a path), and `object.mesh.create` on a gradient-filled object colours the
 mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and

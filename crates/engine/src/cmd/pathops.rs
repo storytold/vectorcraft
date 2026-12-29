@@ -2858,7 +2858,13 @@ pub(crate) fn outline_strokes_under(
         if matches!(l.kind, NodeKind::Text(_)) || (l.is_compound_shape() && !stroked()) {
             return Ok(None);
         }
-        let area = if l.is_compound_shape() { Some(compound_shape_path(d, l)?) } else { None };
+        let incomplete = |_| EngineError::Other(OUTLINE_EFFECT_INCOMPLETE.into());
+        // The members' effects shape the area.
+        let area = if l.is_compound_shape() {
+            Some(vectorcraft_render::effects::try_whole_effects(|| compound_shape_path(d, l)).map_err(incomplete)??)
+        } else {
+            None
+        };
         if stays(d, area.as_ref().unwrap_or(l)) {
             return Ok(None);
         }
@@ -2866,7 +2872,7 @@ pub(crate) fn outline_strokes_under(
             Some(area) => try_outline_compound_shape(d, brushes, l, area),
             None => try_outline_strokes(d, brushes, l),
         })
-        .map_err(|_| EngineError::Other(OUTLINE_EFFECT_INCOMPLETE.into()))?
+        .map_err(incomplete)?
     })
 }
 

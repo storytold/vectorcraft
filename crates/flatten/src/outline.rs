@@ -601,10 +601,12 @@ pub fn compound_shape_path(d: &Document, n: &Node) -> Result<Node> {
 }
 
 /// Compound shape `n`, whose area is `path` ([`compound_shape_path`]), as plain art with its strokes
-/// outlined ([`try_outline_strokes`]). `None` when it has no stroke to outline. A Pathfinder effect of its
-/// own works on the area before the strokes are outlined, as on the canvas.
+/// outlined ([`try_outline_strokes`]). `None` when it has no stroke to outline. With geometry or
+/// Pathfinder effects of its own, the strokes in the art that the canvas draws are outlined: the fills of
+/// all the copies a Transform effect makes lie below their strokes.
 pub fn try_outline_compound_shape(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, path: &Node) -> Result<Option<Node>> {
-    if !n.appearance.effects.iter().any(|e| e.visible && vectorcraft_render::effects::is_pathfinder(&e.id)) {
+    let reshapes = |e: &Effect| e.visible && (vectorcraft_render::effects::is_geometry(&e.id) || vectorcraft_render::effects::is_pathfinder(&e.id));
+    if !n.appearance.effects.iter().any(reshapes) {
         // An area of nothing draws nothing.
         return if path.path_data().is_none_or(PathData::is_empty) { Ok(None) } else { try_outline_strokes(d, brushes, path) };
     }

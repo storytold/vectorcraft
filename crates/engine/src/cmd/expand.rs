@@ -84,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Options",
             [],
             None,
-            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on)",
+            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on), strokeArt?: {fill, gradient} (present when a compound shape with a stroke has a gradient or pattern fill of its own that nothing else in the selection has: Fill expands it only with Stroke on, which makes the shape a path)",
             has_selection,
             |s, _| {
                 let roots = selected_roots(s)?;
@@ -96,6 +96,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 if e.symbols || e.symbol_art.contains(&true) {
                     let [fill, stroke, gradient] = e.symbol_art;
                     info["symbolArt"] = json!({"fill": fill, "stroke": stroke, "gradient": gradient});
+                }
+                if e.fills_of_stroked {
+                    let mut others = Expandable::reached(&d, &roots, true);
+                    others.add_group_paint(&d, &roots);
+                    let (fill, gradient) = (e.fill && !others.fill, e.gradient && !others.gradient);
+                    if fill || gradient {
+                        info["strokeArt"] = json!({"fill": fill, "gradient": gradient});
+                    }
                 }
                 Ok(info)
             }
@@ -240,11 +248,20 @@ struct Expandable {
     /// paint around an object that Object expands ([`Self::add_group_paint`]): Fill and Stroke reach
     /// them only with Object on.
     symbol_art: [bool; 3],
+    /// A compound shape has a fill that expands only once Stroke makes the shape a path.
+    fills_of_stroked: bool,
+    /// Leave those fills out: what Expand reaches with Stroke off.
+    without_stroke: bool,
 }
 
 impl Expandable {
     fn of(d: &Document, roots: &[NodeId]) -> Self {
-        let mut e = Self::default();
+        Self::reached(d, roots, false)
+    }
+
+    /// [`Self::of`], or with `without_stroke` only the fills that Fill expands with Stroke off.
+    fn reached(d: &Document, roots: &[NodeId], without_stroke: bool) -> Self {
+        let mut e = Self { without_stroke, ..Self::default() };
         let drawn = super::effectcmd::DrawnFills::of(d);
         for n in roots.iter().filter_map(|r| d.node(*r)) {
             e.add(d, &drawn, n, only_shapes(d, n));
@@ -261,7 +278,7 @@ impl Expandable {
             let NodeKind::SymbolInstance { symbol, .. } = &inst.kind else { continue };
             let Some(sym) = d.symbols.iter().find(|s| &s.name == symbol) else { continue };
             let inside = only_shapes(d, inst);
-            let mut a = Self::default();
+            let mut a = Self { without_stroke, ..Self::default() };
             if !inst.extras().symbol_overrides.is_empty() {
                 a.add(d, &drawn, &vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst), inside);
             } else if seen.insert((symbol, inside)) {
@@ -270,6 +287,7 @@ impl Expandable {
             e.fill |= a.fill;
             e.gradient |= a.gradient;
             e.stroke |= a.stroke;
+            e.fills_of_stroked |= a.fills_of_stroked;
         }
         e.symbol_art = [e.fill && !own[0], e.stroke && !own[1], e.gradient && !own[2]];
         e
@@ -331,7 +349,9 @@ impl Expandable {
             }
             // Expand Appearance makes a path with the shape's own fills of a compound shape with effects, and
             // Stroke of one with a stroke.
-            if c.is_compound_shape() && (own_stroke || c.appearance.effects.iter().any(|e| e.visible)) {
+            let baked = c.appearance.effects.iter().any(|e| e.visible);
+            if c.is_compound_shape() && (baked || (own_stroke && !e.without_stroke)) {
+                e.fills_of_stroked |= !baked;
                 e.gradient = e.gradient || (own_gradient && compound_gradient_expands(d, c));
                 e.fill |= own_pattern;
             }

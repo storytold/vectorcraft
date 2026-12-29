@@ -769,6 +769,7 @@ fn picture(s: &Session) -> vectorcraft_render::Rendered {
 #[test]
 fn outlining_the_stroke_of_a_compound_shape_keeps_its_size() {
     let offset = json!({"effect": "path.offsetPath", "params": {"offset": 8}});
+    let copies = json!({"effect": "distort.transform", "params": {"copies": 2, "moveH": 30, "moveV": 12}});
     let cases = [
         ("add", json!({"join": "round"}), None, false),
         ("subtract", json!({}), None, false),
@@ -777,6 +778,7 @@ fn outlining_the_stroke_of_a_compound_shape_keeps_its_size() {
         ("subtract", json!({"align": "outside"}), None, false),
         ("subtract", json!({"dash": [12, 6], "alignDashes": true}), None, false),
         ("subtract", json!({}), Some(offset), false),
+        ("add", json!({}), Some(copies), false),
         ("add", json!({}), Some(json!({"effect": "pathfinder.outline"})), false),
         ("subtract", json!({}), None, true),
     ];
