@@ -559,7 +559,10 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         };
         let members = members.unwrap_or_else(|| {
             super::for_members(n, || match &n.kind {
-                NodeKind::Blend { children, spec } => with_steps(children, spec, self.counted == Counted::Files, |c| self.within(c, own)),
+                // Nothing in a blend at the depth limit draws, nor do its steps.
+                NodeKind::Blend { children, spec } if self.level < MAX_DRAWN_DEPTH => {
+                    with_steps(children, spec, self.counted == Counted::Files, |c| self.within(c, own))
+                }
                 _ => self.sum(n.children().into_iter().flatten(), own),
             })
         });

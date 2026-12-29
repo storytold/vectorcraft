@@ -507,6 +507,22 @@ fn copied_clipping_paths_past_the_limit_open_for_page_and_crop_sizes() {
         };
         assert_eq!((warned(), with_max_generated(2, &mut warned)), (0, expected), "{params}");
     }
+    // The preview of the whole image, of the user slice and of the automatic slice beside it.
+    for (slice, expected) in [(json!(null), 0), (json!(1), 0), (json!(2), 1)] {
+        let params = json!({"format": "png24", "clipToArtboard": true, "slices": "all", "slice": slice});
+        let reply = with_max_generated(2, || web.execute("document.exportForWeb.preview", &params)).unwrap();
+        let warned = reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(OPENED_CLIP_FIT)).count();
+        assert_eq!(warned, expected, "{params}");
+    }
+
+    // An EPS file saved from art that paints nothing has the page of the artboard.
+    let mut blank = d.clone();
+    blank.node_mut(member).unwrap().appearance = Appearance::default().into();
+    let mut unpainted = Session::new();
+    unpainted.add_document(blank, None);
+    let params = json!({"format": "eps", "useArtboards": false});
+    let reply = with_max_generated(2, || unpainted.execute("file.saveCopy", &params)).unwrap();
+    assert!(!reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(OPENED_CLIP_FIT)), "{}", reply["warnings"]);
     for format in ["png", "psd", "pdf", "eps"] {
         for use_artboards in [false, true] {
             let export = || fileio::encode_with_warnings(&d, format, &json!({"useArtboards": use_artboards})).unwrap().1;

@@ -349,13 +349,13 @@ pub fn sized_document(doc: &Document) -> Cow<'_, Document> {
 /// that an output draws with the copies or without them. The path itself is hidden, but one that paints or
 /// whose holder paints keeps its place and its copies. A picked path without paint or a retained path
 /// that clips by overlap is measured by its clipping outline. The outlines of the picked paths without paint
-/// share that limit: after the first, one whose copies do not fit in it is measured without them. `None` when the copies fit.
-/// [`opened_sizes`] counts the documents opened.
+/// share that limit: after the first, one whose copies do not fit in it is measured without them, unless its
+/// holder paints. `None` when the copies fit.
+/// [`opened_sizes`] counts the clipping paths opened.
 pub fn opened_for_size(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&Node) -> bool) -> Option<Document> {
     if !crate::effects::sized_clip_copies_pass_limit(doc, layers) {
         return None;
     }
-    OPENED_SIZES.set(OPENED_SIZES.get() + 1);
     Some(with_clips_opened(doc, layers, picked, vectorcraft_doc::live::max_generated()))
 }
 
@@ -363,7 +363,7 @@ thread_local! {
     static OPENED_SIZES: Cell<u64> = const { Cell::new(0) };
 }
 
-/// How many times [`opened_for_size`] has opened clipping paths on this thread. A caller that reads it
+/// How many clipping paths [`opened_for_size`] has opened on this thread. A caller that reads it
 /// before and after it measures art knows whether the bounds are approximate.
 pub fn opened_sizes() -> u64 {
     OPENED_SIZES.get()
@@ -386,6 +386,7 @@ fn with_clips_opened(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&Node
     // What the outlines so far leave of `room`, `None` before the first.
     let left = Cell::new(None::<usize>);
     crate::effects::layers_with_open_clips(doc, layers, &|holder, clip| {
+        OPENED_SIZES.set(OPENED_SIZES.get() + 1);
         let region = picked(clip) && !clip_paints(clip);
         if region {
             let copies = clip_copies(clip);

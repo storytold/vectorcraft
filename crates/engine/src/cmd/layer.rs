@@ -1802,8 +1802,9 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let mut renderer = vectorcraft_render::Renderer::new();
     let without_templates = d.without_template_sublayers();
     let shown = without_templates.with_open_fills_hidden();
-    let opened = vectorcraft_render::encode::opened_for_size(&shown, &shown.layers, &|_| false);
-    let done = if opened.is_some() { json!({ "warning": super::rasterfx::OPENED_CLIP_FIT }) } else { Value::Null };
+    let open = || vectorcraft_render::encode::opened_for_size(&shown, &shown.layers, &|_| false);
+    let (opened, warning) = super::rasterfx::with_opened_clip_warning(open);
+    let done = warning.map_or(Value::Null, |warning| json!({ "warning": warning }));
     let art: &Document = opened.as_ref().unwrap_or(&*shown);
     for i in unlocked {
         let was = art.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;

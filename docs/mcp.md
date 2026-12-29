@@ -14876,7 +14876,7 @@ and `file.saveCopy` when sizing output from the art. Top-level template layers a
 count. A clipping path keeps its painted copies, including when its group or layer paints its shape.
 An unpainted clipping path selected for a crop, or a retained path that clips by overlap, is measured by its clipping
 outline. The outlines of all the selected unpainted paths share one limit of the same size: after the first, a path whose
-copies do not fit in it is measured without them. The instances of the Repeats in all other clipping
+copies do not fit in it is measured without them, unless its group or layer paints its shape. The instances of the Repeats in all other clipping
 paths of the document have a limit of the same size, those in a symbol counted at each instance. When they do not fit,
 each of those Repeats clips by its first instance only, and the reply has a warning. File Place measures the art
 with copying clips open, with the copies that a clip or its group or layer paints, keeps the original clipping paths in the

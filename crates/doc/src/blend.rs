@@ -8861,7 +8861,9 @@ fn shape_decides_objects(n: &Node) -> bool {
 /// and the next for which `pairs(i)` holds. Neighboring steps that take their content and their paints
 /// from the same keys are counted by the first and the last of them, and one by one only when `count`
 /// differs between these or the shape of an object in a key decides how many objects it draws. The sum
-/// stops at the first sum greater than `most` or when the work is canceled.
+/// stops at the first sum greater than `most` or when the work is canceled. `count` counts the objects
+/// drawn: a count of paints or places can differ in the steps that are not made, and the steps are made
+/// without the ring option, which changes only their paint.
 pub fn blend_steps_sum(
     keys: &[Arc<Node>],
     spec: &BlendSpec,
@@ -9024,6 +9026,17 @@ mod tests {
         let (sum, looked_into) = count_steps(&keys, 1);
         assert!(sum > 1);
         assert_eq!(looked_into, 2);
+
+        // Canceled work makes no more steps.
+        let token = crate::cancel::CancelToken::new();
+        let mut looked_into = 0;
+        let canceling = |_: &Node| {
+            looked_into += 1;
+            token.cancel();
+            1
+        };
+        assert_eq!(crate::cancel::scope(&token, None, || blend_steps_sum(&keys, &spec, |_| true, usize::MAX, canceling)), 1);
+        assert_eq!(looked_into, 1);
 
         // Each step has a member count of its own, which the ends do not tell.
         let mut at = 0;

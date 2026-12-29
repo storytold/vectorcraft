@@ -1,6 +1,6 @@
 use craft_geom::{Point, shapes};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, TextObject};
 
 use super::png::{PngOptions, encode, pixels_per_metre};
 use super::*;

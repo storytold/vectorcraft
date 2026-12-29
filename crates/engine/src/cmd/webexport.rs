@@ -1574,9 +1574,9 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
-    warnings.extend(r.region_warning);
     let look_up = count_images || slice.is_some();
-    let areas = if look_up { slice_areas(doc, settings, &r) } else { vec![] };
+    let measured = || if look_up { slice_areas(doc, settings, &r) } else { vec![] };
+    let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(measured);
     let cells = if look_up {
         let selected = super::slices::selected_slices(doc, &st.selection);
         cells(&areas, &selected, settings, &r).map_err(|e| bad(cmd, e))?
@@ -1589,6 +1589,8 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
         (true, true) => 1,
         (true, false) => cells.iter().filter(|c| c.area.id.and_then(|id| doc.slice_options(id)).is_none_or(|o| o.kind == SliceKind::Image)).count(),
     };
+    let automatic = slice.is_some_and(|n| cells.iter().any(|c| c.area.number as u64 == n && c.area.id.is_none()));
+    warnings.extend(r.region_warning.or(slice_warning.filter(|_| automatic)));
     let mut written = r.region;
     let o = match slice {
         Some(n) => {
@@ -2017,8 +2019,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
-    warnings.extend(r.region_warning);
-    let areas = slice_areas(doc, &settings, &r);
+    let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, &settings, &r));
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;
     let image_cells: Vec<&Cell> =
@@ -2033,6 +2034,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => image_cells,
     };
+    warnings.extend(r.region_warning.or(slice_warning.filter(|_| picked.iter().any(|c| c.area.id.is_none()))));
     let written: Vec<Rect> = if cells.is_empty() { vec![r.region] } else { picked.iter().map(|c| c.area.rect.intersect(r.region)).collect() };
     warnings.extend(written_contour_warnings(doc, &settings, rich, (r.region, r.scale), &written, contours));
     warnings.extend(written_strokes_warning(doc, &written, uncut_before));
