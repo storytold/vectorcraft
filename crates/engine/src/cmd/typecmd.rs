@@ -1134,11 +1134,28 @@ fn outline_shapes(
     Ok(g.children_mut().map(std::mem::take).unwrap_or_default())
 }
 
+/// The letters and ruby glyphs of `t`, laid out as `lay`, on one path that paints nothing, as clipping
+/// type clips by them. `None` when a path for each letter covers the same area, which it doesn't where
+/// letters whose contours run against each other overlap.
+fn letters_on_one_path(d: &mut Document, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<Arc<Node>> {
+    let mut paths = vectorcraft_render::effects::TypePaths::default();
+    lay.glyphs.iter().chain(&lay.ruby).for_each(|g| paths.push(&g.outline, false));
+    if paths.is_empty() || paths.letters_fill_alone() {
+        return None;
+    }
+    let whole = PathData::from_bezpath(paths.fill()).transformed(t.xf);
+    Some(unpainted(shape_node(d, whole, None)))
+}
+
 /// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
 /// glyphs, inline graphics, colour glyphs, ruby, bars, the object's own fills and strokes and its
 /// frame. With `letters`, a path per letter and ruby glyph, without paint, and nothing else, as a
-/// region to clip by. Type in a clipping path (`clipping`) gives no inline graphics and no frame.
+/// region to clip by ([`letters_on_one_path`] where those paths cover more). Type in a clipping path
+/// (`clipping`) gives no inline graphics and no frame.
 fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, letters: bool, clipping: bool) -> Vec<Arc<Node>> {
+    if letters && let Some(whole) = letters_on_one_path(d, t, lay) {
+        return vec![whole];
+    }
     let mut children = vec![];
     // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
     // run, before the runs after it, so its outlines go there too.
@@ -1213,17 +1230,18 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     // The object's own fills and strokes (not its characters') paint the whole outline:
     // those below the Characters row under the characters, the others over them, with
     // their unplaced gradients fixed to the layout's bounds in the document.
-    let own = &n.appearance.items;
-    let all = if own.is_empty() {
-        Default::default()
-    } else {
-        vectorcraft_render::effects::whole_type_outline_under(lay, &bars, own, &n.appearance.effects)
-    };
-    if !all.is_empty() {
+    if !n.appearance.items.is_empty() {
         let (below, above) = n.appearance.split_contents();
         let tb = t.xf.transform_rect_bbox(lay.bounds);
         let one_path = clipping || vectorcraft_render::effects::outlines_as_one_path(n);
+        let holder = d.parent_of(n.id);
         let mut whole = |items: &[AppearanceItem]| -> Vec<Arc<Node>> {
+            // An Outline Stroke effect around the type takes strokes that show nothing too.
+            let outline = || vectorcraft_render::effects::whole_type_outline_of(lay, &bars, items, &n.appearance);
+            let all = vectorcraft_render::effects::outlining_clip_in(d, holder, outline);
+            if all.is_empty() {
+                return vec![];
+            }
             let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
             ap.pin_gradients(tb);
             let rows = if one_path { vec![(all.stroke(), ap.items.as_slice())] } else { all.rows(&ap.items) };
@@ -1367,6 +1385,20 @@ fn outline_filled_type(d: &mut Document, id: NodeId) -> Result<Option<bool>> {
     Ok(Some(dropped))
 }
 
+/// Mark object `id` and each object around it that is the clipping path of its clip by its place alone
+/// ([`Node::set_clipping_path`]). The outlines that take the place of a clipping path take its mark, and
+/// an edit releases a clip whose clipping path is replaced by an object without one.
+fn mark_clipping_paths_around(d: &mut Document, id: NodeId) {
+    let around = d.ancestry(id).unwrap_or_default();
+    let unmarked = |holder: NodeId, path: NodeId| d.node(holder).zip(d.node(path)).is_some_and(|(h, p)| !p.is_clipping_path() && h.clips_by(p));
+    let paths: Vec<NodeId> = around.iter().zip(around.iter().skip(1)).filter(|(h, p)| unmarked(**h, **p)).map(|(_, p)| *p).collect();
+    for path in paths {
+        if let Some(n) = d.node_mut(path) {
+            n.set_clipping_path(true);
+        }
+    }
+}
+
 /// Outline text in one undo step and keep other roots selected.
 /// Return the outline IDs and whether any Repeater boundary paint or parts were omitted.
 fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<(Vec<NodeId>, bool)> {
@@ -1395,6 +1427,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
         let mut live_clips = super::flatten::LiveClipWork::default();
         while let Some((tid, seed, mut preserved_runs)) = queue.pop_front() {
             queued.remove(&tid);
+            mark_clipping_paths_around(d, tid);
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
             let mut n = n.clone();
@@ -1447,7 +1480,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             if let Some(parts) = parts {
                 let mut runs = separated_clip_runs(d, &n, parts.id, preserve_runs, reshaped && !on_plane);
                 clip_unpainted(d, &n, parts.id, reshaped, on_plane)?;
-                // Type in a clip built without marks has none for its region to take.
+                // The region is the clipping path in place of the type.
                 d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))?.set_clipping_path(true);
                 // Type goes on clipping with its wrap options, which its outlines take below.
                 let clips_as_type = d.node(parts.id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
