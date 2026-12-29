@@ -48,7 +48,7 @@ use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Gap, LeastWidth, Pad, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _,
-    SpaceAction, SweepApply, SweepStep, ToggleColumn, announce,
+    Sizing, SpaceAction, SweepApply, SweepStep, ToggleColumn, announce,
 };
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
@@ -1181,19 +1181,17 @@ impl ExportForScreensDialog {
             if Button::new(tl!("Clear Selection")).show(ui).clicked() {
                 clear_selection(self.doc.as_ref().map_or(0, |s| s.doc.artboards.len()), fields);
             }
-            // The caption goes to the next line with its field.
-            Row::new().show(ui, |ui, _| {
-                Text::new(tl!("Prefix:")).shade(Shade::Muted).show(ui);
+            let label = tl!("Prefix:");
+            Field::new(label).sizing(Sizing::Content).enabled(names_off.is_none()).show(ui, |ui, _| {
                 let prefix = text(fields, "prefix").to_string();
-                let field = TextField::new(tl!("Prefix:"), Bind::given(prefix.clone())).id_salt("efs-prefix");
+                let field = TextField::new(label, Bind::given(prefix.clone())).id_salt("efs-prefix");
                 if let Some(p) = screen_formats::off_for(field, names_off).show(ui).value().filter(|p| **p != prefix) {
                     fields.insert("prefix".into(), json!(p));
                 }
             });
         });
-        Row::new().show(ui, |ui, _| {
-            let label = tl!("Filename Pattern");
-            Text::new(label).shade(Shade::Muted).show(ui);
+        let label = tl!("Filename Pattern");
+        Field::new(label).sizing(Sizing::Content).enabled(names_off.is_none()).show(ui, |ui, _| {
             let pattern = text(fields, "name").to_owned();
             let field = TextField::new(label, Bind::given(pattern.clone())).id_salt("efs-name").placeholder("<name>-####");
             let edited = screen_formats::off_for(field, names_off).show(ui);

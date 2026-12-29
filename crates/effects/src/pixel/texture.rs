@@ -15,7 +15,7 @@ use craft_geom::{Affine, Point, Vec2};
 use super::canvas;
 use super::loaded::{LOADED, LoadedTexture, texture};
 use super::pixelate::{AROUND, Around, Panes, Place, cell, gap, pane_reach, rand, value_noise};
-use super::{PixelSpace, blur_plane, pick};
+use super::{PixelSpace, pick};
 
 /// Grain's types, in its Grain Type menu's order: (label, parameter value).
 pub const GRAIN_TYPES: [(&str, &str); 10] = [
@@ -243,32 +243,6 @@ pub(super) fn edge(u: f64, v: f64, near: Point, next: Point) -> (f64, Vec2) {
         return (0.0, Vec2::ZERO);
     }
     (((q - next).hypot2() - (q - near).hypot2()) / (2.0 * len), apart / len)
-}
-
-/// The object's straight luminance (0..1) softened by a Gaussian of `sigma` pixels, weighted by
-/// coverage so the transparency around it doesn't darken its edges.
-pub(super) struct Tones {
-    v: Vec<f32>,
-    w: usize,
-    h: usize,
-}
-
-impl Tones {
-    pub(super) fn new(px: &[[u8; 4]], w: usize, h: usize, sigma: f64) -> Self {
-        let mut l: Vec<f32> = px.iter().map(|p| luma([p[0], p[1], p[2]].map(f32::from)) / 255.0).collect();
-        let mut a: Vec<f32> = px.iter().map(|p| f32::from(p[3]) / 255.0).collect();
-        blur_plane(&mut l, w, h, sigma);
-        blur_plane(&mut a, w, h, sigma);
-        for (l, a) in l.iter_mut().zip(a) {
-            *l = if a > 1e-4 { (*l / a).clamp(0.0, 1.0) } else { 0.0 };
-        }
-        Self { v: l, w, h }
-    }
-
-    pub(super) fn get(&self, x: usize, y: usize) -> f64 {
-        let (x, y) = (x.min(self.w.saturating_sub(1)), y.min(self.h.saturating_sub(1)));
-        self.v.get(y * self.w + x).map_or(0.0, |v| f64::from(*v))
-    }
 }
 
 /// A random value in [-1, 1) for the `size`-point cell holding `q`; `k` picks one of several.
