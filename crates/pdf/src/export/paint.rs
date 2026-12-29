@@ -13,9 +13,9 @@ use super::images::{printed_inks, process_image, tinted_color_len, tints_image};
 use super::nodes::PaintOverprint;
 use super::tile_inks::TileInks;
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Color, Exporter, GradientKind, HashSet, LinearGradient, Paint, Path, RadialGradient, Rect, SepColor,
-    SeparationColorant, SeparationSpace, Shape, Size, SpreadMethod, Standard, Stop, StrokeLayer, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk,
-    krilla, rgb,
+    Affine, AppearanceItem, BezPath, BlendMode, Color, Exporter, GradientKind, HashMap, HashSet, LinearGradient, Paint, Path, RadialGradient, Rect,
+    SepColor, SeparationColorant, SeparationSpace, Shape, Size, SpreadMethod, Standard, Stop, StrokeLayer, Surface, SweepGradient, SymbolBoxes, Vec2,
+    cmyk, krilla, rgb,
 };
 
 /// The warning for overprinting gradients that knock out.
@@ -42,6 +42,54 @@ pub(super) enum CellOverprint {
     Inherit,
     KnockOut,
     Overprint(TileInks),
+}
+
+/// What the cell of a tiling pattern is written for. Fills with the same one have the same cell, which the
+/// file holds once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PeriodCell {
+    /// The address of the pattern.
+    def: usize,
+    /// The pattern tiles and the inline graphics that the fill is in.
+    depths: [u32; 2],
+    /// The transforms of the pattern, of the content it paints in, and of the tiles and cells around it.
+    places: [[u64; 6]; 4],
+    /// How the fill and the art around it overprint, and what they show.
+    states: [bool; 6],
+}
+
+/// The cells written so far that took room from [`Exporter::tile_work`], and how much more the fills that
+/// repeat them may take to write.
+#[derive(Debug)]
+pub(super) struct PeriodCells {
+    written: HashMap<PeriodCell, usize>,
+    left: usize,
+}
+
+impl Default for PeriodCells {
+    /// As much room as the tiles of one page have.
+    fn default() -> Self {
+        Self::with_limit(vectorcraft_effects::TileWork::default().left())
+    }
+}
+
+impl PeriodCells {
+    /// No cells yet, with room for `limit` in repeated ones.
+    pub(super) fn with_limit(limit: usize) -> Self {
+        Self { written: HashMap::new(), left: limit }
+    }
+
+    /// Whether `cell` is written already and there is room to write it again, which is taken.
+    pub(super) fn repeats(&mut self, cell: &PeriodCell) -> bool {
+        let left = self.written.get(cell).and_then(|size| self.left.checked_sub(*size));
+        self.left = left.unwrap_or(self.left);
+        left.is_some()
+    }
+
+    /// Note that `cell`, which holds `size`, is written.
+    pub(super) fn write(&mut self, cell: PeriodCell, size: usize) {
+        self.written.insert(cell, size);
+    }
 }
 
 /// The mesh whose flat pieces are being drawn, and the plates that they set.
@@ -1815,6 +1863,25 @@ impl Exporter<'_> {
             // A page counts up from its bottom, and a form down from its top.
             !limited || [start.x, start.y, height - start.y].into_iter().all(held_in_pdf14)
         })
+    }
+
+    /// What [`Self::tiling`] writes the cell of `def`, placed by `at`, for in a fill at `opacity` and
+    /// `mode`.
+    pub(super) fn period_cell(&self, s: &Surface, def: &vectorcraft_doc::PatternDef, at: Affine, (opacity, mode): (f32, BlendMode)) -> PeriodCell {
+        let overprints = self.tiles_overprint && self.overprint && mode == BlendMode::Normal;
+        PeriodCell {
+            def: std::ptr::from_ref(def).addr(),
+            depths: [self.pattern_depth, self.inline_depth],
+            places: [at, ctm(s), self.tile_placement, self.cell_space].map(|xf| xf.as_coeffs().map(f64::to_bits)),
+            states: [
+                overprints,
+                overprints && opacity >= 1.0,
+                self.tiles_overprint || self.tiles_knock_out,
+                self.art_knocks_out(),
+                self.shown_colors,
+                self.unseen_art,
+            ],
+        }
     }
 
     /// Pattern swatch `name` placed by `at` (pattern space → the current space) as a PDF tiling

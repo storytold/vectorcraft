@@ -1648,6 +1648,76 @@ fn a_pattern_with_too_much_in_its_period_is_written_as_one_color() {
     }
 }
 
+/// A pattern written as one color, for either reason, gets the filters of a fill with that color and
+/// opacity: a Feather doesn't count the blur in the art, and an Inner Glow counts the opacity.
+#[test]
+fn a_pattern_written_as_one_color_is_filtered_as_that_color() {
+    use vectorcraft_doc::Effect;
+    let filters = |d: &Document| {
+        let svg = export(d, &ExportOptions::default());
+        assert!(!svg.contains("<pattern"), "{svg}");
+        svg.split("<filter ").skip(1).filter_map(|f| Some(f.split_once('>')?.1.split_once("</filter>")?.0.to_string())).collect::<Vec<_>>()
+    };
+    // The period of the first would hold too much, and the copies of the second aren't looked for.
+    let star = shapes::star(craft_geom::Point::new(5.0, 5.0), 500.0, 250.0, 1_000, 0.0);
+    for (case, shape) in [("star", star), ("square", shapes::rectangle(Rect::new(0.0, 0.0, 6_000.0, 6_000.0)))] {
+        for (id, primitive) in [("stylize.feather", r#"result="shape""#), ("stylize.innerGlow", r#"slope="2""#)] {
+            for on_fill in [false, true] {
+                let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({"radius": 4.0, "blur": 4.0}), visible: true };
+                let written = |patterned: bool| {
+                    let mut d = Document::new(40.0, 40.0);
+                    let mut art = Node::path(d.alloc_id(), shape.clone(), Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0));
+                    art.opacity = 0.5;
+                    art.appearance.effects.push(effect("blur.gaussian"));
+                    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+                    d.patterns.push(PatternDef { tile, ..PatternDef::new("Art", vec![Arc::new(art)]) });
+                    let paint = if patterned { pattern_paint("Art") } else { Paint::solid(Color::rgb8(255, 0, 0)) };
+                    let look = Appearance::basic(paint, Paint::None, 0.0);
+                    let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(5.0, 5.0, 35.0, 35.0)), look);
+                    let fill = n.appearance.fill_mut().unwrap();
+                    fill.opacity = if patterned { 1.0 } else { 0.5 };
+                    if on_fill {
+                        fill.effects.push(effect(id));
+                    } else {
+                        n.appearance.effects.push(effect(id));
+                    }
+                    let layer = d.layers[0].id;
+                    d.insert(Some(layer), usize::MAX, n).unwrap();
+                    filters(&d)
+                };
+                let (pattern, color) = (written(true), written(false));
+                assert_eq!(pattern, color, "{case}, {id}, on the fill {on_fill}");
+                assert_eq!(pattern.len(), 1, "{case}, {id}, on the fill {on_fill}");
+                assert!(pattern[0].contains(primitive), "{case}, {id}, on the fill {on_fill}: {}", pattern[0]);
+            }
+        }
+    }
+}
+
+/// An Inner Glow over tiles that hold a pattern written as one see-through color makes their alpha full.
+#[test]
+fn an_inner_glow_sees_the_opacity_of_one_color_inside_other_tiles() {
+    use vectorcraft_doc::Effect;
+    for (opacity, full) in [(0.5, true), (1.0, false)] {
+        let mut d = Document::new(40.0, 40.0);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let area = shapes::rectangle(Rect::new(0.0, 0.0, 6_000.0, 6_000.0));
+        let mut wide = Node::path(d.alloc_id(), area, Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0));
+        wide.opacity = opacity;
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Wide", vec![Arc::new(wide)]) });
+        let holder = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(pattern_paint("Wide"), Paint::None, 0.0));
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Outer", vec![Arc::new(holder)]) });
+        let look = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0);
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(5.0, 5.0, 35.0, 35.0)), look);
+        n.appearance.effects.push(Effect { id: "stylize.innerGlow".into(), params: serde_json::json!({"blur": 4.0}), visible: true });
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("<pattern ").count(), 1, "{svg}");
+        assert_eq!(svg.matches(r#"slope="255""#).count(), usize::from(full), "{opacity}: {svg}");
+    }
+}
+
 /// A pattern whose art crosses too many tiles to look for the copies in its period is one color with a
 /// warning. Hidden art gives the warning alone, where the file would keep it, and a pattern flattened to a
 /// line paints nothing.

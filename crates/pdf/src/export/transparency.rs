@@ -1633,11 +1633,14 @@ mod tests {
                 _ => vec![wide(Appearance::default()), Arc::new(instance)],
             };
             let mut cell = PatternDef::new("Cell", art);
-            cell.tile = Rect::new(0.0, 0.0, 50.0, 20.0);
+            // The widest art crosses 20,000 tiles in a row. Across too many, its copies wouldn't be looked
+            // for and the cell never written.
+            cell.tile = Rect::new(0.0, 0.0, 100_000.0, 20.0);
             d.patterns.push(cell);
             let cell = Paint::Pattern { pattern: "Cell".into(), xf: Affine::IDENTITY };
             let set = crate::PdfSettings::default();
             let ex = Exporter::new(&d, &set);
+            assert!(!ex.period_copies.refused(d.pattern("Cell").unwrap()), "{how}, {width} pt");
             let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
             assert_eq!(search.paint(&cell, 1.0, At { paints: PaintTransforms::Stored, ..At::default() }), blends, "{how}, {width} pt");
         }

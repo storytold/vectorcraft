@@ -11,7 +11,7 @@ use super::{
     Writer, Written, WrittenPattern, WrittenShape, base64_encode, blend_css, css, fmt_num, stroke,
 };
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use vectorcraft_color::{Freeform, cms::Model};
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::contour_corners::region_box;
@@ -19,10 +19,74 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING};
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 use vectorcraft_doc::{NodeKind, PatternDef, StandIn, SymbolBoxes};
-use vectorcraft_effects::{TILES_TOO_DETAILED, TileWriter, TypeStrokes};
+use vectorcraft_effects::{TILES_TOO_DETAILED, TileWork, TileWriter, TypeStrokes};
 
 /// The warning for a pattern whose period takes more tile positions than a fill places.
 const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
+
+/// A pattern where it is painted: its address and the coefficients of its transform.
+type PlacedPattern = (usize, [u64; 6]);
+
+/// What the `<pattern>` defs that count may still hold, and the room kept for those that a filter was
+/// chosen for before they are written.
+#[derive(Debug, Default)]
+pub(super) struct PeriodRoom {
+    work: TileWork,
+    /// What was taken for each def that isn't written yet.
+    ahead: BTreeMap<PlacedPattern, usize>,
+    /// The sum of `ahead`.
+    kept: usize,
+}
+
+impl PeriodRoom {
+    /// Whether there is room for the def of `placed`, which `reserve` takes unless it is kept already.
+    /// With `ahead` it is kept for the def, and else used for it. A def that finds no room gets what is
+    /// kept for others, so that art looked at but never written leaves no def without room.
+    fn take(&mut self, placed: PlacedPattern, ahead: bool, mut reserve: impl FnMut(&mut TileWork) -> bool) -> bool {
+        if ahead && self.ahead.contains_key(&placed) {
+            return true;
+        }
+        if !ahead && let Some(size) = self.ahead.remove(&placed) {
+            self.kept -= size;
+            return true;
+        }
+        let before = self.work.left();
+        if reserve(&mut self.work) {
+            if ahead {
+                let size = before - self.work.left();
+                self.ahead.insert(placed, size);
+                self.kept += size;
+            }
+            return true;
+        }
+        if ahead || self.kept == 0 {
+            return false;
+        }
+        self.work.give_back(before + self.kept);
+        let fits = reserve(&mut self.work);
+        if fits {
+            self.ahead.clear();
+            self.kept = 0;
+        } else {
+            self.work.give_back(before);
+        }
+        fits
+    }
+}
+
+/// Which of the defs `written` for one placement of a pattern serves art in `nest` pattern tiles, in an
+/// opacity mask when `in_mask`, with clips as fine as `stretch` ([`Writer::clip_stretch`]) and images of
+/// `sizes`. `None` when another one is written for it.
+fn serving_pattern<'w>(written: &'w [WrittenPattern], nest: u32, in_mask: bool, stretch: f64, sizes: &ImageSizes) -> Option<&'w WrittenPattern> {
+    let serving = || written.iter().filter(|w| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask));
+    // Past the limit, a definition for another tile size can serve in the same mask context.
+    let best = serving().max_by(|a, b| {
+        let fine = |w: &WrittenPattern| w.fine_for.min(stretch);
+        let served = a.sampled.serves(sizes).cmp(&b.sampled.serves(sizes));
+        fine(a).total_cmp(&fine(b)).then(served).then_with(|| a.sampled.fallback_cmp(&b.sampled, sizes))
+    });
+    best.filter(|w| (w.fine_for >= stretch && w.sampled.serves(sizes)) || nest >= MAX_TILE_DEPTH || serving().count() >= MAX_IMAGE_SIZES)
+}
 
 /// The warning for embedded CMYK images.
 const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
@@ -698,10 +762,7 @@ impl<'a> Writer<'a> {
     /// The one paint of `def`, whose tiles aren't written for the reason that `warning` gives, for a fill
     /// or stroke of `opacity` ([`PatternDef::stand_in_paint`]): gray for art without a color to take.
     fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32, warning: &str) -> (String, f32) {
-        let doc = self.doc;
-        let brushes = vectorcraft_brush::BrushLookup::default();
-        let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
-        let found = found.unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))));
+        let found = self.stand_in(def);
         // Art that paints nothing can be hidden art that the file would have kept.
         if !found.paint.is_none() || self.opts.hidden_layers {
             self.warn(warning);
@@ -709,9 +770,61 @@ impl<'a> Writer<'a> {
         (self.paint(&found.paint, None), opacity * found.opacity)
     }
 
-    /// Whether the file has room for the copies of `def`'s art, drawn under `placed`, that a
-    /// `<pattern>` holds, where they count ([`vectorcraft_effects::PeriodCopies::counted`]).
-    fn period_fits(&mut self, def: &PatternDef, placed: Affine) -> bool {
+    /// The paint and opacity that `def` is written as in place of its tiles.
+    fn stand_in(&self, def: &PatternDef) -> StandIn {
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let found = def.stand_in_paint(false, &|st| brushes.stroke(self.doc, st).is_some());
+        found.unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))))
+    }
+
+    /// The one paint that pattern `def`, placed by `xf` and drawn `at` a place in the art being written, is
+    /// written as: no paint under a placement without an inverse. `None` when it is written as its tiles. A
+    /// filter is chosen by this before the art under it is written, so room found for a period is kept for
+    /// its def. The room for patterns in the tiles of others or of a brush isn't looked at: those are
+    /// placed as each tile is written.
+    pub(super) fn written_stand_in(&self, def: &PatternDef, xf: Affine, at: DrawnPlace) -> Option<StandIn> {
+        let m = self.xf * xf;
+        if m.is_finite() && !m.inverse().is_finite() {
+            return Some(StandIn::plain(Paint::None));
+        }
+        let direct = at.patterns == 0 && !at.in_brush;
+        let one_paint = def.nests_too_deep(xf, self.pattern_nest + at.patterns)
+            || self.period_copies.refused(def)
+            || (direct && !self.pattern_written(def, m, at.in_mask()) && !self.period_fits(def, m, true));
+        one_paint.then(|| self.stand_in(def))
+    }
+
+    /// Whether the file has a `<pattern>` def that serves `def` placed by `m` in the art being written, or
+    /// with `masked` in an opacity mask of it.
+    fn pattern_written(&self, def: &PatternDef, m: Affine, masked: bool) -> bool {
+        let key = self.pattern_key(&def.name, m);
+        let own = self.own_pattern_key(&key);
+        let (in_mask, stretch) = (masked || self.canvas_space.in_mask, self.clip_stretch());
+        let (_, sizes) = self.pattern_sizes(def, m);
+        let written = [key, own].map(|key| self.patterns.get(&key).map_or(&[][..], Vec::as_slice));
+        written.iter().any(|written| serving_pattern(written, self.pattern_nest, in_mask, stretch, &sizes).is_some())
+    }
+
+    /// How much the patterns around the art being written enlarge Tiny's clips outside strokes, which are
+    /// as fine as that: a def written for a smaller size is too coarse, unless no more can be written.
+    fn clip_stretch(&self) -> f64 {
+        if self.tiny() { self.around_stretch } else { 1.0 }
+    }
+
+    /// The space the canvas draws the tile of `def`, placed by `m`, in, and the sizes that the images of
+    /// gradients in its def follow. The canvas draws the tile as an image, which can be larger or smaller
+    /// than the tile is on the page.
+    fn pattern_sizes(&self, def: &PatternDef, m: Affine) -> (Affine, ImageSizes) {
+        let place = self.canvas_space.place;
+        let page = place.page * self.outer_xf * m;
+        let drawn = def.drawn_space(page, place.drawn);
+        (drawn, ImageSizes::of(drawn * page, page))
+    }
+
+    /// Whether the file has room for the copies of `def`'s art, placed by `m`, that a `<pattern>` holds,
+    /// where they count ([`vectorcraft_effects::PeriodCopies::counted`]). With `ahead`, the room is kept
+    /// until the def is written, which then takes no more ([`PeriodRoom`]).
+    fn period_fits(&self, def: &PatternDef, m: Affine, ahead: bool) -> bool {
         let Some(count) = self.period_copies.counted(def, self.pattern_nest) else { return true };
         let writer = TileWriter {
             hidden: self.opts.hidden_layers,
@@ -728,22 +841,23 @@ impl<'a> Writer<'a> {
             diamond_quadrants: true,
             ..TileWriter::default()
         }
-        .drawn_under(placed);
+        .drawn_under(self.outer_xf * m);
         let (doc, brushes) = (self.doc, &self.brushes);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
             Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
         };
-        self.tile_work.reserve(doc, def, count, writer, &mut art)
+        let placed = (std::ptr::from_ref(def).addr(), m.as_coeffs().map(f64::to_bits));
+        self.period_room.borrow_mut().take(placed, ahead, |work| work.reserve(doc, def, count, writer, &mut art))
     }
 
     /// The warning for a pattern whose period isn't written as a `<pattern>`: finding its copies takes more
     /// tile positions than a fill places, or the file has no room for them ([`Self::period_fits`]).
-    fn period_refusal(&mut self, def: &PatternDef, placed: Affine) -> Option<&'static str> {
+    fn period_refusal(&self, def: &PatternDef, m: Affine) -> Option<&'static str> {
         if self.period_copies.refused(def) {
             return Some(PATTERN_TILES);
         }
-        (!self.period_fits(def, placed)).then_some(TILES_TOO_DETAILED)
+        (!self.period_fits(def, m, false)).then_some(TILES_TOO_DETAILED)
     }
 
     /// The id of a `<pattern>` def for pattern `name` placed by `xf`: one period (super-tile) of the
@@ -758,29 +872,15 @@ impl<'a> Writer<'a> {
         if m.is_finite() && !m.inverse().is_finite() {
             return Ok(None);
         }
-        // Tiny's clips outside strokes are as fine as the patterns around this one enlarge them: a def
-        // written for a smaller size is too coarse, unless no more can be written.
-        let stretch = if self.tiny() { self.around_stretch } else { 1.0 };
+        let stretch = self.clip_stretch();
         let PatternPlacement { key, bent, placed, decimals: tile_decimals } = self.pattern_placement(name, def, m);
         let nest = self.pattern_nest;
-        // The canvas draws the tile as an image, which can be larger or smaller than the tile is on the
-        // page: the images of gradients in the def follow that size.
         let placed_on_page = self.outer_xf * m;
         let place = self.canvas_space.place;
-        let page = place.page * placed_on_page;
-        let drawn = def.drawn_space(page, place.drawn);
-        let sizes = ImageSizes::of(drawn * page, page);
+        let (drawn, sizes) = self.pattern_sizes(def, m);
         let in_mask = self.canvas_space.in_mask;
-        let serving = || self.patterns.get(&key).into_iter().flatten().filter(|w| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask));
-        // Past the limit, a definition for another tile size can serve in the same mask context.
-        let best = serving().max_by(|a, b| {
-            let fine = |w: &WrittenPattern| w.fine_for.min(stretch);
-            let served = a.sampled.serves(&sizes).cmp(&b.sampled.serves(&sizes));
-            fine(a).total_cmp(&fine(b)).then(served).then_with(|| a.sampled.fallback_cmp(&b.sampled, &sizes))
-        });
-        if let Some(written) =
-            best.filter(|w| (w.fine_for >= stretch && w.sampled.serves(&sizes)) || nest >= MAX_TILE_DEPTH || serving().count() >= MAX_IMAGE_SIZES)
-        {
+        let written = self.patterns.get(&key).map_or(&[][..], Vec::as_slice);
+        if let Some(written) = serving_pattern(written, nest, in_mask, stretch, &sizes) {
             self.pattern_reach = self.pattern_reach.max(nest + written.nesting.levels);
             let (id, finest) = (written.id.clone(), written.fine_for);
             self.fine_clips += usize::from(finest.is_finite());
@@ -799,7 +899,7 @@ impl<'a> Writer<'a> {
         if nest >= MAX_TILE_DEPTH {
             return Ok(None);
         }
-        if let Some(warning) = self.period_refusal(def, placed_on_page) {
+        if let Some(warning) = self.period_refusal(def, m) {
             return Err((def, warning));
         }
         if self.tiny() {
@@ -888,12 +988,24 @@ impl<'a> Writer<'a> {
         Ok(Some(id))
     }
 
+    /// The key in [`Self::patterns`] of the defs for pattern `name` with transform `m`.
+    fn pattern_key(&self, name: &str, m: Affine) -> String {
+        format!("{name}|{}|{:?}", self.decimals, m.as_coeffs())
+    }
+
+    /// The key of those with `key` that are written for the transforms around this user space
+    /// ([`Self::pattern_placement`]).
+    fn own_pattern_key(&self, key: &str) -> String {
+        let [a, b, c, d, ..] = self.outer_xf.as_coeffs();
+        format!("{key}|{:?}", [a, b, c, d])
+    }
+
     /// What a def for pattern `name` with transform `m` is written for. The pieces of a bent image
     /// are written for their size and turn on the page, which the transforms around this user space
     /// change too. Past the limit, such tiles share the def.
     fn pattern_placement(&mut self, name: &str, def: &PatternDef, m: Affine) -> PatternPlacement {
         const MAX_PLACED_PATTERNS: u32 = 256;
-        let mut key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
+        let mut key = self.pattern_key(name, m);
         let (own_axes, decimals) = (!keeps_page_axes(self.outer_xf), self.placed_decimals(self.outer_xf * m));
         let bent = !self.opts.editor_markers && (own_axes || decimals > self.decimals) && {
             let (doc, lookup) = (self.doc, &self.symbol_lookup);
@@ -902,8 +1014,7 @@ impl<'a> Writer<'a> {
         };
         let placed = bent && own_axes;
         if placed {
-            let [a, b, c, d, ..] = self.outer_xf.as_coeffs();
-            let own = format!("{key}|{:?}", [a, b, c, d]);
+            let own = self.own_pattern_key(&key);
             if self.placed_patterns < MAX_PLACED_PATTERNS || self.patterns.contains_key(&own) {
                 key = own;
             } else {
@@ -2406,6 +2517,56 @@ mod web_image_tests {
                 assert_eq!(png.icc.as_deref(), Some(icc.as_slice()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod period_room_tests {
+    use super::*;
+
+    /// Room kept for a def is taken once. A def that finds none gets what is kept for others, and leaves
+    /// it kept when that is too little.
+    #[test]
+    fn room_kept_for_a_pattern_is_taken_once_and_yields_to_one_that_is_written() {
+        let placed = |def: usize| (def, Affine::IDENTITY.as_coeffs().map(f64::to_bits));
+        let take = |room: &mut PeriodRoom, def: usize, cost: usize, ahead: bool| {
+            let fits = room.take(placed(def), ahead, |work| {
+                let left = work.left();
+                work.give_back(left.saturating_sub(cost));
+                if cost > left {
+                    work.give_back(left);
+                }
+                cost <= left
+            });
+            (fits, room.work.left())
+        };
+        let mut room = PeriodRoom { work: TileWork::with_limit(400), ..PeriodRoom::default() };
+        assert_eq!([true, true, false].map(|ahead| take(&mut room, 1, 300, ahead)), [(true, 100); 3], "one def, found twice and written");
+        assert_eq!(take(&mut room, 1, 300, false), (false, 100), "what was kept is used");
+        assert_eq!(take(&mut room, 2, 60, true), (true, 40));
+        assert_eq!(take(&mut room, 3, 90, true), (false, 40), "a def that isn't written yet takes nothing from another");
+        assert_eq!(take(&mut room, 3, 101, false), (false, 40), "too much even with what is kept");
+        assert_eq!(take(&mut room, 3, 90, false), (true, 10));
+        assert_eq!(take(&mut room, 2, 60, false), (false, 10));
+    }
+
+    /// A def whose gradients depend on being in an opacity mask serves only art that is in one too, and
+    /// one with clips outside strokes no art that is enlarged more.
+    #[test]
+    fn a_pattern_def_serves_art_in_its_own_mask_context_and_size() {
+        let sizes = ImageSizes::of(Affine::IDENTITY, Affine::IDENTITY);
+        let written = |in_mask: Option<bool>, fine_for: f64| WrittenPattern {
+            id: "pattern".into(),
+            nesting: PatternNesting { at: 0, levels: 1 },
+            fine_for,
+            sampled: crate::export::SampledFor { canvas: None, page: None },
+            in_mask,
+        };
+        let serves = |defs: &[WrittenPattern]| [false, true].map(|in_mask| serving_pattern(defs, 0, in_mask, 2.0, &sizes).is_some());
+        assert_eq!(serves(&[written(None, f64::INFINITY)]), [true, true]);
+        assert_eq!(serves(&[written(Some(false), f64::INFINITY)]), [true, false]);
+        assert_eq!(serves(&[written(Some(true), 2.0)]), [false, true]);
+        assert_eq!(serves(&[written(None, 1.0)]), [false, false]);
     }
 }
 

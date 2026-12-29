@@ -301,6 +301,8 @@ pub(crate) struct Exporter<'a> {
     pub(crate) tile_work: vectorcraft_effects::TileWork,
     /// How many copies of its art the cell of each tiling pattern holds.
     period_copies: vectorcraft_effects::PeriodCopies,
+    /// The cells of tiling patterns written on the page, or on one copy of its art.
+    period_cells: paint::PeriodCells,
     /// What those in knockout masks may still hold, counted apart from the others; what the others may
     /// while a knockout mask is being drawn.
     mask_tile_work: vectorcraft_effects::TileWork,

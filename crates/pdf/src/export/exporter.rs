@@ -159,6 +159,7 @@ impl<'a> Exporter<'a> {
             pattern_depth: 0,
             tile_work: Default::default(),
             period_copies: Default::default(),
+            period_cells: Default::default(),
             mask_tile_work: Default::default(),
             nested_mask_tiles: 0,
             left_out: HashSet::new(),

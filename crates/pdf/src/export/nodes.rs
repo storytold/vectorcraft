@@ -2781,7 +2781,7 @@ impl Exporter<'_> {
             self.mask_art_left_out |= self.in_knockout_mask;
             return self.one_paint_pattern(s, clip, (def, PATTERN_TILES, true), (opacity, mode), area, page);
         }
-        let period_fits = self.period_fits(def, at);
+        let period_fits = self.period_fits(s, def, at, (opacity, mode), shown.is_some());
         if period_fits && self.pattern_fill(s, clip, (name, at), (opacity, mode), page, shown) {
             return;
         }
@@ -2832,13 +2832,29 @@ impl Exporter<'_> {
     /// Whether there is room for the copies of `def`'s art, placed by `at`, that the cell of a
     /// [tiling pattern](Self::tiling) holds, where they count
     /// ([`PeriodCopies::counted`](vectorcraft_effects::PeriodCopies::counted)). True for a pattern that
-    /// isn't written as one.
+    /// isn't written as one. A fill that repeats a cell takes from the room for repeated ones first
+    /// ([`Self::period_cells`]). In a knockout mask it doesn't, as what each element takes there is what
+    /// the page keeps for it. Nor does it in opacity mask art (`mask_art`), whose cells can hold only what
+    /// shows of each fill.
     #[inline(never)]
-    fn period_fits(&mut self, def: &vectorcraft_doc::PatternDef, at: Affine) -> bool {
+    fn period_fits(&mut self, s: &Surface, def: &vectorcraft_doc::PatternDef, at: Affine, style: (f32, BlendMode), mask_art: bool) -> bool {
         if !super::paint::writes_tiling(def, at) {
             return true;
         }
-        self.period_copies.counted(def, self.pattern_depth).is_none_or(|count| self.copies_fit(def, at, count))
+        let Some(count) = self.period_copies.counted(def, self.pattern_depth) else { return true };
+        if self.in_knockout_mask || mask_art {
+            return self.copies_fit(def, at, count);
+        }
+        let cell = self.period_cell(s, def, at, style);
+        if self.period_cells.repeats(&cell) {
+            return true;
+        }
+        let room = self.tile_work.left();
+        let fits = self.copies_fit(def, at, count);
+        if fits {
+            self.period_cells.write(cell, room - self.tile_work.left());
+        }
+        fits
     }
 
     /// Whether a tiling pattern can fall back to one paint that keeps the art's blend and overprint.
@@ -2908,8 +2924,9 @@ impl Exporter<'_> {
 
     /// Fill `clip` with one paint for pattern `def`, whose tiles aren't written: it is nested too deep,
     /// needs more tiles than a fill places, or has too much art in its tiles. The first warning is
-    /// for the paint, and the second for a fill left out of a plate. With `keeps_mixing`, the paint
-    /// keeps the art's overprint and takes its blend mode for an opaque Normal fill.
+    /// for the paint, and the second for a fill left out of a plate. Neither is given for
+    /// [unseen art](Self::unseen_art). With `keeps_mixing`, the paint keeps the art's overprint and takes
+    /// its blend mode for an opaque Normal fill.
     #[inline(never)]
     fn one_paint_pattern(
         &mut self,
@@ -2927,10 +2944,17 @@ impl Exporter<'_> {
             Some(found) if found.paint.is_none() => return,
             Some(found) => found,
             // Gray on a plate is the plate's own ink, which the art may not use.
-            None if plate => return self.warn(left_out),
+            None if plate => {
+                if !self.unseen_art {
+                    self.warn(left_out);
+                }
+                return;
+            }
             None => vectorcraft_doc::StandIn::plain(Paint::solid(vectorcraft_color::Color::gray(0.5))),
         };
-        self.warn(written);
+        if !self.unseen_art {
+            self.warn(written);
+        }
         // The tiles of an opaque Normal fill blend with what is below as their art does
         // ([`Self::clip_area`]).
         let mode = if keeps_mixing && mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
@@ -4753,6 +4777,74 @@ mod tests {
             vectorcraft_testkit::raster::assert_rgb(&pixels, 40, 42, [255, 0, 0], 4);
             // Between the stripes, only the one color paints.
             vectorcraft_testkit::raster::assert_rgb(&pixels, 40, 47, if flat { [255, 0, 0] } else { [255; 3] }, 4);
+        }
+    }
+
+    /// A document with a stripe that crosses 50 tiles of "Wide" and a square that crosses too many of
+    /// "Refused" to look for its copies, and a square of 40 points filled with `name`, placed by `xf`.
+    fn period_fill(name: &str, xf: Affine) -> (Document, Node) {
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, art) in [("Wide", Rect::new(0.0, 0.0, 500.0, 4.0)), ("Refused", Rect::new(0.0, 0.0, 6_000.0, 6_000.0))] {
+            let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let art = Arc::new(square(art, red.clone()));
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![art]) });
+        }
+        (doc, square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: name.into(), xf }))
+    }
+
+    /// Fills that repeat a cell the page already has take from the room for repeated cells, and from the
+    /// other room once that is used. A fill with another placement has a cell of its own.
+    #[test]
+    fn a_repeated_cell_of_a_tiling_pattern_takes_room_once() {
+        let moved = Affine::translate((3.0, 0.0));
+        // The cell takes 300.
+        for (second, room, repeats, left, flat) in [
+            (Affine::IDENTITY, 300, 300, 0, false),
+            (Affine::IDENTITY, 300, 299, 0, true),
+            (Affine::IDENTITY, 600, 300, 300, false),
+            (Affine::IDENTITY, 600, 299, 0, false),
+            (moved, 300, 300, 0, true),
+            (moved, 600, 300, 0, false),
+        ] {
+            let (doc, first) = period_fill("Wide", Affine::IDENTITY);
+            let (_, second_fill) = period_fill("Wide", second);
+            let settings = crate::PdfSettings::default();
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(room);
+            exporter.period_cells = crate::export::paint::PeriodCells::with_limit(repeats);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            for fill in [&first, &second_fill] {
+                exporter.node(&mut surface, fill, Rect::new(0.0, 0.0, 100.0, 100.0), false);
+            }
+            surface.finish();
+            written.finish();
+            let case = format!("{second:?}, room for {room} and {repeats}");
+            assert_eq!(exporter.warnings, if flat { vec![TILES_TOO_DETAILED] } else { vec![] }, "{case}");
+            assert_eq!(exporter.tile_work.left(), left, "{case}");
+        }
+    }
+
+    /// A pattern written as one color gives its warning only where the fill shows.
+    #[test]
+    fn one_color_in_place_of_the_tiles_of_unseen_art_gives_no_warning() {
+        for (name, warning) in [("Wide", TILES_TOO_DETAILED), ("Refused", PATTERN_TILES[0])] {
+            for unseen in [false, true] {
+                let (doc, fill) = period_fill(name, Affine::IDENTITY);
+                let settings = crate::PdfSettings::default();
+                let mut exporter = Exporter::new(&doc, &settings);
+                exporter.tile_work = vectorcraft_effects::TileWork::with_limit(299);
+                let mut pdf = krilla::Document::new();
+                let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+                let mut surface = Surface::page(written.surface(), 100.0);
+                exporter.with_unseen(unseen, |ex| ex.node(&mut surface, &fill, Rect::new(0.0, 0.0, 100.0, 100.0), false));
+                surface.finish();
+                written.finish();
+                assert_eq!(exporter.warnings, if unseen { vec![] } else { vec![warning] }, "{name}, unseen {unseen}");
+            }
         }
     }
 

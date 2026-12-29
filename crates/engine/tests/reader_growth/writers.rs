@@ -444,6 +444,75 @@ fn a_flattened_svg_pattern_does_not_use_the_period_budget() {
     assert_eq!(svg.matches("<pattern ").count(), 1, "{svg}");
 }
 
+/// The Feather of an SVG file is chosen for what the pattern under it is written as: raw alpha for the
+/// blurred art of its tiles, and a solid shape for one color. The period takes its room once for both.
+#[test]
+fn a_feather_over_an_svg_pattern_takes_the_room_for_its_period_once() {
+    let _one = measuring();
+    set_up();
+    let effect = |id: &str| Effect { id: id.into(), params: json!({"radius": 4.0}), visible: true };
+    // The file has room for four times the limit, and the period takes 300.
+    for (limit, one_color) in [(100, false), (74, true)] {
+        for on_fill in [false, true] {
+            let d = holding(|d| {
+                let stripe = shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 4.0));
+                let mut art = Node::path(d.alloc_id(), stripe, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+                art.opacity = 0.5;
+                art.appearance.effects.push(effect("blur.gaussian"));
+                let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+                d.patterns.push(PatternDef { tile, ..PatternDef::new("Wide", vec![Arc::new(art)]) });
+                let fill = Paint::Pattern { pattern: "Wide".into(), xf: Affine::IDENTITY };
+                let area = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+                let mut n = Node::path(d.alloc_id(), area, Appearance::basic(fill, Paint::None, 0.0));
+                let effects = if on_fill { &mut n.appearance.fill_mut().unwrap().effects } else { &mut n.appearance.effects };
+                effects.push(effect("stylize.feather"));
+                n
+            });
+            let (bytes, warnings) = with_max_generated(limit, || fileio::encode_with_warnings(&d, "svg", &json!({}))).unwrap();
+            let case = format!("limit {limit}, on the fill {on_fill}");
+            assert_eq!(warnings.iter().filter(|w| w.as_str() == TILES_TOO_DETAILED).count(), usize::from(one_color), "{case}: {warnings:?}");
+            let svg = String::from_utf8(bytes).unwrap();
+            assert_eq!(svg.matches("<pattern ").count(), usize::from(!one_color), "{case}: {svg}");
+            assert_eq!(svg.contains(r#"result="shape""#), one_color, "{case}: {svg}");
+        }
+    }
+}
+
+/// With room for one of two patterns in a group, the Feather on the group is chosen for the first, which is
+/// the one written as its tiles.
+#[test]
+fn a_feather_over_two_svg_patterns_finds_room_for_the_first() {
+    let _one = measuring();
+    set_up();
+    let effect = |id: &str| Effect { id: id.into(), params: json!({"radius": 4.0}), visible: true };
+    for blurred in ["First", "Second"] {
+        let d = holding(|d| {
+            let mut paths = Vec::new();
+            for name in ["First", "Second"] {
+                let stripe = shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 4.0));
+                let mut art = Node::path(d.alloc_id(), stripe, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+                if name == blurred {
+                    art.appearance.effects.push(effect("blur.gaussian"));
+                }
+                let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+                d.patterns.push(PatternDef { tile, ..PatternDef::new(name, vec![Arc::new(art)]) });
+                let fill = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+                let area = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+                paths.push(Node::path(d.alloc_id(), area, Appearance::basic(fill, Paint::None, 0.0)));
+            }
+            let mut both = group(d, paths);
+            both.appearance.effects.push(effect("stylize.feather"));
+            both
+        });
+        // Room for 400, where each period takes 300.
+        let (bytes, warnings) = with_max_generated(100, || fileio::encode_with_warnings(&d, "svg", &json!({}))).unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.as_str() == TILES_TOO_DETAILED).count(), 1, "{blurred}: {warnings:?}");
+        let svg = String::from_utf8(bytes).unwrap();
+        assert_eq!(svg.matches("<pattern ").count(), 1, "{blurred}: {svg}");
+        assert_eq!(svg.contains(r#"result="shape""#), blurred == "Second", "{blurred}: {svg}");
+    }
+}
+
 #[test]
 fn an_art_brush_is_written_within_the_limit() {
     check(art_brush, &[]);
