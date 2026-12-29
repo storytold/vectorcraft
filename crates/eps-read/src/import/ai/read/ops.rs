@@ -6631,6 +6631,7 @@ mod tests {
                 let all = checks.left.lines;
                 let placed = heads_placed(&object, &look_of_copy(scaled), appearance.clone(), Affine::IDENTITY, &mut checks);
                 let placed = placed.expect("the copy is measured where it is");
+                assert!(!placed.items.is_empty(), "{scaled}");
                 assert!(placed.items.iter().all(|i| matches!(i, AppearanceItem::Stroke(s) if s.arrow_align == ArrowAlign::Tip)), "{scaled}");
                 all - checks.left.lines
             };
