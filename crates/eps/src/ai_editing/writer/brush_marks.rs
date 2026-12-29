@@ -351,14 +351,15 @@ mod tests {
     /// the limit on symbol art, is written live with one warning, and nothing counts as left out.
     #[test]
     fn a_marked_symbol_whose_art_does_not_fit_is_written_live() {
+        type Take = fn(&mut Writer<'_>);
         let doc = pairs();
         let stroke = StrokeLayer { overprint: true, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
         let whole = |_: &mut Writer<'_>| {};
         let few_anchors = |w: &mut Writer<'_>| w.copied_anchors = w.max_copied_anchors - 3;
         let few_objects = |w: &mut Writer<'_>| w.max_objects = w.objects + 1;
         let few_symbols = |w: &mut Writer<'_>| w.symbol_nodes = vectorcraft_doc::MAX_SYMBOL_NODES;
-        let cases: [(&str, &dyn Fn(&mut Writer<'_>), bool); 4] =
-            [("room", &whole, true), ("anchors", &few_anchors, false), ("objects", &few_objects, false), ("symbol art", &few_symbols, false)];
+        let cases: [(&str, Take, bool); 4] =
+            [("room", whole, true), ("anchors", few_anchors, false), ("objects", few_objects, false), ("symbol art", few_symbols, false)];
         for (name, take, expanded) in cases {
             let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
             assert!(w.define_symbol("Dot"), "{name}");
