@@ -376,8 +376,7 @@ fn a_contour_that_fills_nothing_fills_nothing_in_a_nested_clip_group() {
 /// the member's ends have, and the member is cut to that group's clip.
 #[test]
 fn the_closing_segment_of_an_open_member_is_straight_in_a_nested_clip() {
-    // Bent by the handles, the closing segment would reach x = -15. The clip shows -5 to 5 at the height
-    // of the member.
+    // The clip shows x = -5 to 5 across the member's height. The straight closing edge is at x = 0.
     let mut member = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Point::new(x, y)), false);
     member.anchors[0].h_in = Point::new(-20.0, 0.0);
     member.anchors[3].h_out = Point::new(-20.0, 10.0);
@@ -387,7 +386,7 @@ fn the_closing_segment_of_an_open_member_is_straight_in_a_nested_clip() {
     let got = shown(&clip_group(11, Arc::new(clip), vec![Arc::new(member)]));
     assert_eq!(got.len(), 1, "{got:?}");
     let b = got[0].geometric_bounds().unwrap();
-    assert!(b.x0.abs() < 0.01 && (b.x1 - 5.0).abs() < 0.01, "{b:?}");
+    assert!(near(b, Rect::new(0.0, 0.0, 5.0, 10.0)), "{b:?}");
 }
 
 /// Each part of a line between two crossings with a clipping path counts in the budget of an operation,

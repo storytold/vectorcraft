@@ -666,8 +666,14 @@ fn lines_that_add_no_area_are_reported() {
         NodeId(run(s, "shape.line", json!({"x1": 20, "y1": 50, "x2": 180, "y2": 50}))["id"].as_u64().unwrap())
     }
     fn line_with_end_handles_of(s: &mut Session) -> NodeId {
-        let anchors = json!([{"x": 20, "y": 50, "in": [20, 190]}, {"x": 80, "y": 50, "out": [80, 190]}]);
-        NodeId(run(s, "path.create", json!({ "anchors": anchors }))["id"].as_u64().unwrap())
+        // Any area from a curved closing edge would lie entirely to the right of the square.
+        let anchors = json!([{"x": 120, "y": 50, "in": [120, 190]}, {"x": 180, "y": 50, "out": [180, 190]}]);
+        let id = NodeId(run(s, "path.create", json!({ "anchors": anchors }))["id"].as_u64().unwrap());
+        let line = node(s, id);
+        let anchors = &line.path_data().unwrap().subpaths[0].anchors;
+        assert_eq!(anchors[0].h_in, craft_geom::Point::new(120.0, 190.0));
+        assert_eq!(anchors[1].h_out, craft_geom::Point::new(180.0, 190.0));
+        id
     }
     fn vee_of(s: &mut Session) -> NodeId {
         let anchors = json!([{"x": 20, "y": 50}, {"x": 100, "y": 150}, {"x": 180, "y": 50}]);

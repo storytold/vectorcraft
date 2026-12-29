@@ -5473,10 +5473,15 @@ mod candidate_tests {
         let path = |sp: craft_geom::SubPath| Node::path(NodeId(1), PathData::single(sp), look());
         let frame = craft_geom::SubPath::polyline(&corner, false);
         let mut drawing = frame.clone();
-        drawing.anchors[0].h_in = craft_geom::Point::new(-80.0, 90.0);
-        drawing.anchors[2].h_out = craft_geom::Point::new(10.0, 180.0);
+        // Setting only `closed` keeps the same bounds but puts the closing curve's midpoint far from y = x.
+        drawing.anchors[0].h_in = craft_geom::Point::new(0.0, 90.0);
+        drawing.anchors[2].h_out = craft_geom::Point::new(0.0, 90.0);
+        let mut curved = drawing.clone();
+        curved.closed = true;
+        let frame = path(frame);
         let mut work = FrameWork { left: MAX_FRAME_WORK, skipped: false };
-        assert!(draws_frame(&path(drawing), &path(frame), 0.5, &mut work));
+        assert!(draws_frame(&path(drawing), &frame, 0.5, &mut work));
+        assert!(!draws_frame(&path(curved), &frame, 0.5, &mut work));
     }
 
     /// Ten letters of 8 points with their baseline at `y`, which need five outlines.
