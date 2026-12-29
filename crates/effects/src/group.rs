@@ -2232,6 +2232,12 @@ impl Drop for OperandArt {
     }
 }
 
+/// Is the art being made what an object takes part in a Pathfinder operation or a compound shape as?
+/// A distorted image adds nothing there, as any image does, so it is not drawn as paths.
+pub(crate) fn makes_operand_art() -> bool {
+    OPERAND_ART.get()
+}
+
 /// The effects in compound shape `n`'s own list for the path of its area to take part with, each at
 /// its place in the list, by which a deferred live-effect plug-in is listed. The Pathfinder effects
 /// are hidden: the area takes part as one path, which they do not divide or combine.

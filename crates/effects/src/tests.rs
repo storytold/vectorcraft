@@ -910,7 +910,7 @@ fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
 }
 
 /// [`warp_test_image`] with its top right corner moved out.
-fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
+pub(crate) fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
     let mut image = (*warp_test_image(id)).clone();
     let corners = [(0.0, 0.0), (50.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
     image.extras_mut().image_quad = Some(Box::new(corners.map(|(x, y)| Point::new(x, y))));

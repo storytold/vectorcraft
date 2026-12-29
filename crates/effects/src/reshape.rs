@@ -4391,6 +4391,7 @@ fn resolved_with(
                 enter_member: Some(&enter_member),
                 reserve,
                 on_plane: Some(&drawn),
+                keep_distorted_images: crate::group::makes_operand_art(),
                 ..h
             };
             vectorcraft_doc::live::expand_deep_hooks(n, hooks.in_clipping_path(region))

@@ -10979,6 +10979,41 @@ fn a_compound_shape_takes_part_as_one_shape_under_the_effect_of_a_group() {
     assert_eq!(art.iter().filter(|c| c.appearance.items.iter().any(paints)).count(), 2, "the fill and the stroke");
 }
 
+/// A distorted image in a group with a Transform effect adds no shape to a Pathfinder operation or a
+/// compound shape: the group gives the shapes, and each result has the area, that it has without the
+/// image. The image covers the squares, so its outline would change every result.
+#[test]
+fn a_distorted_image_in_a_group_with_an_effect_adds_no_shape() {
+    let square = |id| sq(id, 5.0, Color::rgb(0.0, 0.0, 1.0));
+    let with = moved_group(vec![square(2), crate::tests::distorted_warp_test_image(3)], 0.0, 4.0);
+    let without = moved_group(vec![square(2)], 0.0, 4.0);
+    let boxes = |n: &Node| member_leaves(None, n, None).iter().map(|l| l.geometric_bounds().unwrap()).collect::<Vec<_>>();
+    assert_eq!(boxes(&with), boxes(&without));
+    assert_eq!(boxes(&with).len(), 1);
+
+    let back = sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0));
+    let areas = |front: &Node, op: &str| {
+        let group = with_effect(Node::group(NodeId(41), vec![back.clone(), Arc::new(front.clone())]), effect(op, serde_json::json!({})));
+        pathfinder_children(None, &group, None).unwrap().iter().map(|c| shape_area(c)).collect::<Vec<_>>()
+    };
+    let same = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01);
+    for op in ["pathfinder.add", "pathfinder.subtract"] {
+        let (got, want) = (areas(&with, op), areas(&without, op));
+        assert!(!want.is_empty() && same(&got, &want), "{op}: {got:?}, without the image {want:?}");
+    }
+
+    let compound = |front: &Node| {
+        let mut front = front.clone();
+        front.extras_mut().shape_mode = ShapeMode::Subtract;
+        let mut shape = Node::group(NodeId(10), vec![back.clone(), Arc::new(front)]);
+        shape.extras_mut().compound_shape = true;
+        let leaves = member_leaves(None, &Node::group(NodeId(11), vec![Arc::new(shape)]), None);
+        leaves.iter().map(shape_area).collect::<Vec<_>>()
+    };
+    let (got, want) = (compound(&with), compound(&without));
+    assert!(!want.is_empty() && same(&got, &want), "compound shape: {got:?}, without the image {want:?}");
+}
+
 /// The one shape has the area that the shape modes of the members make. The compound shape's own Offset
 /// Path runs before the scale of the group: a shape `width` by 10 pt, offset by 10 pt and then halved,
 /// is `width / 2 + 10` by 15 pt (`width / 2 + 20` by 25 pt the other way round).
