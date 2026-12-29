@@ -202,6 +202,17 @@ fn the_first_cell_of_a_set_merged_across_says_which_value_the_others_have() {
     }
 }
 
+/// Cells are merged down when each edge is at most 3 twips from that of the cell above.
+#[test]
+fn cells_with_edges_a_few_twips_apart_are_merged_down() {
+    let first = row_at(&[0, 1000, 3000], &[(0, "a"), (DOWN, "b")]);
+    let below = |left: i16, right: i16| row_at(&[0, left, right], &[(0, "c"), (BELOW, "x")]);
+    assert_places(&[first.clone(), below(1003, 2997)], "a\tb\nc\t");
+    assert_places(&[first.clone(), below(997, 3003), below(1000, 3000)], "a\tb\nc\t\nc\t");
+    assert_places(&[first.clone(), below(1004, 3000)], "a\tb\nc\tx");
+    assert_places(&[first, below(1000, 3004)], "a\tb\nc\tx");
+}
+
 /// The cell above is the one with the same edges, however many cells are before each.
 #[test]
 fn cells_are_merged_down_by_their_edges() {

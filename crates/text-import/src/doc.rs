@@ -18,7 +18,7 @@
 //!   are separated by tabs and each row (a table terminating mark) is a paragraph; of merged cells,
 //!   only the first gives its text ([`merged`]). Tabs are tabs,
 //!   and U+001E and U+001F are the nonbreaking and optional hyphens. Of a field (U+0013, U+0014 and
-//!   U+0015), its result is read.
+//!   U+0015), its result is read ([`fields`]).
 //! - Text boxes: the text of the main text's text boxes is placed after the main text, box after
 //!   box in the order of their anchors, each from a new paragraph and without blank paragraphs at
 //!   its end ([`boxes`]). A text box anchored in hidden or deleted text or in a field's
@@ -121,6 +121,7 @@ use super::text::{self, Story};
 use super::{DOC_EXTS, EngineError, Format, Paint, Result, bad, extension};
 
 mod boxes;
+mod fields;
 mod floating;
 mod headers;
 mod merged;
@@ -128,6 +129,8 @@ mod notes;
 mod numbers;
 mod pictures;
 mod sections;
+
+use fields::Begun;
 
 /// Word 97-2003 documents as `file.place` reports them.
 pub const FORMAT: Format = Format {
@@ -1541,15 +1544,8 @@ struct Reader<'a> {
     cell_tab: bool,
     /// The cells of the story being read that merged cells cover.
     cells: merged::Cells,
-    /// The fields open: true while their instructions are being read.
-    fields: Vec<bool>,
-    /// The fields of `fields` whose instructions are being read.
-    in_instructions: usize,
-    /// The start of the outermost of those fields, where a note's reference can be: the note is shown
-    /// once the field has a result.
-    field_start: Option<usize>,
-    /// Fields begun past [`MAX_FIELDS`] and not yet ended.
-    field_overflow: usize,
+    /// The fields of the story being read.
+    fields: fields::Fields,
     /// The text, in runs of one character formatting; paragraphs end with `\n`.
     spans: Vec<(String, Chars)>,
     /// The bytes of text in `spans`.
@@ -1591,10 +1587,7 @@ impl<'a> Reader<'a> {
             cell_end: None,
             cell_tab: false,
             cells: merged::Cells::default(),
-            fields: vec![],
-            in_instructions: 0,
-            field_start: None,
-            field_overflow: 0,
+            fields: fields::Fields::default(),
             spans: vec![],
             len: 0,
             blank_from: Some(0),
@@ -1647,6 +1640,7 @@ impl<'a> Reader<'a> {
             };
             if !left_out {
                 self.find_covered_cells(text, start..story_end, chpx, papx, ends);
+                self.find_fields(text, start..story_end, chpx, papx, ends);
             }
             let end = text.get(start..story_end).and_then(|rest| rest.iter().position(ends)).map_or(story_end, |at| start + at + 1);
             let segment = text.get(start..end).unwrap_or_default();
@@ -1788,15 +1782,9 @@ impl<'a> Reader<'a> {
         (restyled, base)
     }
 
-    /// Ends the story being read ([`Reader::part`]): its open fields and cells end with it, the
-    /// blank paragraphs at its end are dropped, and the next story starts a paragraph.
+    /// Ends the story being read ([`Reader::part`]): its open cells end with it, the blank paragraphs at
+    /// its end are dropped, and the next story starts a paragraph.
     fn end_story(&mut self) {
-        // A field still in its instructions has no result.
-        self.seen.unread_fields |= self.in_instructions > 0;
-        self.fields.clear();
-        self.in_instructions = 0;
-        self.field_start = None;
-        self.field_overflow = 0;
         self.cell_tab = false;
         let from = std::mem::take(&mut self.story);
         let cell = self.cell_end.take();
@@ -1906,58 +1894,18 @@ impl<'a> Reader<'a> {
         }
         // A note is placed with its reference, whatever character that is. Its mark can start with a
         // field, and then it is placed with the field's result.
-        let left_out = self.field_overflow > 0 || self.in_instructions > 0 || chars.hidden;
+        let left_out = self.fields.hides(self.at) || chars.hidden;
+        let field = if c == '\u{13}' { self.fields.begin(self.at) } else { Begun::Nothing };
+        self.seen.fields |= field == Begun::Result;
+        self.seen.unread_fields |= field == Begun::LeftOut;
+        // The reference of an automatically numbered note is never a field's start, so a field has no
+        // number to write.
         let number = match self.part {
-            Part::Main if !left_out && c != '\u{13}' => notes::refer(&mut self.notes, self.at),
+            Part::Main if !left_out && field != Begun::LeftOut => notes::refer(&mut self.notes, self.at),
             Part::Note { kind, index } if c == '\u{2}' => self.notes.get(kind).and_then(|n| n.number(index)).map(str::to_string),
             _ => None,
         };
-        match c {
-            '\u{13}' => {
-                if self.fields.len() < MAX_FIELDS && self.field_overflow == 0 {
-                    self.fields.push(true);
-                    if self.in_instructions == 0 {
-                        self.field_start = (!left_out && matches!(self.part, Part::Main)).then_some(self.at);
-                    }
-                    self.in_instructions += 1;
-                } else {
-                    self.seen.unread_fields = true;
-                    self.field_overflow += 1;
-                }
-                return;
-            }
-            '\u{14}' if self.field_overflow == 0 => {
-                if let Some(instructions) = self.fields.last_mut() {
-                    if std::mem::take(instructions) {
-                        self.in_instructions = self.in_instructions.saturating_sub(1);
-                    }
-                    self.seen.fields = true;
-                }
-                if self.in_instructions == 0
-                    && let Some(at) = self.field_start.take()
-                {
-                    // The reference of an automatically numbered note is never a field's start, so
-                    // there is no number to write.
-                    notes::refer(&mut self.notes, at);
-                }
-                return;
-            }
-            '\u{15}' => {
-                if self.field_overflow > 0 {
-                    self.field_overflow -= 1;
-                } else if self.fields.pop() == Some(true) {
-                    // A field that ends without a separator has no result.
-                    self.in_instructions = self.in_instructions.saturating_sub(1);
-                    if self.in_instructions == 0 {
-                        self.field_start = None;
-                    }
-                    self.seen.unread_fields = true;
-                }
-                return;
-            }
-            _ => {}
-        }
-        if left_out {
+        if left_out || matches!(c, '\u{13}'..='\u{15}') {
             return;
         }
         let para = self.para;
@@ -2121,8 +2069,7 @@ impl<'a> Reader<'a> {
         if self.seen.fields {
             out.push("the Word document's fields were placed as the text of their results".to_string());
         }
-        // A field still in its instructions when the text ends has no result either.
-        if self.seen.unread_fields || self.in_instructions > 0 {
+        if self.seen.unread_fields {
             out.push("the Word document's fields without a result that could be read were left out".to_string());
         }
         if self.seen.revisions {
