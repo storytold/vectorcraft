@@ -259,8 +259,44 @@ fn modules_are_not_scripts() {
         assert_eq!(r.kind, Kind::Module, "{src}");
         assert!(r.features.is_empty() && r.problems.is_empty() && r.needs.is_empty(), "{r:?}");
     }
+    for src in [
+        "import Acme",
+        "import Acme, { b } from 'acme';",
+        "export",
+        "export async function f() {}",
+        "export default a;",
+        "export let a = 1;",
+        "export let\na;",
+        "export let [a] = b;",
+        "export let {a} = b;",
+    ] {
+        assert_eq!(report(src).kind, Kind::Module, "{src}");
+    }
     let r = report("var o = { import: 1 };\no.export(2);\nimport('x');\nexport.y = 3;\n");
     assert_eq!(r.kind, Kind::Script);
+}
+
+/// The statements that share names between script engines leave a file a script.
+#[test]
+fn a_script_that_shares_names_between_engines_is_a_script() {
+    for src in [
+        "export random, libVersion;\nvar a = 1;",
+        "export random\nvar a = 1;",
+        "export random",
+        "export async;",
+        "export let;",
+        "export let, a;",
+        "export let",
+        "#engine library\nexport random;",
+        "import library.random, library.libVersion;",
+        "import library.*",
+        "import library.random\nrandom(2);",
+        "import BridgeTalk.version, app.name;",
+    ] {
+        let r = report(src);
+        assert_eq!(r.kind, Kind::Script, "{src}");
+        assert!(r.problems.is_empty() && r.features.is_empty(), "{src}: {r:?}");
+    }
 }
 
 #[test]

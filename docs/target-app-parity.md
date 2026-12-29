@@ -1111,7 +1111,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - scripting (#9019), Batch (#1938) with Place Object in Same Document (#14145) and Log Errors to File (#14120), and image and graph variables are done;
 
-- the `export` and `import` statements between script engines are not counted as a gap;
+- scripts in named engines share values and functions with `export` and `import`;
 
 - estimated;
 

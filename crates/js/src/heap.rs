@@ -1240,7 +1240,7 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
                 work.push(saved.env.0);
                 work.push(saved.var_env.0);
                 work.extend(saved.callee.iter().map(|o| o.0));
-                work.extend(saved.marks.iter().map(|&(id, _, _)| id.0));
+                work.extend(saved.marks.iter().filter_map(|&(id, _, _)| id.map(|o| o.0)));
                 mark_value(&saved.this, work, strings);
                 mark_value(&saved.completion, work, strings);
                 for v in &saved.stack {

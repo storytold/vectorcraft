@@ -808,7 +808,7 @@ struct Analyzer<'s, 'a, 'l> {
     /// The bracket depth of the `var` statement being read.
     var_depth: Option<usize>,
     pending: Pending<'s>,
-    module_candidate: bool,
+    module_candidate: features::ModuleStart,
     module: bool,
     includes: Vec<IncludeRef>,
     /// The folders the last `#includepath` named.
@@ -876,7 +876,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             assign: None,
             var_depth: None,
             pending: Pending::None,
-            module_candidate: false,
+            module_candidate: features::ModuleStart::None,
             module: false,
             includes: vec![],
             paths,
@@ -963,12 +963,16 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         self.conditional(&t);
         self.add_parameter(&t);
-        let started = !consumed && t.kind == T::Ident && self.start_chain(&t);
+        // The name after a statement's `import` is that of a script engine or a new variable.
+        let imported = t.kind == T::Ident && matches!(self.module_candidate, features::ModuleStart::Keyword { export: false });
+        let started = !consumed && !imported && t.kind == T::Ident && self.start_chain(&t);
         self.group_step(&t, started, before);
         self.paren_step(&t, before);
         self.assignment(&t, started);
         self.object_key(&t, before);
-        self.features(&t);
+        if !imported {
+            self.features(&t);
+        }
         self.newer(&t);
         self.module_check(&t);
         self.h4 = self.h[3];
@@ -1954,7 +1958,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         self.end_groups();
         self.settle_pending();
-        let module = self.module || self.module_candidate;
+        let module = self.module || self.module_candidate.module_at_end();
         for (bracket, line) in std::mem::take(&mut self.brackets.open) {
             self.acc.steps = self.acc.steps.saturating_add(1);
             let mut buf = [0; 4];

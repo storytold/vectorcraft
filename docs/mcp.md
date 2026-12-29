@@ -5992,7 +5992,8 @@ must be a string, and a supplied `includes` must be true or false. Explicit null
 The check does not run any of the
 script, and it does not change the document or the preferences. The reply's `kind` is `script`, `compiled` (a
 `.jsxbin` file, or text that starts with `@JSXBIN@`, which the check doesn't read), `module` (a file with a
-top-level `import` or `export`, such as a React `.jsx` file), `notText` (a NUL byte, or more than one byte in ten a
+module's top-level `import` or `export`, such as a React `.jsx` file; `import engine.name;` and `export name;` are
+statements of a script), `notText` (a NUL byte, or more than one byte in ten a
 control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script, the reply holds these lists:
 
 - `needs` lists what the script needs from the app that runs it: `language` (the script language's own objects,
@@ -6260,7 +6261,9 @@ A `path` that ends in `.mjs` (in any case) runs as an ECMAScript 2015 module
 included), and `import` and
 `export` declarations at its top level. Module source reserves `await` as an identifier. A module namespace has an
 own `Symbol.toStringTag` property with value `"Module"` that is nonwritable, nonenumerable and nonconfigurable.
-`import` and `export` are syntax errors in a `.js` or `.jsx` script.
+A module's `import` and `export` declarations are syntax errors in a `.js` or `.jsx` script, where `export name;` and
+`import engine.name;` share names between named engines ([Sharing names between
+engines](#sharing-names-between-engines)).
 `module` (true or false) chooses this for any `path` or `source`; it defaults to true for a `path` that ends in
 `.mjs` and false otherwise. The app passes `module: true` for a `.mjs` file picked on the web, where the script
 arrives as `source`. A `source` that runs as a module imports no files: each import ends the run with an error that
@@ -8322,6 +8325,44 @@ no engines, and the engines it left are dropped when their own thread next uses 
   the last one ends with the busy error.
 - A script cannot run `script.engines` or `script.engine.drop`.
 - The web build has no named engines: a run that names one other than `main` ends with an error before any of it runs.
+
+#### Sharing names between engines
+
+A script in a named engine exports global variables and functions, and a script in another engine imports them
+(https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf,
+pages 321 to 323):
+
+```js
+#engine library
+export random, version;
+var version = "1.2";
+function random(max) { return Math.floor(Math.random() * max); }
+```
+
+```js
+import library.random, library.version;
+vc.log(version, random(6));
+```
+
+- `export` may come before the names have values. The engine keeps what it exports between runs, at most 4,096 names.
+  `export` throws an error in a script without a named engine.
+- `import library.name` declares the variable `name` with what the engine `library` exports. `import library.*` declares
+  a global variable for each exported name that has a value. The engine is written as an identifier. An engine that does
+  not exist, a name it does not export and a name that has no value yet throw an error.
+- A value is copied when `import` runs. A value the exporting script sets later is seen after another `import`.
+- An imported function runs in its own engine, with that engine's globals, and looks up the exported function each time
+  it is called. It uses the calling run's fuel, host calls, documents, console, dialogs, file access and `vc.args`.
+  `$.engineName` is its own engine's, and the palettes it shows belong to that engine.
+- Objects do not pass between engines. Importing an exported object, giving an object to an imported function and
+  returning an object from one throw a `TypeError`. Pass `toSource()` text and read it with `eval`.
+- A primitive value a function throws reaches the caller unchanged. A `TypeError`, `RangeError`, `SyntaxError` or `Error`
+  reaches it as a new error of the same type and message, and any other error as an `Error` with its name in the
+  message. Uncaught, the error is reported at its place in the exporting script.
+- An imported function may open a dialog or call `$.sleep` when the script's own code calls it. In a callback of a
+  built-in function, such as `sort`, it is held to the rules for callbacks.
+- An engine that is running already cannot be imported from or called: a script cannot import from its own engine, and
+  a function called from the engine `a` cannot call back into `a`.
+- `script.engine.drop` refuses an engine that the running script called.
 
 VectorCraft sets these limits itself:
 
