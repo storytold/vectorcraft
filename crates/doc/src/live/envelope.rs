@@ -622,8 +622,7 @@ fn painted_clip_box(n: &Arc<Node>, around: &mut Vec<Node>, to: Affine, typed: &T
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
         _ if n.paints_strokes_as_piece() => {}
-        // In a nested clip group, the shapes of an overlap add up (`Node::clip_shapes`).
-        _ => return region_box(n.clip_sources().unwrap_or_else(|| vec![n]), to, typed, blank_type_box),
+        _ => return overlap_box(n, to, typed).unwrap_or_else(|| region_box(n.clip_sources().unwrap_or_else(|| vec![n]), to, typed, blank_type_box)),
     }
     let b = content_box_in(n, true, to, typed, blank_type_box);
     if around.is_empty() || !n.paints_strokes_as_piece() {
@@ -641,6 +640,15 @@ fn own_strokes(n: &Node, to: Affine) -> Option<Node> {
     own.transform(to, true);
     let painted = own.appearance.painted_strokes().next().is_some();
     painted.then_some(own)
+}
+
+/// The box of the region that `clip` clips to when it clips to where members overlap or holds a group
+/// that does ([`Node::holds_clip_overlap`]): `Some(None)` when they do not overlap. `None` for any
+/// other object, and for one that holds type, which is measured by the glyphs of all of it
+/// ([`region_box`]).
+fn overlap_box(clip: &Arc<Node>, to: Affine, typed: &Typed) -> Option<Option<Rect>> {
+    let overlap = clip.holds_clip_overlap() && !typed.holds.contains(&(Arc::as_ptr(clip) as usize));
+    overlap.then(|| moved_into(clip, to).clip_box(None))
 }
 
 /// The box of the region that `objects`, the ones that shape it, make together. A live one that clips
@@ -689,8 +697,8 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
             if stroked && clip.strokes_past_clip() {
                 return painted_clip_box(clip, &mut Vec::new(), to, typed, blank_type_box);
             }
-            if clip.holds_clip_overlap() && !typed.holds.contains(&(Arc::as_ptr(clip) as usize)) {
-                return moved_into(clip, to).clip_box(None);
+            if let Some(overlap) = overlap_box(clip, to, typed) {
+                return overlap;
             }
             // Type in the clipping path is measured by its glyphs. Only the objects that shape the
             // region count, as in `Node::clip_box`.
@@ -1404,6 +1412,35 @@ mod tests {
         let (plain, want) = (measure(&one, false), measure(&one, true));
         assert!(want.x0 < plain.x0 && want.x1 > plain.x1, "the strokes widen the box: {want:?} from {plain:?}");
         assert_eq!(measure(&group, true), want);
+    }
+
+    /// A clip group among the pieces of a clipping path widens the box of an envelope's type only by
+    /// where its own members overlap, and by nothing where they do not.
+    #[test]
+    fn a_nested_overlap_beside_painted_clipping_type_is_measured_by_the_overlap() {
+        let mut stroked = (*type_node(1, "Clip")).clone();
+        let NodeKind::Text(t) = &mut stroked.kind else { panic!("type") };
+        (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (vectorcraft_color::Paint::solid(Color::BLACK), 20.0);
+        let clipped = |id, clip: Node| Arc::new(Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clip)], clip: true }));
+        let pieces = |members| {
+            let mut pieces = Node::group(NodeId(3), members);
+            pieces.extras_mut().clip_pieces = true;
+            content_box(&clipped(4, pieces), true, Affine::IDENTITY, true).expect("the type has a box")
+        };
+        let square = |id, x: f64| {
+            let r = Rect::new(x, 1000.0, x + 100.0, 1100.0);
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default()))
+        };
+        let beside = |x| {
+            let mut overlap = Node::group(NodeId(5), vec![square(6, 1000.0), square(7, x)]);
+            overlap.extras_mut().clip_intersect = true;
+            // With an effect of its own, the box is that of the plain shapes, whatever region is registered.
+            overlap.appearance.effects.push(crate::Effect { id: "test.plain".into(), params: serde_json::json!({}), visible: true });
+            pieces(vec![Arc::new(stroked.clone()), clipped(8, overlap)])
+        };
+        let alone = pieces(vec![Arc::new(stroked.clone())]);
+        assert!(alone.x1 < 1000.0 && alone.y1 < 1000.0, "{alone:?}");
+        assert_eq!([beside(1040.0), beside(1500.0)], [alone.union(Rect::new(1040.0, 1000.0, 1100.0, 1100.0)), alone]);
     }
 
     /// A group of type and a square with its own 10 pt miter-joined stroke reaches 5 pt past the

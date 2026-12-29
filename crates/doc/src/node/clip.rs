@@ -2,6 +2,7 @@ use super::kind::NodeKind;
 use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, ObjectAttributes, Outliner, Rect, shapes};
 use crate::appearance::effects_leave_pixels;
 use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, expanded_with_placed_frames, is_live, with_generation_budget};
+use std::cell::Cell;
 use std::collections::HashSet;
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
@@ -15,6 +16,33 @@ pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 /// The most parts that [`Node::clip_parts`] makes to combine the overlaps that the members of a group
 /// or layer clip to.
 const MAX_CLIP_PARTS: usize = 256;
+
+/// The most path elements that one [`Node::clip_parts`] copies to combine the overlaps that members
+/// clip to: each part of a group or layer holds the shapes of all its members. A shape counts as one
+/// element more than its path has.
+pub(super) const MAX_CLIP_PART_ELEMENTS: usize = 1 << 20;
+
+/// The shapes of a part of a clip region, each with its fill rule ([`Node::clip_parts`]).
+type ClipPart = Vec<(BezPath, FillRule)>;
+
+/// Makes `together` each of its parts with each part of `parts`. False, and nothing changes, when they
+/// would be more than [`MAX_CLIP_PARTS`] or copy more path elements than `left`.
+fn combine_parts(together: &mut Vec<ClipPart>, parts: &[ClipPart], left: &Cell<usize>) -> bool {
+    let elements = |parts: &[ClipPart]| parts.iter().flatten().map(|(path, _)| path.elements().len() + 1).sum::<usize>();
+    // A single part is added to those in place.
+    let copies = if parts.len() == 1 { 0 } else { parts.len() };
+    let copied = elements(together).saturating_mul(copies).saturating_add(elements(parts).saturating_mul(together.len()));
+    let Some(rest) = left.get().checked_sub(copied).filter(|_| together.len().saturating_mul(parts.len()) <= MAX_CLIP_PARTS) else {
+        return false;
+    };
+    left.set(rest);
+    if let [part] = parts {
+        together.iter_mut().for_each(|combined| combined.extend_from_slice(part));
+    } else {
+        *together = together.iter().flat_map(|a| parts.iter().map(move |b| [a.as_slice(), b.as_slice()].concat())).collect();
+    }
+    true
+}
 
 /// What the region of a clipping path takes from the crates above this one
 /// ([`Node::clip_outline_with`]).
@@ -96,38 +124,37 @@ impl Node {
     /// ([`Self::clips_by_overlap`]) has one part for each visible member, and none when no member
     /// is visible (it then clips to nothing). A group or layer that holds such a group
     /// ([`Self::holds_clip_overlap`]) has parts for what its members clip to together. Where those are
-    /// more than `MAX_CLIP_PARTS`, a member counts by the union of its shapes instead of its overlap.
-    /// Anything else has one part, its shapes.
+    /// more than `MAX_CLIP_PARTS`, or the shapes copied for them hold more than
+    /// `MAX_CLIP_PART_ELEMENTS`, a member counts by the union of its shapes instead of its overlap, and
+    /// where even that is too much, all of the members do. Anything else has one part, its shapes.
     pub fn clip_parts(&self, text: Outliner) -> Vec<Vec<(BezPath, FillRule)>> {
+        self.clip_parts_within(text, &Cell::new(MAX_CLIP_PART_ELEMENTS))
+    }
+
+    /// [`Self::clip_parts`] with `left` path elements still to copy.
+    fn clip_parts_within(&self, text: Outliner, left: &Cell<usize>) -> Vec<ClipPart> {
         /// The parts of member `c`. One that clips to nothing has a part without shapes.
-        fn parts_of(c: &Node, text: Outliner) -> Vec<Vec<(BezPath, FillRule)>> {
-            let parts = c.clip_parts(text);
+        fn parts_of(c: &Node, text: Outliner, left: &Cell<usize>) -> Vec<ClipPart> {
+            let parts = c.clip_parts_within(text, left);
             if parts.is_empty() { vec![vec![]] } else { parts }
         }
         if !self.holds_clip_overlap() {
             return vec![self.clip_shapes(text)];
         }
         if matches!(self.kind, NodeKind::Group { clip: true, .. }) {
-            return self.clipping_path().map(|c| c.clip_parts(text)).unwrap_or_default();
+            return self.clipping_path().map(|c| c.clip_parts_within(text, left)).unwrap_or_default();
         }
         if self.clips_by_overlap() {
-            return self.clip_members().flat_map(|c| parts_of(c, text)).collect();
+            return self.clip_members().flat_map(|c| parts_of(c, text, left)).collect();
         }
         // A point is in one of several members when it is in one member's part for every choice of a
         // part of each.
         let (overlaps, plain): (Vec<_>, Vec<_>) = self.clip_members().partition(|c| c.holds_clip_overlap());
         let mut together = vec![plain.into_iter().flat_map(|c| c.clip_shapes(text)).collect::<Vec<_>>()];
         for member in overlaps {
-            let mut parts = parts_of(member, text);
-            if together.len().saturating_mul(parts.len()) > MAX_CLIP_PARTS {
-                parts = vec![member.clip_shapes(text)];
-            }
-            if let [part] = parts.as_slice() {
-                for combined in &mut together {
-                    combined.extend_from_slice(part);
-                }
-            } else {
-                together = together.iter().flat_map(|a| parts.iter().map(move |b| [a.as_slice(), b.as_slice()].concat())).collect();
+            let parts = parts_of(member, text, left);
+            if !combine_parts(&mut together, &parts, left) && !combine_parts(&mut together, &[member.clip_shapes(text)], left) {
+                return vec![self.clip_shapes(text)];
             }
         }
         together

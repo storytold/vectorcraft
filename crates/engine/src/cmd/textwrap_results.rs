@@ -476,12 +476,16 @@ mod tests {
             clipped.set_clips(true);
             assert_eq!(shared_by_all([&clipped]), shared, "{clip:?} {inside:?}");
         }
-        // Inside another group, the members clip together whatever their group is set to.
-        let mut inner = group(None, vec![art(1, Some(NEAR)), art(2, None)]);
-        inner.extras_mut().clip_intersect = true;
-        let mut clipped = group(None, vec![group(None, vec![inner]), art(3, None)]);
-        clipped.set_clips(true);
-        assert_eq!(shared_by_all([&clipped]), None);
+        // Inside another group, the members also clip to where they overlap. A shape beside their group
+        // needs options of its own.
+        for (inside, beside, shared) in [(Some(NEAR), None, Some(NEAR)), (None, None, None), (Some(NEAR), Some(art(5, None)), None)] {
+            let mut inner = group(None, vec![art(1, inside), art(2, None)]);
+            inner.extras_mut().clip_intersect = true;
+            let shapes = std::iter::once(inner).chain(beside).collect();
+            let mut clipped = group(None, vec![group(None, shapes), art(3, None)]);
+            clipped.set_clips(true);
+            assert_eq!(shared_by_all([&clipped]), shared, "{inside:?}");
+        }
     }
 
     /// Adds `count` copies of area type `t` under it, as one edit.

@@ -111,23 +111,17 @@ pub fn shared_by_wrap_objects<'a>(art: impl IntoIterator<Item = &'a Node>) -> Op
 
 /// Whether type runs around all of the region that clipping path `n` clips to: around `n` itself,
 /// around each of its members that clip, or around one of them when `n` clips to where they overlap,
-/// which lies in each.
+/// which lies in each. The same goes for a group among the members ([`Node::holds_clip_overlap`]).
 pub fn wraps_clip_region(n: &Node) -> bool {
-    wraps_clip_part(n, n.clips_by_overlap())
-}
-
-/// [`wraps_clip_region`] of a clipping path or part of one. Only the members of a clipping path as a
-/// whole can clip to their `overlap`: groups inside it clip to all of theirs.
-fn wraps_clip_part(n: &Node, overlap: bool) -> bool {
     if !n.visible || is_wrap_object(n) || !holds_objects(n) {
         return n.visible && is_wrap_object(n);
     }
     let children = n.children().map(Vec::as_slice).unwrap_or_default();
     if n.clips() {
-        return n.clipping_path().is_some_and(|c| wraps_clip_part(c, overlap));
+        return n.clipping_path().is_some_and(|c| wraps_clip_region(c));
     }
-    let mut wraps = children.iter().filter(|c| c.visible && c.has_clip_shapes()).map(|c| wraps_clip_part(c, false));
-    if overlap { wraps.any(|w| w) } else { wraps.reduce(|all, w| all && w).unwrap_or(false) }
+    let mut wraps = children.iter().filter(|c| c.visible && c.has_clip_shapes()).map(|c| wraps_clip_region(c));
+    if n.clips_by_overlap() { wraps.any(|w| w) } else { wraps.reduce(|all, w| all && w).unwrap_or(false) }
 }
 
 /// How much the outlines that type takes from the wrap objects in `art` hold, in anchors and

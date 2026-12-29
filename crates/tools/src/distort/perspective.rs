@@ -2014,14 +2014,23 @@ mod tests {
         wide.extras_mut().clip_intersect = true;
         let clip_by_overlap = NodeKind::Group { children: vec![Arc::new(wide), boxed(&mut d, large)], clip: true };
         // The second member is a clip group, which clips to where its two clipping paths overlap.
-        let sides = vec![boxed(&mut d, Rect::new(100.0, 80.0, 220.0, 200.0)), boxed(&mut d, Rect::new(100.0, 90.0, 230.0, 200.0))];
+        // What the two cover together reaches past the place inside the first member too.
+        let sides = vec![boxed(&mut d, Rect::new(100.0, 80.0, 230.0, 200.0)), boxed(&mut d, Rect::new(60.0, 90.0, 200.0, 230.0))];
         let mut sides = Node::group(d.alloc_id(), sides);
         sides.extras_mut().clip_intersect = true;
-        let nested = NodeKind::Group { children: vec![Arc::new(sides), boxed(&mut d, large)], clip: true };
-        let members = vec![boxed(&mut d, Rect::new(80.0, 100.0, 200.0, 220.0)), Arc::new(Node::new(d.alloc_id(), nested))];
+        let nested = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(sides), boxed(&mut d, large)], clip: true }));
+        let members = vec![boxed(&mut d, Rect::new(80.0, 100.0, 230.0, 220.0)), nested];
         let mut members = Node::group(d.alloc_id(), members);
         members.extras_mut().clip_intersect = true;
         let clip_by_nested = NodeKind::Group { children: vec![Arc::new(members), boxed(&mut d, large)], clip: true };
+        // A plain group adds the overlap of a clip group in it to the rest of the place.
+        let sides = vec![boxed(&mut d, Rect::new(100.0, 80.0, 230.0, 150.0)), boxed(&mut d, Rect::new(60.0, 100.0, 200.0, 230.0))];
+        let mut sides = Node::group(d.alloc_id(), sides);
+        sides.extras_mut().clip_intersect = true;
+        let nested = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(sides), boxed(&mut d, large)], clip: true }));
+        let beside = vec![nested, boxed(&mut d, Rect::new(100.0, 150.0, 200.0, 200.0))];
+        let beside = Arc::new(Node::group(d.alloc_id(), beside));
+        let clip_by_group_of_nested = NodeKind::Group { children: vec![beside, boxed(&mut d, large)], clip: true };
         grid(2).store(&mut d);
         set_attachment(d.node_mut(path).unwrap(), Plane::Left, 0.0);
         let g = PerspectiveGrid::current(&d);
@@ -2032,6 +2041,7 @@ mod tests {
             ("clip group with a group of paths", clip_by_group),
             ("clip group with overlapping paths", clip_by_overlap),
             ("clip group with a nested clip group", clip_by_nested),
+            ("clip group with a group that holds a nested clip group", clip_by_group_of_nested),
         ];
         for (what, kind) in objects {
             let id = d.alloc_id();

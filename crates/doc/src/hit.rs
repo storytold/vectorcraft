@@ -3520,8 +3520,8 @@ pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
 
 /// The box of the overlap of the visible members of `clip`, a group that clips by that overlap or
 /// holds one that does ([`Node::holds_clip_overlap`]), measured with the registered [`ClipRegion`]:
-/// `Some(None)` when the members do not overlap. `None` when no region is registered or `clip` has a live effect, whose
-/// region is not its plain geometry.
+/// `Some(None)` when the members do not overlap. `None` when no region is registered or `clip` has a
+/// live effect, whose region is not its plain geometry.
 pub(crate) fn overlap_clip_box(clip: &Node) -> Option<Option<Rect>> {
     CLIP_REGION.get()?;
     if !clip.holds_clip_overlap() || has_effects(clip) {
