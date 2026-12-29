@@ -13755,6 +13755,36 @@ fn paragraph_styles_of_a_large_canvas_match_their_type() {
     }
 }
 
+/// The styles that type of a large canvas is in come back at the document's size, and so do the
+/// lengths of the type, whether it is read beside its page or without one: type put in a style later
+/// has the size of the type that is in it.
+#[test]
+fn styles_of_a_large_canvas_and_their_type_come_back_at_its_size() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharStyle, ParaStyle};
+    let size = (20_000.0, 10_000.0);
+    let run = CharStyle { style_name: Some("Large".into()), size: 180.0, ..CharStyle::default() };
+    let mut doc = in_character_styles(size, &[("Large", json!({"size": 180.0}))], vec![run]);
+    let id = doc.layers[0].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap().id;
+    if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        t.set_paragraph_styles(vec![ParaStyle { style_name: Some("Body".into()), left_indent: 40.0, ..ParaStyle::default() }]);
+    }
+    let page = doc.clone();
+    doc.para_styles = in_paragraph_styles(size, &[("Body", json!({"left_indent": 40.0}))], &[]).para_styles;
+    let (p, _) = private_data(&doc, &opts()).unwrap();
+    let (beside, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389).unwrap();
+    assert!(layers, "{notes:?}");
+    let (on_page, _) = crate::ai_alone_on_page(&p.data, size, 1.389, crate::NameEncoding::default()).unwrap();
+    for (how, read) in [("beside its page", beside), ("on a page of its size", on_page), ("alone", read_back(&doc))] {
+        assert_eq!(character_style_number(&read, "Large", "size"), r3(180.0), "{how}");
+        assert_eq!(r3(paragraph_style_attr(&read, "Body", "left_indent").as_f64().unwrap()), r3(40.0), "{how}");
+        let text = first_type(&read);
+        let run = &text.runs[0].style;
+        assert_eq!((run.style_name.as_deref(), text.para.style_name.as_deref()), (Some("Large"), Some("Body")), "{how}");
+        assert_eq!((r3(run.size), r3(text.para.left_indent), r3(text.xf.as_coeffs()[0])), (r3(180.0), r3(40.0), r3(1.0)), "{how}");
+    }
+}
+
 /// The paragraph styles of a document without type come back. A document with neither, or whose
 /// Normal is as the app has it, has no text document.
 #[test]

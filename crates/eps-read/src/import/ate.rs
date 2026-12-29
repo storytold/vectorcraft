@@ -32,7 +32,7 @@ use craft_geom::path::measured_arclen;
 use craft_geom::{Affine, PathData, Point, Rect};
 use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, QuadBez};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::text::MAX_AKI;
+use vectorcraft_doc::text::{MAX_AKI, round_drawn_length};
 use vectorcraft_doc::{
     Burasagari, CharPosition, CharStyle, Composer, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap,
     LineJoin, Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect, SingleWordJustify, TabAlign,
@@ -3782,10 +3782,29 @@ fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
     (n >= 0.0 && n < sheets.len() as f64 && n.fract() == 0.0).then_some(n as usize)
 }
 
+/// Takes the noise of the multiplication out of the lengths among the attributes `attrs` of a text style
+/// ([`round_drawn_length`]), as type that takes a scale into its lengths has them
+/// ([`TextObject::take_scale`]).
+pub(super) fn tidy_style_lengths(attrs: &mut serde_json::Map<String, serde_json::Value>) {
+    let tidy = |v: &mut serde_json::Value| {
+        if let Some(length) = v.as_f64() {
+            *v = serde_json::json!(round_drawn_length(length));
+        }
+    };
+    for key in
+        ["size", "leading", "baseline_shift", "stroke_width", "left_indent", "right_indent", "first_line_indent", "space_before", "space_after"]
+    {
+        attrs.get_mut(key).into_iter().for_each(tidy);
+    }
+    attrs.get_mut("hyphenation").and_then(|options| options.get_mut("zone")).into_iter().for_each(tidy);
+    let stops = attrs.get_mut("tabs").and_then(serde_json::Value::as_array_mut);
+    stops.into_iter().flatten().filter_map(|stop| stop.get_mut("position")).for_each(tidy);
+}
+
 /// The own scale the text style `name` is defined at: the one `own_scales` gives it
-/// ([`linked_own_scales`]), or else `unlinked`. Where `unlinked` isn't 1, type keeps the lengths of
-/// the data and is drawn larger by its matrix; the Normal style `normal` of the catalog `name` is in,
-/// which new type starts in, is at the document's size there whatever type is in it.
+/// ([`linked_own_scales`]), or else `unlinked`. Where `unlinked` isn't 1, the document is drawn that
+/// many times as large as its data; the Normal style `normal` of the catalog `name` is in, which new
+/// type starts in, is at the document's size there whatever type is in it.
 fn style_scale(name: &str, normal: &str, own_scales: &HashMap<String, f64>, unlinked: f64) -> f64 {
     let starts = unlinked != 1.0 && name == normal;
     own_scales.get(name).copied().filter(|_| !starts).unwrap_or(unlinked)
@@ -3852,7 +3871,7 @@ mod tests {
         assert_eq!(linked_own_scales([(2.0, &text)], true).get(NORMAL_CHAR_STYLE), Some(&2.0));
     }
 
-    /// Where type keeps the lengths of the data, only the Normal style of a style's own catalog is at
+    /// In a document drawn larger than its data, only the Normal style of a style's own catalog is at
     /// the document's size whatever type is in it: a style that has the other catalog's Normal name is
     /// at the scale of the type in it, as any other is.
     #[test]
