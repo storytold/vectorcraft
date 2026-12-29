@@ -1657,12 +1657,20 @@ mod tests {
 
     /// A 3D effect builds nothing from a live object that shows an image, so its Pathfinder effect
     /// joins nothing and the open path loses its fill. Hidden images and plain images outside the
-    /// clipping path are left out. An image's own effects can move it into the clip. A group is
+    /// clipping box are left out. An image's own effects can move it into the clip. A group is
     /// joined whatever it shows.
     #[test]
     fn a_live_object_that_shows_an_image_has_no_faces_to_join() {
-        let image = |visible: bool, xf: Affine| {
-            let pixels = crate::ImageObject { key: "k".into(), width: 2, height: 2, xf, link: None, placement: Default::default(), pixels: None };
+        let image = |visible: bool| {
+            let pixels = crate::ImageObject {
+                key: "k".into(),
+                width: 2,
+                height: 2,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
             let mut n = Node::new(NodeId(13), NodeKind::Image(Box::new(pixels)));
             n.visible = visible;
             Arc::new(n)
@@ -1678,11 +1686,14 @@ mod tests {
             let children = area.into_iter().chain([member]).collect();
             Arc::new(Node::new(NodeId(14), NodeKind::Group { children, clip: clip.is_some() }))
         };
-        let plain = image(true, Affine::IDENTITY);
+        let plain = image(true);
         let mut moving = plain.clone();
         let mut transform = effect("distort.transform");
         transform.params = serde_json::json!({"moveH": 40.0});
-        Arc::make_mut(&mut moving).appearance.effects.push(transform);
+        Arc::make_mut(&mut moving).appearance.effects.push(transform.clone());
+        let mut inner_path = Node::path(NodeId(17), PathData::new(vec![triangle(0.0, true)]), filled());
+        inner_path.appearance.effects.push(transform);
+        let inner = Arc::new(Node::new(NodeId(16), NodeKind::Group { children: vec![Arc::new(inner_path), plain.clone()], clip: true }));
         let effects = [effect("threeD.extrude"), effect("pathfinder.add")];
         for (what, member, joined) in [
             ("an image", plain.clone(), false),
@@ -1690,8 +1701,8 @@ mod tests {
             ("an image in its clipping path", in_group(Some(0.0), plain.clone()), false),
             ("an image outside its clipping path", in_group(Some(40.0), plain), true),
             ("an image moved into its clip by Transform", in_group(Some(40.0), moving), false),
-            ("an image inside the clip bounds but outside the triangle", in_group(Some(0.0), image(true, Affine::translate((7.0, 7.0)))), true),
-            ("a hidden image", image(false, Affine::IDENTITY), true),
+            ("an image outside the outer clip with a visible effect on the inner clipping path", in_group(Some(40.0), inner), true),
+            ("a hidden image", image(false), true),
         ] {
             let kinds = [
                 ("blend", NodeKind::Blend { children: holding(member.clone()), spec: Default::default() }, joined),
