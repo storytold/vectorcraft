@@ -585,7 +585,8 @@ fn a_pan_keeps_the_pictures() {
     use vectorcraft_plugins::{registry, wat as tpl};
 
     let (app, _) = app("Compare");
-    let _steady = (steady_fonts(FontDb::global()), steady_plugins());
+    let fonts = steady_fonts(FontDb::global());
+    let _plugins = steady_plugins();
     let mut comparison = FontComparison::new(&app, &json!({"fonts": two()})).unwrap();
     assert!(comparison.set_next() && comparison.set_next() && comparison.ready());
     let key = PictureKey { serial: comparison.serial, copy: 0 };
@@ -595,11 +596,23 @@ fn a_pan_keeps_the_pictures() {
     assert_ne!(revision(Affine::scale(2.0)), still);
     assert_ne!(revision(Affine::rotate(0.5)), still);
     let id = "test.ui.compare.picture";
-    let effect = tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1);
-    registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
-    let installed = revision(Affine::IDENTITY);
-    assert!(registry::remove(id));
-    assert_ne!(installed, still, "a plug-in was installed");
+    let effect = wat::parse_str(tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1)).unwrap();
+    // The install waits for the plug-in guards of the other tests, and one of them may be waiting to
+    // change the fonts. A font change between the two readings would also redraw the picture, so those
+    // readings are taken again.
+    drop(fonts);
+    let (before, installed) = (0..100)
+        .find_map(|_| {
+            let fonts = vectorcraft_text::layout_inputs();
+            let before = revision(Affine::IDENTITY);
+            registry::install_bytes(&effect).unwrap();
+            let installed = revision(Affine::IDENTITY);
+            let same_fonts = vectorcraft_text::layout_inputs() == fonts;
+            assert!(registry::remove(id));
+            same_fonts.then_some((before, installed))
+        })
+        .expect("the fonts settle");
+    assert_ne!(installed, before, "a plug-in was installed");
 }
 
 /// The pictures are converted into the monitor's profile as the canvas is.
