@@ -921,6 +921,28 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Opt
     })
 }
 
+/// Resolves the move zone, using tab placement for a center move with `before`.
+fn move_zone(params: &Value) -> Result<&str, String> {
+    let zone = match params.get("zone") {
+        None | Some(Value::Null) => "center",
+        Some(zone) => zone.as_str().ok_or_else(|| format!("zone must be a string, not `{zone}`"))?,
+    };
+    if zone.eq_ignore_ascii_case("tab") || (zone.eq_ignore_ascii_case("center") && params.get("before").is_some_and(|value| !value.is_null())) {
+        return Ok("tab");
+    }
+    Ok(zone)
+}
+
+/// Reads a floating rect and checks that its components are finite as `f32`.
+fn float_rect_param(params: &Value) -> Result<[f32; 4], String> {
+    let rect: [f32; 4] =
+        serde_json::from_value(params.get("rect").cloned().unwrap_or_default()).map_err(|e| format!("rect must be [x, y, width, height]: {e}"))?;
+    if !rect.iter().all(|value| value.is_finite()) {
+        return Err("rect holds a number that is too large".into());
+    }
+    Ok(rect)
+}
+
 /// `ui.dock`, the other shape of the docking commands: `{action}` is `window.panel.layout`, and
 /// `{operation, …}` runs the `window.panel` command the operation names. `move` puts the panel in
 /// `target`'s `zone` (center when none), as a tab before `before` when one is given; `float` and
@@ -935,18 +957,12 @@ fn ui_dock(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
         "open" | "activate" => shared_command(app, "window.panel.activate", &json!({"panel": panel})),
         "close" => shared_command(app, "window.panel.close", &json!({"panel": panel})),
         "move" => {
-            let before = params.get("before");
-            let zone = params.get("zone").and_then(Value::as_str);
-            let zone = match (zone, before) {
-                (None | Some("center" | "Center" | "tab"), Some(_)) => "tab",
-                (zone, _) => zone.unwrap_or("center"),
-            };
-            let move_params = json!({"panel": panel, "anchor": params.get("target"), "zone": zone, "before": before});
+            let zone = move_zone(params)?;
+            let move_params = json!({"panel": panel, "anchor": params.get("target"), "zone": zone, "before": params.get("before")});
             shared_command(app, "window.panel.move", &move_params)
         }
         "float" | "moveFloating" => {
-            let [x, y, width, height]: [f32; 4] = serde_json::from_value(params.get("rect").cloned().unwrap_or_default())
-                .map_err(|e| format!("rect must be [x, y, width, height]: {e}"))?;
+            let [x, y, width, height] = float_rect_param(params)?;
             float_or_dock(app, "window.panel.float", &json!({"panel": panel, "x": x, "y": y, "width": width, "height": height}))
         }
         "setStackOpen" => {
@@ -955,6 +971,28 @@ fn ui_dock(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
         }
         "resizeStack" | "resizeSplit" => Err(format!("ui.dock `{operation}` is not available in VectorCraft")),
         other => Err(format!("unknown ui.dock operation `{other}`")),
+    }
+}
+
+/// Refuses to open panel `panel` when it would show no content: the app does not know the id ([`registered`]), its
+/// toolbar or tool group is gone, or its panel plug-in is not installed. A panel the layout holds already is not opened,
+/// so it passes, and so does a library panel: [`crate::panels::library_panel::tidy`] closes one whose library is gone.
+fn check_opens(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
+    if layout_of(&app.ui).contains(&panel.to_owned()) {
+        return Ok(());
+    }
+    let rail_gone = || is_rail(panel) && !rail_owner(&app.ui, panel).is_some_and(|owner| crate::toolbar::has_rail(app, &owner));
+    if !registered(panel) || rail_gone() {
+        return Err(format!("unknown panel `{panel}`"));
+    }
+    crate::panels::plugin_panel::parse(panel).map_or(Ok(()), crate::panels::plugin_panel::check_panel_plugin)
+}
+
+/// The panel `action` puts in the layout when the layout does not hold it; every other action refuses such a panel.
+fn opened_by(action: &Action<String>) -> Option<&str> {
+    match action {
+        Action::Open { panel, .. } | Action::OpenAt { panel, .. } | Action::Float { panel, .. } => Some(panel),
+        _ => None,
     }
 }
 
@@ -1454,8 +1492,12 @@ fn shared_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<
     shared_command_with(app, id, params, Extra::default())
 }
 
-/// `window.panel.layout`: runs the layout `action` and shows the panel it opens or activates.
+/// `window.panel.layout`: runs the layout `action` and shows the panel it opens or activates. An action that opens a
+/// panel with no content to show is refused ([`check_opens`]).
 fn layout_command(app: &mut VectorcraftApp, action: Action<String>) -> Result<Value, String> {
+    if let Some(panel) = opened_by(&action) {
+        check_opens(app, panel)?;
+    }
     let reveal = match &action {
         Action::Activate { panel, .. } | Action::Open { panel, .. } => {
             check_panel_reveal(app, panel)?;
@@ -1496,6 +1538,7 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         check_panel_reveal(app, &panel)?;
     }
     if !matches!(id, "window.panel.close" | "window.panel.minimize") {
+        check_opens(app, &panel)?;
         show_alone(app, &panel);
     }
     let os_windows = float_host(app);

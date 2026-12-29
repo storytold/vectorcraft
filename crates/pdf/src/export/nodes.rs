@@ -7,7 +7,7 @@ use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::{MaskId, NodeId, OpacityMask};
-use vectorcraft_effects::{PieceBoxes, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes, WarpSeams};
+use vectorcraft_effects::{ElementSeams, PieceBoxes, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes, WarpSeams};
 
 use crate::tags::{Around, Tag, Tagging};
 
@@ -922,6 +922,23 @@ impl Exporter<'_> {
     /// they are in, as a knockout group that is isolated when `isolated`.
     #[inline(never)]
     fn image_pieces(&mut self, s: &mut Surface, elements: Vec<(&Node, Measured)>, page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
+        if fill.is_none()
+            && let Some((mode, plain)) = self.evenly_blended(&elements)
+        {
+            if isolated {
+                s.push_isolated();
+            }
+            s.push_blend_mode(blend(mode));
+            s.push_isolated();
+            let elements = plain.iter().zip(elements).map(|(c, (_, measured))| (c, measured)).collect();
+            self.image_pieces(s, elements, page, false, None);
+            s.pop();
+            s.pop();
+            if isolated {
+                s.pop();
+            }
+            return;
+        }
         // The pieces as the document has them, whose outlines tell whether an image was moved.
         let cut: Vec<&Node> = elements.iter().map(|(c, _)| *c).collect();
         let unread = {
@@ -966,6 +983,25 @@ impl Exporter<'_> {
         }
     }
 
+    /// The blend mode that all the pieces of a mesh-warped image (`elements`) have, and the pieces without
+    /// it. In one group with that blend mode they need no PDF knockout group and no mask over opaque
+    /// overlaps. `None` when a piece can't have its blend mode on the group
+    /// ([`vectorcraft_effects::blends_with_its_group`]) or still mixes with what is below it.
+    fn evenly_blended(&self, elements: &[(&Node, Measured)]) -> Option<(BlendMode, Vec<Node>)> {
+        let mode = elements.first()?.0.blend;
+        let even = |c: &Node| c.blend == mode && vectorcraft_effects::blends_with_its_group(c, mode);
+        if elements.len() < 2 || !elements.iter().all(|(c, _)| even(c)) {
+            return None;
+        }
+        let plain = |c: &Node| {
+            let mut c = c.clone();
+            c.blend = BlendMode::Normal;
+            (!self.mixes_below(&c)).then_some(c)
+        };
+        let plain = elements.iter().map(|(c, _)| plain(c)).collect::<Option<Vec<_>>>()?;
+        Some((mode, plain))
+    }
+
     /// How the pieces of a mesh-warped image knock out the pieces below them: `cut` as the document has
     /// them and `elements` as they are drawn, `over_fill` over the fill of a clipping path.
     /// A PDF knockout group (`/K`) lets a piece mix with the art below the group along its antialiased
@@ -983,7 +1019,7 @@ impl Exporter<'_> {
         let mix = mixes.iter().skip(1).any(|m| *m);
         let by_outline = elements.iter().enumerate().all(|(i, (c, _))| !c.knockout_shape || unread.is_some_and(|unread| !unread[i]));
         let clips = |c: &Node| c.extras().mask.as_deref().is_none_or(|m| m.disabled) || vectorcraft_effects::clipped_warp_piece(c).is_some();
-        let erases_as_painted = |c: &Node| paints_within_knockout_outline(c) || c.knockout_shape && clip_paints_opaque(c);
+        let erases_as_painted = |c: &Node| vectorcraft_effects::paints_within_knockout_outline(c) || c.knockout_shape && clip_paints_opaque(c);
         let can_knock_out = mix && by_outline && elements.iter().enumerate().all(|(i, (c, _))| clips(c) && (i == 0 || erases_as_painted(c)));
         let look = can_show || mix && !can_knock_out;
         let masks: Vec<Option<PieceMask>> =
@@ -1064,7 +1100,11 @@ impl Exporter<'_> {
     /// none), or no masks, with a warning, when the group is written as a PDF knockout group.
     #[inline(never)]
     fn element_masks(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], areas: &[KnockoutArea], page: Rect) -> Option<ElementMasks> {
-        let MaskedElements { above, mixes, mut objects } = match knockout_masks(self.brush_search(), elements) {
+        let planned = {
+            let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
+            knockout_masks(self.brush_search(), elements, under.as_ref(), self.downsampled())
+        };
+        let MaskedElements { above, mixes, mut objects } = match planned {
             Ok(masks) => masks,
             Err(warning) => {
                 self.warn(warning);
@@ -3868,15 +3908,25 @@ struct MaskedElements {
 /// it whose knockout shapes' boxes ([`shape_box`]) overlap its own, up to the topmost that does not
 /// paint as its knockout shape ([`paints_as_shape`]) or that can blend with or overprint the
 /// elements below it. The elements over that one leave as much of what is below when they are
-/// drawn. The warning to give instead
+/// drawn. A piece of a mesh-warped image is not in the mask of a lower piece that it covers with opaque
+/// pixels ([`ElementSeams`]), whose alpha `under` can give. The warning to give instead
 /// ([`KNOCKOUT_SHAPES`]) when there are more than [`MAX_MASKED_ELEMENTS`] elements or the masks
 /// would draw more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects, or ([`KNOCKOUT_BRUSHES`]) when an
 /// element that overlaps one below it draws a brushed stroke ([`BrushSearch`]), whose brush art the
 /// object count leaves out.
-fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Result<MaskedElements, &'static str> {
+fn knockout_masks(
+    mut search: BrushSearch,
+    elements: &[(&Node, Measured)],
+    under: Option<&vectorcraft_effects::PieceAlpha>,
+    resampled: bool,
+) -> Result<MaskedElements, &'static str> {
     if elements.len() > MAX_MASKED_ELEMENTS {
         return Err(KNOCKOUT_SHAPES);
     }
+    let seams = ElementSeams::new(search.doc, &elements.iter().map(|(c, _)| *c).collect::<Vec<_>>(), under, false, resampled);
+    // The elements whose knockout shapes can be partly transparent.
+    let clear: Vec<bool> =
+        elements.iter().map(|(c, _)| seams.any() && c.knocked_out_outline().is_none() && !shape_is_coverage(c, &|_| false)).collect();
     let count = |c: &Node| {
         let left_out = c.extras().mask.as_deref().filter(|m| m.disabled || !c.knockout_shape);
         c.count_with_masks() - left_out.map_or(0, |m| m.art.count_with_masks())
@@ -3907,6 +3957,12 @@ fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Re
         while above.last().is_some_and(|&j| paints_as_shape(elements[j].0) && !mixes[j]) {
             above.pop();
         }
+        // Where the mask of element `k` leaves part of both pieces, the lower one shows through `j`. A
+        // third piece does that along its edge only, while a held `j` leaves a light line along its own.
+        let fades = |j: usize, k: usize| {
+            clear[k] && (mixes[k] || !paints_as_shape(elements[k].0)) && shapes[j].zip(shapes[k]).is_none_or(|(a, b)| rects_overlap(a, b))
+        };
+        let above = seams.masking(i, above, |j| mixes[j], fades);
         for &j in &above {
             objects = objects.checked_add(counts[j]).filter(|&o| o <= MAX_KNOCKOUT_MASK_OBJECTS).ok_or(KNOCKOUT_SHAPES)?;
         }
@@ -4275,20 +4331,6 @@ fn one_paint(n: &Node) -> bool {
         plain && i.effects().is_empty() && matches!(i.paint(), Paint::Solid { .. })
     });
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.effects.is_empty() && simple && items.next().is_none()
-}
-
-/// Whether the appearance and the clipping path of `piece` paint nothing outside its knockout outline.
-fn paints_within_knockout_outline(piece: &Node) -> bool {
-    let appearance = &piece.appearance;
-    if appearance.effects.iter().any(|e| e.visible)
-        || appearance.items.iter().any(|i| i.visible() && (!i.paint().is_none() || i.effects().iter().any(|e| e.visible)))
-    {
-        return false;
-    }
-    piece.clipping_path().is_none_or(|clip| {
-        let paint = clip.clip_paint();
-        paint.stroke.is_none() && paint.background.is_none()
-    })
 }
 
 /// Whether the clipping path of `piece` paints opaquely wherever it paints outside the clip: its
@@ -5420,7 +5462,7 @@ mod tests {
         let measured = || Measured { bounds: below.geometric_bounds(), members: vec![] };
         group.opacity = 0.5;
         let masks = |group: &Node| {
-            knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())]).map(|m| m.above)
+            knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())], None, false).map(|m| m.above)
         };
         assert_eq!(masks(&group), Ok(vec![vec![1], vec![]]), "the solid samples replace the brushed paint and fit the knockout budget");
 
