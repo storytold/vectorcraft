@@ -2,7 +2,7 @@ use super::*;
 use crate::testutil::*;
 use crate::{Mods, ScreenFrame};
 use craft_geom::Vec2;
-use vectorcraft_doc::{Guide, Selection};
+use vectorcraft_doc::{Guide, Selection, Unit};
 
 fn ev(kind: PointerKind, x: f64, y: f64, mods: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(mods)
@@ -800,6 +800,30 @@ fn ruler_guide_readouts_count_from_the_active_artboard_with_artboard_rulers() {
     }
 }
 
+/// Rulers that count from another zero point, with another spacing on each axis (video rulers), take the guide dragged
+/// with Shift, new or moved, onto their ticks. Without Shift it stays where the pointer is.
+#[test]
+fn shift_puts_a_guide_on_the_ticks_the_rulers_show() {
+    let d = guides_doc();
+    let mut s = Selection::default();
+    s.set_guides([gid(&d, 0)]);
+    let p = paint();
+    let ticks = crate::RulerTicks { zero: Point::new(37.0, 53.0), spacing: Vec2::new(9.0, 10.0) };
+    let c = ToolContext { ruler_ticks: Some(ticks), unit: Unit::Millimeters, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let shift = Mods { shift: true, ..Default::default() };
+    for (vertical, want) in [(true, 37.0 + 21.0 * 9.0), (false, 53.0 + 18.0 * 10.0)] {
+        let mut new = NewGuide::new(&c, vertical, None);
+        let at =
+            |new: &mut NewGuide, mods| guide_preview_position(&new.pointer(&c, &ev(PointerKind::Drag, 224.0, 236.0, mods), true), vertical, None);
+        assert_eq!(at(&mut new, Mods::default()), if vertical { 224.0 } else { 236.0 });
+        assert_eq!(at(&mut new, shift), want, "vertical {vertical}");
+    }
+    let mut moved = GuideEdit::default();
+    moved.press(&c, &ev(PointerKind::Down, 300.0, 50.0, Mods::default()));
+    let a = moved.pointer(&c, &ev(PointerKind::Drag, 224.0, 50.0, shift)).unwrap();
+    assert_eq!(guide_preview_position(&a, true, Some(300.0)), 37.0 + 21.0 * 9.0);
+}
+
 /// A ruler guide at 45° through (300, 300) is picked along its whole line, far past the artboard
 /// too, shows a pointer square to it, drags square to it, is taken by a marquee it crosses, and
 /// pulls a point onto it with Snap to Point.
@@ -895,6 +919,29 @@ fn angled_guide_cursor_rounds_the_combined_guide_and_view_turn() {
     let (s, p) = (Selection::default(), paint());
     let cx = ToolContext { screen: turned_view(-20.0), ..cx(&d, &s, &p) };
     assert_eq!(GuideEdit::default().cursor(&cx, guide.point_at(0.0)), Some(Cursor::ResizeNwSe));
+}
+
+/// The dragged origin keeps its targets while the window stays the same, and gathers them again once
+/// it shows other art.
+#[test]
+fn the_dragged_origin_gathers_its_targets_again_when_the_window_changes() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    // A window at 100 % whose left edge is at `x`: at 300 the rect, right of 100 and left of 200, is out of it.
+    let window = |x: f64| {
+        let origin = Point::new(x, 0.0);
+        let screen = ScreenFrame { origin, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0), bars: (0.0, 0.0) };
+        ToolContext { screen: Some(screen), ..cx(&d, &s, &p) }
+    };
+    let (away, shown) = (window(300.0), window(0.0));
+    crate::guides::DRAWING_GATHERS.with(|gathers| gathers.set(0));
+    let mut origin = OriginDrag::default();
+    let (at, line) = (Point::new(450.0, 101.0), Point::new(450.0, 100.0));
+    for (c, want, gathers) in [(&away, at, 1), (&away, at, 1), (&shown, line, 2), (&shown, line, 2), (&away, at, 3)] {
+        assert_eq!(origin.pointer(c, Some(at)), Some(want));
+        assert_eq!(origin.overlays().is_empty(), want == at);
+        assert_eq!(crate::guides::DRAWING_GATHERS.with(|gathers| gathers.get()), gathers);
+    }
 }
 
 /// The art's targets are gathered when a guide drag starts with the grid off. Snap to Grid turned

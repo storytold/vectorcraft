@@ -27,7 +27,7 @@ fn import_one(body: &str, dir: Option<&PathBuf>) -> (Document, ImageObject) {
     let read = |path: &str| std::fs::read(path).ok().map(|b| (b, LinkInfo::new(path)));
     let folder = dir.map(|d| d.to_string_lossy().into_owned());
     let (d, w) = match &folder {
-        Some(f) => import_with(&svg(body), &ImportOptions { folder: Some(f), read: Some(&read) }).unwrap(),
+        Some(f) => import_with(&svg(body), &ImportOptions { folder: Some(f), file: None, read: Some(&read) }).unwrap(),
         None => import_with_report(&svg(body)).unwrap(),
     };
     assert!(w.is_empty(), "{w:?}");
@@ -249,6 +249,28 @@ fn a_cmyk_tiff_keeps_its_inks_turned_or_not() {
     }
 }
 
+/// A CMYK BigTIFF keeps its inks and profile when linked or embedded in SVG.
+#[test]
+fn a_cmyk_bigtiff_imports_with_its_inks_and_profile() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    use vectorcraft_color::cms::{FOGRA51_CMYK, icc_bytes};
+
+    let icc = icc_bytes(FOGRA51_CMYK).unwrap();
+    let pixels = [10, 20, 30, 40, 50, 60, 70, 80];
+    let img = Image::from_raw(2, 1, ChannelLayout::Cmyk, SampleType::U8, pixels.to_vec()).unwrap().with_icc(Some(icc.to_vec()));
+    let tif = encode(&img, Format::Tiff, &EncodeOptions { tiff_bigtiff: true, ..Default::default() }).unwrap();
+    let dir = folder("cmyk-bigtiff");
+    std::fs::write(dir.join("scan.tif"), &tif).unwrap();
+    let data = format!("data:;base64,{}", base64_encode(&tif));
+    for (href, linked) in [("scan.tif", true), (data.as_str(), false)] {
+        let (d, im) = import_one(&format!(r#"<image href="{href}" width="20" height="10"/>"#), Some(&dir));
+        let blob = &d.images[&im.key];
+        assert_eq!(im.link.is_some(), linked);
+        assert_eq!(blob.cmyk().map(|inks| inks.data).as_deref(), Some(pixels.as_slice()), "linked={linked}");
+        assert_eq!(blob.icc_of_cmyk_image().as_deref(), Some(icc.as_ref()), "linked={linked}");
+    }
+}
+
 /// A gray TIFF with an alpha channel, which the image decoder can't read, imports as Open and
 /// Place read it, with its transparency: upright, and turned by Orientation 6.
 #[test]
@@ -289,27 +311,98 @@ fn a_cmyk_tiff_with_alpha_converts_through_its_profile() {
     }
 }
 
-/// A turned TIFF whose header claims more strips than the decoder can count (2^31 + 1 rows a
-/// strip each, times 5 planes) is refused without a panic: linked, it is a placeholder with a
-/// warning; as a data URL, it is left out.
+/// An image that is a TIFF with an extra channel besides its alpha comes in with a warning that the
+/// channel isn't shown, one with alpha alone without it.
 #[test]
-fn a_tiff_with_more_strips_than_can_be_counted_is_refused() {
-    let mut tif = tiff(3, 1 << 31 | 1, 5, &[0; 30], 6);
-    tif[ROWS_AT..ROWS_AT + 4].copy_from_slice(&1u32.to_le_bytes());
-    tif[PLANAR_AT..PLANAR_AT + 2].copy_from_slice(&2u16.to_le_bytes());
-    assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&tif), Some((3, 1 << 31 | 1)));
-    let dir = folder("oversized");
-    std::fs::write(dir.join("huge.tif"), &tif).unwrap();
+fn a_tiff_with_a_channel_that_is_not_shown_adds_a_warning() {
+    let warned = |extra: &[u16]| {
+        let channels = vec![vec![100; 4]; 3 + extra.len()];
+        let tiff = vectorcraft_testkit::tiff::Tiff { width: 2, height: 2, photometric: 2, bits: 8, extra, channels: &channels, ..Default::default() };
+        let href = format!("data:image/tiff;base64,{}", base64_encode(&vectorcraft_testkit::tiff::tiff(&tiff)));
+        let (d, w) = import_with(&svg(&format!(r#"<image href="{href}" width="20" height="20"/>"#)), &ImportOptions::default()).unwrap();
+        assert_eq!(images(&d).len(), 1, "{extra:?}");
+        w.iter().any(|w| w == "extra channels of TIFF images aren't shown")
+    };
+    assert!(warned(&[0]), "a channel that isn't alpha");
+    assert!(warned(&[2, 0]), "one after the alpha");
+    assert!(!warned(&[2]), "alpha alone");
+}
+
+/// A linked TIFF with an extra channel warns only when the image is drawn.
+#[test]
+fn a_linked_tiff_with_an_extra_channel_warns_when_drawn() {
+    let channels = [vec![100; 4], vec![100; 4], vec![100; 4], vec![100; 4]];
+    let tiff =
+        vectorcraft_testkit::tiff::Tiff { width: 2, height: 2, photometric: 2, bits: 8, extra: &[0], channels: &channels, ..Default::default() };
+    let dir = folder("extra-channel");
+    std::fs::write(dir.join("scan.tif"), vectorcraft_testkit::tiff::tiff(&tiff)).unwrap();
     let read = |path: &str| std::fs::read(path).ok().map(|b| (b, LinkInfo::new(path)));
     let f = dir.to_string_lossy();
-    let (d, w) =
-        import_with(&svg(r#"<image href="huge.tif" width="20" height="40"/>"#), &ImportOptions { folder: Some(&f), read: Some(&read) }).unwrap();
-    assert!(w.iter().any(|w| w.contains("huge.tif") && w.contains("is not an image VectorCraft reads")), "{w:?}");
-    let [(_, im)] = images(&d)[..] else { panic!("{} images", images(&d).len()) };
-    assert!(d.images[&im.key].is_proxy(), "a placeholder");
-    let data = format!("data:image/tiff;base64,{}", base64_encode(&tif));
-    let (d, _) = import_with_report(&svg(&format!(r#"<image href="{data}" width="20" height="40"/>"#))).unwrap();
+    let opts = ImportOptions { folder: Some(&f), file: None, read: Some(&read) };
+    let image = r#"<image href="scan.tif" width="20" height="20"/>"#;
+    let warning = "extra channels of TIFF images aren't shown";
+
+    let (d, w) = import_with(&svg(image), &opts).unwrap();
+    assert_eq!(images(&d).len(), 1);
+    assert!(w.iter().any(|w| w == warning), "{w:?}");
+
+    let (d, w) = import_with(&svg(&format!("<defs>{image}</defs>")), &opts).unwrap();
     assert!(images(&d).is_empty());
+    assert!(!w.iter().any(|w| w == warning), "{w:?}");
+}
+
+/// A turned TIFF whose header claims more strips than the decoder can count (2^31 + 1 rows a
+/// strip each, times 5 planes) or than it is given (3,000,000 rows) is refused without a panic:
+/// linked, it is a placeholder with a warning; as a data URL, it is left out with one. The warning
+/// says it is too large only when its pixels are more than may be decoded.
+#[test]
+fn a_tiff_with_more_strips_than_can_be_counted_is_refused() {
+    let dir = folder("oversized");
+    let read = |path: &str| std::fs::read(path).ok().map(|b| (b, LinkInfo::new(path)));
+    let f = dir.to_string_lossy();
+    let opts = ImportOptions { folder: Some(&f), file: None, read: Some(&read) };
+    for (rows, linked, embedded) in [
+        (1 << 31 | 1, "is too large for the available memory", "images were left out: they are too large for the available memory"),
+        (3_000_000, "is not an image VectorCraft reads", "images were left out: their data URLs are damaged"),
+    ] {
+        let mut tif = tiff(3, rows, 5, &[0; 30], 6);
+        tif[ROWS_AT..ROWS_AT + 4].copy_from_slice(&1u32.to_le_bytes());
+        tif[PLANAR_AT..PLANAR_AT + 2].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&tif), Some((3, rows)));
+        std::fs::write(dir.join("huge.tif"), &tif).unwrap();
+        let (d, w) = import_with(&svg(r#"<image href="huge.tif" width="20" height="40"/>"#), &opts).unwrap();
+        assert!(w.iter().any(|w| w.contains("huge.tif") && w.contains(linked)), "{rows}: {w:?}");
+        let [(_, im)] = images(&d)[..] else { panic!("{rows}: {} images", images(&d).len()) };
+        assert!(d.images[&im.key].is_proxy(), "{rows}: a placeholder");
+        let data = format!("data:image/tiff;base64,{}", base64_encode(&tif));
+        let (d, w) = import_with_report(&svg(&format!(r#"<image href="{data}" width="20" height="40"/>"#))).unwrap();
+        assert!(images(&d).is_empty(), "{rows}");
+        assert!(w.iter().any(|w| w.starts_with(embedded)), "{rows}: {w:?}");
+    }
+}
+
+/// A TIFF whose header gives more pixels than may be decoded is called too large, not damaged or of a
+/// type that isn't read: linked, it is a placeholder; as a data URL, it is left out.
+#[test]
+fn a_tiff_of_too_many_pixels_is_called_too_large_linked_or_not() {
+    for orientation in [1, 6] {
+        let tif = tiff(40_000, 40_000, 1, &[0; 30], orientation);
+        assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&tif), None, "its strips can be counted");
+        let read = |path: &str| path.ends_with("large.tif").then(|| (tif.clone(), LinkInfo::new(path)));
+        let opts = ImportOptions { folder: Some("/f"), file: None, read: Some(&read) };
+        let import = |href: &str| import_with(&svg(&format!(r#"<image href="{href}" width="20" height="20"/>"#)), &opts).unwrap();
+        let (d, w) = import("large.tif");
+        assert_eq!(
+            w,
+            ["linked image 'large.tif' is too large for the available memory: a placeholder keeps its place until it is relinked"],
+            "orientation {orientation}"
+        );
+        let [(_, im)] = images(&d)[..] else { panic!("{} images", images(&d).len()) };
+        assert!(d.images[&im.key].is_proxy(), "a placeholder");
+        let (d, w) = import(&format!("data:image/tiff;base64,{}", base64_encode(&tif)));
+        assert!(images(&d).is_empty(), "orientation {orientation}");
+        assert_eq!(w, ["images were left out: they are too large for the available memory"], "orientation {orientation}");
+    }
 }
 
 /// A turned JPEG inside an SVG shown as an image is turned too.

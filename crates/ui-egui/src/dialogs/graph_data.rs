@@ -5,7 +5,7 @@
 //! with a click and edited in the entry box above the sheet: Enter writes the text into the cell and
 //! moves down, Tab off the box moves right, Shift with either the other way, and the arrow keys move
 //! between the sheet's cells. Pasting tab- or line-separated text into the sheet fills the cells from
-//! the picked one. Import Data reads a tab-separated text file, Transpose row/column swaps rows and
+//! the picked one. Import Data reads a text file separated by tabs, semicolons or commas, Transpose row/column swaps rows and
 //! columns, Switch x/y swaps a scatter graph's y and x columns, Cell Style sets the number of
 //! decimals the sheet shows and the width of every column, dragging a column's right edge sets that
 //! column's width (in whole digits, 0 to 20, as Cell Style), and Revert reads the graph's data
@@ -28,7 +28,7 @@ use craft::table::ui::{
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, PaintUi, Politeness, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, PaintUi, Politeness, Props as _, Show as _, ShowContainer as _, WrapWidth};
 use craft::ui::dialog::{
     DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, serde_fields, set_serde_field,
 };
@@ -258,7 +258,7 @@ pub(crate) fn data_from_grid(grid: &Grid) -> Value {
     vectorcraft_engine::cmd::graph_data_from_grid(grid)
 }
 
-/// Text from a file or the clipboard as cells ([`vectorcraft_engine::cmd::graph_grid_from_text`]).
+/// Text from a file as cells ([`vectorcraft_engine::cmd::graph_grid_from_text`]).
 pub(crate) fn grid_from_text(text: &str) -> Grid {
     vectorcraft_engine::cmd::graph_grid_from_text(text)
 }
@@ -339,9 +339,10 @@ fn replace_grid(sheet: &mut Sheet, g: Grid) {
     sheet.grid = g;
 }
 
-/// Paste: text with tabs or line breaks fills the cells from the cell `at`.
+/// Paste: text with tabs or line breaks fills the cells from the cell `at`
+/// ([`vectorcraft_engine::cmd::graph_block_from_text`]).
 fn paste_block(sheet: &mut Sheet, at: (usize, usize), text: &str) {
-    for (r, row) in grid_from_text(text).into_iter().enumerate() {
+    for (r, row) in vectorcraft_engine::cmd::graph_block_from_text(text, at).into_iter().enumerate() {
         for (c, t) in row.into_iter().enumerate() {
             set_cell_at(sheet, at.0 + r, at.1 + c, &t);
         }
@@ -603,11 +604,39 @@ fn digits(typed: Option<f64>, max: u64) -> Option<u64> {
     typed.filter(|n| n.is_finite()).map(|n| n.round().clamp(0.0, max as f64) as u64)
 }
 
-/// Draws the entry box with the sheet's buttons, Cell Style and the sheet itself.
+/// The Column Width caption and its field, which sets the width of every column.
+fn column_width(ui: &mut egui::Ui, units: &Units, values: &mut Sheet, lines: &mut Lines) {
+    Text::new(tl!("Column Width:")).show(ui);
+    let field = whole(units, tl!("Column Width"), width(values), MAX_WIDTH).show(ui);
+    let events = &field.edit.events;
+    if events.began() {
+        lines.width_from = Some((values.width, values.widths.clone()));
+    }
+    if let Some(reason) = events.cancel_reason() {
+        // A user rollback restores Cell Style's width and the columns' own widths; other cancels keep the host's values.
+        if let Some((shown, own)) = lines.width_from.take().filter(|_| matches!(reason, CancelReason::Escape | CancelReason::Blur)) {
+            values.width = shown;
+            values.widths = own;
+        }
+    } else {
+        // A value entered with Enter sets every column, also when it is the width shown. Leaving the
+        // field without a new value keeps the columns' own widths.
+        let typed = digits(events.value().copied().flatten(), MAX_WIDTH);
+        if typed.is_some() || field.edit.submitted {
+            set_width(values, typed.unwrap_or_else(|| width(values)));
+        }
+        if events.ended().is_some() {
+            lines.width_from = None;
+        }
+    }
+}
+
+/// Draws the entry box with the sheet's buttons, Cell Style and the sheet itself. The controls above the sheet take more
+/// lines in a window too narrow for them.
 fn body(ui: &mut egui::Ui, values: &mut Sheet, pane: &mut Pane<'_>) -> bool {
     let Pane { state, entry, lines, actions, scatter, can_import } = pane;
     let units = Env::of(ui).units();
-    Row::new().show(ui, |ui, _| {
+    Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
         let edit = TextField::new(tl!("Cell Value"), Bind::bound(&mut entry.text)).submits().show(ui);
         if edit.submitted {
             let step = if edit.submit_mods.shift { CellDirection::Up } else { CellDirection::Down };
@@ -634,40 +663,21 @@ fn body(ui: &mut egui::Ui, values: &mut Sheet, pane: &mut Pane<'_>) -> bool {
         }
     });
     // Cell Style: decimals shown and the columns' width in digits.
-    Row::new().show(ui, |ui, _| {
-        let on = Checkbox::new(Bind::given(values.decimals.is_some())).label(tl!("Number of Decimals:")).show(ui).value().copied();
-        if let Some(on) = on {
-            values.decimals = on.then_some(DEFAULT_DECIMALS);
-        }
-        let field = whole(&units, tl!("Number of Decimals"), values.decimals.unwrap_or(DEFAULT_DECIMALS), MAX_DECIMALS)
-            .enabled(values.decimals.is_some())
-            .show(ui);
-        if let Some(n) = digits(field.edit.events.landed().copied().flatten(), MAX_DECIMALS) {
-            values.decimals = Some(n);
-        }
-        Text::new(tl!("Column Width:")).show(ui);
-        let field = whole(&units, tl!("Column Width"), width(values), MAX_WIDTH).show(ui);
-        let events = &field.edit.events;
-        if events.began() {
-            lines.width_from = Some((values.width, values.widths.clone()));
-        }
-        if let Some(reason) = events.cancel_reason() {
-            // A user rollback restores Cell Style's width and the columns' own widths; other cancels keep the host's values.
-            if let Some((shown, own)) = lines.width_from.take().filter(|_| matches!(reason, CancelReason::Escape | CancelReason::Blur)) {
-                values.width = shown;
-                values.widths = own;
+    Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
+        // Each caption and its field go to the next line together.
+        Row::new().show(ui, |ui, _| {
+            let on = Checkbox::new(Bind::given(values.decimals.is_some())).label(tl!("Number of Decimals:")).show(ui).value().copied();
+            if let Some(on) = on {
+                values.decimals = on.then_some(DEFAULT_DECIMALS);
             }
-        } else {
-            // A value entered with Enter sets every column, also when it is the width shown. Leaving the
-            // field without a new value keeps the columns' own widths.
-            let typed = digits(events.value().copied().flatten(), MAX_WIDTH);
-            if typed.is_some() || field.edit.submitted {
-                set_width(values, typed.unwrap_or_else(|| width(values)));
+            let field = whole(&units, tl!("Number of Decimals"), values.decimals.unwrap_or(DEFAULT_DECIMALS), MAX_DECIMALS)
+                .enabled(values.decimals.is_some())
+                .show(ui);
+            if let Some(n) = digits(field.edit.events.landed().copied().flatten(), MAX_DECIMALS) {
+                values.decimals = Some(n);
             }
-            if events.ended().is_some() {
-                lines.width_from = None;
-            }
-        }
+        });
+        Row::new().show(ui, |ui, _| column_width(ui, &units, values, lines));
     });
     lines.sync(extent(values, active(state)), values);
     let model = SheetModel { sheet: values, rows: &lines.rows, columns: &lines.columns };
@@ -1293,6 +1303,11 @@ mod tests {
             paste_block(&mut d.sheet, active(&d.state), "8\t9\n10\t11\n");
             load(&d.sheet, &d.state, &mut d.entry);
             assert_eq!((cell_of(&d.sheet.grid, 1, 1), cell_of(&d.sheet.grid, 2, 2), d.entry.text.clone()), ("8".into(), "11".into(), "8".into()));
+            // Values with a decimal comma get a point, and labels stay as they are, by the cells they go into.
+            paste_block(&mut d.sheet, (1, 1), "1,5;2\n3;4,5\n");
+            assert_eq!((cell_of(&d.sheet.grid, 1, 1), cell_of(&d.sheet.grid, 2, 2)), ("1.5".into(), "4.5".into()));
+            paste_block(&mut d.sheet, (1, 0), "2,5;2\n3,5;4,5\n");
+            assert_eq!((cell_of(&d.sheet.grid, 2, 0), cell_of(&d.sheet.grid, 2, 1)), ("3,5".into(), "4.5".into()));
             replace_grid(&mut d.sheet, vec![]);
         });
         // Revert reads the graph again.

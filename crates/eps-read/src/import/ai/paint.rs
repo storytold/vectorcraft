@@ -3,9 +3,10 @@
 //! - Colours: `g`/`G` grey (1 is white), `k`/`K` CMYK, `x`/`X` a named CMYK colour at a tint
 //!   (`c m y k (name) tint`; tint 0 is the full colour), `Xa`/`XA` RGB (`c m y k r g b`, the CMYK
 //!   values its equivalent), `Xx`/`XX` a named colour of any model
-//!   (`c m y k [r g b | L a b] (name) tint type`, type 0 CMYK, 1 RGB, 2 Lab), `Xk`/`XK` a global
-//!   process colour (its operands as `Xx`'s: a global swatch that isn't an ink of its own),
-//!   `Xs`/`XS` (`c m y k (name) tint`) and `Xz`/`XZ` (`c m y k r g b (name) tint type`) the
+//!   (`c m y k [r g b | L a b] (name) tint type`, type 0 CMYK, 1 RGB, 2 Lab; for a type 1 colour at a
+//!   tint, the CMYK values in files users sent are the tint's own), `Xk`/`XK` a global process
+//!   colour (its operands as `Xx`'s: a global swatch that isn't an ink of its own), `Xs`/`XS`
+//!   (`c m y k (name) tint`) and `Xz`/`XZ` (`c m y k r g b (name) tint type`) the
 //!   Registration colour at a tint, as written in files users sent. Lower case paints fills, upper
 //!   case strokes.
 //! - Gradient definitions: `(name) type stops Bd`, its stops as `colour style [opacity 6]
@@ -19,20 +20,23 @@
 //!   last stops). Without `Xm`, a radial gradient's one `Bm` takes the unit circle onto it.
 //!
 //! - The name shown for a gradient's or a pattern's name in the file is the part before its first
-//!   newline (`\n`) ([`ShownNames`]).
+//!   newline (`\n`), shortened when it is too long ([`ShownNames`]).
 //!
 //! "AI7 spec": Adobe Illustrator File Format Specification, version 7.0 (1998), listed by PRONOM at
 //! https://www.nationalarchives.gov.uk/PRONOM/fmt/423; §3.5 documents the gradient operators and §4
 //! the names of global objects.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use kurbo::{Affine, Point, Vec2};
-use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, TintSource};
+use vectorcraft_color::{Color, MidpointCurve, Paint};
 
+use super::MAX_PATTERNS;
 use super::lex::{Lexer, Tok};
-use super::obj::{NameEncoding, Names, V, numbered_name, numbered_stem};
+use super::obj::{NameEncoding, Names, ReadAs, V, numbered_name, numbered_stem, paint_shown, paint_shown_whole};
 
 /// Largest number of stops read in one gradient.
 pub const MAX_STOPS: usize = 256;
@@ -45,15 +49,29 @@ pub(super) fn pattern_head(vals: &[V]) -> Option<(usize, [f64; 4])> {
     Some((at, [*x0, *y0, *x1, *y1]))
 }
 
+/// The least and the greatest midpoint a stop is read with; one past them is moved to the nearer.
+pub const STOP_MIDPOINTS: (f64, f64) = (0.13, 0.87);
+
 /// A colour read with the swatch it names (spot and global colours).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Named {
     pub name: String,
     /// The full colour.
     pub color: Color,
+    /// The ink's RGB color, where [`Self::color`] is the CMYK one the file gives beside it in a CMYK
+    /// document: its tints are this one mixed with white, as the preview images and the CMYK values of
+    /// tints in files users sent have them.
+    pub rgb: Option<Color>,
     pub tint: f32,
     /// An ink of its own (a spot colour), not a global process colour.
     pub spot: bool,
+}
+
+impl Named {
+    /// The color at the tint.
+    fn tinted(&self) -> Color {
+        self.rgb.filter(|_| self.tint < 1.0).unwrap_or(self.color).tinted(self.tint)
+    }
 }
 
 /// The paint of a colour operator's operands (`op`: its name, lower case or not), with the named
@@ -72,9 +90,9 @@ pub(super) fn color_op_in(op: &str, vals: &[V], names: &mut Names) -> Option<(Pa
             let [r, g, b] = last(3)? else { return None };
             Some((Paint::solid(Color::rgb(unit(*r), unit(*g), unit(*b))), None))
         }
-        "x" => named(vals, Some(false), names),
-        "xx" => named(vals, None, names),
-        "xk" => named(vals, None, names).map(|(p, n)| (p, n.map(|n| Named { spot: false, ..n }))),
+        "x" => named(vals, Some(false), Some(true), names),
+        "xx" => named(vals, None, Some(true), names),
+        "xk" => named(vals, None, Some(false), names),
         "xs" | "xz" => registration(op, vals),
         _ => None,
     }
@@ -109,17 +127,20 @@ pub(super) fn separation_ink(vals: &[V], names: &mut Names) -> Option<(Paint, Op
         return Some((Paint::solid(Color::cmyk(cmyk[0], cmyk[1], cmyk[2], cmyk[3])), None));
     }
     let paint = Paint::Solid { color, swatch: Some(name.clone()), tint: 1.0 };
-    Some((paint, Some(Named { name, color, tint: 1.0, spot: true })))
+    Some((paint, Some(Named { name, color, rgb: None, tint: 1.0, spot: true })))
 }
 
-fn is_registration(name: &str) -> bool {
+pub(super) fn is_registration(name: &str) -> bool {
     matches!(name, vectorcraft_color::swatch::REGISTRATION | "Registration" | "/All" | "All" | "/[Registration]")
 }
 
 /// `c m y k (name) tint x` or `c m y k [r g b | L a b] (name) tint type Xx` (type 1: RGB, 2: Lab);
-/// `rgb` forces RGB or CMYK. In a CMYK document ([`Names::cmyk`]) a color defined in RGB takes its
-/// CMYK values when the operands have them.
-fn named(vals: &[V], rgb: Option<bool>, names: &mut Names) -> Option<(Paint, Option<Named>)> {
+/// `rgb` forces RGB or CMYK, and `spot` tells whether the color is an ink of its own. In a CMYK
+/// document ([`Names::cmyk`]) a color defined in RGB takes its CMYK values when the operands have
+/// them. A spot ink at a tint takes those its name has at 100%, or stays in RGB when the file has
+/// none, and shows the tint of its RGB color ([`Named::rgb`]). A global process color scales its CMYK
+/// values. For a gradient stop, `spot` is absent and the swatch kind decides.
+fn named(vals: &[V], rgb: Option<bool>, spot: Option<bool>, names: &mut Names) -> Option<(Paint, Option<Named>)> {
     let at = vals.iter().rposition(|v| matches!(v, V::Str(_) | V::Name(_)))?;
     let name = vals.get(at)?;
     let before: Vec<f32> = vals.get(..at)?.iter().filter_map(V::num).map(|v| v as f32).collect();
@@ -134,9 +155,20 @@ fn named(vals: &[V], rgb: Option<bool>, names: &mut Names) -> Option<(Paint, Opt
     let n = before.len();
     let kind = after.get(1).copied();
     let in_rgb = rgb.unwrap_or(kind == Some(1.0));
-    let color = if in_rgb && !(names.cmyk && n >= 7) {
+    let defined = if in_rgb {
         let [r, g, b] = before.get(n.checked_sub(3)?..)? else { return None };
-        Color::rgb(unit(*r), unit(*g), unit(*b))
+        Some(Color::rgb(unit(*r), unit(*g), unit(*b)))
+    } else {
+        None
+    };
+    let has_cmyk = names.cmyk && n >= 7;
+    let shown_name = names.swatch(name)?;
+    let spot = spot.unwrap_or_else(|| !names.is_process(&shown_name));
+    let own_tints = defined.filter(|_| has_cmyk && spot);
+    let color = if let Some(c) = defined.filter(|_| !has_cmyk) {
+        c
+    } else if let Some(c) = own_tints.filter(|_| tint < 1.0) {
+        names.ink(name).unwrap_or(c)
     } else if rgb.is_none() && kind == Some(2.0) {
         // Type 2: a colour defined in Lab, its L a b values after the CMYK equivalent (#1032).
         let [l, a, b] = before.get(n.checked_sub(3)?..)? else { return None };
@@ -147,9 +179,8 @@ fn named(vals: &[V], rgb: Option<bool>, names: &mut Names) -> Option<(Paint, Opt
         let [c, m, y, k] = before.get(from..from + 4)? else { return None };
         Color::cmyk(unit(*c), unit(*m), unit(*y), unit(*k))
     };
-    let name = names.swatch(name)?;
-    let paint = Paint::Solid { color: color.tinted(tint), swatch: Some(name.clone()), tint };
-    Some((paint, Some(Named { name, color, tint, spot: true })))
+    let named = Named { name: shown_name.clone(), color, rgb: own_tints, tint, spot };
+    Some((Paint::Solid { color: named.tinted(), swatch: Some(shown_name), tint }, Some(named)))
 }
 
 /// `… (name) tint Xs` / `… (name) tint type Xz`: the built-in Registration swatch at the tint (its
@@ -188,7 +219,7 @@ fn stop_color(style: f64, comps: &[V], names: &mut Names) -> Option<(Color, Opti
             (Color::rgb(unit(*r), unit(*g), unit(*b)), None)
         }
         _ => {
-            let (paint, named) = named(comps, Some(style as i64 == 4), names)?;
+            let (paint, named) = named(comps, Some(style as i64 == 4), None, names)?;
             (paint.color()?, named)
         }
     })
@@ -204,7 +235,7 @@ pub(super) struct GradientDef {
 impl GradientDef {
     /// `(name) type stops Bd`, the name read by `names`.
     pub fn begin(vals: &[V], names: &mut Names) -> Option<Self> {
-        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v))?;
+        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v, ReadAs::GRADIENT))?;
         let nums: Vec<f64> = vals.iter().filter_map(V::num).collect();
         let kind = if nums.first().copied() == Some(1.0) { GradientKind::Radial } else { GradientKind::Linear };
         Some(Self { name, gradient: Gradient::new(kind, vec![]) })
@@ -225,9 +256,10 @@ impl GradientDef {
         let Some((color, named)) = stop_color(style, vals.get(..style_at).unwrap_or_default(), names) else { return };
         let mut stop = GradientStop::new((ramp / 100.0).clamp(0.0, 1.0) as f32, color);
         stop.opacity = opacity.clamp(0.0, 1.0) as f32;
-        stop.midpoint = (mid / 100.0).clamp(0.13, 0.87) as f32;
+        stop.midpoint = (mid / 100.0).clamp(STOP_MIDPOINTS.0, STOP_MIDPOINTS.1) as f32;
         if let Some(n) = named {
-            stop.set_color(n.color.tinted(n.tint), Some((n.name.clone(), n.tint)));
+            stop.set_color(n.tinted(), Some((n.name.clone(), n.tint)));
+            stop.tints = n.rgb.map(|ink| TintSource { shown: stop.color, ink });
             spots.push(n);
         }
         self.gradient.stops.push(stop);
@@ -253,6 +285,10 @@ impl GradientDef {
             self.gradient.stops.reverse();
         }
         self.gradient.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        // The format mixes along a smooth curve through a midpoint.
+        if self.gradient.moves_midpoints() {
+            self.gradient.midpoints = MidpointCurve::Smooth;
+        }
         Some((self.name, self.gradient))
     }
 }
@@ -262,7 +298,7 @@ impl GradientDef {
 /// also in the color and tile strings of patterns in the version 7 form (`(…) @`, `(…) &`). It
 /// also keeps the names of the gradients `BD` finishes ([`GradientDef::finish`]). One made with
 /// [`Self::inks`] keeps no names but the colors of the named colors, with those of CMYK image
-/// separations (`XC`).
+/// separations (`XC`) and the global process colors of meshes (`X#`).
 #[derive(Default)]
 pub(super) struct ColorNames {
     pub names: HashSet<String>,
@@ -310,12 +346,26 @@ pub(super) enum ColorPlace {
 enum InkRank {
     ArtColor,
     BrushColor,
+    MeshColor,
     ArtStop,
     BrushStop,
+    StyleColor,
 }
 
-/// The color of each named color, by name, and its rank.
-type Inks = HashMap<String, (Color, InkRank)>;
+/// A named color that the art defines.
+#[derive(Clone, Copy)]
+struct ArtInk {
+    rank: InkRank,
+    spot: bool,
+    /// The first color that gives the full ink, with its RGB tint source if present.
+    full: Option<(InkRank, Color, Option<Color>)>,
+    /// The RGB color of the first tint below 100% that is mixed from one: the tint source of a spot ink
+    /// whose full color comes without one.
+    tints: Option<(InkRank, Color)>,
+}
+
+/// Each named color, by name.
+type Inks = HashMap<String, ArtInk>;
 
 /// The section of brush art being read: its name, once read, and the colors found outside brush art.
 struct BrushArtInks {
@@ -323,13 +373,26 @@ struct BrushArtInks {
     page: Inks,
 }
 
-/// Keep `color` for `name` in `inks` unless it has one of the same rank or an earlier one.
-fn keep_ink(inks: &mut Inks, name: &str, color: Color, rank: InkRank) {
+/// Keep the first kind, full color and RGB tint of `name` in swatch order.
+fn keep_ink(inks: &mut Inks, name: &str, ink: ArtInk) {
     match inks.get_mut(name) {
-        Some(kept) if rank < kept.1 => *kept = (color, rank),
-        Some(_) => {}
+        Some(kept) => {
+            if ink.rank < kept.rank {
+                (kept.rank, kept.spot) = (ink.rank, ink.spot);
+            }
+            if let Some(full) = ink.full
+                && kept.full.is_none_or(|old| full.0 < old.0)
+            {
+                kept.full = Some(full);
+            }
+            if let Some(tints) = ink.tints
+                && kept.tints.is_none_or(|old| tints.0 < old.0)
+            {
+                kept.tints = Some(tints);
+            }
+        }
         None => {
-            inks.insert(name.to_string(), (color, rank));
+            inks.insert(name.to_string(), ink);
         }
     }
 }
@@ -399,13 +462,35 @@ impl ColorNames {
         }
         let mut sections: Vec<_> = self.brush_art.into_iter().filter(|(name, _)| used.contains(name.as_str())).map(|(_, art)| art).collect();
         sections.sort_by_key(|(place, _)| *place);
-        for (name, (color, rank)) in sections.into_iter().flat_map(|(_, inks)| inks) {
-            keep_ink(&mut self.inks, &name, color, rank);
+        for (name, ink) in sections.into_iter().flat_map(|(_, inks)| inks) {
+            keep_ink(&mut self.inks, &name, ink);
         }
         let mut names = Names::new(self.decoder.encoding);
         names.cmyk = self.decoder.cmyk;
-        names.add_inks(palette.colors());
-        names.add_inks(self.inks.into_iter().map(|(name, (color, _))| (name, color)));
+        let mut kinds = HashMap::new();
+        for (name, _, spot) in palette.colors() {
+            kinds.entry(name).or_insert(spot);
+        }
+        for (name, ink) in &self.inks {
+            if let Entry::Vacant(kind) = kinds.entry(name.clone()) {
+                kind.insert(ink.spot);
+                if ink.rank == InkRank::MeshColor {
+                    names.process_of_mesh.insert(name.clone());
+                }
+            }
+        }
+        names.process = Arc::new(kinds.into_iter().filter_map(|(name, spot)| (!spot).then_some(name)).collect());
+        names.add_inks(palette.colors().map(|(name, color, _)| (name, color)));
+        names.add_inks(self.inks.iter().filter_map(|(name, ink)| Some((name.clone(), ink.full?.1))));
+        if names.cmyk {
+            // The palette's go before the art's, and each only with the CMYK color that the name has.
+            let art = self.inks.into_iter().filter_map(|(name, ink)| {
+                let (_, color, rgb) = ink.full?;
+                let of_tints = ink.tints.filter(|_| ink.spot).map(|(_, rgb)| rgb);
+                Some((name, color, rgb.or(of_tints)?))
+            });
+            names.add_sources(palette.sources.iter().cloned().chain(art));
+        }
         names
     }
 
@@ -442,23 +527,42 @@ impl ColorNames {
         self.take(tok, true);
     }
 
-    /// Keep the color of `n`, a gradient stop's when `stop`, in a CMYK document. Where the file gives
-    /// one name several colors, the first by [`InkRank`] is kept, as its swatch does.
-    fn define_ink(&mut self, n: &Named, stop: bool) {
-        if !self.collect_inks
-            || !self.decoder.cmyk
-            || self.place == ColorPlace::Styles
-            || (self.place == ColorPlace::BrushArt && self.brush.is_none())
+    /// Are the named colors read now kept: not those of brush art outside a section of it?
+    fn keeps_inks(&self) -> bool {
+        self.collect_inks && !(self.place == ColorPlace::BrushArt && self.brush.is_none())
+    }
+
+    /// Keep the kind of the global process color that a mesh's corners are in, `space` its color space
+    /// (`[c m y k /DeviceCMYK (name) /Process]`), for the gradient stops that name it. The mesh is read
+    /// for its colors later.
+    fn mesh_space(&mut self, space: Option<&V>) {
+        let Some(V::Arr(a)) = space else { return };
+        let [.., name @ V::Str(_), V::Name(kind)] = a.as_slice() else { return };
+        if self.keeps_inks()
+            && kind.trim_start_matches('/') == "Process"
+            && let Some(name) = self.decoder.swatch(name)
         {
+            keep_ink(&mut self.inks, &name, ArtInk { rank: InkRank::MeshColor, spot: false, full: None, tints: None });
+        }
+    }
+
+    /// Keep the kind and full color of `n` in swatch order. An RGB-defined spot's tint
+    /// doesn't give the ink's full CMYK color, but the RGB color its tints are mixed from.
+    fn define_ink(&mut self, n: &Named, stop: bool) {
+        if !self.keeps_inks() {
             return;
         }
-        let rank = match (self.place == ColorPlace::BrushArt, stop) {
-            (false, false) => InkRank::ArtColor,
-            (true, false) => InkRank::BrushColor,
-            (false, true) => InkRank::ArtStop,
-            (true, true) => InkRank::BrushStop,
+        let rank = match (self.place, stop) {
+            (ColorPlace::Art, false) => InkRank::ArtColor,
+            (ColorPlace::BrushArt, false) => InkRank::BrushColor,
+            (ColorPlace::Art, true) => InkRank::ArtStop,
+            (ColorPlace::BrushArt, true) => InkRank::BrushStop,
+            (ColorPlace::Styles, _) => InkRank::StyleColor,
         };
-        keep_ink(&mut self.inks, &n.name, n.color, rank);
+        let colors = self.decoder.cmyk && self.place != ColorPlace::Styles;
+        let tints = n.rgb.filter(|_| colors && n.tint < 1.0).map(|rgb| (rank, rgb));
+        let full = (colors && tints.is_none()).then_some((rank, n.color, n.rgb));
+        keep_ink(&mut self.inks, &n.name, ArtInk { rank, spot: n.spot, full, tints });
     }
 
     /// [`Self::token`], with the names in the strings of a version 7 pattern's layer when `outer`.
@@ -509,6 +613,7 @@ impl ColorNames {
                     self.define_ink(&n, false);
                 }
             }
+            b"X#" => self.mesh_space(array.as_ref()),
             b"Bd" => self.def = GradientDef::begin(&vals, &mut self.decoder),
             b"BD" => {
                 if let Some((name, _)) = self.def.take().and_then(GradientDef::finish)
@@ -561,7 +666,7 @@ impl ColorNames {
 }
 
 /// A kind of global object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Global {
     Gradient,
     Pattern,
@@ -573,13 +678,23 @@ pub(super) enum Global {
 /// newline is shown as the part before it unless that name is reserved (a custom color's, or a
 /// gradient's or pattern's name without a newline) or an object defined earlier (of either kind)
 /// got it; then it is the first free "Sky 2", "Sky 3"… A name shown as nothing (`(\n3)`) is shown
-/// as "Gradient" or "Pattern", numbered the same way. A name without a newline is kept. An object
-/// defined again under the same name in the file keeps the name it got.
+/// as "Gradient" or "Pattern", numbered the same way. A name shortened when it was read
+/// ([`Names::paint`]) is numbered the same way too, so it takes no other object's name. Another name
+/// without a newline is kept. An object defined again under the same name in the file keeps the name
+/// it got.
 #[derive(Debug, Default)]
 pub(super) struct ShownNames {
     gradients: HashMap<String, String>,
     patterns: HashMap<String, String>,
     taken: HashSet<String>,
+    /// The names given for names that were shortened, by the kind of object that got them.
+    shortened: HashSet<(Global, String)>,
+    /// Names of unread patterns, up to the pattern limit.
+    unread: HashSet<String>,
+    /// An unread pattern's name was left out of `unread` at the limit.
+    unread_left_out: bool,
+    /// Shortened references resolved to patterns from the page, by file and display name.
+    others: Vec<(String, String)>,
     /// The number to try first for each shown name already taken, by the part of it before a number
     /// ([`numbered_stem`]).
     next: HashMap<String, usize>,
@@ -596,7 +711,54 @@ impl ShownNames {
     /// The name the object of `kind` defined as `name` in the file got ([`Self::define`]), or
     /// `name` for one not defined.
     pub fn get<'n>(&'n self, kind: Global, name: &'n str) -> &'n str {
-        self.by_file(kind).get(name).map_or(name, String::as_str)
+        self.defined(kind, name).unwrap_or(name)
+    }
+
+    /// The name the object of `kind` defined as `name` in the file got, `None` for one not defined.
+    pub fn defined(&self, kind: Global, name: &str) -> Option<&str> {
+        self.by_file(kind).get(name).map(String::as_str)
+    }
+
+    /// The document names assigned to patterns defined in the file.
+    pub fn pattern_names(&self) -> impl Iterator<Item = &str> {
+        self.patterns.values().map(String::as_str)
+    }
+
+    /// Record an unread pattern while there is room.
+    pub fn pattern_unread(&mut self, name: String) {
+        if self.unread.len() < MAX_PATTERNS {
+            self.unread.insert(name);
+        } else if !self.unread.contains(&name) {
+            self.unread_left_out = true;
+        }
+    }
+
+    /// Block page fallback for unread patterns, or for any name once one didn't fit in the set.
+    pub fn pattern_is_unread(&self, name: &str) -> bool {
+        self.unread_left_out || self.unread.contains(name)
+    }
+
+    /// Record a pattern reference resolved to `shown` in the page's patterns.
+    pub fn show(&mut self, name: String, shown: String) {
+        if paint_shown(&name).1 {
+            self.shortened.insert((Global::Pattern, shown.clone()));
+        }
+        self.others.push((name, shown));
+    }
+
+    /// Return the original keys for display names that `used` accepts for their kind and that differ
+    /// from their keys, with their kinds. Encoding notes are recorded under the original keys.
+    pub fn read_as(&self, used: impl Fn(Global, &str) -> bool) -> Vec<(ReadAs, &str)> {
+        let others = self.others.iter().map(|(name, shown)| (name, shown));
+        let gradients = self.gradients.iter().map(|names| (Global::Gradient, names));
+        let shown = gradients.chain(self.patterns.iter().chain(others).map(|names| (Global::Pattern, names)));
+        let differ = shown.filter(|(kind, (name, shown))| name != shown && used(*kind, shown));
+        differ.map(|(kind, (name, _))| (ReadAs::of(kind), name.as_str())).collect()
+    }
+
+    /// Does `used` accept, for its kind, a name given for one that was shortened?
+    pub fn shortened(&self, used: impl Fn(Global, &str) -> bool) -> bool {
+        self.shortened.iter().any(|(kind, shown)| used(*kind, shown))
     }
 
     /// Keep `name` from the objects defined after.
@@ -609,28 +771,31 @@ impl ShownNames {
         if let Some(shown) = self.by_file(kind).get(name) {
             return shown.clone();
         }
-        let shown = match name.split_once('\n') {
-            None => name.to_string(),
-            Some((base, _)) => {
-                let base = match (base.is_empty(), kind) {
-                    (false, _) => base,
-                    (true, Global::Gradient) => "Gradient",
-                    (true, Global::Pattern) => "Pattern",
-                };
-                if self.taken.contains(base) {
-                    // The first free number from the one after the last number this base got. Of
-                    // the numbers `from..=tries`, at least one is free.
-                    let stem = numbered_stem(base);
-                    let from = self.next.get(stem).copied().unwrap_or(2);
-                    let tries = from.saturating_add(self.taken.len());
-                    let i = (from..tries).find(|i| !self.taken.contains(&numbered_name(base, *i))).unwrap_or(tries);
-                    self.next.insert(stem.to_string(), i.saturating_add(1));
-                    numbered_name(base, i)
-                } else {
-                    base.to_string()
-                }
+        let (base, shortened) = paint_shown(name);
+        let shown = if paint_shown_whole(name) {
+            name.to_string()
+        } else {
+            let base = match (base.is_empty(), kind) {
+                (false, _) => base,
+                (true, Global::Gradient) => "Gradient",
+                (true, Global::Pattern) => "Pattern",
+            };
+            if self.taken.contains(base) {
+                // The first free number from the one after the last number this base got. Of
+                // the numbers `from..=tries`, at least one is free.
+                let stem = numbered_stem(base);
+                let from = self.next.get(stem).copied().unwrap_or(2);
+                let tries = from.saturating_add(self.taken.len());
+                let i = (from..tries).find(|i| !self.taken.contains(&numbered_name(base, *i))).unwrap_or(tries);
+                self.next.insert(stem.to_string(), i.saturating_add(1));
+                numbered_name(base, i)
+            } else {
+                base.to_string()
             }
         };
+        if shortened {
+            self.shortened.insert((kind, shown.clone()));
+        }
         self.taken.insert(shown.clone());
         let by_file = match kind {
             Global::Gradient => &mut self.gradients,
@@ -642,7 +807,7 @@ impl ShownNames {
 }
 
 /// A gradient instance on an object, between `Bb` and `BB`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Instance {
     pub stroke: bool,
     pub name: Option<String>,
@@ -675,7 +840,7 @@ impl Instance {
     /// `flag (name) x y angle length a b c d tx ty Bg`, the name read by `names`.
     pub fn bg(&mut self, vals: &[V], names: &mut Names) {
         let Some(at) = vals.iter().rposition(|v| matches!(v, V::Str(_))) else { return };
-        self.name = vals.get(at).and_then(|v| names.paint(v));
+        self.name = vals.get(at).and_then(|v| names.paint(v, ReadAs::GRADIENT));
         let n: Vec<f64> = vals.get(at + 1..).unwrap_or_default().iter().filter_map(V::num).collect();
         if let [x, y, angle, length, m @ ..] = n.as_slice() {
             self.origin = Point::new(*x, *y);
@@ -768,7 +933,9 @@ impl Instance {
         if !(start.is_finite() && end.is_finite()) || start.distance(end) < 1e-9 {
             return None;
         }
-        let aspect = aspect.clamp(0.01, 100.0);
+        // A narrow ellipse keeps its shape. One flattened to a line, which nothing could be drawn on, is
+        // given a hundredth of its length across: rounding can leave it up to about 1e-8 of its length.
+        let aspect = if aspect > 1e-6 { aspect } else { 0.01 };
         let focal = (self.hilight.hypot() > 1e-9).then_some(focal).filter(|p| p.is_finite());
         let geom = GradientGeom { start, end, aspect, focal: if radial { focal } else { None } };
         let angle = -(end - start).atan2().to_degrees();
@@ -779,7 +946,7 @@ impl Instance {
 
 /// The semi-axes of the ellipse the unit circle maps to under the linear map with columns `u` and `v`,
 /// the major one first.
-fn principal_axes(u: Vec2, v: Vec2) -> (Vec2, Vec2) {
+pub(crate) fn principal_axes(u: Vec2, v: Vec2) -> (Vec2, Vec2) {
     let (xx, yy, xy) = (u.x * u.x + v.x * v.x, u.y * u.y + v.y * v.y, u.x * u.y + v.x * v.y);
     let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
     let spread = (0.25 * (xx - yy).powi(2) + xy * xy).sqrt();
@@ -983,6 +1150,28 @@ mod tests {
         assert_eq!(shown.get(Global::Pattern, "Sky\n2"), "Sky\n2", "not a pattern's name");
     }
 
+    #[test]
+    fn unread_pattern_names_block_page_fallback_at_the_limit() {
+        let mut shown = ShownNames::default();
+        for i in 0..MAX_PATTERNS - 1 {
+            shown.pattern_unread(i.to_string());
+        }
+        assert!(shown.pattern_is_unread("0"));
+        assert!(!shown.pattern_is_unread("Page pattern"));
+
+        // A full set still has every name, also when one of them comes again.
+        shown.pattern_unread("Last unread pattern".into());
+        shown.pattern_unread("0".into());
+        assert_eq!(shown.unread.len(), MAX_PATTERNS);
+        assert!(shown.pattern_is_unread("Last unread pattern"));
+        assert!(!shown.pattern_is_unread("Page pattern"));
+
+        shown.pattern_unread("Another unread pattern".into());
+        assert_eq!(shown.unread.len(), MAX_PATTERNS);
+        assert!(shown.pattern_is_unread("Another unread pattern"));
+        assert!(shown.pattern_is_unread("Page pattern"));
+    }
+
     /// Long names that start alike take their numbers from one count, so each finds a free one at the
     /// first try.
     #[test]
@@ -995,6 +1184,34 @@ mod tests {
             assert_eq!(shown.define(Global::Gradient, &format!("{base}\n2")), format!("{start} {}", n + 2));
             assert_eq!(shown.next, HashMap::from([(start.clone(), n + 3)]));
         }
+    }
+
+    /// A shortened name is numbered when another object of the file has it, reserved or defined before,
+    /// and only the names given for shortened ones count as shortened.
+    #[test]
+    fn a_shortened_name_takes_no_other_objects_name() {
+        use super::super::obj::{MAX_SWATCH_NAME, short_swatch_name};
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let short = short_swatch_name(&long).unwrap();
+        let numbered = |n: usize| format!("{} {n}", &short[..1003]);
+        let mut names = Names::default();
+        let mut read = |name: &str| names.paint_bytes(name.as_bytes(), ReadAs::GRADIENT);
+        let mut shown = ShownNames::default();
+        shown.reserve(&short);
+        assert_eq!(shown.define(Global::Gradient, &read(&long)), numbered(2));
+        assert_eq!(shown.define(Global::Gradient, &read(&short)), short);
+        assert_eq!(shown.define(Global::Gradient, &read(&format!("{long}\n1"))), numbered(3));
+        assert_eq!(shown.define(Global::Gradient, &read(&long)), numbered(2), "defined again");
+        assert_eq!(shown.get(Global::Gradient, &read(&long)), numbered(2));
+        assert_eq!(shown.get(Global::Gradient, &read(&short)), short);
+        for (name, shortened) in [(&short, false), (&numbered(2), true), (&numbered(3), true), (&numbered(4), false)] {
+            assert_eq!(shown.shortened(|kind, n| kind == Global::Gradient && n == *name), shortened, "{name}");
+        }
+        // Without another of its name, it keeps it.
+        let mut shown = ShownNames::default();
+        assert_eq!(shown.define(Global::Pattern, &read(&long)), short);
+        assert!(shown.shortened(|kind, n| kind == Global::Pattern && n == short));
+        assert!(!shown.shortened(|kind, _| kind == Global::Gradient));
     }
 
     #[test]

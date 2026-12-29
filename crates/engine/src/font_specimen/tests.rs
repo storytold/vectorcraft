@@ -1,4 +1,5 @@
 use super::*;
+use crate::font_export::export;
 use craft_geom::shapes;
 
 /// A block glyph `width` units wide.
@@ -87,6 +88,32 @@ fn the_specimen_compares_each_variation_axis_and_named_instance() -> Result<(), 
     let medium = glyphs_after(&doc, "Weight 650 · Medium").ok_or("no glyphs at weight 650")?;
     let heavy = glyphs_after(&doc, "Weight 900").ok_or("no glyphs at weight 900")?;
     assert!(light.width() < medium.width() && medium.width() < heavy.width(), "the outlines follow the axis: {light:?} {medium:?} {heavy:?}");
+    Ok(())
+}
+
+#[test]
+fn the_specimen_compares_optical_sizes_and_the_instances_at_them() -> Result<(), String> {
+    use crate::font_export::{LocationInstance, LocationMaster};
+
+    let mut letters = Letters::from([('A', (block(300.), 500)), ('B', (block(700.), 900)), ('C', (block(200.), 400)), ('D', (block(400.), 600))]);
+    let at = |optical_size, rules: &str| LocationMaster { weight: 400, optical_size, rules: rules.into() };
+    let features = Features {
+        weight_masters: "A=B".into(),
+        location_masters: vec![at(8, "A=D"), at(72, "A=C")],
+        location_instances: vec![LocationInstance { weight: 900, optical_size: 72, name: "Display Black".into() }],
+        // The comparisons use their own places on the axes, not the previewed ones.
+        preview_optical_size: Some(8),
+        ..Default::default()
+    };
+    features.apply(&mut letters)?;
+    let (doc, ..) = specimen_document(&letters, "Proof", "", "AAA", &features, Some(&[24.]))?;
+    let width = |label: &str| glyphs_after(&doc, label).map(|bounds| bounds.width()).ok_or_else(|| format!("no glyphs at {label}"));
+    let sizes = [width("Optical size 8")?, width("Optical size 12")?, width("Optical size 72")?];
+    assert!(sizes.is_sorted_by(|a, b| a > b), "the outlines follow the axis: {sizes:?}");
+    assert_eq!(width("Weight 400")?, sizes[1], "the other axes are compared at the size of the regular drawings");
+    // The heavy drawing adds its difference from the regular one to the drawing for 72 points.
+    let display = width("Weight 900 · Optical size 72 · Display Black")?;
+    assert!(sizes[2] < display && display < width("Weight 900")?, "{display}");
     Ok(())
 }
 

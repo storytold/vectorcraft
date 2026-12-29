@@ -93,6 +93,11 @@ fn settled(n: &Node, q: Point) -> Point {
     on_path().or_else(on_mesh).unwrap_or(q)
 }
 
+/// Convert a drawn point to stored coordinates and preserve exact existing points.
+pub(super) fn stored_point(n: &Node, transform: Affine, point: Point) -> Point {
+    if transform == Affine::IDENTITY { point } else { settled(n, transform.inverse() * point) }
+}
+
 /// The points of `n` that the pieces of `path.quickPen`'s params `p` can end on, each where `m` draws
 /// it and as it is stored: the first point of the subpath drawn on and the last one kept.
 fn piece_joints(n: &Node, m: Affine, p: &Value) -> Vec<(Point, Point)> {
@@ -142,7 +147,7 @@ pub(crate) fn on_canvas(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&m
     let mut q = p.clone();
     let number = |key: &str| p.get(key).and_then(Value::as_f64);
     if let (Some(x), Some(y)) = (number("x"), number("y")) {
-        let at = settled(n, back * Point::new(x, y));
+        let at = stored_point(n, m, Point::new(x, y));
         (q["x"], q["y"]) = (json!(at.x), json!(at.y));
     }
     for key in ["in", "out", "at"] {
@@ -164,23 +169,37 @@ pub(crate) fn on_canvas(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&m
     holding(s, [id], |s| f(s, &q))
 }
 
-/// `p` with 0 for a `dx` or `dy` left out, for a command that reads them so: a turn makes it part of
-/// the other one.
-pub(crate) fn with_whole_offset(p: &Value) -> Value {
-    let mut q = p.clone();
-    if let Some(o) = q.as_object_mut() {
-        for key in ["dx", "dy"] {
-            o.entry(key).or_insert(json!(0.0));
-        }
-    }
-    q
-}
-
 /// Run `f`, the command `cmd`, with the params `p`, with the turned blend keys that hold the object
 /// `id` keeping their placement ([`holding`]): for an edit that takes no coordinates.
 pub(crate) fn keeping_turn(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
     let id = object_param(p, "id", cmd)?;
     holding(s, id, |s| f(s, p))
+}
+
+/// The way new art goes from where it is drawn on the canvas to where the container that takes it
+/// stores its contents ([`drawing_into`]).
+#[derive(Clone, Copy)]
+pub(crate) struct CanvasArt(Affine);
+
+impl CanvasArt {
+    /// Takes `n`, drawn on the canvas, to where the container stores it, so that the canvas shows it
+    /// where it was drawn.
+    pub(crate) fn store(self, n: &mut Node) {
+        if self.0 != Affine::IDENTITY {
+            n.transform(self.0.inverse(), false);
+        }
+    }
+}
+
+/// Run `f`, an edit that puts new art drawn on the canvas into `container` (`None`: the art stays at
+/// the coordinates it has). `f` puts each new object through [`CanvasArt::store`] before it goes in.
+/// The turned blend keys that hold the container keep their placement ([`holding`]).
+pub(crate) fn drawing_into<T>(s: &mut Session, container: Option<NodeId>, f: impl FnOnce(&mut Session, CanvasArt) -> Result<T>) -> Result<T> {
+    let m = match container {
+        Some(id) => drawn_transform(&s.doc()?.doc, id),
+        None => Affine::IDENTITY,
+    };
+    holding(s, container, |s| f(s, CanvasArt(m)))
 }
 
 /// Run the edit `f` makes of the objects `ids` with the turned blend keys that hold them keeping

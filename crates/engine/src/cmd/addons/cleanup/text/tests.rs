@@ -179,3 +179,160 @@ fn replace_missing_fonts_reaches_the_type_in_masks_and_patterns() {
     assert_eq!(other(s.execute("addon.cleanup.replaceFonts", &json!({}))), "No fonts are missing");
     assert_eq!(steps(&s), before + 1);
 }
+
+#[test]
+fn hyphenated_lines_keep_their_hyphens_as_point_type() {
+    let original = "Internationalization of typography requires extraordinary consideration";
+    for (command, params) in [
+        ("type.convertToPointType", json!({})),
+        ("addon.cleanup.breakText", json!({"by": "lines"})),
+        ("addon.cleanup.breakText", json!({"by": "words"})),
+        ("addon.cleanup.breakText", json!({"by": "paragraphs"})),
+    ] {
+        let mut s = session();
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 400}, "text": original}));
+        s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        // The lines that end inside a word.
+        let hyphenated = lay.lines.iter().skip(1).filter(|l| !original[..l.start].ends_with(' ')).count();
+        assert!(hyphenated > 0, "a word is hyphenated");
+        select(&mut s, &[id]);
+        let r = s.execute(command, &params).unwrap();
+        let pieces: Vec<String> = ids(&r).iter().map(|p| obj(&s, *p).plain_text()).collect();
+        // The conversion and a paragraph broken out keep their lines in one object.
+        let joined = pieces.join("\n").replace('\u{2028}', "\n");
+        assert_eq!(joined.matches('-').count(), hyphenated, "{command} {params}: {joined:?}");
+        assert_eq!(joined.replace("-\n", "").replace('\n', " "), original, "{command} {params}");
+    }
+}
+
+/// The text that does not fit the frame starts a line of the point type, also where the last line that fits
+/// ends in a hyphen that layout draws.
+#[test]
+fn text_past_the_frame_starts_a_line_as_point_type() {
+    let original = "Internationalization of typography requires extraordinary consideration";
+    let (mut in_words, mut at_spaces) = (0, 0);
+    for lines in 1..5 {
+        let mut s = session();
+        let height = 20.0 * f64::from(lines);
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": height}, "text": original}));
+        s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        let Some(last) = lay.lines.last().filter(|_| lay.overflow) else { continue };
+        let left = original[last.end..].trim_start();
+        let in_word = !original[..original.len() - left.len()].ends_with(' ');
+        *(if in_word { &mut in_words } else { &mut at_spaces }) += 1;
+        select(&mut s, &[id]);
+        s.execute("type.convertToPointType", &json!({})).unwrap();
+        let converted = obj(&s, id).plain_text();
+        assert!(converted.ends_with(&format!("{}\n{left}", if in_word { "-" } else { "" })), "{height} pt: {converted:?}");
+        assert_eq!(converted.replace("-\n", "").replace('\n', " "), original, "{height} pt");
+    }
+    assert!(in_words > 0 && at_spaces > 0, "{in_words} frames end inside a word, {at_spaces} at a space");
+    // A break of the text's own is the only one there, and the spaces after it stay.
+    for original in ["First\u{2028}  second", "First\n  second"] {
+        let mut s = session();
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 30}, "text": original}));
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        let held: Vec<_> = lay.lines.iter().map(|l| l.start..l.end).collect();
+        assert!(lay.overflow && held.len() == 1, "{original:?}: one line fits, not {held:?}");
+        select(&mut s, &[id]);
+        s.execute("type.convertToPointType", &json!({})).unwrap();
+        assert_eq!(obj(&s, id).plain_text(), original);
+    }
+}
+
+#[test]
+fn written_hyphens_take_no_aki_or_tsume_and_leave_glyph_choices() {
+    let original = "Internationalization of typography requires extraordinary consideration";
+    for (command, params) in [("type.convertToPointType", json!({})), ("addon.cleanup.breakText", json!({"by": "lines"}))] {
+        let mut s = session();
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 400}, "text": original}));
+        s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id.0], "akiLeft": 100, "akiRight": 100, "tsume": 50})).unwrap();
+        // A glyph choice on the first character after a break inside a word.
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        let b = lay.lines.iter().skip(1).map(|l| l.start).find(|&b| !original[..b].ends_with(' ')).expect("a word is hyphenated");
+        let ch = original[b..].chars().next().unwrap();
+        s.edit("t", |d, _| {
+            if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+                let choice = vectorcraft_doc::GlyphChoice { ch, gid: 1, font: String::new(), version: String::new() };
+                vectorcraft_text::edit::style_range(&mut t.runs, b, b + 1, |st| st.glyph_alternate = Some(choice.clone()));
+            }
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s, &[id]);
+        let r = s.execute(command, &params).unwrap();
+        let runs: Vec<_> = ids(&r).iter().flat_map(|p| obj(&s, *p).runs).collect();
+        let hyphens: Vec<_> = runs.iter().filter(|r| r.text.contains('-')).collect();
+        assert!(!hyphens.is_empty(), "{command}");
+        assert!(hyphens.iter().all(|r| r.style.aki_left == 0.0 && r.style.aki_right == 0.0 && r.style.tsume == 0.0), "{command}: {runs:?}");
+        assert!(runs.iter().any(|r| r.style.tsume == 50.0), "{command}: {runs:?}");
+        assert!(runs.iter().any(|r| r.style.glyph_alternate.is_some()), "{command}: {runs:?}");
+    }
+}
+
+#[test]
+fn written_hyphens_leave_right_aligned_kerned_and_tracked_lines_in_place() {
+    let original = "Internationalization of typography requires extraordinary consideration";
+    // Manual kerning throughout in both cases, so no font pair sets the written hyphen apart from the drawn one.
+    for format in [json!({"kerning": 100}), json!({"kerning": 0, "tracking": -50})] {
+        let mut s = session();
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 400}, "text": original}));
+        s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
+        let mut params = format.clone();
+        params["ids"] = json!([id.0]);
+        s.execute("text.setFormat", &params).unwrap();
+        s.execute("text.setStyle", &json!({"ids": [id.0], "justify": "right"})).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        assert!(lay.lines.iter().skip(1).any(|l| !original[..l.start].ends_with(' ')), "{format}: a word is hyphenated");
+        let was = glyphs(&s, &[id]);
+        select(&mut s, &[id]);
+        let converted = ids(&s.execute("type.convertToPointType", &json!({})).unwrap());
+        // The drawn hyphens are not characters of the area type; the written ones are of the point type.
+        let now: Vec<_> = glyphs(&s, &converted).into_iter().filter(|g| g.0 != '-').collect();
+        assert_same_places(&was, &now);
+    }
+}
+
+#[test]
+fn ruby_after_a_hyphenated_wrap_stays_on_its_characters() {
+    let original = "Internationalization of typography requires extraordinary consideration";
+    let mut s = session();
+    let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 400}, "text": original}));
+    s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+    let b = lay.lines.iter().skip(1).map(|l| l.start).find(|&b| !original[..b].ends_with(' ')).expect("a word is hyphenated");
+    s.execute("type.ruby", &json!({"ids": [id.0], "text": "かん", "start": b, "end": b + 3})).unwrap();
+    select(&mut s, &[id]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let t = obj(&s, id);
+    let spans: Vec<_> = t.ruby.iter().map(|r| t.plain_text().get(r.start..r.end).map(str::to_string)).collect();
+    assert_eq!(spans, [original.get(b..b + 3).map(str::to_string)]);
+}
+
+#[test]
+fn a_wrap_after_an_inline_graphic_keeps_the_next_glyph_choice() {
+    let mut s = session();
+    let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 20, "height": 400}, "text": "M"}));
+    s.edit("t", |d, _| {
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+            let style = t.runs[0].style.clone();
+            let mut chosen = style.clone();
+            chosen.glyph_alternate = Some(vectorcraft_doc::GlyphChoice { ch: 'M', gid: 1, font: String::new(), version: String::new() });
+            let graphic = vectorcraft_doc::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Mark"), style);
+            t.runs = vec![graphic, vectorcraft_doc::TextRun::new("M", chosen)];
+        }
+        Ok(())
+    })
+    .unwrap();
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+    let graphic = vectorcraft_doc::text::INLINE_CHAR;
+    assert_eq!(lay.lines.iter().map(|l| l.start).collect::<Vec<_>>(), [0, graphic.len_utf8()]);
+    select(&mut s, &[id]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let t = obj(&s, id);
+    assert_eq!(t.plain_text(), format!("{graphic}\nM"));
+    assert!(t.runs.iter().any(|r| r.text == "M" && r.style.glyph_alternate.is_some()), "{:?}", t.runs);
+}

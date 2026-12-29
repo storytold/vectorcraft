@@ -432,13 +432,14 @@ fn opacity_mask_editing_is_not_entered_in_isolation_mode() {
     let r = s.execute("transparency.makeOpacityMask", &json!({"ids": [other.0, top.0]})).unwrap();
     assert_eq!(r, json!({"id": other.0, "editing": false}));
     assert_eq!(s.doc().unwrap().isolation, Some(g));
-    // Two members of a compound path given in `ids` are two objects: one masks the other.
+    // Two paths of a compound path, given or selected, are one object, the compound path.
     let (c1, c2) = (rect(&mut s, 250.0, 10.0), rect(&mut s, 265.0, 10.0));
     s.execute("select.set", &json!({"ids": [c1.0, c2.0]})).unwrap();
-    s.execute("object.compoundPath.make", &json!({})).unwrap();
-    let r = s.execute("transparency.makeOpacityMask", &json!({"ids": [c1.0, c2.0]})).unwrap();
-    assert_eq!(r["editing"], json!(false));
-    assert!(doc(&s).mask_edit.is_none());
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    off(&mut s, "transparency.makeOpacityMask", json!({"ids": [c1.0, c2.0]}), why);
+    s.execute("select.set", &json!({"ids": [c1.0, c2.0]})).unwrap();
+    off(&mut s, "transparency.makeOpacityMask", json!({}), why);
+    assert!(doc(&s).mask_edit.is_none() && mask(&s, compound).is_none());
     s.execute("object.exitIsolation", &json!({})).unwrap();
     s.execute("transparency.editOpacityMask", &json!({"id": obj.0})).unwrap();
     assert_eq!(doc(&s).mask_edit.map(|e| e.object), Some(obj));
@@ -526,6 +527,10 @@ fn info_reports_mixed_values_as_null() {
     );
     let one = s.execute("transparency.info", &json!({"id": a.0})).unwrap();
     assert_eq!((one["opacity"].clone(), one["isolate"].clone()), (json!(50.0), json!(true)));
+    let named = s.transparency_info_of(&[a]);
+    assert_eq!((named.ids, named.opacity), (vec![a], Some(50.0)), "the named object alone, with both selected");
+    assert_eq!(s.transparency_info_of(&[a, b]).opacity, None, "their opacities differ");
+    assert_eq!(s.transparency_info_of(&[NodeId(u64::MAX)]).opacity, None, "no such object");
     let i = s.transparency_info();
     assert_eq!((i.opacity, i.blend, i.knockout), (None, Some(vectorcraft_color::BlendMode::Screen), Some(vectorcraft_doc::Knockout::Neutral)));
     s.execute("select.none", &json!({})).unwrap();
@@ -535,6 +540,12 @@ fn info_reports_mixed_values_as_null() {
     s.execute("transparency.set", &json!({"ids": ids, "opacity": 30})).unwrap();
     let many = s.execute("transparency.info", &json!({"ids": ids})).unwrap();
     assert_eq!(many["opacity"], json!(30.0));
+}
+
+#[test]
+fn named_transparency_info_defaults_without_a_document() {
+    let s = Session::new();
+    assert_eq!(s.transparency_info_of(&[NodeId(1)]), vectorcraft_engine::cmd::TransparencyInfo::default());
 }
 
 #[test]

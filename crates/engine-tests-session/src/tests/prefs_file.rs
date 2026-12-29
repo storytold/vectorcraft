@@ -105,9 +105,9 @@ fn a_hand_written_file_sets_what_it_names_and_leaves_the_rest() {
     assert_eq!((s.prefs.scratch_primary.as_str(), s.prefs.scratch_secondary.as_str()), ("None", "Startup"));
 }
 
-/// A file exported by a version that had `addToolMenuBeside` or `cornerToolUsesLastRadius` sets its other
-/// preferences. The removed key is skipped whatever its value and is not counted, and a file that holds nothing else
-/// holds no preferences.
+/// A file exported by a version that had `addToolMenuBeside`, `cornerToolUsesLastRadius`, `repeatPreviewRadialMirror`
+/// or `showCenterlineCommand` sets its other preferences. The removed key is skipped whatever its value and is not
+/// counted, and a file that holds nothing else holds no preferences.
 #[test]
 fn a_file_with_a_removed_preference_imports_the_others() {
     let mut s = Session::new();
@@ -116,6 +116,8 @@ fn a_file_with_a_removed_preference_imports_the_others() {
         ("addToolMenuBeside", json!(true), 78),
         ("addToolMenuBeside", json!("beside"), 79),
         ("cornerToolUsesLastRadius", json!(true), 80),
+        ("repeatPreviewRadialMirror", json!(false), 81),
+        ("showCenterlineCommand", json!(true), 82),
     ] {
         let text = file(json!({key: value, "historyStates": states}));
         assert_eq!(s.execute("prefs.import", &json!({"data": text})).unwrap(), json!({"imported": 1}), "{key}: {value}");

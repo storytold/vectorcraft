@@ -1665,6 +1665,123 @@ pub fn joining_alternates_font() -> Option<Vec<u8>> {
     Some(builder.build())
 }
 
+/// The family of [`typed_ligatures_font`].
+pub const TYPED_LIGATURES_FAMILY: &str = "Typed Ligature Sans";
+
+/// Builds Source Sans 3 Regular with a limited `cmap` and substitutions for ligature spelling and
+/// layout tests. Lowercase letters, `/`, `5` and space keep their glyphs. Alef maps to M, bet to N,
+/// U+FB00 to F, and `0` to L.
+///
+/// In `GSUB`, `calt` joins `/m5` into W, W and `x` into V, `jk` into J through a chained
+/// contextual rule, and `p u` into P. `dlig` joins `qx` into Q, `vv` into V, and B and B into C.
+/// Both `liga` and `hlig` join alef and bet into R. `hlig` also joins `zz` into T. `liga` joins
+/// `ff` into F, F and `i` into G, `ll` into L, and L and `i` into I. `smcp` gives B for `b`,
+/// `hist` gives B for `e` and D for `d`. `salt` gives E at slot 2 for W and Y for `r`.
+/// A contextual rule set joins `rt` into U after a cyclic call. `calt` splits `c` into H
+/// and K, and `calt` joins K and `x` into Z and `rs` into X. `sups` gives 1 and, at slot 2, 2 for
+/// `g`, and `dlig` joins 2 and 2 into 3. Nothing gives S or U+FFFD.
+pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
+    use write_fonts::tables::cmap::Cmap;
+    use write_fonts::tables::gsub::{
+        AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, MultipleSubstFormat1, Sequence, SingleSubst,
+        SingleSubstFormat2, SubstitutionLookup, SubstitutionLookupList,
+    };
+    use write_fonts::tables::layout::{
+        ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script,
+        ScriptList, ScriptRecord, SequenceContext, SequenceContextFormat1, SequenceLookupRecord, SequenceRule, SequenceRuleSet,
+    };
+    use write_fonts::types::{GlyphId, GlyphId16};
+
+    let font = skrifa::FontRef::new(SOURCE_SANS).ok()?;
+    let charmap = font.charmap();
+    let gid = |c: char| Some(GlyphId16::new(u16::try_from(charmap.map(c)?.to_u32()).ok()?));
+    let full = format!("{family} Regular");
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    let name = name_table(&[(1, family), (2, "Regular"), (4, &full), (5, "Version 1.000"), (6, &postscript)])?;
+    let own = ('a'..='z').chain(['/', '5', ' ']).map(|c| (c, c));
+    let mappings = own
+        .chain([('0', 'L'), ('\u{5D0}', 'M'), ('\u{5D1}', 'N'), ('\u{FB00}', 'F')])
+        .map(|(c, source)| Some((c, GlyphId::new(charmap.map(source)?.to_u32()))));
+    let cmap = Cmap::from_mappings(mappings.collect::<Option<Vec<_>>>()?).ok()?;
+    let mut builder = FontBuilder::new();
+    builder.add_table(&cmap).ok()?;
+    builder.add_raw(Tag::new(b"name"), name);
+    let ligature = |first: char, rest: &[char], to: char| {
+        let rest = rest.iter().map(|c| gid(*c)).collect::<Option<Vec<_>>>()?;
+        let set = LigatureSet::new(vec![Ligature::new(gid(to)?, rest)]);
+        let table = LigatureSubstFormat1::new(CoverageFormat1::new(vec![gid(first)?]).into(), vec![set]);
+        Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![table])))
+    };
+    let small = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('b')?]).into(), vec![gid('B')?]));
+    let historical = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('d')?, gid('e')?]).into(), vec![gid('D')?, gid('B')?]));
+    let swashes = AlternateSubstFormat1::new(
+        CoverageFormat1::new(vec![gid('W')?, gid('r')?]).into(),
+        vec![AlternateSet::new(vec![GlyphId16::new(u16::MAX), gid('E')?]), AlternateSet::new(vec![gid('Y')?])],
+    );
+    let context = ChainedSequenceContext::from(ChainedSequenceContextFormat3::new(
+        vec![],
+        vec![CoverageFormat1::new(vec![gid('j')?]).into(), CoverageFormat1::new(vec![gid('k')?]).into()],
+        vec![],
+        vec![SequenceLookupRecord::new(0, 10)],
+    ));
+    let rules =
+        SequenceRuleSet::new(vec![SequenceRule::new(vec![gid('t')?], vec![SequenceLookupRecord::new(0, 17), SequenceLookupRecord::new(0, 18)])]);
+    let rule_set =
+        SequenceContext::from(SequenceContextFormat1::new(CoverageFormat1::new(vec![gid('a')?, gid('r')?]).into(), vec![None, Some(rules)]));
+    let split = MultipleSubstFormat1::new(CoverageFormat1::new(vec![gid('c')?]).into(), vec![Sequence::new(vec![gid('H')?, gid('K')?])]);
+    let superiors = AlternateSubstFormat1::new(CoverageFormat1::new(vec![gid('g')?]).into(), vec![AlternateSet::new(vec![gid('1')?, gid('2')?])]);
+    // Lookups 10 and 18 are called by 9 and 17, respectively.
+    let lookups = SubstitutionLookupList::new(vec![
+        ligature('/', &['m', '5'], 'W')?,
+        ligature('W', &['x'], 'V')?,
+        ligature('q', &['x'], 'Q')?,
+        ligature('z', &['z'], 'T')?,
+        ligature('M', &['N'], 'R')?,
+        SubstitutionLookup::Single(Lookup::new(Default::default(), vec![small])),
+        ligature('v', &['v'], 'V')?,
+        ligature('B', &['B'], 'C')?,
+        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![swashes])),
+        SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), vec![context.into()])),
+        ligature('j', &['k'], 'J')?,
+        ligature('f', &['f'], 'F')?,
+        ligature('F', &['i'], 'G')?,
+        ligature('l', &['l'], 'L')?,
+        ligature('L', &['i'], 'I')?,
+        SubstitutionLookup::Single(Lookup::new(Default::default(), vec![historical])),
+        ligature('p', &[' ', 'u'], 'P')?,
+        SubstitutionLookup::Contextual(Lookup::new(Default::default(), vec![rule_set.into()])),
+        ligature('r', &['t'], 'U')?,
+        SubstitutionLookup::Multiple(Lookup::new(Default::default(), vec![split])),
+        ligature('K', &['x'], 'Z')?,
+        ligature('r', &['s'], 'X')?,
+        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![superiors])),
+        ligature('2', &['2'], '3')?,
+    ]);
+    // Features sorted by tag, as OpenType requires.
+    let features: [(&[u8; 4], Vec<u16>); _] = [
+        (b"calt", vec![0, 1, 9, 16, 17, 19, 20, 21]),
+        (b"dlig", vec![2, 6, 7, 23]),
+        (b"hist", vec![15]),
+        (b"hlig", vec![3, 4]),
+        (b"liga", vec![4, 11, 12, 13, 14]),
+        (b"salt", vec![8]),
+        (b"smcp", vec![5]),
+        (b"sups", vec![22]),
+    ];
+    let records: Vec<FeatureRecord> =
+        features.into_iter().map(|(tag, lookups)| FeatureRecord::new(Tag::new(tag), Feature::new(None, lookups))).collect();
+    let indices = (0..records.len() as u16).collect();
+    let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), Script::new(Some(LangSys::new(indices)), vec![]))]);
+    builder.add_table(&Gsub::new(scripts, FeatureList::new(records), lookups)).ok()?;
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// The family of [`aliased_joining_font`].
 pub const ALIASED_JOINING_FAMILY: &str = "Alias Jointest Sans";
 
@@ -2318,7 +2435,7 @@ pub fn two_script_font() -> Option<Vec<u8>> {
 
 /// A face named `family` that maps only the characters of `mapping` to the bundled Source Sans 3
 /// outlines of their letters, with no `GPOS` or `kern` table.
-fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {
+pub(crate) fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;
 
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
@@ -2370,6 +2487,38 @@ pub fn limited_font(family: &str, postscript: &str, characters: &str) -> Option<
     remapped_source_sans(family, postscript, &mappings)
 }
 
+/// A Source Sans 3 face that maps each character of `characters`, and no other, to the hyphen's glyph.
+pub fn one_glyph_font(family: &str, postscript: &str, characters: &str) -> Option<Vec<u8>> {
+    let mappings: Vec<_> = characters.chars().map(|c| (c, '-')).collect();
+    remapped_source_sans(family, postscript, &mappings)
+}
+
+/// A limited Source Sans 3 face that also maps U+00AD to the space glyph.
+pub fn blank_soft_hyphen_font(family: &str, postscript: &str, characters: &str) -> Option<Vec<u8>> {
+    let mappings: Vec<_> = characters.chars().map(|c| (c, c)).chain([('\u{00AD}', ' ')]).collect();
+    remapped_source_sans(family, postscript, &mappings)
+}
+
+/// A limited face whose hyphen maps to a blank space glyph.
+pub fn blank_hyphen_font(family: &str, postscript: &str) -> Option<Vec<u8>> {
+    remapped_source_sans(family, postscript, &[('-', ' ')])
+}
+
+/// A face whose hyphen maps to a blank glyph with zero advance.
+pub fn empty_hyphen_font(family: &str, postscript: &str) -> Option<Vec<u8>> {
+    without_advance(blank_hyphen_font(family, postscript)?, '-')
+}
+
+/// The font `data` with an advance of zero for the glyph it maps `ch` to.
+pub fn without_advance(mut data: Vec<u8>, ch: char) -> Option<Vec<u8>> {
+    let font = skrifa::FontRef::new(&data).ok()?;
+    let gid = font.charmap().map(ch)?.to_u32() as usize;
+    let metric = gid.min(usize::from(font.hhea().ok()?.number_of_h_metrics()).checked_sub(1)?);
+    let table = font.table_directory.table_records().iter().find(|r| r.tag() == skrifa::Tag::new(b"hmtx"))?.offset() as usize;
+    data.get_mut(table + metric * 4..table + metric * 4 + 2)?.copy_from_slice(&0u16.to_be_bytes());
+    Some(data)
+}
+
 /// The family of [`large_cmap_font`].
 pub const LARGE_CMAP_FAMILY: &str = "Largecmap Sans";
 
@@ -2387,7 +2536,7 @@ pub fn large_cmap_font(count: u32) -> Option<Vec<u8>> {
     let glyphs = u32::from(font.maxp().ok()?.num_glyphs()).checked_sub(1).filter(|n| *n > 0)?;
     let mappings = (0..count).map(|i| Some((char::from_u32(0x2_0000_u32.checked_add(i)?)?, write_fonts::types::GlyphId::new(1 + i % glyphs))));
     let cmap = Cmap::from_mappings(mappings.collect::<Option<Vec<_>>>()?).ok()?;
-    source_sans_with_cmap(LARGE_CMAP_FAMILY, "LargecmapSans-Regular", Some(&cmap))
+    source_sans_with_cmap(LARGE_CMAP_FAMILY, "LargecmapSans-Regular", Some(write_fonts::dump_table(&cmap).ok()?))
 }
 
 /// The bundled Source Sans 3 Regular without a `cmap` table: it maps no character.
@@ -2395,16 +2544,111 @@ pub fn cmapless_font() -> Option<Vec<u8>> {
     source_sans_with_cmap(CMAPLESS_FAMILY, "CmaplessSans-Regular", None)
 }
 
+/// The character tables of a [`mac_font`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacTables {
+    /// A Mac Roman table in format 0, which has no room for glyph ids past 255: the letters `A` to
+    /// `Z` and `a` to `z` only.
+    RomanFormat0,
+    /// A Mac Roman table in format 6: the letters, the space, `é` and `ﬁ`.
+    RomanFormat6,
+    /// The table of [`Self::RomanFormat6`] with `A`'s glyph for every code, beside a Windows Unicode
+    /// table with the characters' own glyphs.
+    RomanAndUnicode,
+    /// The table of [`Self::RomanFormat6`] marked as Mac Japanese.
+    Japanese,
+}
+
+/// The family of [`mac_font`].
+pub fn mac_family(tables: MacTables) -> &'static str {
+    match tables {
+        MacTables::RomanFormat0 => "Macroman Zero Sans",
+        MacTables::RomanFormat6 => "Macroman Six Sans",
+        MacTables::RomanAndUnicode => "Macroman Unicode Sans",
+        MacTables::Japanese => "Macjapanese Sans",
+    }
+}
+
+/// The bundled Source Sans 3 Regular as family [`mac_family`] with the character tables `tables`,
+/// as older Mac fonts have them.
+pub fn mac_font(tables: MacTables) -> Option<Vec<u8>> {
+    const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let charmap = skrifa::FontRef::new(BASE).ok()?.charmap();
+    let gid = |c: char| u16::try_from(charmap.map(c)?.to_u32()).ok();
+    let mut chars: Vec<(u8, char)> = (b'A'..=b'Z').chain(b'a'..=b'z').map(|code| (code, char::from(code))).collect();
+    if tables != MacTables::RomanFormat0 {
+        // Their codes in Mac Roman.
+        chars.extend([(0x20, ' '), (0x8E, 'é'), (0xDE, 'ﬁ')]);
+    }
+    let mut glyphs = [0_u16; 256];
+    let mut unicode = Vec::new();
+    for (code, c) in chars {
+        *glyphs.get_mut(usize::from(code))? = gid(if tables == MacTables::RomanAndUnicode { 'A' } else { c })?;
+        unicode.push((u32::from(c), gid(c)?));
+    }
+    unicode.sort_unstable();
+    let words = |words: &[u16]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let mac = if tables == MacTables::RomanFormat0 {
+        // Format, length and language.
+        let mut table = words(&[0, 262, 0]);
+        table.extend(glyphs.iter().map(|g| u8::try_from(*g).ok()).collect::<Option<Vec<u8>>>()?);
+        table
+    } else {
+        // Format, length, language, first code and count.
+        let mut table = words(&[6, 10 + 2 * 256, 0, 0, 256]);
+        table.extend(words(&glyphs));
+        table
+    };
+    // Version and count, then each table's platform, encoding and offset.
+    let encoding = u16::from(tables == MacTables::Japanese);
+    let cmap = if tables == MacTables::RomanAndUnicode {
+        // The header and the one record of the Windows table's own `cmap` are 12 bytes.
+        let windows = crate::sfnt::cmap(&unicode)?.split_off(12);
+        let after_mac = u16::try_from(20 + mac.len()).ok()?;
+        [words(&[0, 2, 1, encoding, 0, 20, 3, 1, 0, after_mac]), mac, windows].concat()
+    } else {
+        [words(&[0, 1, 1, encoding, 0, 12]), mac].concat()
+    };
+    let family = mac_family(tables);
+    source_sans_with_cmap(family, &format!("{}-Regular", family.replace(' ', "")), Some(cmap))
+}
+
+/// The font `data` with the embedding permissions `fs_type` in its `OS/2` table.
+pub fn with_fs_type(mut data: Vec<u8>, fs_type: u16) -> Option<Vec<u8>> {
+    let font = skrifa::FontRef::new(&data).ok()?;
+    let os2 = font.table_directory.table_records().iter().find(|r| r.tag() == skrifa::Tag::new(b"OS/2"))?.offset() as usize;
+    data.get_mut(os2 + 8..os2 + 10)?.copy_from_slice(&fs_type.to_be_bytes());
+    Some(data)
+}
+
+/// The font `font` with the bytes of `changes` as those tables, or without them (`None`).
+pub fn with_tables(font: &[u8], changes: &[(&[u8; 4], Option<Vec<u8>>)]) -> Option<Vec<u8>> {
+    let font = skrifa::FontRef::new(font).ok()?;
+    let mut builder = FontBuilder::new();
+    for (tag, data) in changes {
+        if let Some(data) = data {
+            builder.add_raw(Tag::new(tag), data.as_slice());
+        }
+    }
+    for r in font.table_directory.table_records() {
+        let tag = r.tag().to_be_bytes();
+        if changes.iter().all(|(changed, _)| **changed != tag) {
+            builder.add_raw(Tag::new(&tag), font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// The bundled Source Sans 3 Regular named `family`, with `cmap` in place of its own (none when
 /// `cmap` is `None`), and its other tables kept.
-fn source_sans_with_cmap(family: &str, postscript: &str, cmap: Option<&write_fonts::tables::cmap::Cmap>) -> Option<Vec<u8>> {
+fn source_sans_with_cmap(family: &str, postscript: &str, cmap: Option<Vec<u8>>) -> Option<Vec<u8>> {
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).ok()?;
     let full = format!("{family} Regular");
     let name = name_table(&[(1, family), (2, "Regular"), (4, full.as_str()), (6, postscript)])?;
     let mut builder = FontBuilder::new();
     if let Some(cmap) = cmap {
-        builder.add_table(cmap).ok()?;
+        builder.add_raw(Tag::new(b"cmap"), cmap);
     }
     builder.add_raw(Tag::new(b"name"), name);
     for r in font.table_directory.table_records() {
@@ -2445,6 +2689,74 @@ pub fn wedge_type(origin: craft_geom::Point, style: vectorcraft_doc::CharStyle) 
     });
     let style = vectorcraft_doc::CharStyle { font_family: WEDGE_FAMILY.into(), size: 100.0, ..style };
     let mut t = vectorcraft_doc::TextObject::point(origin, "V", style);
+    t.cached_bounds = Some(crate::layout(crate::FontDb::global(), &t).bounds);
+    added.then_some(t)
+}
+
+/// The family of the font [`overlap_type`] is set in.
+const OVERLAP_FAMILY: &str = "Overlap Contour Sans";
+
+/// The family of the second font of [`crossed_type`].
+const CROSSING_FAMILY: &str = "Crossing Contour Sans";
+
+/// The `x` of [`overlap_type`] and [`crossed_type`]: a bar over the letter before it, whose contour
+/// runs against those of the other characters.
+fn crossing_bar() -> kurbo::BezPath {
+    use kurbo::Shape;
+
+    kurbo::Rect::new(-560.0, 200.0, -360.0, 500.0).to_path(0.1).reverse_subpaths()
+}
+
+/// Add a font of `family` with `glyphs` (character, outline and advance) to
+/// [`crate::FontDb::global`]. False when it can't be built.
+fn add_contour_font<const N: usize>(family: &str, glyphs: [(char, kurbo::BezPath, f64); N]) -> bool {
+    let info = crate::FileFontInfo {
+        family: family.into(),
+        style: "Regular".into(),
+        postscript: format!("{}-Regular", family.replace(' ', "")),
+        ascent: 800.0,
+        descent: -200.0,
+        ..Default::default()
+    };
+    let glyphs = glyphs.map(|(ch, outline, advance)| crate::FileGlyph { ch, outline, advance });
+    crate::build_file_font(&info, &glyphs).is_some_and(|f| crate::FontDb::global().add_font(f) > 0)
+}
+
+/// Point type at `origin` that shows `text` in `style`, in a font of four characters drawn with
+/// rectangles, its layout bounds kept. In units of 1/1000 em, the crossbar of `H` (170 to 530
+/// across, 280 to 420 up) ends inside its two stems (80 to 210 and 490 to 620 across, 0 to 700
+/// up). `O` has a counter, and the stem and the dot of `i` are apart. `x` is a bar (140 to 340
+/// across an `H` before it, 200 to 500 up) that runs against the others. The font goes into
+/// [`crate::FontDb::global`]. `None` when it can't be built.
+pub fn overlap_type(origin: craft_geom::Point, text: &str, style: vectorcraft_doc::CharStyle) -> Option<vectorcraft_doc::TextObject> {
+    use kurbo::{Rect, Shape};
+
+    static ADDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let added = *ADDED.get_or_init(|| {
+        let bars = |rects: &[Rect]| rects.iter().flat_map(|r| r.to_path(0.1)).collect::<kurbo::BezPath>();
+        let h = bars(&[Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(490.0, 0.0, 620.0, 700.0), Rect::new(170.0, 280.0, 530.0, 420.0)]);
+        let mut o = bars(&[Rect::new(80.0, 0.0, 620.0, 700.0)]);
+        o.extend(bars(&[Rect::new(210.0, 130.0, 490.0, 570.0)]).reverse_subpaths());
+        let i = bars(&[Rect::new(80.0, 0.0, 210.0, 500.0), Rect::new(80.0, 570.0, 210.0, 700.0)]);
+        add_contour_font(OVERLAP_FAMILY, [('H', h, 700.0), ('O', o, 700.0), ('i', i, 290.0), ('x', crossing_bar(), 700.0)])
+    });
+    let style = vectorcraft_doc::CharStyle { font_family: OVERLAP_FAMILY.into(), ..style };
+    let mut t = vectorcraft_doc::TextObject::point(origin, text, style);
+    t.cached_bounds = Some(crate::layout(crate::FontDb::global(), &t).bounds);
+    added.then_some(t)
+}
+
+/// [`overlap_type`] of an `H` and the `x` that crosses its left stem and its crossbar: one run in
+/// one font, or with `two_fonts` two runs, the second in a font whose contours run against those of
+/// the first. `None` when a font can't be built.
+pub fn crossed_type(origin: craft_geom::Point, two_fonts: bool, style: vectorcraft_doc::CharStyle) -> Option<vectorcraft_doc::TextObject> {
+    if !two_fonts {
+        return overlap_type(origin, "Hx", style);
+    }
+    static ADDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let added = *ADDED.get_or_init(|| add_contour_font(CROSSING_FAMILY, [('x', crossing_bar(), 700.0)]));
+    let mut t = overlap_type(origin, "H", style.clone())?;
+    t.runs.push(vectorcraft_doc::TextRun::new("x", vectorcraft_doc::CharStyle { font_family: CROSSING_FAMILY.into(), ..style }));
     t.cached_bounds = Some(crate::layout(crate::FontDb::global(), &t).bounds);
     added.then_some(t)
 }
@@ -2671,6 +2983,30 @@ pub fn soft_hyphen_outline_font() -> Option<Vec<u8>> {
 /// advance (the pair's first value record) and moves the second 100 units left (its second).
 /// `None` when it can't be built.
 pub fn pair_kerning_font() -> Option<Vec<u8>> {
+    pair_font(PAIR_KERNING_FAMILY, "PairtestSans-Regular", b"kern", 0)
+}
+
+/// The family of [`raised_pair_font`].
+pub const RAISED_PAIR_FAMILY: &str = "Raisedtest Sans";
+
+/// [`pair_kerning_font`] as family [`RAISED_PAIR_FAMILY`], whose pairs also move the second glyph 50
+/// units up. `None` when it can't be built.
+pub fn raised_pair_font() -> Option<Vec<u8>> {
+    pair_font(RAISED_PAIR_FAMILY, "RaisedtestSans-Regular", b"kern", 50)
+}
+
+/// The family of [`proportional_pair_font`].
+pub const PROPORTIONAL_PAIR_FAMILY: &str = "Palttest Sans";
+
+/// [`pair_kerning_font`] as family [`PROPORTIONAL_PAIR_FAMILY`], with its pairs under `palt`: they
+/// change widths that are not pair kerning. `None` when it can't be built.
+pub fn proportional_pair_font() -> Option<Vec<u8>> {
+    pair_font(PROPORTIONAL_PAIR_FAMILY, "PalttestSans-Regular", b"palt", 0)
+}
+
+/// The font of [`pair_kerning_font`] as `family`, its pairs under the feature `tag` and moving the
+/// second glyph `rise` units up.
+fn pair_font(family: &str, postscript: &str, tag: &[u8; 4], rise: i16) -> Option<Vec<u8>> {
     use write_fonts::tables::gpos::{Gpos, PairPos, PairSet, PairValueRecord, PositionLookup, PositionLookupList, ValueRecord};
     use write_fonts::tables::layout::{CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script, ScriptList, ScriptRecord};
     use write_fonts::types::GlyphId16;
@@ -2679,16 +3015,16 @@ pub fn pair_kerning_font() -> Option<Vec<u8>> {
     let font = skrifa::FontRef::new(BASE).ok()?;
     let charmap = font.charmap();
     let gid = |c| Some(GlyphId16::new(u16::try_from(charmap.map(c)?.to_u32()).ok()?));
-    let pair = |second| PairValueRecord::new(second, ValueRecord::new().with_x_advance(-60), ValueRecord::new().with_x_placement(-100));
+    let moved = || ValueRecord::new().with_x_placement(-100).with_y_placement(rise);
+    let pair = |second| PairValueRecord::new(second, ValueRecord::new().with_x_advance(-60), moved());
     let mut pairs = [(gid('A')?, gid('V')?), (gid('S')?, gid('S')?)];
     pairs.sort_by_key(|p| p.0);
     let coverage = CoverageFormat1::new(pairs.iter().map(|p| p.0).collect());
     let pos = PairPos::format_1(coverage.into(), pairs.iter().map(|p| PairSet::new(vec![pair(p.1)])).collect());
     let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), Script::new(Some(LangSys::new(vec![0])), vec![]))]);
-    let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0]))]);
+    let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(tag), Feature::new(None, vec![0]))]);
     let lookups = PositionLookupList::new(vec![PositionLookup::Pair(Lookup::new(Default::default(), vec![pos]))]);
-    let family = PAIR_KERNING_FAMILY;
-    let name = name_table(&[(1, family), (2, "Regular"), (4, "Pairtest Sans Regular"), (6, "PairtestSans-Regular")])?;
+    let name = name_table(&[(1, family), (2, "Regular"), (4, &format!("{family} Regular")), (6, postscript)])?;
     let mut builder = FontBuilder::new();
     builder.add_table(&Gpos::new(scripts, features, lookups)).ok()?;
     builder.add_raw(Tag::new(b"name"), name);
@@ -3222,6 +3558,36 @@ pub fn colr_alpha_font(family: &str, alpha: f32) -> Option<Vec<u8>> {
     let mut colr = Colr::new(0, None, None, 0);
     let paint = Paint::glyph(Paint::solid(0, F2Dot14::from_f32(alpha)), GlyphId16::new(o));
     colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(GlyphId16::new(base), paint)])).into();
+    colr_font_with(family, &colr)
+}
+
+/// What the color art of [`clear_color_hyphen_font`]'s hyphen is.
+#[derive(Clone, Copy, Debug)]
+pub enum ClearArt {
+    /// The space's empty outline in red.
+    Empty,
+    /// The hyphen's outline in a transparent red.
+    Transparent,
+    /// The hyphen's outline in red, outside the glyph's clip box.
+    Clipped,
+}
+
+/// The bundled Source Sans 3 Regular as `family` with color art that draws nothing for `-`. The
+/// glyph keeps its outline. `None` when it can't be built.
+pub fn clear_color_hyphen_font(family: &str, art: ClearArt) -> Option<Vec<u8>> {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Clip, ClipBox, ClipList, Colr, Paint};
+    use write_fonts::types::{FWord, GlyphId16};
+    let [dash, space] = source_sans_gids(['-', ' '])?;
+    let dash = GlyphId16::new(dash);
+    let mut colr = Colr::new(0, None, None, 0);
+    let shape = if matches!(art, ClearArt::Empty) { GlyphId16::new(space) } else { dash };
+    let alpha = if matches!(art, ClearArt::Transparent) { 0.0 } else { 1.0 };
+    let paint = Paint::glyph(Paint::solid(0, F2Dot14::from_f32(alpha)), shape);
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(dash, paint)])).into();
+    if matches!(art, ClearArt::Clipped) {
+        let clip = ClipBox::format_1(FWord::new(-900), FWord::new(-900), FWord::new(-800), FWord::new(-800));
+        colr.clip_list = Some(ClipList::new(1, 1, vec![Clip::new(dash, dash, clip)])).into();
+    }
     colr_font_with(family, &colr)
 }
 

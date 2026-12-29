@@ -258,6 +258,9 @@ fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
     let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
     let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
     assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // On the null device it shows as little as anything else there.
+    let on_null = read(&format!("gsave nulldevice {PATH} clip {PATH} clip grestore {DRAW}"));
+    assert_eq!(objects(&on_null.document).len(), 1, "the rectangle alone");
     // So it is when an open `save` keeps the state the `grestore` goes back to.
     let kept = read(&format!("save {PATH} clip {PATH} clip grestore restore"));
     let [path] = &objects(&kept.document)[..] else { panic!("one object") };
@@ -824,8 +827,9 @@ fn shadings_become_gradients() {
     // Stitched functions keep their bounds as stops; radial shadings, and shading patterns.
     let radial = "<< /ShadingType 3 /ColorSpace /DeviceGray /Coords [50 50 0 50 50 40] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.25] /Encode [0 1 0 1] /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>] >> >>";
     let r = read(&format!("<< /PatternType 2 /Shading {radial} >> matrix makepattern setpattern 0 0 100 100 rectfill"));
-    let o = objects(&r.document);
-    let Some(Paint::Gradient(g)) = fill(&o[0]) else { panic!() };
+    // Inside a clip, as it doesn't extend.
+    let o = all(&r.document);
+    let Some(Paint::Gradient(g)) = o.iter().find_map(|n| fill(n)) else { panic!() };
     assert_eq!(g.gradient.kind, GradientKind::Radial);
     let offsets: Vec<f32> = g.gradient.stops.iter().map(|s| s.offset).collect();
     assert_eq!(offsets, vec![0.0, 0.25, 1.0]);

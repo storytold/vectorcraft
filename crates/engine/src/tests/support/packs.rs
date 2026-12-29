@@ -1,12 +1,9 @@
-/// Tests that set the process-wide packs backend take turns.
-fn packs_lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Puts the process back to no packs and no background installs when dropped, also when the test
 /// panicked: the jobs still running are cancelled and waited for, so none outlives its test. Then
-/// it deletes the test's folder. Jobs that still run after two minutes fail the test.
+/// it deletes the test's folder. A test that sets the packs backend runs in a process of its own
+/// (`in_own_process`): the process has one backend, and after a change of it the type of every
+/// session's documents is measured again, which gives them a new revision. Jobs that still run
+/// after two minutes fail the test.
 struct Reset(PathBuf);
 
 impl Drop for Reset {

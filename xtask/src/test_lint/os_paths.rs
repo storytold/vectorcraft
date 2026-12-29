@@ -17,6 +17,8 @@ use super::{
 /// `verbatim-path` and `path-format` rules check it as they check tests, and `path-text` checks
 /// the `==` and `!=` in it.
 const FILE_ACCESS: &[&str] = &[
+    "crates/engine-base/src/file_access.rs",
+    "crates/engine-base/src/paths.rs",
     "crates/engine/src/file_access.rs",
     "crates/engine/src/cmd/fileio/",
     "crates/engine/src/cmd/fileio.rs",
@@ -26,12 +28,13 @@ const FILE_ACCESS: &[&str] = &[
     "crates/engine/src/cmd/links.rs",
     "crates/engine/src/cmd/package.rs",
     "crates/engine/src/cmd/scripts.rs",
-    "crates/engine/src/script/files.rs",
-    "crates/engine/src/script/folder.rs",
-    "crates/engine/src/script/include.rs",
     "crates/engine/src/script/dom/images.rs",
     "crates/engine/src/script/dom/raster_capture.rs",
     "crates/engine/src/script/dom/save_open.rs",
+    "crates/script/src/files.rs",
+    "crates/script/src/folder.rs",
+    "crates/script/src/include.rs",
+    "crates/ui-dialogs/src/io/",
     "crates/ui-egui/src/io/",
 ];
 
@@ -1051,7 +1054,7 @@ fn path_parameter_type(ty: &[u8]) -> bool {
 }
 
 /// Whether the `(` opens a group rather than a call or macro argument list.
-fn grouping_paren(m: &[u8], open: usize) -> bool {
+pub(super) fn grouping_paren(m: &[u8], open: usize) -> bool {
     let head = m[..open].trim_ascii_end();
     let word = head.len() - head.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
     matches!(&head[word..], b"return" | b"break" | b"if" | b"while" | b"match" | b"yield")

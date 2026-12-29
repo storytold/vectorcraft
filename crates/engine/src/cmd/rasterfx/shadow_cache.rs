@@ -1,4 +1,4 @@
-//! Reuse finished shadow pixels only for identical, integer-translated PDF rectangles.
+//! Reuse finished shadow pixels for matching silhouettes of integer-translated PDF rectangles.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,14 +15,15 @@ use super::{RasterFx, effects, raster_fx};
 
 const MAX_ENTRIES: usize = 256;
 const MAX_BYTES: usize = 2 << 20;
-// Whole and half pixels in this range remain exact through the raster's coordinate translations.
+// Coordinates in this range remain exact when represented in the raster's phase units.
 const MAX_COORD: f64 = 1_048_576.;
+const PHASE_UNITS: f64 = 8.0;
 
 #[derive(Eq, Hash, PartialEq)]
 pub(super) struct Key {
     size: [i32; 2],
     region_at_rectangle: [i32; 4],
-    fill: [u32; 3],
+    fill: Option<[u32; 3]>,
     shadow: Shadow,
 }
 
@@ -30,7 +31,8 @@ pub(super) struct Key {
 struct Shadow {
     mode: BlendMode,
     opacity: u32,
-    offset_and_blur: [i32; 3],
+    offset: [i32; 2],
+    blur: u64,
     color: [u32; 3],
     darkness: Option<u32>,
 }
@@ -80,14 +82,13 @@ impl ShadowCache {
             return None;
         }
 
-        // Require an exact pixel phase and keep the region's size and relative half-pixel origin
+        // Require an exact pixel phase and keep the region's size and relative origin
         // in the key. A fractional translation or a resolution cap can change the raster.
         let edges = [region.x0, region.y0, region.x1, region.y1];
-        if !edges.into_iter().all(|edge| is_exact_integer(2.0 * edge)) {
+        if !edges.into_iter().all(|edge| edge.abs() <= MAX_COORD / 2.0 && (PHASE_UNITS * edge).fract() == 0.0) {
             return None;
         }
-        let region_at_rectangle = [(region.x0 - a.x) * 2.0, (region.y0 - a.y) * 2.0, (region.x1 - a.x) * 2.0, (region.y1 - a.y) * 2.0]
-            .map(|half_pixels| half_pixels as i32);
+        let region_at_rectangle = [region.x0 - a.x, region.y0 - a.y, region.x1 - a.x, region.y1 - a.y].map(|offset| (offset * PHASE_UNITS) as i32);
 
         let mut painted = whole.appearance.items.iter().filter(|item| effects::paints(item));
         let AppearanceItem::Fill(fill) = painted.next()? else { return None };
@@ -107,18 +108,22 @@ impl ShadowCache {
         }
         let effects = raster_fx(whole);
         let [RasterFx::DropShadow { mode, opacity, dx, dy, blur, color, darkness }] = effects.as_slice() else { return None };
-        let offset_and_blur = [*dx, *dy, *blur];
-        if !offset_and_blur.into_iter().all(is_exact_integer) {
+        let offset = [*dx, *dy];
+        if !offset.into_iter().all(is_exact_integer) || !(0.0..=MAX_COORD).contains(blur) {
             return None;
         }
+        let fill = rgb_bits(*fill_color)?;
+        let uses_fill_color = darkness.is_some() || !matches!(mode, BlendMode::Normal | BlendMode::Multiply);
         Some(Key {
             size: [(c.x - a.x) as i32, (c.y - a.y) as i32],
             region_at_rectangle,
-            fill: rgb_bits(*fill_color)?,
+            // Ordinary drop shadows read only the silhouette. Darkness uses the source color.
+            fill: uses_fill_color.then_some(fill),
             shadow: Shadow {
                 mode: *mode,
                 opacity: opacity.to_bits(),
-                offset_and_blur: offset_and_blur.map(|value| value as i32),
+                offset: offset.map(|value| value as i32),
+                blur: blur.to_bits(),
                 color: rgb_bits(*color)?,
                 darkness: darkness.map(f32::to_bits),
             },
@@ -146,4 +151,50 @@ fn rgb_bits(color: Color) -> Option<[u32; 3]> {
     let Color::Rgb { r, g, b } = color else { return None };
     let rgb = [r, g, b];
     rgb.into_iter().all(|value| (0.0..=1.0).contains(&value)).then_some(rgb.map(f32::to_bits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::shapes;
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, Effect, NodeId};
+
+    #[test]
+    fn ordinary_pdf_shadows_share_pixels_with_fractional_blur() {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.color_mode = ColorMode::Rgb;
+        let cache = ShadowCache::new();
+        let rectangle = |x, fill, blur, shade| {
+            let mut node =
+                Node::path(NodeId(2), shapes::rectangle(Rect::new(x, 0.0, x + 12.0, 12.0)), Appearance::basic(Paint::solid(fill), Paint::None, 0.0));
+            node.appearance.effects.push(Effect {
+                id: "stylize.dropShadow".into(),
+                params: json!({"mode": "multiply", "x": 2, "y": 3, "blur": blur, "opacity": 75, "shade": shade, "darkness": 50}),
+                visible: true,
+            });
+            node
+        };
+        let key = |cache: &ShadowCache, x, fill, blur, shade| {
+            let art = rectangle(x, fill, blur, shade);
+            let region = Rect::new(x - 5.0, -5.0, x + 25.0, 25.0);
+            cache.key(&doc, &art, region, 1.0, PngCompression::Fast).expect("eligible PDF rectangle shadow")
+        };
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let first = key(&cache, 10.0, red, 2.25, "color");
+        let moved = key(&cache, 60.0, blue, 2.25, "color");
+        assert!(first == moved, "ordinary shadows use equal silhouettes");
+        assert!(first != key(&cache, 60.0, blue, 2.5, "color"));
+        assert!(key(&cache, 10.0, red, 2.25, "darkness") != key(&cache, 60.0, blue, 2.25, "darkness"));
+
+        let pixels = |x, fill| {
+            let node = rectangle(x, fill, 2.25, "color");
+            let mut doc = doc.clone();
+            let image = super::super::raster_image(&mut doc, &node, true, false).unwrap();
+            let NodeKind::Image(image) = &image.kind else { panic!("expected rasterized shadow") };
+            doc.image_blob(image).unwrap().bytes.clone()
+        };
+        assert_eq!(pixels(10.0, red), pixels(60.0, blue));
+    }
 }

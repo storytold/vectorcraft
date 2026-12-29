@@ -25,12 +25,22 @@ impl Session {
         effects::preview::oriented_bounds_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
     }
     /// [`Session::transform_box`] of `ids` where the canvas shows them: a key that a blend turns or
-    /// moves is measured there. The box around the selection and its handles.
+    /// moves is measured there. The box around the selection and its handles, square to the page
+    /// with General › Keep Bounding Box Square to the Page on.
     pub fn shown_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
+        self.drawn_box(ids, self.prefs.bounding_box_stays_square)
+    }
+    /// [`Session::shown_box`] at the angle the objects keep, whatever that preference says: the box
+    /// that `basis: "box"` names.
+    pub fn kept_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
+        self.drawn_box(ids, false)
+    }
+    /// The box of `ids` where the canvas shows them, with `square` square to the page.
+    fn drawn_box(&self, ids: &[NodeId], square: bool) -> Option<OrientedBox> {
         let doc = &self.doc().ok()?.doc;
         let ids = outermost(doc, ids.to_vec());
         let shown = drawn_document(doc, ids.iter().copied());
-        effects::preview::oriented_bounds_with(&shown, &ids, self.bounds_measure())
+        effects::preview::box_bounds_with(&shown, &ids, self.bounds_measure(), square)
     }
     /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info,
     /// with a key that a blend turns or moves measured where the canvas shows it. With Direct
@@ -275,6 +285,7 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     let holders: std::collections::HashSet<NodeId> = moved.iter().map(|id| placed_by(d, *id)).collect();
     holding(s, holders, |s| {
         s.edit_with_mesh_transforms(label, |d, _, record| {
+            let on_area_before = super::on_drawing_area(d, &moved);
             // This includes a selected key object, whose position is already fixed.
             for &id in ids {
                 record(id, Affine::IDENTITY, sc);
@@ -296,6 +307,7 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
                 }
                 super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, m);
             }
+            super::ensure_stayed_on_drawing_area(d, &on_area_before)?;
             for &(i, pos) in &guides {
                 d.edit_ruler_guide(i, |g| g.pos = pos);
             }

@@ -11,7 +11,7 @@
 //! Symbol editing is not entered while a pattern or an opacity mask is edited, and neither of those
 //! is entered while a symbol is edited.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point};
@@ -32,10 +32,11 @@ pub(crate) const MAX_RETURNS: usize = 32;
 /// The symbol instances among the selected objects, members of selected groups included.
 fn selected_instances(st: &crate::DocState) -> Vec<NodeId> {
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in &st.selection.objects {
         if let Some(n) = st.doc.node(*id) {
             n.walk(&mut |c| {
-                if matches!(c.kind, NodeKind::SymbolInstance { .. }) && !out.contains(&c.id) {
+                if matches!(c.kind, NodeKind::SymbolInstance { .. }) && seen.insert(c.id) {
                     out.push(c.id);
                 }
             });
@@ -479,12 +480,12 @@ fn path_of(nodes: &[Arc<Node>], id: NodeId, depth: usize) -> Option<Vec<u32>> {
 /// Appearance changes to objects of a symbol's art follow those objects through an edit of the
 /// editing layer: `old` and `new` are the layer's objects before and after with whether the
 /// symbol's art is a group of them (else it is the one object). A change to an object the edit
-/// removed is dropped.
-fn follow_paths(overrides: &mut Vec<SymbolOverride>, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool)) {
+/// removed is dropped. `root_kept` says that the art's one object became the group itself.
+fn follow_paths(overrides: &mut Vec<SymbolOverride>, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool), root_kept: bool) {
     let depth = vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH + 1;
     overrides.retain_mut(|o| {
         // The art's own group stays the art's root.
-        if old.1 && o.path.is_empty() {
+        if (old.1 || root_kept) && o.path.is_empty() {
             return true;
         }
         let on_layer: Vec<u32> = if old.1 { o.path.clone() } else { std::iter::once(0).chain(o.path.iter().copied()).collect() };
@@ -500,6 +501,44 @@ fn follow_paths(overrides: &mut Vec<SymbolOverride>, old: (&[Arc<Node>], bool), 
             None => false,
         }
     });
+}
+
+/// The symbol instances of a symbol's art whose own art took their place, under their ids, in an edit
+/// of that art, each with its path in the art before it. `old`, `new` and `root_kept` are those of
+/// [`follow_paths`].
+fn expanded_instances(old: (&[Arc<Node>], bool), new: &[Arc<Node>], root_kept: bool) -> Vec<(Vec<u32>, Arc<Node>)> {
+    fn collect(nodes: &[Arc<Node>], at: &mut Vec<u32>, out: &mut Vec<(Vec<u32>, Arc<Node>)>) {
+        for (i, n) in (0_u32..).zip(nodes) {
+            at.push(i);
+            match &n.kind {
+                NodeKind::SymbolInstance { .. } => out.push((at.clone(), n.clone())),
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => collect(n.children().map_or(&[], Vec::as_slice), at, out),
+                _ => {}
+            }
+            at.pop();
+        }
+    }
+    let mut found = vec![];
+    collect(old.0, &mut vec![], &mut found);
+    if found.is_empty() {
+        return found;
+    }
+    let mut art = HashSet::new();
+    for n in new {
+        n.walk(&mut |m| {
+            if !matches!(m.kind, NodeKind::SymbolInstance { .. }) {
+                art.insert(m.id);
+            }
+        });
+    }
+    found.retain(|(_, n)| root_kept || art.contains(&n.id));
+    if !old.1 {
+        // The one object is the art's root.
+        for (path, _) in &mut found {
+            path.remove(0);
+        }
+    }
+    found
 }
 
 /// Whether `n` or its subtree (opacity masks included) holds an instance of one of the symbols
@@ -532,30 +571,33 @@ fn each_changed_instance(n: &mut Node, names: &[String], f: &mut dyn FnMut(&mut 
 
 /// Each instance's appearance changes to objects of symbol `name`'s art follow those objects after
 /// its art changed from `old` outside symbol editing (a graph in it drawn again): a change to an
-/// object that is no longer there is dropped ([`follow_objects`]).
+/// object that is no longer there is dropped ([`follow_objects`]). Art that was one object and is now
+/// a group with that object's id is the same object: a change to it stays on the whole art.
 pub(crate) fn follow_art_change(d: &mut Document, name: &str, old: &Arc<Node>) {
     let Some(new) = d.symbols.iter().find(|s| s.name == name).map(|s| s.art.clone()) else { return };
     let parts = |art: &Arc<Node>| match (&art.kind, art.children()) {
         (NodeKind::Group { .. }, Some(ch)) => (ch.to_vec(), true),
         _ => (vec![art.clone()], false),
     };
+    let same_id = old.id == new.id;
     let (old, new) = (parts(old), parts(&new));
-    follow_objects(d, name, (&old.0, old.1), (&new.0, new.1));
+    follow_objects(d, name, (&old.0, old.1), (&new.0, new.1), same_id && !old.1 && new.1);
 }
 
 /// Each instance's appearance changes to objects of symbol `name`'s art follow those objects
 /// through an edit of the editing layer (see [`follow_paths`]), and keep only the changes the art
-/// still draws ([`fit_parts`]). That covers the instances on the layers and in the art of the
-/// document's other symbols, graph designs, pattern tiles (the tiles pattern editing's Cancel puts
-/// back included) and brushes, opacity-mask art included. The editing layer holds no instance of
-/// the symbol, since [`sync`] refuses one. The instances of the symbol's variants and the variants'
-/// replaced nested instances follow the objects too.
-fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool)) {
+/// still draws ([`fit_parts`]). A fill on a nested instance that the edit expanded becomes a tint of
+/// its art ([`vectorcraft_doc::symbol_overrides::follow_expanded`]). That covers the instances on the
+/// layers and in the art of the document's other symbols, graph designs, pattern tiles (the tiles
+/// pattern editing's Cancel puts back included) and brushes, opacity-mask art included.
+/// The editing layer holds no instance of the symbol, since [`sync`] refuses one. The instances of the
+/// symbol's variants and the variants' replaced nested instances follow the objects too.
+fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool), root_kept: bool) {
     for (variant, mut v) in d.symbol_variants().into_iter().filter(|(_, v)| v.of == name) {
         let before = v.swaps.clone();
         v.swaps.retain_mut(|swap| {
             let mut at = vec![SymbolOverride { path: std::mem::take(&mut swap.path), ..Default::default() }];
-            follow_paths(&mut at, old, new);
+            follow_paths(&mut at, old, new, root_kept);
             at.pop().map(|o| swap.path = o.path).is_some()
         });
         v.swaps.sort_by(|a, b| a.path.cmp(&b.path));
@@ -565,8 +607,12 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
     }
     let names = d.symbol_family(name);
     let art = d.symbols.iter().find(|s| s.name == name).filter(|s| s.dynamic).map(|s| s.art.clone());
+    let expanded = expanded_instances(old, new.0, root_kept);
     let mut follow = |o: &mut Vec<SymbolOverride>| {
-        follow_paths(o, old, new);
+        for (path, inst) in &expanded {
+            vectorcraft_doc::symbol_overrides::follow_expanded(o, path, inst);
+        }
+        follow_paths(o, old, new, root_kept);
         match &art {
             Some(art) => fit_parts(o, art),
             None => o.clear(),
@@ -753,17 +799,27 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             continue;
         };
         let targets: Vec<_> = ids.iter().map(|id| stored[id]).collect();
-        let fragment = TypeFragment {
-            runs: vectorcraft_text::thread::story(&source),
-            paras: vectorcraft_text::thread::story_paras(&source, &[]),
-            ruby: vectorcraft_text::thread::story_ruby(&source),
-        };
-        for ((id, frame), (part, lead)) in
-            ids.iter().zip(targets.iter().copied()).zip(super::threads::fitted_slices(&targets, &fragment, source.first().copied()))
-        {
-            if let Some(next) = super::threads::fitted_frame(frame, part, lead, frame.optical_margin, frame.vertical) {
-                updates.insert(*id, next);
+        // Fonts the file carries that the editing layer's frames keep measure and draw the definition's.
+        let (fitted, fonts) = super::fileio::fit_in_edited_fonts(doc, &source, |fonts| {
+            let mut runs = vectorcraft_text::thread::story(&source);
+            super::fileio::name_story_fonts(&mut runs, fonts);
+            let fragment = TypeFragment {
+                runs,
+                paras: vectorcraft_text::thread::story_paras(&source, &[]),
+                ruby: vectorcraft_text::thread::story_ruby(&source),
+            };
+            ids.iter()
+                .zip(&targets)
+                .zip(super::threads::fitted_slices(&targets, &fragment, &source))
+                .filter_map(|((id, t), (part, lead))| Some((*id, super::threads::fitted_frame(t, part, lead, t.optical_margin, t.vertical)?)))
+                .collect()
+        });
+        for (id, mut next) in fitted {
+            if !fonts.is_empty() {
+                let Some(bound) = super::fileio::fitted_in_story_fonts(doc, stored[&id], next, &fonts) else { continue };
+                next = bound;
             }
+            updates.insert(id, next);
         }
     }
     replace_thread_frames(art, &mut updates)
@@ -876,7 +932,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         }
     };
     d.symbols[index].art = Arc::new(new_art);
-    follow_objects(d, &se.symbol, (&old, old_group), (&art, group));
+    follow_objects(d, &se.symbol, (&old, old_group), (&art, group), false);
     // A pixel-aligned symbol stores its art on the pixel grid while it is edited too, and the
     // editing layer shows the snapped art.
     let (stored_changed, snapped) = if d.symbol_pixel_aligned(&se.symbol) { super::object::snap_symbol_art(d, &se.symbol) } else { (false, false) };

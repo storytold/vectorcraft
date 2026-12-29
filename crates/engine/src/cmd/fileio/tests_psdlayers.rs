@@ -19,6 +19,78 @@ fn open(f: &[u8], p: Value) -> (Session, Value) {
     (s, r)
 }
 
+#[test]
+fn damaged_spot_data_opens_the_merged_psd_even_when_layers_are_requested() {
+    let mut f = file(1, 1, &[layer("Red layer", [0, 0, 1, 1], [255, 0, 0, 255])], 8, false, false);
+    // The layer's own alpha is fine. The merged RGB planes are opaque and the declared spot is missing.
+    f[12..14].copy_from_slice(&4u16.to_be_bytes());
+    f[42..44].copy_from_slice(&1i16.to_be_bytes());
+    f.pop();
+    let mut display = 1u32.to_be_bytes().to_vec();
+    display.extend([0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 100, 2]);
+    let mut resources = Vec::new();
+    for (id, data) in [(1077u16, display.as_slice()), (1006, b"\x04Blue".as_slice())] {
+        resources.extend(b"8BIM");
+        resources.extend(id.to_be_bytes());
+        resources.extend([0; 2]);
+        resources.extend((data.len() as u32).to_be_bytes());
+        resources.extend(data);
+        resources.resize(resources.len().next_multiple_of(2), 0);
+    }
+    f.splice(30..34, (resources.len() as u32).to_be_bytes().into_iter().chain(resources));
+    assert!(super::psdlayers::import_active(&f, false, None).unwrap().is_some());
+    for (command, layers) in [("document.open", false), ("document.open", true), ("file.place", true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "layers": layers});
+        let report = s.execute(command, &p).unwrap();
+        assert!(report["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("spot channels were left out")));
+        assert_eq!(report["warnings"].as_array().unwrap().iter().any(|w| w == super::PSD_MERGED_AFTER_SPOT_DAMAGE), layers);
+        let top = &s.doc().unwrap().doc.layers[0];
+        let (_, pixels) = pixels_of(&s, &top.children().unwrap()[0]);
+        assert_eq!(pixels.get_pixel(0, 0).0, [128, 128, 128, 255], "{command}, layers: {layers}");
+    }
+
+    let mut transparent = f.clone();
+    let count = 42 + u32::from_be_bytes(f[30..34].try_into().unwrap()) as usize;
+    transparent[count..count + 2].copy_from_slice(&(-1i16).to_be_bytes());
+    transparent.push(255);
+    check_readable_layers_without_spots(&transparent, "require an opaque");
+
+    let mut unsupported = f.clone();
+    // The full spot plane is present, with a display color space this reader doesn't use.
+    unsupported.push(255);
+    unsupported[50..52].copy_from_slice(&10u16.to_be_bytes());
+    check_readable_layers_without_spots(&unsupported, "unsupported display color space");
+
+    let mut broken_row = f.clone();
+    broken_row[18..22].copy_from_slice(&2u32.to_be_bytes());
+    broken_row.truncate(broken_row.len() - 5);
+    // Red's first packet asks for a second sample that isn't there. The spot row is intact.
+    broken_row.extend([0, 1, 0, 2, 0, 2, 0, 2, 0, 2, 1, 128, 255, 128, 255, 128, 255, 255]);
+    check_readable_layers_without_spots(&broken_row, "merged image can't be read");
+
+    // When the merged RGB is also cut short, the intact layer is still readable.
+    f.pop();
+    check_readable_layers_without_spots(&f, "merged image can't be read");
+}
+
+fn check_readable_layers_without_spots(f: &[u8], note: &str) {
+    for command in ["document.open", "file.place"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(f), "layers": true});
+        let report = s.execute(command, &p).unwrap();
+        let warnings = report["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("spot channels were left out")));
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains(note)));
+        let d = &s.doc().unwrap().doc;
+        let mut rgba = vec![];
+        d.visit_images(|_, im| rgba.extend(d.image_blob(im).unwrap().rgba().unwrap().2));
+        assert_eq!(rgba, [255, 0, 0, 255], "{command}");
+    }
+}
+
 /// The layer's one image, named as the layer: its place (points) and its pixels.
 fn image_of(s: &Session, l: &Node) -> ((f64, f64), image::RgbaImage) {
     let Some([c]) = l.children().map(Vec::as_slice) else { panic!("{} holds {:?}", name(l), l.children().map(Vec::len)) };
@@ -1560,7 +1632,9 @@ fn cmyk_layers_show_through_the_files_profile_when_it_is_preserved() {
                 }
             });
             assert_eq!(shown, [own; 2], "{what}");
-            let unused = r["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("so its inks show through")).count();
+            // The reader's note about a profile it can't read stands in for the one about its inks.
+            let says = |w: &str| w.starts_with(super::psdread::CMYK_PROFILE_NOTE_PREFIX) || w.contains("so its inks show through");
+            let unused = r["warnings"].as_array().unwrap().iter().filter(|w| says(w.as_str().unwrap())).count();
             assert_eq!(unused, notes, "{what}: {r}");
         }
     }
@@ -2100,6 +2174,205 @@ fn cmyk_layers_with_transparency_convert_through_the_embedded_profile() {
     assert!(cyan[0] < 128, "cyan in the active settings: {cyan:?}");
 }
 
+/// The warnings of PSD file `f` opened and placed, with its layers and as its merged image, under
+/// color management policy `policy`.
+fn route_warnings(f: &[u8], policy: vectorcraft_color::cms::Policy) -> [(&'static str, Value); 4] {
+    use vectorcraft_color::cms::{Cms, ColorSettings, with_active};
+    let settings = ColorSettings { rgb_policy: policy, cmyk_policy: policy, ..Default::default() };
+    let active = std::sync::Arc::new(Cms::new(&settings).unwrap());
+    with_active(active, || {
+        let opened = |layers: bool| open(f, json!({"layers": layers})).1["warnings"].clone();
+        let placed = |layers: bool| place(f, json!({"layers": layers})).1.unwrap()["warnings"].clone();
+        [
+            ("opened with layers", opened(true)),
+            ("opened merged", opened(false)),
+            ("placed with layers", placed(true)),
+            ("placed merged", placed(false)),
+        ]
+    })
+}
+
+/// One red layer in a file of mode `mode` and `depth` bits per channel whose resource 1039 is `icc`.
+fn profiled_file(mode: u16, depth: u16, icc: &[u8]) -> Vec<u8> {
+    let inks = (mode == 4).then_some([0, 255, 255, 255]);
+    let layers = [L { inks, ..layer("Layer", [0, 0, 1, 1], [200, 40, 90, 255]) }];
+    file_in(1, 1, &layers, depth, (false, false), mode, &super::tests_psdread::icc_resource(icc))
+}
+
+/// A profile that can't be used for the file's colors gives one warning, which says why: opened and
+/// placed, with the layers and as the merged image, whether the color management policies keep
+/// embedded profiles or convert to the working space. The merged images of these files have
+/// transparency, so those of the CMYK files come in as RGB.
+#[test]
+fn an_embedded_profile_that_cannot_be_used_gives_one_warning() {
+    use super::tests_psdread::{black_ink_only_profile, gray_profile, one_way_rgb_profile, swapped_rgb_profile};
+    use vectorcraft_color::cms::Policy;
+    let [rgb, gray, inks] = [swapped_rgb_profile(), gray_profile(&[461]), black_ink_only_profile()];
+    let cut = |icc: &[u8]| icc[..icc.len() - 1].to_vec();
+    let sized = |icc: &[u8], len: usize| {
+        let mut icc = icc.to_vec();
+        icc.resize(len, 0);
+        icc[..4].copy_from_slice(&(len as u32).to_be_bytes());
+        icc
+    };
+    let not = |colors: &str| format!("it is damaged or isn't a profile of {colors} colors");
+    let (limit, large) = ("invalid ICC profile: it takes 10 MB or more", "it is larger than 16 MiB");
+    let cases = [
+        ("RGB, cut short", (3, 8), cut(&rgb), "RGB", not("RGB")),
+        ("RGB, a CMYK profile", (3, 8), inks.clone(), "RGB", not("RGB")),
+        ("RGB, 10 MiB", (3, 8), sized(&rgb, 10 << 20), "RGB", limit.into()),
+        ("RGB, over 16 MiB", (3, 16), sized(&rgb, (16 << 20) + 1), "RGB", large.into()),
+        ("RGB of 32 bits, cut short", (3, 32), cut(&rgb), "RGB", not("RGB")),
+        ("RGB of 32 bits, tables alone", (3, 32), one_way_rgb_profile(), "RGB", "it has no usable primaries for 32-bit colors".into()),
+        ("Grayscale, an RGB profile", (1, 8), rgb.clone(), "gray", not("gray")),
+        ("Duotone, cut short", (8, 16), cut(&gray), "gray", not("gray")),
+        ("CMYK, cut short", (4, 8), cut(&inks), "CMYK", not("CMYK")),
+        ("CMYK, an RGB profile", (4, 8), rgb.clone(), "CMYK", not("CMYK")),
+    ];
+    for (what, (mode, depth), icc, colors, why) in cases {
+        let want = format!("the profile the file embeds can't be used for its {colors} colors ({why}), so they show as those of a file without one");
+        let f = profiled_file(mode, depth, &icc);
+        for policy in [Policy::PreserveEmbedded, Policy::Convert] {
+            for (route, warnings) in route_warnings(&f, policy) {
+                assert_eq!(warnings, json!([want]), "{what}, {route}, {policy:?}");
+            }
+        }
+    }
+}
+
+/// A well-formed CMYK profile the color engine can't read stays with the layers that keep their
+/// inks and gives one reader warning on every route, including when Convert to Working Space takes
+/// in a file with both opaque and transparent ink layers.
+#[test]
+fn an_unreadable_cmyk_profile_gives_one_warning_for_each_import_route() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, Policy, with_active};
+
+    let profile = super::tests_psdread::large_ink_profile();
+    let f = profiled_file(4, 8, &profile);
+    let why = "invalid ICC profile: it takes 10 MB or more";
+    let embedded_note = format!("the profile the file embeds can't be used for its CMYK colors ({why}), so they show as those of a file without one");
+    for policy in [Policy::PreserveEmbedded, Policy::Convert] {
+        for (route, warnings) in route_warnings(&f, policy) {
+            assert_eq!(warnings, json!([embedded_note]), "{route}, {policy:?}");
+        }
+    }
+
+    let resources = super::tests_psdread::icc_resource(&profile);
+    let ink = |alpha| L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, 0, 1, 1], [0, 0, 0, alpha]) };
+    let mixed = cmyk_file(1, 1, &[ink(255), ink(128)], 8, &resources);
+    let settings = ColorSettings { rgb_policy: Policy::Convert, cmyk_policy: Policy::Convert, ..Default::default() };
+    let active = std::sync::Arc::new(Cms::new(&settings).unwrap());
+    with_active(active, || {
+        let (_, opened) = open(&mixed, json!({"layers": true}));
+        let (_, placed) = place(&mixed, json!({"layers": true}));
+        assert_eq!(opened["warnings"], json!([embedded_note]), "mixed layers opened with Convert");
+        assert_eq!(placed.unwrap()["warnings"], json!([embedded_note]), "mixed layers placed with Convert");
+    });
+}
+
+/// No warning for a file without a profile, with one that is used, with sRGB, and with one that its
+/// colors have no use for: 32-bit grays are linear, and Lab colors need none.
+#[test]
+fn a_file_whose_profile_is_used_or_not_needed_gives_no_warning() {
+    use super::tests_psdread::{gray_profile, swapped_rgb_profile};
+    use vectorcraft_color::cms::{self, Policy};
+    let built_in = |name: &str| cms::icc_bytes(name).unwrap().to_vec();
+    let cases = [
+        ("no profile", (3, 8), vec![]),
+        ("sRGB", (3, 8), built_in(cms::SRGB)),
+        ("sRGB at 32 bits", (3, 32), built_in(cms::SRGB)),
+        ("other primaries", (3, 8), swapped_rgb_profile()),
+        ("other primaries at 32 bits", (3, 32), swapped_rgb_profile()),
+        ("gray", (1, 8), gray_profile(&[461])),
+        ("gray at 32 bits", (1, 32), gray_profile(&[461])),
+        ("CMYK", (4, 8), built_in(cms::GENERIC_CMYK)),
+        ("Lab", (9, 8), swapped_rgb_profile()),
+    ];
+    for (what, (mode, depth), icc) in cases {
+        for (route, warnings) in route_warnings(&profiled_file(mode, depth, &icc), Policy::PreserveEmbedded) {
+            assert_eq!(warnings, json!([]), "{what}, {route}");
+        }
+    }
+}
+
+/// A file opened or placed as its merged image because its layers can't be read, or because none has
+/// art, gives the warning for its profile once, after the one for the layers.
+#[test]
+fn the_merged_image_in_place_of_the_layers_gives_the_profile_warning_once() {
+    let resources = super::tests_psdread::icc_resource(b"not a profile");
+    let profile = "the profile the file embeds can't be used for its RGB colors";
+    let mut cut = file_in(4, 4, &[layer("x", [0, 0, 4, 4], [9, 9, 9, 255])], 8, (false, false), 3, &resources);
+    // The length of the layer's first channel, 16 pixels after 2 bytes, reaches past the file's end.
+    let at = cut.windows(4).position(|w| w == [0, 0, 0, 18]).unwrap();
+    cut[at..at + 4].copy_from_slice(&1000u32.to_be_bytes());
+    let hidden = L { hidden: true, ..layer("Gone", [0, 0, 2, 2], [9, 9, 9, 255]) };
+    let gone = file_in(2, 2, &[hidden], 8, (false, false), 3, &resources);
+    let cases = [
+        ("opened, layers cut short", open(&cut, json!({})).1, "the layers can't be read"),
+        ("placed, layers cut short", place(&cut, json!({"layers": true})).1.unwrap(), "the layers can't be read"),
+        ("placed, no layer with art", place(&gone, json!({"layers": true})).1.unwrap(), HIDDEN_1),
+    ];
+    for (what, r, first) in cases {
+        let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(warnings.len(), 2, "{what}: {warnings:?}");
+        assert!(warnings[0].starts_with(first) && warnings[1].starts_with(profile), "{what}: {warnings:?}");
+    }
+}
+
+/// A CMYK profile that nothing converts into gives one warning when a layer comes in as RGB. When the
+/// layers keep their inks, a solid color fill's included, the one warning is that the inks show through
+/// the working CMYK profile, though a hidden layer that is left out was drawn as RGB first.
+#[test]
+fn a_one_way_cmyk_profile_warns_when_a_layer_becomes_rgb() {
+    let resources = super::tests_psdread::icc_resource(&super::tests_psdread::one_way_ink_profile());
+    let ink = |alpha| L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, 0, 1, 1], [0, 0, 0, alpha]) };
+    let color = descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)]);
+    let fill = L { blocks: vec![(*b"SoCo", color)], ..layer("Fill", [0, 0, 0, 0], [0; 4]) };
+    const SHOWN: &str = "the CMYK profile the image embeds can't be used (unsupported: Untitled Cmyk profile: no usable transform to/from sRGB), so its inks show through the working CMYK profile";
+    let (_, r) = open(&cmyk_file(1, 1, &[fill, ink(255)], 8, &resources), json!({}));
+    assert_eq!(r["warnings"], json!([SHOWN]), "kept inks");
+    let hidden = L { hidden: true, ..knockout(ink(255), 1, 255) };
+    let layers = [group_end(), ink(255), hidden, group("Group", b"norm")];
+    let (_, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({"hiddenLayers": true}));
+    assert_eq!(r["warnings"], json!([HIDDEN_1, SHOWN]), "a hidden knockout left out");
+    let (_, r) = open(&cmyk_file(1, 1, &[ink(128), ink(128)], 8, &resources), json!({}));
+    assert_eq!(r["warnings"], json!([super::psdread::UNUSABLE_INK_PROFILE]), "transparent layers");
+    // Clipped layers warn only when the merge includes ink colors.
+    let red = || {
+        let color = descriptor(&[(b"redFloat", 1.0), (b"greenFloat", 0.0), (b"blueFloat", 0.0)]);
+        L { blocks: vec![(*b"SoCo", color)], ..layer("Red", [0, 0, 0, 0], [0; 4]) }
+    };
+    let mut clear_ink = ink(255);
+    clear_ink.blocks.push((*b"iOpa", vec![0]));
+    for (what, below, above, want) in [
+        ("RGB fills", red(), red(), json!([])),
+        ("ink base", ink(255), red(), json!([super::psdread::UNUSABLE_INK_PROFILE])),
+        ("ink base at zero fill", clear_ink, red(), json!([])),
+        ("clipped ink at zero opacity", red(), L { opacity: 0, ..ink(255) }, json!([])),
+    ] {
+        let (s, r) = open(&cmyk_file(1, 1, &[below, L { clipped: true, ..above }], 8, &resources), json!({}));
+        assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "{what}: merged");
+        assert_eq!(r["warnings"], want, "{what}");
+    }
+    // An ink layer that knocks out an RGB fill brings its inks into their merge.
+    let layers = [group_end(), red(), knockout(ink(255), 1, 128), group("Group", b"norm")];
+    let (s, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 1, "the knockout merged");
+    assert_eq!(r["warnings"], json!([super::psdread::UNUSABLE_INK_PROFILE]), "an ink knockout");
+    // What is clipped to a gradient fill without pixels shows on the canvas only: inks beside it don't count.
+    let mut gradient = layer("Gradient", [0, 0, 0, 0], [0; 4]);
+    gradient.blocks.push((*b"GdFl", vec![0; 8]));
+    for (left, want) in [(0, 1), (1, 0)] {
+        let inks = L { rect: [0, left, 1, left + 1], clipped: true, ..ink(255) };
+        let layers = [gradient.clone(), L { clipped: true, ..red() }, inks];
+        let (s, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({}));
+        assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "inks at {left}: merged");
+        let warnings = r["warnings"].as_array().unwrap();
+        let said = warnings.iter().filter(|w| w.as_str() == Some(super::psdread::UNUSABLE_INK_PROFILE)).count();
+        assert_eq!(said, want, "inks at {left}: {warnings:?}");
+    }
+}
+
 /// A CMYK layer with transparency decodes its transparency once, for the test of whether it is
 /// opaque and for its RGBA pixels alike.
 #[test]
@@ -2274,6 +2547,41 @@ fn a_layered_file_keeps_its_layers_when_only_its_merged_image_reads_again() {
         assert_eq!(warnings.iter().filter(|w| *w == load::OLD_INK_COLORS).count(), 1, "{r}");
         assert!(!warnings.iter().any(|w| w.as_str().unwrap().starts_with("the layers can't be read")), "{r}");
     });
+}
+
+/// A file on disk whose inks became RGB is read from there again for other color settings. One that
+/// was changed in the meantime keeps the colors it was read in, with a note.
+#[test]
+fn a_file_on_disk_is_read_again_from_there_for_other_colors() {
+    use vectorcraft_color::cms;
+    let faded = L { inks: Some([255, 127, 255, 55]), ..layer("Faded", [0, 0, 2, 2], [0, 0, 0, 128]) };
+    let f = cmyk_file(2, 2, &[faded, layer("Empty", [0; 4], [0; 4])], 8, &[]);
+    let under = |cmyk: &str| std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+    let pixels =
+        |d: &vectorcraft_doc::Document| cmyk_blob(d, &d.layers.iter().find(|l| name(l) == "Faded").unwrap().children().unwrap()[0]).bytes.clone();
+    let expected =
+        cms::with_active(under(cms::DEVICE_CMYK), || pixels(read_for_open("layers.psd", &f, None, &json!({}), false, false).unwrap().document()));
+    for changed in [false, true] {
+        let (_dir, path) = on_disk(&f);
+        let file = OpenFile::open(&path).unwrap();
+        let from = ReadFrom { path: None, stamp: None };
+        let read = || read_open_file_for_open("layers.psd", &file, from, &json!({}), false, false, false);
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK), read).unwrap();
+        assert!(!file.is_held_whole(), "nor for the second read");
+        let first = pixels(read.document());
+        assert!(first != expected);
+        if changed {
+            std::fs::write(&path, b"another file").unwrap();
+        }
+        cms::with_active(under(cms::DEVICE_CMYK), || {
+            assert!(read.read_left(), "to decode again");
+            read.finish_read().unwrap();
+            assert!(pixels(read.document()) == if changed { first } else { expected.clone() }, "changed: {changed}");
+            let r = open_read(&mut Session::new(), read).unwrap();
+            let notes = r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count();
+            assert_eq!(notes, usize::from(changed), "{r}");
+        });
+    }
 }
 
 /// A 16-bit CMYK file's opaque layers keep their 16-bit inks, high and low bytes alike.
@@ -2496,17 +2804,9 @@ fn place(f: &[u8], p: Value) -> (Session, crate::cmd::Result<Value>) {
 /// the first one are placed in the colors they have, and the reply says so once.
 #[test]
 fn placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use vectorcraft_color::cms;
     if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force") {
         return;
-    }
-    /// A file with other bytes once it was read.
-    struct Rewritten(Vec<u8>, Vec<u8>, AtomicBool);
-    impl AsRef<[u8]> for Rewritten {
-        fn as_ref(&self) -> &[u8] {
-            if self.2.swap(true, Ordering::Relaxed) { &self.1 } else { &self.0 }
-        }
     }
     let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
     let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
@@ -2541,7 +2841,8 @@ fn placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force() {
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     use_cmyk(cms::GENERIC_CMYK);
     let job = s.prepare_place(&json!({"path": "layers.psd", "at": [50, 50], "layers": true})).unwrap();
-    let read = job.with_bytes(std::sync::Arc::new(Rewritten(f, merged, AtomicBool::new(false)))).read().unwrap();
+    // The file has other bytes once it was read.
+    let read = job.with_bytes(share_file(f)).read().unwrap().with_file_now(merged);
     use_cmyk(cms::DEVICE_CMYK);
     let r = s.place_read(read).unwrap();
     assert!(images(&s, &r) == generic, "the layers of the first read");
@@ -2618,11 +2919,11 @@ fn placed_layers_keep_their_masks_and_are_clipped_to_the_canvas() {
     let g = placed(&s, &r);
     assert!(matches!(g.kind, NodeKind::Group { clip: true, .. }), "{r}");
     let kids = g.children().unwrap();
-    let b = kids[0].geometric_bounds_with(&s.doc().unwrap().doc.symbol_boxes()).unwrap();
-    assert!(matches!(kids[0].kind, NodeKind::Path { clipping: true, .. }));
+    let b = kids[2].geometric_bounds_with(&s.doc().unwrap().doc.symbol_boxes()).unwrap();
+    assert!(matches!(kids[2].kind, NodeKind::Path { clipping: true, .. }));
     assert_eq!((b.x0, b.y0, b.x1, b.y1), (46.0, 46.0, 54.0, 54.0), "the clipping path is the canvas");
-    assert_eq!(kids[1..].iter().map(|c| name(c)).collect::<Vec<_>>(), ["Bottom", "Over"]);
-    assert_eq!(pixels_of(&s, &kids[2]).0, (44.0, 44.0));
+    assert_eq!(kids[..2].iter().map(|c| name(c)).collect::<Vec<_>>(), ["Bottom", "Over"]);
+    assert_eq!(pixels_of(&s, &kids[1]).0, (44.0, 44.0));
     // A hidden layer that reaches past the canvas clips the group too, so showing it later draws
     // only the canvas. Left out, it doesn't.
     let mut hidden = layer("Hidden", [-2, -2, 6, 6], [0, 255, 0, 255]);
@@ -2632,7 +2933,7 @@ fn placed_layers_keep_their_masks_and_are_clipped_to_the_canvas() {
     let r = r.unwrap();
     let g = placed(&s, &r);
     assert!(matches!(g.kind, NodeKind::Group { clip: true, .. }), "{r}");
-    assert_eq!(g.children().unwrap()[1..].iter().map(|c| (name(c), c.visible)).collect::<Vec<_>>(), [("Bottom", true), ("Hidden", false)]);
+    assert_eq!(g.children().unwrap()[..2].iter().map(|c| (name(c), c.visible)).collect::<Vec<_>>(), [("Bottom", true), ("Hidden", false)]);
     let (s, r) = place(&f, json!({"layers": true}));
     assert!(matches!(placed(&s, &r.unwrap()).kind, NodeKind::Group { clip: false, .. }));
 }
@@ -2716,6 +3017,44 @@ fn comp_state(s: &Session) -> (Vec<(String, bool)>, (f64, f64)) {
     let d = &s.doc().unwrap().doc;
     let layers = d.layers.iter().map(|l| (name(l).to_string(), l.visible)).collect();
     (layers, image_of(s, &d.layers[0]).0)
+}
+
+#[test]
+fn a_layer_comp_in_a_spot_psd_uses_its_editable_layers_and_warns() {
+    let solo = with_comps(layer("Editable", [0, 0, 2, 2], [9, 9, 9, 255]), vec![comp_setting(&[1], vec![("enab", D::Bool(true))])]);
+    let mut resources = comps_resource(&[(1, "Proof", "", 1)]);
+    let mut display = 1u32.to_be_bytes().to_vec();
+    display.extend([0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 100, 2]);
+    for (id, data) in [(1077u16, display.as_slice()), (1006, b"\x09PressBlue".as_slice())] {
+        resources.extend(b"8BIM");
+        resources.extend(id.to_be_bytes());
+        resources.extend([0; 2]);
+        resources.extend((data.len() as u32).to_be_bytes());
+        resources.extend(data);
+        resources.resize(resources.len().next_multiple_of(2), 0);
+    }
+    let mut f = file_in(2, 2, &[solo], 8, (false, false), 3, &resources);
+    let count = 42 + resources.len();
+    f[count..count + 2].copy_from_slice(&1i16.to_be_bytes());
+    for command in ["document.open", "file.place"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        let data = vectorcraft_format::base64_encode(&f);
+        let merged = s.execute(command, &json!({"name":"spot.psd", "dataBase64":data, "layers":true})).unwrap();
+        assert!(merged["warnings"].as_array().unwrap().iter().any(|w| w == super::PSD_KEEP_SPOTS), "{command}: {merged}");
+        assert!(s.doc().unwrap().doc.swatch("PressBlue").unwrap().spot, "{command}");
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        let editable = s.execute(command, &json!({"name":"spot.psd", "dataBase64":data, "layers":true, "layerComp":"Proof"})).unwrap();
+        assert!(
+            editable["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("selected layer comp")),
+            "{command}: {editable}"
+        );
+        let d = &s.doc().unwrap().doc;
+        assert!(d.swatch("PressBlue").is_none(), "{command}");
+        let mut found = false;
+        d.walk(|node| found |= name(node) == "Editable");
+        assert!(found, "{command}: the editable comp layer is present");
+    }
 }
 
 #[test]
@@ -3373,4 +3712,366 @@ fn an_unreadable_vector_mask_beside_a_disabled_layer_mask_is_said() {
     let (s, r) = open(&file(4, 4, &[off(pixels), off(solid_shape("Shape", 0, &unreadable))], 8, false, false), json!({}));
     assert_eq!(s.doc().unwrap().doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Pixels"]);
     assert!(r["warnings"].to_string().contains("the vector masks of 2 layers weren't applied"), "{r}");
+}
+
+/// A document, the bytes of its images and the warnings, or the error.
+type Outcome = std::result::Result<(Value, Vec<Vec<u8>>, Vec<String>), String>;
+
+/// What `loaded` gave.
+fn outcome(loaded: Result<Loaded>) -> Outcome {
+    let loaded = loaded.map_err(|e| e.to_string())?;
+    let images = loaded.doc.images.values().map(|blob| blob.bytes.to_vec()).collect();
+    Ok((serde_json::to_value(&loaded.doc).unwrap(), images, loaded.warnings))
+}
+
+/// A folder with the file `f`, and its path.
+fn on_disk(f: &[u8]) -> (vectorcraft_testkit::TempDir, std::path::PathBuf) {
+    let dir = vectorcraft_testkit::TempDir::new("psd-parts");
+    let path = dir.join("layers.psd");
+    std::fs::write(&path, f).unwrap();
+    (dir, path)
+}
+
+/// The file `f` read from disk in parts, as [`outcome`] says.
+fn read_in_parts(f: &[u8], layers: bool) -> Outcome {
+    let (_dir, path) = on_disk(f);
+    let file = OpenFile::open(&path).unwrap();
+    let opts = LoadOptions { layers, ..LoadOptions::default() };
+    let read = outcome(super::load::load_source_with("layers.psd", reader::Source::File(&file), &opts));
+    assert!(!file.is_held_whole());
+    read
+}
+
+/// A PSD or PSB file on disk opens as the same bytes in memory do, whatever its channels are packed
+/// with, with its layers or as its merged image, also when it is cut short.
+#[test]
+fn a_file_on_disk_opens_as_one_in_memory() {
+    let in_memory = |f: &[u8], layers| outcome(load_with("layers.psd", f, &LoadOptions { layers, ..LoadOptions::default() }));
+    let zipped = |zip| {
+        let mut layers = stack();
+        for l in &mut layers {
+            l.zip = zip;
+        }
+        layers
+    };
+    let files = [
+        ("raw", file(8, 8, &zipped(None), 8, false, false)),
+        ("PackBits", file(8, 8, &zipped(None), 8, true, true)),
+        ("ZIP", file(8, 8, &zipped(Some(false)), 16, false, false)),
+        ("ZIP with prediction", file(8, 8, &zipped(Some(true)), 32, false, true)),
+    ];
+    for (what, f) in &files {
+        for layers in [true, false] {
+            let read = read_in_parts(f, layers);
+            assert_eq!(read.as_ref().unwrap().0["layers"].as_array().unwrap().len(), if layers { 4 } else { 1 }, "{what}");
+            assert_eq!(read, in_memory(f, layers), "{what}, layers {layers}");
+        }
+    }
+    let (_, whole) = &files[0];
+    let merged = whole.len() - 4 * 8 * 8 - 2;
+    let rows = whole[merged + 2..].as_chunks::<8>().0.iter();
+    let mut packbits = 1u16.to_be_bytes().to_vec();
+    packbits.extend(rows.clone().flat_map(|_| 2u16.to_be_bytes()));
+    packbits.extend(rows.clone().flat_map(|row| [249, row[0]]));
+    let mut compressed = vec![("PackBits", 2 + 32 * 2 + 1, packbits)];
+    for (what, method) in [("ZIP", 2u16), ("ZIP with prediction", 3)] {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        for row in rows.clone() {
+            let row = if method == 3 { predict(row, 8) } else { row.to_vec() };
+            std::io::Write::write_all(&mut z, &row).unwrap();
+        }
+        let mut image = method.to_be_bytes().to_vec();
+        image.extend(z.finish().unwrap());
+        compressed.push((what, 2 + (image.len() - 2) / 2, image));
+    }
+    let raw = in_memory(whole, false).unwrap();
+    for (what, cut, image) in compressed {
+        let mut f = whole[..merged].to_vec();
+        f.extend(image);
+        assert_eq!(read_in_parts(&f, false).unwrap(), raw, "{what}");
+        assert_eq!(in_memory(&f, false).unwrap(), raw, "{what}");
+        f.truncate(merged + cut);
+        let error = in_memory(&f, false).unwrap_err();
+        assert_eq!(read_in_parts(&f, false).unwrap_err(), error, "{what}, cut short");
+    }
+    // The first bytes tell the format.
+    for len in (6..whole.len()).step_by(7) {
+        let cut = &whole[..len];
+        assert_eq!(read_in_parts(cut, true), in_memory(cut, true), "cut to {len} bytes");
+    }
+}
+
+/// Opening the layers of a file leaves its merged image and its large metadata on disk, and so does
+/// `document.psdInfo`.
+#[test]
+fn the_merged_image_is_not_read_for_the_layers() {
+    // Metadata of 3 MiB and a byte, padded, before the resource that is read.
+    let mut resources = b"8BIM\x04\x24\0\0\0\x30\0\x01".to_vec();
+    resources.resize(resources.len() + (3 << 20) + 2, 7);
+    resources.extend(comps_resource(&[(1, "Move", "", 2)]));
+    let layers = [layer("One", [0, 0, 4, 4], [255, 0, 0, 255]), layer("Two", [4, 4, 8, 8], [0, 255, 0, 255])];
+    let f = file_in(1024, 1024, &layers, 8, (false, false), 3, &resources);
+    let len = f.len() as u64;
+    let (_dir, path) = on_disk(&f);
+    let path = path.to_string_lossy();
+    let steps = |id: &str| {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let reports = seen.clone();
+        let sink: vectorcraft_doc::cancel::ProgressSink = std::rc::Rc::new(move |done, total, what| {
+            if what == vectorcraft_doc::source::READ_STEP {
+                reports.borrow_mut().push((done, total));
+            }
+        });
+        let mut s = Session::new();
+        let run = || s.execute(id, &json!({"path": path})).unwrap();
+        let r = vectorcraft_doc::cancel::scope(&vectorcraft_doc::cancel::CancelToken::new(), Some(sink), run);
+        (r, seen.take())
+    };
+    // Every MiB read is reported, and the end of the read as the whole file. The file is checked once more
+    // after its profile is told, which reports the end again.
+    let (_, opened) = steps("document.open");
+    assert_eq!(opened, [(len, len); 2]);
+    let (info, told) = steps("document.psdInfo");
+    assert_eq!((&info["layers"], &info["layerComps"][0]["name"], told), (&json!(2), &json!("Move"), vec![(len, len)]));
+    // A file cut short in its resources, and one whose last resource is cut short, read the same from disk.
+    let cut_resource = file_in(8, 8, &layers, 8, (false, false), 3, &resources[..2 << 20]);
+    for f in [&f[..2 << 20], &cut_resource] {
+        assert_eq!(read_in_parts(f, true), outcome(load_with("layers.psd", f, &LoadOptions::default())));
+    }
+}
+
+/// The options for layers and slices leave the file on disk, and so do those for its colors.
+#[test]
+fn the_layer_options_leave_the_file_on_disk() {
+    let (_dir, path) = on_disk(&comps_file());
+    let path = path.to_string_lossy().into_owned();
+    let mut s = Session::new();
+    let mut read_whole = |id: &str, p: Value| {
+        super::access::FILES_READ.with(|r| r.borrow_mut().clear());
+        s.execute(id, &merge(json!({"path": path}), p)).unwrap();
+        super::access::FILES_READ.with(|r| r.take())
+    };
+    for p in [json!({}), json!({"layers": false}), json!({"hiddenLayers": true, "importSlices": false}), json!({"layerComp": 1})] {
+        assert_eq!(read_whole("document.open", p.clone()), [""; 0], "{p}");
+    }
+    assert_eq!(read_whole("document.psdInfo", json!({})), [""; 0]);
+    assert_eq!(read_whole("document.open", json!({"colorMode": "cmyk"})), [""; 0]);
+}
+
+/// A file larger than Place holds stays on disk whatever part of it is placed, and comes in as from memory.
+/// A linked one keeps the size and hash of its file. One that changes while its layers are read places nothing.
+#[test]
+fn a_large_file_is_placed_from_disk_as_from_memory() {
+    let mut f = comps_file();
+    // The reader stops at the end of the merged image.
+    f.resize(MAX_HELD_DRAWING as usize + 1, 0);
+    let (_dir, path) = on_disk(&f);
+    let name = path.to_string_lossy().into_owned();
+    let placed = |p: Value| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        super::access::FILES_READ.with(|r| r.borrow_mut().clear());
+        s.execute("file.place", &p).unwrap();
+        let read = super::access::FILES_READ.with(|r| r.take());
+        let doc = &s.doc().unwrap().doc;
+        let images: Vec<_> = doc.images.iter().map(|(key, blob)| (key.clone(), blob.bytes.to_vec())).collect();
+        (read, serde_json::to_value(&doc.layers).unwrap(), images)
+    };
+    let data = vectorcraft_format::base64_encode(&f);
+    for p in [json!({"link": false}), json!({"layers": true}), json!({"layers": true, "hiddenLayers": true, "layerComp": 1})] {
+        let (read, objects, images) = placed(merge(json!({"path": name}), p.clone()));
+        assert_eq!(read, [""; 0], "{p}");
+        let (_, held, held_images) = placed(merge(json!({"name": "layers.psd", "dataBase64": data}), p.clone()));
+        assert_eq!(objects, held, "{p}");
+        assert!(images == held_images, "{p}: the images differ");
+    }
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    super::access::FILES_READ.with(|r| r.borrow_mut().clear());
+    s.execute("file.place", &json!({"path": name})).unwrap();
+    assert_eq!(super::access::FILES_READ.with(|r| r.take()), [""; 0]);
+    let st = s.doc().unwrap();
+    let [id] = st.selection.objects[..] else { panic!("one object is placed") };
+    let NodeKind::Image(image) = &st.doc.node(id).unwrap().kind else { panic!("not an image") };
+    let (link, whole) = (image.link.as_ref().unwrap(), crate::cmd::links::link_info(&name, &f));
+    assert_eq!((&link.path, link.size, &link.hash), (&whole.path, whole.size, &whole.hash));
+
+    let nodes = st.doc.node_count();
+    let job = s.prepare_place(&json!({"path": name, "layers": true})).unwrap().with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap()));
+    std::fs::write(&path, comps_file()).unwrap();
+    assert_eq!(job.read().err().map(|e| e.to_string()), Some(vectorcraft_doc::source::SourceError::Changed.to_string()));
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+}
+
+/// A layer comp reads its settings and the shape's vector mask at their offsets on disk.
+#[test]
+fn a_layer_comp_reads_its_settings_and_vector_mask_from_disk() {
+    let offset = D::Obj(vec![("Hrzn", D::Long(3)), ("Vrtc", D::Long(2))]);
+    let shape = solid_shape("Shape", 0, &[square(1, 0.0, 0.0, 0.25, 0.25)]);
+    let shape = with_comps(shape, vec![comp_setting(&[1], vec![("Ofst", offset)])]);
+    let shaped = file_in(16, 16, &[shape], 8, (false, false), 3, &comps_resource(&[(1, "Move", "", 2)]));
+    let opts = LoadOptions { layer_comp: Some(PsdCompChoice::Id(1)), hidden_layers: true, ..LoadOptions::default() };
+    for (f, has_shape) in [(comps_file(), false), (shaped, true)] {
+        let (_dir, path) = on_disk(&f);
+        let file = OpenFile::open(&path).unwrap();
+        let read = load::load_source_with("layers.psd", reader::Source::File(&file), &opts);
+        assert!(!file.is_held_whole());
+        let layers = &read.as_ref().unwrap().doc.layers;
+        if has_shape {
+            assert_eq!(path_of(&layers[0].children().unwrap()[0]).0, [3.0, 2.0, 7.0, 6.0]);
+        } else {
+            let visibility = layers.iter().map(|l| (name(l), l.visible)).collect::<Vec<_>>();
+            assert_eq!(visibility, [("One", true), ("Two", false)]);
+        }
+        assert_eq!(outcome(read), outcome(load_with("layers.psd", &f, &opts)));
+    }
+}
+
+/// PSD info reports a source fault while reading resources, even though it decodes no pixels.
+#[test]
+fn psd_info_reports_a_file_that_stops_being_readable() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::{READ_STEP, SourceError};
+
+    let mut resources = super::tests_psdread::icc_resource(&vec![0; 2 << 20]);
+    resources.extend(comps_resource(&[(1, "Move", "", 2)]));
+    let layers = [layer("One", [0, 0, 4, 4], [255, 0, 0, 255])];
+    // The merged image leaves room for the resource read to report before the end of the file.
+    let f = file_in(512, 512, &layers, 8, (false, false), 3, &resources);
+    for cancels in [true, false] {
+        let (_dir, path) = on_disk(&f);
+        let token = CancelToken::new();
+        let (stop, at) = (token.clone(), path.clone());
+        let stopped = std::cell::Cell::new(false);
+        let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+            if what != READ_STEP || done == total || stopped.replace(true) {
+                return;
+            }
+            if cancels {
+                stop.cancel();
+            } else {
+                std::fs::File::options().write(true).open(&at).unwrap().set_len(1 << 20).unwrap();
+            }
+        });
+        let mut s = Session::new();
+        let info = scope(&token, Some(sink), || s.execute("document.psdInfo", &json!({"path": path.to_string_lossy()})));
+        let expected = if cancels { crate::EngineError::Cancelled } else { SourceError::Changed.into() };
+        assert_eq!(info.unwrap_err().to_string(), expected.to_string());
+    }
+}
+
+/// PSD info that is canceled while the slices of a file held in memory are read says so.
+#[test]
+fn psd_info_canceled_in_the_slices_is_a_cancellation() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    // One slice made by the user, 4 x 4 px, in version 6 of the resource.
+    let mut slices = 6u32.to_be_bytes().to_vec();
+    slices.extend([0; 16 + 4]);
+    for v in [1u32, 1, 0, 2, 0, 1, 0, 0, 4, 4, 0, 0, 0, 0] {
+        slices.extend(v.to_be_bytes());
+    }
+    // No HTML text, an empty cell text, the alignments and the background color.
+    slices.extend([0; 1 + 4 + 8 + 4 + 1]);
+    let mut resource = [b"8BIM".as_slice(), &1050u16.to_be_bytes(), &[0, 0], &(slices.len() as u32).to_be_bytes()].concat();
+    resource.extend(&slices);
+    let f = file_in(8, 8, &[layer("One", [0, 0, 4, 4], [255, 0, 0, 255])], 8, (false, false), 3, &resource);
+    let tell = || super::psdinfo::tell(vectorcraft_doc::source::Source::Borrowed(&f));
+    assert_eq!(tell().unwrap()["slices"], json!(1));
+
+    let token = CancelToken::new();
+    token.cancel();
+    let canceled = scope(&token, None, tell);
+    assert!(matches!(canceled, Err(crate::EngineError::Cancelled)), "{canceled:?}");
+}
+
+/// A file that is canceled or changes while its layers are read opens nothing, not its merged image.
+#[test]
+fn a_layered_file_that_stops_being_readable_opens_nothing() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::SourceError;
+
+    let f = file(1024, 1024, &[layer("One", [0, 0, 1024, 1024], [255, 0, 0, 255])], 8, false, false);
+    for cancels in [true, false] {
+        let (_dir, path) = on_disk(&f);
+        let token = CancelToken::new();
+        let (stop, at) = (token.clone(), path.clone());
+        let stopped = std::cell::Cell::new(false);
+        let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+            if what != vectorcraft_doc::source::READ_STEP || stopped.replace(true) {
+                return;
+            }
+            if cancels {
+                stop.cancel();
+            } else {
+                std::fs::File::options().write(true).open(&at).unwrap().set_len(1 << 20).unwrap();
+            }
+        });
+        let mut s = Session::new();
+        let opened = scope(&token, Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy()})));
+        let expected = if cancels { crate::EngineError::Cancelled } else { SourceError::Changed.into() };
+        assert_eq!(opened.unwrap_err().to_string(), expected.to_string());
+        assert_eq!(s.documents().len(), 0);
+    }
+}
+
+/// Canceling a disk read in the ZIP decoder reports the cancel and opens nothing.
+#[test]
+fn canceling_a_zipped_layer_read_opens_nothing() {
+    use std::io::Write;
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::READ_STEP;
+
+    const SIDE: i32 = 2048;
+    let mut state = 0x1234_5678u32;
+    let alpha: Vec<u8> = (0..SIDE * SIDE / 4)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state.to_le_bytes()
+        })
+        .collect();
+    let mut zip = flate2::write::ZlibEncoder::new(2u16.to_be_bytes().to_vec(), flate2::Compression::default());
+    zip.write_all(&alpha).unwrap();
+    let zip = zip.finish().unwrap();
+    assert!(zip.len() > 3 << 20);
+
+    let layers = [L { zip: Some(false), ..layer("One", [0, 0, SIDE, SIDE], [255, 0, 0, 255]) }];
+    let mut f = file(SIDE as u32, SIDE as u32, &layers, 8, false, false);
+    // The layer and mask section follows the header and the two empty sections.
+    const SECTION: usize = 34;
+    let length = |bytes: &[u8], at: usize| u32::from_be_bytes(*bytes[at..].first_chunk().unwrap()) as usize;
+    let old_section = length(&f, SECTION);
+    let info_len = length(&f, SECTION + 4);
+    let mut info = f[SECTION + 8..SECTION + 8 + info_len].to_vec();
+    // The four channel entries follow the layer count, bounds and channel count.
+    const FIRST_LENGTH: usize = 2 + 16 + 2 + 2;
+    // The extra data follows the four channel entries, blend signature and key, and flags.
+    const EXTRA_LENGTH: usize = FIRST_LENGTH - 2 + 4 * 6 + 12;
+    let start = EXTRA_LENGTH + 4 + length(&info, EXTRA_LENGTH);
+    let end = start + (0..4).map(|i| length(&info, FIRST_LENGTH + i * 6)).sum::<usize>();
+    let old_alpha = length(&info, FIRST_LENGTH);
+    info.truncate(end);
+    info.splice(start..start + old_alpha, zip.iter().copied());
+    info.resize(info.len().next_multiple_of(2), 0);
+    info[FIRST_LENGTH..FIRST_LENGTH + 4].copy_from_slice(&(zip.len() as u32).to_be_bytes());
+    let section = [&(info.len() as u32).to_be_bytes()[..], &info, &[0; 4]].concat();
+    f.splice(SECTION..SECTION + 4 + old_section, (section.len() as u32).to_be_bytes().into_iter().chain(section));
+
+    let (_dir, path) = on_disk(&f);
+    let token = CancelToken::new();
+    let stop = token.clone();
+    let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+        if what == READ_STEP && done < total && !stop.is_cancelled() {
+            stop.cancel();
+        }
+    });
+    super::access::FILES_READ.with(|r| r.borrow_mut().clear());
+    let mut s = Session::new();
+    let opened = scope(&token, Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy()})));
+    assert_eq!(opened.unwrap_err().to_string(), crate::EngineError::Cancelled.to_string());
+    assert_eq!(s.documents().len(), 0);
+    assert_eq!(super::access::FILES_READ.with(|r| r.take()), [""; 0]);
 }

@@ -1,0 +1,1 @@
+SVG import keeps a translucent child inside its filtered group. The filter sees the child at its own opacity, and the group's opacity applies to the filter result. A filter that paints its own color can still paint at full strength over a faded child. In an alpha mask, black or colored shadows and glows count by their alpha. Scores unchanged.

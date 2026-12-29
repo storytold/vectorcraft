@@ -1,12 +1,13 @@
 //! Entities to drawing items: their geometry in world coordinates (drawing units, y up) and the
 //! properties they take from their layer or block (resolved when the items become art).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_geom::{Affine, Point, Vec2};
 use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Shape};
-use vectorcraft_doc::Justify;
+use vectorcraft_doc::source::{Chunks, need_memory};
+use vectorcraft_doc::{Justify, cancel};
 
 use craft_dxf::acis;
 use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
@@ -14,8 +15,9 @@ use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
 use super::build::MAX_ELEMENTS;
 use super::curve::{self, Vertex};
 use super::hatch::{self, Grad, NoPattern};
-use super::reader::{aci_paper, block_name, is_keyword_linetype, point};
-use super::refs::{PointStyle, Refs};
+use super::parts::{CANCELED, CHUNK_MEMORY};
+use super::reader::{BlockDef, aci_paper, block_name, is_keyword_linetype, point, records_in};
+use super::refs::{AttributeDisplay, Constant, PointStyle, Refs};
 
 /// How far below the baseline the lowest descender reaches, as a fraction of the cap height.
 const DESCENT: f64 = 0.3;
@@ -23,14 +25,14 @@ const DESCENT: f64 = 0.3;
 const LINE_SPACING: f64 = 5.0 / 3.0;
 /// The most copies one array insert (MINSERT) makes.
 const MAX_CELLS: i64 = 10_000;
-/// The most copies all the array inserts of a file make together.
-const MAX_TOTAL_CELLS: i64 = 2_000_000;
+/// The most copies all the array inserts of one chunk of a drawing make together.
+const MAX_TOTAL_CELLS: usize = 2_000_000;
 /// The most winding steps for island nesting: loops times boundary elements times samples.
 const MAX_ISLAND_WORK: usize = if cfg!(test) { 1_000 } else { 10_000_000 };
 /// The most segment midpoints sampled just inside each loop for island nesting.
 const MAX_ISLAND_SAMPLES: usize = 16;
-/// The most path elements the points, leaders and multilines of a file have together: as many as an
-/// import makes of all its art.
+/// The most path elements the points, leaders and multilines of one chunk of a drawing have together: as
+/// many as an import makes of all its art.
 const MAX_PART_ELEMENTS: usize = if cfg!(test) { 4_000 } else { MAX_ELEMENTS };
 /// The layer CAD apps put a dimension's definition points on.
 const DEFPOINTS: &str = "DEFPOINTS";
@@ -257,12 +259,33 @@ impl Item {
     }
 }
 
+/// The tags (upper case) and texts of attributes, each with whether it is multiline text.
+type TagTexts = HashSet<(String, String, bool)>;
+
+/// What a block read from a referenced drawing brings from there.
+pub(crate) struct Referenced {
+    /// What `rename` in `build` puts before the names its art uses, with the bar.
+    pub prefix: String,
+    /// The lookups of that drawing.
+    pub refs: Rc<Refs>,
+}
+
 /// Turns entity records into items, noting what it leaves out.
 #[derive(Default)]
 pub(crate) struct Converter {
     /// Entity types left out, with how many.
     pub skipped: BTreeMap<String, usize>,
     pub warnings: Vec<String>,
+    /// How many chunks the drawing is read in: the limits of all its entities hold for one. One chunk once
+    /// there wasn't the memory for more ([`Self::keep_to_one_chunk`]).
+    pub(super) chunks: Chunks,
+    /// Whether there wasn't the memory for more than one chunk.
+    pub(super) is_short: bool,
+    /// What all the items took when there was last the memory for another batch of them.
+    pub(super) checked_at: Option<super::build::Cost>,
+    /// How many array copies, and dashes of pattern hatches, there was free memory for when it was last asked.
+    cells_room: i64,
+    pieces_room: usize,
     /// Array insert copies made so far, against [`MAX_TOTAL_CELLS`].
     cells: i64,
     /// The pattern budget shared by entity sections and blocks.
@@ -271,6 +294,13 @@ pub(crate) struct Converter {
     pub(super) refs: Rc<Refs>,
     /// How points show: as the imported drawing says, in referenced drawings too.
     pub(super) points: PointStyle,
+    /// Which attributes show: as the imported drawing says, in referenced drawings too.
+    pub(super) attributes: AttributeDisplay,
+    /// The constant attributes that blocks show, as [`Self::shown_constants`] found them, by the
+    /// block's name (upper case, with `prefix`).
+    shown_constants: HashMap<String, Rc<TagTexts>>,
+    /// The blocks read from referenced drawings, by the same names.
+    referenced: HashMap<String, Referenced>,
     /// The entities being converted are a block's.
     pub(super) in_block: bool,
     /// That block is a dimension's art.
@@ -281,6 +311,10 @@ pub(crate) struct Converter {
     pub(super) leader_attribs: usize,
     /// How many bytes of names the parts of multilines have so far.
     pub(super) mline_names: usize,
+    /// How many bytes of those names past one chunk's there was free memory for when it was last asked.
+    pub(super) mline_names_room: usize,
+    /// There wasn't the memory for more names, so it isn't asked again.
+    pub(super) mline_names_full: bool,
     /// How many path elements the entities in several parts have so far.
     part_elements: usize,
     /// The layers of the imported drawing that are off or frozen (upper case).
@@ -295,14 +329,17 @@ pub(crate) struct Converter {
 const PATTERN_HATCH: &str = "pattern hatches without usable pattern lines come in as their boundaries";
 const DENSE_PATTERN: &str =
     "pattern hatches of more than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping steps come in as their boundaries";
-const MANY_PATTERNS: &str = "the drawing's pattern hatches have more than 2,000,000 dashes in all: the rest come in as their boundaries";
+const MANY_PATTERNS: &str =
+    "the drawing's pattern hatches have more than 2,000,000 dashes in all for each 64 MB of the drawing: the rest come in as their boundaries";
 const MUCH_PATTERN_WORK: &str = "the drawing's pattern hatches take too much work to clip: the rest come in as their boundaries";
 const MUCH_ISLAND_WORK: &str = "hatches with too many boundary points to sort into islands are filled as if every loop were a boundary";
 const MESH_VERTICES: &str = "polygon meshes and polyface mesh faces whose vertices are missing are left out";
 const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
-const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all";
+pub(super) const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all for each 64 MB of the drawing";
 const FAR_AWAY: &str = "entities with coordinates out of range are left out";
-const MANY_PART_ELEMENTS: &str = "points, leaders and multilines past 4,000,000 path points in all are left out";
+const MANY_PART_ELEMENTS: &str = "points, leaders and multilines past 4,000,000 path points in all for each 64 MB of the drawing are left out";
+const TEXT_FILLS: &str = "fills behind multiline text are left out";
+const TEXT_FRAMES: &str = "frames around multiline text are left out";
 const FLAT_IMAGES: &str = "images with no width or height are left out";
 const IMAGE_ADJUSTMENTS: &str = "the brightness, contrast and fade of images are left out";
 const OPAQUE_IMAGES: &str = "images set to show opaque keep their file's transparency";
@@ -312,10 +349,17 @@ const REGION_BROKEN: &str = "regions whose outlines break off are closed with st
 const REGION_AMBIGUOUS: &str = "region edges on curves that cross themselves may come in along the wrong part of the curve";
 
 impl Converter {
-    /// A converter for the imported drawing, whose lookups are `refs` and whose layers `hidden`
-    /// (upper case) are off or frozen.
-    pub fn new(refs: Rc<Refs>, hidden: HashSet<String>) -> Self {
-        Self { points: refs.points, refs, hidden, ..Self::default() }
+    /// A converter for the imported drawing, whose lookups are `refs`, whose layers `hidden`
+    /// (upper case) are off or frozen, and whose blocks `referenced` come from other drawings.
+    pub fn new(refs: Rc<Refs>, hidden: HashSet<String>, referenced: HashMap<String, Referenced>) -> Self {
+        Self { points: refs.points, attributes: refs.attribute_display, refs, hidden, referenced, ..Self::default() }
+    }
+
+    /// Allows the drawing the limits of one chunk for each of its `chunks`. Called before any entity is
+    /// converted.
+    pub fn set_chunks(&mut self, chunks: Chunks) {
+        self.chunks = chunks;
+        self.patterns = hatch::Budget::of(chunks);
     }
 
     pub(super) fn warn(&mut self, w: &str) {
@@ -332,6 +376,10 @@ impl Converter {
     pub fn items(&mut self, records: &[EntityRecord<'_>]) -> Vec<Item> {
         let mut out = Vec::new();
         for e in records {
+            // The import fails once it is done here ([`super::build::Build::run`]).
+            if cancel::is_cancelled() {
+                break;
+            }
             let m = model::Entity::read(e);
             // Invisible entities.
             if !m.common.visible {
@@ -352,27 +400,115 @@ impl Converter {
     }
 
     /// Convert block `name` with its own drawing's lookups, keeping shared limits and warnings.
-    /// `prefix`: the name of the external reference its art's names get put before them.
-    pub fn block_items(&mut self, name: &str, prefix: Option<&str>, records: &[EntityRecord<'_>], refs: Rc<Refs>) -> Vec<Item> {
+    /// The name of an external reference gets put before the names its art uses. In a drawing of
+    /// more than one chunk, `converted` gets each batch of items, may keep the rest to one chunk, and leaves
+    /// that batch and the rest out with `false`.
+    /// Fails when the entities of a referenced drawing can't be read.
+    pub fn block_items(
+        &mut self,
+        name: &str,
+        def: &BlockDef<'_>,
+        mut converted: impl FnMut(&mut Self, &[Item]) -> bool,
+    ) -> Result<Vec<Item>, String> {
         let dimension = block_name(name).get(..2).is_some_and(|s| s.eq_ignore_ascii_case("*D"));
-        let prefix = prefix.map_or_else(String::new, |p| format!("{p}|"));
+        let prefix = def.prefix.as_ref().map_or_else(String::new, |p| format!("{p}|"));
         // Upper case, as linetypes take it, can be longer.
         let prefix_bytes = prefix.len().max(prefix.to_uppercase().len());
-        let refs = std::mem::replace(&mut self.refs, refs);
+        let refs = std::mem::replace(&mut self.refs, def.refs.clone());
         let in_block = std::mem::replace(&mut self.in_block, true);
         let in_dimension = std::mem::replace(&mut self.in_dimension, dimension);
         let prefix = std::mem::replace(&mut self.prefix, prefix);
         let prefix_bytes = std::mem::replace(&mut self.prefix_bytes, prefix_bytes);
-        let items = self.items(records);
+        let items = if def.batches.is_none() && self.chunks == Chunks::default() && !self.is_short {
+            Ok(self.items(&def.records))
+        } else {
+            self.items_in_batches(def, &mut converted)
+        };
         (self.refs, self.in_block, self.in_dimension) = (refs, in_block, in_dimension);
         (self.prefix, self.prefix_bytes) = (prefix, prefix_bytes);
         items
     }
 
+    /// The items of `def`, a batch at a time, until `converted` or a cancel stops them.
+    fn items_in_batches(&mut self, def: &BlockDef<'_>, converted: &mut impl FnMut(&mut Self, &[Item]) -> bool) -> Result<Vec<Item>, String> {
+        let mut items = Vec::new();
+        let mut add = |records: &[EntityRecord<'_>]| {
+            let batch = self.items(records);
+            let kept = converted(self, &batch);
+            if kept {
+                items.extend(batch);
+            }
+            kept && !cancel::is_cancelled()
+        };
+        if let Some(parts) = def.batches {
+            let mut more = true;
+            // The progress is that of the imported drawing. An error is the only way to end the read early.
+            let read = cancel::quiet(|| {
+                parts.each_batch(|entities| {
+                    more = add(&records_in(entities, false));
+                    if more { Ok(()) } else { Err(CANCELED.into()) }
+                })
+            });
+            // Any other error, such as that the file changed, leaves no items to keep.
+            if !more && (cancel::is_cancelled() || read.as_ref().is_err_and(|why| why == CANCELED)) {
+                return Ok(items);
+            }
+            read?;
+        }
+        for records in def.records.chunks(super::build::HELD_BATCH) {
+            if !add(records) {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
     /// Whether a block's art on `layer` shows: art on layer 0 is on the layer of what places the
     /// block.
     pub(super) fn shows_in_block(&self, layer: &str) -> bool {
-        layer == "0" || !self.hidden.contains(&format!("{}{layer}", self.prefix).to_uppercase())
+        self.shows_under(&self.prefix, layer)
+    }
+
+    /// [`Self::shows_in_block`] for a block whose names get `prefix` put before them.
+    fn shows_under(&self, prefix: &str, layer: &str) -> bool {
+        layer == "0" || !self.hidden.contains(&format!("{prefix}{layer}").to_uppercase())
+    }
+
+    /// Whether an attribute on `layer` shows, of an insert or multileader on layer `placed`. One on
+    /// that same layer comes in with it, also when the layer is hidden. So does one on layer 0,
+    /// which takes the layer of its insert or multileader as the block's art does (`layer_name` in
+    /// `build`). `placed` counts as it is named: layer 0 inside a block is not the layer of what
+    /// places that block.
+    pub(super) fn shows_with(&self, layer: &str, placed: &str) -> bool {
+        // No copy of `placed`: each of many attributes is compared with it.
+        fn upper(s: &str) -> impl Iterator<Item = char> {
+            s.chars().flat_map(char::to_uppercase)
+        }
+        self.shows_in_block(layer) || upper(layer).eq(upper(placed))
+    }
+
+    /// Whether a block shows its constant attribute `constant`.
+    pub(super) fn shows_constant(&self, constant: &Constant) -> bool {
+        self.attributes.shows(constant.flags) && self.shows_in_block(&constant.layer)
+    }
+
+    /// The tag (upper case) and text of each constant attribute that `block` (upper case) shows, and
+    /// whether it is multiline text.
+    fn shown_constants(&mut self, block: &str) -> Rc<TagTexts> {
+        let name = format!("{}{block}", self.prefix).to_uppercase();
+        if let Some(shown) = self.shown_constants.get(&name) {
+            return shown.clone();
+        }
+        // The art of a referenced drawing replaces a copy of the block that this one saved.
+        let (prefix, refs) = self.referenced.get(&name).map_or((&self.prefix, &self.refs), |r| (&r.prefix, &r.refs));
+        // A reference itself has no name there: its art is that drawing's model space.
+        let constants = name.strip_prefix(&prefix.to_uppercase()).and_then(|own| refs.constants.get(own));
+        let Some(constants) = constants.filter(|c| !c.is_empty()) else { return Rc::default() };
+        let shows = |c: &Constant| self.attributes.shows(c.flags) && self.shows_under(prefix, &c.layer);
+        let shown: TagTexts = constants.iter().filter(|(_, c)| shows(c)).map(|(tag, c)| (tag.clone(), c.text.clone(), c.multiline)).collect();
+        let shown = Rc::new(shown);
+        self.shown_constants.insert(name, shown.clone());
+        shown
     }
 
     /// The bytes of `layer` and `linetype` as the import keeps them: with the name of their external
@@ -413,7 +549,7 @@ impl Converter {
             Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => n.saturating_add(bp.elements().len()),
             Geom::Text(_) | Geom::Insert(_) | Geom::Image(_) => n,
         });
-        if elements > MAX_PART_ELEMENTS {
+        if elements > self.chunks.count(MAX_PART_ELEMENTS) {
             self.warn(MANY_PART_ELEMENTS);
             return;
         }
@@ -464,10 +600,18 @@ impl Converter {
             }
             model::EntityKind::Hatch(h) => self.hatch(h, ocs, Props::read(&m.common).color),
             model::EntityKind::Text(t) => text(t, &g, false, ocs).map(Geom::Text),
-            model::EntityKind::MText(t) => mtext(t, e.tags).map(Geom::Text),
+            model::EntityKind::MText(t) => {
+                let text = mtext(t, e.tags)?;
+                self.note_back(TextBack::read(model::text::split_embedded(e.tags).0), &m.common.layer);
+                Some(Geom::Text(text))
+            }
             // The block shows its constant attributes itself.
-            model::EntityKind::AttDef(_) if self.in_block => constant_attribute(e).map(|(t, _)| Geom::Text(t)),
-            model::EntityKind::Insert(ins) => self.insert(ins, &e.followers, ocs),
+            model::EntityKind::AttDef(a) if self.in_block && self.attributes.shows(a.flags) => {
+                let (text, _) = constant_attribute(e)?;
+                self.note_back(TextBack::of_attribute(a, e.tags), &m.common.layer);
+                Some(Geom::Text(text))
+            }
+            model::EntityKind::Insert(ins) => self.insert(ins, &m.common.layer, &e.followers, ocs),
             // A dimension draws the anonymous block of its lines, arrows and text.
             model::EntityKind::Dimension(d) => {
                 Some(Geom::Insert(InsertItem { block: d.block.as_ref()?.to_uppercase(), cells: vec![Affine::IDENTITY], attribs: vec![] }))
@@ -574,7 +718,48 @@ impl Converter {
         (!bp.elements().is_empty()).then_some(bp)
     }
 
-    fn insert(&mut self, ins: &model::Insert, followers: &[model::Record<'_>], ocs: Affine) -> Option<Geom> {
+    /// Whether array copies or hatch dashes exceed one chunk's budget.
+    pub fn past_one_chunk(&self) -> bool {
+        self.cells > MAX_TOTAL_CELLS as i64 || self.patterns.past_one_chunk(self.chunks)
+    }
+
+    /// Keeps to the limits of one chunk from here on: there isn't the memory for more. What is past them is
+    /// left out with the warnings of a drawing of one chunk.
+    pub fn keep_to_one_chunk(&mut self) {
+        self.patterns.keep_to_one_chunk(self.chunks);
+        self.chunks = Chunks::default();
+        self.is_short = true;
+    }
+
+    /// Keeps to one chunk when `more` array copies are past its limit and there isn't the memory for them.
+    fn keep_copies_within_memory(&mut self, more: i64) {
+        let copies = self.cells.saturating_add(more);
+        if self.chunks == Chunks::default() || copies <= self.cells_room.max(MAX_TOTAL_CELLS as i64) {
+            return;
+        }
+        if need_memory(CHUNK_MEMORY).is_err() {
+            self.keep_to_one_chunk();
+        } else {
+            self.cells_room = copies.saturating_add(MAX_TOTAL_CELLS as i64);
+        }
+    }
+
+    /// Keeps to one chunk when the dashes of another pattern hatch can go past its limit and there isn't the
+    /// memory for them.
+    fn keep_patterns_within_memory(&mut self) {
+        let pieces = self.patterns.pieces_made(self.chunks).saturating_add(hatch::MAX_PIECES);
+        if self.chunks == Chunks::default() || pieces <= self.pieces_room.max(hatch::MAX_TOTAL_PIECES) {
+            return;
+        }
+        if need_memory(CHUNK_MEMORY).is_err() {
+            self.keep_to_one_chunk();
+        } else {
+            self.pieces_room = pieces.saturating_add(hatch::MAX_TOTAL_PIECES);
+        }
+    }
+
+    /// Insert `ins` on `layer`, with the attributes in `followers`.
+    fn insert(&mut self, ins: &model::Insert, layer: &str, followers: &[model::Record<'_>], ocs: Affine) -> Option<Geom> {
         let block = Some(ins.block.trim()).filter(|b| !b.is_empty())?.to_uppercase();
         let [sx, sy, _] = ins.scale;
         if sx.abs() < 1e-12 || sy.abs() < 1e-12 {
@@ -589,8 +774,10 @@ impl Converter {
         } else {
             (cols, rows)
         };
+        self.keep_copies_within_memory(cols * rows);
         // Past the file-wide budget, each insert keeps only its first copy.
-        let left = (MAX_TOTAL_CELLS - self.cells).max(1);
+        let most = i64::try_from(self.chunks.count(MAX_TOTAL_CELLS)).unwrap_or(i64::MAX);
+        let left = most.saturating_sub(self.cells).max(1);
         let (cols, rows) = if cols * rows > left {
             self.warn(MANY_ARRAYS);
             (cols.min(left), (left / cols.min(left)).max(1).min(rows))
@@ -602,39 +789,56 @@ impl Converter {
             .flat_map(|r| (0..cols).map(move |c| (r, c)))
             .map(|(r, c)| place * Affine::translate((c as f64 * cs, r as f64 * rs)) * Affine::scale_non_uniform(sx, sy))
             .collect();
-        let attribs = self.attribs(&block, followers);
+        let attribs = self.attribs(&block, layer, followers);
         Some(Geom::Insert(InsertItem { block, cells, attribs }))
     }
 
-    /// The attributes of an insert of `block` (upper case) as text, without the ones that repeat a
-    /// constant attribute the block shows.
-    fn attribs(&mut self, block: &str, followers: &[model::Record<'_>]) -> Vec<Item> {
-        let refs = self.refs.clone();
-        let constants = refs.constants.get(block);
+    /// The attributes that show of an insert of `block` (upper case) on `layer`, as text, without
+    /// the ones that repeat a constant attribute the block shows.
+    fn attribs(&mut self, block: &str, layer: &str, followers: &[model::Record<'_>]) -> Vec<Item> {
+        if followers.is_empty() || self.attributes == AttributeDisplay::Off {
+            return vec![];
+        }
+        let constants = self.shown_constants(block);
         let mut out = Vec::new();
         for r in followers {
             let c = model::Common::read(r.tags);
-            if !c.visible {
+            if !c.visible || !self.shows_with(&c.layer, layer) {
                 continue;
             }
             let a = model::Attrib::read("ATTRIB", r.tags);
+            if !self.attributes.shows(a.flags) {
+                continue;
+            }
             let Some((t, multiline)) = attribute_text(&a, r.tags, ocs(c.extrusion)) else { continue };
-            if let Some(constants) = constants.filter(|c| !c.is_empty()) {
+            if !constants.is_empty() {
                 // An insert may repeat multiline text on one line, with its codes. In the text of any
                 // other attribute they are characters.
                 let coded = (!multiline).then(|| super::text::mtext(&r.groups().s(1).unwrap_or_default()).0);
                 let same = [(t.text.clone(), false), (t.text.clone(), true)];
-                let repeats = same.into_iter().chain(coded.map(|text| (text, true))).any(|(text, multiline)| {
-                    let layers = constants.get(&(a.tag.to_uppercase(), text, multiline));
-                    layers.is_some_and(|l| l.show(|layer| self.shows_in_block(layer)))
-                });
-                if repeats {
+                let mut texts = same.into_iter().chain(coded.map(|text| (text, true)));
+                if texts.any(|(text, multiline)| constants.contains(&(a.tag.to_uppercase(), text, multiline))) {
                     continue;
                 }
             }
+            self.note_back(TextBack::of_attribute(&a, r.tags), layer);
             out.extend(self.attribute(&Props::read(&c), t));
         }
         out
+    }
+
+    /// Warn about the fill and the frame in `back`, unless the text's entity is a block's art on
+    /// `layer`, which does not show.
+    pub(super) fn note_back(&mut self, back: TextBack, layer: &str) {
+        if self.in_block && !self.shows_in_block(layer) {
+            return;
+        }
+        if back.fill {
+            self.warn(TEXT_FILLS);
+        }
+        if back.frame {
+            self.warn(TEXT_FRAMES);
+        }
     }
 
     /// An attribute's text, unless it is out of range.
@@ -782,6 +986,7 @@ impl Converter {
         } else {
             &h.pattern_lines
         };
+        self.keep_patterns_within_memory();
         match hatch::pattern(lines, &bp, &mut self.patterns) {
             Ok((lines, _)) if lines.elements().is_empty() => None,
             Ok((lines, dots)) => Some(Geom::Shaded { bp: transformed(lines, ocs), shade: Shade::Pattern { dots } }),
@@ -1078,9 +1283,6 @@ fn baseline(v: i64, height: f64) -> f64 {
 /// TEXT, or an ATTRIB's text. The string is read from group 1 as written, so that the caret and
 /// percent codes are turned into text once, by `super::text`.
 fn text(t: &model::Text, g: &Groups<'_>, attrib: bool, ocs: Affine) -> Option<TextItem> {
-    if attrib && g.i_or(70, 0) & 1 != 0 {
-        return None;
-    }
     let s = super::text::plain(&g.s(1)?);
     if s.trim().is_empty() {
         return None;
@@ -1090,8 +1292,8 @@ fn text(t: &model::Text, g: &Groups<'_>, attrib: bool, ocs: Affine) -> Option<Te
 }
 
 /// The text of a constant attribute (bit 2 of group 70), which ATTDEF `e` holds and every insert of
-/// its block shows, and whether it is multiline text. `None` for any other definition, and for one
-/// that shows nothing.
+/// its block shows when [`AttributeDisplay::shows`] says so, and whether it is multiline text. `None`
+/// for any other definition, and for one without text to show.
 pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<(TextItem, bool)> {
     let c = model::Common::read(e.tags);
     let a = model::Attrib::read("ATTDEF", e.tags);
@@ -1102,11 +1304,8 @@ pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<(TextItem, bool
 }
 
 /// The text of `a`, an ATTRIB or ATTDEF with the groups `tags`: its embedded multiline text, else its
-/// own line; and whether it is the multiline text. `None` for an invisible one.
+/// own line; and whether it is the multiline text.
 fn attribute_text(a: &model::Attrib, tags: &[craft_dxf::Tag], ocs: Affine) -> Option<(TextItem, bool)> {
-    if a.flags & 1 != 0 {
-        return None;
-    }
     match embedded_text(a, tags).filter(|(m, _)| !m.contents.is_empty()) {
         Some((m, embedded)) => mtext(&m, embedded).map(|t| (t, true)),
         None => text(&a.text, &Groups(tags), true, ocs).map(|t| (t, false)),
@@ -1134,6 +1333,33 @@ fn embedded_text<'t>(a: &model::Attrib, tags: &'t [craft_dxf::Tag]) -> Option<(m
     Some((m, embedded))
 }
 
+/// What multiline text has behind and around it, which the import leaves out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextBack {
+    pub fill: bool,
+    pub frame: bool,
+}
+
+impl TextBack {
+    /// Of multiline text with the groups `own`. The bits of group 90: 1 a fill in a color of its own,
+    /// 2 one in the drawing window's, 16 a frame.
+    fn read(own: &[craft_dxf::Tag]) -> Self {
+        let flags = Groups(own).i_or(90, 0);
+        Self { fill: flags & 3 != 0, frame: flags & 16 != 0 }
+    }
+
+    /// Of the embedded multiline text of an ATTRIB or ATTDEF with the groups `tags`.
+    pub fn of_embedded(tags: &[craft_dxf::Tag]) -> Self {
+        model::text::split_embedded(tags).1.map(Self::read).unwrap_or_default()
+    }
+
+    /// Of the text that `a`, an ATTRIB or ATTDEF with the groups `tags`, shows: its own line, shown
+    /// when its multiline text is empty, has neither.
+    fn of_attribute(a: &model::Attrib, tags: &[craft_dxf::Tag]) -> Self {
+        if a.multiline.as_ref().is_some_and(|m| !m.contents.is_empty()) { Self::of_embedded(tags) } else { Self::default() }
+    }
+}
+
 /// How the text of the attributes of ATTDEF `e` is set when it has several lines.
 pub(super) fn attribute_lines(e: &EntityRecord<'_>) -> Option<model::MText> {
     let (m, _) = embedded_text(&model::Attrib::read("ATTDEF", e.tags), e.tags)?;
@@ -1141,11 +1367,11 @@ pub(super) fn attribute_lines(e: &EntityRecord<'_>) -> Option<model::MText> {
 }
 
 /// The properties of an ATTDEF, and where and how the text of its attributes goes (the text itself
-/// is empty). `None` for an invisible one.
+/// is empty). `None` when the entity is invisible or its text has no height.
 pub(super) fn attribute_definition(e: &EntityRecord<'_>) -> Option<(Props, TextItem)> {
     let c = model::Common::read(e.tags);
     let a = model::Attrib::read("ATTDEF", e.tags);
-    if !c.visible || a.flags & 1 != 0 {
+    if !c.visible {
         return None;
     }
     let text = placed_text(&a.text, String::new(), e.groups().i_or(74, 0), ocs(c.extrusion))?;

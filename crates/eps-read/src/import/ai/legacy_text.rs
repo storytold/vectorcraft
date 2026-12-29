@@ -2,8 +2,8 @@
 //! text paths (`a b c d tx ty startPt Tp`, an area's frame, one for each linked area, or the path
 //! type runs along, `TP`), the modal character and paragraph attributes
 //! (`Tr Tf Ts Tz Tt TA Tl Ta Ti`, and §15.4.7 and §22's letter and word spacing `TC TW`, hanging
-//! punctuation `Tq`, hyphenation `Th` and tab stops `Xb Xe XB`, and §15.3.4's writing direction `TV`,
-//! Roman character rotation `Tv`, Kumi blocks `Ty TY`, and binding punctuation and the repeat
+//! punctuation `Tq`, hyphenation `Th` and tab stops `Xb Xe XB`, and §15.3.4's writing direction `Tv`,
+//! Roman character rotation `TV` (the specification has the two the other way round), Kumi blocks `Ty TY`, and binding punctuation and the repeat
 //! character `Tg`, and §22.6's hyphenation language `XL`), the paint style, the characters (`Tx`,
 //! `Tj`, overflow `TX`; `\r` ends a paragraph), manual kerning pairs (`Tk`, overflow `TK`) and
 //! discretionary hyphens (`T+`, `T-`, read as soft hyphens). The line breaking value `TG` and the
@@ -33,28 +33,31 @@ use vectorcraft_text::is_format_control;
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
 use super::super::obj::V;
 use super::art::path_data;
-use super::containers::close;
-use super::{FLIP, GState, HashSet, Kind, Node, NodeId, Reader};
+use super::containers::{FRAME_TRANSPARENCY, close, keep_frame_transparency, look_of};
+use super::{BlendMode, FLIP, GState, HashSet, Kind, Node, NodeId, Reader};
 use crate::latin;
 
 /// Most characters of type read in one file.
 const MAX_CHARS: usize = 1 << 22;
 /// Largest type size and indent read (points).
-const MAX_SIZE: f64 = 1e4;
+pub const MAX_SIZE: f64 = 1e4;
 /// Most re-encoded fonts read in one file, for their names and for their encodings each.
 const MAX_FONTS: usize = 4096;
 /// Most bytes read of a font's name, since each run of type in the font holds a copy of it. A
 /// PostScript name has up to 127. Longer names of re-encoded fonts stay apart ([`font_alias`]).
 const MAX_FONT_NAME: usize = 256;
 /// Most tab stops read in one tab definition.
-const MAX_TABS: usize = 1024;
+pub const MAX_TABS: usize = 1024;
 /// Largest tab stop position read (points), as `text.tabs.set` takes it.
-const MAX_TAB_POSITION: f64 = 100_000.0;
+pub const MAX_TAB_POSITION: f64 = 100_000.0;
+/// The language tags of the hyphenation languages 1 to 11 of `XL` (§22.6), in order; 0 is U.S.
+/// English, the default language.
+pub const HYPHENATION_LANGUAGES: [&str; 11] = ["en-GB", "fr", "de", "es", "nl", "it", "sv", "nb", "fi", "da", "hu"];
 /// Most tab stops copied in one text object into its runs of paragraphs with the same attributes
 /// while it is read, and again, counted apart, into each of its paragraphs when it has more than one
 /// run and into the frames of its linked areas after the first. The runs, paragraphs and frames past
 /// it take the default stops, with a warning.
-const MAX_STORY_TABS: usize = 1 << 20;
+pub const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
 const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
@@ -72,17 +75,21 @@ const MAX_TEXT_PATHS: usize = 4096;
 const MAX_THREAD_WORK: usize = MAX_CHARS;
 /// The warning when [`MAX_TEXT_PATHS`] or [`MAX_THREAD_WORK`] leaves frames of linked areas out.
 const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
-/// The warning when type set in a mask rendering mode can't be a clipping path: type in wraparound
-/// text, type in a compound path past the reader's limits ([`Reader::type_shape`]) or in linked
-/// areas there, and type in linked areas that can't clip with the letters in all of them, or not
-/// without losing something: the type or a frame is painted (a group used as a clipping path
-/// isn't), a limit left some areas out, the art is an opacity mask's, a symbol's or a pattern's
-/// (the story flows from area to area only in the document's layers), or the group of the frames
-/// would be deeper than a document can hold.
+/// The warning when type set in a mask rendering mode can't be a clipping path, or not of all the
+/// file clips with it: area type in wraparound text after another one in the same container
+/// ([`Reader::end_wraparound`]), type in a compound path past the reader's limits ([`Reader::type_shape`]),
+/// and type in linked areas that can't clip with the letters in all of them, or not without losing
+/// something: the type or a frame is painted (a group used as a clipping path isn't), a limit left
+/// some areas out, the art is an opacity mask's, a symbol's or a pattern's (the story flows from area
+/// to area only in the document's layers), or the group of the frames would be deeper than a document
+/// can hold.
 pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
 /// The warning when paths in a compound path lose the opacity mask of a group they were in: they become one compound path,
 /// which has no mask for some of its paths.
-pub(super) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in compound paths were left out";
+pub(crate) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in compound paths were left out";
+/// The warning when painted type in linked areas, used as a mask, loses its opacity mask: the mask's art would be deeper than a
+/// document can hold ([`Reader::unclip_deep_linked_type`]).
+pub(crate) const TYPE_MASK_LEFT_OUT: &str = "some opacity masks of painted linked type used as a mask were left out (nested too deeply)";
 /// The warning when a painted compound path in another one loses its opacity mask: its paths go into the outer compound
 /// path, which has no mask for some of its paths.
 pub(crate) const NESTED_MASK_LEFT_OUT: &str = "some opacity masks of compound paths in other compound paths were left out";
@@ -102,17 +109,21 @@ const MAX_HORIZONTAL_BLOCKS: usize = 1 << 16;
 const MAX_STYLES: usize = MAX_CHARS * 64;
 /// The warning when [`MAX_STYLES`] leaves part of a run's style out ([`TypeTotals::kept`]).
 const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out";
-/// The warning when `TV` changes inside a text object and a horizontal block of it doesn't open as
+/// The warning when `Tv` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
-/// The warning when a visible text object is read while a line breaking value (`TG`) is set.
+/// The warning when visible East Asian type is read while a line breaking value (`TG`) is set.
 const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
 /// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
 const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
+/// The warning when the transparency (`Xy`) changes between the painted characters of a visible text object.
+const TRANSPARENCY_CHANGE_LEFT_OUT: &str = "type whose transparency changes inside a text object opens with that of its first characters";
 /// The manual kerning range `text.setRangeStyle` takes, in 1/1000 em.
 const KERNING_RANGE: (f64, f64) = (-1000.0, 10_000.0);
 /// The soft hyphen a discretionary hyphen (`T+`, `T-`) is read as.
 const SOFT_HYPHEN: char = '\u{ad}';
+/// The characters that `T-` makes a soft hyphen.
+const PRINTED_HYPHENS: [char; 2] = ['-', '\u{2010}'];
 
 /// A text path (`Tp` … `TP`).
 #[derive(Debug, Default)]
@@ -126,6 +137,12 @@ struct TextPath {
     /// The fill and stroke the frame or path was painted with (`F`, `S`, `B` and their closing
     /// forms): the type path's own ([`TextObject::type_path_paint`]). None for `N` and `n`.
     paint: Option<vectorcraft_doc::Appearance>,
+    /// The opacity and blending mode it was painted with.
+    transparency: (f32, BlendMode),
+    /// The knockout shape setting it was painted with.
+    knockout_shape: bool,
+    /// The [`GState::set_in`] of those.
+    set_in: usize,
     /// A requested fill or stroke has an unresolved pattern and no gradient replacing it.
     unread_paint: bool,
     /// The operator that painted the frame or path asked for a stroke, read or not.
@@ -147,7 +164,7 @@ struct ParaRun {
 /// where it was read.
 #[derive(Debug)]
 struct PendingBreak {
-    /// `TV` at the break.
+    /// `Tv` at the break.
     vertical: bool,
     /// [`TypeState::japanese_layout`] at the break.
     japanese_layout: bool,
@@ -187,16 +204,27 @@ pub(super) struct LegacyText {
     clips: bool,
     /// Characters were set with Japanese layout rules ([`TypeState::japanese_layout`]).
     japanese_layout: bool,
+    /// Characters were set after the file's first [`TypeState::upright_roman`].
+    rotation_set: bool,
     /// Characters were read by a stand-in for their CMap ([`TypeState::near_cmap`]).
     near_cmap: bool,
-    /// `TV` (true: vertical) at each character of `runs`, by how many in a row have the same.
+    /// `Tv` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
     /// before the next character, which starts the line.
     kern_before: Option<f64>,
     /// [`MAX_STYLES`] left part of a run's style out.
     styles_left_out: bool,
-    /// The state when it began (lock, visibility), and whether it began on a `%_` line.
+    /// Characters that its paint shows in were read: they give it its transparency.
+    painted: bool,
+    /// Others after them have another opacity, blending mode or knockout shape.
+    transparency_changes: bool,
+    /// `painted`, `transparency_changes`, and the opacity, blending mode and knockout shape with their
+    /// [`GState::set_in`], as they were before the last character, where that is a printed hyphen: a `T-` after it makes
+    /// it a soft hyphen, which doesn't show ([`Reader::discretionary_hyphen`]).
+    before_hyphen: (bool, bool, (f32, BlendMode, bool), usize),
+    /// The state when it began (lock, visibility), with the transparency at its first painted
+    /// characters ([`Self::take_transparency`]), and whether it began on a `%_` line.
     gs: GState,
     hidden: bool,
 }
@@ -219,13 +247,78 @@ impl LegacyText {
         self.paras.push(ParaRun { style, count: 1, tabs_version });
     }
 
-    /// The next `count` characters added to `runs` were set with `TV` `vertical`.
+    /// The next `count` characters added to `runs` were set with `Tv` `vertical`.
     fn add_direction(&mut self, vertical: bool, count: usize) {
         match self.directions.last_mut() {
             _ if count == 0 => {}
             Some((last, n)) if *last == vertical => *n += count,
             _ => self.directions.push((vertical, count)),
         }
+    }
+
+    /// Characters are added while `gs` is in force, `painted` when they show their fill or stroke. The
+    /// text object takes the opacity, blending mode and knockout shape of its first painted ones, as a
+    /// path takes those it is painted with. A text object with none has those of its last characters,
+    /// or of its frame ([`Self::keep_frame_transparency`]). Painted ones at 0% don't show, so those of the first
+    /// one after them that isn't at 0% take the place of theirs. That is a change too: the ones at 0% then show.
+    /// The format's description doesn't say which count: this is VectorCraft's own rule.
+    fn take_transparency(&mut self, gs: &GState, painted: bool) {
+        let now = (gs.opacity, gs.blend, gs.knockout_shape);
+        if !self.painted {
+            self.set_look(now, gs.set_in);
+            self.painted = painted;
+        } else if painted && now != self.look() {
+            let unseen = self.gs.opacity <= 0.0;
+            self.transparency_changes |= !unseen || now.0 > 0.0;
+            if unseen && now.0 > 0.0 {
+                self.set_look(now, gs.set_in);
+            }
+        }
+    }
+
+    /// Its opacity, blending mode and knockout shape so far.
+    fn look(&self) -> (f32, BlendMode, bool) {
+        (self.gs.opacity, self.gs.blend, self.gs.knockout_shape)
+    }
+
+    /// Give it the opacity, blending mode and knockout shape `look`, with their [`GState::set_in`].
+    fn set_look(&mut self, look: (f32, BlendMode, bool), set_in: usize) {
+        (self.gs.opacity, self.gs.blend, self.gs.knockout_shape) = look;
+        self.gs.set_in = set_in;
+    }
+
+    /// Put the transparency that its frames, or its path, were painted with on their fill and stroke where it isn't
+    /// the text object's → whether one shows differently for it ([`FRAME_TRANSPARENCY`]). Point type has no type
+    /// path to paint, and type on a path has the first one. Where no characters are painted, the text object has the
+    /// opacity, blending mode and knockout shape of its first painted frame that isn't at 0%, else of its first painted
+    /// one. Where all that are painted are at 0%, it has those of its first painted frame that isn't, and the characters
+    /// lose their fill and stroke, as they would show with the frame's transparency. With no such frame, characters at 0%
+    /// keep their fill and stroke, and the text object keeps their transparency.
+    fn keep_frame_transparency(&mut self) -> bool {
+        let most = match self.kind {
+            0 => 0,
+            1 => usize::MAX,
+            _ => 1,
+        };
+        let painted = || self.paths.iter().filter(|p| p.path.is_some()).take(most).filter(|p| p.paint.is_some());
+        let shown = painted().find(|p| p.transparency.0 > 0.0);
+        let unseen = self.painted && self.gs.opacity <= 0.0;
+        let frame = if self.painted { shown.filter(|_| unseen) } else { shown.or_else(|| painted().next()) };
+        if let Some(((opacity, blend), knockout_shape, set_in)) = frame.map(|p| (p.transparency, p.knockout_shape, p.set_in)) {
+            self.set_look((opacity, blend, knockout_shape), set_in);
+            if unseen {
+                for run in &mut self.runs {
+                    (run.style.fill, run.style.stroke) = (Paint::None, Paint::None);
+                }
+                self.unread_paint = false;
+            }
+        }
+        let look = (self.gs.opacity, self.gs.blend, false, self.gs.knockout_shape);
+        let mut differs = false;
+        for p in self.paths.iter_mut().filter(|p| p.path.is_some()).take(most) {
+            differs |= p.paint.as_mut().is_some_and(|paint| keep_frame_transparency(paint, p.transparency, p.knockout_shape, look));
+        }
+        differs
     }
 }
 
@@ -411,7 +504,7 @@ fn half_widths(c: char) -> usize {
 ///
 /// Type set all in one direction keeps it. With both directions the type opens vertical and its
 /// horizontal characters are marked Tate-chu-yoko: §15.3.4 gives a Kumi block of vertical type and
-/// type set with `0 TV` the same orientation. A horizontal block ends at a vertical character, a
+/// horizontal type (`0 Tv`) the same orientation. A horizontal block ends at a vertical character, a
 /// tab, a forced line break (U+2028) or a paragraph's end, and the spaces around it stay in the
 /// column. So a space set vertically parts two blocks, while one set horizontally between their
 /// characters is part of a single block and counts toward its length. Another control character draws nothing and ends no block, whatever its direction. A Kumi
@@ -709,8 +802,15 @@ pub(super) struct TypeState {
     tabs_version: u64,
     /// `Tr`.
     render: i64,
-    /// `TV`: vertical writing.
+    /// `Tv`: vertical writing.
     vertical: bool,
+    /// `TV`: Roman characters stand upright in vertical writing. None before the file's first one: they
+    /// do then too, but not in a file VectorCraft wrote, and a horizontal text object that ends before
+    /// the first one has no mark for it ([`Reader::end_text`]).
+    upright_roman: Option<bool>,
+    /// The header names VectorCraft (`%%Creator`) or its procedure set ([`crate::legacy_ai::PROCSET`]):
+    /// VectorCraft's files have no vertical type.
+    pub(super) own_file: bool,
     /// `TY`: a Kumi block recorded for later use, which horizontal type keeps as its mark.
     kumi_recorded: bool,
     /// A line breaking value (`TG`) was read: VectorCraft has no setting for it.
@@ -754,6 +854,8 @@ impl Default for TypeState {
             tabs_version: 0,
             render: 0,
             vertical: false,
+            upright_roman: None,
+            own_file: false,
             kumi_recorded: false,
             line_breaking: false,
             japanese_layout: false,
@@ -774,6 +876,16 @@ impl Default for TypeState {
 }
 
 impl TypeState {
+    /// Older files VectorCraft wrote hold no vertical type. In those files, `Tv` marks whether
+    /// Roman characters stand upright.
+    fn set_direction(&mut self, on: bool) {
+        if self.own_file {
+            self.upright_roman = Some(on);
+        } else {
+            self.vertical = on;
+        }
+    }
+
     /// `%AI3_BeginEncoding: _new old` (`line` the comment).
     pub(super) fn encoding_comment(&mut self, line: &str) {
         let Some((_, names)) = line.split_once(':') else { return };
@@ -1078,7 +1190,7 @@ impl Reader<'_> {
         let start = start.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(0.0);
         t.past_limit |= t.paths.len() >= MAX_TEXT_PATHS;
         if !t.past_limit {
-            t.paths.push(TextPath { matrix, start, path: None, paint: None, unread_paint: false, stroked: false });
+            t.paths.push(TextPath { matrix, start, ..TextPath::default() });
         }
         t.in_path = true;
     }
@@ -1130,6 +1242,7 @@ impl Reader<'_> {
         {
             p.path = Some((path, kinds));
             p.paint = (!items.is_empty()).then(|| vectorcraft_doc::Appearance { items, ..Default::default() });
+            (p.transparency, p.knockout_shape, p.set_in) = ((gs.opacity, gs.blend), gs.knockout_shape, gs.set_in);
             p.unread_paint = unread;
             p.stroked = stroke;
         }
@@ -1325,17 +1438,19 @@ impl Reader<'_> {
                 h.before_last = letters(tail, 1.0, 15.0);
                 h.hyphen_limit = if limit { letters(max, 0.0, 25.0) } else { 0 };
             }
-            // `direction TV` (§15.3.4): 0 horizontal, 1 vertical.
-            "TV" => {
-                if let Some(on) = n0.and_then(flag) {
-                    st.vertical = on;
-                }
-            }
-            // `rotation Tv`: in vertical writing, 0 rotates Roman characters 90 degrees clockwise and
-            // 1 keeps them upright.
+            // `Tv`: 0 horizontal writing, 1 vertical. The specification (§15.3.4) gives this meaning to
+            // `TV`; the files use the two operators the other way round, and so do the procedures that
+            // version 8 files define for them.
             "Tv" => {
                 if let Some(on) = n0.and_then(flag) {
-                    st.style.standard_vertical_roman = on;
+                    st.set_direction(on);
+                }
+            }
+            // `TV`: in vertical writing, 1 rotates Roman characters 90 degrees clockwise and 0 keeps
+            // them upright.
+            "TV" => {
+                if let Some(on) = n0.and_then(flag) {
+                    st.upright_roman = Some(!on);
                 }
             }
             // `kumi Ty`: 1 begins a Kumi block and 0 ends it.
@@ -1385,16 +1500,13 @@ impl Reader<'_> {
             // `languageID XL` (§22.6), the hyphenation language: 0 U.S. English (the default
             // language, none), then U.K. English, French, German, Spanish, Dutch, Italian, Swedish,
             // Norwegian, Finnish, Danish and Hungarian, as the Character panel's language tags.
-            "XL" => {
-                const TAGS: [&str; 11] = ["en-GB", "fr", "de", "es", "nl", "it", "sv", "nb", "fi", "da", "hu"];
-                match n0 {
-                    Some(0.0) => st.style.language = None,
-                    Some(id) if id.fract() == 0.0 && (1.0..=11.0).contains(&id) => {
-                        st.style.language = TAGS.get(id as usize - 1).map(|t| t.to_string());
-                    }
-                    _ => {}
+            "XL" => match n0 {
+                Some(0.0) => st.style.language = None,
+                Some(id) if id.fract() == 0.0 && (1.0..=11.0).contains(&id) => {
+                    st.style.language = HYPHENATION_LANGUAGES.get(id as usize - 1).map(|t| t.to_string());
                 }
-            }
+                _ => {}
+            },
             // `linebreak TG` and `prop cjkLayout cjkRoman cjkCjk Xu` (`Tu` the same, §22.6). Either
             // one is set only when its operands are numbers.
             "TG" => st.line_breaking |= n0.is_some(),
@@ -1441,10 +1553,16 @@ impl Reader<'_> {
             && t.pending_break.is_none()
             && let Some(last) = t.runs.last_mut()
             && last.inline.is_none()
-            && last.text.ends_with(['-', '\u{2010}'])
+            && last.text.ends_with(PRINTED_HYPHENS)
         {
             last.text.pop();
             last.text.push(SOFT_HYPHEN);
+            // The character no longer shows, so the type doesn't take its transparency.
+            let (painted, changes, look, set_in) = t.before_hyphen;
+            (t.painted, t.transparency_changes) = (painted, changes);
+            if painted {
+                t.set_look(look, set_in);
+            }
             return;
         }
         self.add_chars(false, SOFT_HYPHEN.to_string());
@@ -1484,16 +1602,26 @@ impl Reader<'_> {
         let gs = &self.gs;
         let mut style = st.style.clone();
         style.tate_chu_yoko |= st.kumi_recorded && !st.vertical;
+        style.standard_vertical_roman = st.upright_roman.unwrap_or(!st.own_file);
         // Characters in modes 4 to 7 make the whole text object the mask, not each run (§5.7); 7
         // paints nothing, nor does 3 (invisible).
         t.clips |= (4..=7).contains(&st.render);
         t.japanese_layout |= st.japanese_layout;
+        t.rotation_set |= st.upright_roman.is_some();
         let (fill, stroke) = match st.render {
             0 | 4 => (true, false),
             1 | 5 => (false, true),
             2 | 6 => (true, true),
             _ => (false, false),
         };
+        let painted = |text: &str| (fill || stroke) && text.chars().any(shows);
+        if let Some(before) = decoded.strip_suffix(PRINTED_HYPHENS) {
+            if !before.is_empty() {
+                t.take_transparency(gs, painted(before));
+            }
+            t.before_hyphen = (t.painted, t.transparency_changes, t.look(), t.gs.set_in);
+        }
+        t.take_transparency(gs, painted(&decoded));
         // A pattern that isn't read leaves its fill or stroke black: the state still has the paint
         // set before it. A gray black (`0 g`) is black ink alone in a CMYK file; which model the
         // file has isn't settled until its end.
@@ -1572,12 +1700,16 @@ impl Reader<'_> {
     /// object's dictionary that follows names the first one ([`Reader::each_linked_frame`]).
     /// Point type is read at its first text path; area type and type on a path at the first one
     /// that has a frame or path (else at the first one, as point type). Patterns that aren't read,
-    /// on a frame or path or on characters, are reported by [`Self::unread_type_paint`].
+    /// on a frame or path or on characters, are reported by [`Self::unread_type_paint`]. Every frame
+    /// has the text object's opacity, blending mode and knockout shape
+    /// ([`LegacyText::take_transparency`]), which its own fill and stroke show with too
+    /// ([`LegacyText::keep_frame_transparency`]).
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
         if t.runs.is_empty() {
             return Ok(());
         }
+        let frame_differs = t.keep_frame_transparency();
         let to_doc = self.space();
         let chars: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
         let most = (MAX_THREAD_WORK / chars.max(1)).max(1);
@@ -1601,16 +1733,28 @@ impl Reader<'_> {
             self.warn(LINKED_AREAS_LEFT_OUT);
         }
         let (vertical, direction_left_out) = settle_direction(&mut t.runs, &t.directions, &mut self.type_state.totals);
+        // Horizontal type set before the file's first `TV` has no mark for upright Roman characters.
+        if !vertical && !t.rotation_set {
+            for run in &mut t.runs {
+                run.style.standard_vertical_roman = false;
+            }
+        }
         if direction_left_out {
             self.warn(DIRECTION_CHANGE_LEFT_OUT);
         }
-        // A copy on `%_` lines is not the type the document shows.
-        if !(t.hidden || hidden) {
-            if self.type_state.line_breaking {
-                self.warn(LINE_BREAKING_LEFT_OUT);
-            }
-            if t.japanese_layout {
-                self.warn(JAPANESE_LAYOUT_LEFT_OUT);
+        // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
+        // what shows.
+        if !(t.hidden || hidden) || self.in_mask() {
+            let line_breaking = self.type_state.line_breaking
+                && t.runs.iter().any(|run| (t.clips || run_paints(run)) && run.text.chars().any(vectorcraft_text::is_east_asian_character));
+            let notes = [
+                (line_breaking, LINE_BREAKING_LEFT_OUT),
+                (t.japanese_layout, JAPANESE_LAYOUT_LEFT_OUT),
+                (t.transparency_changes, TRANSPARENCY_CHANGE_LEFT_OUT),
+                (frame_differs, FRAME_TRANSPARENCY),
+            ];
+            for (_, note) in notes.into_iter().filter(|(applies, _)| *applies) {
+                self.warn_once_shown(note);
             }
             if t.near_cmap {
                 self.warn(super::super::super::text::NEAR_CMAP);
@@ -1640,6 +1784,7 @@ impl Reader<'_> {
             // Point type has no type path to paint.
             obj.type_path_paint = paint.filter(|_| !matches!(kind, TextKind::Point)).map(Box::new);
             obj.kind = kind;
+            obj.cap_height_lines = matches!(obj.kind, TextKind::Area { .. });
             obj.vertical = vertical;
             obj.xf = to_doc * m * FLIP;
             match story.take() {
@@ -1659,7 +1804,11 @@ impl Reader<'_> {
             }
             // The story of linked areas is all in the first frame, which places its patterns.
             super::ops::place_character_patterns(&mut obj.runs, obj.xf.inverse());
-            nodes.push((self.new_node(NodeKind::Text(Box::new(obj)), &t.gs), unread));
+            let mut node = self.new_node(NodeKind::Text(Box::new(obj)), &t.gs);
+            node.opacity = t.gs.opacity;
+            node.blend = t.gs.blend;
+            node.knockout_shape = t.gs.knockout_shape;
+            nodes.push((node, unread));
         }
         if t.tabs_left_out {
             self.warn(TABS_LEFT_OUT);
@@ -1670,24 +1819,33 @@ impl Reader<'_> {
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
         // Type used as a mask clips the objects of its clipping group, as a `W` path does. The frames
         // of linked areas are one mask: they become one clipping path when the container around them
-        // closes ([`Reader::group_linked_type`]), whose paint would not be drawn, so painted ones
-        // don't clip. The art of opacity masks, symbols and patterns is outside the layers, where the
-        // story isn't laid out through its frames: they don't clip there. Wraparound text doesn't clip its
-        // objects with type, so type in it doesn't clip either. Type in a compound path, or in groups in
-        // one, is one clipping path with its paths when the compound path ends ([`Reader::type_shape`]);
-        // linked areas there don't clip. The frames up to the clipping group or opacity mask's art are
-        // checked, a group in either included.
-        let around = || self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
-        let in_wrap = around().any(|f| matches!(f.kind, Kind::Wrap));
-        let in_compound = around().any(|f| matches!(f.kind, Kind::Compound));
-        let one_clip = frames.len() == 1
-            || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || nodes.iter().any(|(n, unread)| *unread || is_painted(n)));
-        let clips = t.clips && one_clip && !areas_left_out && !in_wrap && (!in_compound || (frames.len() == 1 && self.in_plain_compound()));
+        // closes ([`Reader::group_linked_type`]). The art of opacity masks, symbols and patterns is
+        // outside the layers, where the story isn't laid out through its frames: they don't clip there.
+        // Neither do painted ones that define a mask over several layers, each of which has a copy of
+        // the mask. Type masks can move out of visible
+        // wraparound text when it ends ([`Reader::end_wraparound`]). Type in a compound path, or in groups in one, is
+        // one clipping path with its paths when the compound path ends ([`Reader::type_shape`]), where the
+        // frames of linked areas are one part. The frames up to the clipping group or opacity mask's art
+        // are checked, a group in either included.
+        let mut around = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
+        let in_compound = around.any(|f| matches!(f.kind, Kind::Compound));
+        let copied = self.defines_multi_mask() && nodes.iter().any(|(n, unread)| *unread || is_painted(n));
+        let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || copied);
+        let clips = t.clips && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
         if t.clips && !clips {
-            self.warn(MASK_NOT_CLIPPED);
+            self.type_unclipped();
         }
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
+        }
+        if clips && let [only] = frames.as_slice() {
+            self.note_carried_look(*only, t.gs.set_in);
+        }
+        // Type alone in a clipping group in a compound path is one of its parts too ([`Reader::is_type_part`]), and type that
+        // doesn't clip goes beside the paths ([`Reader::beside_type`]).
+        let mut outer = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Mask | Kind::Layer(_)));
+        if outer.any(|f| matches!(f.kind, Kind::Compound)) {
+            self.type_looks.extend(nodes.iter().map(|(n, _)| (n.id, look_of(n))));
         }
         for (node, unread) in nodes.into_iter().rev() {
             if clips && let Some(f) = self.frames.last_mut() {
@@ -1695,10 +1853,12 @@ impl Reader<'_> {
             }
             self.add(node, t.hidden || hidden)?;
             if unread {
+                self.skip_if(!t.gs.hidden);
                 self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATH_PATTERN_LEFT_OUT);
             }
         }
         if t.unread_paint {
+            self.skip_if(!t.gs.hidden);
             self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATTERN_BLACK);
         }
         if frames.len() > 1 {
@@ -1732,9 +1892,13 @@ impl Reader<'_> {
 }
 
 /// Does type `n` paint its characters, or its frame?
-fn is_painted(n: &Node) -> bool {
+pub(super) fn is_painted(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
-    t.type_path_paint.is_some() || t.runs.iter().any(|r| !(r.style.fill.is_none() && r.style.stroke.is_none()))
+    t.type_path_paint.is_some() || t.runs.iter().any(run_paints)
+}
+
+fn run_paints(run: &TextRun) -> bool {
+    !(run.style.fill.is_none() && run.style.stroke.is_none())
 }
 
 /// A text object of type `kind` on text path `p` (none: at the origin): the matrix from text space
@@ -1781,7 +1945,7 @@ mod tests {
     type Marks = Vec<(String, bool)>;
 
     /// Settle the direction of a text object in `style` with the characters `parts`, each set with
-    /// `TV` its flag: its runs, and what [`settle_direction`] gives.
+    /// `Tv` its flag: its runs, and what [`settle_direction`] gives.
     fn settled(parts: &[(&str, bool)], style: &CharStyle, totals: &mut TypeTotals) -> (Marks, (bool, bool)) {
         let mut t = LegacyText::default();
         for (text, vertical) in parts {

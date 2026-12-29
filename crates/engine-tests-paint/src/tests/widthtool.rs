@@ -781,7 +781,7 @@ fn start_arrows(s: &mut Session, v: ViewInfo) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Selection & Anchor Display › Show a Start Arrow with the Width Tool is off by default: the Width
+/// Show a Start Arrow with the Width Tool is off by default: the Width
 /// tool draws no start arrow, and a drag where it would be edits a width point, as a drag elsewhere
 /// on the stroke does, and leaves the start. On, the drag moves the start in one undo step.
 #[test]
