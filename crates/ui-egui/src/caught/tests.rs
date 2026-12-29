@@ -326,6 +326,39 @@ fn a_document_that_stops_ends_a_circle_with_a_typed_value() {
     assert!(!busy_tool(&app) && app.session.tool_id() == "selection", "a key ends what the client left, and runs");
 }
 
+/// A pointer loaded from an overflow port drops its text when the document stops.
+#[test]
+fn a_document_that_stops_drops_loaded_text() {
+    use serde_json::json;
+    use vectorcraft_doc::{NodeId, NodeKind};
+    use vectorcraft_tools::text::{Port, port_centre};
+
+    for tool in ["selection", "type"] {
+        let fails = Rc::new(Cell::new(false));
+        let failing = Rc::clone(&fails);
+        let mut window = Window::new(move |app, ui| {
+            let part = crate::doc_windows::docked_part(app);
+            dock_part(app, ui, &part, |_, _| assert!(!failing.get(), "the document failed"));
+        });
+        {
+            let mut app = window.app.borrow_mut();
+            let text =
+                json!({"x": 20, "y": 20, "text": "Words that overflow the frame. ".repeat(4), "size": 20, "area": {"width": 100, "height": 40}});
+            let id = NodeId(app.session.execute("text.create", &text).unwrap()["id"].as_u64().unwrap());
+            app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            app.select_tool(tool);
+            let view = app.view_info();
+            let NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected type") };
+            let port = port_centre(text, Port::Out, 1.0 / view.zoom).unwrap();
+            click(&mut app, port.x, port.y);
+            assert!(app.session.tool_holds_loaded_text(), "{tool}: the pointer holds the overflow text");
+        }
+        fails.set(true);
+        assert_eq!(window.caught_in(4), ["the document failed", "the document failed"], "{tool}: the document runs twice");
+        assert!(!window.app.borrow().session.tool_holds_loaded_text(), "{tool}: the pointer drops the text");
+    }
+}
+
 /// How many objects the first layer of the current document holds.
 fn art(app: &VectorcraftApp) -> usize {
     app.session.active().and_then(|doc| doc.doc.layers[0].children()).map_or(0, Vec::len)
