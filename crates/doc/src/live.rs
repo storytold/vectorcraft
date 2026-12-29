@@ -95,7 +95,8 @@ pub use expand::{
     with_placement_work, with_placement_work_limiting_copies, without_second_charge, work_left,
 };
 pub use expand::{
-    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, grown_cell_overlap, shows_hidden_members, with_distorted_repeater_work,
+    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, cut_outline, grown_cell_overlap, shows_hidden_members,
+    with_distorted_repeater_work,
 };
 pub(crate) use expand::{
     TileWork, blend_as_group, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach,
@@ -1884,6 +1885,46 @@ mod tests {
                 let got = warp_piece_corners(&piece).unwrap();
                 let off = [0, 1, 2].map(|i| got[i].distance(want[i])).into_iter().fold(0.0, f64::max);
                 assert!(off < 1e-6, "{cells} cells, piece {at}: {got:?} {want:?}");
+            }
+        }
+    }
+
+    /// The triangle a piece was cut with stays its clip while the piece is scaled out of proportion or
+    /// moved through a point map, for a warped image and for a distorted one. It follows an image that is
+    /// moved inside the piece.
+    #[test]
+    fn pieces_hold_the_triangle_they_were_cut_with() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 100,
+            height: 50,
+            xf: Affine::scale(4.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        let bend = |p: Point| Point::new(p.x, p.y + p.x * p.x / 300.0);
+        let off = |piece: &Node| {
+            let clipped = warp_piece_corners(piece).unwrap();
+            let NodeKind::Image(own) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+            let cut = cut_outline(piece, own).unwrap();
+            [0, 1, 2].map(|i| cut[i].distance(clipped[i])).into_iter().fold(0.0, f64::max)
+        };
+        for overlap in [None, Some(0.5)] {
+            let mut g = warp_image_pieces(&n, &im, &|p| p, (4, None), (false, false), overlap, None);
+            g.transform(Affine::scale_non_uniform(5.0, 0.5), true);
+            let pieces = g.children().unwrap();
+            assert_eq!(pieces.len(), 32);
+            for (at, piece) in pieces.iter().enumerate() {
+                assert!(off(piece) < 1e-2, "{overlap:?}, piece {at}, scaled: {}", off(piece));
+                let mut moved = (**piece).clone();
+                move_warp_piece(&mut moved, &bend);
+                assert!(off(&moved) < 1e-2, "{overlap:?}, piece {at}, bent: {}", off(&moved));
+                let image = Arc::make_mut(&mut moved.children_mut().unwrap()[1]);
+                let NodeKind::Image(own) = &mut image.kind else { panic!("an image") };
+                own.xf = Affine::translate((30.0, 0.0)) * own.xf;
+                assert!((off(&moved) - 30.0).abs() < 1e-2, "{overlap:?}, piece {at}, image moved: {}", off(&moved));
             }
         }
     }

@@ -108,9 +108,10 @@ pub use bake::{
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints,
-    clipped_warp_piece, expand_clipping, expanded_clip, geometric_clip_outline, knockout_outline_box, knockout_silhouette, outline_clip_glyphs,
-    reshaped_clip_outline, shows_linked_stand_in, unread_warp_pieces, warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
+    ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
+    clip_paint_effects, clip_paints, clipped_warp_piece, expand_clipping, expanded_clip, geometric_clip_outline, knockout_outline_box,
+    knockout_silhouette, outline_clip_glyphs, paints_within_knockout_outline, reshaped_clip_outline, shows_linked_stand_in, unread_warp_pieces,
+    warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
 };
 pub use distort::{
     TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps,
