@@ -194,26 +194,42 @@ pub(crate) fn derive_variants(d: &mut Document, wrap: &mut WrapRefreshBudget) ->
     })
 }
 
-/// [`derive_variants`] after Delete Symbol changed the art of the symbols and of the variants `changed`,
-/// whose type is not wrapped around their new art yet. Each variant takes the text wrap options that its
-/// base symbol has now. Where wrapping its type again is more work than `wrap` has left, the type keeps the
-/// shapes it had ([`WrapRefreshBudget::keep_shapes`]).
-pub(super) fn derive_changed_variants(d: &mut Document, changed: &HashSet<String>, wrap: &mut WrapRefreshBudget) -> Result<()> {
+/// [`derive_variants`] after Delete Symbol changed the art of the symbols and of the variants `changed`. Those
+/// that are `true` there have other wrap objects or area type, and their type is not wrapped again yet. The type
+/// of the others keeps its shapes. Each variant takes the text wrap options that its base symbol has now. Where
+/// wrapping its type again is more work than `wrap` has left, the type keeps the shapes it had
+/// ([`WrapRefreshBudget::keep_shapes`]).
+pub(super) fn derive_changed_variants(d: &mut Document, changed: &HashMap<String, bool>, wrap: &mut WrapRefreshBudget) -> Result<()> {
     if changed.is_empty() {
         return Ok(());
     }
-    derive_each(d, |name, base, own, swapped| {
-        if !changed.contains(name) && already_flows(base, own, &swapped) {
-            return Ok(own.clone());
+    derive_each(d, |name, base, own, mut swapped| {
+        // The type in the base's opacity masks is wrapped already.
+        if changed.get(name).is_some_and(|wraps| *wraps) || !flows_outside_masks(base, own, &swapped) {
+            if let Ok(art) = refresh_changed_stored_wrap(base, swapped.clone(), wrap) {
+                return Ok(art);
+            }
+            wrap.keep_shapes();
         }
-        if let Ok(art) = refresh_changed_stored_wrap(base, swapped.clone(), wrap) {
-            return Ok(art);
-        }
-        wrap.keep_shapes();
-        let mut art = swapped;
-        take_type_shapes(&mut art, own);
-        Ok(art)
+        take_type_shapes(&mut swapped, own);
+        Ok(swapped)
     })
+}
+
+/// [`already_flows`] for the type that is in no opacity mask of the art.
+fn flows_outside_masks(base: &Arc<Node>, own: &Arc<Node>, swapped: &Arc<Node>) -> bool {
+    fn drop_masks(mut art: Arc<Node>) -> Arc<Node> {
+        fn strip(n: &mut Arc<Node>) {
+            let n = Arc::make_mut(n);
+            if n.extras().mask.is_some() {
+                n.extras_mut().mask = None;
+            }
+            n.children_mut().into_iter().flatten().for_each(strip);
+        }
+        strip(&mut art);
+        art
+    }
+    !same_stored_wrap_inputs(base, swapped) && same_but_ids(&[drop_masks(without_wrap(own))], &[drop_masks(without_wrap(swapped))])
 }
 
 /// Is `own`, the art of a variant, `swapped` with its type wrapped around the replacements? `base` is the
