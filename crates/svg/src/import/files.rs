@@ -305,6 +305,8 @@ struct FilterFiles {
     /// Each file found; `None` for one that no filter can hold.
     read: HashMap<PathBuf, Option<FilterFile>>,
     left: usize,
+    /// The bytes of the files that an `<image>` had read, which aren't taken off `left`.
+    reused: u64,
 }
 
 impl FilterFiles {
@@ -315,7 +317,7 @@ impl FilterFiles {
             if folder.is_absolute() { Some(folder.to_path_buf()) } else { std::path::absolute(folder).ok() }
         });
         let folder = folder.and_then(|folder| std::fs::canonicalize(folder).ok());
-        FilterFiles { given_folder, folder, found: HashMap::new(), read: HashMap::new(), left: chunks::count(MAX_FILTER_FILES) }
+        FilterFiles { given_folder, folder, found: HashMap::new(), read: HashMap::new(), left: chunks::count(MAX_FILTER_FILES), reused: 0 }
     }
 
     /// The file at `path`, and its path in the SVG's folder; `None` when it isn't a file in that folder or
@@ -806,7 +808,7 @@ impl Files {
             let held = match files.read.entry(file.clone()) {
                 Entry::Occupied(held) => held.into_mut(),
                 Entry::Vacant(place) => {
-                    let held = self.filter_file(&path, &file, name, reading, &mut files.left);
+                    let held = self.filter_file(&path, &file, name, reading, &mut files.left, &mut files.reused);
                     place.insert(held)
                 }
             };
@@ -823,11 +825,34 @@ impl Files {
     /// `<image>` links to is ([`shown`]), or taken from `reading` when one links to that path. `None` when
     /// it can't be read, is longer than the bytes that may be read, isn't a raster image, has more
     /// pixels than a filter's images may have, or is longer as a data URL than a filter may be. What is
-    /// read is taken off the budget, whether or not a filter can hold it.
-    fn filter_file(&self, path: &str, file: &Path, name: Arc<str>, reading: &Reading<'_, '_>, left: &mut usize) -> Option<FilterFile> {
+    /// read is taken off the budget `left`, whether or not a filter can hold it, and what is taken from
+    /// `reading` is added to `reused`. Past one chunk's budget with both, `None` also when there isn't
+    /// the memory for the file's copies, noted.
+    fn filter_file(
+        &self,
+        path: &str,
+        file: &Path,
+        name: Arc<str>,
+        reading: &Reading<'_, '_>,
+        left: &mut usize,
+        reused: &mut u64,
+    ) -> Option<FilterFile> {
+        let spent = (chunks::count(MAX_FILTER_FILES).saturating_sub(*left) as u64).saturating_add(*reused);
+        let has_room = |bytes: u64, copies: u64| {
+            let is_free = chunks::need(spent.saturating_add(bytes) > MAX_FILTER_FILES as u64, bytes.saturating_mul(copies)).is_ok();
+            self.no_memory.fetch_or(!is_free, Ordering::Relaxed);
+            is_free
+        };
         match reading.by_file.get(path).map(|outcome| &outcome.source) {
             Some(Ok(Source::Raster(kind, bytes, extra_channels))) if !too_many_pixels(bytes) => {
-                FilterFile::of(*kind, bytes.clone(), name, *extra_channels)
+                let file = FilterFile::of(*kind, bytes.clone(), name, *extra_channels)?;
+                // The bytes themselves are in memory already.
+                let size = bytes.len() as u64;
+                if !has_room(size, FILTER_FILE_COPIES - 1) {
+                    return None;
+                }
+                *reused = reused.saturating_add(size);
+                Some(file)
             }
             Some(_) => None,
             None => {
@@ -835,13 +860,7 @@ impl Files {
                 if size > *left as u64 {
                     return None;
                 }
-                let spent = chunks::count(MAX_FILTER_FILES).saturating_sub(*left) as u64;
-                let has_room = |bytes: u64| {
-                    let is_free = chunks::need(spent + bytes > MAX_FILTER_FILES as u64, bytes.saturating_mul(FILTER_FILE_COPIES)).is_ok();
-                    self.no_memory.fetch_or(!is_free, Ordering::Relaxed);
-                    is_free
-                };
-                if !has_room(size) {
+                if !has_room(size, FILTER_FILE_COPIES) {
                     return None;
                 }
                 let (bytes, _) = reading.opts.read.and_then(|read| read(path))?;
@@ -851,7 +870,7 @@ impl Files {
                 }
                 *left -= bytes.len();
                 // The reader can give more bytes than the file's size on disk.
-                if bytes.len() as u64 > size && !has_room(bytes.len() as u64) {
+                if bytes.len() as u64 > size && !has_room(bytes.len() as u64, FILTER_FILE_COPIES) {
                     return None;
                 }
                 let format = image_format(&bytes)?;
@@ -3512,7 +3531,7 @@ mod tests {
         };
         let mut left = png().len() - 1;
         let files = Files::default();
-        let result = files.filter_file(path, &file, Arc::from("a.png"), &reading, &mut left);
+        let result = files.filter_file(path, &file, Arc::from("a.png"), &reading, &mut left, &mut 0);
         assert!(result.is_none());
         assert_eq!(left, 0);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
@@ -3537,7 +3556,7 @@ mod tests {
                 ] {
                     let files = Files::default();
                     let before = reads.load(Ordering::Relaxed);
-                    let held = with_free(Some(free), None, || files.filter_file(path, &file, Arc::from("a.png"), &reading, &mut left));
+                    let held = with_free(Some(free), None, || files.filter_file(path, &file, Arc::from("a.png"), &reading, &mut left, &mut 0));
                     assert_eq!(held.is_some(), shows);
                     assert_eq!(reads.load(Ordering::Relaxed) - before, read);
                     assert_eq!(left, remaining);
@@ -3546,6 +3565,53 @@ mod tests {
             });
         });
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file that an `<image>` had read isn't read again for a filter. Past one chunk's budget it needs the
+    /// memory for the texts of its data URL, and those of the files before it count. A drawing of one chunk
+    /// needs none.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_reused_file_past_one_chunks_budget_needs_memory() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let read = |_: &str| -> Option<(Vec<u8>, LinkInfo)> { panic!("read again") };
+        let opts = ImportOptions { folder: None, file: None, read: Some(&read) };
+        let mut warnings = vec![];
+        let image = shown(Arc::new(png()), image_format(&png()).unwrap()).ok().flatten().unwrap();
+        let reading = Reading {
+            opts: &opts,
+            warnings: &mut warnings,
+            placeholder: None,
+            by_file: HashMap::from([("a.png".to_string(), Outcome::shown(Source::Raster(image.kind, image.bytes.clone(), false)))]),
+            active: vec![],
+            placed: false,
+            svg_reads: 0,
+            svg_text: 0,
+            added: 0,
+            copied: HashSet::new(),
+            measured: budget::Cost::default(),
+        };
+        let size = image.bytes.len() as u64;
+        let within = MAX_FILTER_FILES as u64 - size;
+        let room = SPARE_MEMORY + (FILTER_FILE_COPIES - 1) * size;
+        let hold = |free: u64, before: u64| {
+            let files = Files::default();
+            let (mut left, mut reused) = (chunks::count(MAX_FILTER_FILES), before);
+            let held =
+                with_free(Some(free), None, || files.filter_file("a.png", Path::new("a.png"), Arc::from("a.png"), &reading, &mut left, &mut reused));
+            assert_eq!(left, chunks::count(MAX_FILTER_FILES));
+            assert_eq!(reused, before + if held.is_some() { size } else { 0 });
+            (held.is_some(), files.no_memory.load(Ordering::Relaxed))
+        };
+        assert_eq!(hold(0, within + 1), (true, false));
+        chunks::with_at_least(2, || {
+            chunks::reading("<svg/>", || {
+                assert_eq!(hold(0, within), (true, false));
+                assert_eq!(hold(room - 1, within + 1), (false, true));
+                assert_eq!(hold(room, within + 1), (true, false));
+            });
+        });
     }
 
     /// The warning about the files embedded in filters names each once, and no more than [`MAX_NAMED`].
