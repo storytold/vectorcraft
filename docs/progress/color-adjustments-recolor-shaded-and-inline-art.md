@@ -4,9 +4,11 @@ In exports and Expand Appearance, an object's color adjustment recolors the shad
 
 The object is recolored first in these cases.
 
-- A fill or stroke has a color adjustment of its own.
+- A visible fill or stroke has a color adjustment of its own.
 - A 3D effect makes a Rendered image, or two or more fills or strokes have Rendered 3D effects that can make images. The object is recolored first even if one of those fills or strokes falls back to shaded faces. When the object has a visible 3D effect of its own, only its own effect list counts.
 - A 3D effect or Vector Bevel makes no faces, as can happen on an image.
+
+A Vector Bevel makes no faces on an image or a symbol instance. When exports or Expand Appearance turn such an object into a group of its art, for a color adjustment or a geometry effect, that group has no Vector Bevel, so its art stays flat as on the canvas.
 
 Vector Halftone still builds its dots from the recolored art.
 
@@ -18,6 +20,4 @@ A group moved by Transform effects also applies its adjustment after the move if
 - It holds a placed document or inline graphic in an envelope, in a live object with a reshaping effect, in a Repeater with Distorted on and a reshaping effect on its boundary, or in an object with a 3D effect.
 - It holds an object with a 3D effect that draws shaded faces, including a Rendered effect that falls back to faces. A member's Vector Bevel still uses the recolored member.
 
-When shaded faces are the only reason to defer the adjustment, a Rendered 3D image anywhere in the group makes the group recolor its members before the move so the image takes the adjustment too.
-
-This note supersedes the paragraph about a group's own 3D effect or Vector Bevel in “Color adjustments of groups with geometry and Pathfinder effects.”
+When shaded faces are the only reason to defer the adjustment, a Rendered 3D image anywhere in the group makes the group recolor its members before the move so the image takes the adjustment too. When the group has another reason to defer it, the Rendered image keeps its own colors, as on the canvas.

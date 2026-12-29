@@ -525,11 +525,11 @@ fn shades_solids(doc: Option<&Document>, n: &Node) -> bool {
 }
 
 /// Do the color adjustments of `n` recolor the shaded paths of its own 3D effect ([`shades_solids`]) or Vector
-/// Bevel? An object with adjustments on its fills and strokes too is recolored first, as the shaded paths do
-/// not take those.
+/// Bevel? An object with adjustments on its visible fills and strokes too is recolored first, as the shaded
+/// paths do not take those.
 fn adjusts_shaded_paths(doc: Option<&Document>, n: &Node) -> bool {
     n.appearance.effects.iter().any(visible_adjustment)
-        && !n.appearance.items.iter().any(|i| i.effects().iter().any(visible_adjustment))
+        && !n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(visible_adjustment))
         && (crate::has_vector_bevel(n) || shades_solids(doc, n))
 }
 
@@ -553,7 +553,8 @@ fn outlines_unrecolored(n: &Node) -> bool {
 /// depth: a group or layer with a Pathfinder or reshaping effect, type with inline graphics, a symbol instance
 /// or placed document that its own geometry effects turn into paths, an instance, a placed document or an
 /// inline graphic in an envelope, in a live object with a reshaping effect or in a distorted Repeater whose
-/// boundary has one, or an object with a 3D effect showing such art. Shaded 3D faces also defer the
+/// boundary has one, or an object with a 3D effect showing such art. These count beside a member that makes a
+/// Rendered 3D image too, whose colors then stay, as on the canvas. Shaded 3D faces also defer the
 /// adjustment when no member at any depth makes a Rendered 3D image. A member with a Vector Bevel is
 /// recolored first: its bevel is made after the effects around it. The members are recolored all the same
 /// in a group whose copies carry Crop Marks and can keep type as type: the marks above such copies are not
@@ -587,29 +588,34 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
         let solid = crate::has_solid(n) || crate::has_revolve(n);
         (solid || vectorcraft_doc::live::is_live(n) && reshapes_live()) && holds_unrecolored(n)
     }
+    /// What the 3D effects of the members seen so far draw, until one makes a Rendered image.
+    #[derive(Default)]
+    struct Solids {
+        shaded: bool,
+        rendered: bool,
+    }
     /// Does `n`, with the places `around` that the objects around it give it, hold such an object?
-    /// Record shaded 3D faces separately since a Rendered image can take precedence over them.
-    fn holds_reshaped(doc: Option<&Document>, n: &Node, around: Spread, shaded: &mut bool) -> bool {
+    /// When it does not, `solids` tells what the 3D effects in it draw, at any depth.
+    fn holds_reshaped(doc: Option<&Document>, n: &Node, around: Spread, solids: &mut Solids) -> bool {
         // An instance in a live object places no images.
         let around = if vectorcraft_doc::live::is_live(n) { Spread::MANY } else { around.in_group(n) };
         n.children().into_iter().flatten().any(|c| {
             if reshapes(c) || becomes_paths(c, around) || reshapes_shown(c) {
                 return true;
             }
-            *shaded = *shaded || shades_solids(doc, c);
-            holds_reshaped(doc, c, around, shaded)
+            if !solids.rendered && crate::exports_three_d(c) {
+                solids.rendered = crate::rendered::makes_image(doc, c);
+                solids.shaded |= !solids.rendered;
+            }
+            holds_reshaped(doc, c, around, solids)
         })
     }
-    /// Does `n` hold, at any depth, an object whose 3D effect makes an image?
-    fn holds_rendered(doc: Option<&Document>, n: &Node) -> bool {
-        n.children().into_iter().flatten().any(|c| (crate::exports_three_d(c) && crate::rendered::makes_image(doc, c)) || holds_rendered(doc, c))
-    }
     let moves_reshaped = || {
-        let mut shaded = false;
+        let mut solids = Solids::default();
         matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
             && crate::has_geometry(&n.appearance.effects)
             && !(crate::marks::has_carried_crop_marks(n) && crate::bake::may_keep_moved_type(n))
-            && (holds_reshaped(doc, n, Spread::ONE, &mut shaded) || (shaded && !holds_rendered(doc, n)))
+            && (holds_reshaped(doc, n, Spread::ONE, &mut solids) || (solids.shaded && !solids.rendered))
     };
     if !has_adjustment(n) || crate::addons::halftone::has_halftone(n) {
         return false;
@@ -620,11 +626,11 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
     reshapes(n) || moves_reshaped() || outlines_unrecolored(n)
 }
 
-/// Does group or layer `n`, whose color adjustments recolor its evaluated art ([`adjusts_evaluated_art`]),
-/// move symbol instances whose Transform effects place their Rasterize images
+/// Does group or layer `n` move symbol instances whose Transform effects place their Rasterize images
 /// ([`crate::member_images::may_place_own_images`])? The canvas keeps those instances, and with them the
-/// colors of their symbols, so the art to recolor is that of [`crate::drawn_container`].
-pub(crate) fn adjusts_placed_instances(doc: Option<&Document>, n: &Node) -> bool {
+/// colors of their symbols, so when the color adjustments of `n` recolor its evaluated art
+/// ([`adjusts_evaluated_art`]), the art to recolor is that of [`crate::drawn_container`].
+pub(crate) fn moves_placed_instances(n: &Node) -> bool {
     /// Does `n`, with the places `around` that the objects around it give it, hold such an instance outside
     /// live objects?
     fn holds_placed(n: &Node, around: Spread) -> bool {
@@ -635,10 +641,7 @@ pub(crate) fn adjusts_placed_instances(doc: Option<&Document>, n: &Node) -> bool
         let placed = |c: &Node| matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::member_images::may_place_own_images(c, around);
         n.children().into_iter().flatten().any(|c| placed(c) || holds_placed(c, around))
     }
-    !crate::has_pathfinder(n)
-        && !crate::reshape::reshapes_instance_art(&n.appearance.effects)
-        && holds_placed(n, Spread::ONE)
-        && adjusts_evaluated_art(doc, n)
+    !crate::has_pathfinder(n) && !crate::reshape::reshapes_instance_art(&n.appearance.effects) && holds_placed(n, Spread::ONE)
 }
 
 /// The art that the effects of group or layer `n` make of it ([`crate::evaluate_container`]), for
@@ -646,7 +649,8 @@ pub(crate) fn adjusts_placed_instances(doc: Option<&Document>, n: &Node) -> bool
 /// effects place its Rasterize image then stays an instance in the art, as on the canvas
 /// ([`crate::drawn_container`]), so the color adjustments leave the colors of its symbol.
 pub fn evaluate_to_adjust(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    if adjusts_placed_instances(doc, n) { crate::drawn_container(doc, n) } else { crate::evaluate_container(doc, n) }
+    let placing = moves_placed_instances(n) && adjusts_evaluated_art(doc, n);
+    if placing { crate::drawn_container(doc, n) } else { crate::evaluate_container(doc, n) }
 }
 
 /// `art`, what the effects of `n` make of it, with the visible color adjustments of `n` itself in place of

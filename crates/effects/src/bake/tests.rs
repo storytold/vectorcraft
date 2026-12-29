@@ -287,10 +287,11 @@ fn a_placed_image_of_an_instance_keeps_its_colors_beside_a_recolored_one() {
 }
 
 /// In a group that Transform effects move, the adjustment recolors the evaluated art when a symbol instance
-/// becomes paths in it, when type with an inline graphic or a placed document does, and when a 3D effect
-/// shades a member and no member makes a Rendered image. An instance that stays one, as it does when its
-/// Transform effect places at most 64 Rasterize images of it or when the boundary of a Repeater only moves
-/// its copies, does not count, and neither does a live object without instances.
+/// becomes paths in it, when type with an inline graphic or a placed document does, also beside a member that
+/// makes a Rendered image, and when a 3D effect shades a member and no member makes a Rendered image. An
+/// instance that stays one, as it does when its Transform effect places at most 64 Rasterize images of it or
+/// when the boundary of a Repeater only moves its copies, does not count, and neither does a live object
+/// without instances.
 #[test]
 fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     let mark = instance(52, "Mark", craft_geom::Affine::IDENTITY);
@@ -320,6 +321,10 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         let shaded = with_effects(blue_square(54, 100.0), std::slice::from_ref(&extrude));
         Node::group(NodeId(51), vec![Arc::new(shaded), Arc::new(n)])
     };
+    let beside_rendered = |n: Node| {
+        let image = with_effects(blue_square(55, 100.0), std::slice::from_ref(&rendered));
+        Node::group(NodeId(51), vec![Arc::new(image), Arc::new(n)])
+    };
     let cases = [
         ("a plain instance", mark.clone(), false),
         ("a Repeater of an instance with a reshaping boundary", repeater(mark.clone(), &offset), true),
@@ -333,7 +338,10 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         ("a solid of an instance", with_effects(mark.clone(), std::slice::from_ref(&extrude)), true),
         ("a solid of a path", with_effects(blue_square(53, 10.0), std::slice::from_ref(&extrude)), true),
         ("a rendered solid of a path", with_effects(blue_square(53, 10.0), std::slice::from_ref(&rendered)), false),
-        ("a shaded solid beside a rendered solid", beside_shaded(with_effects(blue_square(53, 10.0), &[rendered])), false),
+        ("a shaded solid beside a rendered solid", beside_shaded(with_effects(blue_square(53, 10.0), std::slice::from_ref(&rendered))), false),
+        ("a rendered solid beside a shaded solid", beside_rendered(with_effects(blue_square(53, 10.0), std::slice::from_ref(&extrude))), false),
+        ("a rendered solid beside type with an inline graphic", beside_rendered(graphic_type(52)), true),
+        ("a rendered solid beside a reshaped instance", beside_rendered(with_effects(mark.clone(), std::slice::from_ref(&offset))), true),
         ("a shaded solid beside a plain path", beside_shaded(blue_square(53, 10.0)), true),
         ("a beveled path", with_effects(blue_square(53, 10.0), &[(crate::VECTOR_BEVEL, json!({}))]), false),
         ("type", type_node(52), false),
@@ -390,20 +398,97 @@ fn an_adjustment_recolors_the_art_that_offset_path_makes_paths_of() {
     }
 }
 
+/// Vector Bevel makes no facets of a symbol instance or an image. An export that turns one into a group of its
+/// art, with Invert Colors, Offset Path or both, makes none of that group: its art keeps the flat color.
+#[test]
+fn a_vector_bevel_on_an_instance_or_an_image_makes_no_facets_of_its_art() {
+    let bevel = (crate::VECTOR_BEVEL, json!({}));
+    let invert = (crate::addons::color::INVERT, json!({}));
+    let offset = ("path.offsetPath", json!({"offset": 8.0}));
+    let photo = vectorcraft_doc::ImageObject {
+        key: "photo".into(),
+        width: 1,
+        height: 1,
+        xf: Affine::scale(20.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut image = Node::new(NodeId(52), NodeKind::Image(Box::new(photo)));
+    let mut fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    fill.effects.push(fx("convertToShape.rectangle", json!({"relative": true, "extraW": 0, "extraH": 0})));
+    image.appearance.items.push(AppearanceItem::Fill(fill));
+    let cases = [
+        (vec![bevel.clone(), invert.clone()], "#ffff00"),
+        (vec![bevel.clone(), offset.clone()], "#0000ff"),
+        (vec![offset.clone(), bevel.clone()], "#0000ff"),
+        (vec![offset, bevel, invert], "#ffff00"),
+    ];
+    for (what, object) in [("instance", instance(52, "Mark", craft_geom::Affine::IDENTITY)), ("image", image)] {
+        for (effects, want) in &cases {
+            let mut d = doc_with(with_effects(object.clone(), effects));
+            add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+            let fills: std::collections::BTreeSet<String> = path_fills(&bake_document(&d).unwrap()).iter().map(Color::to_hex).collect();
+            assert_eq!(Vec::from_iter(fills), [*want], "{what}: {effects:?}");
+        }
+    }
+}
+
+/// An object whose fill has a color adjustment of its own is recolored before its 3D effect or Vector Bevel
+/// shades it. A hidden fill does not count.
+#[test]
+fn only_a_visible_fill_with_an_adjustment_is_recolored_before_the_shading() {
+    let invert = fx(crate::addons::color::INVERT, json!({}));
+    for effect in [("threeD.extrude", json!({"depth": 10})), (crate::VECTOR_BEVEL, json!({}))] {
+        let waits = [true, false].map(|visible| {
+            let mut square = with_effects(blue_square(52, 100.0), std::slice::from_ref(&effect));
+            square.appearance.effects.push(invert.clone());
+            let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+            fill.visible = visible;
+            fill.effects.push(invert.clone());
+            square.appearance.items.push(AppearanceItem::Fill(fill));
+            adjusts_evaluated_art(None, &square)
+        });
+        assert_eq!(waits, [false, true], "{}", effect.0);
+    }
+}
+
 /// Invert Colors on an object or group with a 3D effect or Vector Bevel, and on a moved group around a solid,
 /// inverts the shades of its faces: the faces are those of the object without it, in the inverse colors.
 #[test]
 fn an_adjustment_recolors_the_shaded_faces_of_3d_and_vector_bevel() {
     let invert = (crate::addons::color::INVERT, json!({}));
     let moved = ("distort.transform", json!({"moveH": 30.0}));
-    let faces = |n: Node| -> Vec<[f32; 3]> { path_fills(&bake_document(&doc_with(n)).unwrap()).iter().map(Color::to_rgb).collect() };
+    let faces = |n: Node| -> Vec<[f32; 3]> {
+        let mut d = doc_with(n);
+        add_symbol(&mut d, "Mark", blue_square(2, 100.0));
+        path_fills(&bake_document(&d).unwrap()).iter().map(Color::to_rgb).collect()
+    };
+    let mut letters = type_node(52);
+    if let NodeKind::Text(t) = &mut letters.kind {
+        t.runs[0].style.fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    }
+    let repeat = Node::new(NodeId(52), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(blue_square(61, 100.0))], 0.0, 0.0)));
     for effect in [("threeD.extrude", json!({"depth": 10})), ("stylize.vectorBevel", json!({}))] {
         let square = with_effects(blue_square(52, 100.0), std::slice::from_ref(&effect));
         let group = with_effects(Node::group(NodeId(50), vec![Arc::new(blue_square(52, 100.0))]), std::slice::from_ref(&effect));
         let around = with_effects(Node::group(NodeId(50), vec![Arc::new(square.clone())]), std::slice::from_ref(&moved));
-        for (what, plain) in [("path", square), ("group", group), ("moved group", around)] {
-            // The bevel of a member is made after the effects of the group, from the recolored member.
-            if what == "moved group" && effect.0 == crate::VECTOR_BEVEL {
+        let mark = with_effects(instance(52, "Mark", craft_geom::Affine::IDENTITY), std::slice::from_ref(&effect));
+        let cases = [
+            ("path", square),
+            ("group", group),
+            ("Repeat", with_effects(repeat.clone(), std::slice::from_ref(&effect))),
+            ("type", with_effects(letters.clone(), std::slice::from_ref(&effect))),
+            ("symbol instance", mark),
+            ("moved group", around),
+        ];
+        for (what, plain) in cases {
+            // The bevel of a member is made after the effects of the group, from the recolored member. An
+            // instance has no bevel.
+            if matches!(what, "moved group" | "symbol instance") && effect.0 == crate::VECTOR_BEVEL {
+                continue;
+            }
+            if what == "type" && skip_without_craft_fonts() {
                 continue;
             }
             let what = format!("{} on a {what}", effect.0);

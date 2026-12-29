@@ -41,7 +41,7 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
-use crate::adjust::{adjusts_evaluated_art, adjusts_placed_instances, has_inline_graphics, with_adjustments_of};
+use crate::adjust::{adjusts_evaluated_art, has_inline_graphics, moves_placed_instances, with_adjustments_of};
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::member_images::{placing_images, without_places};
@@ -2966,7 +2966,9 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
             Err(RepeaterRefused) => blend_steps_refused = true,
         }
     }
-    if let ControlFlow::Break(baked) = bake_generated_art(d, n, place.0, (faces, own_three_d), blend_steps_refused) {
+    // Whether the color adjustments of `n` recolor the art its effects make, rather than `n` itself.
+    let recolors = adjusts_evaluated_art(Some(d), n);
+    if let ControlFlow::Break(baked) = bake_generated_art(d, n, place.0, (faces, own_three_d), blend_steps_refused, recolors) {
         return baked;
     }
     // Type, images, symbol instances and live objects: reshaped through their outlines, and so are
@@ -2982,9 +2984,9 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
         if let Some(m) = made::made(n, || moved_type_group(d, n)) {
             return Some(bake_pieces(d, m));
         }
-        let baked = bake_through_outlines(d, n, place.0);
+        let baked = bake_through_outlines(d, n, place.0, recolors);
         // Without that art, the adjustments recolor the object as it is.
-        return if baked.is_none() && adjusts_evaluated_art(Some(d), n) { copies::adjusted(d, n, None) } else { baked };
+        return if baked.is_none() && recolors { copies::adjusted(d, n, None) } else { baked };
     }
     if let Some(m) = bake_placed_symbol_art(d, n, place.0) {
         return Some(m);
@@ -3000,12 +3002,12 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
             return Some(bake_pieces(d, m));
         }
     }
-    bake_evaluated(d, n, place.0, faces, blend_steps_refused)
+    bake_evaluated(d, n, place.0, faces, blend_steps_refused, recolors)
 }
 
 /// [`bake_object`] for `n` with color adjustments that recolor it before its other effects
 /// ([`bake_adjustment`]), or with Crop Marks, a Vector Bevel, a Vector Halftone or a 3D effect, whose art takes
-/// its place. The adjustments recolor the shaded paths of a Vector Bevel or 3D effect
+/// its place. When `recolors` is set, the adjustments recolor the shaded paths of a Vector Bevel or 3D effect
 /// ([`adjusts_evaluated_art`]), or `n` itself when that effect makes none. `place`, `faces` and `steps_refused`
 /// are as in [`bake_evaluated`], and `own_three_d` tells whether `n` has a 3D effect of its own. Breaks with
 /// what `n` becomes.
@@ -3015,13 +3017,13 @@ fn bake_generated_art(
     place: Place,
     (faces, own_three_d): (bool, bool),
     steps_refused: bool,
+    recolors: bool,
 ) -> ControlFlow<Option<Node>> {
     let recolored_first = |d: &mut Document| match bake_adjustment(d, n, place, (faces, own_three_d), steps_refused) {
         Ok(Some(baked)) => ControlFlow::Break(Some(baked)),
         Err(InstanceArtRefused) => ControlFlow::Break(None),
         Ok(None) => ControlFlow::Continue(()),
     };
-    let recolors = adjusts_evaluated_art(Some(d), n);
     if has_adjustment(n) && !recolors {
         recolored_first(d)?;
     }
@@ -3054,16 +3056,15 @@ fn recolored_art(d: &mut Document, n: &Node, m: Node) -> Node {
 
 /// [`bake_object`] for the objects left once the others have their art. Groups and layers: Pathfinder,
 /// geometry effects and their own fills and strokes (type that Transform effects only move stays type). The
-/// new pieces (results, outlines, copies, the fills' and strokes' art) get ids of their own. Their color
-/// adjustments recolor those pieces where the canvas recolors them ([`adjusts_evaluated_art`]), and the
+/// new pieces (results, outlines, copies, the fills' and strokes' art) get ids of their own. When `recolors`
+/// is set, their color adjustments recolor those pieces, as on the canvas ([`adjusts_evaluated_art`]), and the
 /// members where that art is refused. The instances that the canvas keeps as instances then are baked after
-/// that ([`adjusts_placed_instances`]). `place` and `faces` are those of `n`, and `steps_refused` as in
+/// that ([`moves_placed_instances`]). `place` and `faces` are those of `n`, and `steps_refused` as in
 /// [`bake_adjustment`].
-fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_refused: bool) -> Option<Node> {
-    let recolors = adjusts_evaluated_art(Some(d), n);
+fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_refused: bool, recolors: bool) -> Option<Node> {
     let recolored_type = if recolors { with_moved_type_recolored(d, n) } else { None };
     let source = recolored_type.as_ref().unwrap_or(n);
-    let placing = recolors && adjusts_placed_instances(Some(d), n);
+    let placing = recolors && moves_placed_instances(n);
     let mut repeaters_refused = false;
     let evaluated = made::made(n, || {
         evaluated_container(d, source, placing).unwrap_or_else(|RepeaterRefused| {
@@ -3328,8 +3329,9 @@ fn bake_adjustment(
     Ok(Some(baked))
 }
 
-/// Reshapes an object through its outlines and bakes the resulting art.
-fn bake_through_outlines(d: &mut Document, n: &Node, place: Place) -> Option<Node> {
+/// Reshapes an object through its outlines and bakes the resulting art, recolored by the color adjustments
+/// of `n` when `recolors` is set ([`adjusts_evaluated_art`]).
+fn bake_through_outlines(d: &mut Document, n: &Node, place: Place, recolors: bool) -> Option<Node> {
     let symbol = symbol_art_for_bake(d, n);
     // Instances baked inside the art of others stop at the depth limit, or once their art
     // passes the objects one export bakes that way: an instance of a symbol whose art holds
@@ -3371,7 +3373,6 @@ fn bake_through_outlines(d: &mut Document, n: &Node, place: Place) -> Option<Nod
     let evaluate = || if instance { made::placed(n, art) } else { made::made(n, art) };
     let reshaped = if charged { with_repeaters_charged(d, n, symbol.as_ref(), evaluate) } else { Ok(evaluate()) };
     let refused = reshaped.is_err();
-    let recolors = adjusts_evaluated_art(Some(d), n);
     if refused && !instance {
         let recolored = if recolors { copies::adjusted(d, n, None) } else { None };
         return Some(bake_around_repeaters(d, recolored.as_ref().unwrap_or(n), place));

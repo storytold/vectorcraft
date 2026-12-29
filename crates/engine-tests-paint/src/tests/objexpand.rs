@@ -624,8 +624,9 @@ fn an_adjusted_image_with_an_extrude_is_recolored_when_expanded() {
     assert!(!node(&s, id).appearance.effects.iter().any(|e| e.id == "adjust.curves"));
 }
 
-/// A color adjustment recolors the shaded faces of a 3D effect or Vector Bevel on a path or a group, and the
-/// art of a symbol instance in an envelope with Offset Path. Expand Appearance keeps the colors that are drawn.
+/// A color adjustment recolors the shaded faces of a 3D effect or Vector Bevel on a path or a group, the art
+/// of a symbol instance in an envelope with Offset Path, and the flat art of an instance with a Vector Bevel,
+/// which makes no facets of it. Expand Appearance keeps the colors that are drawn.
 #[test]
 fn an_adjustment_of_shaded_and_reshaped_art_keeps_its_colors_when_expanded() {
     let make_square = |s: &mut Session, x: f64| {
@@ -648,9 +649,12 @@ fn an_adjustment_of_shaded_and_reshaped_art_keeps_its_colors_when_expanded() {
         let ids = [make_square(s, 30.0), make_square(s, 110.0)];
         run(s, "object.group", json!({"ids": ids}))["id"].as_u64().unwrap()
     };
-    let envelope = |s: &mut Session| {
+    let instance = |s: &mut Session| {
         make_square(s, 60.0);
-        run(s, "symbol.new", json!({"name": "Mark"}));
+        run(s, "symbol.new", json!({"name": "Mark"}))["id"].as_u64().unwrap()
+    };
+    let envelope = |s: &mut Session| {
+        instance(s);
         run(s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20}))["id"].as_u64().unwrap()
     };
     let extrude = ("threeD.extrude", json!({"depth": 20}));
@@ -658,10 +662,11 @@ fn an_adjustment_of_shaded_and_reshaped_art_keeps_its_colors_when_expanded() {
     let bevel = ("stylize.vectorBevel", json!({}));
     let offset = ("path.offsetPath", json!({"offset": 6}));
     type Make<'a> = &'a dyn Fn(&mut Session) -> u64;
-    let cases: [(&str, Make<'_>, _); 6] = [
+    let cases: [(&str, Make<'_>, _); _] = [
         ("path", &path, &extrude),
         ("gradient path", &gradient, &rendered),
         ("path", &path, &bevel),
+        ("symbol instance", &instance, &bevel),
         ("group", &group, &extrude),
         ("group", &group, &bevel),
         ("envelope", &envelope, &offset),

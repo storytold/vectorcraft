@@ -12,6 +12,6 @@ The adjustment then recolors the art after the move. An instance beside them who
 
 A Pathfinder effect combines the members by their own fills and strokes. The result does not take a color adjustment that a member has on the object itself, on the canvas, in exports and in Expand Appearance.
 
-A group with a 3D effect, Vector Bevel or Vector Halftone of its own still builds that art from the recolored members in exports and in Expand Appearance.
+A group with a Vector Halftone of its own builds its dots from the recolored members in exports and in Expand Appearance. The order for a 3D effect or Vector Bevel of its own is in [Color adjustments of shaded faces and inline art](color-adjustments-recolor-shaded-and-inline-art.md).
 
 A symbol instance is reshaped by the effects of a group around it when its symbol shows itself only in the art of a disabled opacity mask that is not linked.
