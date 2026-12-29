@@ -9,7 +9,7 @@ use vectorcraft_color::{BlendMode, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, tile_overprint};
 
 use super::copies::anchors_held;
-use super::{MAX_NEST, Writer};
+use super::{MAX_NEST, Writer, object_count};
 
 /// The most objects that the symbols in the art of overprinting brush strokes are written as in one
 /// file. The instances of strokes past it stay live, and knock out.
@@ -17,7 +17,7 @@ pub(super) const MAX_MARKED_SYMBOL_OBJECTS: usize = 20_000;
 
 pub(in crate::ai_editing) const BRUSH_SYMBOLS_KNOCK_OUT: &str = "symbols in the brush art of some overprinting strokes knock out what is below them in the editing data for other apps: written as their art they would be too many objects or anchors, or nested too deep";
 
-pub(in crate::ai_editing) const BRUSH_MESHES_KNOCK_OUT: &str = "gradient meshes and freeform gradients in the brush art of overprinting strokes knock out what is below them in the editing data for other apps, which has no overprint for them";
+pub(in crate::ai_editing) const BRUSH_ART_KNOCKS_OUT: &str = "images, gradient meshes and freeform gradients in the brush art of overprinting strokes knock out what is below them in the editing data for other apps, which has no overprint for them";
 
 pub(in crate::ai_editing) const TILES_KNOCK_OUT: &str = "some objects in overprinting pattern tiles knock out in the editing data for other apps, including objects over another color, images, live art and art that can blend with what is below the fill. Overprint settings are kept for the art of tiles of more than 512 fills, strokes and runs of type";
 
@@ -28,6 +28,29 @@ pub(super) struct BrushMarks {
     overprint: bool,
     /// Its symbol instances stay live, as their art has no room ([`MAX_MARKED_SYMBOL_OBJECTS`]).
     live_symbols: bool,
+}
+
+/// Estimates written objects by counting the paths for each paint and the groups that hold them.
+fn symbol_art_objects(n: &Node) -> usize {
+    let mut count = 0usize;
+    n.walk(&mut |node| {
+        let paints = node.appearance.items.iter().filter(|item| vectorcraft_effects::draws(item)).count().max(1);
+        let paths = match &node.kind {
+            NodeKind::Path { path, .. } => object_count(path.subpaths.len()).max(1),
+            NodeKind::Compound { .. } => {
+                let mut paths = 1usize;
+                node.walk(&mut |part| {
+                    if let Some(path) = part.path_data() {
+                        paths = paths.saturating_add(path.subpaths.len());
+                    }
+                });
+                paths
+            }
+            _ => 1,
+        };
+        count = count.saturating_add(paths.saturating_mul(paints)).saturating_add(usize::from(paints > 1));
+    });
+    count
 }
 
 /// Takes the objects that the symbol instances in `n` are written as, and the anchors they hold
@@ -46,7 +69,7 @@ fn take_symbol_art(doc: &Document, n: &Node, nest: u32, left: &mut (usize, usize
     placed.into_iter().all(|name| {
         let Some(symbol) = doc.symbols.iter().find(|s| s.name == name) else { return true };
         // The objects first: they bound the art whose anchors are counted.
-        let Some(objects) = left.0.checked_sub(symbol.art.count()) else { return false };
+        let Some(objects) = left.0.checked_sub(symbol_art_objects(&symbol.art)) else { return false };
         let Some(anchors) = left.1.checked_sub(anchors_held(&symbol.art)) else { return false };
         *left = (objects, anchors);
         take_symbol_art(doc, &symbol.art, nest + 1, left)
@@ -60,7 +83,7 @@ impl Writer<'_> {
         if !st.overprint || st.blend != BlendMode::Normal {
             return BrushMarks::default();
         }
-        // Node and anchor budgets together bound the objects written, since each subpath needs an anchor.
+        // Leave room for the surrounding art in the file's object and anchor budgets.
         let object_room = self.object_room();
         let room = self.marked_symbol_room.min(object_room / 2);
         let mut left = (room, self.copied_anchor_room().min(self.made_room()).min(object_room) / 2);
@@ -94,10 +117,10 @@ impl Writer<'_> {
         item
     }
 
-    /// Warn when the gradient mesh written now is in the art of an overprinting brush stroke.
-    pub(super) fn warn_unmarked_mesh(&mut self) {
+    /// Warn when art written without overprint is in an overprinting brush stroke.
+    pub(super) fn warn_unmarked_art(&mut self) {
         if self.brush_marks.overprint {
-            self.warn(BRUSH_MESHES_KNOCK_OUT);
+            self.warn(BRUSH_ART_KNOCKS_OUT);
         }
     }
 
@@ -131,7 +154,7 @@ impl Writer<'_> {
 mod tests {
     use std::sync::Arc;
 
-    use craft_geom::{Affine, FillRule, Point, Rect, Vec2, shapes};
+    use craft_geom::{Affine, FillRule, PathData, Point, Rect, Vec2, shapes};
     use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientPaint};
     use vectorcraft_doc::live::{GradientMesh, MeshPoint};
     use vectorcraft_doc::{Appearance, NodeId, Symbol};
@@ -181,6 +204,32 @@ mod tests {
         }
     }
 
+    /// Each fill writes both subpaths and a compound path, all in one group.
+    #[test]
+    fn symbol_art_budget_counts_each_fill_and_subpath() {
+        let mut doc = Document::new(100.0, 100.0);
+        let path = PathData::new(
+            [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(20.0, 0.0, 30.0, 10.0)]
+                .into_iter()
+                .flat_map(|rect| shapes::rectangle(rect).subpaths)
+                .collect(),
+        );
+        let items = [Color::BLACK, Color::rgb(1.0, 0.0, 0.0)].map(|color| AppearanceItem::Fill(FillLayer::new(Paint::solid(color))));
+        let art = Node::path(NodeId(0), path, Appearance { items: items.to_vec(), ..Appearance::default() });
+        doc.symbols.push(Symbol { dynamic: false, name: "Pair".into(), art: Arc::new(art) });
+        let pieces = [instance("Pair")];
+        let stroke = StrokeLayer { overprint: true, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+        let needed = 2 * 3 + 1;
+        for (room, expanded) in [(needed, true), (needed - 1, false)] {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            w.marked_symbol_room = room;
+            w.brush_marks = w.marks_of(&stroke, &pieces);
+            assert_eq!(w.expands_marked_symbols(), expanded);
+            assert_eq!(w.marked_symbol_room, if expanded { 0 } else { room });
+            assert_eq!(w.warnings, if expanded { vec![] } else { vec![BRUSH_SYMBOLS_KNOCK_OUT] });
+        }
+    }
+
     /// An instance in overprinting brush art that is nested too deep to be written as its art stays live,
     /// with a warning.
     #[test]
@@ -207,7 +256,7 @@ mod tests {
             let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
             w.brush_marks.overprint = overprint;
             w.node(&mesh);
-            assert_eq!(w.warnings, if overprint { vec![BRUSH_MESHES_KNOCK_OUT] } else { vec![] });
+            assert_eq!(w.warnings, if overprint { vec![BRUSH_ART_KNOCKS_OUT] } else { vec![] });
         }
     }
 

@@ -715,7 +715,9 @@ impl Writer<'_> {
         if let (Form::Mask, Some(paint)) = (&samples.form, n.extras().colorize.as_deref()) {
             self.color(paint, false);
         }
-        if !matches!(samples.form, Form::Plain) {
+        if matches!(samples.form, Form::Plain) {
+            self.warn_unmarked_art();
+        } else {
             self.line(if self.image_overprints(n) { "1 O" } else { "0 O" });
         }
         match &im.link {

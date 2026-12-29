@@ -153,7 +153,7 @@ fn overprint_art(n: &mut Node, under: &mut Vec<ComparedPaint>) {
         return;
     }
     let below = n.appearance.contents_at();
-    overprint_items(&mut n.appearance.items[..below], b, under);
+    overprint_items(&mut n.appearance.items[..below], b, under, true);
     match &mut n.kind {
         // A compound path paints its outline with its own fills and strokes alone.
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {}
@@ -163,7 +163,7 @@ fn overprint_art(n: &mut Node, under: &mut Vec<ComparedPaint>) {
                 let before = children[i].clone();
                 let start = under.len();
                 overprint_art(Arc::make_mut(&mut children[i]), under);
-                // Only the clipping object's fills are below the clipped art.
+                // Fills and text frame paint are below the clipped art.
                 let mut strokes = vec![];
                 for entry in under.split_off(start) {
                     if entry.stroke {
@@ -187,7 +187,7 @@ fn overprint_art(n: &mut Node, under: &mut Vec<ComparedPaint>) {
         }
         NodeKind::Text(t) => {
             if let Some(frame) = t.type_path_paint.as_deref_mut() {
-                overprint_items(&mut frame.items, b, under);
+                overprint_items(&mut frame.items, b, under, false);
             }
             let mut own: Vec<(Paint, bool)> = vec![];
             for style in t.runs.iter_mut().map(|r| &mut r.style) {
@@ -213,25 +213,19 @@ fn overprint_art(n: &mut Node, under: &mut Vec<ComparedPaint>) {
         }
         _ => under.push(ComparedPaint { bounds: b, color: None, stroke: false }),
     }
-    overprint_items(&mut n.appearance.items[below..], b, under);
+    overprint_items(&mut n.appearance.items[below..], b, under, true);
 }
 
 /// Take back the overprints given to the strokes of clipping object `n`, `before` without them, that
 /// would mix with one of the paints `under`, those of the art it clips included.
 fn knock_out_strokes(before: &Node, n: &mut Node, under: &[ComparedPaint]) {
     let Some(b) = n.visual_bounds() else { return };
-    let recheck = |items: &mut [AppearanceItem], before: &[AppearanceItem]| {
-        for (i, was) in items.iter_mut().zip(before) {
-            if matches!(i, AppearanceItem::Stroke(_)) && i.overprint() && !was.overprint() && !overprints_over(i.paint(), b, under) {
-                *i.overprint_mut() = false;
-            }
+    for (i, was) in n.appearance.items.iter_mut().zip(&before.appearance.items) {
+        if matches!(i, AppearanceItem::Stroke(_)) && i.overprint() && !was.overprint() && !overprints_over(i.paint(), b, under) {
+            *i.overprint_mut() = false;
         }
-    };
-    recheck(&mut n.appearance.items, &before.appearance.items);
+    }
     if let (NodeKind::Text(was), NodeKind::Text(t)) = (&before.kind, &mut n.kind) {
-        if let (Some(was), Some(frame)) = (&was.type_path_paint, t.type_path_paint.as_deref_mut()) {
-            recheck(&mut frame.items, &was.items);
-        }
         for (r, was) in t.runs.iter_mut().zip(&was.runs) {
             r.style.overprint_stroke &= was.style.overprint_stroke || overprints_over(&r.style.stroke, b, under);
         }
@@ -246,10 +240,10 @@ fn flat_color(paint: &Paint) -> Option<Paint> {
     matches!(paint, Paint::Solid { .. }).then(|| paint.clone())
 }
 
-/// [`overprint_art`] for the fills and strokes `items` of an object that paints inside `b`.
-fn overprint_items(items: &mut [AppearanceItem], b: Rect, under: &mut Vec<ComparedPaint>) {
+/// Compares paints inside `b` and flags strokes that a clipping group draws above its art.
+fn overprint_items(items: &mut [AppearanceItem], b: Rect, under: &mut Vec<ComparedPaint>, defer_strokes: bool) {
     for i in items {
-        if !i.visible() || i.paint().is_none() || matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0) {
+        if !paints(i) {
             continue;
         }
         if overprints_over(i.paint(), b, under) {
@@ -258,7 +252,7 @@ fn overprint_items(items: &mut [AppearanceItem], b: Rect, under: &mut Vec<Compar
         under.push(ComparedPaint {
             bounds: b,
             color: flat_color(i.paint()).filter(|_| i.opacity() >= 1.0),
-            stroke: matches!(i, AppearanceItem::Stroke(_)),
+            stroke: defer_strokes && matches!(i, AppearanceItem::Stroke(_)),
         });
     }
 }
@@ -315,7 +309,7 @@ fn copy_overprints(from: &Node, to: &mut Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Appearance, NodeId};
+    use crate::{Appearance, CharStyle, NodeId, TextKind, TextObject};
 
     /// A square from (`x`, `x`) to 10 past it, filled with `color`.
     fn square(x: f64, color: Color) -> Node {
@@ -342,6 +336,9 @@ mod tests {
         let apart = || vec![square(5.0, cyan), square(20.0, yellow)];
         assert_eq!(printed(apart(), true, normal), (vec![true, true], false));
         assert_eq!(printed(vec![square(5.0, cyan), square(8.0, yellow)], true, normal), (vec![true, false], true));
+        let mut transparent = square(5.0, cyan);
+        transparent.appearance.fill_mut().unwrap().opacity = 0.0;
+        assert_eq!(printed(vec![transparent, square(8.0, yellow)], true, normal), (vec![false, true], false));
         let mut blended = square(20.0, yellow);
         blended.blend = BlendMode::Multiply;
         assert_eq!(printed(vec![square(5.0, cyan), blended], true, normal), (vec![false, false], true));
@@ -403,6 +400,26 @@ mod tests {
         let children = art[0].children().unwrap();
         assert!(children[1].appearance.fill().unwrap().overprint);
         assert!(!children[0].appearance.fill().unwrap().overprint);
+    }
+
+    /// A clipping text frame's stroke is below the art it clips.
+    #[test]
+    fn a_clipping_text_frame_stroke_makes_the_art_it_clips_knock_out() {
+        let (cyan, yellow) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        let style = CharStyle { fill: Paint::None, ..CharStyle::default() };
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "A", style);
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 25.0)) };
+        text.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(cyan), 4.0)));
+        let mut clip = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+        clip.set_clipping_path(true);
+        let children = vec![Arc::new(clip), Arc::new(square(6.0, yellow))];
+        let mut art = [Node::new(NodeId(0), NodeKind::Group { children, clip: true })];
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..PatternDef::new("Tile", vec![Arc::new(art[0].clone())]) };
+        overprint_tiles(&mut art, &def);
+        let children = art[0].children().unwrap();
+        let NodeKind::Text(text) = &children[0].kind else { panic!("expected clipping text") };
+        assert!(text.type_path_paint.as_ref().unwrap().stroke().unwrap().overprint);
+        assert!(!children[1].appearance.fill().unwrap().overprint);
     }
 
     /// Tile art keeps its own overprint settings past the paint limit.

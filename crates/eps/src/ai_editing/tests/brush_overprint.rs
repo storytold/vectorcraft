@@ -8,10 +8,11 @@ use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
 use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::pattern::{PatternDef, TileType};
-use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, OpacityMask, StrokeLayer, Symbol, TextObject};
+use vectorcraft_doc::{AppearanceItem, Document, FillLayer, ImageBlob, Node, NodeKind, OpacityMask, StrokeLayer, Symbol, TextObject};
 
 use super::{
-    as_tiles, colorized_image, export_ai_editing, group, instance, linked, opts, painted, program, put, read_back, square, style, text_node, writer,
+    as_tiles, colorized_image, export_ai_editing, group, image_node, instance, linked, opts, painted, program, put, read_back, rgb_png, square,
+    style, text_node, writer,
 };
 use crate::brush_samples::{brushed, with_nibs};
 
@@ -108,6 +109,8 @@ fn a_colorized_image_in_a_scatter_stamp_takes_its_strokes_overprint() {
         doc.swatches.push(Swatch { name: "Red Ink".into(), paint: Paint::solid(RED), global: true, spot: true });
         let art = colorized_image(&mut doc, &[(0, 255), (128, 255), (255, 255)], 3, linked("Red Ink", RED, 1.0), false);
         put_stamp(&mut doc, scatter(art), overprint, BlendMode::Normal);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(!warnings.contains(&writer::BRUSH_ART_KNOCKS_OUT.to_owned()), "{warnings:?}");
         let mut found = BTreeSet::new();
         read_back(&doc).walk(|n| {
             if matches!(n.kind, NodeKind::Image(_))
@@ -118,6 +121,18 @@ fn a_colorized_image_in_a_scatter_stamp_takes_its_strokes_overprint() {
             }
         });
         assert_eq!(found, BTreeSet::from([overprint]));
+    }
+}
+
+/// An uncolorized scatter image warns when its stroke overprints.
+#[test]
+fn an_uncolorized_image_in_an_overprinting_scatter_stamp_warns() {
+    for overprint in [true, false] {
+        let mut doc = with_nibs(&[]);
+        let art = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+        put_stamp(&mut doc, scatter(art), overprint, BlendMode::Normal);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert_eq!(warnings.contains(&writer::BRUSH_ART_KNOCKS_OUT.to_owned()), overprint, "{warnings:?}");
     }
 }
 
