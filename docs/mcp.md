@@ -9584,10 +9584,12 @@ which it would take into mask editing; a call returns an error that ends "exit i
 `object.isolate` and `perspective.editText` are off, and a call returns an error that ends "stop editing the opacity
 mask first". Pattern editing mode does not count as isolation mode here.
 
-`view.transparencyGrid {on?}` (View → Show Transparency Grid; default: toggle) is view state of each open document,
-like the mask view: the grid shows behind the artboards of the documents that turn it on, on the canvas and in
-`ui.screenshot`, never in exports. It returns `{on}`, isn't undoable and doesn't mark the document changed.
-The command rejects an `on` value that is not a boolean. Omitting `on` toggles the current value.
+`view.transparencyGrid {on?}` (View → Show Transparency Grid; default: toggle) sets a document's view state.
+Documents without a saved choice use the `transparencyGridByDefault` preference, which starts off. A View menu
+choice overrides it, and native saves preserve explicit on and off choices. The grid appears behind transparent
+artboards on the canvas and in `ui.screenshot`. It stays outside exported artwork and undo history and leaves the
+document's modified state untouched. The command returns `{on}`. Omitting `on` or passing `null` toggles the
+effective visibility. Other inputs must be booleans.
 
 `view.globalRulers {global?}` (View → Rulers → Change to Global / Artboard Rulers, Cmd+Alt+R; default: toggle) is
 saved with the document and undoable. With artboard rulers (a new document's) the rulers count from the active
@@ -16321,8 +16323,11 @@ C, M, Y and K through its own profiles and mixes the inks. `fill` also
 expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
 the object that isolates their blending, with the fill's opacity, blend mode and effects; the object's other fills
-and strokes stay on copies of it in paint order. The tiles of a fill that overprints overprint too, but for a
-color over another color of its tile that it would mix with. Tiles stay isolated and do not overprint when their art
+and strokes stay on copies of it in paint order. The canvas draws patterns nested more than 4 deep in one color, and
+they keep it: the patterns in the tiles that hold one become copies with swatches of their own.
+Patterns used by symbols and brushes in the tiles can draw differently after expansion.
+The tiles of a fill that overprints overprint too, but for a color over another color of its tile that it would mix with.
+Tiles stay isolated and do not overprint when their art
 holds a symbol, a placed document, an image in text, a visible effect, a brush or a blend mode. Letters of different
 colors that overlap inside one type object of a tile mix their inks. The tiles' stroke weights and effect distances scale with the
 pattern, and opacity masks in the tile art, unlinked ones included, move with each tile. When the pattern is rotated,
@@ -21300,8 +21305,8 @@ color profiles, or the working spaces where it has none. That is VectorCraft's o
 The shipped Film & Video profile starts its documents with View › Show Transparency Grid on
 (`view.transparencyGrid`), as the profile that has transparency grid options
 ([reference guide, page 68](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=68)).
-The other shipped profiles, and a document made with `profile: null`, start with it off. An edited profile's own
-setting applies to its documents.
+The other shipped profiles, and documents made with `profile: null`, follow the `transparencyGridByDefault`
+preference. An edited profile's explicit on or off choice applies to its documents.
 
 A profile can supply a customized Default Graphic Style. `file.new` starts new art with that style's fills,
 strokes, and effects at full opacity. The new art has no link to the style. `paint.default` (Default Fill and Stroke)
