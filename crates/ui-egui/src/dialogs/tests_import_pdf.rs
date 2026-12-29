@@ -330,6 +330,14 @@ fn a_stopped_preview_refuses_the_ok_waiting_for_it() {
         import_pdf::pump(&mut app, &ctx);
         assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Refused(craft::ui::runtime::env::Label::from(reason.to_string()))));
         assert!(app.placing.pending.is_empty());
+
+        app.host =
+            Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(Arc::new(craft::host::InlineJobs)).build());
+        dialogs.with(|host| host.confirm_by_id(&ctx, id));
+        import_pdf::pump(&mut app, &ctx);
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Waiting));
+        import_pdf::pump(&mut app, &ctx);
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Accepted));
     });
 }
 
@@ -1393,7 +1401,7 @@ fn placing_a_locked_pdf_with_a_changed_path_unlocks_the_file_set() {
     assert_eq!(placed_width(&mut app), 700.0);
 }
 
-/// With Show Import Options off, the first page of the file `path` was set to is placed once its password is given.
+/// With Show Import Options off, the first page of the replacement file is placed once it can be read.
 #[test]
 fn a_place_asking_only_for_the_password_places_the_file_its_path_was_set_to() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-password-only");
@@ -1408,6 +1416,22 @@ fn a_place_asking_only_for_the_password_places_the_file_its_path_was_set_to() {
     confirm(&mut app).unwrap();
     assert!(!is_open(&app));
     assert_eq!(placed_width(&mut app), 120.0);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::write(&other, import_pdf::tests::large_pdf(false, false)).unwrap();
+        let mut app = app_with_files();
+        crate::place::run_for_user(&mut app, &json!({"path": read, "link": false, "showImportOptions": false})).unwrap();
+        assert_eq!(field(&app, "__passwordOnly"), json!(true));
+        app.services.read = Some(Box::new(|_| panic!("the replacement file is left on disk")));
+        app.services.open_source = Some(Box::new(|p| fileio::OpenFile::open(std::path::Path::new(p))));
+        set(&mut app, "path", json!(other));
+        set(&mut app, "password", json!("first"));
+        confirm(&mut app).unwrap();
+        assert!(!is_open(&app));
+        assert!(app.placing.pending.is_empty());
+        assert_eq!(placed_width(&mut app), 100.0);
+    }
 }
 
 /// A file without a password that a locked place's `path` was set to shows its pages, and its page stays linked: the
@@ -2540,6 +2564,15 @@ fn an_empty_password_still_asks_for_the_password() {
     let p = json!({"name": "locked.pdf", "dataBase64": data, "password": "pw"});
     assert!(!import_pdf::offer_place_password(&mut app, &p), "a given password is placed with");
     assert!(!is_open(&app));
+}
+
+#[test]
+fn an_invalid_password_refuses_place_without_a_dialog() {
+    let mut app = app();
+    let data = vectorcraft_format::base64_encode(&two_pages(false, None));
+    let err = crate::place::run(&mut app, &json!({"name": "two.pdf", "dataBase64": data, "password": 42})).unwrap_err();
+    assert!(err.contains("`password` must be a string"), "{err}");
+    assert!(!app.modal_pending());
 }
 
 #[cfg(not(target_arch = "wasm32"))]

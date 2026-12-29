@@ -4349,9 +4349,11 @@ content, not its name. In the app, a PDF the user opens or places, and `file.pla
 `pdfTextAs` preference as `textAsDefault` when no `textAs` is given; `document.open` run as a command does not read
 the preference. The Import PDF and Place PDF dialogs' Text choice (Editable or Outlines) sends `textAs`. It starts
 from the `textAs` a place gives; else a `.ai` or `.ait` file and a PDF saved with an editor's copy of its art or with
-Preserve Editing start from Editable (an encrypted one once it is unlocked, and one of more than 64 MB being placed
-once the preview has read a page), and another PDF starts from the
-`textAsDefault` a place gives, else from `pdfTextAs`. OK keeps a PDF's choice in
+Preserve Editing start from Editable (an encrypted one once it is unlocked). Another PDF starts from the
+`textAsDefault` a place gives, else from `pdfTextAs`. A PDF of more than 64 MB placed from its path starts from
+`pdfTextAs` unless the place gives a Text choice or default. Once a page has been read, the default goes back to
+Editable if the file carries an editor's copy of its art or a VectorCraft document. A Text choice already made
+still applies. OK keeps a PDF's choice in
 `pdfTextAs` only when it was picked in the dialog or set with `ui.dialog.set`. Outlines clears Import PDF pages as
 links, and a linked place dims the choice: a linked page shows the file's own text. When the page shown can't be
 read, both dialogs show the reason under the choices, and their `previewError` field gives it.

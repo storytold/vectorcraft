@@ -941,8 +941,10 @@ fn page_bytes<'b>(
     excerpt: &'b mut Option<Arc<Vec<u8>>>,
     cmd: &str,
 ) -> Result<fileio::FileBytes<'b>> {
-    let at_hand = matches!(file, FileSource::File(file) if file.is_held_whole());
-    if !at_hand && let Some(parts) = fileio::page_to_place(name, format, file, page, opts, excerpt)? {
+    if matches!(file, FileSource::File(file) if file.is_held_whole()) {
+        return fileio::FileBytes::whole(file);
+    }
+    if let Some(parts) = fileio::page_to_place(name, format, file, page, opts, excerpt)? {
         return fileio::FileBytes::whole(parts);
     }
     document::held(&fileio::file_name(name), file, cmd)
