@@ -363,9 +363,11 @@ fn headless_command_list_includes_ui_commands() {
     let r = call(&mut s, 40, "command_run", json!({"id": "view.fitArtboard", "params": {}}));
     assert_eq!(r["isError"], true, "{r}");
     assert!(text_of(&r).contains("needs the open VectorCraft window"), "{r}");
-    let r = call(&mut s, 41, "command_run", json!({"id": "type.addSessionFonts", "params": {}}));
-    assert_eq!(r["isError"], true, "{r}");
-    assert!(text_of(&r).contains("available only in the VectorCraft web app"), "{r}");
+    for (n, id) in [(41, "type.addSessionFonts"), (42, "type.addedFonts")] {
+        let r = call(&mut s, n, "command_run", json!({"id": id, "params": {}}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(text_of(&r).contains("available only in the VectorCraft web app"), "{r}");
+    }
 }
 
 /// Desktop commands that the app refuses for every automated request are not offered through

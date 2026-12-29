@@ -373,6 +373,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("gridsInBack", "Draws the grid behind the artwork; off, the grid is drawn over it."),
     ("showPixelGrid", "In Pixel Preview at 600% zoom or more, the active view shows a line at the edge of every document pixel over the artwork."),
     ("patternTileEdgeColor", "The color of the tile edge and the dashed swatch bounds shown while you edit a pattern."),
+    ("transparencyGridByDefault", "Show the transparency grid in documents without their own View menu setting."),
     ("transparencyGridOverride", "Use these colors and size in every document that shows the transparency grid."),
     ("transparencyGridSize", "The size of each transparency grid square on screen."),
     ("transparencyGridColor1", "The first transparency grid color. Set both colors the same for a solid background."),
@@ -397,8 +398,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "rotationAngleTicks",
-        "While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.",
+        "While you rotate art or guides by dragging, shows angle ticks around the pivot and snaps the turn to a tick the pointer comes near.",
     ),
+    ("rotationTickStep", "This angle spaces ticks in both directions from the drag start. The gap opposite the start can be uneven."),
+    ("rotationShiftStep", "Shift uses this step from the drag start. The Parametric Shape rotation handle counts from upright."),
     (
         "rotationLevelGuides",
         "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",
