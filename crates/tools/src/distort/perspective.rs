@@ -288,7 +288,16 @@ impl PerspectiveGrid {
     /// [`Self::effective`] without walking the document for attached objects (for drawing and
     /// tools: ask single objects with [`Self::attachment_of`]).
     pub fn current(doc: &Document) -> Self {
-        Self::stored(doc).unwrap_or_else(|| Self { visible: false, ..Self::normal(2, define::first_artboard(doc)) })
+        Self::try_current(doc).unwrap_or_else(|_| Self::default_grid(doc))
+    }
+
+    /// The current grid without collecting attachments or falling back on a read error.
+    fn try_current(doc: &Document) -> serde_json::Result<Self> {
+        Ok(Self::read(doc).transpose()?.unwrap_or_else(|| Self::default_grid(doc)))
+    }
+
+    fn default_grid(doc: &Document) -> Self {
+        Self { visible: false, ..Self::normal(2, define::first_artboard(doc)) }
     }
 
     /// [`Self::effective`] for a command that needs the document's own grid: an error for the user when

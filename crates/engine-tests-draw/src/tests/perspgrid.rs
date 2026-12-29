@@ -32,16 +32,21 @@ fn stored_grid(s: &Session) -> Option<Value> {
     s.doc().unwrap().doc.unknown.get(vectorcraft_tools::distort::perspective::DOC_KEY).cloned()
 }
 
-/// A session that opened a file with a square on the left plane of a shown grid whose active plane is one
-/// that no grid has (`ceiling`), the square, and the reply of `document.open`.
-fn open_unreadable_grid() -> (Session, u64, Value) {
+/// A file with a square attached to the left plane and an unreadable active plane.
+fn unreadable_grid_file() -> (u64, String) {
     let mut s = session();
     run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
     let square = run(&mut s, "shape.rectangle", json!({"x": 300, "y": 200, "width": 50, "height": 40}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     run(&mut s, "perspective.attach", json!({"ids": [square], "plane": "left"}));
     let mut doc = vectorcraft_doc::Document::clone(&s.doc().unwrap().doc);
     doc.unknown.get_mut(vectorcraft_tools::distort::perspective::DOC_KEY).unwrap()["plane"] = json!("ceiling");
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
+    (square, data)
+}
+
+fn open_unreadable_grid() -> (Session, u64, Value) {
+    let (square, data) = unreadable_grid_file();
     let mut s = Session::new();
     let opened = run(&mut s, "document.open", json!({"name": "street.vectorcraft", "dataBase64": data}));
     assert_eq!(stored_grid(&s).unwrap()["plane"], "ceiling");
@@ -85,7 +90,15 @@ fn a_grid_that_cannot_be_read_stays_stored_when_a_command_needs_it() {
         assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
     }
     run(&mut s, "select.set", json!({"ids": [square]}));
-    assert!(s.execute("perspective.nudge", &json!({"dx": 1})).unwrap_err().to_string().contains("ceiling"));
+    for (cmd, p) in [
+        ("perspective.nudge", json!({"dx": 1})),
+        ("perspective.move", json!({"from": [300, 200], "to": [320, 200]})),
+        ("perspective.transform", json!({"matrix": [1.5, 0, 0, 1.5, 0, 0]})),
+    ] {
+        let error = s.execute(cmd, &p).expect_err(cmd).to_string();
+        assert!(error.contains("ceiling"), "{cmd}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+    }
     for tool in ["perspectiveGrid", "perspectiveSelection"] {
         assert!(s.select_tool(tool, ViewInfo::default()).unwrap_err().to_string().contains("ceiling"), "{tool}");
     }
@@ -94,6 +107,57 @@ fn a_grid_that_cannot_be_read_stays_stored_when_a_command_needs_it() {
     assert_eq!(run(&mut s, "perspective.presets.save", fields)["definition"]["kind"], 1);
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(undo_len(&s), 0);
+}
+
+#[test]
+fn perspective_selection_draws_no_handles_and_starts_no_drag_on_an_unreadable_grid() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+
+    let (square, data) = unreadable_grid_file();
+    let mut s = session();
+    let view = ViewInfo::default();
+    s.select_tool("perspectiveSelection", view).unwrap();
+    run(&mut s, "document.open", json!({"name": "street.vectorcraft", "dataBase64": data}));
+    assert_eq!(s.tool_id(), "perspectiveSelection");
+    assert_eq!(stored_grid(&s).unwrap()["plane"], "ceiling");
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    let before = s.doc().unwrap().doc.clone();
+    let id = NodeId(square);
+    let from = before.bounds_of(&[id], false).unwrap().center();
+    assert_eq!(hit_test(&before, from, HitOptions::default()).unwrap().top_object(None), id);
+    let overlays = s.overlays(view);
+    assert!(overlays.is_empty(), "{overlays:?}");
+
+    for (kind, x) in [(PointerKind::Down, from.x), (PointerKind::Drag, from.x + 30.0), (PointerKind::Up, from.x + 30.0)] {
+        s.pointer(&PointerEvent::new(kind, x, from.y), view).unwrap();
+        assert!(!s.tool_busy() && !s.in_interaction(), "{kind:?}");
+    }
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), 0);
+    assert!(s.doc().unwrap().history.redo.is_empty());
+}
+
+#[test]
+fn perspective_move_and_transform_refuse_an_unknown_plane_for_attached_objects() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+    let square = run(&mut s, "shape.rectangle", json!({"x": 300, "y": 200, "width": 50, "height": 40}))["id"].as_u64().unwrap();
+    run(&mut s, "perspective.attach", json!({"ids": [square], "plane": "left"}));
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_len(&s);
+    for (cmd, p) in [
+        ("perspective.move", json!({"ids": [square], "from": [300, 200], "to": [320, 200], "plane": "ceiling"})),
+        ("perspective.transform", json!({"ids": [square], "matrix": [1.5, 0, 0, 1.5, 0, 0], "plane": "ceiling"})),
+    ] {
+        let error = s.execute(cmd, &p).expect_err(cmd);
+        assert!(
+            matches!(&error, EngineError::BadParams { cmd: command, msg } if command == cmd && msg == "plane must be left|right|ground"),
+            "{error}"
+        );
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+        assert_eq!(undo_len(&s), steps, "{cmd}");
+        assert!(s.doc().unwrap().history.redo.is_empty(), "{cmd}");
+    }
 }
 
 /// A preset and Define Grid give a whole grid, which replaces the one that can't be read. Undo brings

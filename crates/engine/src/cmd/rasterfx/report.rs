@@ -1,6 +1,5 @@
-//! The PDF export warnings for raster effects whose images the 64 million pixel cap rendered below
-//! the resolution asked for: the document's raster effects resolution, or a Rasterize effect's finer
-//! one. There is one per object of the document.
+//! PDF export warns once per object when the 64 million pixel cap or the 32,768 pixel side limit
+//! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};

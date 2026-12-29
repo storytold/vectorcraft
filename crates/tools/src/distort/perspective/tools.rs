@@ -32,7 +32,7 @@ impl Tool for PerspectiveGridTool {
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        let g = PerspectiveGrid::current(cx.doc);
+        let Ok(g) = PerspectiveGrid::try_current(cx.doc) else { return vec![] };
         match ev.kind {
             PointerKind::Down => self.shown = None,
             PointerKind::Drag => self.shown = Some(drag_at(ev)),
@@ -268,7 +268,7 @@ impl Tool for PerspectiveSelectionTool {
             }
             _ => {}
         }
-        let g = PerspectiveGrid::current(cx.doc);
+        let Ok(g) = PerspectiveGrid::try_current(cx.doc) else { return vec![] };
         match (ev.kind, std::mem::take(&mut self.drag)) {
             (PointerKind::Down, _) => {
                 self.measure = None;
@@ -423,7 +423,7 @@ impl Tool for PerspectiveSelectionTool {
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         // The selection's bounding box in perspective, in its plane's colour, with its handles.
-        let g = PerspectiveGrid::current(cx.doc);
+        let Ok(g) = PerspectiveGrid::try_current(cx.doc) else { return vec![] };
         let mut out = vec![];
         if let Some((plane, _, rect, h)) = selection_persp_box(cx, &g) {
             let corners: Vec<Point> = crate::xform::rect_corners(rect).iter().filter_map(|q| h.apply(*q)).collect();

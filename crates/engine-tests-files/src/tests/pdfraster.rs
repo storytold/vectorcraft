@@ -319,9 +319,9 @@ fn pdf_resolution_cap_warns_of_a_rasterize_effect_finer_than_the_document() {
 
             assert!(String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"), "{width} {list:?}");
             let named = format!("object {}: requested 2400.0 ppi", id.0);
-            // The long side of the strip is what limits it, not its number of pixels.
-            let found = r.warnings.iter().filter(|w| w.contains(&named) && w.contains("each side")).count();
-            assert_eq!(found, usize::from(capped), "{width} {list:?}: {:?}", r.warnings);
+            let reductions: Vec<_> = r.warnings.iter().filter(|w| w.contains("ppi")).collect();
+            assert_eq!(reductions.len(), usize::from(capped), "{width} {list:?}: {:?}", r.warnings);
+            assert!(reductions.iter().all(|w| w.contains(&named) && w.contains("each side")), "{width} {list:?}: {reductions:?}");
         }
     }
 }

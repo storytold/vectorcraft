@@ -30043,7 +30043,8 @@ gives the cause in `warnings`, and `perspective.grid.get` gives it in `unreadabl
 `defined` false. `perspective.grid.define` and `perspective.grid.preset` replace the stored grid in one undo step; define
 fields that are missing are the default grid's. The other commands that need the grid, and choosing a perspective tool,
 return the cause as an error, and the stored grid stays in the document. `perspective.presets.save` still makes a new
-preset when its params give every field.
+preset when its params give every field. If a perspective tool is already active when the file opens, it draws
+no grid or perspective handles and starts no edits.
 
 ```json
 {"name":"run_command","arguments":{"command":"perspective.grid.get","params":{}}}
@@ -30392,8 +30393,10 @@ for both plane axes, so a wide, short object such as a line of outlined type kee
 of its bounds stays where it is, and its top stays up and its left stays left on the page. An object that is already on
 that plane stays where it is, at its own depth. When every object is already on that plane and the document holds the
 grid already, the command records no undo step. Objects that a perspective move or transform attaches first are placed
-the same way. A shape dragged out in perspective keeps the two corners it was dragged between. With Snap to Grid on, a
-corner within a quarter cell of a gridline moves onto it.
+the same way. Both commands use `plane` (`left`, `right`, or `ground`) or default to the active plane for these
+attachments. An explicit `none` or an omitted `plane` with no active plane leaves no fallback plane. An unknown plane
+is an error even when every object is already attached. A shape dragged out in perspective keeps the two corners it
+was dragged between. With Snap to Grid on, a corner within a quarter cell of a gridline moves onto it.
 
 An edit that would take part of an object past the plane's horizon fails with an error and leaves the document as it
 is. Images, placed documents, gradient meshes, envelopes, repeats and Intertwine groups move as a whole, so all four
