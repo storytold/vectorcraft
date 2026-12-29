@@ -936,8 +936,9 @@ fn a_placed_file_with_too_many_objects_leaves_the_others_in_the_plot() {
             vec![lines(d, "first off", -535.0, 600), large, lines(d, "second off", -535.0, 600), lines(d, "on", -35.0, 600)]
         });
         let out = plot(&d, &opts(&d));
-        let [actual, expected] = [&out, &want].map(|out| (text(out).matches("PD").count(), out.warnings.iter().any(|w| w == LIVE_LEFT_OUT)));
-        assert_eq!((actual, expected), ((600, true), (600, false)), "{case}");
+        let warned = |out: &HpglOutput| [LIVE_LEFT_OUT, FILES_LEFT_OUT].map(|limit| out.warnings.iter().any(|w| w == limit));
+        assert_eq!([warned(&out), warned(&want)], [[false, true], [false, false]], "{case}");
+        assert_eq!(text(&out).matches("PD").count(), 600, "{case}");
         assert_eq!(out.bytes, want.bytes, "{case}");
     }
 }
