@@ -60,7 +60,7 @@ pub(super) fn presets_list(s: &mut Session, _: &Value) -> Result<Value> {
 
 pub(super) fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "flattener.presets.save";
-    let name = match crate::cmd::text_param(p, "name", C)?.map(str::trim) {
+    let name = match crate::cmd::recorded_text(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`name` is empty")),
         Some(n) => n.to_string(),
         None => s.new_preset_name(),
@@ -71,11 +71,11 @@ pub(super) fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     let at = s.saved_index(&name);
     // A saved preset changes from its own options unless `preset` says where to start.
     let mut q = p.clone();
-    if let (Some(i), Some(o), None) = (at, q.as_object_mut(), crate::cmd::text_param(p, "preset", C)?) {
+    if let (Some(i), Some(o), None) = (at, q.as_object_mut(), crate::cmd::recorded_text(p, "preset", C)?) {
         o.insert("preset".into(), json!(s.prefs.flattener_presets[i].name));
     }
     let options = s.flatten_options(&q).map_err(|m| bad(C, m))?;
-    let name = match crate::cmd::text_param(p, "newName", C)?.map(str::trim) {
+    let name = match crate::cmd::recorded_text(p, "newName", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`newName` is empty")),
         Some(n) if s.preset_taken(n, at) => return Err(bad(C, format!("a preset named `{n}` exists"))),
         Some(n) => n.to_string(),

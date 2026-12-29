@@ -14,6 +14,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::LineInfo;
 
+use super::edit::check_named_editable;
 use super::object::choice;
 use super::textedit::CharChange;
 use super::threads::ThreadIndex;
@@ -48,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
+            "{ids?|id? (point type that is hidden, locked or on a locked artboard is refused)} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.point, "select point type"),
             to_area
         ),
@@ -57,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Point Type",
             ["Type"],
             None,
-            "{ids?|id?} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
+            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type"),
             to_point
         ),
@@ -279,6 +280,17 @@ fn texts(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
         return Err(bad(cmd, "no text objects selected"));
     }
     Ok(t)
+}
+
+/// Is there type among `ids` ([`texts`]) of the kind `cmd` converts, which `takes` tells? Type of that
+/// kind that the params `p` name, itself or by an object holding it, and that can't be edited is an
+/// error ([`check_named_editable`]).
+fn converts(s: &Session, p: &Value, ids: &[NodeId], takes: fn(&TextKind) -> bool, cmd: &str) -> Result<bool> {
+    let d = &s.doc()?.doc;
+    let taken = |id: &NodeId| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if takes(&t.kind));
+    let found: Vec<NodeId> = ids.iter().copied().filter(taken).collect();
+    check_named_editable(s, p, &found, cmd)?;
+    Ok(!found.is_empty())
 }
 
 fn ids_json(ids: &[NodeId]) -> Value {
@@ -876,10 +888,10 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------- Area / Point conversion ----------
 
 fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = texts(s, p, "type.convertToAreaType")?;
+    const C: &str = "type.convertToAreaType";
+    let ids = texts(s, p, C)?;
     // With no point type among the objects, the document and its undo history stay as they are.
-    let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Point))) {
+    if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Point), C)? {
         return Ok(ids_json(&ids));
     }
     s.edit("Convert To Area Type", |d, _| {
@@ -1360,10 +1372,10 @@ fn overflow_wrap(lay: &vectorcraft_text::TextLayout, plain: &str) -> Option<usiz
 }
 
 fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = texts(s, p, "type.convertToPointType")?;
+    const C: &str = "type.convertToPointType";
+    let ids = texts(s, p, C)?;
     // With no area type among the objects, the document and its undo history stay as they are.
-    let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Area { .. }))) {
+    if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Area { .. }), C)? {
         return Ok(ids_json(&ids));
     }
     s.edit("Convert To Point Type", |d, _| {

@@ -20,7 +20,7 @@ use super::fileio::HiddenArtwork;
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
 use super::typecmd::refresh_bounds;
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, recorded_switch_or, str_param, switch_or};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -653,7 +653,7 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
 /// of the document: with none, there is nothing to look for. Only the previews in the art of `d`
 /// over `areas` (document space; `None`: the whole of it) and in `extra`, art that the file holds
 /// besides, count, found as [`printed_art`] finds them for Print. `hidden` names the hidden objects
-/// the export writes anyway.
+/// the export writes anyway. The other warnings in `all` are kept.
 pub(super) fn drawn_preview_warnings(
     all: &[String],
     d: &Document,
@@ -664,7 +664,8 @@ pub(super) fn drawn_preview_warnings(
     drawn_preview_warnings_with_trace_views(all, d, extra, areas, hidden, None)
 }
 
-/// Counts previews in printed art and in the hidden source images the trace views draw.
+/// Recounts previews in printed art and in the hidden source images the trace views draw.
+/// Keeps the other file warnings.
 pub(super) fn drawn_preview_warnings_with_trace_views(
     all: &[String],
     d: &Document,
@@ -688,7 +689,9 @@ pub(super) fn drawn_preview_warnings_with_trace_views(
     let areas = areas.map(PrintAreas::Sheet);
     walk.children(&mounted.layers, areas.as_ref());
     walk.children(extra, areas.as_ref());
-    super::print::fallback_warnings(&walk.fallbacks.unwrap_or_default())
+    let mut warnings = super::print::fallback_warnings(&walk.fallbacks.unwrap_or_default());
+    warnings.extend(all.iter().filter(|w| !super::fileio::tells_of_previews(w)).cloned());
+    warnings
 }
 
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the
@@ -860,10 +863,11 @@ struct Around<'a> {
 /// ([`Printed::live_brush_art`]).
 const LIVE_BRUSH_ART: usize = 200_000;
 
-/// The shared brush budget and source object IDs for a walk of reshaped art.
+/// The shared brush budget and source object IDs for a walk of the brushes in the art an object draws.
 struct ReshapedBrushes {
-    room: Rc<vectorcraft_render::BrushRoom>,
-    source_ids: HashSet<NodeId>,
+    /// `None` when that art has the objects as the document holds them, whose brushes share no budget.
+    room: Option<Rc<vectorcraft_render::BrushRoom>>,
+    source_ids: Rc<HashSet<NodeId>>,
 }
 
 /// The walk of [`printed_art`].
@@ -963,6 +967,10 @@ enum PrintAreas<'a> {
     Sheet(&'a [Rect]),
     Clip(Rect, Option<&'a Self>),
     Translated(Vec2, &'a Self),
+    /// The placed art in the file's original coordinates, with the map to its parent.
+    Placed(craft_geom::Affine, &'a Self),
+    /// Art that effects around it draw again up to this far away.
+    Spread(f64, &'a Self),
     Knockout(&'a KnockoutBounds, usize, &'a Self),
 }
 
@@ -973,14 +981,21 @@ impl PrintAreas<'_> {
             Self::Sheet(_) => false,
             Self::Clip(_, parent) => parent.is_some_and(Self::is_moved),
             Self::Translated(..) => true,
-            Self::Knockout(_, _, parent) => parent.is_moved(),
+            Self::Placed(_, parent) | Self::Spread(_, parent) | Self::Knockout(_, _, parent) => parent.is_moved(),
         }
     }
 
     /// The box that the clipping paths right around the art leave, without the sheets.
     fn clip(&self) -> Option<Rect> {
-        let Self::Clip(rect, parent) = *self else { return None };
-        Some(parent.and_then(Self::clip).map_or(rect, |outer| rect.intersect(outer)))
+        match *self {
+            Self::Clip(rect, parent) => Some(parent.and_then(Self::clip).map_or(rect, |outer| rect.intersect(outer))),
+            Self::Placed(xf, parent) => {
+                let back = xf.inverse();
+                parent.clip().filter(|_| back.is_finite()).map(|clip| back.transform_rect_bbox(clip))
+            }
+            Self::Spread(reach, parent) => parent.clip().map(|clip| clip.inflate(reach, reach)),
+            Self::Sheet(_) | Self::Translated(..) | Self::Knockout(..) => None,
+        }
     }
 
     fn meets(&self, query: Rect) -> bool {
@@ -993,6 +1008,8 @@ impl PrintAreas<'_> {
             Self::Sheet(rects) => rects.iter().any(|&rect| meets_rect(rect, query)),
             Self::Clip(rect, parent) => meets_rect(rect, query) && parent.is_none_or(|p| p.meets_with_budget(rect.intersect(query), remaining)),
             Self::Translated(offset, parent) => parent.meets_with_budget(query + offset, remaining),
+            Self::Placed(xf, parent) => parent.meets_with_budget(xf.transform_rect_bbox(query), remaining),
+            Self::Spread(reach, parent) => parent.meets_with_budget(query.inflate(reach, reach), remaining),
             Self::Knockout(lower, end, parent) => lower.index.meets(&lower.rects, end, query, parent, remaining, false),
         }
     }
@@ -1253,6 +1270,7 @@ impl<'a> Printed<'a> {
         self.painting &= self.fallbacks.is_none() || n.opacity > 0.0;
         if self.painting || self.preflight.is_some() {
             let counted = (self.unbrushed, self.brushes_only.clone(), self.inline_art, self.placed);
+            self.brushes_beneath_effects(n, areas);
             // Without the brushes, nothing is left of a walk of the brushes alone.
             if !(self.unbrushed && self.brushes_only.is_some()) {
                 self.visible_contents(n, areas, in_effect);
@@ -1394,7 +1412,7 @@ impl<'a> Printed<'a> {
                 (&paint, &frame),
                 drawn.layout.as_ref(),
                 clipped.as_ref().or(areas),
-                reshaped_brushes.as_ref().map(|brushes| (&*brushes.room, placed)),
+                reshaped_brushes.as_ref().map(|brushes| (brushes.room.as_deref(), placed)),
             );
         }
         // Each is found once: the art of a solid is built to answer.
@@ -1457,7 +1475,7 @@ impl<'a> Printed<'a> {
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
                 if let Some(art) = &reshaped {
-                    self.reshaped_brushes(n, art, areas, Rc::default());
+                    self.reshaped_brushes(n, art, areas, Some(Rc::default()));
                 }
                 let offset = print_move(n);
                 self.enter_drawn(n, moved, offset);
@@ -1629,9 +1647,72 @@ impl<'a> Printed<'a> {
         evaluated(n)
     }
 
+    /// Adds the art of the brushes in `n` where the output draws them, when `n` draws its art again in
+    /// place or around it ([`vectorcraft_render::beneath_effects`]), when its Vector Bevel or 3D effect
+    /// keeps brushes ([`Printed::kept_brushes`]), and when it is a placed document, whose brushes follow
+    /// their paths in the coordinates of the file. The walk of `n` itself then leaves the brushes out.
+    /// With other effects, and where nothing says which art shows, that walk counts them.
+    fn brushes_beneath_effects(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
+        let Some(areas) = areas else { return };
+        let affected = n.appearance.effects.iter().any(|e| e.visible);
+        let file = match &n.kind {
+            NodeKind::PlacedDocument(p) if !affected && self.raster_depth.is_none() => Some(p),
+            _ => None,
+        };
+        if self.unbrushed || self.region_only || !(self.own || self.placed) || !(affected || file.is_some()) {
+            return;
+        }
+        // A file is read, and art made, only where it shows.
+        if !self.written_bounds(n).is_some_and(|bounds| areas.meets(bounds)) || !vectorcraft_render::can_hold_brush(&self.boxes.unmeasured(), n) {
+            return;
+        }
+        if let Some(p) = file {
+            if let Some(read) = self.d.mounted_placement(p)
+                && let Some(placement) = p.art_xf(read.frame)
+                && let Some(art) = self.d.placed_file_art(&p.key)
+            {
+                let own = std::mem::replace(&mut self.own, false);
+                let placed = std::mem::replace(&mut self.placed, true);
+                self.reshaped_brushes(n, &art, Some(&PrintAreas::Placed(placement, areas)), None);
+                (self.own, self.placed) = (own, placed);
+            }
+            return;
+        }
+        // An image holds the art of the own strokes of `n` and leaves its members out.
+        if vectorcraft_brush::has_brush(n) && self.drawn_as_image(n) != self.members_drawn_as_image(n) {
+            return;
+        }
+        if let Some((object, reach)) = vectorcraft_render::beneath_effects(n, |object| self.painted_bounds(object)) {
+            if reach.is_finite() {
+                self.reshaped_brushes(n, &object, Some(&PrintAreas::Spread(reach, areas)), None);
+            }
+        } else if let Some(art) = self.kept_brushes(n) {
+            self.reshaped_brushes(n, &art, Some(areas), Some(self.live_room.clone()));
+        }
+    }
+
+    /// The art of group or layer `n` whose Vector Bevel or 3D effect keeps the brushes on strokes, or of
+    /// path or compound path `n` with a Vector Bevel. `None` for a compound shape, and when the output
+    /// writes hidden objects in `n`.
+    fn kept_brushes(&self, n: &Node) -> Option<Node> {
+        let keeps = match n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => !n.is_compound_shape(),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => vectorcraft_render::effects::has_vector_bevel(n),
+            _ => false,
+        };
+        if !keeps || self.with_written_art_visible(n).is_some() {
+            return None;
+        }
+        let mut left = self.live_left.get();
+        let art = vectorcraft_render::kept_brush_art(self.d, n, &mut left);
+        self.live_left.set(left);
+        art
+    }
+
     /// Adds the art of the brushes in what live object or symbol instance `n` draws
-    /// ([`Printed::live_brush_art`]). The walk of what `n` is made of then leaves its brushes out. So does
-    /// that of the members of a compound shape, which draws their area in its own fills and strokes.
+    /// ([`Printed::live_brush_art`]), or a placed document that effects reshape. The walk of what `n` is
+    /// made of then leaves its brushes out. So does that of the members of a compound shape, which draws
+    /// their area in its own fills and strokes.
     fn live_brushes(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
         if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
             self.unbrushed |= self.draws_area(n);
@@ -1641,8 +1722,8 @@ impl<'a> Printed<'a> {
             // The output keeps the art of a symbol apart from the objects of the document.
             let own = self.own;
             self.placed |= own;
-            self.own &= !matches!(n.kind, NodeKind::SymbolInstance { .. });
-            self.reshaped_brushes(n, &art, areas, self.live_room.clone());
+            self.own &= !matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_));
+            self.reshaped_brushes(n, &art, areas, Some(self.live_room.clone()));
             self.own = own;
         }
         // What `n` is made of lies elsewhere than `n` draws it.
@@ -1680,17 +1761,19 @@ impl<'a> Printed<'a> {
     /// walk alone checks which type a page cuts off, so this one checks no pages for it and keeps the
     /// clipping paths and moves around `n`. `room` is the brush budget of the art when `n` is not in
     /// other such art.
-    fn reshaped_brushes(&mut self, n: &Node, art: &Node, areas: Option<&PrintAreas<'_>>, room: Rc<vectorcraft_render::BrushRoom>) {
+    fn reshaped_brushes(&mut self, n: &Node, art: &Node, areas: Option<&PrintAreas<'_>>, room: Option<Rc<vectorcraft_render::BrushRoom>>) {
         let previous = (self.brushes_only.clone(), self.placed);
         self.placed |= self.own;
         let around = (std::mem::take(&mut self.pages), self.clips.len(), self.shift);
-        self.brushes_only.get_or_insert_with(|| {
+        let shared = previous.0.as_ref().and_then(|outer| outer.room.clone());
+        let source_ids = previous.0.as_ref().map(|outer| outer.source_ids.clone()).unwrap_or_else(|| {
             let mut source_ids = HashSet::new();
             n.walk(&mut |source| {
                 source_ids.insert(source.id);
             });
-            Rc::new(ReshapedBrushes { room, source_ids })
+            Rc::new(source_ids)
         });
+        self.brushes_only = Some(Rc::new(ReshapedBrushes { room: shared.or(room), source_ids }));
         self.node_contents(art, areas, true);
         self.clips.truncate(around.1);
         (self.pages, self.shift) = (around.0, around.2);
@@ -1870,7 +1953,7 @@ impl<'a> Printed<'a> {
         (paint, frame): (&PaintArt<'_>, &PaintArt<'_>),
         layout: Option<&TextLayout>,
         areas: Option<&PrintAreas<'_>>,
-        room: Option<(&vectorcraft_render::BrushRoom, bool)>,
+        room: Option<(Option<&vectorcraft_render::BrushRoom>, bool)>,
     ) {
         if let Some(m) = mask {
             let own = std::mem::replace(&mut self.own, false);
@@ -1915,8 +1998,8 @@ impl<'a> Printed<'a> {
     /// them count when the output can draw the stroke elsewhere: other effects draw its shadow or an
     /// image of it, and the random values of a brush follow the place of its path. The raster effects of
     /// the stroke itself draw around its pieces, so there only the clipping paths leave pieces out.
-    /// `room`: `n` is in the art that the effects or live objects around it make, whose objects share
-    /// that limit on copies, and whether that art lies where the output draws it.
+    /// `room`: `n` is in the art of a walk of the brushes alone ([`ReshapedBrushes`]), with the limit on
+    /// copies that the objects in that art share, and whether the art lies where the output draws it.
     fn brush_art(
         &mut self,
         n: &Node,
@@ -1924,7 +2007,7 @@ impl<'a> Printed<'a> {
         layout: Option<&TextLayout>,
         areas: Option<&PrintAreas<'_>>,
         around: Around<'a>,
-        room: Option<(&vectorcraft_render::BrushRoom, bool)>,
+        room: Option<(Option<&vectorcraft_render::BrushRoom>, bool)>,
     ) {
         use vectorcraft_render::{BrushPlace, effects};
         let object = &path.appearance.effects;
@@ -1955,8 +2038,8 @@ impl<'a> Printed<'a> {
                 }
             }
         };
-        match room {
-            Some((room, _)) => vectorcraft_render::each_brushed_stroke_in_art(&brushes, d, n, layout, room, &mut add),
+        match room.and_then(|(room, _)| room) {
+            Some(room) => vectorcraft_render::each_brushed_stroke_in_art(&brushes, d, n, layout, room, &mut add),
             None => vectorcraft_render::each_brushed_stroke(&brushes, d, n, layout, &mut add),
         }
         self.in_effect = in_effect;
@@ -2945,7 +3028,7 @@ fn text(d: &Document, id: NodeId) -> Option<&vectorcraft_doc::TextObject> {
 }
 
 fn fonts(s: &mut Session, p: &Value) -> Result<Value> {
-    if bool_or(p, "selectionOnly", false) {
+    if recorded_switch_or(p, "selectionOnly", false, "text.fonts")? {
         let selected = s.doc()?.selection.objects.clone();
         font_inventory(s, Some(&selected))
     } else {
@@ -2964,10 +3047,12 @@ impl Session {
         font_inventory(self, selected)
     }
 
-    /// List text currently unavailable to a Replace Font request in its original selection.
+    /// List text currently unavailable to a Replace Font request in its original selection, or in the whole
+    /// document when the request leaves `selectionOnly` out. A `selectionOnly` that is not true or false is an
+    /// error, as in `text.replaceFont`.
     pub fn skipped_font_ids(&self, params: &Value, selected: Option<&[NodeId]>) -> Result<Vec<NodeId>> {
         let (family, style) = font_param(params, "from", "text.replaceFont")?;
-        let selection_only = bool_or(params, "selectionOnly", false);
+        let selection_only = switch_or(params, "selectionOnly", false, "text.replaceFont")?;
         let in_scope = ReplaceScope::read(self, selection_only, selected)?;
         let uses = |t: &TextObject| {
             t.runs.iter().any(|r| {
@@ -3168,7 +3253,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     // the opacity masks of the objects in scope, and in the art of the symbols and patterns in
     // scope (all of them and the graph designs, or those the selection shows), changes too, unless
     // it, a group around it in the art or the object whose mask holds it is hidden or locked.
-    let selection_only = bool_or(p, "selectionOnly", false);
+    let selection_only = recorded_switch_or(p, "selectionOnly", false, C)?;
     let uses = |t: &TextObject| t.runs.iter().any(|r| matches(&r.style));
     // Whether a run of `t` changes.
     let changes = |t: &TextObject| t.runs.iter().any(|r| new_style(&r.style).is_some());
@@ -3252,7 +3337,7 @@ const REPLACE_SKIPPED: &str = "some text is hidden or locked, so its font wasn't
 
 fn select_font(s: &mut Session, p: &Value) -> Result<Value> {
     let family = str_param(p, "family").ok_or_else(|| bad("select.font", "missing `family`"))?.to_string();
-    let style = super::text_param(p, "style", "select.font")?.map(str::to_string);
+    let style = super::recorded_text(p, "style", "select.font")?.map(str::to_string);
     let (ids, masked) = scope(s, false, None)?;
     let d = &s.doc()?.doc;
     let within = FontScope::read(d, p)?;
@@ -3366,7 +3451,7 @@ impl FontScope {
 }
 
 fn font_list(s: &mut Session, p: &Value) -> Result<Value> {
-    let (family, given_style) = (super::text_param(p, "family", "text.fontList")?, super::text_param(p, "style", "text.fontList")?);
+    let (family, given_style) = (super::recorded_text(p, "family", "text.fontList")?, super::recorded_text(p, "style", "text.fontList")?);
     let db = vectorcraft_text::FontDb::global();
     let _fonts = super::compositefonts::lend_active(s, db);
     let result = match family {
