@@ -87,8 +87,30 @@ fn a_mixed_stop_follows_edits_of_its_ink() {
     // Plates beside a global process color do not print.
     run(&mut s, "swatch.edit", json!({"name": "Base", "spot": false, "global": true}));
     check(&s, id, "Base", [[0.0, 0.0, 0.5, 0.0]; 2], "a process color");
-    let Paint::Gradient(g) = fill(&s, id) else { panic!("not a gradient") };
-    assert_eq!(g.gradient.stops[0].plates, None);
+    assert_eq!(mixed_plates(&fill(&s, id)), None);
+}
+
+/// An ink with the name of a process color prints on that plate.
+#[test]
+fn a_mixed_stop_shows_its_new_mix_when_its_ink_is_named_like_a_process_plate() {
+    let (mut s, id) = setup(INK);
+    // The name of a default swatch.
+    run(&mut s, "swatch.delete", json!({"name": "Yellow"}));
+    let plain = [0.0, 0.5, 0.0, 0.0];
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "newName": "Yellow"}));
+    check(&s, id, "Yellow", [[0.3, 0.0, 0.5, 0.0], plain], "on the yellow plate");
+    run(&mut s, "swatch.edit", json!({"name": "Yellow", "newName": "Base"}));
+    check(&s, id, "Base", [[0.3, 0.5, 0.0, 0.0], plain], "on a plate of its own");
+}
+
+#[test]
+fn a_mixed_stop_follows_a_color_group_edit_of_its_ink() {
+    let (mut s, id) = setup(INK);
+    run(&mut s, "swatch.newGroup", json!({"name": "Pair", "swatches": ["Ink"], "colors": ["#336699"]}));
+    run(&mut s, "swatch.editGroup", json!({"group": "Pair", "colors": [INK, "#993366"]}));
+    check(&s, id, "Ink", [FILE_MIX, [0.0, 0.5, 0.0, 0.0]], "another swatch of the group");
+    run(&mut s, "swatch.editGroup", json!({"group": "Pair", "colors": [YELLOW, "#993366"]}));
+    check(&s, id, "Ink", [[0.3, 0.0, 0.5, 0.0], [0.0, 0.0, 0.5, 0.0]], "its own swatch");
 }
 
 #[test]
@@ -164,10 +186,12 @@ fn a_mixed_stop_keeps_its_color_when_the_document_becomes_cmyk() {
     run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
     near(stops(&fill(&s, id)).1, [FILE_MIX, [0.0, 0.5, 0.0, 0.0]], "art");
     near(stops(&doc(&s).swatch("Glow").unwrap().paint).1, [FILE_MIX, [0.0, 0.5, 0.0, 0.0]], "swatch");
+    near(stops(&s.paint.fill).1, [FILE_MIX, [0.0, 0.5, 0.0, 0.0]], "new art");
 }
 
-#[test]
-fn a_process_stop_with_plates_converts_as_a_swatch_tint() {
+/// Half of the global process swatch "Ink" with a cyan plate, to half of it alone, in a selected rectangle and in the
+/// swatch "Glow" of an RGB document.
+fn process_setup() -> (Session, NodeId) {
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"}));
     run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#2040e0", "global": true}));
@@ -178,9 +202,34 @@ fn a_process_stop_with_plates_converts_as_a_swatch_tint() {
     ]});
     run(&mut s, "paint.editGradient", json!({"ids": [id.0], "stroke": false, "stops": gradient["stops"]}));
     run(&mut s, "swatch.new", json!({"name": "Glow", "gradient": gradient}));
+    (s, id)
+}
+
+fn mixed_plates(p: &Paint) -> Option<[f32; 4]> {
+    let Paint::Gradient(g) = p else { panic!("not a gradient: {p:?}") };
+    g.gradient.stops[0].plates
+}
+
+#[test]
+fn a_process_stop_with_plates_changes_only_with_its_swatch() {
+    let (mut s, id) = process_setup();
+    let (before, undo) = (fill(&s, id), s.doc().unwrap().history.undo.len());
+    let r = run(&mut s, "swatch.edit", json!({"name": "Ink"}));
+    assert_eq!((&r["relinked"], s.doc().unwrap().history.undo.len()), (&json!(0), undo), "nothing changed: {r}");
+    assert_eq!(fill(&s, id), before);
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "color": "#e04020"}));
     let paint = fill(&s, id);
-    let Paint::Gradient(g) = &paint else { panic!("not a gradient") };
-    assert!(g.gradient.stops[0].plates.is_some());
+    let (_, [plated, plain]) = stops(&paint);
+    assert_eq!(plated, plain, "the tint of the new color");
+    assert_ne!(plated, stops(&before).1[0]);
+    assert_eq!(mixed_plates(&paint), Some([0.3, 0.0, 0.0, 0.0]));
+}
+
+#[test]
+fn a_process_stop_with_plates_converts_as_a_swatch_tint() {
+    let (mut s, id) = process_setup();
+    let paint = fill(&s, id);
+    assert!(mixed_plates(&paint).is_some());
     let (_, [before, _]) = stops(&paint);
     run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
     for paint in [fill(&s, id), doc(&s).swatch("Glow").unwrap().paint.clone()] {

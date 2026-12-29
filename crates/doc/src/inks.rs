@@ -192,9 +192,9 @@ pub enum MixedStops {
     Keep,
     /// The ink shows this color now: the stop takes the color of its new mix, as [`mixed_stop_color`] gives it.
     Mix(InkColor),
-    /// The swatch is no spot color, and plates beside it don't print: the stop loses them and shows a tint of the
-    /// swatch.
-    Tint,
+    /// The swatch is no spot color, and plates beside it don't print: the stop shows a tint of the swatch. It loses its
+    /// plates when `unplate`, where the swatch it had is a spot color and they did print.
+    Tint { unplate: bool },
 }
 
 impl MixedStops {
@@ -202,7 +202,7 @@ impl MixedStops {
     pub fn of(from: &vectorcraft_color::Swatch, to: &vectorcraft_color::Swatch, shown: InkColor) -> Self {
         let color = to.paint.color().filter(|_| to.spot);
         if color.is_none() {
-            Self::Tint
+            Self::Tint { unplate: from.spot }
         } else if from.spot && from.paint.color() == color && process_plate(&from.name) == process_plate(&to.name) {
             Self::Keep
         } else {
@@ -214,6 +214,7 @@ impl MixedStops {
     pub fn color(self, stop: &mut GradientStop) -> Option<Color> {
         match (self, stop.swatch.as_deref(), stop.plates) {
             (Self::Keep, ..) => None,
+            (Self::Tint { unplate: false }, ..) => Some(stop.color),
             (Self::Mix(ink), Some(name), Some(plates)) => {
                 let cms = vectorcraft_color::cms::active();
                 Some(mixed_ink_color(&cms, name, ink, stop.tint, plates, cms.settings().intent))

@@ -15955,8 +15955,10 @@ give it `swatch` (and `tint` %, default 100 or a tint swatch's own) instead of `
 in gradient swatches. A stop that prints a spot ink with process `plates` shows the color of that mix. It keeps this color
 when the swatch is renamed, when the art is pasted beside the same ink, and when a character style takes its gradient.
 When the swatch takes another color, or the stop another ink on pasting or another tint through
-`edit.colors.adjustBalance`, the stop shows the color of its new mix. When its swatch is no longer a spot color, the stop
-loses its process plates and shows a tint of the swatch. A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
+`edit.colors.adjustBalance`, the stop shows the color of its new mix. So it does when the swatch is renamed to or from
+`Cyan`, `Magenta`, `Yellow` or `Black`, because the ink then prints on another plate. When
+its swatch is no longer a spot color, the stop loses its process plates and shows a tint of the swatch.
+A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
 paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
 colors exports as a DeviceN shading of the spot and process inks. A spot swatch named exactly `Cyan`, `Magenta`,
 `Yellow` or `Black` (the case counts) prints in its gradients on the process plate of that name: its tint is layered
