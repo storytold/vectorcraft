@@ -2190,6 +2190,60 @@ fn a_visible_clipping_path_names_transparent_clipped_type_inside_an_operation() 
     assert!(warnings[0].contains("Nonexistent Sans Probe"), "{warnings:?}");
 }
 
+/// Opaque type outside a nested clip still shapes the region when a Pathfinder operation takes it or
+/// a clipping layer holds it, in a visible clipping path as in a hidden one.
+#[test]
+fn a_clipping_path_names_opaque_type_outside_a_nested_clip() {
+    for (kind, layer, operation, repeated, expected) in [
+        ("a clip group", false, false, false, 0),
+        ("a clip group in a union", false, true, false, 1),
+        ("a repeated clip group", false, false, true, 0),
+        ("a repeated clip group in a union", false, true, true, 1),
+        ("a clipping layer", true, false, false, 1),
+        ("a clipping layer in a union", true, true, false, 1),
+    ] {
+        for visible in [true, false] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            let rect = |s: &mut Session, [x, y, w, h]: [i32; 4]| {
+                let made = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap();
+                NodeId(made["id"].as_u64().unwrap())
+            };
+            // The nested clip shows nothing of the type. The wide rectangle holds the region over it.
+            let clip = rect(&mut s, [200, 150, 20, 20]);
+            let text = NodeId(type_in(&mut s, 20.0, 50.0, "Nonexistent Sans Probe"));
+            let wide = rect(&mut s, [5, 5, 280, 180]);
+            let mut path = s
+                .edit("Nest Clip", |d, _| {
+                    let id = d.alloc_id();
+                    let nested = d.wrap(&[clip, text], |children| {
+                        if !layer {
+                            return vectorcraft_doc::Node::new(id, NodeKind::Group { children, clip: true });
+                        }
+                        let mut layer = vectorcraft_doc::Node::layer(id, "Clip", vectorcraft_doc::LayerColor::Preset(1));
+                        layer.set_clips(true);
+                        *layer.children_mut().unwrap() = children;
+                        layer
+                    })?;
+                    let id = d.alloc_id();
+                    Ok(d.wrap(&[nested, wide], |children| vectorcraft_doc::Node::group(id, children))?)
+                })
+                .unwrap();
+            if operation {
+                add_pathfinder_union(&mut s, path);
+            }
+            if repeated {
+                let repeat = s.execute("object.repeat.grid", &json!({"ids": [path.0], "rows": 1, "cols": 1})).unwrap();
+                path = NodeId(repeat["id"].as_u64().unwrap());
+            }
+            let art = rect(&mut s, [0, 0, 300, 200]);
+            clip_group(&mut s, [path, art], visible);
+            let warnings = preview_fallback(&mut s, json!({}));
+            assert_eq!(warnings.len(), expected, "{kind}, visible: {visible}: {warnings:?}");
+        }
+    }
+}
+
 #[test]
 fn a_clipping_layer_names_hidden_clipping_type_inside_an_operation() {
     for visible in [false, true] {
