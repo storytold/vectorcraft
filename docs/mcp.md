@@ -17915,8 +17915,8 @@ art that the 3D effect draws, on whichever side of that effect Crop Marks is lis
 One set of marks goes around what the geometry effects listed before Crop Marks draw, those of the object's fills, strokes
 and members, and those in the art of its symbol instances, included. Marks leave out characters without a paint beside a
 type path whose own effects change its shape, except those in a symbol whose instance has a geometry effect of its own.
-A Transform effect without copies listed after Crop Marks moves the marks with the object. A
-Pathfinder effect listed after Crop Marks then counts too, as it combines the members before the object moves. The marks
+A Transform effect without copies listed after Crop Marks moves the marks with the object. The
+geometry effects listed between the two, such as Offset Path or Pathfinder, then count too. The marks
 of type whose letters keep their shapes go around the type's own box, such as its area frame, where Transform effects put it.
 `object.rasterize` makes its image large enough for the marks around each copy.
 SVG and PDF export can keep type whose copies carry only Crop Marks as type when every Transform effect only moves the

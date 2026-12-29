@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::{PathData, Rect, shapes};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, reserve_placement_work};
 pub use vectorcraft_doc::marks::CROP_MARKS;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
