@@ -26,8 +26,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use vectorcraft_doc::NodeId;
 
-use crate::cmd::links::{LinkBase, PlateChecks, PlateLink, StoredLink, WatchedFile, WatchedLink, WatchedPlace, watched_files, watched_links};
+use crate::cmd::links::{
+    LinkBase, PlateChecks, PlateLink, StoredLink, WatchedFile, WatchedLink, WatchedPlace, watched_files, watched_links, watched_links_of,
+};
 use crate::cmd::place::dcs::PlateFingerprints;
 use crate::{Result, Session};
 
@@ -74,18 +77,64 @@ impl Stamp {
 /// What the last look saw of a linked file.
 #[derive(Clone)]
 pub struct Seen {
+    /// What the next look compares it with for the objects whose link's own path leads to it.
     stamp: Stamp,
-    /// The links that found it away from their own path.
-    away: BTreeSet<StoredLink>,
+    /// The links that found it away from their own path, each with what the next look compares it with
+    /// for that link's objects. These differ from `stamp` when the change is tried again for only some
+    /// of the objects ([`Change::try_again`]).
+    away: BTreeMap<StoredLink, Stamp>,
 }
 
 impl Seen {
-    /// The objects of `file`, this file as the next look finds it, that a change of it is one for:
-    /// those whose link's own path leads to it, and those that found it away from that path in the
-    /// last look too. A file found instead of one that is being replaced is only remembered.
-    fn objects_following(&self, file: &WatchedFile) -> Vec<u64> {
-        let away = file.away.iter().filter(|(link, _)| self.away.contains(*link)).flat_map(|(_, ids)| ids);
-        file.ids.iter().chain(away).copied().collect()
+    /// The changes of `file`, this file as the next look finds it with the stamp `now`: one for the
+    /// objects whose link's own path leads to it, and one for each link that found it away from that path
+    /// in the last look too. A file found instead of one that is being replaced is only remembered.
+    fn changes(&self, file: &WatchedFile, now: Stamp) -> Vec<Change> {
+        let change = |link: Option<&StoredLink>, ids: &[u64]| Change { place: file.place.clone(), link: link.cloned(), ids: ids.to_vec() };
+        let own = (!file.ids.is_empty() && now.changed_from(self.stamp)).then(|| change(None, &file.ids));
+        let away = file.away.iter().filter(|(link, _)| self.away.get(*link).is_some_and(|seen| now.changed_from(*seen)));
+        own.into_iter().chain(away.map(|(link, ids)| change(Some(link), ids))).collect()
+    }
+}
+
+/// A change of a linked file, for objects that follow it.
+struct Change {
+    place: WatchedPlace,
+    /// The link of the objects when it found the file away from its own path.
+    link: Option<StoredLink>,
+    ids: Vec<u64>,
+}
+
+impl Change {
+    /// Keep the objects that `is_kept` accepts, and whether any is left. The next look sees the change
+    /// again when one was dropped ([`Self::try_again`]).
+    fn keep(
+        &mut self,
+        is_kept: impl Fn(&WatchedPlace, u64) -> bool,
+        stamps: &mut HashMap<(u64, WatchedPlace), Seen>,
+        uid: u64,
+        before: &HashMap<WatchedPlace, Seen>,
+    ) -> bool {
+        let count = self.ids.len();
+        self.ids.retain(|id| is_kept(&self.place, *id));
+        if self.ids.len() < count {
+            self.try_again(stamps, uid, before);
+        }
+        !self.ids.is_empty()
+    }
+
+    /// Have the next look of document `uid` see this change again: `stamps` are those of this look, and
+    /// `before` those of the document in the look before it.
+    fn try_again(&self, stamps: &mut HashMap<(u64, WatchedPlace), Seen>, uid: u64, before: &HashMap<WatchedPlace, Seen>) {
+        let (Some(seen), Some(old)) = (stamps.get_mut(&(uid, self.place.clone())), before.get(&self.place)) else { return };
+        match &self.link {
+            None => seen.stamp = old.stamp,
+            Some(link) => {
+                if let (Some(seen), Some(old)) = (seen.away.get_mut(link), old.away.get(link)) {
+                    *seen = *old;
+                }
+            }
+        }
     }
 }
 
@@ -270,6 +319,15 @@ fn collect_stamps(links: &[WatchedLink], base: LinkBase, previous: &HashMap<Watc
     found.chain(passed).collect()
 }
 
+/// The objects of `links` (of a document looking from `base`) by the file their link leads to now.
+fn objects_by_file(links: &[WatchedLink], base: LinkBase) -> HashMap<String, HashSet<u64>> {
+    let mut out: HashMap<String, HashSet<u64>> = HashMap::new();
+    for file in watched_files(links, base).found {
+        out.entry(file.place.main).or_default().extend(file.ids.into_iter().chain(file.away.into_values().flatten()));
+    }
+    out
+}
+
 impl Session {
     /// Whether the active document shows missing links but has no marker scan yet (the overlay
     /// was just turned on, or its first scan saw art that has since changed): the desktop app
@@ -447,7 +505,7 @@ impl Session {
                 open.contains(u)
             }
         });
-        let mut changed: Vec<(WatchedPlace, Vec<u64>)> = Vec::new();
+        let mut changed: Vec<Change> = Vec::new();
         for (file, stamp) in now {
             match (before.get(&file.place), stamp) {
                 // Not there right now (an app saving by delete and rename): keep the last stamp.
@@ -455,11 +513,9 @@ impl Session {
                     self.link_stamps.insert((uid, file.place), old.clone());
                 }
                 (old, Some(new)) => {
-                    let ids = old.filter(|o| new.changed_from(o.stamp)).map(|o| o.objects_following(&file)).unwrap_or_default();
-                    if !ids.is_empty() {
-                        changed.push((file.place.clone(), ids));
-                    }
-                    self.link_stamps.insert((uid, file.place), Seen { stamp: new, away: file.away.into_keys().collect() });
+                    changed.extend(old.map(|o| o.changes(&file, new)).unwrap_or_default());
+                    let away = file.away.into_keys().map(|link| (link, new)).collect();
+                    self.link_stamps.insert((uid, file.place), Seen { stamp: new, away });
                 }
                 (None, None) => {}
             }
@@ -467,33 +523,37 @@ impl Session {
         let mode = if update { "automatically" } else { self.prefs.update_links.as_str() };
         let roots = crate::file_access::current().or_else(|| self.active().and_then(|d| d.opened_by.clone()));
         if mode == "automatically" {
-            // A file that went away since the look: its objects would be read from another place. The
-            // next look that finds it tries again.
-            changed.retain(|(place, _)| {
-                let there = crate::file_access::confine(roots.as_ref(), || place.is_there());
-                if !there && let Some(old) = before.get(place) {
-                    self.link_stamps.insert((uid, place.clone()), old.clone());
-                }
-                there
-            });
+            // A file that went away since the look, or whose objects' links lead to another file now, as
+            // to one that came back to their own path: the objects would be read from that other file.
+            // The next look that finds the changed file for them tries again.
+            // Links are followed only for files that are there, so that no other place is looked at for a
+            // file that went away.
+            let places: BTreeSet<&WatchedPlace> = changed.iter().map(|change| &change.place).collect();
+            let there: BTreeSet<WatchedPlace> =
+                crate::file_access::confine(roots.as_ref(), || places.into_iter().filter(|place| place.is_there()).cloned().collect());
+            changed.retain_mut(|change| change.keep(|place, _| there.contains(place), &mut self.link_stamps, uid, &before));
+            if changed.is_empty() {
+                return Ok(none());
+            }
+            let ids: Vec<NodeId> = changed.iter().flat_map(|change| change.ids.iter().map(|id| NodeId(*id))).collect();
+            let look = |st: &crate::DocState| objects_by_file(&watched_links_of(&st.doc, Some(&ids)), LinkBase::of(st));
+            let leads = self.active().map(|st| crate::file_access::confine(roots.as_ref(), || look(st))).unwrap_or_default();
+            let follows = |place: &WatchedPlace, id: u64| leads.get(&place.main).is_some_and(|objects| objects.contains(&id));
+            changed.retain_mut(|change| change.keep(follows, &mut self.link_stamps, uid, &before));
         }
         if changed.is_empty() {
             return Ok(none());
         }
         // Each once: a DCS file and its plate files list the same objects.
         let mut seen = HashSet::new();
-        let ids: Vec<u64> = changed.iter().flat_map(|(_, ids)| ids.iter().copied()).filter(|id| seen.insert(*id)).collect();
+        let ids: Vec<u64> = changed.iter().flat_map(|change| change.ids.iter().copied()).filter(|id| seen.insert(*id)).collect();
         match mode {
             "automatically" => {
                 let r = crate::file_access::confine(roots.as_ref(), || self.execute("links.update", &json!({"ids": ids})))?;
                 // Not readable yet (still being written): the next look tries again.
                 let unread: BTreeSet<u64> = r["missing"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-                for (place, ids) in &changed {
-                    if ids.iter().any(|i| unread.contains(i))
-                        && let Some(old) = before.get(place)
-                    {
-                        self.link_stamps.insert((uid, place.clone()), old.clone());
-                    }
+                for change in changed.iter().filter(|change| change.ids.iter().any(|i| unread.contains(i))) {
+                    change.try_again(&mut self.link_stamps, uid, &before);
                 }
                 let mut out = json!({"updated": r["updated"], "ask": [], "modified": []});
                 if let Some(warnings) = r.get("warnings") {
@@ -510,7 +570,7 @@ impl Session {
 #[cfg(test)]
 mod plate_cache_tests {
     use super::*;
-    use vectorcraft_doc::{NodeId, links::LinkInfo, separated::PlateFile};
+    use vectorcraft_doc::{links::LinkInfo, separated::PlateFile};
 
     #[test]
     fn large_plate_scan_reuse_depends_on_links_and_scan_age() {

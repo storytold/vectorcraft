@@ -270,14 +270,16 @@ fn a_reason_a_refused_ok_replaced_is_announced_when_it_shows_again() {
     assert_eq!(times(&panel.take_said()), 1, "the changed range clears the refusal");
 }
 
+/// Drops every job without running it.
+struct Dropping;
+
+impl craft::host::Jobs for Dropping {
+    fn spawn(&self, _name: &str, _job: Box<dyn FnOnce() + Send>) {}
+}
+
 /// Where files are read off the UI thread, the preview's job gives the reason, and so does one that never ran.
 #[test]
 fn a_preview_job_that_fails_or_never_runs_gives_a_reason() {
-    /// Drops every job without running it.
-    struct Dropping;
-    impl craft::host::Jobs for Dropping {
-        fn spawn(&self, _name: &str, _job: Box<dyn FnOnce() + Send>) {}
-    }
     let (bytes, why) = second_page_damaged();
     crate::opening::tests::with_threads(|| {
         let mut app = app();
@@ -300,6 +302,42 @@ fn a_preview_job_that_fails_or_never_runs_gives_a_reason() {
         super::import_pdf::pump(&mut app, &ctx);
         super::import_pdf::pump(&mut app, &ctx);
         assert_eq!(field(&app, "previewError"), json!(crate::background::WORKER_STOPPED));
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stopped_preview_refuses_the_ok_waiting_for_it() {
+    use std::sync::Arc;
+
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-stopped-preview");
+    let path = dir.join("two.pdf");
+    std::fs::write(&path, import_pdf::tests::large_pdf(false, false)).unwrap();
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        app.services.open_source = Some(Box::new(|p| fileio::OpenFile::open(std::path::Path::new(p))));
+        app.run("prefs.set", json!({"key": "pdfTextAs", "value": "outlines"})).unwrap();
+        app.host = Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(Arc::new(Dropping)).build());
+        crate::place::run_for_user(&mut app, &json!({"path": path.to_string_lossy(), "link": false})).unwrap();
+        let (ctx, id) = (ctx(&app), dialog_id(&app).unwrap());
+        let dialogs = app.dialogs().unwrap();
+        dialogs.with(|host| host.confirm_by_id(&ctx, id));
+        import_pdf::pump(&mut app, &ctx);
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Waiting));
+        import_pdf::pump(&mut app, &ctx);
+        let reason = crate::background::WORKER_STOPPED;
+        assert_eq!(field(&app, "previewError"), json!(reason));
+        import_pdf::pump(&mut app, &ctx);
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Refused(craft::ui::runtime::env::Label::from(reason.to_string()))));
+        assert!(app.placing.pending.is_empty());
+
+        app.host =
+            Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(Arc::new(craft::host::InlineJobs)).build());
+        dialogs.with(|host| host.confirm_by_id(&ctx, id));
+        import_pdf::pump(&mut app, &ctx);
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Waiting));
+        import_pdf::pump(&mut app, &ctx);
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Accepted));
     });
 }
 
@@ -1363,7 +1401,7 @@ fn placing_a_locked_pdf_with_a_changed_path_unlocks_the_file_set() {
     assert_eq!(placed_width(&mut app), 700.0);
 }
 
-/// With Show Import Options off, the first page of the file `path` was set to is placed once its password is given.
+/// With Show Import Options off, the first page of the replacement file is placed once it can be read.
 #[test]
 fn a_place_asking_only_for_the_password_places_the_file_its_path_was_set_to() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-password-only");
@@ -1378,25 +1416,58 @@ fn a_place_asking_only_for_the_password_places_the_file_its_path_was_set_to() {
     confirm(&mut app).unwrap();
     assert!(!is_open(&app));
     assert_eq!(placed_width(&mut app), 120.0);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::write(&other, import_pdf::tests::large_pdf(false, false)).unwrap();
+        let mut app = app_with_files();
+        crate::place::run_for_user(&mut app, &json!({"path": read, "link": false, "showImportOptions": false})).unwrap();
+        assert_eq!(field(&app, "__passwordOnly"), json!(true));
+        app.services.read = Some(Box::new(|_| panic!("the replacement file is left on disk")));
+        app.services.open_source = Some(Box::new(|p| fileio::OpenFile::open(std::path::Path::new(p))));
+        set(&mut app, "path", json!(other));
+        set(&mut app, "password", json!("first"));
+        confirm(&mut app).unwrap();
+        assert!(!is_open(&app));
+        assert!(app.placing.pending.is_empty());
+        assert_eq!(placed_width(&mut app), 100.0);
+    }
 }
 
 /// A file without a password that a locked place's `path` was set to shows its pages, and its page stays linked: the
 /// password typed is not used.
 #[test]
 fn a_locked_place_set_to_a_file_without_a_password_places_it_linked() {
+    locked_place_set_to_unencrypted_pdf(&pages_to_width(700.0), 700.0, false);
+    #[cfg(not(target_arch = "wasm32"))]
+    locked_place_set_to_unencrypted_pdf(&import_pdf::tests::large_pdf(false, false), 200.0, true);
+}
+
+fn locked_place_set_to_unencrypted_pdf(bytes: &[u8], width: f64, on_disk: bool) {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-unlocked");
     let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
     std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
-    std::fs::write(&other, pages_to_width(700.0)).unwrap();
+    std::fs::write(&other, bytes).unwrap();
     let mut app = app_with_files();
     crate::place::run_for_user(&mut app, &json!({"path": read, "link": true})).unwrap();
+    assert_eq!(field(&app, "__locked"), true);
+    if on_disk {
+        app.services.read = Some(Box::new(|_| panic!("the replacement file is left on disk")));
+        app.services.open_source = Some(Box::new(|p| fileio::OpenFile::open(std::path::Path::new(p))));
+    }
     set(&mut app, "path", json!(other));
     set(&mut app, "password", json!("first"));
     confirm(&mut app).unwrap();
     assert_eq!((field(&app, "__locked"), field(&app, "pageCount"), field(&app, "password")), (json!(false), json!(2), json!("")));
     set(&mut app, "page", json!(2));
+    #[cfg(not(target_arch = "wasm32"))]
+    if on_disk {
+        let ctx = ctx(&app);
+        import_pdf::pump(&mut app, &ctx);
+        assert!(!import_pdf::tests::shown(&app).1);
+    }
     confirm(&mut app).unwrap();
-    assert_eq!(placed_width(&mut app), 700.0);
+    assert_eq!(placed_width(&mut app), width);
     let st = app.session.active().unwrap();
     let placed = st.doc.node(st.selection.objects[0]).unwrap();
     assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
@@ -2493,6 +2564,15 @@ fn an_empty_password_still_asks_for_the_password() {
     let p = json!({"name": "locked.pdf", "dataBase64": data, "password": "pw"});
     assert!(!import_pdf::offer_place_password(&mut app, &p), "a given password is placed with");
     assert!(!is_open(&app));
+}
+
+#[test]
+fn an_invalid_password_refuses_place_without_a_dialog() {
+    let mut app = app();
+    let data = vectorcraft_format::base64_encode(&two_pages(false, None));
+    let err = crate::place::run(&mut app, &json!({"name": "two.pdf", "dataBase64": data, "password": 42})).unwrap_err();
+    assert!(err.contains("`password` must be a string"), "{err}");
+    assert!(!app.modal_pending());
 }
 
 #[cfg(not(target_arch = "wasm32"))]

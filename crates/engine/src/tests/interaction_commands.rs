@@ -319,7 +319,24 @@ fn a_grid_change_during_an_interaction_advances_its_baseline_revision() {
     let st = s.doc().unwrap();
     let it = st.interaction.as_ref().unwrap();
     assert!(it.revision > revision, "a direct baseline change advances its revision");
-    assert_eq!(crate::cmd::distortcmds::grid_of(&it.doc).visible, crate::cmd::distortcmds::grid_of(&st.doc).visible);
+    let shown = |d: &vectorcraft_doc::Document| crate::cmd::distortcmds::grid_of(d).unwrap().visible;
+    assert_eq!(shown(&it.doc), shown(&st.doc));
+}
+
+/// A view change while a new grid is previewed leaves the grid that can't be read in the document that
+/// Cancel goes back to.
+#[test]
+fn canceling_a_previewed_grid_brings_back_one_that_cannot_be_read() {
+    use vectorcraft_tools::distort::perspective::DOC_KEY;
+
+    let (mut s, _) = session(true);
+    let stored = json!({"plane": "ceiling"});
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).unknown.insert(DOC_KEY.into(), stored.clone());
+    s.begin_interaction("Grid").unwrap();
+    s.preview("perspective.grid.preset", &json!({"kind": 1})).unwrap();
+    crate::cmd::distortcmds::silent(&mut s, |grid| grid.locked = true).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().doc.unknown[DOC_KEY], stored);
 }
 
 #[test]
