@@ -1333,7 +1333,7 @@ fn embedded_clip_groups(app: &VectorcraftApp, v: &Value) -> bool {
 }
 
 /// Bytes as B, KB or MB.
-fn size_label(bytes: u64) -> String {
+pub(crate) fn size_label(bytes: u64) -> String {
     match bytes {
         b if b < 1024 => format!("{b} B"),
         b if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
