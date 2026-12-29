@@ -167,6 +167,30 @@ fn a_mixed_stop_keeps_its_color_when_the_document_becomes_cmyk() {
 }
 
 #[test]
+fn a_process_stop_with_plates_converts_as_a_swatch_tint() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"}));
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#2040e0", "global": true}));
+    let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30}))["id"].as_u64().unwrap());
+    let gradient = json!({"stops": [
+        {"offset": 0, "swatch": "Ink", "tint": 50, "plates": [0.3, 0, 0, 0]},
+        {"offset": 1, "swatch": "Ink", "tint": 50}
+    ]});
+    run(&mut s, "paint.editGradient", json!({"ids": [id.0], "stroke": false, "stops": gradient["stops"]}));
+    run(&mut s, "swatch.new", json!({"name": "Glow", "gradient": gradient}));
+    let paint = fill(&s, id);
+    let Paint::Gradient(g) = &paint else { panic!("not a gradient") };
+    assert!(g.gradient.stops[0].plates.is_some());
+    let (_, [before, _]) = stops(&paint);
+    run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+    for paint in [fill(&s, id), doc(&s).swatch("Glow").unwrap().paint.clone()] {
+        let (_, [plated, plain]) = stops(&paint);
+        assert_eq!(plated, plain);
+        assert_ne!(plated, before);
+    }
+}
+
+#[test]
 fn a_mixed_stop_moved_to_another_tint_shows_the_mix_at_that_tint() {
     let (mut s, id) = setup(INK);
     run(&mut s, "edit.colors.adjustBalance", json!({"mode": "global", "tint": -25}));
