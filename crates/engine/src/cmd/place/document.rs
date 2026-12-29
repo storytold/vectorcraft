@@ -421,11 +421,31 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     // (which leaves the stored path in place), so embedding or exporting can't connect to it.
     let path = fileio::document_path(&p.link.path, None).ok()?;
     super::super::links::watch_output_file(&path);
+    if p.link.hash.as_ref().is_some_and(|expected| other_file_for_output(&path, |_, read| read == expected)) {
+        return None;
+    }
     let bytes = read_linked_file(&path)?;
     let hash = std::cell::OnceCell::new();
     let fingerprint = || hash.get_or_init(|| hash_bytes(&bytes));
-    super::super::links::watch_output_hash(&path, bytes.len() as u64, || fingerprint().clone());
-    p.link.hash.as_ref().is_none_or(|h| h == fingerprint()).then_some(bytes)
+    let size = bytes.len() as u64;
+    super::super::links::watch_output_hash(&path, size, || fingerprint().clone());
+    let same = p.link.hash.as_ref().is_none_or(|expected| {
+        vectorcraft_doc::placed_document::note_path_hash_for_output(&path, size, fingerprint());
+        expected == fingerprint()
+    });
+    same.then_some(bytes)
+}
+
+/// Whether the file at `path` was read for the output being made on this thread
+/// ([`vectorcraft_doc::placed_document::OutputReads`]) and `expected` is false for its size and its
+/// fingerprint: reading it again gives the same file.
+fn other_file_for_output(path: &str, expected: impl FnOnce(u64, &str) -> bool) -> bool {
+    let Some((size, hash)) = vectorcraft_doc::placed_document::path_hash_for_output(path) else { return false };
+    if expected(size, &hash) {
+        return false;
+    }
+    super::super::links::watch_output_hash(path, size, || hash);
+    true
 }
 
 /// The bytes of the linked file at `path`, when it can be read and is no longer than its [`file_room`].
@@ -1281,6 +1301,7 @@ fn verified_copy_paths<'a>(
     limited: &'a Cell<bool>,
 ) -> impl Iterator<Item = String> + 'a {
     use super::super::links::{places, watch_output_file, watch_output_hash};
+    use vectorcraft_doc::placed_document::note_path_hash_for_output;
 
     let mut tried = HashSet::from([path.to_owned()]);
     let hash = std::cell::OnceCell::new();
@@ -1295,13 +1316,21 @@ fn verified_copy_paths<'a>(
             };
             remaining.set(next);
             watch_output_file(&candidate);
+            let shared = || hash.get_or_init(|| hash_bytes(bytes));
+            if other_file_for_output(&candidate, |size, read| size == bytes.len() as u64 && read == shared()) {
+                return Some(None);
+            }
             let Some(copy) = read_linked_file(&candidate) else { return Some(None) };
             let verified = copy == bytes;
             // A rejected copy can become eligible while keeping the same file metadata.
             // All verified copies share the fingerprint of the enclosing document.
-            watch_output_hash(&candidate, copy.len() as u64, || {
-                if verified { hash.get_or_init(|| hash_bytes(bytes)).clone() } else { hash_bytes(&copy) }
-            });
+            if verified {
+                watch_output_hash(&candidate, copy.len() as u64, || shared().clone());
+            } else {
+                let read = hash_bytes(&copy);
+                note_path_hash_for_output(&candidate, copy.len() as u64, &read);
+                watch_output_hash(&candidate, copy.len() as u64, || read);
+            }
             Some(verified.then_some(candidate))
         })
         .flatten()
@@ -1328,9 +1357,14 @@ fn verified_placed_file(
         };
         remaining.set(next);
         super::super::links::watch_output_file(&path);
+        // A file replaced on disk is not the one of any other page placed from it either.
+        if p.link.hash.as_ref().is_some_and(|expected| other_file_for_output(&path, |_, read| read == expected)) {
+            continue;
+        }
         let Some(bytes) = read_linked_file(&path) else { continue };
         let hash = hash_bytes(&bytes);
         watch_output_hash(&path, bytes.len() as u64, || hash.clone());
+        vectorcraft_doc::placed_document::note_path_hash_for_output(&path, bytes.len() as u64, &hash);
         if p.link.hash.as_ref().is_none_or(|h| h == &hash)
             && ((unread && original.as_deref() == Some(path.as_str()))
                 || matches_image_key(&p.key, &document_key(&fileio::file_name(&path), &bytes, hash, p.page(), p.bounding, p.page_box)))

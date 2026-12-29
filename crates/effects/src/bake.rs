@@ -1737,7 +1737,7 @@ fn count_left_out_instance() {
 
 /// Count the object being baked for the export's warning ([`art_left_out`]) when it shows and the export
 /// writes it.
-fn count_left_out_art() {
+pub(crate) fn count_left_out_art() {
     if SHOWS.get() != Shows::Hidden && !UNWRITTEN.get() {
         ART_LOST.set(ART_LOST.get() + 1);
     }

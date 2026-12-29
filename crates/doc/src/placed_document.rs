@@ -1076,6 +1076,8 @@ struct OutputTries {
     failed: HashSet<FileTry>,
     /// [`path_failed_for_output`], up to [`MAX_UNREADABLE`].
     paths: HashMap<String, u64>,
+    /// [`path_hash_for_output`], up to [`MAX_UNREADABLE`].
+    hashes: HashMap<String, (u64, String)>,
 }
 
 thread_local! {
@@ -1100,6 +1102,7 @@ impl OutputReads {
                 number: LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 failed: HashSet::new(),
                 paths: HashMap::new(),
+                hashes: HashMap::new(),
             });
             outermost
         });
@@ -1151,6 +1154,24 @@ pub fn note_path_failed_for_output(path: &str, most: u64) {
             && output.paths.len() < MAX_UNREADABLE
         {
             output.paths.insert(path.to_owned(), most);
+        }
+    });
+}
+
+/// The size and the fingerprint that [`note_path_hash_for_output`] was given for `path`, when the file
+/// there was read for the output being made on this thread ([`OutputReads`]).
+pub fn path_hash_for_output(path: &str) -> Option<(u64, String)> {
+    OUTPUT.with_borrow(|output| output.as_ref()?.hashes.get(path).cloned())
+}
+
+/// Note that the file read at `path` for the output being made on this thread has `size` bytes and the
+/// fingerprint `hash`.
+pub fn note_path_hash_for_output(path: &str, size: u64, hash: &str) {
+    OUTPUT.with_borrow_mut(|output| {
+        if let Some(output) = output
+            && output.hashes.len() < MAX_UNREADABLE
+        {
+            output.hashes.insert(path.to_owned(), (size, hash.to_owned()));
         }
     });
 }
@@ -1849,6 +1870,10 @@ struct BakedArt {
     /// [`Node::count`] of `art`, which each placement of the file is charged.
     count: usize,
 }
+
+/// The key of a file that another is placed in, with its own art and what baking made of it
+/// ([`Document::art_around`]).
+type ArtAround = (String, Option<Arc<Node>>, Option<BakedArt>);
 
 #[derive(Clone, Default)]
 pub(crate) struct PlacedReads {
@@ -4571,24 +4596,59 @@ impl Document {
     /// that drawing and measuring them find `art` here and not in the file they were read from. Their
     /// brushed strokes keep the brushes of their own file, by the names here that
     /// [`Self::set_carried_brushes`] gave when it did. What [`Self::bake_placed_art`] made of the
-    /// file, and of the files it is placed in, gives way to this art.
+    /// file gives way to this art, and so does what it made of the files that this one is placed in,
+    /// unless that still places this file wherever theirs does.
     pub fn set_placed_art(&mut self, key: &str, art: Arc<Node>) {
         self.copy_placed_art(key, key, art);
+        let mut baked = vec![];
+        self.name_art_around(key, &mut baked);
         self.drop_baked(key);
+        if !baked.is_empty() {
+            Arc::make_mut(&mut self.placed_reads.baked).extend(baked);
+        }
+    }
+
+    /// Give the files that the one mounted under `key` is placed in, at every level, their own art as
+    /// this document names it. Adds to `baked` what baking made of each, where that still places the
+    /// file in it.
+    fn name_art_around(&mut self, key: &str, baked: &mut Vec<(String, BakedArt)>) {
+        for (outer, art, made) in self.art_around(key) {
+            if let Some(art) = art {
+                self.copy_placed_art(&outer, &outer, art);
+            }
+            self.name_art_around(&outer, baked);
+            baked.extend(made.map(|made| (outer, made)));
+        }
+    }
+
+    /// The files that the one mounted under `key` is placed in. With each, the art of the file as this
+    /// document names it, unless it has other art, which names `key` already. And what baking made of
+    /// it, where that still places `key` as often as the file's own art does.
+    fn art_around(&self, key: &str) -> Vec<ArtAround> {
         // The key of a nested file is that of the file around it with a prefix, a slash and its own.
         // Both can have slashes of their own, and the file around it holds an image under the last.
-        let Some(nested) = key.strip_prefix(RESOURCE_PREFIX) else { return };
+        let Some(nested) = key.strip_prefix(RESOURCE_PREFIX) else { return vec![] };
+        let places = |n: &Node, key: &str| {
+            let mut places = 0usize;
+            walk_all(n, &mut |c| places += usize::from(matches!(&c.kind, NodeKind::PlacedDocument(p) if p.key == key)));
+            places
+        };
+        let mut around = vec![];
         for (at, _) in nested.match_indices('/') {
             let (outer, inner) = (&nested[..at], &nested[at + 1..]);
-            if let Some(Some(read)) = self.placed_reads.files.get(outer)
-                && read.replaced.is_none()
-                && read.doc.images.contains_key(inner)
-            {
-                let scoped = self.placed_reads.carried.is_none() || self.placed_reads.brush_dependencies.is_some();
-                let art = Arc::new(read.named_art(&prefix(outer), brush_names(Some(self), outer, scoped)));
-                self.set_placed_art(outer, art);
+            let Some(Some(read)) = self.placed_reads.files.get(outer) else { continue };
+            if !read.doc.images.contains_key(inner) {
+                continue;
             }
+            let own = || read.replaced.as_ref().map_or_else(|| places(&read.art, inner), |(art, _)| places(art, key));
+            let baked = self.placed_reads.baked.get(outer).filter(|baked| places(&baked.art, key) >= own()).cloned();
+            let art = read.replaced.is_none().then(|| {
+                let scoped = self.placed_reads.carried.is_none() || self.placed_reads.brush_dependencies.is_some();
+                Arc::new(read.named_art(&prefix(outer), brush_names(Some(self), outer, scoped)))
+            });
+            around.push((outer.to_owned(), art, baked));
         }
+        around
     }
 
     /// The art that [`Self::set_placed_art`] and [`Self::copy_placed_art`] gave files, by key.
@@ -4668,6 +4728,14 @@ impl Document {
     fn baked(&self, key: &str) -> Option<&BakedArt> {
         let named = self.placed_reads.brush_dependencies.is_some() || !names_brush_owners();
         self.placed_reads.baked.get(key).filter(|baked| named && MOST_BAKED.get().is_some_and(|limit| baked.count <= limit))
+    }
+
+    /// The keys of the files that this prepared document read whose art `holds` is true for: the art that
+    /// the document shows for them, as [`Self::placed_file_art`] gives it, but with the names that the
+    /// resources have in the file where nothing changed that art.
+    pub fn placed_files_where(&self, mut holds: impl FnMut(&Node) -> bool) -> Vec<String> {
+        let read = self.placed_reads.files.iter().filter_map(|(key, read)| Some((key, read.as_ref()?)));
+        read.filter(|(key, read)| holds(self.baked_placed_art(key).unwrap_or_else(|| read.shown_art()))).map(|(key, _)| key.clone()).collect()
     }
 
     /// The files that this prepared document read.
@@ -6826,6 +6894,44 @@ pub(crate) mod tests {
         assert_eq!(p.mounted_art(&d).unwrap().0, art(35.0));
         let read = d.mounted_placement(&p).unwrap();
         assert_eq!((&**read.shown_art(), &*read.art), (&art(30.0), &art(10.0)));
+    }
+
+    /// Art given to a file that another places leaves what baking made of the other one, as long as that
+    /// still places the file.
+    #[test]
+    fn art_given_to_a_nested_file_keeps_the_baked_art_around_it() {
+        let (outer, inner) = (placed("baked-around"), placed("placed:baked-around/inner"));
+        let frame = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let square = |side: f64| {
+            let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            Arc::new(Node::path(NodeId(1), square, Default::default()))
+        };
+        let art = |side: f64| Node::group(NodeId(0), vec![square(side)]);
+        let blob = |bytes: &[u8]| ImageBlob::new("application/json", bytes.to_vec());
+        let (outer_blob, inner_blob) = (blob(b"baked around"), blob(b"baked inside"));
+        let mut file = Document::new(40.0, 40.0);
+        file.images.insert("inner".into(), inner_blob.clone());
+        let nested = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(PlacedDocument { key: "inner".into(), ..inner.clone() })));
+        prime(&inner, inner_blob.bytes, (Document::new(40.0, 40.0), art(10.0), frame));
+        prime(&outer, outer_blob.bytes.clone(), (file, Node::group(NodeId(0), vec![Arc::new(nested)]), frame));
+        let mut host = Document::new(200.0, 200.0);
+        host.images.insert(outer.key.clone(), outer_blob);
+        let node = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(outer.clone())));
+        host.insert(Some(host.layers[0].id), 0, node).unwrap();
+        let mut d = host.with_placed_art().into_owned();
+
+        let own = d.placed_file_art(&outer.key).unwrap();
+        let mut baked = own.clone();
+        baked.children_mut().unwrap().push(square(5.0));
+        d.bake_placed_art(&outer.key, baked.clone());
+        d.set_placed_art(&inner.key, Arc::new(art(30.0)));
+        assert_eq!(d.placed_file_art(&inner.key), Some(art(30.0)));
+        assert_eq!(d.placed_file_art(&outer.key), Some(baked), "the baked art places the file");
+        assert_eq!(d.placed_source_art(&outer.key), Some(own.clone()), "the file's own art stays beside it");
+
+        d.bake_placed_art(&outer.key, art(20.0));
+        d.set_placed_art(&inner.key, Arc::new(art(35.0)));
+        assert_eq!(d.placed_file_art(&outer.key), Some(own), "art that took the file in gives way");
     }
 
     /// Baked art is what a placed document expands to in place of the art of its file, under the same

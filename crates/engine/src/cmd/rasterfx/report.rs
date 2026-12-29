@@ -19,8 +19,13 @@ pub(super) struct FlattenReport {
     pub shadow_cache: Option<ShadowCache>,
     /// The spot inks that the job prints on plates of their own ([`super::spots::Spots::for_plates`]).
     pub spot_plates: BTreeSet<String>,
-    /// The symbols and patterns that only opacity masks show ([`super::masks::own_definitions`]).
+    /// The names of the symbols and patterns and the keys of the placed files that only opacity masks
+    /// show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
+    /// The key of the placed file whose art is made into images, which has object ids of its own.
+    file: Option<String>,
+    /// The object IDs present in the file art before this pass prepares it.
+    file_source_ids: BTreeSet<NodeId>,
     reductions: Vec<Reduction>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
@@ -117,6 +122,8 @@ impl SvgPreviews {
 }
 
 struct Reduction {
+    /// [`FlattenReport::file`] of the object `id`.
+    file: Option<String>,
     id: NodeId,
     name: Option<String>,
     requested_ppi: f64,
@@ -152,6 +159,8 @@ impl FlattenReport {
             shadow_cache: None,
             spot_plates: Default::default(),
             mask_definitions: Default::default(),
+            file: None,
+            file_source_ids: BTreeSet::new(),
             reductions: vec![],
             own_resolution: Default::default(),
             lost: vec![],
@@ -169,7 +178,22 @@ impl FlattenReport {
         }
     }
 
-    /// Run `make` on the art of the symbol or pattern `name`: as [`Self::in_mask`] when it is one of
+    pub fn prepare_placed_file(&mut self, key: &str, doc: &mut Document, art: &Node, prepare: super::Prepare) -> Option<Node> {
+        self.file = Some(key.to_owned());
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            self.file_source_ids.insert(n.id);
+        });
+        // Generated pieces need IDs distinct from the source objects of this file.
+        if let Some(id) = self.file_source_ids.last() {
+            doc.reserve_ids(id.0.saturating_add(1));
+        }
+        let made = self.in_definition(key, |report| prepare(doc, art, report));
+        self.file = None;
+        self.file_source_ids.clear();
+        made
+    }
+
+    /// Run `make` on the art of the symbol, pattern or placed file `name`: as [`Self::in_mask`] when it is one of
     /// `mask_definitions`. Keep decode losses under the source IDs, since a copy can lose an image
     /// that the source does not. The source definition reports resolution reductions.
     pub fn in_definition<T>(&mut self, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
@@ -317,7 +341,8 @@ impl FlattenReport {
             let requested_ppi = super::image_scale(doc, original) * 72.0;
             if achieved_ppi + 1e-6 < requested_ppi {
                 let (id, name) = (original.id, original.name.clone());
-                self.reductions.push(Reduction { id, name, requested_ppi, achieved_ppi, limit: limit_met(image) });
+                let file = self.file.clone();
+                self.reductions.push(Reduction { file, id, name, requested_ppi, achieved_ppi, limit: limit_met(image) });
             }
         }
     }
@@ -340,17 +365,17 @@ impl FlattenReport {
     /// made to `original`, a document object (the innermost one, as the walk returns from it). A
     /// reduction on a piece with the id of `original` but no name takes its name.
     pub fn attribute_since(&mut self, (reductions, lost): (usize, usize), original: &Node) {
-        let first_new_id = self.first_new_id;
-        if original.id.0 >= first_new_id {
+        let generated = |id: NodeId| id.0 >= self.first_new_id && !self.file_source_ids.contains(&id);
+        if generated(original.id) {
             return;
         }
         for reduction in self.reductions.iter_mut().skip(reductions) {
-            if reduction.id.0 >= first_new_id || (reduction.id == original.id && reduction.name.is_none()) {
+            if generated(reduction.id) || (reduction.id == original.id && reduction.name.is_none()) {
                 reduction.id = original.id;
                 reduction.name.clone_from(&original.name);
             }
         }
-        for (id, _) in self.lost.iter_mut().skip(lost).filter(|(id, _)| id.0 >= first_new_id) {
+        for (id, _) in self.lost.iter_mut().skip(lost).filter(|(id, _)| generated(*id)) {
             *id = original.id;
         }
     }
@@ -360,7 +385,7 @@ impl FlattenReport {
     pub fn warnings(self) -> Vec<String> {
         let mut lowest: Vec<Reduction> = vec![];
         for reduction in self.reductions {
-            if let Some(existing) = lowest.iter_mut().find(|r| r.id == reduction.id) {
+            if let Some(existing) = lowest.iter_mut().find(|r| r.id == reduction.id && r.file == reduction.file) {
                 if reduction.share() < existing.share() {
                     *existing = reduction;
                 }
@@ -507,6 +532,21 @@ mod tests {
             let warnings = report.warnings();
             assert!(matches!(&warnings[..], [w] if w.contains("requested 600.0 ppi, achieved 100.0 ppi")), "{warnings:?}");
         }
+    }
+
+    /// Objects of the document and of each placed file can have the same id, and each has a warning.
+    #[test]
+    fn objects_of_different_files_with_one_id_have_a_warning_each() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 300.0;
+        let mut report = FlattenReport::new(Which::All, &doc);
+        for (file, ppi) in [(None, 150.0), (Some("one"), 100.0), (Some("one"), 75.0), (Some("two"), 50.0)] {
+            report.file = file.map(str::to_owned);
+            report.record(&doc, &doc.layers[0], &image(ppi));
+        }
+        let warnings = report.warnings();
+        let achieved: Vec<bool> = warnings.iter().zip(["150.0", "75.0", "50.0"]).map(|(w, ppi)| w.contains(ppi)).collect();
+        assert_eq!((warnings.len(), achieved), (3, vec![true; 3]), "{warnings:?}");
     }
 
     /// A Transform effect after a Rasterize effect can turn or reflect the image.

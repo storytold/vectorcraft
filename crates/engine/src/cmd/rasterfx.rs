@@ -2271,7 +2271,8 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     let mounted = doc.with_placed_art();
     let holds = doc.layers.iter().any(|n| holds_stage(n))
         || mounted.symbols.iter().any(|s| holds_stage(&s.art))
-        || mounted.patterns.iter().any(|p| p.art.iter().any(|n| holds_stage(n)));
+        || mounted.patterns.iter().any(|p| p.art.iter().any(|n| holds_stage(n)))
+        || !mounted.placed_files_where(holds_stage).is_empty();
     if !holds {
         return None;
     }
@@ -2285,8 +2286,83 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
         changed = true;
     }
     report.knocked_out = false;
+    let files = placed_file_images(&mut out, report, holds_stage, staged);
+    changed |= !files.is_empty();
     changed |= replace_definitions(&mut out, report, staged_symbol, (staged, None));
+    for (key, art) in files {
+        out.bake_placed_art(&key, art);
+    }
     changed.then_some(out)
+}
+
+/// The art of the placed files of `out` that `holds` is true for, as `prepare` makes it in the
+/// coordinates of each file, by placement key. Each file is prepared once, however often it is placed,
+/// and [`Document::bake_placed_art`] then shows the result at every place, moved and scaled with the
+/// placement as the canvas draws the file. The files placed in others have keys of their own. This is
+/// done while `out` still has the definitions and the other files as they were, as in
+/// [`replace_definitions`]. Only files reached by [`drawn_files`] are prepared.
+fn placed_file_images(out: &mut Document, report: &mut FlattenReport, holds: impl Fn(&Node) -> bool, prepare: Prepare) -> Vec<(String, Node)> {
+    let mut made = vec![];
+    let mut keys = out.placed_files_where(holds);
+    if keys.is_empty() {
+        return made;
+    }
+    // SVG Tiny has no masks.
+    let drawn = drawn_files(out, !matches!(report.which, Which::Pixel { filters: false, .. }));
+    keys.retain(|key| drawn.contains(key));
+    for key in keys {
+        let Some(art) = out.placed_file_art(&key) else { continue };
+        if let Some(art) = report.prepare_placed_file(&key, out, &art, prepare) {
+            made.push((key, art));
+        }
+    }
+    made
+}
+
+/// The keys of the files reached from drawn layers, symbols, patterns, brush art and other placed files.
+/// Includes enabled opacity masks when `masks` is true.
+fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
+    // The root of a definition or mask and a member of a blend can draw while hidden.
+    fn placed_in(n: &Node, root: bool, masks: bool, keys: &mut Vec<String>) {
+        if !n.visible && !root || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+            return;
+        }
+        if let NodeKind::PlacedDocument(p) = &n.kind {
+            keys.push(p.key.clone());
+        }
+        if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_ref())
+            && masks
+            && !m.disabled
+        {
+            placed_in(&m.art, true, masks, keys);
+        }
+        let blend = matches!(n.kind, NodeKind::Blend { .. });
+        for c in n.children().into_iter().flatten() {
+            placed_in(c, blend || root && !n.visible, masks, keys);
+        }
+    }
+    let mut left = vec![];
+    for n in d.layers.iter().chain(d.patterns.iter().flat_map(|p| &p.art)) {
+        placed_in(n, false, masks, &mut left);
+    }
+    for s in &d.symbols {
+        placed_in(&s.art, true, masks, &mut left);
+    }
+    let mounted = vectorcraft_brush::mounted_libraries(d).flat_map(|(_, brushes)| brushes.into_values());
+    for brush in vectorcraft_brush::library(d).into_iter().chain(mounted) {
+        for art in brush.art() {
+            placed_in(art, true, masks, &mut left);
+        }
+    }
+    let mut found = BTreeSet::new();
+    while let Some(key) = left.pop() {
+        if found.insert(key.clone())
+            && let Some(art) = d.placed_file_art(&key)
+        {
+            placed_in(&art, true, masks, &mut left);
+        }
+    }
+    found
 }
 
 /// [`staged`] for the art of a symbol. Effects in a symbol apply to the art of each instance, at its
@@ -2458,12 +2534,13 @@ pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> Flatten
     (flat, report.svg_previews, lost, report.blends_lost)
 }
 
-/// Whether the layers of `doc`, or the symbols and pattern tiles of it and of its placed files, hold
-/// raster effects that `which` turns into images ([`needs`]).
+/// Whether the layers, symbols and pattern tiles of `doc`, or the art, symbols and pattern tiles of its
+/// placed files, hold raster effects that `which` turns into images ([`needs`]).
 fn document_needs(doc: &Document, which: Which) -> bool {
     let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
     let definitions = |d: &Document| d.symbols.iter().any(|s| needs_shown(&s.art, which)) || d.patterns.iter().any(|p| any(&p.art));
-    any(&doc.layers) || definitions(doc) || matches!(&doc.with_placed_art(), Cow::Owned(mounted) if definitions(mounted))
+    let files = |d: &Document| !d.placed_files_where(|n| needs(n, which)).is_empty();
+    any(&doc.layers) || definitions(doc) || matches!(&doc.with_placed_art(), Cow::Owned(mounted) if definitions(mounted) || files(mounted))
 }
 
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
@@ -2472,10 +2549,10 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     }
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let which = report.which;
-    if !document_needs(doc, which) {
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    if !document_needs(&scoped, which) {
         return None;
     }
-    let scoped = vectorcraft_brush::with_placed_brushes(doc);
     let shown = symbol_roots_shown(&scoped);
     let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
@@ -2496,8 +2573,9 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if let Some(layers) = walk_all(&mut out, &src.layers, report) {
         out.layers = layers;
     }
-    report.keeps_live = true;
     report.knocked_out = false;
+    let files = placed_file_images(&mut out, report, |n| needs(n, which), walk_baked);
+    report.keeps_live = true;
     // SVG Tiny has no masks.
     let masks = !matches!(which, Which::Pixel { filters: false, .. });
     replace_definitions(&mut out, report, walk, (walk_baked, Some(masks)));
@@ -2523,6 +2601,10 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
             }
         }
         out.patterns = patterns;
+        for (key, mut art) in files {
+            finish_raster_ids(&mut out, &mut art, &mut masks, false);
+            out.bake_placed_art(&key, art);
+        }
     });
     Some(out)
 }
@@ -2784,6 +2866,277 @@ mod tests {
             }
             assert_eq!(turned, [true], "{case}: one image, placed by the turn");
         }
+    }
+
+    /// A document of its own that places the file `file` with the art `art` at its size, under `key`, and
+    /// the node that shows it. `bytes` stand for the file.
+    fn placing(key: &str, bytes: u8, file: super::Document, art: Vec<super::Node>) -> (super::Document, super::Node) {
+        use std::sync::Arc;
+
+        use craft_geom::{Affine, Rect};
+        use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, NodeId, PlacedDocument};
+
+        let p = PlacedDocument {
+            link: LinkInfo::new("effects.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![bytes]);
+        let art = Node::group(NodeId(90), art.into_iter().map(Arc::new).collect());
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(p.key.clone(), blob);
+        let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        d.insert(Some(d.layers[0].id), 0, placed.clone()).unwrap();
+        (d, placed)
+    }
+
+    /// The raster effects of objects in a placed file become images in the art that the document shows
+    /// for the file, though the document has no raster effect. A Rasterize image is made before the
+    /// Transform effect after it and turned with it. The PDF holds the images and tells of no lost effect.
+    #[test]
+    fn raster_effects_of_the_objects_in_a_placed_file_become_images() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
+
+        let square = |id, effects: &[(&str, serde_json::Value)]| {
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+            for (id, params) in effects {
+                n.appearance.effects.push(Effect { id: (*id).into(), params: params.clone(), visible: true });
+            }
+            n
+        };
+        let (plain, _) = placing("engine-file-plain", 50, Document::new(100.0, 100.0), vec![square(2, &[])]);
+        assert!(super::flatten_raster_effects(&plain).is_none(), "a file without raster effects");
+
+        let shadowed = square(2, &[("stylize.dropShadow", json!({}))]);
+        let moved =
+            square(3, &[("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), ("distort.transform", json!({"rotate": 90}))]);
+        let radial = square(4, &[("blur.radial", json!({}))]);
+        let key = "engine-file-effects";
+        let (d, _) = placing(key, 51, Document::new(100.0, 100.0), vec![shadowed, moved, radial]);
+        // How many images are turned, how many are not, and how many objects still have raster effects.
+        let made = |flat: &Document| {
+            let (mut turned, mut upright, mut live) = (0, 0, 0);
+            flat.placed_art_of(key).unwrap().walk(&mut |n| {
+                live += usize::from(!super::raster_fx(n).is_empty());
+                if let NodeKind::Image(im) = &n.kind {
+                    let [a, b, ..] = im.xf.as_coeffs();
+                    if b.abs() > 0.5 && a.abs() < 1e-6 { turned += 1 } else { upright += 1 }
+                }
+            });
+            (turned, upright, live)
+        };
+        assert_eq!(made(&super::flatten_raster_effects(&d).unwrap()), (1, 2, 0), "PDF and print");
+        // The filters of SVG draw the shadow.
+        assert_eq!(made(&super::flatten_pixel_effects(&d).unwrap()), (1, 1, 1), "SVG");
+
+        let pdf = super::export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(pdf.warnings, Vec::<String>::new());
+        assert!(String::from_utf8_lossy(&pdf.bytes).contains("/Subtype/Image"), "the PDF holds the images");
+    }
+
+    /// For separations, an opacity mask shows a copy of its own of a placed file with raster effects, so
+    /// that the file's images elsewhere keep their spot inks.
+    #[test]
+    fn an_opacity_mask_shows_a_copy_of_a_placed_file_with_raster_effects() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, OpacityMask};
+
+        let mut shadowed = Node::path(NodeId(2), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        shadowed.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        let key = "engine-masked-file";
+        let (mut d, placed) = placing(key, 52, Document::new(100.0, 100.0), vec![shadowed]);
+        assert!(super::masks::own_definitions(&d).is_none(), "no opacity mask");
+
+        let mut masked = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Appearance::default_art());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
+        let masked_id = masked.id;
+        d.insert(Some(d.layers[0].id), 0, masked).unwrap();
+        let (out, names) = super::masks::own_definitions(&d).expect("a copy for the mask");
+        let NodeKind::PlacedDocument(p) = &out.node(masked_id).unwrap().extras().mask.as_ref().unwrap().art.kind else { panic!("the placed file") };
+        assert_ne!(p.key, key);
+        assert!(names.contains(&p.key) && !names.contains(key), "{names:?}");
+        assert!(out.placed_art_of(&p.key).is_some(), "the copy shows the file");
+    }
+
+    /// An opacity mask in a placed file shows a copy of its own of a file placed in that one, too.
+    #[test]
+    fn an_opacity_mask_in_a_placed_file_shows_a_copy_of_the_file_placed_in_it() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, OpacityMask};
+
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        let mut shadowed = square(2);
+        shadowed.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        let (outer, inner) = ("engine-file-around", "placed:engine-file-around/inner");
+        let (read, mut visible) = placing(inner, 53, Document::new(100.0, 100.0), vec![shadowed]);
+        let NodeKind::PlacedDocument(p) = &mut visible.kind else { panic!("a placed file") };
+        p.key = "inner".into();
+        visible.id = NodeId(4);
+        let mut masked = square(5);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node { id: NodeId(6), ..visible.clone() }, true)));
+        let mut file = Document::new(100.0, 100.0);
+        file.images.insert("inner".into(), read.images[inner].clone());
+        let (d, _) = placing(outer, 54, file, vec![visible, masked]);
+
+        let (out, names) = super::masks::own_definitions(&d).expect("a copy for the mask");
+        let (mut shown, mut in_masks) = (vec![], vec![]);
+        out.placed_art_of(outer).unwrap().walk(&mut |n| {
+            let mask = n.extras().mask.as_ref().map(|m| &m.art.kind);
+            for (kind, keys) in [(Some(&n.kind), &mut shown), (mask, &mut in_masks)] {
+                if let Some(NodeKind::PlacedDocument(p)) = kind {
+                    keys.push(p.key.clone());
+                }
+            }
+        });
+        assert_eq!(shown, [inner]);
+        assert_eq!(in_masks.len(), 1);
+        assert_ne!(in_masks[0], inner);
+        assert!(names.contains(&in_masks[0]) && !names.contains(inner), "{names:?}");
+    }
+
+    /// No images are made for a placed file that shows only in a disabled opacity mask or in a hidden
+    /// object. The hidden root of an enabled mask's art draws.
+    #[test]
+    fn a_placed_file_that_does_not_draw_gets_no_images() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, OpacityMask};
+
+        let mut shadowed = Node::path(NodeId(2), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        shadowed.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        let key = "engine-file-undrawn";
+        let (mut d, mut placed) = placing(key, 55, Document::new(100.0, 100.0), vec![shadowed]);
+        let draws = |d: &Document, masks| super::drawn_files(&d.with_placed_art(), masks).contains(key);
+        assert!(draws(&d, true));
+
+        d.node_mut(placed.id).unwrap().visible = false;
+        assert!(!draws(&d, true));
+        let made = super::flatten_raster_effects(&d);
+        assert!(made.is_none_or(|flat| flat.baked_placed_art(key).is_none()), "no images");
+
+        placed.visible = false;
+        placed.id = d.alloc_id();
+        let mut masked = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Appearance::default_art());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
+        let masked_id = masked.id;
+        d.insert(Some(d.layers[0].id), 0, masked).unwrap();
+        assert!(draws(&d, true));
+        assert!(!draws(&d, false), "a format without masks draws none");
+        d.node_mut(masked_id).unwrap().extras_mut().mask.as_mut().unwrap().disabled = true;
+        assert!(!draws(&d, true));
+    }
+
+    #[test]
+    fn a_visible_brush_reaches_a_file_also_placed_on_a_hidden_layer() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
+
+        let mut art = Node::path(NodeId(2), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        let key = "engine-file-brushed";
+        let (mut d, placed) = placing(key, 56, Document::new(100.0, 100.0), vec![art.clone()]);
+        let hidden = d.layers[0].id;
+        d.node_mut(hidden).unwrap().visible = false;
+        let kind = BrushKind::Scatter(Scatter { art: placed, ..Default::default() });
+        let brush = Brush { name: "File Dots".into(), kind };
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        appearance.stroke_mut().unwrap().brush = Some(brush.name.clone());
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let stroke = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), appearance);
+        let visible = d.add_layer(Some("Visible"));
+        d.insert(Some(visible), 0, stroke).unwrap();
+
+        {
+            let scoped = vectorcraft_brush::with_placed_brushes(&d);
+            assert!(super::drawn_files(&scoped.with_placed_art(), true).contains(key));
+        }
+
+        // The brush of a placed file reaches a file placed in that one.
+        let inner = format!("placed:engine-file-with-brushes/{key}");
+        let (read, _) = placing(&inner, 60, Document::new(100.0, 100.0), vec![art]);
+        d.images.insert(key.into(), read.images[&inner].clone());
+        let layers = d.layers.iter().map(|layer| (**layer).clone()).collect();
+        let (host, _) = placing("engine-file-with-brushes", 57, d, layers);
+        let scoped = vectorcraft_brush::with_placed_brushes(&host);
+        let mounted = scoped.with_placed_art();
+        let drawn = super::drawn_files(&mounted, true);
+        let files = mounted.placed_files_where(|n| super::needs(n, super::Which::All));
+        assert_eq!(files, [inner.as_str()]);
+        assert!(drawn.contains(&inner), "{drawn:?}");
+    }
+
+    #[test]
+    fn a_file_inside_a_group_replaced_by_an_image_gets_no_baked_art() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
+
+        let mut art = Node::path(NodeId(2), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        let key = "engine-file-in-raster-group";
+        let (mut d, placed) = placing(key, 58, Document::new(100.0, 100.0), vec![art]);
+        let placed = d.remove(placed.id).unwrap();
+        let mut group = Node::group(d.alloc_id(), vec![placed]);
+        group.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        let flat = super::flatten_raster_effects(&d).unwrap();
+        let (mut images, mut files) = (0, 0);
+        flat.walk(|n| {
+            images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+            files += usize::from(matches!(n.kind, NodeKind::PlacedDocument(_)));
+        });
+        assert_eq!((images, files), (1, 0));
+        assert!(flat.baked_placed_art(key).is_none());
+    }
+
+    #[test]
+    fn a_placed_file_object_with_a_high_id_keeps_its_warning() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::{Document, ImageObject, Node, NodeId, NodeKind};
+
+        fn prepare(doc: &mut Document, art: &Node, report: &mut super::FlattenReport) -> Option<Node> {
+            let child = &art.children().unwrap()[0];
+            let piece = Node::group(doc.alloc_id(), vec![]);
+            let image = |scale| {
+                Node::new(
+                    NodeId(0),
+                    NodeKind::Image(Box::new(ImageObject {
+                        key: "effect".into(),
+                        width: 10,
+                        height: 10,
+                        xf: Affine::scale(scale),
+                        link: None,
+                        placement: Default::default(),
+                        pixels: None,
+                    })),
+                )
+            };
+            let checkpoint = report.checkpoint();
+            report.record(doc, child, &image(1.0));
+            report.record(doc, &piece, &image(2.0));
+            report.attribute_since(checkpoint, child);
+            report.attribute_since(checkpoint, art);
+            None
+        }
+
+        let key = "engine-file-high-id";
+        let child = Node::group(NodeId(1000), vec![]);
+        let (mut d, _) = placing(key, 59, Document::new(100.0, 100.0), vec![child]);
+        d.reserve_ids(100);
+        d.raster_effects_ppi = 300.0;
+        let mut report = super::FlattenReport::new(super::Which::All, &d);
+        let mut mounted = d.with_placed_art().into_owned();
+        assert!(super::placed_file_images(&mut mounted, &mut report, |_| true, prepare).is_empty());
+        let warnings = report.warnings();
+        assert!(matches!(&warnings[..], [w] if w.contains("object 1000:") && w.contains("achieved 36.0 ppi")), "{warnings:?}");
     }
 
     /// Art that did not fit is warned of once, also beside the warning of a distorted Repeater.

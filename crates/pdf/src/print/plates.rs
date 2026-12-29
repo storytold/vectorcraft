@@ -198,18 +198,24 @@ pub(super) fn without_converted_spots(doc: &Document, set: &PrintSettings) -> Do
 pub fn with_own_mask_art(doc: &Document) -> Option<Document> {
     let mask_brushes = MaskBrushes::new(doc);
     let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
-    let masked = art.map(Arc::as_ref).chain(mask_brushes.art()).any(|root| {
+    let holds_mask = |root: &Node| {
         let mut found = false;
         root.walk(&mut |node| found |= node.extras().mask.is_some());
         found
-    });
-    if !masked {
+    };
+    let mut placed = doc.placed_art();
+    let masked = art.map(Arc::as_ref).chain(mask_brushes.art()).any(holds_mask);
+    if !masked && !placed.iter().any(|(_, art)| holds_mask(art)) {
         return None;
     }
     let mut d = doc.clone();
-    let placed = doc.placed_art();
     let mut masks = MaskArt::new(doc, &mask_brushes, placed.iter().map(|(_, art)| art));
     masks.keep_source_ids = true;
+    placed.retain(|(_, art)| holds_mask(art));
+    for (key, mut art) in placed {
+        keep_mask_pixels(&mut art, &mut masks);
+        d.set_placed_art(&key, art);
+    }
     let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
     for n in d.layers.iter_mut().chain(symbols).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
         keep_mask_pixels(n, &mut masks);

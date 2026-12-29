@@ -157,8 +157,10 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
 
 /// Evaluate a simple path's own geometry before placement when moving its effect parameters
 /// cannot reproduce what the file draws. Use the ordinary path evaluator for bounds, paint and
-/// work accounting. Live sources and clipping paths keep their own evaluation order.
-pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine) -> Option<Node> {
+/// work accounting. Live sources and clipping paths keep their own evaluation order. The evaluated
+/// paths of `n` hold at most `left` objects and anchors together. The path that would pass that and
+/// those after it keep their effects live, and an export warns of them ([`crate::ART_LEFT_OUT`]).
+pub(crate) fn materialize_within(n: &Node, doc: &Document, linear: Affine, left: &Cell<u64>) -> Option<Node> {
     if !n.visible || n.opacity <= 0.0 || n.projection().is_some() || n.extras().mask.is_some() {
         return None;
     }
@@ -186,7 +188,18 @@ pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine)
         } else if !matches!(effect.id.as_str(), "distort.freeDistort" | "distort.tweak") && !effect.id.starts_with("warp.") {
             return None;
         }
+        if left.get() == 0 {
+            crate::bake::count_left_out_art();
+            return None;
+        }
         let mut art = crate::try_whole_effects(|| crate::reshape::own_effects_art(Some(doc), n)).ok()??;
+        let size = crate::group::objects_and_anchors(&art);
+        if size > left.get() {
+            left.set(0);
+            crate::bake::count_left_out_art();
+            return None;
+        }
+        left.set(left.get() - size);
         art.stand_in_for(n);
         return Some(art);
     }
@@ -197,13 +210,19 @@ pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine)
     let clip = n.clipping_path_index();
     let mut changed = None;
     for (i, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
-        if let Some(art) = materialize_path_effects(c, doc, linear) {
+        if let Some(art) = materialize_within(c, doc, linear, left) {
             changed.get_or_insert_with(|| children.clone())[i] = Arc::new(art);
         }
     }
     let mut out = n.clone();
     *out.children_mut()? = changed?;
     Some(out)
+}
+
+/// [`materialize_within`] for the art of a whole file: its evaluated paths hold at most
+/// [`vectorcraft_doc::live::MAX_GENERATED`] objects and anchors together.
+pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine) -> Option<Node> {
+    materialize_within(n, doc, linear, &Cell::new(vectorcraft_doc::live::max_generated() as u64))
 }
 
 /// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art. Art that
