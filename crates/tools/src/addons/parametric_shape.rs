@@ -10,13 +10,17 @@
 //!
 //! A parametric shape is an ordinary path that keeps its numbers in one entry of its object data
 //! ([`KEY`]) with a fingerprint of the outline they drew. Moved, turned or scaled by any tool it
-//! stays editable ([`ParametricShape::recover`]); once its anchors are edited it is a plain path.
+//! stays editable ([`DrawnShape::recover`]); once its anchors are edited it is a plain path. A
+//! slice is closed through the shape's center, or drawn open along the outline alone
+//! ([`DrawnShape`]).
 
 use craft_geom::{Affine, BezPath, PathData, Point};
 use craft_pathops::addons::pathtools::shapes::fingerprint;
 pub use craft_pathops::addons::pathtools::shapes::{MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
+pub use vectorcraft_doc::shape_data::KEY;
+use vectorcraft_doc::shape_data::{self, MAX_STORED, SLICE_OPEN};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::guides::DrawSnap;
@@ -25,11 +29,6 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 
 /// The tool's id.
 pub const ID: &str = "parametricShape";
-/// The object data entry that holds a parametric shape's numbers (JSON). The `vc-` prefix marks it
-/// as VectorCraft's own, which SVG export leaves out of the `data-*` attributes it writes.
-pub const KEY: &str = "vc-pathtools-shape";
-/// The longest entry read back (a damaged file's longer one is no shape).
-const MAX_STORED: usize = 4096;
 /// The undo steps' names.
 pub const CREATE: &str = "Parametric Shape";
 pub const EDIT: &str = "Edit Parametric Shape";
@@ -37,13 +36,58 @@ const BLUE: [u8; 3] = [0x4f, 0x9d, 0xff];
 /// How far (px) the rotation handle stands above the shape.
 const STEM_PX: f64 = 24.0;
 
-/// `s` as commands take it and files keep it.
-pub fn to_json(s: &ParametricShape) -> Value {
+/// A parametric shape and how its slice is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawnShape {
+    /// Its numbers.
+    pub shape: ParametricShape,
+    /// Draw a slice without the straight edges to the shape's center (a ring's: across to its
+    /// hole), as open paths along the outline. A shape that is not sliced is drawn whole either way.
+    pub slice_open: bool,
+}
+
+impl DrawnShape {
+    /// `shape` with its slice closed.
+    pub fn closed(shape: ParametricShape) -> Self {
+        Self { shape, slice_open: false }
+    }
+
+    /// The outline on the page; `None` when a number is out of range.
+    pub fn path(&self) -> Option<PathData> {
+        self.shape.path_with_open_slice(self.slice_open)
+    }
+
+    /// Is it cut as a slice that is drawn open?
+    pub fn open_slice(&self) -> bool {
+        self.slice_open && self.shape.sliced()
+    }
+
+    /// The shape `path` is when it is this shape's outline moved, turned or scaled. `moved` is the
+    /// transform an open slice keeps ([`shape_data::moved`]); it counts only when it gives `path`.
+    fn recover(&self, path: &PathData, moved: Affine) -> Option<Self> {
+        let known = if self.open_slice() { self.shape.transformed_with_open_slice(path, moved, true) } else { None };
+        let shape = known.or_else(|| self.shape.recover_with_open_slice(path, self.slice_open))?;
+        Some(Self { shape, ..*self })
+    }
+}
+
+/// `s` as commands take it.
+pub fn to_json(s: &DrawnShape) -> Value {
+    let DrawnShape { shape: s, slice_open } = s;
     json!({
         "kind": s.kind.id(), "center": [s.center.x, s.center.y], "width": s.width, "height": s.height,
         "rotation": s.rotation, "count": s.count, "a": s.a, "b": s.b, "radius": s.radius,
-        "sliceStart": s.slice_start, "sliceEnd": s.slice_end,
+        "sliceStart": s.slice_start, "sliceEnd": s.slice_end, SLICE_OPEN: slice_open,
     })
+}
+
+/// `s` with the numbers `p` gives, as [`apply`] takes them, and its `sliceOpen`.
+pub fn apply_drawn(s: DrawnShape, p: &Value) -> Result<DrawnShape, String> {
+    let slice_open = match p.get(SLICE_OPEN) {
+        Some(v) => v.as_bool().ok_or_else(|| format!("`{SLICE_OPEN}` must be true or false"))?,
+        None => s.slice_open,
+    };
+    Ok(DrawnShape { shape: apply(s.shape, p)?, slice_open })
 }
 
 /// `s` with the numbers `p` gives (as [`to_json`] writes them; any left out stay as they are). A
@@ -91,9 +135,14 @@ pub fn apply(mut s: ParametricShape, p: &Value) -> Result<ParametricShape, Strin
 }
 
 /// What a parametric shape keeps in its object data ([`KEY`]): its numbers and the fingerprint of
-/// `path`, the outline they drew.
-pub fn stored(s: &ParametricShape, path: &PathData) -> String {
+/// `path`, the outline they drew. `sliceOpen` is kept only when it is on.
+pub fn stored(s: &DrawnShape, path: &PathData) -> String {
     let mut v = to_json(s);
+    if !s.slice_open
+        && let Some(fields) = v.as_object_mut()
+    {
+        fields.remove(SLICE_OPEN);
+    }
     v["fp"] = json!(format!("{:016x}", fingerprint(path)));
     v.to_string()
 }
@@ -101,16 +150,24 @@ pub fn stored(s: &ParametricShape, path: &PathData) -> String {
 /// The parametric shape object `n` is, if it is one: a path (not a guide) with a [`KEY`] entry
 /// whose fingerprint is its outline's, or which it is moved, turned or scaled. `None` for any
 /// other object, a damaged entry, or a path whose anchors were edited since.
-pub fn read(n: &Node) -> Option<ParametricShape> {
+pub fn read_drawn(n: &Node) -> Option<DrawnShape> {
     let NodeKind::Path { path, guide: false, .. } = &n.kind else { return None };
     let (_, text) = n.extras().attrs.as_deref()?.data.iter().find(|(k, _)| k == KEY)?;
     if text.len() > MAX_STORED {
         return None;
     }
     let v: Value = serde_json::from_str(text).ok()?;
-    let s = apply(ParametricShape::new(ShapeKind::Polygon, Point::ZERO, 100.0, 100.0), &v).ok()?;
+    let s = apply_drawn(DrawnShape::closed(ParametricShape::new(ShapeKind::Polygon, Point::ZERO, 100.0, 100.0)), &v).ok()?;
     let fp = v.get("fp").and_then(Value::as_str).and_then(|f| u64::from_str_radix(f, 16).ok())?;
-    if fp == fingerprint(path) { Some(s) } else { s.recover(path) }
+    let moved = shape_data::moved(&v)?;
+    // A straight open slice stretched along or across its line can have the same outline with other numbers.
+    let as_drawn = fp == fingerprint(path) && (moved == Affine::IDENTITY || !s.open_slice());
+    if as_drawn { Some(s) } else { s.recover(path, moved) }
+}
+
+/// The numbers of the parametric shape object `n` is ([`read_drawn`]).
+pub fn read(n: &Node) -> Option<ParametricShape> {
+    read_drawn(n).map(|s| s.shape)
 }
 
 /// The values the arrow keys change while drawing: ↑/↓ the first, ←/→ the second.
@@ -241,6 +298,8 @@ pub struct ParametricShapeTool {
     /// What the next shape is (its kind and numbers, and the size and rotation a double-click
     /// gives it: the last drawn one's).
     next: ParametricShape,
+    /// Whether the next shape's slice is drawn open ([`DrawnShape::slice_open`]).
+    slice_open: bool,
     drag: Option<Drag>,
     /// Where the pointer last was during the drag, and the keys held.
     last: (Point, Mods),
@@ -254,6 +313,7 @@ impl Default for ParametricShapeTool {
     fn default() -> Self {
         Self {
             next: ParametricShape::new(ShapeKind::Polygon, Point::ZERO, 100.0, 100.0),
+            slice_open: false,
             drag: None,
             last: (Point::ZERO, Mods::default()),
             raw: Point::ZERO,
@@ -276,6 +336,11 @@ fn shape_at(cx: &ToolContext, p: Point) -> Option<NodeId> {
 }
 
 impl ParametricShapeTool {
+    /// The next shape and how its slice is drawn.
+    fn next_drawn(&self) -> DrawnShape {
+        DrawnShape { shape: self.next, slice_open: self.slice_open }
+    }
+
     /// The shape a drag to `p` with `mods` makes, and the command that makes it.
     fn shaped(&self, drag: &Drag, p: Point, mods: Mods) -> (&'static str, ParametricShape, Option<NodeId>) {
         let fit = |v: f64| v.clamp(MIN_SIZE, MAX_SIZE);
@@ -325,9 +390,13 @@ impl ParametricShapeTool {
     fn preview(&self) -> Option<Action> {
         let drag = self.drag.as_ref()?;
         let (cmd, s, id) = self.shaped(drag, self.last.0, self.last.1);
-        let mut p = to_json(&s);
+        let mut p = to_json(&DrawnShape { shape: s, slice_open: self.slice_open });
         if let Some(id) = id {
             p["id"] = json!(id.0);
+            // A handle's drag keeps the shape's own open or closed slice.
+            if let Some(params) = p.as_object_mut() {
+                params.remove(SLICE_OPEN);
+            }
         }
         Some(Action::Preview(cmd.into(), p))
     }
@@ -429,7 +498,8 @@ impl Tool for ParametricShapeTool {
                 if shape_at(cx, ev.pos).is_some() {
                     return vec![];
                 }
-                let s = ParametricShape { center: self.snap.press(cx, ev.pos, &[], None), ..self.next };
+                let mut s = self.next_drawn();
+                s.shape.center = self.snap.press(cx, ev.pos, &[], None);
                 self.snap.clear();
                 vec![Action::Exec("addon.pathtools.shape.create".into(), to_json(&s))]
             }
@@ -516,7 +586,7 @@ impl Tool for ParametricShapeTool {
 
     /// The next shape's numbers (its size and rotation are a double-click's).
     fn options(&self) -> Value {
-        let mut v = to_json(&self.next);
+        let mut v = to_json(&self.next_drawn());
         if let Some(o) = v.as_object_mut() {
             o.remove("center");
         }
@@ -525,9 +595,9 @@ impl Tool for ParametricShapeTool {
 
     fn set_option(&mut self, key: &str, v: &Value) {
         if key != "center"
-            && let Ok(s) = apply(self.next, &json!({ key: v }))
+            && let Ok(s) = apply_drawn(self.next_drawn(), &json!({ key: v }))
         {
-            self.next = s;
+            (self.next, self.slice_open) = (s.shape, s.slice_open);
         }
     }
 
@@ -539,7 +609,7 @@ impl Tool for ParametricShapeTool {
         if v.is_null() {
             return Err(format!("`{key}` must not be null"));
         }
-        apply(self.next, &json!({ key: v })).map(|_| ())
+        apply_drawn(self.next_drawn(), &json!({ key: v })).map(|_| ())
     }
 
     /// The options together, as [`apply`] takes them: a `kind` given with them sets the kind
@@ -554,7 +624,7 @@ impl Tool for ParametricShapeTool {
                 return Err(format!("`{key}` must not be null"));
             }
         }
-        apply(self.next, &Value::Object(values.clone())).map(|_| ())
+        apply_drawn(self.next_drawn(), &Value::Object(values.clone())).map(|_| ())
     }
 }
 
@@ -577,7 +647,7 @@ mod tests {
         let s = ParametricShape::new(ShapeKind::Star, Point::new(250.0, 250.0), 100.0, 100.0);
         let path = s.path().unwrap();
         let mut n = Node::path(id, path.clone(), Appearance::default_art());
-        n.edit_attrs(|a| a.data.push((KEY.into(), stored(&s, &path))));
+        n.edit_attrs(|a| a.data.push((KEY.into(), stored(&DrawnShape::closed(s), &path))));
         d.insert(Some(l), 0, n).unwrap();
         (d, id)
     }
@@ -728,7 +798,7 @@ mod tests {
         let path = shape.path().unwrap();
         let node = d.node_mut(id).unwrap();
         *node = Node::path(id, path.clone(), Appearance::default_art());
-        node.edit_attrs(|a| a.data.push((KEY.into(), stored(&shape, &path))));
+        node.edit_attrs(|a| a.data.push((KEY.into(), stored(&DrawnShape::closed(shape), &path))));
         let mut sel = Selection::default();
         sel.set([id]);
         let paint = paint();
@@ -791,5 +861,91 @@ mod tests {
         assert!(o.get("center").is_none());
         assert!(apply(t.next, &json!({"center": [1, "x"]})).is_err());
         assert_eq!(apply(t.next, &json!({"rotation": 450})).map(|s| s.rotation), Ok(90.0));
+    }
+
+    #[test]
+    fn the_open_slice_option_goes_to_new_shapes_and_not_to_a_handles_drag() {
+        let (d, id) = doc_with_star();
+        let (none, p) = (Selection::default(), paint());
+        let mut t = ParametricShapeTool::default();
+        assert_eq!(t.options()["sliceOpen"], json!(false));
+        assert!(t.check_option("sliceOpen", &json!("yes")).is_err());
+        t.set_option("sliceOpen", &json!("yes"));
+        assert_eq!(t.options()["sliceOpen"], json!(false));
+        t.set_option("sliceOpen", &json!(true));
+        let c = cx(&d, &none, &p);
+        let acts = t.pointer(&c, &ev(PointerKind::DoubleClick, 50.0, 400.0));
+        let [Action::Exec(_, placed)] = acts.as_slice() else { panic!("{acts:?}") };
+        assert_eq!(placed["sliceOpen"], json!(true));
+        t.pointer(&c, &ev(PointerKind::Down, 50.0, 50.0));
+        let (_, drawn) = preview_of(&t.pointer(&c, &ev(PointerKind::Drag, 80.0, 50.0)));
+        assert_eq!(drawn["sliceOpen"], json!(true));
+        t.pointer(&c, &ev(PointerKind::Up, 80.0, 50.0));
+        assert_eq!(t.options()["sliceOpen"], json!(true));
+        let mut sel = Selection::default();
+        sel.set([id]);
+        let c = cx(&d, &sel, &p);
+        t.pointer(&c, &ev(PointerKind::Down, 300.0, 300.0));
+        let (cmd, edited) = preview_of(&t.pointer(&c, &ev(PointerKind::Drag, 325.0, 310.0)));
+        assert_eq!((cmd.as_str(), edited.get("sliceOpen")), ("addon.pathtools.shape.set", None));
+    }
+
+    /// The straight top edge of a rectangle, cut from it as an open slice.
+    fn open_top_edge() -> Node {
+        let mut shape = ParametricShape::new(ShapeKind::Rectangle, Point::new(100.0, 100.0), 100.0, 60.0);
+        (shape.slice_start, shape.slice_end) = (330.0, 30.0);
+        let s = DrawnShape { shape, slice_open: true };
+        let path = s.path().unwrap();
+        let mut n = Node::path(NodeId(7), path.clone(), Appearance::default_art());
+        n.edit_attrs(|a| a.data.push((KEY.into(), stored(&s, &path))));
+        n
+    }
+
+    #[test]
+    fn a_straight_open_slice_keeps_its_numbers_through_transforms() {
+        let mut n = open_top_edge();
+        assert_eq!(n.path_data().unwrap().anchor_count(), 2);
+        // Only the height changes: the edge keeps its length and direction.
+        n.transform(Affine::scale_non_uniform(1.0, 2.0), false);
+        n.transform(Affine::translate((10.0, 5.0)), false);
+        let s = read_drawn(&n).expect("a stretched and moved slice is still the shape");
+        assert!(s.slice_open);
+        assert!((s.shape.height - 120.0).abs() < 1e-9 && (s.shape.width - 100.0).abs() < 1e-9, "{s:?}");
+        assert!(s.shape.center.distance(Point::new(110.0, 205.0)) < 1e-9, "{s:?}");
+        // An anchor moved: a plain path.
+        n.path_data_mut().unwrap().anchor_mut(0, 1).unwrap().p.x += 3.0;
+        assert_eq!(read_drawn(&n), None);
+    }
+
+    #[test]
+    fn a_stretch_that_leaves_the_edge_in_place_still_changes_the_numbers() {
+        let mut n = open_top_edge();
+        let before = fingerprint(n.path_data().unwrap());
+        // Stretched down from the edge itself, at y = 70.
+        n.transform(Affine::translate((0.0, 70.0)) * Affine::scale_non_uniform(1.0, 2.0) * Affine::translate((0.0, -70.0)), false);
+        assert_eq!(fingerprint(n.path_data().unwrap()), before);
+        let s = read(&n).unwrap();
+        assert!((s.height - 120.0).abs() < 1e-9 && s.center.distance(Point::new(100.0, 130.0)) < 1e-9, "{s:?}");
+        // Mirrored over its own line, it is no shape until it is mirrored back.
+        let mirror = Affine::translate((0.0, 70.0)) * Affine::FLIP_Y * Affine::translate((0.0, -70.0));
+        n.transform(mirror, false);
+        assert_eq!(read(&n), None);
+        n.transform(mirror, false);
+        assert!((read(&n).unwrap().height - 120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn closed_slices_store_no_open_flag_and_a_bad_flag_is_no_shape() {
+        let s = ParametricShape::new(ShapeKind::Ellipse, Point::ZERO, 10.0, 10.0);
+        let path = s.path().unwrap();
+        let entry: Value = serde_json::from_str(&stored(&DrawnShape::closed(s), &path)).unwrap();
+        assert_eq!(entry.get("sliceOpen"), None);
+        let mut n = Node::path(NodeId(7), path, Appearance::default_art());
+        for (key, value) in [("sliceOpen", json!(1)), ("moved", json!([1, 0, 0, 1, 5]))] {
+            let mut bad = entry.clone();
+            bad[key] = value;
+            n.edit_attrs(|a| a.data = vec![(KEY.into(), bad.to_string())]);
+            assert_eq!(read_drawn(&n), None, "{key}");
+        }
     }
 }

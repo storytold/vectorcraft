@@ -887,21 +887,24 @@ fn a_guide_is_not_joined() {
 }
 
 /// The clipping path of a group is not joined, by a click on its end or by `connect`, also when it is a
-/// member of a compound clipping path. The join would remove it, and the group would clip to the art in it.
+/// member of a compound path or a group that clips. The join would remove it, and the group would clip to the
+/// art in it.
 #[test]
 fn a_clipping_path_is_not_joined() {
-    for compound in [false, true] {
+    for holder in ["none", "compound", "group"] {
         let mut s = session();
         let clip = unselected_path(&mut s, "M300 200 L400 200");
         let art = unselected_path(&mut s, "M320 180 L380 220");
         s.edit("Clip", |d, _| {
             let layer = d.layers[0].id;
             let mut mask = d.remove(clip)?;
-            if compound {
+            if holder == "compound" {
                 let look = mask.appearance.clone();
                 let mut whole = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![mask], rule: Default::default() });
                 whole.appearance = look;
                 mask = std::sync::Arc::new(whole);
+            } else if holder == "group" {
+                mask = std::sync::Arc::new(Node::group(d.alloc_id(), vec![mask]));
             }
             std::sync::Arc::make_mut(&mut mask).set_clipping_path(true);
             let children = vec![mask, d.remove(art)?];
@@ -914,7 +917,7 @@ fn a_clipping_path_is_not_joined() {
         click(&mut s, 100.0, 100.0);
         click(&mut s, 303.0, 200.0);
         let drawn = s.doc().unwrap().selection.objects[0];
-        assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(303.0, 200.0), "compound: {compound}");
+        assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(303.0, 200.0), "holder: {holder}");
         let (before, undo) = (paths(&s), undo_steps(&s));
         let p = json!({"id": drawn.0, "connect": {"id": clip.0, "end": "start"}});
         assert!(s.execute("path.quickPen", &p).unwrap_err().to_string().contains("is a clipping path"));
@@ -1364,6 +1367,22 @@ fn a_dragged_last_arc_still_flips() {
     assert_ne!(larger, flipped);
     assert!(larger.anchors.last().unwrap().p.distance(pt(200.0, 400.0)) < 1e-6);
     assert_eq!(undo_steps(&s), undo + 3);
+}
+
+/// `]` with no arc to change sets the turn of the next one. A batch that makes a document, which starts the tool
+/// afresh, and then fails keeps that turn.
+#[test]
+fn a_failed_batch_keeps_the_turn_a_key_set() {
+    let mut s = session();
+    quick_pen(&mut s);
+    key(&mut s, ToolKey::BracketRight);
+    assert_eq!(s.tool_options()["turn"], json!(195.0));
+    let steps = json!([
+        {"command": "file.new", "params": {"width": 100, "height": 100}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(s.tool_options()["turn"], json!(195.0));
 }
 
 /// Dragged back past its start, the last sharp-corner arc stops at 1°.
@@ -2278,6 +2297,7 @@ fn path_quick_pen_draws_on_a_turned_key_where_the_canvas_shows_it() {
 #[test]
 fn drawn_pieces_join_the_points_of_a_turned_key_far_from_the_origin() {
     let mut s = session();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
     let (line, blend) = quarter_turned_line(&mut s, false);
     bend(&mut s, blend, 80.0, 90.0);
     let (mut short, mut added) = (0, 0);

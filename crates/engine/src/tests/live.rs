@@ -49,6 +49,7 @@ fn envelope_options_refuse_a_boolean_given_as_text() {
         ("distortAppearance", json!({"fidelity": 80, "distortAppearance": 1})),
         ("distortLinearGradients", json!({"distortLinearGradients": "true"})),
         ("distortPatternFills", json!({"distortPatternFills": [true]})),
+        ("keepStrokeWeight", json!({"keepStrokeWeight": "true"})),
         ("horizontal", json!({"horizontal": "false"})),
         ("distortAppearance", json!({"distortAppearance": null})),
     ];

@@ -8,24 +8,3 @@ fn app() -> (VectorcraftApp, NodeId, NodeId) {
     app.run("select.all", json!({})).unwrap();
     (app, a, b)
 }
-
-fn bounds(app: &VectorcraftApp, id: NodeId) -> craft_geom::Rect {
-    app.session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap()
-}
-
-/// Click the Arrange Tools item `label`.
-fn click(app: &mut VectorcraftApp, label: &str) {
-    let entries = menus::menu_entries(app);
-    let item = entries.iter().find(|e| e.path == ["Object", "Plug-ins", "Arrange Tools"] && e.label == label).expect(label);
-    let (id, p) = menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
-    menus::invoke(app, &id, p);
-}
-
-/// Replace a numeric field's text and commit by moving focus, without confirming the dialog.
-fn type_number(panel: &mut Harness, label: &str, text: &str) {
-    panel.click(label);
-    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-    panel.type_text(text);
-    panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-    panel.frame();
-}

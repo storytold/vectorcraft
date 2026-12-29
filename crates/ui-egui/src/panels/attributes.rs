@@ -7,14 +7,15 @@
 
 use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Arc;
+pub(crate) use vectorcraft_ui_dialogs::panels::attributes::side_name;
 
 use craft::behavior::{IconId, Mixed, Value as Valued};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Segmented};
-use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{ComboBox, Select};
@@ -125,12 +126,6 @@ fn or_mixed<T>(v: Option<T>) -> Mixed<T> {
     v.map_or(Mixed::Mixed, Mixed::Same)
 }
 
-/// The name a framework label shows for a catalog string written with a trailing colon: the
-/// framework draws the colon itself.
-pub(crate) fn side_name(label: &str) -> String {
-    label.trim_end().trim_end_matches([':', '：']).trim_end().to_owned()
-}
-
 /// A pair of icon segments choosing one of two values (`current`: the targets' value, mixed where
 /// they differ, which picks none); returns the value picked. Each item is the icon, its tip and
 /// the value.
@@ -181,32 +176,37 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         let url = info.url.clone().filter(|u| !u.is_empty());
         let maps = ImageMap::ALL.map(|m| Entry::new(m, m.label()));
-        let name = side_name(tl!("Image Map:"));
-        Field::new(name.clone()).show(ui, |ui, _| {
-            Row::new().wrap(true).show(ui, |ui, _| {
-                // With nothing selected the menu shows None, as for an object without an image map.
-                let map = if has { info.image_map } else { Some(ImageMap::None) };
-                let pick = Select::new(name.clone(), Bind::given(or_mixed(map)), &maps).enabled(has).show(ui);
-                acts.extend(pick.events.committed().map(|m| ("attributes.set", json!({ "imageMap": m }))));
-                let browser = Button::new(tl!("Browser")).enabled(url.is_some()).tooltip(tl!("Open the URL in the web browser")).show(ui);
-                if browser.clicked() {
-                    acts.push(("attributes.openUrl", json!({})));
-                }
-            });
-        });
         // With no recent URLs the options have nothing to list and the chevron does nothing.
         let recent: Vec<Entry<String>> = menu_urls(app).iter().map(|u| Entry::new(u.clone(), u.clone())).collect();
-        let name = side_name(tl!("URL:"));
-        Field::new(name.clone()).show(ui, |ui, _| {
-            let edit = ComboBox::new(name.clone(), Bind::given(or_mixed(info.url.clone())), &recent).enabled(has).edit_target(&target).show(ui);
-            acts.extend(edit.edit.events.committed().map(|u| ("attributes.set", json!({ "url": u }))));
+        FieldGroup::new(tl!("Options")).show(ui, |ui, _| {
+            let name = side_name(tl!("Image Map:"));
+            Field::new(name.clone()).show(ui, |ui, _| {
+                Row::new().wrap(true).show(ui, |ui, _| {
+                    // With nothing selected the menu shows None, as for an object without an image map.
+                    let map = if has { info.image_map } else { Some(ImageMap::None) };
+                    // As wide as its names, so the button stands beside it.
+                    let pick = Select::new(name.clone(), Bind::given(or_mixed(map)), &maps).sizing(Sizing::Content).enabled(has).show(ui);
+                    acts.extend(pick.events.committed().map(|m| ("attributes.set", json!({ "imageMap": m }))));
+                    let browser = Button::new(tl!("Browser")).enabled(url.is_some()).tooltip(tl!("Open the URL in the web browser")).show(ui);
+                    if browser.clicked() {
+                        acts.push(("attributes.openUrl", json!({})));
+                    }
+                });
+            });
+            let name = side_name(tl!("URL:"));
+            Field::new(name.clone()).show(ui, |ui, _| {
+                let field = ComboBox::new(name.clone(), Bind::given(or_mixed(info.url.clone())), &recent).sizing(Sizing::FillWidth);
+                let edit = field.enabled(has).edit_target(&target).show(ui);
+                acts.extend(edit.edit.events.committed().map(|u| ("attributes.set", json!({ "url": u }))));
+            });
         });
     }
     if !part_hidden(app, NOTE_KEY) {
         Divider::horizontal().show(ui);
         let name = side_name(tl!("Note:"));
         Field::new(name.clone()).layout(FieldLayout::Above).show(ui, |ui, _| {
-            let edit = TextField::new(name.clone(), Bind::given(or_mixed(info.note.clone()))).lines(3).enabled(has).edit_target(&target).show(ui);
+            let field = TextField::new(name.clone(), Bind::given(or_mixed(info.note.clone()))).lines(3).sizing(Sizing::FillWidth);
+            let edit = field.enabled(has).edit_target(&target).show(ui);
             acts.extend(edit.events.committed().map(|n| ("attributes.set", json!({ "note": n }))));
         });
     }

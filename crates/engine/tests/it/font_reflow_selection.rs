@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::documentfonts::{Search, apply, looked_in_current_folder};
+use vectorcraft_engine::cmd::documentfonts::{Search, SearchClock, apply, looked_in_current_folder, set_search_clock};
 use vectorcraft_text::{FontDb, test_fonts::named_copy};
 
 fn text(session: &mut Session, id: u64) -> String {
@@ -137,6 +137,7 @@ fn applying_fonts_for_a_background_document_reports_reflow_of_the_active_selecti
     let background = session.add_document(doc, Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned()));
     let st = &session.documents()[background];
     let uid = st.uid;
+    set_search_clock(SearchClock::Fixed(std::time::Duration::ZERO));
     let found = Search::of(st, None).unwrap().read();
 
     assert!(session.set_active(0));
@@ -746,6 +747,7 @@ fn a_failed_document_font_batch_restores_the_type_range() {
     let (mut session, frames, story, _) = story_with_its_last_middle_word_selected(family, true);
     session.doc_mut().unwrap().links_from = Some(folder.join("story.vectorcraft").to_string_lossy().into_owned());
     let before = session.tool_options();
+    set_search_clock(SearchClock::Fixed(std::time::Duration::ZERO));
     let failed = session
         .execute("command.batch", &json!({"commands": [{"command": "text.useDocumentFonts"}, {"command": "select.set", "params": {"ids": "x"}}]}));
     assert!(failed.unwrap_err().to_string().contains("`select.set`"));

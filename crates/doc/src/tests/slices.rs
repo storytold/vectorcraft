@@ -29,9 +29,11 @@ fn holders(rects: &[Rect], p: Point) -> usize {
 fn an_object_slice_follows_its_object_and_numbers_run_by_rows() {
     let mut d = Document::new(300.0, 200.0);
     let a = rect(&mut d, Rect::new(100.0, 50.0, 200.0, 150.0));
-    assert!(d.slice_layout().is_empty(), "no slices, no auto slices");
+    // With Clip to Artboard on, the art is not measured.
+    let layout = |d: &Document| d.slice_layout(|_| panic!("the artboard sets the region"));
+    assert!(layout(&d).is_empty(), "no slices, no auto slices");
     d.node_mut(a).unwrap().extras_mut().slice = Some(Box::default());
-    let lay = d.slice_layout();
+    let lay = layout(&d);
     let own = lay.iter().find(|s| s.id == Some(a)).unwrap();
     assert_eq!((own.source, own.rect), (SliceSource::Object, Rect::new(100.0, 50.0, 200.0, 150.0)));
     // Three rows: the band above, the object's row (left, object, right) and the band below.
@@ -41,10 +43,10 @@ fn an_object_slice_follows_its_object_and_numbers_run_by_rows() {
     assert_eq!(d.slice_name(own), "Untitled-1_03");
     // Moving the object moves its slice.
     d.node_mut(a).unwrap().transform(craft_geom::Affine::translate((-50.0, 0.0)), crate::Scaling::default());
-    assert_eq!(d.slice_layout().iter().find(|s| s.id == Some(a)).unwrap().rect, Rect::new(50.0, 50.0, 150.0, 150.0));
+    assert_eq!(layout(&d).iter().find(|s| s.id == Some(a)).unwrap().rect, Rect::new(50.0, 50.0, 150.0, 150.0));
     // Hidden objects have no slice.
     d.node_mut(a).unwrap().visible = false;
-    assert!(d.slice_layout().is_empty());
+    assert!(layout(&d).is_empty());
 }
 
 /// Insert an empty layer in `parent` (`None`: the top level).
@@ -75,7 +77,7 @@ fn a_layer_slice_covers_the_art_the_layer_and_its_sublayers_show() {
     let c = rect_in(&mut d, nested, Rect::new(200.0, 100.0, 210.0, 110.0));
     d.node_mut(l).unwrap().extras_mut().slice = Some(Box::default());
     let own = |d: &Document| {
-        let laid_out = d.slice_layout().into_iter().find(|s| s.id == Some(l)).map(|s| s.rect);
+        let laid_out = d.slice_layout(Document::art_bounds).into_iter().find(|s| s.id == Some(l)).map(|s| s.rect);
         assert_eq!(laid_out, d.slice_bounds(l), "the layout and the bounds agree");
         laid_out
     };
@@ -95,7 +97,7 @@ fn a_layer_slice_covers_the_art_the_layer_and_its_sublayers_show() {
     // A layer that shows no art has no slice area.
     d.node_mut(b).unwrap().visible = false;
     assert_eq!(own(&d), None);
-    assert!(d.slice_layout().is_empty());
+    assert!(d.slice_layout(Document::art_bounds).is_empty());
     assert!(d.is_slice(l), "the layer keeps its slice options");
 }
 
@@ -167,18 +169,23 @@ fn a_hidden_or_template_layer_has_no_slice_area() {
 fn clip_to_artboard_clips_slices_and_off_covers_the_art() {
     let mut d = Document::new(100.0, 100.0);
     let s = user(&mut d, Rect::new(50.0, 50.0, 150.0, 150.0));
-    let own = |d: &Document| d.slice_layout().into_iter().find(|a| a.id == Some(s)).unwrap().rect;
+    let layout = |d: &Document| d.slice_layout(Document::art_bounds);
+    let own = |d: &Document| layout(d).into_iter().find(|a| a.id == Some(s)).unwrap().rect;
     assert_eq!(own(&d), Rect::new(50.0, 50.0, 100.0, 100.0));
-    let lay = d.slice_layout();
+    let lay = layout(&d);
     let autos: Vec<Rect> = lay.iter().filter(|a| a.source == SliceSource::Auto).map(|a| a.rect).collect();
     assert_eq!(autos.iter().map(|r| r.area()).sum::<f64>(), 100.0 * 100.0 - 50.0 * 50.0);
     d.slices_clip_to_artboard = false;
     assert_eq!(own(&d), Rect::new(50.0, 50.0, 150.0, 150.0));
     // The region is now the slice itself (no art): nothing left for auto slices.
-    assert_eq!(d.slice_layout().len(), 1);
+    assert_eq!(layout(&d).len(), 1);
     rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0));
-    let total: f64 = d.slice_layout().iter().map(|a| a.rect.area()).sum();
+    let total: f64 = layout(&d).iter().map(|a| a.rect.area()).sum();
     assert_eq!(total, 150.0 * 150.0);
+    // The region is as large as the art the caller measures. The slice stays where it is.
+    let wide = d.slice_layout(|_| Some(Rect::new(-50.0, 0.0, 20.0, 20.0)));
+    assert_eq!(wide.iter().map(|a| a.rect.area()).sum::<f64>(), 200.0 * 150.0);
+    assert_eq!(wide.iter().find(|a| a.id == Some(s)).unwrap().rect, own(&d));
 }
 
 #[test]

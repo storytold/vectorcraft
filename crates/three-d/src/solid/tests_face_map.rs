@@ -1,7 +1,7 @@
 use craft_geom::{BezPath, FillRule, PathData, Point, Rect};
 
 use super::super::{Extrude, Facet, PlanarFace, View, extrude, plane};
-use super::{FaceMap, MeshFace, NEAREST, extrude_face_map, extrude_mesh_face, plane_face_map, plane_mesh_face};
+use super::{FaceMap, MeshFace, NEAREST, extrude_face_map, extrude_mesh_face, plane_face_map, plane_mesh_face, revolve_face_map};
 
 fn square() -> (PathData, Rect) {
     let mut b = BezPath::new();
@@ -79,6 +79,39 @@ fn a_plane_has_only_a_front_and_a_hollow_solid_none() {
     let facets = extrude(&path, FillRule::NonZero, bounds, hollow, view).unwrap();
     // A hollow extrusion still draws its sides, and none of them is an end.
     assert!(!facets.is_empty() && facets.iter().all(|f| f.end.is_none()));
+}
+
+/// The two cut faces of a partial sweep lie where their maps take the region between the profile and
+/// the axis, and each is seen when its map says so. A full or hollow sweep has none.
+#[test]
+fn the_cut_faces_of_a_sweep_are_where_their_maps_take_the_profile() {
+    use crate::{Edge, Revolve, revolve_facets};
+    let mut b = BezPath::new();
+    b.move_to((30.0, 0.0));
+    b.line_to((30.0, 50.0));
+    let (path, bounds) = (PathData::from_bezpath(&b), Rect::new(10.0, 0.0, 50.0, 50.0));
+    for edge in [Edge::Left, Edge::Right] {
+        let axis = if edge == Edge::Left { bounds.x0 } else { bounds.x1 };
+        let region = Rect::new(axis.min(30.0), 0.0, axis.max(30.0), 50.0);
+        let mut seen = [0; 2];
+        for (rotation_y, perspective) in [(0.0, 0.0), (50.0, 0.0), (160.0, 80.0), (-60.0, 60.0)] {
+            let o = Revolve { map_runs: true, edge, angle: 200.0, rotation_x: -20.0, rotation_y, perspective, ..Revolve::default() };
+            let facets = revolve_facets(&path, bounds, o).unwrap();
+            for (count, face) in seen.iter_mut().zip([PlanarFace::Front, PlanarFace::Back]) {
+                let map = revolve_face_map(bounds, o, face).unwrap();
+                lands_on(end(&facets, face).unwrap(), &map, corners(region));
+                // Seen, the front shows the profile the way round it is drawn, and the back mirrored.
+                let on_page = corners(region).map(|p| map.to_page(p).unwrap());
+                let drawn_way = (on_page[1] - on_page[0]).cross(on_page[2] - on_page[0]) > 0.0;
+                assert_eq!(map.visible, drawn_way == (face == PlanarFace::Front), "{edge:?} {face:?} at {rotation_y}");
+                *count += usize::from(map.visible);
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 0), "{edge:?}: {seen:?}");
+    }
+    let whole = Revolve::default();
+    let hollow = Revolve { angle: 200.0, cap_ends: false, ..whole };
+    assert!([whole, hollow].iter().all(|o| revolve_face_map(bounds, *o, PlanarFace::Front).is_none()));
 }
 
 #[test]

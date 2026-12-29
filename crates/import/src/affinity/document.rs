@@ -1,10 +1,16 @@
 use super::layout::{master_instances, master_prefix, page_masters};
-use super::master_copies::{CopyCost, MAX_MASTER_COPIES, MasterPart, copy_cost};
+use super::master_copies::{CopyCost, MasterPart, copy_cost, master_copies};
 use super::nodes::rect_of;
+use super::portion::Portion;
 use super::{Affine, Arc, Artboard, Blend, Builder, Document, Kind, Node, NodeKind, Result, af, err};
 
+/// The warning of a document whose master pages are not copied onto every page.
+pub(super) const MASTERS_CUT: &str = "master pages shown on more pages than one import copies them to (left out on the rest)";
+
 impl Builder {
-    pub(super) fn new(k: f64) -> Self {
+    /// A builder of a document with `k` points per document pixel, which gets the import limits of
+    /// `portion`.
+    pub(super) fn in_portion(k: f64, portion: Portion) -> Self {
         Self {
             doc: Document::new(0.0, 0.0),
             warnings: Vec::new(),
@@ -15,9 +21,11 @@ impl Builder {
             cmyk_profile: None,
             cmyk_lut: None,
             working_cmyk: None,
-            overlay_work: vectorcraft_affinity::overlay::MAX_WORK,
-            copy_left: MAX_MASTER_COPIES,
+            overlay_work: portion.chunks.most(vectorcraft_affinity::overlay::MAX_WORK),
+            copy_left: master_copies(portion.chunks),
             master_parts: std::collections::HashMap::new(),
+            memory: portion.memory_check(),
+            no_memory: false,
         }
     }
 
@@ -27,7 +35,12 @@ impl Builder {
         }
     }
 
+    /// Maps `d` into the builder's document. Returns `Ok(())` early if mapping stopped, so the caller
+    /// checks [`Self::finish`].
     pub(super) fn document(&mut self, d: &af::Document) -> Result<()> {
+        if self.stopped() {
+            return Ok(());
+        }
         self.cmyk_profile = d.cmyk_profile.clone();
         // Spreads (Publisher pages) sit side by side, 36 pt apart; a single spread keeps its origin.
         let mut layers = Vec::new();
@@ -39,15 +52,16 @@ impl Builder {
             let before = artboards.len();
             let mut loose: Vec<Arc<Node>> = Vec::new();
             for n in &spread.nodes {
+                let layer_level = matches!(n.kind, Kind::Layer | Kind::Artboard { .. });
+                let art = self.node(n, to_doc, &mut artboards, layer_level, 0);
+                if self.stopped() {
+                    return Ok(());
+                }
                 let top = match &n.kind {
-                    Kind::Layer => self.node(n, to_doc, &mut artboards, true, 0),
-                    Kind::Artboard { .. } => {
-                        self.node(n, to_doc, &mut artboards, true, 0).map(|art| self.layer_of(&n.name, art, n.visible, n.locked))
-                    }
+                    Kind::Layer => art,
+                    Kind::Artboard { .. } => art.map(|art| self.layer_of(&n.name, art, n.visible, n.locked)),
                     _ => {
-                        if let Some(art) = self.node(n, to_doc, &mut artboards, false, 0) {
-                            loose.push(art);
-                        }
+                        loose.extend(art);
                         continue;
                     }
                 };
@@ -60,6 +74,9 @@ impl Builder {
                 layers.push(self.layer_with(None, loose));
             }
             self.master_pages(d, spread, to_doc);
+            if self.stopped() {
+                return Ok(());
+            }
             // Without artboards, each page (or the spread) becomes one.
             if artboards.len() == before {
                 let rects = if spread.pages.is_empty() { vec![spread.bounds] } else { spread.pages.clone() };
@@ -94,6 +111,7 @@ impl Builder {
         if self.doc.artboards.is_empty() {
             return Err(err("the Affinity document has no page with a size"));
         }
+        self.doc.recenter_canvas();
         // Master pages are behind everything on the pages that show them.
         let mut masters = std::mem::take(&mut self.masters);
         masters.sort_by_key(|(m, _)| *m);
@@ -116,12 +134,18 @@ impl Builder {
     /// The master pages `spread`'s pages show, placed on those pages (`to_doc` places the spread).
     /// Each master page shows only the objects on it, moved from its page to the one showing it.
     fn master_pages(&mut self, d: &af::Document, spread: &af::Spread, to_doc: Affine) {
+        if self.stopped() {
+            return;
+        }
         let instances = master_instances(&spread.nodes);
         if instances.is_empty() {
             return;
         }
         let owners = page_masters(&instances, spread.pages.len());
         for (pi, page) in spread.pages.iter().enumerate() {
+            if self.stopped() {
+                return;
+            }
             let Some(&Some((master, first, master_page))) = owners.get(pi) else { continue };
             let Some(m) = d.masters.get(master) else { continue };
             let index = master_page.saturating_add(pi.saturating_sub(first));
@@ -132,7 +156,7 @@ impl Builder {
             let looked = CopyCost { work: parts.len() as u64, pixels: 0 };
             let cost = parts.iter().filter(|p| on_page(&p.bounds)).fold(looked, |c, p| c.plus(p.cost));
             let Some(left) = self.copy_left.minus(cost) else {
-                self.warn("master pages shown on more pages than one import copies them to (left out on the rest)");
+                self.warn(MASTERS_CUT);
                 return;
             };
             self.copy_left = left;
@@ -141,7 +165,9 @@ impl Builder {
             let mut boards = Vec::new();
             self.embedded += 1;
             let mut i = 0;
-            while let Some(p) = parts.get(i).copied() {
+            while !self.stopped()
+                && let Some(p) = parts.get(i).copied()
+            {
                 let Some(n) = m.nodes.get(p.node) else {
                     i += 1;
                     continue;
@@ -155,7 +181,9 @@ impl Builder {
                 }
                 // A layer of the master spread: just its objects on this page.
                 let mut kids: Vec<Arc<Node>> = Vec::new();
-                while let Some(q) = parts.get(i).copied().filter(|q| q.node == p.node) {
+                while !self.stopped()
+                    && let Some(q) = parts.get(i).copied().filter(|q| q.node == p.node)
+                {
                     if on_page(&q.bounds)
                         && let Some(c) = q.child.and_then(|c| n.children.get(c))
                     {
@@ -163,13 +191,16 @@ impl Builder {
                     }
                     i += 1;
                 }
-                if !kids.is_empty() {
+                if !self.stopped() && !kids.is_empty() {
                     let mut g = self.base(n, NodeKind::Group { children: kids, clip: false });
                     g.isolate = n.blend != Blend::PassThrough;
                     art.push(Arc::new(g));
                 }
             }
             self.embedded -= 1;
+            if self.stopped() {
+                return;
+            }
             if art.is_empty() {
                 continue;
             }

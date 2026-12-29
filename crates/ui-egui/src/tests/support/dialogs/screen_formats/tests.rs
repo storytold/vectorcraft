@@ -8,3 +8,11 @@ fn export_panel() -> Panel {
     panel.frame();
     panel
 }
+
+fn fields(panel: &Panel) -> Value {
+    super::super::tests_export::fields(&panel.app())
+}
+
+fn set(panel: &Panel, key: &str, value: Value) {
+    super::super::tests_export::set(&mut panel.app(), key, value);
+}

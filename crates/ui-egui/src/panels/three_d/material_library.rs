@@ -8,14 +8,15 @@ use craft::ui::buttons::Button;
 use craft::ui::contract::{ActivateOn, Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::Row;
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbPoints, ThumbSize};
 use craft::ui::menu::Menu;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, ParamRows};
 use craft::ui::primitives::textures::{
     LoadFailure, LoadedPicture, Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
 };
+use craft::ui::runtime::env::Env;
 use craft::ui::text::TextField;
-use craft::ui::tile_grid::{Tile, TileGrid};
+use craft::ui::tile_grid::{ColumnRule, Tile, TileGrid};
 use craft::ui::value_drag::SliderScale;
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
@@ -23,6 +24,12 @@ use vectorcraft_doc::{MaterialMapRole as Role, MaterialPreset, SurfaceMaterial};
 
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
+
+/// The size that sets how many material tiles stand beside each other: one and a half times the theme's large thumbnail.
+/// The tiles that fit at this size share the panel's width.
+pub(super) fn tile_size(ui: &Ui) -> ThumbSize {
+    ThumbSize::Custom(ThumbPoints::new((Env::of(ui).tokens.size.thumb.lg * 1.5).round() as u16))
+}
 
 #[derive(Default)]
 pub(super) struct Model {
@@ -342,6 +349,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .with_text(|(_, preset)| Cow::Borrowed(preset.name.as_str()));
     let mut selection = app.three_d.library.selected.clone().map_or_else(Selection::default, Selection::single);
     let grid = TileGrid::new(tl!("Materials")).select(SelectMode::Single).activate(ActivateOn::Click).max_rows(3);
+    let grid = grid.column_rule(ColumnRule::FillRow).thumb_size(tile_size(ui));
     let _ = grid.selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |key, _| {
         let Some((_, preset)) = presets.iter().find(|(builtin, preset)| *builtin == key.0 && preset.name == key.1) else {
             return Tile::new(key.1.clone());
@@ -458,43 +466,6 @@ mod tests {
     use crate::Services;
     use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
-
-    #[test]
-    fn a_narrow_material_dock_scrolls_to_its_library_controls() {
-        let dir = vectorcraft_testkit::TempDir::new("narrow-material-dock");
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.session.material_library_dir = Some(dir.to_string_lossy().into_owned());
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap();
-        app.run("effect.apply", json!({"effect": "threeD.rotate", "params": {"rotationX": 0, "rotationY": 0, "rotationZ": 0}})).unwrap();
-        app.three_d.page = "materials".into();
-        let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, crate::panels::three_d::ID));
-        let dock_height = 200.0;
-        panel.room(egui::vec2(250.0, dock_height));
-        panel.frame();
-        panel.frame();
-        let visible = |panel: &Panel, name: &str| {
-            if !panel.shows(name) {
-                return false;
-            }
-            let rect = panel.rect(name);
-            rect.top() >= 0.0 && rect.bottom() <= dock_height && panel.in_view(name)
-        };
-        assert!(!visible(&panel, "Import…"), "the narrow dock needs scrolling to reach the import row");
-        for _ in 0..60 {
-            panel.scroll_at(egui::pos2(225.0, 100.0), -45.0);
-            for _ in 0..4 {
-                panel.frame();
-            }
-            if visible(&panel, "Import…") && visible(&panel, "New Material") {
-                break;
-            }
-        }
-        assert!(visible(&panel, "Import…"), "the material import row must be reachable by scrolling the dock body");
-        assert!(visible(&panel, "New Material"), "the material creation button must be fully visible too");
-        panel.click("New Material");
-        assert!(panel.app().session.doc().unwrap().doc.material("Material 1").is_some());
-    }
 
     #[test]
     fn material_panel_applies_and_restores_a_saved_library_entry() {

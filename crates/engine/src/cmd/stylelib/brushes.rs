@@ -12,6 +12,7 @@ use vectorcraft_doc::style_libs::{art_brushes, unlink_paint};
 use vectorcraft_doc::swatches::{graph_paints, map_node_paints, node_paints, walk_with_masks};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
 
+use super::clipping_paths_on_top;
 use crate::cmd::brushsym::referenced_brush_names;
 use crate::cmd::unique_name;
 
@@ -216,9 +217,11 @@ impl Brushes {
         })
     }
 
-    /// Compare the brushes of document tile `have` and library tile `wanted` in stroke order.
+    /// Compare the brushes of document tile `have` and library tile `wanted` in stroke order, wherever
+    /// each clip keeps its clipping path.
     pub(super) fn match_tile_names(&self, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
-        let (have, wanted) = (tile_brushes(have), tile_brushes(wanted));
+        let (have, wanted) = (clipping_paths_on_top(have), clipping_paths_on_top(wanted));
+        let (have, wanted) = (tile_brushes(&have), tile_brushes(&wanted));
         have.len() == wanted.len() && have.into_iter().zip(wanted).all(|(kept, name)| self.matches_name(kept, name))
     }
 

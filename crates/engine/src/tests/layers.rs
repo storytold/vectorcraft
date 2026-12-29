@@ -34,7 +34,6 @@ fn highlight_by_search(st: &mut DocState, p: &Value) -> Value {
         st.active_layer = Some(layer);
     }
     st.layer_rows = rows;
-    st.revision += 1;
     json!({ "rows": st.layer_rows.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
@@ -53,7 +52,8 @@ fn highlight_pair(n: usize) -> (Session, Session, Vec<NodeId>, NodeId) {
 
 /// On 3,000 rows `layer.highlight` gives what [`highlight_by_search`] gives: the same rows in the
 /// same order, the same current layer and the same returned rows, with repeated, unknown and
-/// toggled ids.
+/// toggled ids, and when type is measured again before a call. The command itself gives the
+/// document one new revision each time.
 #[test]
 fn layer_highlight_matches_a_search_of_the_rows_for_each_id() {
     let (mut cmd, mut search, sq, sub) = highlight_pair(3_000);
@@ -69,12 +69,26 @@ fn layer_highlight_matches_a_search_of_the_rows_for_each_id() {
         highlight_params(sq.iter().rev().step_by(2).chain(&sq[..10]).copied(), "set"),
         highlight_params(Vec::new(), "set"),
     ];
-    for p in &steps {
-        let r = run(&mut cmd, "layer.highlight", p.clone());
+    for (i, p) in steps.iter().enumerate() {
+        if i == 4 {
+            // Not measured yet: as after a font change, type is measured before the next command.
+            cmd.doc().unwrap().doc.type_measured.set(0);
+        }
+        // The revisions the command itself gives: measuring type before it gives one too.
+        let mut revisions = 0;
+        let highlight = |s: &mut Session, spec: &CommandSpec, p: &Value| -> Result<Value> {
+            assert_ne!(s.doc()?.doc.type_measured.get(), 0, "type is measured before the command");
+            let before = s.doc()?.revision;
+            let r = crate::cmd::run_spec(s, spec, p)?;
+            revisions = s.doc()?.revision - before;
+            Ok(r)
+        };
+        let r = cmd.execute_with("layer.highlight", p, highlight).unwrap();
         let expected = highlight_by_search(search.doc_mut().unwrap(), p);
         let (a, b) = (cmd.doc().unwrap(), search.doc().unwrap());
         assert_eq!(r, expected, "{}", p["mode"]);
-        assert_eq!((&a.layer_rows, a.active_layer, a.revision), (&b.layer_rows, b.active_layer, b.revision), "{}", p["mode"]);
+        assert_eq!((&a.layer_rows, a.active_layer), (&b.layer_rows, b.active_layer), "{}", p["mode"]);
+        assert_eq!(revisions, 1, "{}", p["mode"]);
     }
 }
 

@@ -214,8 +214,10 @@ impl Node {
     /// Returns whether this is an unclipped container with no members that add selection bounds.
     /// `painted` indicates that an enclosing container paints along its members.
     pub fn all_group_members_hidden(&self, painted: bool) -> bool {
-        matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
-            && self.drawn_children().all(|child| child.adds_no_selection_bounds(painted || self.appearance.paints_members()))
+        matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && {
+            let painted = painted || self.appearance.paints_members();
+            self.drawn_children().all(|child| child.adds_no_selection_bounds(painted))
+        }
     }
 
     /// Returns whether this member contributes no selection bounds. A clip group or clip layer
@@ -248,7 +250,7 @@ impl Node {
     /// object or a guide shows nothing. An unclipped group or layer shows art when a member it
     /// draws does ([`Node::drawn_children`], an Image Trace object's source image in its source
     /// view included) or when its appearance paints a member's shape. A clip group or layer shows
-    /// art when a member after its clipping path does, when the clipping path paints a background,
+    /// art when a member other than its clipping path does, when the clipping path paints a background,
     /// fill or stroke, or when the group's own appearance draws a fill or stroke. Any other object
     /// shows art.
     pub fn shows_art(&self) -> bool {
@@ -266,8 +268,8 @@ impl Node {
                 self.drawn_children().any(|child| child.shows_drawn_art() || (paints_members && child.has_member_shape()))
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let Some((clip, members)) = children.split_first() else { return false };
-                if members.iter().any(|child| child.shows_art()) || self.appearance.has_drawn_fill() || self.appearance.has_drawn_stroke() {
+                let Some((clip, mut members)) = crate::split_clipping_path(children) else { return false };
+                if members.any(|child| child.shows_art()) || self.appearance.paints_members() {
                     return true;
                 }
                 let paint = clip.clip_paint();
@@ -339,7 +341,7 @@ impl Node {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if !(selection && a == Affine::IDENTITY) => {
-                let clip = children.first()?;
+                let (clip, _) = crate::split_clipping_path(children)?;
                 // A live object lays its copies out again when it moves, so the shapes of one that
                 // clips only in part are evaluated where `a` places it.
                 let laid_out_again = || !frame && a != Affine::IDENTITY && clip.holds_clip_in_part();
@@ -752,7 +754,7 @@ mod tests {
         let mut group = Node::group(d.alloc_id(), vec![bar]);
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         let contour = GradientPaint {
-            contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+            contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() }),
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
         };
         group.appearance = Appearance::basic(Paint::Gradient(Box::new(contour)), Paint::None, 0.0).into();

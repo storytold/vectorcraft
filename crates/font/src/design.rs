@@ -90,6 +90,7 @@ impl<const N: usize> From<[(char, (BezPath, u16)); N]> for Letters {
     }
 }
 
+use crate::vertical::Measured;
 use craft_geom::{CubicBez, PathEl, Shape};
 use write_fonts::{
     FontBuilder,
@@ -99,7 +100,7 @@ use write_fonts::{
             VariationSelector,
         },
         gdef::Gdef,
-        glyf::{GlyfLocaBuilder, Glyph, SimpleGlyph},
+        glyf::{Bbox, GlyfLocaBuilder, Glyph, SimpleGlyph},
         head::{Flags, Head, MacStyle},
         hhea::Hhea,
         hmtx::{Hmtx, LongMetric},
@@ -408,15 +409,16 @@ fn add_positioning(
     font: &mut FontBuilder<'_>,
     ids: &BTreeMap<char, u16>,
     input: &str,
-    anchors: &crate::components::Anchors,
+    plan: &crate::opentype::Plan,
     mut gdef: Option<Gdef>,
 ) -> Result<(), String> {
     use write_fonts::tables::{
-        gpos::{Gpos, PairPosFormat1, PairSet, PairValueRecord, PositionLookup, ValueRecord},
+        gpos::{Gpos, PairPos, PairPosFormat1, PairSet, PairValueRecord, PositionLookup, ValueRecord},
         layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, LookupList, Script, ScriptList, ScriptRecord},
     };
     use write_fonts::types::GlyphId16;
     let mut pairs = BTreeMap::new();
+    let anchors = &plan.anchors;
     let positions_marks = anchors.positions_marks();
     let invalid = "Enter pairs as AV -60, To -30 using mapped characters.";
     for (a, b, value) in parse_pairs(input)? {
@@ -430,6 +432,8 @@ fn add_positioning(
     }
     let mut features = Vec::new();
     let mut lookups = Vec::new();
+    // A shaper takes the first subtable that has the pair, so the individual pairs come before the classes.
+    let mut subtables: Vec<PairPos> = Vec::new();
     if !pairs.is_empty() {
         let n = pairs.len() as u16;
         let power = n.ilog2() as u16;
@@ -444,17 +448,28 @@ fn add_positioning(
                 ValueRecord::default(),
             ));
         }
-        let flags = if positions_marks { LookupFlag::IGNORE_MARKS } else { LookupFlag::empty() };
         let coverage = sets.keys().copied().collect();
-        let pos = PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect());
-        lookups.push(PositionLookup::Pair(Lookup::new(flags, vec![pos.into()])));
-        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
+        subtables.push(PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect()).into());
         font.add_raw(Tag::new(b"kern"), words.into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>());
     }
-    if let Some((lookup, classes)) = anchors.positioning(ids) {
-        features.push(FeatureRecord::new(Tag::new(b"mark"), Feature::new(None, vec![lookups.len() as u16])));
-        lookups.push(lookup);
-        gdef.get_or_insert_with(Gdef::default).glyph_class_def = Some(classes).into();
+    subtables.extend(plan.kerning_classes.positioning(ids)?.map(PairPos::from));
+    if !subtables.is_empty() {
+        let flags = if positions_marks { LookupFlag::IGNORE_MARKS } else { LookupFlag::empty() };
+        lookups.push(PositionLookup::Pair(Lookup::new(flags, subtables)));
+        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
+    }
+    if let Some(marks) = anchors.positioning(ids) {
+        for (tag, added) in [(b"mark", vec![marks.to_base]), (b"mkmk", marks.to_marks)] {
+            if added.is_empty() {
+                continue;
+            }
+            let first = lookups.len() as u16;
+            lookups.extend(added);
+            features.push(FeatureRecord::new(Tag::new(tag), Feature::new(None, (first..lookups.len() as u16).collect())));
+        }
+        let gdef = gdef.get_or_insert_with(Gdef::default);
+        gdef.glyph_class_def = Some(marks.glyph_classes).into();
+        gdef.mark_glyph_sets_def = marks.glyph_sets.into();
     }
     if let Some(gdef) = gdef {
         font.add_table(&gdef).map_err(|e| e.to_string())?;
@@ -486,19 +501,23 @@ pub fn validate_settings(letters: &Letters, family: &str, pairs: &str) -> Result
     validate_layout_settings(letters, pairs)
 }
 
+/// Returns whether a built-in glyph always reserves this name.
+pub fn is_reserved_glyph_name(name: &str) -> bool {
+    matches!(name, "space" | ".notdef") || name == crate::formats::glyph_name(' ')
+}
+
 /// Names used by the generated nominal glyphs and the font's built-in glyphs are reserved.
 pub fn validate_named_glyph_names<'a>(nominal: impl IntoIterator<Item = char>, named: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
     let mut names: std::collections::BTreeSet<_> = nominal.into_iter().map(crate::formats::glyph_name).collect();
-    names.extend(["space".to_owned(), ".notdef".to_owned(), crate::formats::glyph_name(' ')]);
     for name in named {
-        if !names.insert(name.to_owned()) {
+        if is_reserved_glyph_name(name) || !names.insert(name.to_owned()) {
             return Err(format!("Use a distinct glyph name.\n{name}"));
         }
     }
     Ok(())
 }
 
-/// Checks the glyphs and the kerning pairs, as [`validate_settings`] does without a family name.
+/// Checks the glyphs, the kerning pairs and the kerning classes, as [`validate_settings`] does without a family name.
 pub fn validate_layout_settings(letters: &Letters, pairs: &str) -> Result<(), String> {
     if (letters.is_empty() && letters.named_glyphs.is_empty()) || letters.len() + letters.named_glyphs.len() > MAX_MAPPED_GLYPHS {
         return Err(GLYPH_LIMIT_ERROR.into());
@@ -516,9 +535,10 @@ pub fn validate_layout_settings(letters: &Letters, pairs: &str) -> Result<(), St
             return Err(format!("Use a glyph advance within 16,000 font units.\n{name}"));
         }
     }
+    letters.plan.kerning_classes.check_glyphs(letters)?;
     if !pairs.trim().is_empty() {
         let ids = letters.keys().enumerate().map(|(i, &c)| (c, i as u16 + 2)).collect();
-        add_positioning(&mut FontBuilder::new(), &ids, pairs, &letters.plan.anchors, None)?;
+        add_positioning(&mut FontBuilder::new(), &ids, pairs, &letters.plan, None)?;
     }
     Ok(())
 }
@@ -527,8 +547,17 @@ pub(crate) fn compile(letters: &Letters, family: &str, pairs: &str) -> Result<Ve
     sfnt(letters, family, pairs, Flavor::TrueType)
 }
 
-enum Flavor {
+/// Compiles the TrueType font that proofs and previews are drawn from. It has no SVG glyphs.
+pub(crate) fn compile_proof(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
+    sfnt(letters, family, pairs, Flavor::Proof)
+}
+
+/// What a font is compiled for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flavor {
     TrueType,
+    /// A TrueType font that proofs and previews are drawn from.
+    Proof,
     Web,
     Cff,
 }
@@ -600,6 +629,24 @@ pub fn postscript_name(family: &str, style: crate::opentype::Style) -> String {
     format!("{}-{}", family.replace(' ', ""), style.label().replace(' ', ""))
 }
 
+/// The bold, italic and regular bits of `style` in the `head` and `OS/2` tables.
+fn style_flags(style: crate::opentype::Style) -> (MacStyle, SelectionFlags) {
+    let mut mac_style = MacStyle::empty();
+    let mut selection = SelectionFlags::empty();
+    if style.bold() {
+        mac_style |= MacStyle::BOLD;
+        selection |= SelectionFlags::BOLD;
+    }
+    if style.italic() {
+        mac_style |= MacStyle::ITALIC;
+        selection |= SelectionFlags::ITALIC;
+    }
+    if selection.is_empty() {
+        selection |= SelectionFlags::REGULAR;
+    }
+    (mac_style, selection)
+}
+
 fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<Vec<u8>, String> {
     let web = matches!(flavor, Flavor::Web);
     let cff = matches!(flavor, Flavor::Cff);
@@ -612,9 +659,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let version = format!("{major}.{minor:03}");
     let names = [family.to_owned(), label.into(), format!("{version};{ps}"), format!("{family} {label}"), format!("Version {version}"), ps];
     let mut name = Name::new(names.into_iter().enumerate().map(|(i, s)| NameRecord::new(3, 1, 0x409, NameId::new(i as u16 + 1), s.into())).collect());
-    let supplementary_metadata = letters.plan.metadata.fields().any(|(_, _, value)| value.chars().any(|ch| ch > '\u{ffff}'));
+    let supplementary_metadata = letters.plan.metadata.is_supplementary();
     for (id, _, value) in letters.plan.metadata.fields().filter(|(_, _, value)| !value.is_empty()) {
-        let encoding = if value.chars().any(|ch| u32::from(ch) > 0xffff) {
+        let encoding = if crate::metadata::is_supplementary(value) {
             name.name_record.push(NameRecord::new(0, 4, 0, NameId::new(id), value.to_owned().into()));
             10
         } else {
@@ -631,6 +678,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
     let fallback = outline(&missing)?;
     let mut bounds = fallback.bbox;
+    // Every glyph in the order of its number, for the vertical metrics.
+    let measure = |character, width, bbox: Bbox, top| Measured { character, width, bounds: (bbox != Bbox::default()).then_some(bbox), top };
+    let mut measured = vec![measure(None, 600, bounds, None), measure(Some(' '), authored.space_advance, Bbox::default(), None)];
     builder.add_glyph(&fallback).and_then(|b| b.add_glyph(&Glyph::Empty)).map_err(|e| e.to_string())?;
     let mut points = 8;
     let mut contours = 2;
@@ -662,6 +712,8 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         right = right.min((*width as i16).saturating_sub(bbox.x_max));
         ids.insert(ch, metrics.len() as u16);
         metrics.push(LongMetric::new(*width, bbox.x_min));
+        let top = letters.plan.vertical_writing.as_ref().map_or(Ok(None), |vertical| vertical.own_top(ch, path))?;
+        measured.push(measure(Some(ch), *width, bbox, top));
     }
     let mut named_ids = BTreeMap::new();
     for (name, (path, width)) in &letters.named_glyphs {
@@ -682,6 +734,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         right = right.min((*width as i16).saturating_sub(bbox.x_max));
         named_ids.insert(name.clone(), metrics.len() as u16);
         metrics.push(LongMetric::new(*width, bbox.x_min));
+        measured.push(measure(None, *width, bbox, None));
     }
     let count = metrics.len() as u16;
     let (glyf, loca, format) = builder.build();
@@ -723,19 +776,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     if letters.plan.is_variable() {
         flags |= Flags::LSB_AT_X_0;
     }
-    let mut mac_style = MacStyle::empty();
-    let mut selection = SelectionFlags::empty();
-    if style.bold() {
-        mac_style |= MacStyle::BOLD;
-        selection |= SelectionFlags::BOLD;
-    }
-    if style.italic() {
-        mac_style |= MacStyle::ITALIC;
-        selection |= SelectionFlags::ITALIC;
-    }
-    if selection.is_empty() {
-        selection |= SelectionFlags::REGULAR;
-    }
+    let (mac_style, mut selection) = style_flags(style);
     let head = Head {
         flags,
         mac_style,
@@ -769,7 +810,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let avg = metrics.iter().map(|m| u32::from(m.advance)).sum::<u32>() / u32::from(count);
     let ranges = unicode_ranges(ids.keys().copied().chain(['\u{a0}']));
     let code_pages = windows_code_pages(&ids);
-    let kern_context = if pairs.trim().is_empty() { 1 } else { 2 };
+    let kern_context = if pairs.trim().is_empty() && letters.plan.kerning_classes.pairs.is_empty() { 1 } else { 2 };
     let typographic = authored.has_typographic_override();
     let extended = typographic || authored.cap_height.is_some() || authored.x_height.is_some();
     if typographic {
@@ -820,15 +861,16 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     };
     let mut font = FontBuilder::new();
     let gdef = crate::opentype::add_tables(&mut font, &mut name, letters, &ids, &named_ids, cff)?;
+    crate::svg_glyphs::add_table(&mut font, letters, &ids, flavor)?;
     name.name_record.sort();
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))
         .and_then(|f| f.add_table(&Hmtx::new(metrics, vec![])))
         .and_then(|f| f.add_table(&os))
         .and_then(|f| f.add_table(&post))
-        .and_then(|f| f.add_table(&name))
         .and_then(|f| f.add_table(&cmap))
         .map_err(|e| e.to_string())?;
+    font.add_raw(Tag::new(b"name"), letters.plan.metadata.name_table(&name)?);
     if cff {
         font.add_table(&Maxp::new(count)).map_err(|e| e.to_string())?;
         if !letters.plan.is_variable() {
@@ -838,11 +880,22 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
     }
-    add_positioning(&mut font, &ids, pairs, &letters.plan.anchors, gdef)?;
+    if let Some(vertical) = &letters.plan.vertical_writing {
+        vertical.add_tables(&mut font, letters.baseline, &measured, cff)?;
+    }
+    add_positioning(&mut font, &ids, pairs, &letters.plan, gdef)?;
     let bytes = font.build();
     ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     Ok(bytes)
 }
+
+/// The tables that a WOFF2 directory names by number, from 0 (<https://www.w3.org/TR/WOFF2/#table_dir_format>).
+const WOFF2_TAGS: [&[u8; 4]; 63] = [
+    b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post", b"cvt ", b"fpgm", b"glyf", b"loca", b"prep", b"CFF ", b"VORG", b"EBDT",
+    b"EBLC", b"gasp", b"hdmx", b"kern", b"LTSH", b"PCLT", b"VDMX", b"vhea", b"vmtx", b"BASE", b"GDEF", b"GPOS", b"GSUB", b"EBSC", b"JSTF", b"MATH",
+    b"CBDT", b"CBLC", b"COLR", b"CPAL", b"SVG ", b"sbix", b"acnt", b"avar", b"bdat", b"bloc", b"bsln", b"cvar", b"fdsc", b"feat", b"fmtx", b"fvar",
+    b"gvar", b"hsty", b"just", b"lcar", b"mort", b"morx", b"opbd", b"prop", b"trak", b"Zapf", b"Silf", b"Glat", b"Gloc", b"Feat", b"Sill",
+];
 
 fn woff2(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     let invalid = "Invalid TrueType table directory.";
@@ -859,23 +912,11 @@ fn woff2(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     for row in ttf.get(12..12 + 16 * usize::from(count)).ok_or(invalid)?.as_chunks::<16>().0 {
         let offset = u32::from_be_bytes(row[8..12].try_into().map_err(|_| invalid)?) as usize;
         let len = u32::from_be_bytes(row[12..].try_into().map_err(|_| invalid)?);
-        let tag = match &row[..4] {
-            b"cmap" => 0,
-            b"head" => 1,
-            b"hhea" => 2,
-            b"hmtx" => 3,
-            b"maxp" => 4,
-            b"name" => 5,
-            b"OS/2" => 6,
-            b"post" => 7,
-            b"glyf" => 0xc0 | 10,
-            b"loca" => 0xc0 | 11,
-            b"kern" => 19,
-            b"GPOS" => 27,
-            _ => 63,
-        };
-        out.push(tag);
-        if tag == 63 {
+        let index = WOFF2_TAGS.iter().position(|tag| row.starts_with(*tag)).unwrap_or(WOFF2_TAGS.len()) as u8;
+        // The glyph tables are stored as they are, which is their transform version 3.
+        let transform = if matches!(&row[..4], b"glyf" | b"loca") { 0xc0 } else { 0 };
+        out.push(transform | index);
+        if index == 63 {
             out.extend_from_slice(&row[..4]);
         }
         for shift in [28, 21, 14, 7, 0] {
@@ -1115,6 +1156,18 @@ mod tests {
     use craft_geom::Shape;
 
     #[test]
+    fn built_in_glyph_names_are_reserved_without_any_nominal_glyphs() -> Result<(), String> {
+        for name in [".notdef", "space", "uni0020"] {
+            assert!(is_reserved_glyph_name(name));
+            assert!(validate_named_glyph_names([], [name]).is_err());
+        }
+        assert!(!is_reserved_glyph_name("uni0041"));
+        validate_named_glyph_names([], ["uni0041", "space.alt"])?;
+        assert!(validate_named_glyph_names(['A'], ["uni0041"]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn windows_code_page_requires_printable_repertoire() {
         let mut ids: BTreeMap<_, _> = ('!'..='~')
             .chain('\u{a1}'..='\u{ff}')
@@ -1156,6 +1209,21 @@ mod tests {
         let mut actual = Vec::new();
         brotli::BrotliDecompress(&mut &web[pos..], &mut actual).map_err(|e| e.to_string())?;
         assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    /// The directory numbers the tables that the WOFF2 specification lists and spells out the others.
+    #[test]
+    fn a_web_font_names_known_tables_by_number() -> Result<(), String> {
+        let tags = [b"COLR", b"CPAL", b"HVAR", b"SVG ", b"glyf"];
+        let mut font = vec![0, 1, 0, 0, 0, tags.len() as u8, 0, 0, 0, 0, 0, 0];
+        for tag in tags {
+            font.extend(tag);
+            // An empty table: the checksum, the offset and the length.
+            font.extend([0; 12]);
+        }
+        let web = woff2(&font, (1, 0))?;
+        assert!(web[48..].starts_with(b"\x22\0\x23\0\x3fHVAR\0\x24\0\xca\0"), "{:?}", &web[48..]);
         Ok(())
     }
 

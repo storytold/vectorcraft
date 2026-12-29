@@ -7,7 +7,7 @@
 //! `meshPoints` option, which a solid fill colour recolours), and selecting touched type objects
 //! whole; Shift adds, Alt subtracts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use craft_geom::Point;
 #[cfg(test)]
@@ -163,12 +163,9 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     // type on a path), respecting clipping masks, visibility, locks, and isolation (#15512).
     let touched = has_text.then(|| loop_touched(cx, poly));
     if let Some(ids) = &touched {
+        let mut taken: HashSet<NodeId> = hits.iter().map(|(h, _)| *h).collect();
         for &id in ids {
-            if cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
-                && editable(id)
-                && cx.doc.is_visible(id)
-                && !hits.iter().any(|(h, _)| *h == id)
-            {
+            if cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) && editable(id) && cx.doc.is_visible(id) && taken.insert(id) {
                 hits.push((id, BTreeSet::new()));
             }
         }
@@ -178,9 +175,28 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     // A mesh selected only through a group around it stays selected when none of its points was
     // picked: the loop takes nothing of it away.
     let kept: BTreeSet<NodeId> = inside.iter().map(|(id, _)| *id).filter(|id| sub && !cx.selection.contains(*id) && !mesh.picks(*id)).collect();
+    let new_points = add && !sub && inside.iter().any(|point| !mesh.selection().contains(point));
     for (id, any) in mesh.lasso(&inside, add, sub) {
         if any != sub && !kept.contains(&id) {
             hits.push((id, BTreeSet::new()));
+        }
+    }
+    // What the loop adds joins the mesh points picked before.
+    if add && !sub && !mesh.selection().is_empty() {
+        let new_to_selection = || {
+            if hits.is_empty() {
+                return false;
+            }
+            let selected: BTreeSet<_> = cx.selection.objects.iter().copied().collect();
+            // `anchors` holds the ends of selected segments too, and the loop picks those ends themselves.
+            hits.iter().any(|(id, refs)| {
+                !selected.contains(id)
+                    || cx.selection.segments.contains_key(id)
+                    || cx.selection.anchors.get(id).is_some_and(|held| !refs.is_subset(held))
+            })
+        };
+        if new_points || new_to_selection() {
+            mesh.join_selection();
         }
     }
     let items: Vec<Value> = hits.iter().map(|(id, v)| json!({ "id": id.0, "anchors": anchors_json(v) })).collect();
@@ -257,6 +273,12 @@ impl Tool for LassoTool {
     }
     fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
         self.mesh.keep(picked);
+    }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.mesh.joins_selection()
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.mesh.set_joins_selection(join);
     }
 
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
