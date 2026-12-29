@@ -22012,6 +22012,11 @@ fn a_live_blend_takes_the_text_wrap_options_of_its_drawn_steps() {
         assert_eq!(wraps, what != "none", "{what}: {first:?}");
         let r = legacy_read(&format!("q\n{blend}*w\n{area}{square}*W\nQ\n"));
         assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), wraps, "{what}: {:?}", r.warnings);
+        // In wraparound text, the type used as a mask moves below the blend.
+        let r = legacy_read(&format!("*w\n{blend}{area}{square}*W\n"));
+        let mut lives = false;
+        r.doc.layers.iter().for_each(|l| l.walk(&mut |n| lives |= matches!(n.kind, NodeKind::Blend { .. })));
+        assert!(!(lives && wraps), "{what}, in wraparound text");
         // Area type below the blend in its layer wraps around the outline of each step, so they stay. The kind of the
         // type in a text slot is known once the layers are read, and options wait for it.
         let (slot, area_slot, area) = (slot_object(0), slot_object(1), wrapped_area("0"));

@@ -1433,8 +1433,8 @@ struct Reader<'a> {
     /// The groups that stand for a layer's art or for a sublayer, as their marks say, while they may be
     /// Objects on Path groups ([`Self::waits_for_records`]).
     waiting_groups: HashMap<NodeId, LayerMark>,
-    /// Has the outermost open layer had type that can wrap around the objects above it: area type, or a text slot,
-    /// whose kind isn't known yet?
+    /// Has the outermost open layer, or the open opacity mask, had type that can wrap around the objects above it:
+    /// area type, or a text slot, whose kind isn't known yet?
     type_in_layer: bool,
     /// The transparency that each legacy text object in a compound path was painted with, or was given after the text that
     /// was never updated whose whole art it is, while it has none from a container. Under a second opacity mask that needs a

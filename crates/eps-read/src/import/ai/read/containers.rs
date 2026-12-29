@@ -87,7 +87,11 @@ impl<'a> Reader<'a> {
             self.count_open_image();
         }
         let base = if matches!(kind, Kind::Obj(_)) { self.stack.len() } else { self.frames.last().map_or(0, |f| f.base) };
+        // Type outside an opacity mask doesn't wrap around the mask's art.
+        let type_in_layer = self.type_in_layer;
+        self.type_in_layer &= !matches!(kind, Kind::Mask);
         self.frames.push(Frame {
+            type_in_layer,
             kind,
             children: Vec::new(),
             hidden,
@@ -3213,6 +3217,7 @@ impl<'a> Reader<'a> {
     pub(super) fn end_mask(&mut self) -> Result<(), String> {
         self.end_path_quietly();
         let mut f = self.close("X+", |k| matches!(k, Kind::Mask))?;
+        self.type_in_layer = f.type_in_layer;
         self.closed_mask_notes = Some(f.notes);
         self.take_wraparound_looks(&mut f.children, &mut f.clips)?;
         // The mask's art is one level under the object it masks.
@@ -3869,6 +3874,13 @@ impl<'a> Reader<'a> {
         self.frames.iter().any(|f| matches!(f.kind, Kind::Mask))
     }
 
+    /// May the document have type below the object read next that can wrap around it: type read before it
+    /// ([`Self::type_in_layer`]), or the type of the wraparound text it is in, which can move below it
+    /// ([`Self::end_wraparound`])?
+    fn type_may_be_below(&self) -> bool {
+        self.type_in_layer || self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Mask)).any(|f| matches!(f.kind, Kind::Wrap))
+    }
+
     /// A blend's record read: the blend's own art (the group of its key objects and spine, on `%_`
     /// lines) and its drawn steps (the group after it) become one live blend, or, where they can't,
     /// the drawn steps stay, without the blend's own art drawn over them (see [`super::blend`]).
@@ -3897,6 +3909,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.unread_blend_ended(false);
+        let type_below = self.type_may_be_below();
         let roles = &self.blend_roles;
         let Some(f) = self.frames.last_mut() else { return };
         // Text of an older format version with no art is neither: it leaves the document.
@@ -3935,7 +3948,7 @@ impl<'a> Reader<'a> {
         // type below them, which may wrap around the outline of each.
         let live = record.and_then(|record| {
             let wrap = if crate::import::ai::blend::has_wrap_options(&steps) {
-                if self.type_in_layer {
+                if type_below {
                     return None;
                 }
                 Some(steps.found_text_wrap()?)
@@ -7162,6 +7175,29 @@ mod tests {
         assert!(reader.type_shape(&kids, &[0], false).is_some(), "in a group of a layer");
         reader.pattern = Some(super::super::types::PatternHead::default());
         assert!(reader.type_shape(&kids, &[0], false).is_none(), "directly in a pattern's art");
+    }
+
+    /// Type wraps around the art after it in its layer and in an opacity mask apart from the other. The type of
+    /// wraparound text may also move below the art before it there.
+    #[test]
+    fn type_of_a_layer_is_not_below_the_art_of_an_opacity_mask() {
+        let mut reader = Reader::new(&[]);
+        reader.open(Kind::Layer(Box::default()), false).unwrap();
+        for (in_layer, in_mask) in [(false, true), (true, false)] {
+            reader.type_in_layer = in_layer;
+            reader.open(Kind::Obj(Box::default()), true).unwrap();
+            reader.open(Kind::Mask, true).unwrap();
+            assert!(!reader.type_may_be_below(), "type in the layer: {in_layer}");
+            reader.type_in_layer = in_mask;
+            assert_eq!(reader.type_may_be_below(), in_mask);
+            reader.end_mask().unwrap();
+            assert_eq!(reader.type_may_be_below(), in_layer);
+            reader.close("", |k| matches!(k, Kind::Obj(_))).unwrap();
+        }
+        reader.type_in_layer = false;
+        reader.open(Kind::Wrap, false).unwrap();
+        reader.open(Kind::Group, false).unwrap();
+        assert!(reader.type_may_be_below());
     }
 
     /// A filled path that winds with the letters of type, with the fill rule `rule`.
