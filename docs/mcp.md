@@ -14245,7 +14245,8 @@ transparency stay as they are. Art at 0% opacity and a see-through path made int
 that holds no other transparency stays as it is, and so does the art below it. Art at 0% opacity counts where it changes
 what is drawn: in a knockout group, on a page with Knockout Group on, in a live object, and in a group or layer with
 effects, or with a fill or stroke of its own that paints the shapes of its members. An object with text wrap options in
-a group counts too, and so does art in a group with those options. Guides in `ids` are left alone. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
+a group counts too, and so does art in a group with those options. Guides in `ids` are left alone, and
+the command fails when `ids` holds nothing but guides, hidden objects and locked objects. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
 white, which blend modes do not read; over nothing, keeping alpha, with `preserveAlpha: true`), plus one image where gradients, patterns, images,
 opacity masks or raster effects reach (clipped to those regions with `clipComplexRegions`, a rectangle without).
 A region where one linear or radial gradient fill (not dithered) is the only such art is a path filled with that
