@@ -281,6 +281,10 @@
 //! - `kept-renderer`: a renderer in a `static` that is no `KeptRenderer`, so it keeps the objects of
 //!   documents that are closed ([`kept_renderer`]).
 //!
+//! `cleared-cache` also reads code that ships, for work that every frame repeats: a cache of textures that is
+//! emptied when it is full, so a window with more pictures than its limit makes them all again
+//! ([`cleared_cache`]).
+//!
 //! One rule reads code that ships, for a panic that only a busy system shows:
 //! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
 //!   system can start no more threads ([`thread_spawn`]).
@@ -372,6 +376,7 @@ mod bare_refusal;
 mod cache_key;
 pub mod catalog_rows;
 mod clamped_param;
+mod cleared_cache;
 mod clock_step;
 mod color_presence;
 mod command_params;
@@ -609,6 +614,7 @@ pub enum Rule {
     DroppedNotes,
     ForeignHref,
     EnglishLabel,
+    ClearedCache,
     IdleFrame,
     ComplexType,
     FixedChunks,
@@ -715,6 +721,7 @@ impl Rule {
         Rule::DroppedNotes,
         Rule::ForeignHref,
         Rule::EnglishLabel,
+        Rule::ClearedCache,
         Rule::IdleFrame,
         Rule::ComplexType,
         Rule::FixedChunks,
@@ -821,6 +828,7 @@ impl Rule {
             Rule::DroppedNotes => "dropped-notes",
             Rule::ForeignHref => "foreign-href",
             Rule::EnglishLabel => "english-label",
+            Rule::ClearedCache => "cleared-cache",
             Rule::IdleFrame => "idle-frame",
             Rule::ComplexType => "complex-type",
             Rule::FixedChunks => "fixed-chunks",
@@ -1072,6 +1080,9 @@ impl Rule {
             Rule::EnglishLabel => {
                 "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
             }
+            Rule::ClearedCache => {
+                "keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that this frame has not drawn: a window that shows more pictures than the limit makes all of them again on each frame"
+            }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
             Rule::ComplexType => {
                 "give a part of the type a name, with a `type` alias or a struct: Clippy fails the build on a type this complex (`type_complexity`)"
@@ -1190,9 +1201,9 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`,
-/// `dropped-notes`, `foreign-href` and `english-label`, which read the code that ships too, and of
-/// `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a later call or
-/// statement can lead to it.
+/// `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the function starts to
+/// make textures, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose
+/// hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1214,6 +1225,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::DroppedNotes
             | Rule::ForeignHref
             | Rule::EnglishLabel
+            | Rule::ClearedCache
             | Rule::IdleFrame
     )
 }
@@ -3971,6 +3983,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
+    hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
     hits.extend(fixed_chunks::hits(&file));

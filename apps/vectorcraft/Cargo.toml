@@ -37,7 +37,6 @@ craft = { workspace = true, features = ["ui", "ui-app", "settings", "automation"
 craft-nightly = { workspace = true }
 eframe = { workspace = true, features = ["clipboard", "default_fonts", "wayland", "x11"] }
 egui = { workspace = true }
-egui_extras = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 

@@ -1262,7 +1262,6 @@ fn main() -> std::process::ExitCode {
                 #[cfg(windows)]
                 host_services::install_clipboard_focus(ctx);
                 window_frame::install_caption_layout(ctx, |key| std::env::var(key).ok());
-                egui_extras::install_image_loaders(ctx);
                 host.clone().install(ctx);
                 // After the runtime's plugins, so the reader reads the cursor they set for each frame.
                 let wayland_pen = wayland_reader.map(|reader| reader.start(ctx));

@@ -788,6 +788,14 @@ The rule does not report a copy of part of the bytes. It does not find a copy na
 
 The rule follows the imports of the file, and the type aliases, structs and enums that the file declares. It does not follow a type that another file declares or that a path names through an inline module (`preview::Cache`), and it does not read `crates/render`. It takes the arguments of a type of the file as held, so it also reports `WeakHandle<Renderer>` after `type WeakHandle<T> = Weak<T>;`. It does not find a renderer that is held in another way, such as the ones of the canvas and the render workers: the code that runs when a document closes (`crates/ui-egui/src/closed_memory.rs`) has to empty each of those by itself. When a renderer draws no part of a document, write `// test-lint: allow kept-renderer <reason>` on the line above the `static`.
 
+### Texture caches emptied when they are full
+
+`cleared-cache` also reads the code that ships. It reports a `clear()` anywhere in the then block of a fullness check such as `if cache.len() > 256` or `if (cache.len()) == MAX`, including inside nested blocks and closures. Equality with a literal zero is left out. A window that shows more pictures than the limit then makes all of them again on each frame, also when nobody touches the app. Keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that the frame has not drawn.
+
+The rule checks the declared types of the list and the values added to it. It looks for `TextureHandle` or a name that starts or ends with `Texture`, excluding known metadata types such as `TextureId` and `TextureOptions`. An added value also counts if it keeps the result of a `load_texture` call, including a texture loaded inside `map` and stored in a local. It does not find a limit that another function checks, a texture added through `entry`, or a map that is replaced with a new one. When the cache can be emptied, write `// test-lint: allow cleared-cache <reason>` on the line above the `clear()`.
+
+`idle_floating_windows_make_no_textures` in `crates/ui-egui-tests-panels/src/panel_docking/idle_textures.rs` starts with a document showing one rectangle. It opens Layers and Properties in windows of their own, and in separate runs it opens Layers and a document in windows of their own. It checks for texture uploads, missing textures, changes in textures held, and queued uploads or frees while the scene is idle.
+
 ### Threads that cannot start
 
 `thread-spawn` also reads the code that ships. It reports `std::thread::spawn` and the `spawn` of a `std::thread::scope`, called or passed on as a value (`jobs.map(thread::spawn)`). Both panic when the system can start no more threads. Start the thread with `std::thread::Builder::new().spawn(…)`, or with `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on the current thread, or report that it cannot be done.
@@ -1075,8 +1083,9 @@ in the code:
 | `while x < end { x += step }` on floats (`while_float`, a nursery lint) | count the passes first and loop over the count, or `#[allow(clippy::while_float, reason = "…")]` on the loop with what limits its passes |
 | `std::env::args()` (`disallowed-methods` in `clippy.toml`) | `std::env::args_os()`: `args` panics on an argument that is not Unicode |
 | `TcpStream::try_clone()` (`disallowed-methods` in `clippy.toml`) | read and write through one handle: `&TcpStream` implements `Read` and `Write`, and `BufReader::get_ref` returns the stream it reads. On Windows, child processes inherit the copy and hold the connection open after it is closed |
+| egui image loaders, image constructors, image widgets and buttons, and `include_image!` (`disallowed-methods` and `disallowed-macros` in `clippy.toml`) | the icons of `craft_ui`, or `egui::Image::from_texture`. egui's loaders remake an image drawn at more than one size when windows with different pass counts are open |
 
-The last three also apply to tests and examples.
+The last four also apply to tests and examples.
 
 `clippy.toml` allows `unwrap`, `expect` and `panic` inside `#[test]` and `#[cfg(test)]` code.
 Integration tests (`tests/it/main.rs` and the test files that are binaries of their own), examples

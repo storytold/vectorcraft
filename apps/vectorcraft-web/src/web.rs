@@ -177,7 +177,6 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, language, Some(Arc::new(crate::fonts::BrowserFetcher)));
                 vectorcraft_ui_egui::panels::properties::install_tool_draft_input(ctx);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
-                egui_extras::install_image_loaders(ctx);
                 let files = {
                     let ctx = ctx.clone();
                     let files = BrowserFiles::new(move || ctx.request_repaint());
