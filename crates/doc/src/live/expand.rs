@@ -299,6 +299,12 @@ pub(super) struct Plane {
     piece: f64,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many paths planes have cut and mapped on this thread ([`Plane::move_shape`]).
+    static CUT_ON_PLANE: Cell<usize> = const { Cell::new(0) };
+}
+
 impl Plane {
     /// The plane `own` of an object whose flat art is `art`, inside art on the plane `around`. An
     /// object whose two maps do not make one together keeps its own.
@@ -347,6 +353,8 @@ impl Plane {
     fn move_shape(&self, n: &mut Node) {
         match &mut n.kind {
             NodeKind::Path { path, live, .. } => {
+                #[cfg(test)]
+                CUT_ON_PLANE.set(CUT_ON_PLANE.get() + 1);
                 *path = map_nonlinear(path, self.piece, |p| self.at(p));
                 *live = None;
             }
@@ -609,6 +617,19 @@ impl Warper<'_> {
     fn map_separated(&self, n: &Node, separated: &Node) -> Option<Node> {
         let copies = separated.count_with_masks().saturating_sub(n.count_with_masks());
         if Generating::charge_unplaced(copies) { map_node(separated, self) } else { None }
+    }
+
+    /// Map clip group `n` with the paint of its clipping path as separate art, that path drawn on
+    /// [`Self::plane`] first. The inner `None` is a refusal, and the outer one means that
+    /// [`Hooks::separate_clip_paint`] keeps the group as it is.
+    fn map_clip_paint(&self, n: &Node) -> Option<Option<Node>> {
+        if !self.has_plane_room(|plane| plane.clip_anchors(n), self.prepaid_left()) {
+            return Some(None);
+        }
+        let drawn = self.plane.map(|plane| (plane.with_drawn_clip(n), self.on_page()));
+        let (n, w) = drawn.as_ref().map_or((n, self), |(n, w)| (n, w));
+        let separated = w.hooks.separate_clip_paint.and_then(|h| h(n))?;
+        Some(w.map_separated(n, &separated))
     }
 
     /// Reserve `count` of the placement budget, from the prepaid reservations first.
@@ -972,15 +993,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         return w.map_separated(n, &separated);
     }
     // A bent stroke outline or pattern tile in the clipping path itself would change its region.
-    if w.clip_paint_bends(n) {
-        if !w.has_plane_room(|plane| plane.clip_anchors(n), w.prepaid_left()) {
-            return None;
-        }
-        let drawn = w.plane.map(|plane| (plane.with_drawn_clip(n), w.on_page()));
-        let (n, w) = drawn.as_ref().map_or((n, w), |(n, w)| (n, w));
-        if let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n)) {
-            return w.map_separated(n, &separated);
-        }
+    if w.clip_paint_bends(n)
+        && let Some(mapped) = w.map_clip_paint(n)
+    {
+        return mapped;
     }
     let deeper = w.deeper();
     // Distort Appearance: strokes and geometry effects bend with the art. Those of a tile were
@@ -1324,9 +1340,9 @@ pub fn mesh_warp_image(n: &Node, im: &ImageObject, f: &dyn Fn(Point) -> Point, c
 /// `None` for other objects, for a piece masked by its triangle, and for one whose clipping path is
 /// not a triangle of straight sides.
 pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
-    let NodeKind::Group { children, clip: true } = &n.kind else { return None };
-    let [clip, image] = children.as_slice() else { return None };
-    if n.warp_piece_image().is_none() || image.extras().image_quad.is_some() {
+    let clip = n.clipping_path()?;
+    let image = n.warp_piece_image()?;
+    if n.children()?.len() != 2 || image.extras().image_quad.is_some() {
         return None;
     }
     let [triangle] = clip.path_data()?.subpaths.as_slice() else { return None };
@@ -1347,7 +1363,10 @@ pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
 /// piece without an area and one that `f` takes out of the finite plane stay as they are.
 pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point) {
     let Some(clipped) = warp_piece_corners(n) else { return };
-    let Some([clip, image]) = n.children_mut().map(Vec::as_mut_slice) else { return };
+    // An opened document has the clipping path above the image.
+    let clip_above = n.clipping_path_index() == Some(1);
+    let Some([below, above]) = n.children_mut().map(Vec::as_mut_slice) else { return };
+    let (clip, image) = if clip_above { (above, below) } else { (below, above) };
     let NodeKind::Image(im) = &image.kind else { return };
     let (triangle, xf) = match piece_pixels(im, clipped) {
         Some(pixels) => {
@@ -4644,6 +4663,20 @@ mod tests {
                 assert!(off < 1e-6, "{what}: {xf:?}, not {want_xf:?}");
             }
         }
+        // An opened document has the triangle above its image, marked.
+        let mut opened = piece();
+        let members = opened.children_mut().unwrap();
+        Arc::make_mut(&mut members[0]).set_clipping_path(true);
+        members.reverse();
+        assert_eq!(warp_piece_corners(&opened), Some(triangle));
+        assert_eq!(pieces(on_plane(opened.clone(), map)), pieces(on_plane(piece(), map)), "the triangle above the image");
+        let [mut above, mut below] = [opened, piece()];
+        for n in [&mut above, &mut below] {
+            move_warp_piece(n, &|p| p + Vec2::new(5.0, 7.0));
+        }
+        let moved = |n: &Node| (warp_piece_corners(n).unwrap(), n.warp_piece_image().unwrap().clone());
+        assert_eq!(moved(&above), moved(&below));
+        assert_ne!(moved(&above), moved(&piece()));
         // Drawn at x / (1 + x / 100), the triangle's corner at 43 is at 30, where the flat image has other cells.
         let distorted = pieces(on_plane(piece(), Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.01, 0.0, 1.0]])));
         assert_eq!(distorted.len(), 18, "the same cells of an image that the plane distorts");
@@ -4699,20 +4732,23 @@ mod tests {
             let map = |room: usize, prepaid: usize| {
                 let _budget = PlacementBudget::enter(room, true);
                 let prepaid = Cell::new(prepaid);
-                let mapped = map_node(&n, &on_a_plane(Hooks::default(), Some(&prepaid)));
-                (mapped.map(|n| placement_size(&n)), PlacementBudget::left())
+                let warper = on_a_plane(Hooks::default(), Some(&prepaid));
+                CUT_ON_PLANE.set(0);
+                let mapped = map_node(&n, &warper);
+                (mapped.map(|n| placement_size(&n)), PlacementBudget::left(), CUT_ON_PLANE.get())
             };
-            let size = objects + anchors;
-            assert_eq!(map(size, 0), (Some(size), 0), "{what}");
-            assert_eq!(map(0, size), (Some(size), 0), "{what} paid for by what made it");
-            assert_eq!(map(anchors - 1, 0), (None, anchors - 1), "{what} past the room");
-            assert_eq!(map(anchors - 11, 10), (None, anchors - 11), "{what} past the room and what is paid for");
+            let (size, paths) = (objects + anchors, anchors / one);
+            assert_eq!(map(size, 0), (Some(size), 0, paths), "{what}");
+            assert_eq!(map(0, size), (Some(size), 0, paths), "{what} paid for by what made it");
+            assert_eq!(map(anchors - 1, 0), (None, anchors - 1, 0), "{what} past the room");
+            assert_eq!(map(anchors - 11, 10), (None, anchors - 11, 0), "{what} past the room and what is paid for");
         }
     }
 
-    /// The pieces of an object's fills and strokes, and the clipping path whose stroke bends, are
-    /// drawn on their plane only when a budget that counts anchors has room for them: the hooks that
-    /// take them once they are drawn are not asked otherwise.
+    /// The pieces of an object's fills and strokes, and the clipping path whose stroke bends, are cut
+    /// and drawn on their plane only when a budget that counts anchors has room for them. The hooks
+    /// that take them once they are drawn are not asked otherwise. The art under a marked clipping path
+    /// does not count toward that path.
     #[test]
     fn pieces_and_clipping_paths_are_refused_before_a_plane_cuts_them() {
         let asked = Cell::new(0);
@@ -4729,9 +4765,12 @@ mod tests {
         let of_items = Hooks { item_pieces: Some(&pieces), piece_group_effects: Some(&drawn), ..Default::default() };
         let of_clip = Hooks { appearance: Some(&baked), separate_clip_paint: Some(&drawn), ..Default::default() };
         let clipped = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(square(2)), Arc::new(square(3))], clip: true });
-        // A group whose marked clipping path is above other art.
-        let mut marked = clipped.clone();
-        Arc::make_mut(&mut marked.children_mut().unwrap()[1]).set_clipping_path(true);
+        // A group whose marked clipping path is above art with more anchors.
+        let dense =
+            Node::new(NodeId(4), NodeKind::Compound { children: (10..20).map(|id| Arc::new(square(id))).collect(), rule: Default::default() });
+        let mut clip = square(3);
+        clip.set_clipping_path(true);
+        let marked = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(dense), Arc::new(clip)], clip: true });
         // One whose clipping path is made of pieces.
         let mut clip = Node::group(NodeId(9), vec![Arc::new(square(6)), Arc::new(square(7))]);
         clip.extras_mut().clip_pieces = true;
@@ -4746,13 +4785,16 @@ mod tests {
         for (what, n, hooks, anchors) in cases {
             let asks = |room: usize, counts_anchors: bool| {
                 let _budget = PlacementBudget::enter(room, counts_anchors);
+                let warper = on_a_plane(hooks, None);
                 asked.set(0);
-                let mapped = map_node(&n, &on_a_plane(hooks, None));
+                CUT_ON_PLANE.set(0);
+                let mapped = map_node(&n, &warper);
                 (asked.get(), mapped.is_none() && PlacementBudget::refused())
             };
             assert_eq!(asks(usize::MAX, true), (1, false), "{what}");
             assert_eq!(asks(anchors, true).0, 1, "{what} that just fit");
             assert_eq!(asks(anchors - 1, true), (0, true), "{what} past the room");
+            assert_eq!(CUT_ON_PLANE.get(), 0, "{what} past the room are not cut");
             assert_eq!(asks(anchors - 1, false), (1, false), "{what} in a budget of objects alone");
         }
         // Neither the room nor what is paid for holds the clipping path alone.
@@ -4763,20 +4805,14 @@ mod tests {
             assert_eq!(asked.get(), want, "{prepaid} anchors paid for");
         }
         let art = on_a_plane(Hooks::default(), None).plane.unwrap().with_drawn_clip(&marked);
-        let drawn = art.children().unwrap().iter().map(|c| (c.own_anchors(), c.extras().flat_of.is_some())).collect::<Vec<_>>();
-        assert_eq!(drawn, [(square(2).own_anchors(), true), (one, false)], "the marked path is drawn, and the art under it stays flat");
-    }
-
-    /// A clip group on a plane whose marked clipping path is not its first member counts that path alone,
-    /// however many anchors the art below it has.
-    #[test]
-    fn dense_art_under_a_marked_clipping_path_does_not_refuse_its_group() {
-        let dense = Node::group(NodeId(2), (10..20).map(|id| Arc::new(square(id))).collect());
-        let mut clip = square(3);
-        clip.set_clipping_path(true);
-        let n = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(dense), Arc::new(clip)], clip: true });
-        let plane = on_a_plane(Hooks::default(), None).plane.unwrap();
-        assert_eq!(plane.clip_anchors(&n), square_on_plane());
+        let anchors_and_mark = |c: &Arc<Node>| {
+            let mut anchors = 0;
+            c.walk(&mut |n| anchors += n.own_anchors());
+            (anchors, c.extras().flat_of.is_some())
+        };
+        let drawn = art.children().unwrap().iter().map(anchors_and_mark).collect::<Vec<_>>();
+        let flat = 10 * square(2).own_anchors();
+        assert_eq!(drawn, [(flat, true), (one, false)], "the marked path is drawn, and the art under it stays flat");
     }
 
     #[test]
