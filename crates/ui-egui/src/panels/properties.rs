@@ -13,7 +13,7 @@ use craft::ui::runtime::commands::CommandRef;
 use craft::ui::sections::{HeaderStrength, Panel};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::{LiveShape, Node, NodeKind};
+use vectorcraft_doc::{LiveShape, Node, NodeId, NodeKind};
 
 use super::{first_selected, section};
 use crate::VectorcraftApp;
@@ -658,12 +658,25 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
 /// Whether Merge Live Paint can take the selection: a Live Paint group and something more among the selected objects
 /// it acts on, an outline to merge, and nothing Live Paint refuses.
 fn can_merge_live_paint(app: &VectorcraftApp) -> bool {
-    use vectorcraft_tools::builder::{has_live_paint_outline, is_live_paint, live_paint_takes};
+    use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
     let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
     app.session.active().is_some_and(|st| {
         let nodes = || roots.iter().filter_map(|id| st.doc.node(*id));
-        roots.len() > 1 && nodes().any(is_live_paint) && nodes().all(live_paint_takes) && nodes().any(has_live_paint_outline)
-    })
+        roots.len() > 1 && nodes().any(is_live_paint) && nodes().all(live_paint_takes)
+    }) && shows_live_paint_outline(app, &roots)
+}
+
+/// Whether one of `roots`, the outermost selected objects, has an outline for Live Paint that its own clipping masks
+/// do not hide; memoised per document revision, which a change of the selection raises too.
+fn shows_live_paint_outline(app: &VectorcraftApp, roots: &[NodeId]) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    let key = (st.uid, st.revision);
+    if let Some((_, shows)) = app.canvas.live_paint_outline.get().filter(|(k, _)| *k == key) {
+        return shows;
+    }
+    let shows = roots.iter().filter_map(|id| st.doc.node(*id)).any(vectorcraft_tools::builder::has_live_paint_outline);
+    app.canvas.live_paint_outline.set(Some((key, shows)));
+    shows
 }
 
 /// Whether the selection uses more than one colour (`recolor.colors` lists more than one,

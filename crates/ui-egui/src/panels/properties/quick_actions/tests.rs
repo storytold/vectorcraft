@@ -946,6 +946,21 @@ fn live_paint_merge_needs_a_live_paint_group() {
     assert!(listed_of(&mut app, [merge, "livePaint.release", "livePaint.make"]).contains(&merge));
 }
 
+/// Live Paint › Make is listed for a clip group whose clipping path shows a part of its art, and not for one that hides
+/// all of it, for which the command fails.
+#[test]
+fn live_paint_make_needs_art_that_a_clipping_path_shows() {
+    let mut app = new_app();
+    let make = "livePaint.make";
+    for (mask_x, listed) in [(200.0, false), (40.0, true)] {
+        let (art, mask) = (rect(&mut app, 20.0), rect(&mut app, mask_x));
+        app.run("select.set", json!({"ids": [art, mask]})).unwrap();
+        app.run("object.clippingMask.make", json!({})).unwrap();
+        assert_eq!(listed_of(&mut app, [make]).contains(&make), listed, "a mask at {mask_x}");
+        assert_eq!(app.run(make, json!({})).is_ok(), listed, "a mask at {mask_x}");
+    }
+}
+
 /// More Quick Actions lists Image Trace › Release and Expand for a traced image and not for the image before it.
 #[test]
 fn image_trace_release_is_listed_for_a_trace() {

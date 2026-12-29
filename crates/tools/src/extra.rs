@@ -819,7 +819,7 @@ impl Tool for ShaperTool {
                     // source shape's outline enters Construction mode.
                     let construction =
                         cx.isolation.and_then(|id| cx.doc.node(id)).is_some_and(|n| n.name.as_deref() == Some(vectorcraft_doc::shaper::SOURCES));
-                    let mut params = json!({"point": [ev.pos.x, ev.pos.y], "tolerance": cx.tol(3.0).min(1000.0)});
+                    let mut params = json!({"point": [ev.pos.x, ev.pos.y], "tolerance": cx.tol(3.0).min(1000.0), "outline": cx.outline});
                     if construction {
                         params["source"] = json!(true);
                     }
@@ -838,13 +838,13 @@ impl Tool for ShaperTool {
                     }
                     Some(Recognized::Scribble(_)) => vec![Action::Exec(
                         "shaper.scribble".into(),
-                        json!({"points": pts.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(), "tolerance": cx.tol(4.0)}),
+                        json!({"points": pts.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(), "tolerance": cx.tol(4.0), "outline": cx.outline}),
                     )],
                     None => vec![],
                 }
             }
             PointerKind::DoubleClick => vec![
-                Action::Exec("shaper.select".into(), json!({"point": [ev.pos.x, ev.pos.y], "source": true})),
+                Action::Exec("shaper.select".into(), json!({"point": [ev.pos.x, ev.pos.y], "source": true, "outline": cx.outline})),
                 Action::SwitchTool("selection".into()),
             ],
             _ => vec![],
