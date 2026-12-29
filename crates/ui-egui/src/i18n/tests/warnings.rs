@@ -597,6 +597,7 @@ fn untranslated_report_checks_import_and_export_warnings() {
             ),
         ),
         ("eps-read", "hidden layers have art this can't read ({kinds}), left out of them"),
+        ("engine", "in the files of artboards {names} and {n} more: {text}"),
         ("engine", "{total} font(s) could not be loaded and were left out: {names} and {n} more"),
         ("engine", "blend modes were lost in the PSD layers: art in {what}; {n} more no longer blends with the layers below it"),
         ("eps-read", "hidden layers have art this can't read ({kinds}, {n} more), left out of them"),
