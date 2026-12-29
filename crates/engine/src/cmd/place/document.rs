@@ -30,6 +30,7 @@ use vectorcraft_doc::placed_document::{
 };
 use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
+use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
@@ -899,7 +900,7 @@ fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<(String, Stri
             placed.entry((p.key.clone(), link_folder(&p.link.path).to_owned())).or_insert_with(|| (**p).clone());
         }
     };
-    read.art.walk(&mut add);
+    walk_with_masks(&read.art, &mut add);
     read.doc.visit_placed(|n, _| add(n));
     placed.into_iter().all(|(file, p)| {
         if !seen.insert(file) {
@@ -1712,4 +1713,64 @@ fn needs_reinsert(d: &Document, parent: Option<NodeId>, index: usize) -> bool {
         }
     }
     index.checked_sub(1).and_then(|i| d.children(parent)?.get(i)).is_some_and(|n| n.is_ruler_guide())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::placed_document::{prime_with_inks, read, unread_links};
+    use vectorcraft_doc::{
+        Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PlacedDocument, PlacementOptions,
+    };
+
+    use super::{MIME, is_whole};
+
+    #[test]
+    fn a_placement_in_an_opacity_mask_with_a_missing_link_is_not_whole() {
+        let placement = |name: &str| PlacedDocument {
+            link: LinkInfo::new(format!("{name}.vectorcraft")),
+            key: name.into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+        let inner = placement("is-whole-mask-inner");
+        let outer = placement("is-whole-mask-outer");
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+
+        let mut inner_doc = Document::new(40.0, 20.0);
+        let mut photo = ImageBlob::new("image/png", crate::tests_links::png(1, 1, crate::tests_links::RED));
+        photo.proxy = Some(photo.bytes.clone());
+        inner_doc.images.insert("photo".into(), photo);
+        let image = Node::new(
+            NodeId(1),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "photo".into(),
+                width: 1,
+                height: 1,
+                xf: Affine::IDENTITY,
+                link: Some(LinkInfo::new("missing.png")),
+                placement: PlacementOptions::default(),
+                pixels: None,
+            })),
+        );
+        let inner_blob = ImageBlob::new(MIME, b"mask placement".to_vec());
+        prime_with_inks(&inner, inner_blob.bytes.clone(), None, (inner_doc, image, frame));
+        assert_eq!(unread_links(&read(&inner, &inner_blob.bytes).unwrap().doc), 1);
+
+        let mut doc = Document::new(40.0, 20.0);
+        doc.images.insert(inner.key.clone(), inner_blob);
+        let mask = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(inner)));
+        let mut art = Node::group(NodeId(3), vec![]);
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let outer_read = prime_with_inks(&outer, Arc::new(b"masked art".to_vec()), None, (doc, art, frame));
+
+        assert!(!is_whole(&outer_read, 0, &mut BTreeSet::new()));
+    }
 }
