@@ -353,6 +353,15 @@ fn a_process_plate_overprints_only_with_art_in_its_own_swatch() {
     assert!(plates(&d, vec![square(cyan()), overprinting(ink())]).is_empty());
     assert_eq!(plates(&d, vec![overprinting(cyan()), square(ink())]), BTreeSet::from(["Cyan".to_owned()]));
 
+    // Beside art that knocks out, only the overprinting art is on the part of the plate that overprints.
+    let art = Node::group(NodeId(103), vec![Arc::new(square(cyan())), Arc::new(overprinting(cyan()))]);
+    let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+    let (part, art) = found.without_knockouts(&d, &art, "Cyan").expect("one square knocks out");
+    let (plate, art) = found.plate(&part, &art, "Cyan");
+    let covers: Vec<bool> = art.children().unwrap().iter().map(|n| coverage_at(&plate, (**n).clone()) > 200).collect();
+    assert_eq!(covers, [false, true]);
+    assert!(found.without_knockouts(&d, &overprinting(cyan()), "Cyan").is_none());
+
     // An instance gives its fill to the overprinting art of its symbol.
     d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(overprinting(ink())), dynamic: false }];
     let mut instance = Node::new(NodeId(102), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
