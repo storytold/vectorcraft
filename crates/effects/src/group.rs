@@ -5454,7 +5454,7 @@ thread_local! {
 
     /// Whether each symbol that those calls looked at shows itself, by the address of its art, which the
     /// entry keeps, and its name ([`symbol_shows_itself`]).
-    static SHOW_THEMSELVES: RefCell<ShownSymbols> =RefCell::new(HashMap::new());
+    static SHOW_THEMSELVES: RefCell<ShownSymbols> = RefCell::new(HashMap::new());
 
     /// How often members stayed as they are on this thread because as many [`members_as_drawn`] calls as
     /// may run were running ([`DrawnFrame::enter`]).
