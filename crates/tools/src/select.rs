@@ -54,7 +54,7 @@ use vectorcraft_doc::hit::{
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling, Selection};
-use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, box_bounds_with, placed_image_areas};
+use vectorcraft_effects::preview::{BrushBoxes, Measure, bounds_of_with, box_bounds_with, placed_image_areas, shown_bounds_in_with};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -1331,12 +1331,13 @@ pub(crate) fn scaled_box_size(cx: &ToolContext, angle: f64, k: f64) -> Option<[f
         symbol_art_strokes: cx.scale_strokes && cx.scale_symbol_art_strokes,
         ..Scaling::default()
     };
+    let brushes = BrushBoxes::default();
     let size = measurement_ids(cx).iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| {
         let mut n = n.clone();
         n.transform(Affine::scale(k), scaling);
-        craft_geom::union_opt(acc, bounds_in_with(&symbols, &n, to_local, cx.bounds_measure()))
+        craft_geom::union_opt(acc, shown_bounds_in_with(&symbols, &brushes, &n, to_local, cx.bounds_measure()))
     })?;
-    (!symbols.bounds_work_limit_hit()).then(|| [size.width(), size.height()])
+    (!symbols.bounds_work_limit_hit() && !brushes.spent()).then(|| [size.width(), size.height()])
 }
 
 /// [`selection_box`] where the selection is stored, also for a key that a blend turns: the frame of

@@ -41,9 +41,28 @@ pub(crate) fn brush_art_box_grown(
     if n.opacity <= 0.0 || n.is_guide() || n.is_template() {
         return Ok(Some(None));
     }
-    let mut measure = Measure { doc, left, brush, grow, depth: 0, past_limit: false };
+    let mut measure = Measure { doc, left, brush, grow, depth: 0, past_limit: false, places_image: None, seen: None };
     let art = measure.drawn(n, false);
     if measure.past_limit { Err(PastLimit) } else { Ok(art) }
+}
+
+/// Whether an object draws an image that Transform effects place, whose brush art is left out.
+pub(crate) type PlacesImage<'a> = &'a dyn Fn(&Node) -> bool;
+
+/// [`brush_art_box`] as far as the brush art can be measured: objects in `n` whose art cannot are left
+/// out, and so are the rest once `left` is used up, which it is set to 0 for. The objects that
+/// `places_image` finds are left out too. The box is in the frame of the boxes that `brush` gives.
+pub(crate) fn shown_brush_art_box(doc: &Document, n: &Node, left: &mut usize, brush: BrushBox<'_>, places_image: PlacesImage<'_>) -> Option<Rect> {
+    if n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+        return None;
+    }
+    let grow: Grow<'_> = &|b, _, _| b;
+    let mut measure = Measure { doc, left, brush, grow, depth: 0, past_limit: false, places_image: Some(places_image), seen: None };
+    measure.drawn(n, false);
+    if measure.past_limit {
+        *measure.left = 0;
+    }
+    measure.seen
 }
 
 /// There was more art to look at than the caller's limit.
@@ -57,6 +76,10 @@ struct Measure<'a> {
     depth: usize,
     /// Whether the art did not fit in `left`.
     past_limit: bool,
+    /// For [`shown_brush_art_box`].
+    places_image: Option<PlacesImage<'a>>,
+    /// The boxes of the brushed strokes measured so far.
+    seen: Option<Rect>,
 }
 
 fn brushed(n: &Node) -> bool {
@@ -85,7 +108,8 @@ impl Measure<'_> {
         self.depth += 1;
         let b = self.drawn(n, true);
         self.depth -= 1;
-        b
+        // The objects next to one that cannot be measured still can.
+        if b.is_none() && self.places_image.is_some() && !self.past_limit { Some(None) } else { b }
     }
 
     /// The brush art of `n`, which counts as visible, and with `grow_outer` the room of the raster
@@ -101,12 +125,15 @@ impl Measure<'_> {
         let grow_outer = grow_outer && !crate::has_crop_marks(n);
         let grow = self.grow;
         let around = |b: Rect, fx: &[Effect]| if grow_outer { grow(b, fx, n.id.0) } else { b };
-        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-            let painted = crate::has_painted_effects(n);
-            if !brushed(n) && !painted {
-                return Some(None);
-            }
-            if crate::has_transform_art(n) || painted {
+        let leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        if leaf && !brushed(n) && !crate::has_painted_effects(n) {
+            return Some(None);
+        }
+        if self.places_image.is_some_and(|places| places(n)) {
+            return Some(None);
+        }
+        if leaf {
+            if crate::has_transform_art(n) || crate::has_painted_effects(n) {
                 let art = crate::reshape(Some(self.doc), n, None)?;
                 return Some(self.members(&art)?.map(|b| around(b, &crate::drawn_outer_effects(n, &art))));
             }
@@ -153,7 +180,11 @@ impl Measure<'_> {
             }
             NodeKind::PlacedDocument(p) => {
                 let Some(read) = p.art_read(doc).0 else { return Some(None) };
-                self.take(read.shown_art().count_with_masks())?;
+                let count = read.shown_art().count_with_masks();
+                if self.is_large_without_brushes(count, read.shown_art()) {
+                    return Some(None);
+                }
+                self.take(count)?;
                 if geometry_effects(n).is_empty() {
                     return p.art_in(n, doc).iter().try_fold(None, |b, art| Some(union_opt(b, self.object(art)?)));
                 }
@@ -161,6 +192,21 @@ impl Measure<'_> {
             }
             _ => Some(None),
         }
+    }
+
+    /// Whether looking at the `count` objects of `art`, once to copy it and once for its strokes, would
+    /// use up what is left of [`shown_brush_art_box`] although none of them can draw brush art.
+    fn is_large_without_brushes(&self, count: usize, art: &Node) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        let can_draw = |c: &Node| {
+            brushed(c)
+                || crate::has_painted_effects(c)
+                || matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+        };
+        self.places_image.is_some()
+            && count.saturating_mul(2) > *self.left
+            && art.try_walk(&mut |c| if can_draw(c) { Break(()) } else { Continue(()) }).is_continue()
     }
 
     /// The members of `art`, or `art` itself when it holds none.
@@ -193,6 +239,7 @@ impl Measure<'_> {
                 && st.brush.is_some()
             {
                 let art = (self.brush)(&path.to_bezpath(), &st, self.left);
+                self.seen = union_opt(self.seen, art);
                 all = union_opt(all, art.map(|b| (self.grow)(b, &st.effects, n.id.0)));
                 // Pieces past the count are not made.
                 self.take(1)?;

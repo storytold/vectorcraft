@@ -913,10 +913,12 @@ fn fitted_size(
     };
     // Measure trial resizes before pixel snapping, reshaping area text as the edit does.
     // Pattern-only edits still measure the proposed art transform to find the scale for the tiles.
+    let brushes = effects::preview::BrushBoxes::default();
     let measure_trial = |symbols: &SymbolBoxes<'_>, sx, sy| {
         if symbols.bounds_work_limit_hit() {
             return None;
         }
+        let brushes = brushes.renew();
         #[cfg(test)]
         DRAWN_SIZE_SAMPLES.set(DRAWN_SIZE_SAMPLES.get() + 1);
         let (xf, sc) = trial_transform(sx, sy)?;
@@ -926,7 +928,7 @@ fn fitted_size(
             if placement != Affine::IDENTITY {
                 n.transform(placement, false);
             }
-            bounds = craft_geom::union_opt(bounds, effects::preview::bounds_in_with(symbols, &n, to_local, how));
+            bounds = craft_geom::union_opt(bounds, effects::preview::shown_bounds_in_with(symbols, brushes, &n, to_local, how));
             if symbols.bounds_work_limit_hit() {
                 return None;
             }
@@ -1117,7 +1119,7 @@ fn fitted_size(
             let keeps_copies = !mirrors.contains(&true) && (0..2).all(|axis| drawn_target[axis] != 0.0 || !scalable_axis(axis));
             let step_fit = whole_copies && keeps_copies;
             // An axis with nothing to scale has nothing to turn over.
-            let size = std::array::from_fn(|axis| if mirrors[axis] { drawn_target[axis] } else { drawn_target[axis].abs() });
+            let size: [f64; 2] = std::array::from_fn(|axis| if mirrors[axis] { drawn_target[axis] } else { drawn_target[axis].abs() });
             let fixed_stroke_needs_measure = || {
                 // Page sizing adds a drawn fit for fixed strokes whose margins can change.
                 page && !strokes
@@ -1136,13 +1138,20 @@ fn fitted_size(
             let stroke_only = stroke_axes.into_iter().any(|scales| scales);
             measure_art = reflows_area || preview_fit && (anchors.is_some() || stroke_only || drawn() || fixed_stroke_needs_measure()) || rebuild_fit;
             let fitted = if measure_art {
-                let free = std::array::from_fn(scalable_axis);
+                let free: [bool; 2] = std::array::from_fn(scalable_axis);
                 let oversized = if step_fit {
                     OversizedSide::ProbeLarger { measure: &probe, validate: &validate }
                 } else {
                     OversizedSide::TryMinimum { scale: least, kept: floors.map(|floor| floor.least), retry_empty: extent_grids && keeps_copies }
                 };
-                fit_drawn_size(measure, refi, size, v, free, oversized, closed)
+                // A level line has no height to scale, and the brush art of its scaled stroke changes its
+                // height with its width. When only the width is given, it is fitted alone. The same goes
+                // for the height of an upright line.
+                let follows = (0..2).find(|&axis| strokes && !free[axis] && free[1 - axis] && !given(p, SIDES[axis]));
+                let follows = follows.filter(|_| preview_fit && roots().any(|n| effects::preview::shows_brush_art(&symbols, n)));
+                let sample = |sx, sy| measure(sx, sy).map(|b| follows.map_or(b, |axis| with_side(b, axis, size[axis].abs())));
+                let fit = fit_drawn_size(sample, refi, size, v, free, oversized, closed);
+                if follows.is_some() { fit.and_then(|(sx, sy, _)| Some((sx, sy, craft_geom::reference_point(measure(sx, sy)?, refi)))) } else { fit }
             } else if preview_fit {
                 spans()?.refit(rp, refi, size, closed)
             } else {
@@ -1591,6 +1600,11 @@ fn refit_drawn_box(
         }
     }
     Some(best)
+}
+
+/// `b` with the width (`axis` 0) or the height (`axis` 1) `side`.
+fn with_side(b: Rect, axis: usize, side: f64) -> Rect {
+    if axis == 0 { Rect { x1: b.x0 + side, ..b } } else { Rect { y1: b.y0 + side, ..b } }
 }
 
 /// `best`, or, while `best` misses a tolerance (`met`), a sample of `probes` that meets both

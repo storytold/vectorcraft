@@ -10,6 +10,7 @@ use crate::cmd::edit::outermost;
 use crate::cmd::oncanvas::{holding, stored_move};
 use vectorcraft_doc::hit::{drawn_document, drawn_key_transforms, drawn_transform};
 use vectorcraft_doc::{NodeKind, TextKind};
+use vectorcraft_render::effects::preview::BrushBoxes;
 
 impl Session {
     /// The bounds of `ids` square to the page, as the Transform panel measures them: with Use Preview
@@ -81,23 +82,25 @@ struct Measure {
 }
 
 impl Measure {
-    /// The bounds of `ids`, none inside another, together.
+    /// The bounds of `ids`, none inside another, together. In preview mode they are those of the
+    /// objects measured one at a time, as they are aligned.
     fn bounds(self, d: &Document, ids: &[NodeId]) -> Option<Rect> {
         let d = &*with_placed(d, ids);
-        if !(self.point || self.area) {
-            return effects::preview::bounds_of(d, ids, self.preview);
+        if !(self.point || self.area || self.preview) {
+            return effects::preview::bounds_of(d, ids, false);
         }
-        ids.iter().filter_map(|id| self.of_placed(d, *id)).reduce(|a, b| a.union(b))
+        let brushes = BrushBoxes::default();
+        ids.iter().filter_map(|id| self.of_placed(d, &brushes, *id)).reduce(|a, b| a.union(b))
     }
     /// The bounds of `id`.
     fn of(self, d: &Document, id: NodeId) -> Option<Rect> {
-        self.of_placed(&with_placed(d, &[id]), id)
+        self.of_placed(&with_placed(d, &[id]), &BrushBoxes::default(), id)
     }
     /// The bounds of `id`, which `d` holds where it is drawn. Align to Glyph Bounds takes precedence
     /// for point or area type with ink when enabled for its kind. It measures the original glyph
     /// ink, including the outset of the characters' strokes and of those in inline graphics in
-    /// preview mode. Otherwise use preview or geometric bounds.
-    fn of_placed(self, d: &Document, id: NodeId) -> Option<Rect> {
+    /// preview mode. Otherwise use preview or geometric bounds. `brushes` reads the brushes of `d`.
+    fn of_placed(self, d: &Document, brushes: &BrushBoxes, id: NodeId) -> Option<Rect> {
         if let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind)
             && match t.kind {
                 TextKind::Point => self.point,
@@ -113,7 +116,7 @@ impl Measure {
             let (chars, o) = (t.char_stroke_outsets(), t.char_fill_paint_outset().max(d.symbol_boxes().inline_outset(t)));
             return Some(r.inflate(o.max(chars.x), o.max(chars.y)));
         }
-        effects::preview::bounds_of(d, &[id], self.preview)
+        effects::preview::shown_bounds_of(d, brushes, &[id], self.preview)
     }
 }
 
@@ -265,7 +268,8 @@ fn spacing(p: &Value, cmd: &str) -> Result<Option<f64>> {
 /// `ids`, none inside another, with their bounds, measured by `m`.
 fn items_bounds(d: &Document, ids: &[NodeId], m: Measure) -> Vec<(NodeId, Rect)> {
     let d = &*with_placed(d, ids);
-    ids.iter().filter_map(|id| Some((*id, m.of_placed(d, *id)?))).collect()
+    let brushes = BrushBoxes::default();
+    ids.iter().filter_map(|id| Some((*id, m.of_placed(d, &brushes, *id)?))).collect()
 }
 
 /// Move each object of `moves` by its offset on the canvas and each ruler guide of `guides` (id,

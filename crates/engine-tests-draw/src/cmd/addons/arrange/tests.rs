@@ -976,6 +976,28 @@ fn match_turns_art_with_a_moving_effect_about_its_measured_point() {
     assert!((after - before).hypot() < 1e-6, "{before:?} -> {after:?}");
 }
 
+/// The box of a line painted by a scatter brush grows in steps, as copies are added. The copies here are
+/// 10 points wide and are centered 15 and 45 points along the line. A box 35 points wide and high needs a
+/// line too long for one copy, and the second copy makes the box larger. The line then takes the size
+/// by its stroke.
+#[test]
+fn match_sizes_a_scatter_brushed_line_that_cannot_take_the_exact_size() {
+    let mut s = session();
+    s.prefs.use_preview_bounds = true;
+    let dot = rect(&mut s, 0.0, 300.0, 10.0, 10.0);
+    select(&mut s, &[dot]);
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Dots", "params": {"spacing": [300, 300]}})).unwrap();
+    let source = rect(&mut s, 0.0, 0.0, 34.0, 34.0);
+    let target = NodeId(s.execute("path.create", &json!({"d": "M100 100 L250 250"})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[target]);
+    s.execute("brush.apply", &json!({"name": "Dots"})).unwrap();
+    select(&mut s, &[source, target]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "both", "scaleStrokes": false})).unwrap();
+    let line = s.doc().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap();
+    assert!((33.0..35.5).contains(&line.width()) && (33.0..35.5).contains(&line.height()), "{line:?}");
+}
+
 #[test]
 fn match_checks_a_pixel_aligned_symbols_measured_point_after_snapping() {
     for size in ["none", "both"] {

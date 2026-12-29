@@ -495,6 +495,30 @@ fn preview_bounds_follow_trimmed_strokes_through_groups_and_symbols() {
     });
 }
 
+/// Transform effects after a Rasterize place its image four times, and only the first of them scales
+/// strokes. Each place enlarges the 10 pt stroke by what that effect does to it there, at most by the
+/// scale of the place, and a place that is smaller narrows it.
+#[test]
+fn each_place_of_an_image_has_the_stroke_its_own_transforms_make() {
+    let mut n =
+        Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
+    n.appearance.effects = vec![
+        Effect { id: crate::RASTERIZE.into(), params: json!({}), visible: true },
+        transform(json!({"scaleH": 200, "scaleV": 200, "copies": 1, "strokes": true})),
+        transform(json!({"scaleH": 300, "scaleV": 300, "copies": 1})),
+        transform(json!({"scaleH": 75, "scaleV": 75})),
+    ];
+    let d = Document::new(200.0, 200.0);
+    let art = crate::preview::drawn_art(&d.symbol_boxes(), &n).expect("the smaller images are measured as art");
+    let mut places: Vec<[f64; 2]> = leaves(&art).iter().map(|c| [c.geometric_bounds().unwrap().width() / 100.0, stroke_of(c).0]).collect();
+    places.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let want = [[0.75, 7.5], [1.5, 15.0], [2.25, 10.0], [4.5, 20.0]];
+    assert_eq!(places.len(), want.len(), "{places:?}");
+    for (place, want) in places.iter().zip(want) {
+        assert!((place[0] - want[0]).abs() < 1e-6 && (place[1] - want[1]).abs() < 1e-6, "{places:?}");
+    }
+}
+
 /// Three strokes, each with three max-detail Roughens (#3578: nearly one effect budget on their
 /// own) before its own Transform effect: their paths keep to one effect budget together, not one
 /// each.

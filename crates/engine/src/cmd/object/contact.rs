@@ -8,7 +8,7 @@ use super::{EngineError, Result};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, kurbo::PathEl};
 use std::cell::Cell;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, SymbolBoxes, cancel};
-use vectorcraft_render::effects;
+use vectorcraft_render::effects::{self, preview::BrushBoxes};
 
 /// Objects whose spans across the axis overlap by no more than this pass each other: edges that
 /// line up exactly overlap by rounding errors.
@@ -37,6 +37,8 @@ pub(super) struct Work {
     left: usize,
     /// The steps since the last look at whether the command was canceled.
     unchecked: usize,
+    /// The brushes of the document, read once for all of its objects.
+    brushes: BrushBoxes,
 }
 
 impl Work {
@@ -45,7 +47,7 @@ impl Work {
     }
 
     pub(super) fn up_to(left: usize) -> Self {
-        Self { left, unchecked: 0 }
+        Self { left, unchecked: 0, brushes: BrushBoxes::default() }
     }
 
     /// Takes `steps` from what is left. An error when there is not that much. Every [`CHECK_EVERY`]
@@ -177,7 +179,10 @@ impl Outline {
     /// limits for one object alone bound how far an outline can go past what is left of `work`.
     pub(super) fn of(doc: &Document, n: &Node, preview: bool, horiz: bool, work: &mut Work) -> Result<Option<Self>> {
         let symbols = doc.symbol_boxes();
-        let shapes = || Shapes { doc, symbols: &symbols, preview, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
+        let brushes = std::mem::take(&mut work.brushes);
+        brushes.renew();
+        let shapes =
+            || Shapes { doc, symbols: &symbols, brushes: &brushes, preview, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
         let (mut drawn, mut boxed) = (shapes(), shapes());
         // In a blend's key, `n` counts where the blend draws it.
         let placed = Some(vectorcraft_doc::hit::drawn_transform(doc, n.id)).filter(|m| *m != Affine::IDENTITY).map(|m| {
@@ -200,7 +205,9 @@ impl Outline {
         };
         cancel::check()?;
         let measured = usize::try_from(symbols.bounds_work_used()).unwrap_or(usize::MAX);
-        let used = [boxed.used(), flattened, measured].into_iter().fold(drawn.used(), usize::saturating_add);
+        let used = [boxed.used(), flattened, measured, brushes.used()].into_iter().fold(drawn.used(), usize::saturating_add);
+        limited |= brushes.spent();
+        work.brushes = brushes;
         work.spend(used.saturating_mul(OUTLINE_STEPS))?;
         let outline = Self::new(outline.unwrap_or_default(), work)?;
         Ok(outline.map(|o| Self { limited: limited || symbols.bounds_work_limit_hit(), ..o }))
@@ -493,6 +500,8 @@ fn add_line(out: &mut Vec<Piece>, line: &[(f64, f64)], closed: bool) {
 struct Shapes<'a, 'd> {
     doc: &'d Document,
     symbols: &'a SymbolBoxes<'d>,
+    /// The brush art that the boxes of brushed strokes take in, in preview.
+    brushes: &'a BrushBoxes,
     preview: bool,
     /// How much of [`MAX_SEGMENTS`] is left, or `None` once the object needed more.
     left: Option<usize>,
@@ -620,7 +629,8 @@ impl Shapes<'_, '_> {
         if self.left.is_none() || !self.read(n) {
             return;
         }
-        let b = if self.preview { effects::preview::visual_bounds(self.symbols, n) } else { n.geometric_bounds_with(self.symbols) };
+        let b =
+            if self.preview { effects::preview::shown_visual_bounds(self.symbols, self.brushes, n) } else { n.geometric_bounds_with(self.symbols) };
         if let Some(b) = b {
             self.add(quad(Affine::IDENTITY, b), true);
         }
@@ -1168,9 +1178,17 @@ mod tests {
     #[test]
     fn a_canceled_outline_stops_at_the_next_member() {
         let (doc, n) = (Document::new(100.0, 100.0), squares(100));
-        let symbols = doc.symbol_boxes();
-        let mut shapes =
-            Shapes { doc: &doc, symbols: &symbols, preview: false, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
+        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
+        let mut shapes = Shapes {
+            doc: &doc,
+            symbols: &symbols,
+            brushes: &brushes,
+            preview: false,
+            left: Some(MAX_SEGMENTS),
+            uncharged: 0,
+            limited: false,
+            found: vec![],
+        };
         canceled(|| shapes.drawn(&n, 0));
         assert!(shapes.found.is_empty());
         assert!(matches!(canceled(|| Outline::of(&doc, &n, false, true, &mut Work::new())), Err(EngineError::Cancelled)));
@@ -1194,9 +1212,17 @@ mod tests {
         let row = squares(50);
         let mut compound = squares(50);
         compound.extras_mut().compound_shape = true;
-        let symbols = doc.symbol_boxes();
-        let shapes =
-            || Shapes { doc: &doc, symbols: &symbols, preview: false, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
+        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
+        let shapes = || Shapes {
+            doc: &doc,
+            symbols: &symbols,
+            brushes: &brushes,
+            preview: false,
+            left: Some(MAX_SEGMENTS),
+            uncharged: 0,
+            limited: false,
+            found: vec![],
+        };
         let (mut area, mut boxed) = (shapes(), shapes());
         area.drawn(&compound, 0);
         boxed.boxed(&row);
@@ -1215,6 +1241,25 @@ mod tests {
         canceled(|| stopped.boxed(&row));
         assert_eq!((over.uncharged, stopped.uncharged), (full + 1, 1));
         assert!(over.found.is_empty() && over.left.is_none() && stopped.left.is_none());
+    }
+
+    /// A brushed stroke with more brush art than one measurement makes counts by its width, and its outline
+    /// is limited, so that the command warns.
+    #[test]
+    fn a_brushed_outline_past_the_brush_art_limit_is_limited() {
+        use craft_geom::SubPath;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let doc = Document::new(100.0, 100.0);
+        for (count, limited) in [(10, false), (effects::MAX_LOOKED_AT + 1, true)] {
+            let points: Vec<Point> = (0..count).map(|i| Point::new((i % 100) as f64, (i % 2) as f64)).collect();
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            let n = Node::path(NodeId(1), PathData::new(vec![SubPath::polyline(&points, false)]), look);
+            let outline = Outline::of(&doc, &n, true, true, &mut Work::new()).unwrap().unwrap();
+            assert_eq!(outline.limited, limited, "{count} anchors");
+        }
     }
 
     /// An instance that scales the strokes in its symbol's art is measured by its placed art. This

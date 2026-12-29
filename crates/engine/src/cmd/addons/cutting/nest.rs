@@ -9,7 +9,7 @@ use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_addons::cutting::nest::{EPS, Sizes, in_aligned_compound, pack, snaps};
 use vectorcraft_doc::{NodeId, Scaling};
-use vectorcraft_render::effects;
+use vectorcraft_render::effects::{self, preview::BrushBoxes};
 
 use super::super::super::edit::selected_roots_to_transform;
 use super::super::super::object::{ensure_stayed_on_drawing_area, keep_compound_aligned, on_drawing_area, transform_node, transform_patterns};
@@ -58,9 +58,10 @@ fn finite(r: &Rect) -> bool {
 
 /// The box `id` is packed by: with `preview`, its visual bounds with geometry effects
 /// ([`effects::preview::bounds_of`]) and the reach of its raster effects, such as shadows, glows
-/// and blurs ([`vectorcraft_render::drawn_bounds`]); else its geometric bounds.
-fn measure(d: &vectorcraft_doc::Document, id: NodeId, preview: bool) -> Option<Rect> {
-    let b = effects::preview::bounds_of(d, &[id], preview).filter(finite)?;
+/// and blurs ([`vectorcraft_render::drawn_bounds`]); else its geometric bounds. `brushes` reads the
+/// brushes of `d`.
+fn measure(d: &vectorcraft_doc::Document, brushes: &BrushBoxes, id: NodeId, preview: bool) -> Option<Rect> {
+    let b = effects::preview::shown_bounds_of(d, brushes, &[id], preview).filter(finite)?;
     if !preview {
         return Some(b);
     }
@@ -91,11 +92,12 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
     // Objects without a finite box (an empty group, empty type) are left where they are and
     // listed as `skipped`.
     let mut skipped = vec![];
+    let brushes = BrushBoxes::default();
     let (items, board): (Vec<(NodeId, Rect)>, Rect) = {
         let d = &s.doc()?.doc;
         let mut items: Vec<(NodeId, Rect)> = Vec::with_capacity(ids.len());
         for id in &ids {
-            match measure(d, *id, preview) {
+            match measure(d, &brushes, *id, preview) {
                 Some(r) => items.push((*id, r)),
                 None => skipped.push(id.0),
             }
@@ -146,7 +148,7 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
                 transform_node(n, *xf, sc, true);
             }
         }
-        items.iter().zip(xfs).map(|((id, _), xf)| xf.and_then(|xf| measure(&t, *id, preview).map(|r| (xf, r)))).collect()
+        items.iter().zip(xfs).map(|((id, _), xf)| xf.and_then(|xf| measure(&t, &brushes, *id, preview).map(|r| (xf, r)))).collect()
     } else {
         vec![None; items.len()]
     };
