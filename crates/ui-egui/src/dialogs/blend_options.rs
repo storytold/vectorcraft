@@ -247,8 +247,14 @@ pub(crate) fn rows(app: &vectorcraft_ui_dialogs::VectorcraftApp) -> ToolRows {
     ToolRows::new(option_params(general_lengths(app)), option_fields(saved.spacing, saved.orientation), save_defaults)
 }
 
+/// The options new blends start with, by the keys of [`rows`]. The Control bar shows them.
+pub(crate) fn defaults(app: &VectorcraftApp) -> Value {
+    let ToolRows { params, fields, .. } = rows(app);
+    Value::Object(form::json_of(&params, &fields))
+}
+
 /// Sets the options new blends start with to the `changed` ones of [`rows`]. No blend changes.
-fn save_defaults(app: &mut vectorcraft_ui_dialogs::VectorcraftApp, _: &str, changed: Map<String, Value>) -> Result<(), String> {
+pub(crate) fn save_defaults(app: &mut vectorcraft_ui_dialogs::VectorcraftApp, _: &str, changed: Map<String, Value>) -> Result<(), String> {
     let ToolRows { params: option_params, mut fields, .. } = rows(app);
     for (key, value) in form::fields_of(&option_params, &changed).iter() {
         fields.set(key, value.clone());

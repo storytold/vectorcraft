@@ -617,6 +617,12 @@ impl CustomShape {
         }
     }
 
+    /// [`CustomShape::read`] for a shape that `n` keeps as one: its live shape or its `vc-shape-tools` entry. A plain
+    /// path that only looks like a star gives none.
+    pub fn read_live(n: &Node) -> Option<Self> {
+        if Self::is_live(n) || Self::entry(n).is_some() { Self::read(n) } else { None }
+    }
+
     /// Note that the anchors of `n` are edited, before its live shape goes, so that its stored or
     /// live shape is not read any more. An edit can be as small as a snap to the pixel grid, or
     /// turn a triangle into its mirror image, which the outline alone does not show

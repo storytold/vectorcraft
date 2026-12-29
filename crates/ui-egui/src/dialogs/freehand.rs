@@ -145,14 +145,18 @@ fn fidelity_round(v: f64) -> f64 {
 /// output, including the value typed or stepped to as a proposal, then its commit, or the cancel that
 /// restores `v`. The Contextual Task Bar shows the Smooth tool's.
 pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> NumberOutput {
+    fidelity_number(Some(v), tool).id_salt(id.to_owned()).show(ui)
+}
+
+/// The Fidelity field of tool `tool` over `v`, for a caller that adds its own id, label or edit target. The Control bar
+/// shows it.
+pub(crate) fn fidelity_number(v: Option<f64>, tool: &str) -> NumberField<'static> {
     let min = vectorcraft_tools::draw2::min_fidelity(tool);
-    NumberField::new(tl!("Fidelity"), Bind::given(Some(v)))
-        .id_salt(id.to_owned())
+    NumberField::new(tl!("Fidelity"), Bind::given(v))
         .range(min..=100.0)
         .unit_kind(fidelity_unit(tool))
         .fixed_decimals(2)
         .stepper(|v, dir, scale| fidelity_step(v, f64::from(dir) * scale))
-        .show(ui)
 }
 
 /// The Fidelity row: a logarithmic slider from the tool's lowest Fidelity to [`FIDELITY_MAX`] with the field at its

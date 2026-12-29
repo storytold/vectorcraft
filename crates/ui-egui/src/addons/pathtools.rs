@@ -74,7 +74,7 @@ const ACTIONS: [(&str, &str); 4] = [
     ("Remove Points, Keep Shape", "addon.pathtools.removeKeepShape"),
 ];
 /// The Extend Path tool's modes, as (value, label).
-const EXTEND_MODES: [(&str, &str); 3] = [("straight", "Straight"), ("bezier", "Stretch Curve"), ("arc", "Arc")];
+pub(crate) const EXTEND_MODES: [(&str, &str); 3] = [("straight", "Straight"), ("bezier", "Stretch Curve"), ("arc", "Arc")];
 
 /// The Anchor Inspector panel's run-only state.
 pub(crate) struct Inspector {
