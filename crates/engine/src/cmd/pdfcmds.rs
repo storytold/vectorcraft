@@ -25,8 +25,8 @@ pub(crate) struct PresetFile {
     pub(crate) presets: Vec<PdfPreset>,
 }
 
-/// The presets of a file, without `tagged`, which no preset keeps.
-fn untagged_presets<'de, D: serde::Deserializer<'de>>(file: D) -> std::result::Result<Vec<PdfPreset>, D::Error> {
+/// The presets of a presets file or of saved preferences, without `tagged`, which no preset keeps.
+pub(crate) fn untagged_presets<'de, D: serde::Deserializer<'de>>(file: D) -> std::result::Result<Vec<PdfPreset>, D::Error> {
     let mut presets = Vec::<PdfPreset>::deserialize(file)?;
     for preset in &mut presets {
         preset.settings.tagged = false;
