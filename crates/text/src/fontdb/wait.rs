@@ -158,18 +158,23 @@ impl FontDb {
 mod tests {
     use super::super::with_deep_stack;
     use super::*;
-    use crate::test_fonts::{HeldScan, held_scan, named_copy};
+    use crate::test_fonts::{HeldScan, held_scan_telling, named_copy};
 
     const FAMILY: &str = "Heldscan Sans";
     const POSTSCRIPT: &str = "HeldscanSans-Regular";
 
     /// A database whose one installed font, [`FAMILY`], is found when the scan is let go.
     fn held(name: &str) -> (FontDb, HeldScan) {
+        held_telling(name, || {})
+    }
+
+    /// [`held`], which calls `started` when a scan starts.
+    fn held_telling(name: &str, started: impl Fn() + Send + Sync + 'static) -> (FontDb, HeldScan) {
         let dir = std::env::temp_dir().join(format!("vc-font-wait-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Held.ttf"), named_copy(true, (FAMILY, "Regular", "Version 1.000", POSTSCRIPT)).unwrap()).unwrap();
-        held_scan(vec![dir])
+        held_scan_telling(vec![dir], started)
     }
 
     /// What lookups answer before the scan ends is not kept as the answer after it. A lookup that
@@ -249,21 +254,33 @@ mod tests {
         let _ = std::fs::remove_file(&file);
     }
 
+    /// Tells the test that the lookup's thread ended, when it panicked too.
+    struct Ended(std::sync::mpsc::Sender<&'static str>);
+
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.send("the lookup ended");
+        }
+    }
+
     #[test]
     fn a_lookup_that_waits_says_so_while_it_does() {
-        let (db, held) = held("waits");
+        let (tell, told) = std::sync::mpsc::channel();
+        let scan = tell.clone();
+        let (db, held) = held_telling("waits", move || {
+            let _ = scan.send("the scan started");
+        });
         let loading = Arc::new(AtomicBool::new(false));
         std::thread::scope(|threads| {
             let wait = FontWait::default().noting(loading.clone());
-            let found = threads.spawn(|| wait.run(|| db.has_family(FAMILY)));
-            let start = std::time::Instant::now();
-            while !loading.load(Ordering::Acquire) {
-                assert!(!found.is_finished(), "the lookup didn't wait for the scan");
-                if start.elapsed() >= std::time::Duration::from_secs(120) {
-                    panic!("the lookup never got to the fonts");
-                }
-                std::thread::yield_now();
-            }
+            let db = &db;
+            let found = threads.spawn(move || {
+                let _ended = Ended(tell);
+                wait.run(|| db.has_family(FAMILY))
+            });
+            // The lookup starts the scan, once it has said that it waits.
+            assert_eq!(told.recv(), Ok("the scan started"), "the lookup didn't wait for the scan");
+            assert!(loading.load(Ordering::Acquire), "the lookup doesn't say that it waits");
             drop(held);
             assert!(found.join().unwrap());
         });
