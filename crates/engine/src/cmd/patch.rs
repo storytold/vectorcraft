@@ -709,6 +709,10 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     if *it.selection != base_selection {
         it.selection = Arc::new(base_selection);
     }
+    // A preview on show was patched as it is. A queued one runs on the patched document.
+    if it.preview_queued {
+        it.keep_preview_on_canvas();
+    }
     st.doc = preview;
     st.selection = selection;
     st.selection.prune(&st.doc);
