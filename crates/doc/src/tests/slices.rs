@@ -1,10 +1,12 @@
 //! Slice layout: object slices follow their objects, clipping, numbering and auto slices.
 
-use craft_geom::{Point, Rect, shapes};
+use std::sync::Arc;
+
+use craft_geom::{BezPath, PathData, Point, Rect, shapes};
 use proptest::prelude::*;
 
 use crate::slices::auto_slices;
-use crate::{Appearance, Document, Node, Slice, SliceOptions, SliceSource};
+use crate::{Appearance, Document, EnvelopeKind, Node, NodeId, NodeKind, RepeatSpec, Slice, SliceOptions, SliceSource};
 
 fn rect(d: &mut Document, r: Rect) -> crate::NodeId {
     let l = d.layers[0].id;
@@ -142,6 +144,210 @@ fn an_object_slice_measures_a_symbol_instance_by_its_art() {
     let shown = Rect::new(20.0, 30.0, 120.0, 80.0);
     assert_eq!(d.object_slices(), [(l, shown), (id, shown)]);
     assert_eq!((d.slice_bounds(id), d.slice_bounds(l)), (Some(shown), Some(shown)));
+}
+
+/// No fill, and a black stroke `width` points wide, or none for 0.
+fn stroked(width: f64) -> Appearance {
+    let stroke = if width > 0.0 { crate::color::Paint::solid(crate::color::Color::BLACK) } else { crate::color::Paint::None };
+    Appearance::basic(crate::color::Paint::None, stroke, width)
+}
+
+/// A sliced rectangle `id` with a stroke `width` points wide.
+fn sliced(id: u64, r: Rect, width: f64) -> Arc<Node> {
+    let mut n = Node::path(NodeId(id), shapes::rectangle(r), stroked(width));
+    n.extras_mut().slice = Some(Box::default());
+    Arc::new(n)
+}
+
+/// The slices of a document whose first layer holds `n`, each the same as the bounds of its slice.
+fn slices_in(n: Node) -> Vec<(u64, Rect)> {
+    let mut d = Document::new(1000.0, 1000.0);
+    let l = d.layers[0].id;
+    d.insert(Some(l), usize::MAX, n).unwrap();
+    let slices = d.object_slices();
+    for (id, r) in &slices {
+        assert_eq!(d.slice_bounds(*id), Some(*r), "slice {}", id.0);
+    }
+    slices.into_iter().map(|(id, r)| (id.0, r)).collect()
+}
+
+/// `got` holds the slices `want`, each side within a thousandth of a point.
+fn assert_slices(what: &str, got: &[(u64, Rect)], want: &[(u64, [f64; 4])]) {
+    let (got_ids, want_ids): (Vec<u64>, Vec<u64>) = (got.iter().map(|s| s.0).collect(), want.iter().map(|s| s.0).collect());
+    assert_eq!(got_ids, want_ids, "{what}");
+    for ((id, r), (_, sides)) in got.iter().zip(want) {
+        for (g, w) in [r.x0, r.y0, r.x1, r.y1].iter().zip(sides) {
+            assert!((g - w).abs() < 1e-3, "{what}, slice {id}: {r:?} is not {sides:?}");
+        }
+    }
+}
+
+/// A compound path or compound shape paints its members with its own stroke, not with theirs.
+#[test]
+fn a_slice_in_a_compound_covers_the_stroke_of_the_compound() {
+    let members = || vec![sliced(101, Rect::new(100.0, 50.0, 200.0, 150.0), 0.0), sliced(102, Rect::new(300.0, 50.0, 400.0, 150.0), 40.0)];
+    let path = Node::new(NodeId(100), NodeKind::Compound { children: members(), rule: craft_geom::FillRule::default() });
+    let mut shape = Node::group(NodeId(100), members());
+    shape.extras_mut().compound_shape = true;
+    for (what, mut compound) in [("compound path", path), ("compound shape", shape)] {
+        compound.appearance = stroked(10.0).into();
+        assert_slices(what, &slices_in(compound), &[(101, [95.0, 45.0, 205.0, 155.0]), (102, [295.0, 45.0, 405.0, 155.0])]);
+    }
+}
+
+/// An envelope that maps `content` onto `to`.
+fn envelope_onto(id: u64, content: Vec<Arc<Node>>, to: Rect) -> Node {
+    let kind = Box::new(EnvelopeKind::top_object(shapes::rectangle(to)));
+    Node::new(
+        NodeId(id),
+        NodeKind::Envelope {
+            content,
+            kind,
+            fidelity: 50.0,
+            editing: false,
+            options: crate::live::EnvelopeOptions::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        },
+    )
+}
+
+/// The slice of a part of an envelope's contents is where the envelope draws the part, in a group and
+/// through a second envelope too.
+#[test]
+fn a_slice_in_an_envelope_covers_the_part_where_the_envelope_draws_it() {
+    let inner = |width: f64| {
+        let left = sliced(101, Rect::new(0.0, 0.0, 50.0, 100.0), width);
+        let right = Arc::new(Node::group(NodeId(110), vec![sliced(102, Rect::new(50.0, 0.0, 100.0, 100.0), width)]));
+        envelope_onto(100, vec![left, right], Rect::new(200.0, 0.0, 400.0, 100.0))
+    };
+    assert_slices("one", &slices_in(inner(0.0)), &[(101, [200.0, 0.0, 300.0, 100.0]), (102, [300.0, 0.0, 400.0, 100.0])]);
+    let outer = envelope_onto(120, vec![Arc::new(inner(0.0))], Rect::new(0.0, 200.0, 100.0, 400.0));
+    assert_slices("two", &slices_in(outer), &[(101, [0.0, 200.0, 50.0, 400.0]), (102, [50.0, 200.0, 100.0, 400.0])]);
+    let wide = slices_in(inner(10.0));
+    assert_eq!(wide.len(), 2);
+    for ((id, r), left) in wide.iter().zip([200.0, 300.0]) {
+        assert!(
+            r.inflate(1e-3, 1e-3).contains_rect(Rect::new(left - 5.0, -5.0, left + 105.0, 105.0)),
+            "slice {id} leaves out some of the stroke: {r:?}"
+        );
+    }
+    // With Distort Appearance the envelope makes the stroke twice as wide across, as it does the art.
+    let mut bent = inner(10.0);
+    if let NodeKind::Envelope { options, .. } = &mut bent.kind {
+        *options = crate::live::EnvelopeOptions::NEW;
+    }
+    let bent = slices_in(bent);
+    assert_eq!(bent.len(), 2);
+    for ((id, r), left) in bent.iter().zip([200.0, 300.0]) {
+        assert!(
+            r.inflate(1e-3, 1e-3).contains_rect(Rect::new(left - 10.0, -5.0, left + 110.0, 105.0)),
+            "slice {id} leaves out some of the bent stroke: {r:?}"
+        );
+    }
+}
+
+/// The slice of a source of a Repeat holds all the copies of that source, and none of it lies past the
+/// outline that clips them.
+#[test]
+fn a_slice_in_a_repeat_covers_the_copies() {
+    let repeat = |spec: RepeatSpec| Node::new(NodeId(100), NodeKind::Repeat(spec));
+    let two = vec![sliced(101, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0), sliced(102, Rect::new(30.0, 0.0, 40.0, 10.0), 0.0)];
+    // Three rows 20 points apart and three columns 50 points apart.
+    let grid = slices_in(repeat(RepeatSpec::grid(two.clone(), 10.0, 10.0)));
+    assert_slices("grid", &grid, &[(101, [0.0, 0.0, 110.0, 50.0]), (102, [30.0, 0.0, 140.0, 50.0])]);
+    // The mirror image across x = 40.
+    let mirror = slices_in(repeat(RepeatSpec::mirror(two.clone(), 90.0, 0.0)));
+    assert_slices("mirror", &mirror, &[(101, [0.0, 0.0, 80.0, 10.0]), (102, [30.0, 0.0, 50.0, 10.0])]);
+    // Across x = 50, the image of the first tile is at 90, and the columns of its grid go right from there.
+    let tiles = Node::new(NodeId(110), NodeKind::Repeat(RepeatSpec::grid(two[..1].to_vec(), 10.0, 10.0)));
+    let nested = slices_in(repeat(RepeatSpec::mirror(vec![Arc::new(tiles)], 90.0, 0.0)));
+    assert_slices("a grid in a mirror", &nested, &[(101, [0.0, 0.0, 140.0, 50.0])]);
+    // Four copies round (5, 105), the first 100 points above it.
+    let radial = slices_in(repeat(RepeatSpec::radial(two[..1].to_vec(), 4, Some(100.0))));
+    assert_slices("radial", &radial, &[(101, [-100.0, 0.0, 110.0, 210.0])]);
+    let outline = Rect::new(0.0, 0.0, 95.0, 65.0);
+    let boundary = Arc::new(Node::path(NodeId(103), shapes::rectangle(outline), stroked(0.0)));
+    let clipped = slices_in(repeat(RepeatSpec::repeater(vec![sliced(101, Rect::new(0.0, 0.0, 10.0, 10.0), 8.0)], boundary)));
+    let [(101, r)] = clipped[..] else { panic!("one slice: {clipped:?}") };
+    assert!(outline.inflate(1e-6, 1e-6).contains_rect(r), "{r:?} is past the outline");
+    assert!(r.width() > 20.0 && r.height() > 20.0, "{r:?} holds one copy only");
+}
+
+/// A radial slice follows the thin path in each copy's axes.
+#[test]
+fn a_slice_in_a_radial_repeat_measures_the_turned_path() {
+    let path = BezPath::from_svg("M 0 0 L 40 40 L 40 41 L 0 1 Z").unwrap();
+    let mut n = Node::path(NodeId(101), PathData::from_bezpath(&path), stroked(0.0));
+    n.extras_mut().slice = Some(Box::default());
+    let spec = RepeatSpec::radial(vec![Arc::new(n)], 3, Some(100.0));
+    let copies = spec.expand(None);
+    assert_eq!(copies.len(), 3);
+    let want = copies.iter().filter_map(Node::geometric_bounds).reduce(|a, b| a.union(b)).unwrap();
+    let got = slices_in(Node::new(NodeId(100), NodeKind::Repeat(spec)));
+    assert_slices("radial path", &got, &[(101, [want.x0, want.y0, want.x1, want.y1])]);
+}
+
+/// A dense grid source exceeds the slice's copy budget, and its slice still covers the mirrored grid.
+#[test]
+fn a_slice_in_a_dense_mirrored_grid_covers_the_relaid_copies() {
+    let anchors = (1 << 14) + 1;
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    for i in 1..anchors {
+        path.line_to((f64::from(i) / 1024.0, f64::from(i % 2)));
+    }
+    let mut n = Node::path(NodeId(101), PathData::from_bezpath(&path), stroked(0.0));
+    assert!(n.own_anchors() > 1 << 14);
+    n.extras_mut().slice = Some(Box::default());
+    let grid = Node::new(NodeId(110), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(n)], 10.0, 10.0)));
+    let spec = RepeatSpec::mirror(vec![Arc::new(grid)], 90.0, 0.0);
+    let copies = spec.expand(None);
+    assert_eq!(copies.len(), 2);
+    let want = copies
+        .iter()
+        .flat_map(|copy| {
+            let NodeKind::Repeat(grid) = &copy.children().unwrap()[0].kind else { panic!("a Grid") };
+            let tiles = grid.expand(None);
+            assert_eq!(tiles.len(), 9);
+            tiles
+        })
+        .filter_map(|tile| tile.geometric_bounds())
+        .reduce(|a, b| a.union(b))
+        .unwrap();
+    let got = slices_in(Node::new(NodeId(100), NodeKind::Repeat(spec)));
+    let [(101, r)] = got[..] else { panic!("one slice: {got:?}") };
+    assert!(r.inflate(1e-6, 1e-6).contains_rect(want), "{r:?} leaves out some of the copies in {want:?}");
+}
+
+/// The slice of an object in a clipped Repeater holds the parts of its copies that show in the outline,
+/// and an object with no such part has no slice.
+#[test]
+fn a_slice_in_a_clipped_repeater_leaves_out_the_copies_that_do_not_show() {
+    for (far, outline) in
+        [(200.0, Rect::new(0.0, 0.0, 10.0, 10.0)), (200.0, Rect::new(95.0, 0.0, 115.0, 10.0)), (30.0, Rect::new(3.0, 4.0, 150.0, 90.0))]
+    {
+        let pair = vec![sliced(101, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0), sliced(102, Rect::new(far, 0.0, far + 10.0, 10.0), 0.0)];
+        let boundary = Arc::new(Node::path(NodeId(103), shapes::rectangle(outline), stroked(0.0)));
+        let spec = RepeatSpec::repeater(vec![Arc::new(Node::group(NodeId(110), pair))], boundary);
+        let mut want: Vec<(u64, Option<Rect>)> = vec![(101, None), (102, None)];
+        for art in spec.expand(None) {
+            art.walk(&mut |n| {
+                // Each copy of the group.
+                let Some(copy) = n.children().filter(|c| c.len() == 2 && c.iter().all(|c| matches!(c.kind, NodeKind::Path { .. }))) else { return };
+                for ((_, shown), member) in want.iter_mut().zip(copy) {
+                    let b = member.geometric_bounds().expect("a square").intersect(outline);
+                    if b.width() > 0.0 && b.height() > 0.0 {
+                        *shown = Some(shown.map_or(b, |shown| shown.union(b)));
+                    }
+                }
+            });
+        }
+        let want: Vec<(u64, [f64; 4])> = want.into_iter().filter_map(|(id, r)| r.map(|r| (id, [r.x0, r.y0, r.x1, r.y1]))).collect();
+        let mut got = slices_in(Node::new(NodeId(100), NodeKind::Repeat(spec)));
+        // A copy that only touches the outline has a slice without a size.
+        got.retain(|(_, r)| r.width() > 0.0 && r.height() > 0.0);
+        assert_slices(&format!("{far}, {outline:?}"), &got, &want);
+    }
 }
 
 #[test]

@@ -23534,6 +23534,10 @@ targeted. In isolation mode a layer that is not inside the isolated layer is not
 inside the isolated layer ends up selected, and nothing does when a group is isolated. The slice of a symbol instance,
 or of a layer that holds one, covers the symbol's art.
 
+The slice of an object inside another object covers the object as that one draws it, which is VectorCraft's own rule. A
+path in a compound path or compound shape is measured with the stroke of the compound. An object in an envelope is
+measured where the envelope draws it, and an object in a Repeat by the box around all of its copies.
+
 The Object → Slice commands act on the selected slices: the ones `select.object.slices` (Select → Object → Slices)
 selects, and the selected objects that are object slices. `slice.list` reports both kinds as `selected`.
 `object.slice.release` (an object slice leaves its object, a user slice becomes an unpainted rectangle),

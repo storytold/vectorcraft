@@ -915,6 +915,17 @@ impl Node {
         Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }
 
+    /// The visual box of this member of a compound path or compound shape, which paints it with
+    /// `appearance`: a path or compound path along its shape, and another object as its geometric box
+    /// grown by the farthest the paint can reach ([`Appearance::outset`]).
+    pub(crate) fn visual_bounds_painted_by(&self, appearance: &Appearance, symbols: &SymbolBoxes) -> Option<Rect> {
+        if matches!(self.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            return self.stroked_by(appearance, Some(symbols));
+        }
+        let o = appearance.outset();
+        self.geometric(Some(symbols)).map(|b| b.inflate(o, o))
+    }
+
     /// The geometric box of the art this object clips as the clipping path of a clip group: the
     /// union of the geometric boxes of the objects that shape the region ([`Node::clip_shapes`]),
     /// or for a group that clips by its members' overlap
