@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Read};
 use craft_svg::svgz;
 use flate2::bufread::GzDecoder;
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::source::{Chunks, Source, SourceError, SourceReader};
+use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, Source, SourceError, SourceReader, free_memory};
 
 use crate::chunks::{PACKED, Past, Room};
 use crate::{MAX_SVGZ, SvgError, is_svgz, not_utf8};
@@ -71,6 +71,9 @@ fn too_big(most: usize) -> SvgError {
 
 /// The text of the plain bytes of an SVG file. UTF-8 text stays in their buffer.
 pub(crate) fn owned_text(mut bytes: Vec<u8>) -> Result<String, SvgError> {
+    if bytes.len() as u64 > MAX_SVGZ && std::str::from_utf8(&bytes).is_err() {
+        room_to_decode(bytes.len() as u64)?;
+    }
     let len = match svgz::decode(&bytes).map_err(|_| not_utf8())? {
         Cow::Owned(text) => return Ok(text),
         Cow::Borrowed(text) => text.len(),
@@ -78,6 +81,13 @@ pub(crate) fn owned_text(mut bytes: Vec<u8>) -> Result<String, SvgError> {
     // What comes before the text is the byte order mark.
     bytes.drain(..bytes.len() - len);
     String::from_utf8(bytes).map_err(|_| not_utf8())
+}
+
+/// Fails when `len` bytes that aren't UTF-8 don't leave the memory for their text, which takes up to twice as
+/// many. Where the free memory isn't known, they are decoded.
+fn room_to_decode(len: u64) -> Result<(), SvgError> {
+    let needed = len.saturating_mul(2).saturating_add(SPARE_MEMORY);
+    if free_memory().is_some_and(|free| free < needed) { Err(SvgError::NoMemory) } else { Ok(()) }
 }
 
 /// What the SVGZ `file` unpacks to, within `room`. It takes the files that [`svgz::inflate`]
@@ -324,6 +334,13 @@ mod tests {
     fn an_svgz_file_may_unpack_to_the_limit_for_each_chunk_of_it() {
         assert_eq!([0, 1, PACKED].map(|len| room_of(len).most()), [MAX_SVGZ; 3], "one chunk");
         assert_eq!(room_of(2 * PACKED + 1).most(), 3 * MAX_SVGZ);
+    }
+
+    #[test]
+    fn long_text_that_is_not_utf_8_needs_memory_to_decode() {
+        let decodes = |free: Option<u64>| with_free(free, None, || room_to_decode(MAX_SVGZ + 1).is_ok());
+        let needed = SPARE_MEMORY + 2 * (MAX_SVGZ + 1);
+        assert_eq!([Some(needed), Some(needed - 1), None].map(decodes), [true, false, true]);
     }
 
     #[test]

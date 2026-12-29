@@ -797,7 +797,8 @@ impl<'o> Art<'o> {
         let Source { svg, xml, spent, warnings, unread, .. } = match Source::read_spending(&text, &mut texts, &mut self.spent) {
             Ok(source) => source,
             Err(e) => {
-                self.stopped |= !matches!(e, SvgError::Parse(_) | SvgError::TooDeep(_));
+                // One there isn't the memory for leaves the limits to the smaller ones after it.
+                self.stopped |= !matches!(e, SvgError::Parse(_) | SvgError::TooDeep(_) | SvgError::NoMemory);
                 return None;
             }
         };
@@ -1304,6 +1305,24 @@ mod tests {
         };
         assert!(fits(u64::MAX));
         assert!(!fits(0));
+    }
+
+    /// A linked file whose entities there isn't the memory for is left out, and the files after it are read.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_svg_without_the_memory_for_it_leaves_the_others_to_be_read() {
+        use vectorcraft_doc::source::with_free;
+
+        let (big, refs) = ("x".repeat(1 << 20), "&a;".repeat(20));
+        let large = format!(r#"<!DOCTYPE svg [<!ENTITY a "{big}">]><svg xmlns="{SVG_NS}" id="{refs}"/>"#);
+        let small = format!(r#"<svg xmlns="{SVG_NS}"><rect/></svg>"#);
+        let read = |path: &str| Some((if path.contains("large") { &large } else { &small }.clone().into_bytes(), LinkInfo::new(path.to_string())));
+        let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+        let mut art = Art::new("", &opts);
+        let mut reads = |name: &str| art.read(&format!("/art/{name}"), name.to_string(), false).is_some();
+        let both = || [reads("large.svg"), reads("small.svg")];
+        assert_eq!(with_free(Some(0), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", both))), [false, true]);
+        assert!(!art.stopped);
     }
 
     #[test]
