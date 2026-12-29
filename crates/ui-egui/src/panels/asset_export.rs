@@ -223,7 +223,7 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
     // Create Sub-folders as the panel menu checks it: on by default, and remembered folders (per
     // row, format or item) are used as Export for Screens uses them (a remembered `subfolders`
     // false beside them would alone put every file in the folder itself).
-    let saved = app.session.screen_export_settings().into_owned();
+    let saved = app.session.screen_export_settings();
     let mut p = keep_subfolders(&saved, json!({ "assets": ids }));
     if let Some(f) = saved.get("folders").and_then(Value::as_str).filter(|f| !matches!(*f, "none" | "")) {
         p["folders"] = json!(f);
@@ -751,10 +751,10 @@ fn shared_settings(app: &VectorcraftApp) -> Value {
     if app.session.active().is_none() {
         return json!({});
     }
-    let saved = &*app.session.screen_export_settings();
+    let saved = app.session.screen_export_settings();
     let mut settings: Map<String, Value> =
         SCREEN_SETTINGS_KEYS.iter().filter_map(|k| Some((k.to_string(), saved.get(*k).filter(|v| !v.is_null())?.clone()))).collect();
-    let (rows, preset) = screen_saved_rows(saved);
+    let (rows, preset) = screen_saved_rows(&saved);
     if let Some(folders) = saved.get("folders").filter(|v| !v.is_null()) {
         settings.insert("folders".into(), folders.clone());
     } else if preset.is_some() && settings.get("subfolders").and_then(Value::as_bool) == Some(false) {
@@ -804,7 +804,7 @@ struct Facts {
 impl Facts {
     fn of(app: &VectorcraftApp) -> Option<Facts> {
         let st = app.session.active()?;
-        let saved = &*app.session.screen_export_settings();
+        let saved = &app.session.screen_export_settings();
         let applied = app.ui.asset_export_panel.docs.get(&st.uid).and_then(|d| d.applied.clone()).unwrap_or_default();
         let list = screen_export_preset_list(&app.session.prefs.screen_export_presets);
         let rows = list.as_array().map(Vec::as_slice).unwrap_or_default();

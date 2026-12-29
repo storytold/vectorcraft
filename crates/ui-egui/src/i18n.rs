@@ -701,6 +701,16 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     })
 }
 
+/// The text a queued message shows in `lang`: VectorCraft's own is a [`message`], and the text of `app.toast` shows
+/// as it was given.
+pub(crate) fn toast_text(lang: Lang, toast: vectorcraft_engine::cmd::toast::Toast) -> String {
+    toast_text_in(i18n(), lang, toast)
+}
+
+fn toast_text_in(catalog: &I18n, lang: Lang, toast: vectorcraft_engine::cmd::toast::Toast) -> String {
+    if toast.translated { message_in(catalog, lang, &toast.message) } else { toast.message }
+}
+
 /// A note the status bar lists: a [`message`], or a UI label on its own, such as a feature a paste
 /// dropped. A label shows by its exact message row, else by its plain row. The name in
 /// [`crate::sysclip::UNKNOWN_FEATURE`] stays as it is, even when it reads like a message.

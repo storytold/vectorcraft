@@ -4675,6 +4675,7 @@ fn resolved_with(
                 enter_member: Some(&enter_member),
                 reserve,
                 on_plane: Some(&drawn),
+                keep_distorted_images: crate::group::keeps_distorted_images(),
                 ..h
             };
             vectorcraft_doc::live::expand_deep_hooks(n, hooks.in_clipping_path(region))
@@ -5796,7 +5797,7 @@ pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
 pub(crate) fn wrap_clip(n: &Node, mut m: Node, mut members: Vec<Arc<Node>>, background: Option<Arc<Node>>, stroke: Option<Arc<Node>>) -> Node {
     let guides = members.split_off(Node::guide_run_start(&members));
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
-    move_clip_appearance(n, &mut m, &mut inner);
+    move_clip_appearance(n.extras().clip_wrapper, &mut m, &mut inner);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
         *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
@@ -5805,16 +5806,32 @@ pub(crate) fn wrap_clip(n: &Node, mut m: Node, mut members: Vec<Arc<Node>>, back
 }
 
 /// Move the original clip group's appearance and release behavior to the inner clip group.
-pub(crate) fn move_clip_appearance(n: &Node, m: &mut Node, inner: &mut Node) {
+/// `clip_wrapper`: the original's [`vectorcraft_doc::NodeExtras::clip_wrapper`], which `m` no longer
+/// has when nothing is left to clip by.
+pub(crate) fn move_clip_appearance(clip_wrapper: bool, m: &mut Node, inner: &mut Node) {
     knockout_inside(m, inner);
     if !m.appearance.items.is_empty() {
         inner.appearance.items = std::mem::take(&mut m.appearance.items);
         inner.appearance.contents_index = m.appearance.contents_index.take();
     }
-    if n.extras().clip_wrapper {
-        // The empty clip case has already cleared the mark on `m`.
+    if clip_wrapper {
         (m.extras_mut().clip_wrapper, inner.extras_mut().clip_wrapper) = (false, true);
     }
+}
+
+/// Give `n`, a group around a clip group ([`painted_clip_inner`]), the fills and strokes that
+/// [`paint_type_clip`] moved to that clip group, for a caller that makes art of them after the
+/// geometry effects of `n` ([`crate::group::evaluate_container`]). Does nothing to other objects.
+pub(crate) fn restore_clip_appearance(n: &mut Node) {
+    if !n.appearance.items.is_empty() || painted_clip_inner(n).is_none_or(|inner| inner.appearance.items.is_empty()) {
+        return;
+    }
+    let id = n.id;
+    let Some(inner) = n.children_mut().and_then(|children| children.iter_mut().find(|c| c.clips() && c.id == id)) else { return };
+    let inner = Arc::make_mut(inner);
+    let (items, contents_index) = (std::mem::take(&mut inner.appearance.items), inner.appearance.contents_index.take());
+    n.appearance.items = items;
+    n.appearance.contents_index = contents_index;
 }
 
 /// Knockout Group for clip group `m` turned into a group around `inner`, a clip group of its
@@ -5990,8 +6007,9 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_i
 /// transparency, but not a clip group's own Pathfinder effects, which do not run) that holds a clip
 /// group of the clipping path, the character fills and the other members, with `n`'s id, then the
 /// strokes. Frame artwork paints before that clip group; a clipping layer keeps its ruler guides
-/// last. [`knockout_inside`] sets the Knockout Group of both, and [`painted_clip_inner`] finds that
-/// clip group. The other members stay as they are. Hidden type paints nothing.
+/// last. The fills and strokes of `n` itself paint inside the clip, so they move to that clip group
+/// ([`move_clip_appearance`], which also sets the Knockout Group of both). [`painted_clip_inner`]
+/// finds that clip group. The other members stay as they are. Hidden type paints nothing.
 /// When type has both fills and strokes, Expand Appearance keeps its slice on the fills alone,
 /// while document export keeps it on both parts so each link has its description.
 pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
@@ -6037,7 +6055,7 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     }
     let guides = ch.split_off(Node::guide_run_start(ch));
     let mut inner = Node::new(id, NodeKind::Group { children: std::mem::take(ch), clip: true });
-    knockout_inside(n, &mut inner);
+    move_clip_appearance(n.extras().clip_wrapper, n, &mut inner);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut n.kind {
         *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
