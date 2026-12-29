@@ -48,6 +48,7 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
 /// The CSS of objects `ids` (back to front) with the options of `p`, and with `rasterize` what
 /// measured its pictures, which cuts them out.
 fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let opts = options(p, cmd)?;
     let st = s.doc()?;
     let doc = &st.doc;
@@ -132,6 +133,7 @@ fn given_text<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>>
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "css.export";
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let scope = given_text(p, "scope", C)?;
     let path = given_text(p, "path", C)?;
     switch_or(p, "acknowledgeLoss", false, C)?;
