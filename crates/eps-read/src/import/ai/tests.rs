@@ -26654,8 +26654,9 @@ const SPRAY: &str = "2 /Dot art/ 5 1 0 0 / 0 0.5 1.5 1 1.2 2 0 -0.25 0.25 2 -45 
 const RIBBON: &str = "2 / Ribbon art/ / / / / 0 0/ 5 0 0 0 /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1";
 /// A Pattern brush of four tiles (the fourth slot empty) at 80%.
 const FENCE: &str = "2 / Tile one/ Tile two/ Tile three/ / Tile five/ 0 0/ 0 1 /  1 1 0.8 0 4 0 0 0 0.8 0.8 0 0 0 0 0";
-/// A Bristle brush: stiffness 60%, thickness 40%, density 30%, opacity 80%, length 150%, size 2 mm.
-const MOP: &str = "0 4 0.6 0.4 0.3 0.8 1.5 2 library shape";
+/// A Bristle brush: stiffness 60%, thickness 40%, density 30%, opacity 80%, length 150%, size 2 mm,
+/// shape Round Fan.
+const MOP: &str = "0 4 0.6 0.4 0.3 0.8 1.5 2 library 05_Round_Fan";
 
 /// The brushes of the five kinds, their art and the manager's order (the Bristle brush first).
 fn five_brushes() -> String {
@@ -26715,6 +26716,7 @@ fn a_files_brushes_come_in_with_their_values_in_the_panels_order() {
     let got = [b.stiffness, b.thickness, b.density, b.opacity, b.length, b.size];
     let want = [60.0, 40.0, 30.0, 80.0, 150.0, 2.0 * 72.0 / 25.4];
     assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{got:?}");
+    assert_eq!(b.shape, vectorcraft_brush::BristleShape::RoundFan);
 }
 
 /// A Pattern brush's five slots name its art sections, in its order, an empty slot naming none;
@@ -26840,7 +26842,8 @@ fn a_brush_in_hue_shift_comes_in_with_its_key_color() {
             Tool::Art => format!("2 / Ribbon art/ / / / / 0 0/ {key} /  1 3 2 0 1 0 1 0 2 2 0 0 0 0 1"),
             _ => format!("2 / Post art/ / / / / 0 0/ {key} /  1 3 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"),
         };
-        match brush::parse_tool_object(tool, "Hue", &params).unwrap().kind {
+        let brush::BrushDraft { kind, all_read, .. } = brush::parse_tool_object(tool, "Hue", &params).unwrap();
+        match kind {
             DraftKind::Scatter { brush, color_read, .. } => {
                 assert_eq!(color_read, brush.colorization != Colorization::None, "{key}");
                 brush.colorization
@@ -26850,7 +26853,7 @@ fn a_brush_in_hue_shift_comes_in_with_its_key_color() {
                 assert_eq!(color_read, brush.colorization != Colorization::None, "{key}");
                 brush.colorization
             }
-            DraftKind::Pattern { colorization, all_read, .. } => {
+            DraftKind::Pattern { colorization, .. } => {
                 assert_eq!(all_read, colorization != Colorization::None, "{key}");
                 colorization
             }
@@ -27031,6 +27034,7 @@ fn a_pattern_brush_with_settings_that_arent_read_is_noted() {
     let noted = Some("Pattern brushes came in without the settings VectorCraft can't read yet (1)".to_string());
     assert_eq!(read_note("2 / Post art/ / / / / 3 2/ 0 1 /  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), noted, "a field that isn't known");
     assert_eq!(read_note("2 / Post art/ / / / / 0 x/ 0 1 /  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), noted, "a field that isn't numbers");
+    assert_eq!(read_note("3 / Post art/ / / / / 0 0/ 0 1 /  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), noted, "another first field");
     assert_eq!(read_note("2 / Post art/ / / / / 0.0  0/ 0 1 /  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), None, "a plain field written another way");
     assert_eq!(read_note("1 / Post art/ / / / / 0 1 /  1 0 0.5 0 1 0 0 0"), None, "the older form doesn't have that field");
     assert_eq!(read_note("2 / Post art/ / / / / 0 0/ 0 1 / 3/  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), noted, "a field past the newer form's");
@@ -27101,6 +27105,7 @@ fn an_art_brush_with_settings_that_arent_read_is_noted() {
         assert_eq!(with_field(extra), noted, "{extra}: a field that isn't known");
     }
     assert!(with_field("0.0  0/ 0 1").is_empty(), "a plain field written another way");
+    assert_eq!(notes("3 / Post art/ / / / / 0 0/ 0 1 /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1"), noted, "another first field");
     for numbers in ["1 0 1 0 1 0 0 0", "1 1 0.5 0 1 0 0 0", "3 1 1 0 1 0 0 0"] {
         assert_eq!(older(numbers), noted, "{numbers}: the older form");
     }
@@ -27132,6 +27137,102 @@ fn an_art_brush_keeps_its_width_with_unread_colorization() {
     let lib = vectorcraft_brush::library(&r.doc);
     let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
     assert_eq!(ribbon.width, 200.0);
+}
+
+/// Calligraphic, Scatter and Bristle brushes whose settings aren't read or are moved into their range
+/// are noted, each kind with its own count: a variation code that isn't known, a value out of range,
+/// and a number, field or shape that isn't known. Brushes whose settings are all read, and Scatter
+/// brushes that lose only their colorization, aren't counted.
+#[test]
+fn brushes_without_art_slots_are_noted_when_settings_are_replaced() {
+    let read = |kind: &str, params: &[&str]| {
+        let objects: String = params.iter().enumerate().map(|(i, p)| plugin_object(kind, &format!("Brush {i}"), p)).collect();
+        let r = read_ok(&format!("{}{objects}{}", brush_art("Dot art", 4.0), layer("")));
+        assert_eq!(vectorcraft_brush::library(&r.doc).len(), params.len(), "{kind}: {:?}", r.warnings);
+        r.warnings.into_iter().filter(|w| w.contains("brushes came in without")).collect::<Vec<_>>()
+    };
+    let check = |kind: &str, noted: &[&str], plain: &[&str], note: fn(usize) -> String| {
+        for &params in noted {
+            assert_eq!(read(kind, &[params]), [note(1)], "{kind}: {params}");
+        }
+        assert_eq!(read(kind, &[noted, plain].concat()), [note(noted.len())], "{kind}");
+        assert_eq!(read(kind, plain), Vec::<String>::new(), "{kind}");
+    };
+    check(
+        CALLIGRAPHIC,
+        &["1 2 6 40 60 -30 10 7 0 2 0", "1 2 6 40 260 -30 10 1 1 2 0", "1 2 6 40 60 -30 10 1 0 2 5", "2 2 6 40 60 -30 10 1 0 2 0"],
+        &[NIB, "1 2 6 40 60 260 280 1 0 2 0", "1 2 6 40 60 -30 10 1 0 2"],
+        brush::calligraphic_settings_unread_note,
+    );
+    check(
+        SCATTER,
+        &[
+            "2 /Dot art/ 5 1 0 0 / 0 1 1 7 1 1 0 0 0 0 0 0 0 0 0",
+            "2 /Dot art/ 5 1 0 0 / 0 1 200 1 1 1 0 0 0 0 0 0 0 0 0",
+            "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 -200 200 1 0 0",
+            "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 2 0",
+            "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 0 13",
+            "2 /Dot art/ 0 0/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 0 0",
+            "3 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 0 0",
+        ],
+        &[SPRAY, "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 360 360 0 0 0"],
+        brush::scatter_settings_unread_note,
+    );
+    check(
+        BRISTLE,
+        &[
+            "0 4 0.6 0.4 0.3 0.8 1.5 2 library Other_Shape",
+            "0 4 0.6 0.4 0.3 0.8 1.5 2",
+            "0 4 0.6 0.4 0.3 0.8 5 2 library 05_Round_Fan",
+            "1 4 0.6 0.4 0.3 0.8 1.5 2 library 05_Round_Fan",
+        ],
+        &[MOP, "0 4 0.6 0.4 0.3 0.8 1.5 2 library with spaces 10_Flat_Fan"],
+        brush::bristle_settings_unread_note,
+    );
+    let color = "2 /Dot art/ 5 1 0 0 / 4 1 1 0 1 1 0 0 0 0 0 0 0 0 0";
+    assert_eq!(read(SCATTER, &[color]), [brush::colors_unread_note(1)], "only the colorization");
+}
+
+/// Angles of Scatter and Calligraphic brushes outside -180° to 180° come in turned by whole turns,
+/// which point the same way, where those put them in it. Others are moved to the ends.
+#[test]
+fn brush_angles_out_of_range_come_in_turned_by_whole_turns() {
+    use vectorcraft_brush::BrushKind;
+    let read = |kind: &str, params: &str| {
+        let r = read_ok(&format!("{}{}{}", brush_art("Dot art", 4.0), plugin_object(kind, "Turned", params), layer("")));
+        brush_named(&vectorcraft_brush::library(&r.doc), "Turned").clone()
+    };
+    for (angles, want) in [
+        // The last number is the code: 0 Fixed, 1 Random.
+        ("360 360 0", (0.0, 0.0)),
+        ("360 0 0", (0.0, 0.0)),
+        ("300 390 1", (-60.0, 30.0)),
+        ("-725 -715 1", (-5.0, 5.0)),
+        ("180 180 0", (180.0, 180.0)),
+        ("-180 180 1", (-180.0, 180.0)),
+        ("-200 200 1", (-180.0, 180.0)),
+    ] {
+        let BrushKind::Scatter(s) = read(SCATTER, &format!("2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 {angles} 0 0")) else { panic!("scatter") };
+        assert_eq!(s.rotation, want, "{angles}");
+    }
+    let BrushKind::Calligraphic(c) = read(CALLIGRAPHIC, "1 2 6 40 60 260 280 1 0 2 0") else { panic!("calligraphic") };
+    assert_eq!((c.angle, c.variation[0]), (-90.0, 10.0));
+}
+
+/// A Bristle brush takes the shape its object names last.
+#[test]
+fn a_bristle_brush_comes_in_with_its_shape() {
+    use vectorcraft_brush::BristleShape;
+    for (name, want) in [
+        ("01_Round_Point", BristleShape::RoundPoint),
+        ("04_Round_Angle", BristleShape::RoundAngle),
+        ("07_Flat_Blunt", BristleShape::FlatBlunt),
+        ("Other_Shape", BristleShape::RoundPoint),
+    ] {
+        let d = brush::parse_tool_object(brush::Tool::Bristle, "Mop", &format!("0 4 0.6 0.4 0.3 0.8 1.5 2 library {name}")).unwrap();
+        let brush::DraftKind::Bristle(b) = d.kind else { panic!("{name}") };
+        assert_eq!(b.shape, want, "{name}");
+    }
 }
 
 /// Counts unread settings once per kept Art brush in a single note.
@@ -28681,6 +28782,12 @@ fn a_path_with_its_own_calligraphic_settings_opens_with_them_where_they_draw_its
     // The brush's own settings take no check.
     let plain = brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0);
     let (n, checks) = brushed_as(&def, &plain, &drawn_with(&def, "Six D", &serde_json::json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Path { .. }) && n.appearance.stroke().unwrap().brush_options.is_empty(), "{n:#?}");
+    assert_eq!(checks, 0);
+    // So does an angle past half a turn that is the brush's own.
+    let turned = plugin_object(CALLIGRAPHIC, "Six D", "1 6 6 40 40 270 270 0 0 0 0");
+    let style = brushed_style("Six D", 1.0, [(6.0, 0.0), (40.0, 0.0), (270.0, 0.0)], [0, 0, 0], 0);
+    let (n, checks) = brushed_as(&turned, &style, &drawn_with(&turned, "Six D", &serde_json::json!({}), None));
     assert!(matches!(n.kind, NodeKind::Path { .. }) && n.appearance.stroke().unwrap().brush_options.is_empty(), "{n:#?}");
     assert_eq!(checks, 0);
 }
