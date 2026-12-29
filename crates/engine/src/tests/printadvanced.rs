@@ -2549,6 +2549,103 @@ fn simulated_character_outlines_keep_random_transforms_of_group_fills() {
     assert_eq!(fills, vec![expected; fills.len().max(1)]);
 }
 
+/// A patch that a Transform effect with Random on turns by a share of 40 degrees.
+fn randomly_turned(doc: &mut Document, name: &str) -> Node {
+    use vectorcraft_doc::Effect;
+
+    let mut node = patch(doc, name, Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+    node.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 40, "random": true}), visible: true });
+    node
+}
+
+/// The names of the objects in `node`, its opacity masks, the steps of its blends and the copies of its
+/// repeats that a Transform effect turns, each with the angle it draws at.
+fn drawn_turns(node: &Node) -> Vec<(Option<String>, f64)> {
+    use vectorcraft_doc::{live, random_transform::settle_own};
+
+    if live::is_live(node) {
+        return live::expand_live_hooks(node, live::Hooks::default()).iter().flat_map(drawn_turns).collect();
+    }
+    let mut settled = node.clone();
+    settle_own(&mut settled);
+    let effects = settled.appearance.effects.iter();
+    let mut turns: Vec<_> = effects.filter_map(|e| Some((node.name.clone(), e.params.get("rotate")?.as_f64()?))).collect();
+    if let Some(mask) = &node.extras().mask {
+        turns.extend(drawn_turns(&mask.art));
+    }
+    for child in node.children().into_iter().flatten() {
+        turns.extend(drawn_turns(child));
+    }
+    turns
+}
+
+/// Outlined type and symbol instances get new ids. The Transform effects with Random on in their art, in
+/// opacity masks, on the keys and steps of a blend and in the copies of a repeat keep the angles that they
+/// had.
+#[test]
+fn simulated_character_outlines_keep_random_transforms_in_masks_and_blends() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, OpacityMask, RepeatSpec};
+
+    fn masked(doc: &mut Document, node: Node, name: &str) -> Node {
+        let art = randomly_turned(doc, name);
+        node.with_mask(Some(Box::new(OpacityMask::new(art, false))))
+    }
+
+    let mut doc = Document::new(300.0, 100.0);
+    let letters = text(&mut doc, true, &[]);
+    let plain = randomly_turned(&mut doc, "Plain");
+    let covered = patch(&mut doc, "Covered", Color::BLACK, Rect::new(20.0, 0.0, 40.0, 20.0));
+    let covered = masked(&mut doc, covered, "Mask art");
+    let repeated = patch(&mut doc, "Repeated", Color::BLACK, Rect::new(20.0, 30.0, 40.0, 50.0));
+    let repeated = masked(&mut doc, repeated, "Mask art in a repeat");
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(repeated)], 0.0, 0.0)));
+    let keys = ["First key", "Second key"].map(|name| Arc::new(randomly_turned(&mut doc, name)));
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+    let art = Node::group(doc.alloc_id(), [letters, plain, covered, repeat, blend].map(Arc::new).into());
+    let word = text(&mut doc, true, &[]);
+    let word = masked(&mut doc, word, "Mask art of type");
+
+    let mut expected = drawn_turns(&art);
+    expected.extend(drawn_turns(&word));
+    assert_eq!(expected.len(), 15, "a plain object, two masks, nine in the repeat, two keys and a step: {expected:?}");
+    define(&mut doc, "Artwork", art);
+    let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+    insert(&mut doc, placed);
+    insert(&mut doc, word);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    assert_eq!(drawn_turns(&doc.layers[0]), expected);
+}
+
+/// The same inline graphic in the clipping type of two filled groups prints as pieces with ids of their
+/// own, and its Transform effect with Random on keeps the angle that it had.
+#[test]
+fn simulated_character_outlines_give_inline_graphics_in_clipping_type_their_own_ids() {
+    let mut doc = Document::new(300.0, 100.0);
+    let chip = randomly_turned(&mut doc, "Chip art");
+    let turn = drawn_turns(&chip).remove(0);
+    define(&mut doc, "Chip", chip);
+    for _ in 0..2 {
+        let mut clip = stroked_type_clip(&mut doc, &Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
+        let mask = Arc::make_mut(&mut clip.children_mut().unwrap()[0]);
+        let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+        t.runs.push(TextRun::inline(InlineArt::new("Chip"), CharStyle { fill: Paint::None, ..Default::default() }));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+        group.appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        insert(&mut doc, group);
+    }
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    assert_eq!(drawn_turns(&doc.layers[0]), [turn.clone(), turn], "one chip for each clip group");
+    let (mut ids, mut pieces) = (std::collections::HashSet::new(), 0);
+    doc.layers[0].walk(&mut |n| {
+        ids.insert(n.id);
+        pieces += 1;
+    });
+    assert_eq!(ids.len(), pieces, "each piece has an id of its own");
+}
+
 /// The fill of a group or layer in the document paints the region that clipping type in it clips to, and
 /// not the frame and the character strokes that the type paints beside its clip group. The outlines have
 /// ids of their own.

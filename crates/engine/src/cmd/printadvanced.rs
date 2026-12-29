@@ -16,7 +16,7 @@ use vectorcraft_doc::cancel;
 use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, MAX_SYMBOL_NODES};
 use vectorcraft_doc::marks::{MarkedFramesLeftOut, outset};
 use vectorcraft_doc::overprint::{DiscardWhite, any_overprints, clear_overprints, darken_overprints};
-use vectorcraft_doc::random_transform::settle_own;
+use vectorcraft_doc::random_transform::{is_random_here, settle_own};
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
     CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
@@ -553,36 +553,19 @@ fn collect_ids(node: &Node, ids: &mut HashSet<NodeId>) {
     }
 }
 
-/// Preserves random Transform values for matching ids, or all ids if `renewed` is `None`.
-/// Skips the children of repeats and blends, whose copies and steps draw with id 0.
-fn settle_random(node: &mut Node, renewed: Option<&HashSet<NodeId>>) {
-    if renewed.is_none_or(|ids| ids.contains(&node.id)) {
-        settle_own(node);
-    }
-    if matches!(node.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. }) {
-        return;
-    }
-    for child in node.children_mut().into_iter().flatten() {
-        settle_random(Arc::make_mut(child), renewed);
-    }
+/// The objects that get new ids: those with one of these ids, or all of them for `None`.
+type Renewed<'a> = Option<&'a HashSet<NodeId>>;
+
+/// Does `node` get a new id that changes the values of a Transform effect of its own with Random on?
+fn takes_other_shares(node: &Node, renewed: Renewed<'_>) -> bool {
+    renewed.is_none_or(|ids| ids.contains(&node.id)) && is_random_here(node)
 }
 
-/// Give new ids to the pieces of `outlined`, the outlined copy of `source`, that have the id of another
-/// piece or one that `source` does not have, such as those of symbol art. Their Transform effects with
-/// Random on keep the values that they take by the ids they had.
-fn renew_ids(placed: &mut Document, source: &Node, outlined: &mut Node) {
-    let (mut own, mut made) = (HashSet::new(), HashSet::from([NodeId(0)]));
-    collect_ids(source, &mut own);
-    collect_ids(outlined, &mut made);
-    made.retain(|id| *id == NodeId(0) || !own.contains(id));
-    let (mut seen, mut renewed) = (HashSet::new(), made.clone());
-    outlined.walk(&mut |piece| {
-        if !seen.insert(piece.id) {
-            renewed.insert(piece.id);
-        }
-    });
-    settle_random(outlined, Some(&renewed));
-    effects::fresh_ids_with(placed, outlined, &mut made.clone(), Some(&made), &mut |_, _| {});
+/// [`takes_other_shares`] for blend key `key` or an object in it that draws under its own id. The copies
+/// of a repeat draw with id 0.
+fn key_takes_other_shares(key: &Node, renewed: Renewed<'_>) -> bool {
+    takes_other_shares(key, renewed)
+        || (!matches!(key.kind, NodeKind::Repeat(_)) && key.children().into_iter().flatten().any(|c| key_takes_other_shares(c, renewed)))
 }
 
 type ReachCache<'a> = HashMap<(&'a str, usize, u32, CharacterScan), bool>;
@@ -759,7 +742,7 @@ impl<'a> CharacterOutlines<'a> {
             self.paint_groups_of_shared_ids(node)?;
             if !around.shared_ids {
                 self.ids_shared.set(false);
-                renew_ids(placed, &source, Arc::make_mut(node));
+                self.renew_ids(placed, &source, node)?;
             }
         }
         Ok(())
@@ -771,15 +754,16 @@ impl<'a> CharacterOutlines<'a> {
         let (members, _) = around.in_members_of(node);
         if let Some(clip) = clipping_text(node)
             && self.reaches_characters(clip, depth - 1, 0, CharacterScan::Ink)?
-            && let Some(mut separated) =
+            && let Some(separated) =
                 effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), |child| self.replace(child, placed, depth - 1, members))?
         {
+            let mut separated = Arc::new(separated);
             if around.shared_ids && effects::shares_ids(&separated) {
                 self.ids_shared.set(true);
             } else {
-                renew_ids(placed, node, &mut separated);
+                self.renew_ids(placed, node, &mut separated)?;
             }
-            *node = Arc::new(separated);
+            *node = separated;
         } else if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
             && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
         {
@@ -797,8 +781,8 @@ impl<'a> CharacterOutlines<'a> {
             if keeps_ids {
                 self.ids_shared.set(true);
             } else {
-                settle_random(Arc::make_mut(node), None);
-                *node = Arc::new(placed.reid(node));
+                let settled = self.settled(node, None, true)?;
+                *node = Arc::new(placed.reid(settled.as_ref().unwrap_or(node)));
             }
         } else if node.children().is_some() {
             self.replace_children(Arc::make_mut(node), placed, depth - 1, around)?;
@@ -828,18 +812,7 @@ impl<'a> CharacterOutlines<'a> {
         if !blend_may_ink(children) || !self.reaches_characters(node, depth, inline_depth, CharacterScan::PossibleFlags)? {
             return Ok(None);
         }
-        let failure = Cell::new(None);
-        let reserve = |nodes| match self.charge(nodes) {
-            Ok(()) => true,
-            Err(error) => {
-                failure.set(Some(error));
-                false
-            }
-        };
-        let steps = live::expand_live_hooks(node, live::Hooks { reserve: Some(&reserve), ..Default::default() });
-        if let Some(error) = failure.into_inner() {
-            return Err(error);
-        }
+        let steps = self.reserving(|reserve| live::expand_live_hooks(node, live::Hooks { reserve: Some(reserve), ..Default::default() }))?;
         // Match the live expansion, including its knockout rules for opaque steps and for the solids
         // of a 3D effect. The group keeps the Blend's object effects, as the flattener's own
         // expansion does.
@@ -849,6 +822,102 @@ impl<'a> CharacterOutlines<'a> {
             group.knockout = Knockout::Off;
         }
         Ok(Some(group))
+    }
+
+    /// What `make` makes with a hook that charges the nodes it adds, or the error of a refused charge.
+    fn reserving<T>(&self, make: impl FnOnce(&dyn Fn(usize) -> bool) -> T) -> Result<T> {
+        let failure = Cell::new(None);
+        let made = make(&|nodes| match self.charge(nodes) {
+            Ok(()) => true,
+            Err(error) => {
+                failure.set(Some(error));
+                false
+            }
+        });
+        failure.into_inner().map_or(Ok(made), Err)
+    }
+
+    /// Give new ids to the pieces of `outlined`, the outlined copy of `source`, that have the id of another
+    /// piece or one that `source` does not have, such as those of symbol art. Their Transform effects with
+    /// Random on keep the values that they take by the ids they had.
+    fn renew_ids(&self, placed: &mut Document, source: &Node, outlined: &mut Arc<Node>) -> Result<()> {
+        let (mut own, mut made) = (HashSet::new(), HashSet::from([NodeId(0)]));
+        collect_ids(source, &mut own);
+        collect_ids(outlined, &mut made);
+        made.retain(|id| *id == NodeId(0) || !own.contains(id));
+        let (mut seen, mut renewed) = (HashSet::new(), made.clone());
+        outlined.walk(&mut |piece| {
+            if !seen.insert(piece.id) {
+                renewed.insert(piece.id);
+            }
+        });
+        if let Some(settled) = self.settled(outlined, Some(&renewed), true)? {
+            *outlined = Arc::new(settled);
+        }
+        effects::fresh_ids_with(placed, Arc::make_mut(outlined), &mut made.clone(), Some(&made), &mut |_, _| {});
+        Ok(())
+    }
+
+    /// `node` with the values that the Transform effects with Random on in it take by the ids they have,
+    /// for the objects that are `renewed`. `None` when nothing changes.
+    ///
+    /// The steps of a blend copy the effects of its keys and draw with id 0, so a blend with such an effect
+    /// on a key becomes the group of its keys and steps. In other blends, the opacity masks alone are
+    /// settled: the steps copy those with their ids, and `own_ids` is off for the keys. The objects in a
+    /// repeat and the masks in it all draw with id 0. Hidden objects and disabled masks are left as they
+    /// are, except a hidden part of a compound path or a hidden clipping path, which gives a shape.
+    fn settled(&self, node: &Node, renewed: Renewed<'_>, own_ids: bool) -> Result<Option<Node>> {
+        let mut out = (own_ids && takes_other_shares(node, renewed)).then(|| {
+            let mut own = node.clone();
+            settle_own(&mut own);
+            own
+        });
+        if let Some(mask) = node.extras().mask.as_ref().filter(|mask| !mask.disabled)
+            && let Some(art) = self.settled(&mask.art, renewed, true)?
+            && let Some(mask) = out.get_or_insert_with(|| node.clone()).extras_mut().mask.as_mut()
+        {
+            mask.art = Arc::new(art);
+        }
+        if matches!(node.kind, NodeKind::Repeat(_)) {
+            return Ok(out);
+        }
+        let mut own_ids = own_ids;
+        if let NodeKind::Blend { children, .. } = &node.kind {
+            own_ids &= children.iter().any(|key| key_takes_other_shares(key, renewed));
+            if own_ids && let Some(group) = self.blend_as_group(out.as_ref().unwrap_or(node))? {
+                out = Some(group);
+            }
+        }
+        let source = out.as_ref().unwrap_or(node);
+        let shapes = matches!(source.kind, NodeKind::Compound { .. } | NodeKind::Blend { .. });
+        let clip = source.clipping_path_index();
+        let mut members = vec![];
+        for (i, child) in source.children().into_iter().flatten().enumerate() {
+            if (shapes || child.visible || clip == Some(i))
+                && let Some(child) = self.settled(child, renewed, own_ids)?
+            {
+                members.push((i, child));
+            }
+        }
+        if !members.is_empty()
+            && let Some(children) = out.get_or_insert_with(|| node.clone()).children_mut()
+        {
+            for (i, member) in members {
+                if let Some(child) = children.get_mut(i) {
+                    *child = Arc::new(member);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Blend `node` as the group of its keys and steps, `None` when it has no art.
+    fn blend_as_group(&self, node: &Node) -> Result<Option<Node>> {
+        let mut group = self.reserving(|reserve| live::blend_as_group(node, reserve))?;
+        if let Some(group) = group.as_mut().filter(|_| effects::builds_solid(node)) {
+            group.knockout = Knockout::Off;
+        }
+        Ok(group)
     }
 
     /// Reserve the nodes a placement will copy before transforming or painting the definition.
