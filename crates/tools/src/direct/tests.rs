@@ -556,10 +556,15 @@ fn a_press_past_a_hidden_open_end_takes_the_segment_only_where_its_cap_paints() 
     }
 }
 
-/// Presses Direct Selection at (499, 450) on path `sp`, stroked with a 50 pt line that `edit` changes,
-/// behind a mask that ends at x = 500. The stroke has to paint the spot. → the segment the press takes, or
-/// `None` for the whole path.
+/// [`hidden_segment_of_path_taken`] for a path of one subpath.
 fn hidden_segment_taken(sp: craft_geom::SubPath, edit: impl Fn(&mut StrokeLayer)) -> Option<usize> {
+    hidden_segment_of_path_taken(PathData::single(sp), edit)
+}
+
+/// Presses Direct Selection at (499, 450) on `path`, stroked with a 50 pt line that `edit` changes,
+/// behind a mask that ends at x = 500. The stroke has to paint the spot. → the segment of the first
+/// subpath the press takes, or `None` for the whole path.
+fn hidden_segment_of_path_taken(path: PathData, edit: impl Fn(&mut StrokeLayer)) -> Option<usize> {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, AppearanceItem};
     let (s, p) = (Selection::default(), paint());
@@ -572,8 +577,8 @@ fn hidden_segment_taken(sp: craft_geom::SubPath, edit: impl Fn(&mut StrokeLayer)
             edit(stroke);
         }
     }
-    let segments = sp.segment_count();
-    *d.node_mut(art).unwrap() = Node::path(art, PathData::single(sp), stroked);
+    let segments = path.subpaths[0].segment_count();
+    *d.node_mut(art).unwrap() = Node::path(art, path, stroked);
     let c = cx(&d, &s, &p);
     let painted = hit_test(&d, at, HitOptions { tol: 0.0, ..c.selection_hit_options() });
     assert_eq!(painted.map(|h| (h.leaf, h.kind)), Some((art, HitKind::Stroke)));
@@ -622,6 +627,24 @@ fn a_press_beside_a_hidden_segment_needs_its_own_width() {
             let got = hidden_segment_taken(craft_geom::SubPath::polyline(&points, closed), |s| s.profile = profile.cloned());
             assert_eq!(got, taken, "closed: {closed}, {profile:?}");
         }
+    }
+}
+
+/// An inside stroke along a closed subpath is as wide as the whole path has it: the narrow part of its
+/// profile reaches 3 pt from the hidden segment, and a press 2 pt beside it takes the segment. Where an
+/// open subpath ends the path, the stroke is centered and reaches 1.5 pt.
+#[test]
+fn a_press_beside_a_hidden_segment_goes_by_how_the_whole_path_ends() {
+    let corners = [(479.0, 410.0), (479.0, 490.0), (501.0, 490.0), (501.0, 410.0)].map(|(x, y)| Point::new(x, y));
+    let square = craft_geom::SubPath::polyline(&corners, true);
+    let line = craft_geom::SubPath::polyline(&[Point::new(600.0, 700.0), Point::new(700.0, 700.0)], false);
+    let narrow = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.45, 1.0, 1.0), (0.5, 0.06, 0.06), (1.0, 0.06, 0.06)] };
+    for (subpaths, taken) in [(vec![square.clone()], Some(2)), (vec![square, line], None)] {
+        let count = subpaths.len();
+        let got = hidden_segment_of_path_taken(PathData::new(subpaths), |s| {
+            (s.align, s.profile) = (StrokeAlign::Inside, Some(narrow.clone()));
+        });
+        assert_eq!(got, taken, "{count} subpaths");
     }
 }
 
