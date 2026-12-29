@@ -430,8 +430,19 @@ pub(super) struct AddedParts {
     pub(super) one_story: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
-    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask.
+    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask, until
+    /// the compound path around several ends ([`Reader::paths_masks`]).
     pub(super) only_paths: bool,
+}
+
+/// The opacity masks of groups in a compound path that hold several clipping paths alone, for the last of those paths
+/// ([`Reader::paths_masks`]).
+#[derive(Debug)]
+pub(super) struct PathsMasks {
+    /// The path's own opacity mask, which those of the groups took the place of on it.
+    pub(super) own: Option<Box<vectorcraft_doc::OpacityMask>>,
+    /// The masks from the innermost group out, each with the number of its paths.
+    pub(super) masks: Vec<(usize, vectorcraft_doc::OpacityMask)>,
 }
 
 #[derive(Debug)]
