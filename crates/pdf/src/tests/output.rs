@@ -1784,3 +1784,47 @@ fn a_cmyk_destination_tags_converted_images_and_colors_as_profiles_says() {
         assert!(!r.warnings.iter().any(|w| w.contains("written in RGB")), "{profiles}: {:?}", r.warnings);
     }
 }
+
+/// An overprinting solid gray is written as black ink in a CMYK file: a DeviceGray one would knock out
+/// the other inks below it, as only DeviceCMYK colors overprint with `/OPM 1` (#15139).
+#[test]
+fn overprinting_grays_are_black_ink_in_cmyk_files() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let gray = || Paint::solid(Color::gray(0.5));
+    let art = |mode: ColorMode, overprint: bool| {
+        let mut d = Document::new(200.0, 100.0);
+        d.color_mode = mode;
+        let mut look = Appearance::basic(gray(), gray(), 4.0);
+        look.fill_mut().unwrap().overprint = overprint;
+        look.stroke_mut().unwrap().overprint = overprint;
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+        let style = CharStyle { size: 20.0, fill: gray(), overprint_fill: overprint, ..Default::default() };
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point((60.0, 40.0).into(), "A", style))));
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, square).unwrap();
+        d.insert(Some(l), 1, text).unwrap();
+        d
+    };
+    // How many fills and strokes the file paints in black ink, and how many in DeviceGray.
+    let painted = |d: &Document, set: Value| {
+        let r = standard_pdf(d, set);
+        let t = String::from_utf8_lossy(&r.bytes).split_whitespace().collect::<Vec<_>>().join(" ");
+        [["0 0 0 0.5 k", "0 0 0 0.5 K"], ["0.5 g", "0.5 G"]].map(|ops| ops.map(|op| t.matches(&format!("{op} ")).count()))
+    };
+    let (ink, device_gray) = ([[2, 1], [0, 0]], [[0, 0], [2, 1]]);
+    assert_eq!(painted(&art(ColorMode::Cmyk, true), json!({"standard": "pdfX4"})), ink, "beside DeviceCMYK colors");
+    for set in [json!({}), json!({"standard": "pdfX1a"})] {
+        assert_eq!(painted(&art(ColorMode::Cmyk, true), set.clone()), ink, "{set}");
+        assert_eq!(painted(&art(ColorMode::Cmyk, false), set.clone()), device_gray, "{set}: without overprint");
+    }
+    assert_eq!(painted(&art(ColorMode::Rgb, true), json!({})), device_gray, "an RGB file");
+    let to_cmyk = json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK}});
+    assert_eq!(painted(&art(ColorMode::Rgb, true), to_cmyk), ink, "an RGB document converted to CMYK");
+    let tagged = json!({"output": {"profiles": "all"}});
+    assert_eq!(painted(&art(ColorMode::Cmyk, true), tagged.clone()), [[0, 0]; 2], "tagged colors");
+    // The gray keeps a gray profile there: in CMYK its fills would be `0 0 0 0.5 scn`.
+    let r = standard_pdf(&art(ColorMode::Cmyk, true), tagged);
+    let t = String::from_utf8_lossy(&r.bytes).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(t.contains(" 0.5 scn ") && !t.contains("0 0 0 0.5 scn"), "{t}");
+    assert_eq!(icc_profiles(&r.bytes).iter().map(|p| p.0).collect::<Vec<_>>(), [1], "one gray profile");
+}
