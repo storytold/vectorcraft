@@ -353,6 +353,30 @@ fn a_hex_grid_that_matches_its_shape_reads_the_hexagons_angle() {
     }
 }
 
+#[test]
+fn making_a_matched_hex_grid_requires_one_hexagon_path() {
+    for grouped in [false, true] {
+        let mut s = session();
+        let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        let first = hexagon(&mut s, 0.0);
+        if grouped {
+            let group = id_of(&s.execute("object.group", &json!({"ids": [first.0]})).unwrap());
+            select(&mut s, &[boundary, group]);
+        } else {
+            let second = hexagon(&mut s, 15.0);
+            select(&mut s, &[boundary, first, second]);
+        }
+        let st = s.doc().unwrap();
+        let (doc, selection, steps) = (st.doc.clone(), st.selection.clone(), undo_steps(&s));
+        let err = s.execute("object.repeater.make", &json!({"hexGrid": "matchShape"})).unwrap_err().to_string();
+        assert!(err.contains("closed regular hexagon"), "grouped: {grouped}: {err}");
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc, doc);
+        assert_eq!(st.selection, selection);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
 /// The options a matched hex grid reports change nothing when they are given back. Another angle makes it automatic,
 /// unless the call also asks to match the shape.
 #[test]
@@ -433,6 +457,40 @@ fn a_make_that_starts_from_a_matched_hex_grid_reads_the_new_shape() {
     let i = info(&mut s);
     assert_eq!(i["hexGrid"], json!("auto"));
     assert_numbers(&i, &[("angle", 30.0), ("hexGap", 2.0)]);
+}
+
+#[test]
+fn pasting_a_matched_hex_grid_reads_the_target_shape() {
+    let mut s = session();
+    let from = hexagon_repeater(&mut s, 0.0, &json!({"hexGrid": "matchShape", "hexGap": 2}));
+    let packet = s.execute("object.repeater.geometry.copy", &json!({"id": from.0})).unwrap();
+
+    let to = hexagon_repeater(&mut s, 15.0, &json!({}));
+    s.execute("object.repeater.geometry.paste", &json!({"id": to.0, "data": packet})).unwrap();
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("matchShape"));
+    assert_numbers(&i, &[("angle", 45.0), ("hexGap", 2.0)]);
+
+    let to = repeater(&mut s, 40.0, 20.0, json!({}));
+    s.execute("object.repeater.geometry.paste", &json!({"id": to.0, "data": packet})).unwrap();
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("auto"));
+    assert_numbers(&i, &[("angle", 30.0), ("hexGap", 2.0)]);
+}
+
+#[test]
+fn adding_a_source_to_a_matched_hex_grid_keeps_its_angle_in_auto() {
+    let mut s = session();
+    let art = hexagon(&mut s, 15.0);
+    s.execute("symbol.new", &json!({"name": "Hexagon", "ids": [art.0]})).unwrap();
+    let id = hexagon_repeater(&mut s, 15.0, &json!({"hexGrid": "matchShape"}));
+    let before = info(&mut s);
+    assert_eq!(before["hexGrid"], json!("matchShape"));
+    let after = s.execute("object.repeater.editSources", &json!({"id": id.0, "action": "add", "symbol": "Hexagon"})).unwrap();
+    assert_eq!(after["sources"].as_array().unwrap().len(), 2);
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("auto"));
+    assert_numbers(&i, &[("angle", num(&before, "angle"))]);
 }
 
 /// Scaling the Repeater evenly keeps the hex grid. A stretch leaves plain spacing.

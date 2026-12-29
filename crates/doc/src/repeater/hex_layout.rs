@@ -183,7 +183,7 @@ impl RepeatSpec {
 }
 
 impl RepeaterGrid {
-    /// Whether the grid lies along the edges of a regular hexagon turned by `angle` degrees.
+    /// Whether the grid's angle matches `angle` modulo 60 degrees, within rounding tolerance.
     pub fn has_hexagon_angle(&self, angle: f64) -> bool {
         let past = (self.angle - angle).rem_euclid(HEXAGON_TURN);
         past.min(HEXAGON_TURN - past) <= SAME_ANGLE

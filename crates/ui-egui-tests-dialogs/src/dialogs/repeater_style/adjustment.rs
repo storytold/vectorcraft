@@ -188,8 +188,14 @@ mod tests {
                 .unwrap();
         }
         reopen(&mut panel);
+        let undo = steps(&panel);
         set(&mut panel, "hexGap", json!(3.0));
         assert_eq!((option(&panel, "hexGrid"), option(&panel, "hexGap")), (json!("matchShape"), json!(0.0)));
+        ok(&mut panel);
+        assert!(is_open(&panel));
+        let held = panel.app().dialogs().unwrap().with(|host| matches!(host.held_state(dialog_id(KEY)), Some(HeldOk::Refused(_))));
+        assert!(held);
+        assert_eq!(steps(&panel), undo);
         set(&mut panel, "hexGrid", json!("auto"));
         assert_eq!((option(&panel, "hexGrid"), option(&panel, "hexGap")), (json!("auto"), json!(3.0)));
     }

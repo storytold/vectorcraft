@@ -14638,13 +14638,14 @@ with a corner at the top, `hexByColumn` staggers every other column, for hexagon
 picks by row for a cell at least as tall as it is wide, otherwise by column. `matchShape` turns the grid to the edges of
 a hexagon at any angle: it sets `angle` to the direction of an edge, from 0 up to 60 degrees, and staggers every other
 column. The Repeater must then repeat one shape, a closed path that is a regular hexagon with straight edges (up to
-half a percent of its radius; more points along the edges are fine); other shapes, or a different `angle` in the same call, are refused. The
-angle is read again when a call changes the hex grid, the cell, the angle or the geometry, and when
-the sources are edited with `object.repeater.editSources` or settings are applied to other shapes. Turning the hexagon inside the Repeater does not
-change the grid until then. A different `angle` without `hexGrid`, or shapes that are no longer one regular hexagon,
-make the hex grid `auto`. A geometry other than `grid` keeps its own `angle`, and the hexagon is read when the
-Repeater goes back to `grid`. `none` is the default. `hexGap` (points,
-default 0) is the gap between neighboring hexagons, measured across their shared edge; a negative gap overlaps them. The
+half a percent of its radius, with extra points along the edges allowed). Other shapes are refused. In the Grid
+geometry, an `angle` in the same call is accepted and kept if it differs from the hexagon's angle by a multiple of
+60 degrees. Any other angle is refused. Other geometries accept any angle and read the hexagon when the Repeater goes
+back to Grid. In Grid, the angle is read again when a call changes the hex grid, the cell, the angle or the geometry,
+when `object.repeater.editSources` edits the sources, or when settings are applied to other shapes. Turning the
+hexagon inside the Repeater leaves the grid as it is until then. A different `angle` without `hexGrid`, or shapes
+that are no longer one regular hexagon, make the hex grid `auto`. `none` is the default. `hexGap` (points, default 0)
+is the gap between neighboring hexagons, measured across their shared edge. A negative gap overlaps them. The
 cell takes the size of a copy at 100 percent `content`, measured without strokes and with symbol instances measured by
 their artwork, also where a Repeat among the shapes draws them. Shapes without a size, or too complex to measure, are
 refused. With one of `extentW` and `extentH`
