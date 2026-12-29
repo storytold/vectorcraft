@@ -37,9 +37,11 @@ pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     clip_outline_reserving(clip, None)
 }
 
-/// Whether an overlap clip leaves out members that are too complex to combine.
+/// Whether an overlap clip, `clip` itself or one in it, leaves out members that are too complex to combine.
 pub fn clips_partly(clip: &Node) -> bool {
-    if !clip.clips_by_overlap() {
+    let mut can_overlap = vectorcraft_doc::live::subtree_has_live(clip);
+    clip.walk(&mut |n| can_overlap |= n.clips_by_overlap());
+    if !can_overlap {
         return false;
     }
 
