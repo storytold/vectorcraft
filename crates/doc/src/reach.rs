@@ -1374,8 +1374,8 @@ impl StrokeLayer {
 
     /// Does a click on this stroke along a subpath that is `closed` or open count every point of a curve
     /// that it is straight across from, and not only the nearest ([`gap_across`]): does the stroke have a
-    /// width profile whose width at such a point is known? Dashes with caps count as wide as the widest
-    /// point everywhere.
+    /// width profile whose width at such a point is known? Dashes whose caps are not tested one by one
+    /// ([`Self::caps_each_dash`]) count as wide as the widest point everywhere.
     fn measures_across(&self, closed: bool) -> bool {
         let capped_dashes = self.cap != LineCap::Butt && self.is_dashed();
         self.profile.is_some() && !capped_dashes && (closed || !self.shortens_ends())
@@ -3648,6 +3648,16 @@ mod tests {
             let step = dashed(vec![(0.0, 0.1, 0.1), (0.5, 0.1, 0.1), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)], [20.0, 10.0]);
             for (p, painted) in [((48.0, 5.0), false), ((48.0, 0.5), true), ((70.0, 9.0), true), ((108.0, 3.0), true)] {
                 check_click(&line(), &step, p, painted, &format!("{cap:?} caps at a step"));
+            }
+            // A dash that ends or starts at the step, on its wide side: the cap is wide too, over the narrow side.
+            let mut ending = dashed(vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 0.1, 0.1), (1.0, 0.1, 0.1)], [50.0, 30.0]);
+            for (p, painted) in [((55.0, 5.0), true), ((65.0, 5.0), false)] {
+                check_click(&line(), &ending, p, painted, &format!("{cap:?} caps past the end of a wide dash"));
+            }
+            ending.profile = step.profile.clone();
+            ending.dash = Some(Dash { pattern: vec![50.0, 50.0], offset: 50.0, align_corners: false });
+            for (p, painted) in [((45.0, 5.0), true), ((35.0, 5.0), false)] {
+                check_click(&line(), &ending, p, painted, &format!("{cap:?} caps before the start of a wide dash"));
             }
         }
     }

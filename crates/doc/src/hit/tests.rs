@@ -1334,30 +1334,72 @@ fn drawn_art_is_kept_for_each_instance_and_each_copy() {
     assert!(evaluated_by(over_both) >= 2, "each instance's art");
     assert_eq!(evaluated_by(over_both), 0, "both instances again");
 
-    let mut d = Document::new(300.0, 300.0);
+    // Two repeats, drawn from x 100 and x 300, each with two copies of a column of two squares.
+    let mut d = Document::new(400.0, 300.0);
     let l = d.layers[0].id;
-    let mut source = square(&mut d, 0.0, 0.0);
-    source.appearance.effects.push(effect("test.shift"));
-    let kind = crate::pattern::RepeatKind::Grid {
-        h_spacing: 0.0,
-        v_spacing: 10.0,
-        rows: 2,
-        cols: 1,
-        grid_type: crate::pattern::TileType::Grid,
-        flip_rows: false,
-        flip_cols: false,
-    };
-    let repeat = d.alloc_id();
-    let spec = crate::pattern::RepeatSpec { kind, source: vec![Arc::new(source)] };
-    d.insert(Some(l), 0, Node::new(repeat, NodeKind::Repeat(spec))).unwrap();
-    let over_both = || {
-        for y in [25.0, 85.0] {
-            assert_eq!(hit_at(&d, 125.0, y, opt).map(|h| h.0), Some(repeat), "the copy at {y}");
-            assert_eq!(marquee(&d, Rect::new(145.0, y - 5.0, 155.0, y + 5.0), None, false), [repeat], "a marquee over the copy at {y}");
+    let repeats = [0.0, 200.0].map(|x| {
+        let source = [0.0, 60.0].map(|y| {
+            let mut n = square(&mut d, x, y);
+            n.appearance.effects.push(effect("test.shift"));
+            Arc::new(n)
+        });
+        let kind = crate::pattern::RepeatKind::Grid {
+            h_spacing: 0.0,
+            v_spacing: 10.0,
+            rows: 2,
+            cols: 1,
+            grid_type: crate::pattern::TileType::Grid,
+            flip_rows: false,
+            flip_cols: false,
+        };
+        let id = d.alloc_id();
+        let spec = crate::pattern::RepeatSpec { kind, source: source.into() };
+        d.insert(Some(l), 0, Node::new(id, NodeKind::Repeat(spec))).unwrap();
+        (id, x)
+    });
+    let over_all = || {
+        for (repeat, x) in repeats {
+            for y in [25.0, 85.0, 145.0, 205.0] {
+                assert_eq!(hit_at(&d, x + 125.0, y, opt).map(|h| h.0), Some(repeat), "the square at {x}, {y}");
+                let edge = Rect::new(x + 145.0, y - 5.0, x + 155.0, y + 5.0);
+                assert_eq!(marquee(&d, edge, None, false), [repeat], "a marquee over the square at {x}, {y}");
+            }
         }
     };
-    assert!(evaluated_by(over_both) >= 2, "each copy's art");
-    assert_eq!(evaluated_by(over_both), 0, "both copies again");
+    assert!(evaluated_by(over_all) >= 8, "the art of each square in each copy");
+    assert_eq!(evaluated_by(over_all), 0, "all copies again");
+}
+
+/// The objects in a copy that a live object draws have no ids. Each has a key of its own for its drawn art,
+/// by the live object, the copy and its position in the copy, and so has the art of a symbol instance there.
+#[test]
+fn objects_in_copies_have_keys_of_their_own() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 300.0);
+    let mut member = square(&mut d, 0.0, 0.0);
+    member.appearance.effects.push(effect("test.shift"));
+    group_symbol(&mut d, "Shifted", vec![Arc::new(member.clone())]);
+    let sources = [0, 1].map(|_| Node::group(d.alloc_id(), vec![]));
+    member.id = NodeId(0);
+    let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Shifted".into(), xf: Affine::IDENTITY });
+    let copy = Node::group(NodeId(0), vec![Arc::new(member.clone()), Arc::new(member), Arc::new(instance()), Arc::new(instance())]);
+    let keys = || {
+        let mut keys = Vec::new();
+        for source in &sources {
+            for i in 0..3 {
+                let _placed = Placement::copy(source, i, &copy);
+                let children = copy.children().unwrap();
+                keys.extend(children.iter().map(|c| drawn_key(c)));
+                keys.extend(children.iter().filter_map(|c| InstanceArt::of(&d, c)).map(|art| (art.placement, NodeId(0))));
+            }
+        }
+        keys
+    };
+    let first = keys();
+    // Four objects and the art of two instances, in three copies of two live objects.
+    assert_eq!(first.iter().collect::<HashSet<_>>().len(), 36);
+    assert_eq!(keys(), first, "the same keys on the next pass");
+    assert_eq!(drawn_key(&copy), (0, NodeId(0)), "outside the copies");
 }
 
 /// A group whose drawn art follows the pixels of an image in it is hit where it is drawn once the file
