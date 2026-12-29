@@ -201,6 +201,12 @@ impl PathfinderEffectOptions {
     }
 }
 
+/// Whether `n` makes its art from its members, by their number and order, and does not draw each: it is a
+/// live blend, a compound shape or a Shaper group, or has a Pathfinder effect ([`has_pathfinder`]).
+pub fn combines_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Blend { .. }) || n.extras().shaper.is_some() || has_pathfinder(n)
+}
+
 /// Does `n` (a group or layer) carry a visible Pathfinder effect, or is it a compound shape? Those
 /// of a clip group itself do not count: no Pathfinder operation runs over its clipping path and the
 /// art it clips. Nor do those of one object's flat pieces, which wait for the faces its 3D effect

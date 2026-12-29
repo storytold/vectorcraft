@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 
-use crate::{Document, ImageBlob, Node, NodeId, NodeKind};
+use crate::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind};
 
 /// `Document.unknown` key of files from before per-fill/stroke overprint: the ids of objects
 /// marked Overprint Black ([`Document::migrate_overprint_black`]).
@@ -647,6 +647,124 @@ fn has_overprint_flags(n: &Node, images: bool, characters: bool, stored_type_pat
         || n.children().is_some_and(|c| c.iter().any(|c| has_overprint_flags(c, images, characters, stored_type_paths)))
 }
 
+/// Whether `n`, a member of a knockout group or page that is not its clipping path, knocks out the
+/// members below it as one element, by the shape of what it paints. Not a group whose members do
+/// so themselves ([`Node::passes_knockout_through`]), a layer that does not print, a guide or a
+/// piece of a mesh-warped image, which knocks out its outline.
+pub fn knocks_out_as_painted(n: &Node) -> bool {
+    let paints = match n.kind {
+        NodeKind::RulerGuide { .. } | NodeKind::Path { guide: true, .. } => false,
+        NodeKind::Layer { template, printable, .. } => printable && !template,
+        _ => true,
+    };
+    n.visible && paints && !n.passes_knockout_through() && n.knockout_outline().is_none()
+}
+
+/// The knockout shape of element `whole` of a knockout group, as a group that knocks out what is
+/// below it and paints nothing: it is isolated and at 0% opacity ([`only_knocks_out`]). `whole` in it
+/// knocks out instead of overprinting, at full opacity without its opacity mask unless these define
+/// its shape ([`Node::knockout_shape`]). `drawn` is `whole` without the paint left out: what the paint
+/// it still has knocks out is not in the shape ([`leave_out_paint_of`]).
+pub fn knockout_shape_of(whole: &Arc<Node>, drawn: &Node) -> Node {
+    let mut shape = whole.clone();
+    leave_out_paint_of(&mut shape, drawn);
+    clear_overprints(&mut shape);
+    let n = Arc::make_mut(&mut shape);
+    n.blend = BlendMode::Normal;
+    if !n.knockout_shape {
+        n.opacity = 1.0;
+        if n.extras().mask.is_some() {
+            n.extras_mut().mask = None;
+        }
+    }
+    let mut group = Node::group(whole.id, vec![shape]);
+    (group.opacity, group.isolate) = (0.0, true);
+    group
+}
+
+/// Take the paint of `drawn` off `shape`, the same object with more paint: a translucent fill that is
+/// in both would knock out what is below it twice. Art made from the whole object keeps its paint: an
+/// object with effects, a brushed stroke, a pattern paint, a symbol instance, a live blend or a repeat.
+pub fn leave_out_paint_of(shape: &mut Arc<Node>, drawn: &Node) {
+    let plain = match &shape.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Layer { .. } => true,
+        NodeKind::Group { .. } => !shape.is_compound_shape() && shape.extras().shaper.is_none(),
+        _ => false,
+    };
+    if !plain || !shape.appearance.effects.is_empty() || shape.id != drawn.id {
+        return;
+    }
+    let same = |whole: &Paint, left: &Paint| whole == left && !matches!(whole, Paint::Pattern { .. });
+    let n = Arc::make_mut(shape);
+    if matches!(n.kind, NodeKind::Image(_)) {
+        // Its rows can give its pixels their color, so they stay together.
+        n.visible &= !(drawn.visible && n.appearance == drawn.appearance);
+        return;
+    }
+    let rows = |items: &mut Vec<AppearanceItem>, left: &[AppearanceItem]| {
+        for (it, left) in items.iter_mut().zip(left) {
+            let made = !it.effects().is_empty() || matches!(it, AppearanceItem::Stroke(s) if s.brush.is_some());
+            if !made && same(it.paint(), left.paint()) {
+                *it.paint_mut() = Paint::None;
+            }
+        }
+    };
+    rows(&mut n.appearance.items, &drawn.appearance.items);
+    if let (NodeKind::Text(t), NodeKind::Text(left)) = (&mut n.kind, &drawn.kind) {
+        if let (Some(path), Some(left)) = (t.type_path_paint.as_deref_mut(), left.type_path_paint.as_deref())
+            && path.effects.is_empty()
+        {
+            rows(&mut path.items, &left.items);
+        }
+        for (style, left) in t.runs.iter_mut().zip(&left.runs).map(|(r, left)| (&mut r.style, &left.style)) {
+            if same(&style.fill, &left.fill) {
+                style.fill = Paint::None;
+            }
+            if same(&style.stroke, &left.stroke) {
+                style.stroke = Paint::None;
+            }
+        }
+    }
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        for (c, left) in n.children_mut().into_iter().flatten().zip(drawn.children().into_iter().flatten()) {
+            leave_out_paint_of(c, left);
+        }
+    }
+}
+
+/// Whether `n` is a group that paints nothing and only knocks out, as [`knockout_shape_of`] makes.
+pub fn only_knocks_out(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.isolate && n.opacity <= 0.0
+}
+
+/// Element `n` of a knockout group above `shape` ([`knockout_shape_of`]), for an element that is
+/// drawn without some of its paint: that paint then knocks out the members below `n`, and the
+/// backdrop of the knockout group shows there. The two are in a plain group, a layer for a layer, whose
+/// members are elements of the knockout group themselves. It has the id of `n`.
+pub fn over_knockout_shape(n: Arc<Node>, shape: Arc<Node>) -> Node {
+    let id = n.id;
+    let color = match n.kind {
+        NodeKind::Layer { color, .. } => Some(color),
+        _ => None,
+    };
+    let members = vec![shape, n];
+    let Some(color) = color else { return Node::group(id, members) };
+    let mut layer = Node::layer(id, "", color);
+    layer.name = None;
+    if let Some(children) = layer.children_mut() {
+        *children = members;
+    }
+    layer
+}
+
+/// The element that `n` holds above its knockout shape when [`over_knockout_shape`] made it, else `n`.
+pub fn over_its_knockout_shape(n: &Arc<Node>) -> &Arc<Node> {
+    match n.children().map(Vec::as_slice) {
+        Some([shape, element]) if element.id == n.id && only_knocks_out(shape) => element,
+        _ => n,
+    }
+}
+
 /// Stop every fill and stroke of `a`'s subtree overprinting (characters' too), copying only the
 /// nodes on the way to them.
 pub fn clear_overprints(a: &mut Arc<Node>) {
@@ -1185,6 +1303,63 @@ mod tests {
         let na = d.node(a).unwrap();
         assert!(na.appearance.fill().unwrap().overprint && !na.appearance.stroke().unwrap().overprint, "the black fill, not the cyan stroke");
         assert!(!d.node(b).unwrap().has_overprint(), "objects not listed keep knocking out");
+    }
+
+    #[test]
+    fn an_element_over_its_knockout_shape_stays_an_element_of_the_group() {
+        let yellow = || {
+            let mut n = Node::path(NodeId(5), Default::default(), Appearance::basic(cmyk(0.0, 0.0, 1.0, 0.0), Paint::None, 1.0));
+            n.appearance.fill_mut().unwrap().overprint = true;
+            (n.opacity, n.blend) = (0.5, BlendMode::Multiply);
+            n
+        };
+        let mut layer = Node::layer(NodeId(6), "Top", crate::LayerColor::Preset(0));
+        layer.blend = BlendMode::Multiply;
+        layer.children_mut().unwrap().push(Arc::new(yellow()));
+        for element in [Arc::new(yellow()), Arc::new(layer)] {
+            let mut left = element.clone();
+            let n = match element.kind {
+                NodeKind::Layer { .. } => Arc::make_mut(&mut Arc::make_mut(&mut left).children_mut().unwrap()[0]),
+                _ => Arc::make_mut(&mut left),
+            };
+            *n.appearance.items[0].paint_mut() = Paint::None;
+            let shape = Arc::new(knockout_shape_of(&element, &left));
+            assert!(only_knocks_out(&shape));
+            let drawn = &shape.children().unwrap()[0];
+            assert_eq!((drawn.opacity, drawn.blend, any_overprints(drawn)), (1.0, BlendMode::Normal, false));
+            let around = Arc::new(over_knockout_shape(element.clone(), shape.clone()));
+            assert_eq!(matches!(around.kind, NodeKind::Layer { .. }), matches!(element.kind, NodeKind::Layer { .. }));
+            let elements = Node::knockout_elements(std::slice::from_ref(&around));
+            assert_eq!(elements.len(), 2);
+            assert!(Arc::ptr_eq(elements[0], &shape) && Arc::ptr_eq(elements[1], &element));
+            assert!(Arc::ptr_eq(over_its_knockout_shape(&around), &element) && Arc::ptr_eq(over_its_knockout_shape(&element), &element));
+        }
+        // An opacity that defines the shape stays.
+        let left = Node::path(NodeId(5), Default::default(), Appearance::basic(Paint::None, Paint::None, 1.0));
+        let shape = knockout_shape_of(&Arc::new(Node { knockout_shape: true, ..yellow() }), &left);
+        assert_eq!(shape.children().unwrap()[0].opacity, 0.5);
+    }
+
+    #[test]
+    fn a_knockout_shape_holds_only_the_paint_left_out() {
+        let (black, yellow) = (cmyk(0.0, 0.0, 0.0, 0.5), cmyk(0.0, 0.0, 1.0, 0.0));
+        let both = Node::path(NodeId(5), Default::default(), Appearance::basic(black.clone(), yellow.clone(), 4.0));
+        let mut left = both.clone();
+        left.appearance.stroke_mut().unwrap().paint = Paint::None;
+        let paints = |whole: &Node, left: &Node| {
+            let shape = knockout_shape_of(&Arc::new(whole.clone()), left);
+            let look = &shape.children().unwrap()[0].appearance;
+            [look.fill().unwrap().paint.clone(), look.stroke().unwrap().paint.clone()]
+        };
+        assert_eq!(paints(&both, &left), [Paint::None, yellow.clone()]);
+        // An effect draws from all the paint.
+        let shadow = crate::Effect { id: "dropShadow".into(), params: Default::default(), visible: true };
+        let [whole, part] = [&both, &left].map(|n| {
+            let mut n = n.clone();
+            n.appearance.effects.push(shadow.clone());
+            n
+        });
+        assert_eq!(paints(&whole, &part), [black, yellow]);
     }
 
     #[test]

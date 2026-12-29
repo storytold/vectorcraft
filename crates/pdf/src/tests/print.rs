@@ -1193,6 +1193,167 @@ fn an_unused_spot_plate_is_empty_under_difference_and_exclusion() {
     assert_eq!(modes("Cyan"), (BlendMode::Difference, BlendMode::Difference), "a process plate keeps the modes");
 }
 
+/// Each member of a knockout group is composited with what is below the group, so an overprinting yellow
+/// hides the black member below it on the black plate too, and the plate shows what is below the group
+/// there (#16502).
+#[test]
+fn an_overprinting_object_hides_the_members_below_it_in_a_knockout_group_on_every_plate() {
+    use vectorcraft_doc::{Knockout, NodeId, Symbol};
+    let k = |v: f32| Paint::solid(Color::cmyk(0.0, 0.0, 0.0, v));
+    let rect = |id: u64, w: f64, fill: Paint| {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, w, 100.0)), Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let yellow = |id: u64, w: f64| {
+        let mut n = rect(id, w, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
+        n.appearance.fill_mut().unwrap().overprint = true;
+        n
+    };
+    // The percent of black over the black member and beside it, on a PDF and on a PostScript plate.
+    let black = |d: &Document| {
+        [false, true].map(|postscript| {
+            let opts = PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), postscript, ..Default::default() };
+            let plan = plan(d, &opts).unwrap();
+            let sheet = plan.sheets.iter().find(|s| s.ink.as_ref().is_some_and(|i| i.name == "Black")).unwrap();
+            let page = render_region(&plan.plates[sheet.plate.unwrap()], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+            [50, 150].map(|x| (f64::from(255 - page.over_white(x, 50)[0]) / 2.55).round())
+        })
+    };
+    let page = |above: Node, change: &dyn Fn(&mut Node)| {
+        let mut group = Node::group(NodeId(902), vec![Arc::new(rect(900, 100.0, k(0.8))), Arc::new(above)]);
+        group.knockout = Knockout::On;
+        change(&mut group);
+        let mut d = doc(200.0, 100.0, &[(Rect::new(0.0, 0.0, 200.0, 100.0), k(0.5))]);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d.symbols.push(Symbol { name: "Yellow".into(), art: Arc::new(yellow(910, 200.0)), dynamic: false });
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), usize::MAX, group).unwrap();
+        d
+    };
+    let multiplied = |mut n: Node| {
+        n.blend = BlendMode::Multiply;
+        n
+    };
+    let instance = || Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Yellow".into(), xf: Default::default() });
+    let cases = [
+        ("in Normal", page(yellow(901, 200.0), &|_| {}), [50.0, 50.0]),
+        ("the group in Multiply", page(yellow(901, 200.0), &|g| g.blend = BlendMode::Multiply), [50.0, 50.0]),
+        ("the yellow in Multiply", page(multiplied(yellow(901, 200.0)), &|_| {}), [50.0, 50.0]),
+        ("the yellow at 30%", page(Node { opacity: 0.3, ..yellow(901, 200.0) }, &|_| {}), [50.0, 50.0]),
+        ("a symbol", page(instance(), &|_| {}), [50.0, 50.0]),
+        ("a group", page(multiplied(Node::group(NodeId(903), vec![Arc::new(yellow(901, 200.0))])), &|_| {}), [50.0, 50.0]),
+        ("beside the yellow", page(yellow(901, 40.0), &|_| {}), [80.0, 50.0]),
+        ("without the knockout", page(yellow(901, 200.0), &|g| g.knockout = Knockout::Off), [80.0, 50.0]),
+    ];
+    for (what, d, expected) in cases {
+        assert_eq!(black(&d), [expected; 2], "{what}");
+    }
+    // The tiles of an overprinting pattern without ink are cut out on a PostScript plate only.
+    let mut tiled = rect(901, 200.0, Paint::Pattern { pattern: "Tile".into(), xf: Default::default() });
+    tiled.appearance.fill_mut().unwrap().overprint = true;
+    let mut d = page(tiled, &|_| {});
+    let tile = rect(911, 20.0, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+    let shapes_on = |ink: &str, postscript: bool| {
+        let opts = PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), postscript, ..Default::default() };
+        let plan = plan(&d, &opts).unwrap();
+        let sheet = plan.sheets.iter().find(|s| s.ink.as_ref().is_some_and(|i| i.name == ink)).unwrap();
+        let mut found = 0;
+        for layer in &plan.plates[sheet.plate.unwrap()].layers {
+            layer.walk(&mut |n| found += usize::from(vectorcraft_doc::overprint::only_knocks_out(n)));
+        }
+        found
+    };
+    assert_eq!([shapes_on("Black", true), shapes_on("Yellow", true), shapes_on("Black", false)], [1, 0, 0]);
+    // On a page that is a knockout group, only the paper is below: an element there hides the page's black too.
+    let on_page = |blend: BlendMode| {
+        let mut d = page(yellow(901, 200.0), &|g| (g.knockout, g.blend) = (Knockout::Neutral, blend));
+        d.page_knockout = true;
+        black(&d)
+    };
+    assert_eq!(on_page(BlendMode::Normal), [[0.0, 0.0]; 2], "the members are elements of the page");
+    assert_eq!(on_page(BlendMode::Multiply), [[0.0, 0.0]; 2], "the group is one element, and its members knock out in it");
+    let mut d = page(yellow(901, 200.0), &|g| g.knockout = Knockout::Off);
+    d.page_knockout = true;
+    let layer = d.default_layer().unwrap();
+    d.node_mut(layer).unwrap().blend = BlendMode::Multiply;
+    assert_eq!(black(&d), [[80.0, 0.0]; 2], "a layer is one element, and the group in it keeps its black member");
+}
+
+/// The plate stops looking for lost paint past its definition depth limit.
+#[test]
+fn a_plate_stops_looking_for_lost_paint_in_deep_inline_symbols() {
+    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+    use vectorcraft_doc::{CharStyle, InlineArt, Knockout, NodeId, Symbol, TextObject};
+
+    let inline = |id, symbol| {
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "\u{FFFC}", CharStyle::default());
+        text.runs[0].inline = Some(InlineArt::new(symbol));
+        Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+    };
+    let mut d = doc(100.0, 100.0, &[]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let mut group = Node::group(NodeId(900), vec![Arc::new(inline(901, "S0".to_owned())), Arc::new(inline(902, "Shared".to_owned()))]);
+    group.knockout = Knockout::On;
+    d.insert(d.default_layer(), 0, group).unwrap();
+    for i in 0_u64..200 {
+        let art = if i == 199 {
+            let mut art = Node::path(
+                NodeId(1000 + i),
+                shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+                Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), Paint::None, 0.0),
+            );
+            art.appearance.fill_mut().unwrap().overprint = true;
+            art
+        } else if i as usize == MAX_DRAWN_DEPTH - 2 {
+            let deep = Arc::new(inline(6000, format!("S{}", i + 1)));
+            let shared = Arc::new(inline(6001, "Shared".to_owned()));
+            Node::group(NodeId(1000 + i), vec![deep, shared])
+        } else {
+            inline(1000 + i, format!("S{}", i + 1))
+        };
+        d.symbols.push(Symbol { name: format!("S{i}"), art: Arc::new(art), dynamic: false });
+    }
+    // The first element reaches Shared too deep to see the yellow. The second can still see it.
+    d.symbols.push(Symbol { name: "Shared".into(), art: Arc::new(inline(6002, "S199".to_owned())), dynamic: false });
+    let set = settings(json!({"output":{"mode":"separations"}}));
+    let black = crate::print::separate_prepared_art(&d, &set, "Black");
+    let members = black.node(NodeId(900)).unwrap().children().unwrap();
+    let has_shape = |i: usize| members[i].children().is_some_and(|children| vectorcraft_doc::overprint::only_knocks_out(&children[0]));
+    assert_eq!([has_shape(0), has_shape(1)], [false, true]);
+}
+
+/// A hidden symbol root contributes to the plate's knockout shape. A hidden child does not.
+#[test]
+fn a_plate_counts_paint_lost_from_a_hidden_symbol_root() {
+    use vectorcraft_doc::{Knockout, NodeId, Symbol};
+
+    let mut d = doc(100.0, 100.0, &[]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() });
+    let mut group = Node::group(NodeId(900), vec![Arc::new(instance)]);
+    group.knockout = Knockout::On;
+    d.insert(d.default_layer(), 0, group).unwrap();
+    let mut art = Node::path(
+        NodeId(910),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), Paint::None, 0.0),
+    );
+    art.visible = false;
+    art.appearance.fill_mut().unwrap().overprint = true;
+    let art = Arc::new(art);
+    let set = settings(json!({"output":{"mode":"separations"}}));
+    let mut shapes = |root: Arc<Node>| {
+        d.symbols.clear();
+        d.symbols.push(Symbol { name: "Art".into(), art: root, dynamic: false });
+        let black = crate::print::separate_prepared_art(&d, &set, "Black");
+        let mut count = 0;
+        black.layers[0].walk(&mut |n| count += usize::from(vectorcraft_doc::overprint::only_knocks_out(n)));
+        count
+    };
+    let hidden_child = Arc::new(Node { visible: false, ..Node::group(NodeId(911), vec![art.clone()]) });
+    assert_eq!([shapes(art), shapes(hidden_child)], [1, 0]);
+}
+
 /// On a spot plate Difference is Normal: art without the ink knocks out the ink below it, unless it
 /// overprints. Multiply leaves the ink.
 #[test]

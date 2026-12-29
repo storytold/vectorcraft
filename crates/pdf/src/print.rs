@@ -292,6 +292,12 @@ pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Documen
     Separator::new(&printed, set, false).plate(ink)
 }
 
+/// Separate already prepared art so tests can inspect the plate before writing it.
+#[cfg(test)]
+pub(crate) fn separate_prepared_art(doc: &Document, set: &PrintSettings, ink: &str) -> Document {
+    Separator::new(doc, set, false).plate(ink)
+}
+
 /// Output › Overprint Black in separations: every fill and stroke of solid 100% process black or
 /// 100% gray, each to within half a percent ([`vectorcraft_doc::overprint::is_black_ink`]), or a
 /// gradient whose every stop is (every point of a freeform one), the characters' too, overprints. Rich black, RGB and Lab black,
