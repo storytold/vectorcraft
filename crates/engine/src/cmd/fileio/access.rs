@@ -321,6 +321,24 @@ pub(crate) fn with_readable_settings_folder(doc: &vectorcraft_doc::Document) -> 
     std::borrow::Cow::Owned(kept)
 }
 
+/// `doc` as a native file holds it: [`with_readable_settings_folder`] and, unless the file keeps its
+/// linked images whole (`include_linked`), with a preview for each way its objects show a linked image
+/// ([`crate::cmd::links::with_previews_apart`]).
+pub(super) fn for_native_file(doc: &vectorcraft_doc::Document, include_linked: bool) -> std::borrow::Cow<'_, vectorcraft_doc::Document> {
+    use std::borrow::Cow;
+    match with_readable_settings_folder(doc) {
+        kept if include_linked => kept,
+        Cow::Borrowed(doc) => crate::cmd::links::with_previews_apart(doc),
+        Cow::Owned(kept) => {
+            let apart = match crate::cmd::links::with_previews_apart(&kept) {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(apart) => Some(apart),
+            };
+            Cow::Owned(apart.unwrap_or(kept))
+        }
+    }
+}
+
 /// `path` checked for writing against the automation roots in force.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn may_write(path: &str) -> Result<()> {

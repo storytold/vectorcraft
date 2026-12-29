@@ -226,16 +226,16 @@ pub(crate) struct LiveCache {
 impl Default for LiveCache {
     fn default() -> Self {
         Self {
-            expanded: FrameCache::new(lru::LIVE_BUDGET, 256),
+            expanded: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
             meshes: FrameCache::new(lru::MESH_BUDGET, 256),
             walks: FrameCache::new(lru::WALK_BUDGET, 256),
-            distorted: FrameCache::new(lru::LIVE_BUDGET, 256),
+            distorted: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
             three_d: FrameCache::new(lru::WALK_BUDGET, 256),
-            separated: FrameCache::new(lru::LIVE_BUDGET, 256),
+            separated: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
             images: None,
-            widened: FrameCache::new(lru::LIVE_BUDGET, 256),
-            warp_images: FrameCache::new(lru::LIVE_BUDGET, 8),
-            warp_edges: FrameCache::new(lru::LIVE_BUDGET, 8),
+            widened: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
+            warp_images: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 8),
+            warp_edges: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 8),
             #[cfg(test)]
             evaluated: 0,
             #[cfg(test)]
@@ -535,8 +535,8 @@ const MESH_OUTLINE_MAX_EXTENT: f64 = (1u32 << 24) as f64;
 /// background through each shared, antialiased edge. Drawing every quad as a path of its own costs a
 /// path's setup per quad: a page of thousands of meshes made millions of them at print size (minutes), where this
 /// costs about one write per covered pixel. → false (nothing drawn) when the box is too large for
-/// one buffer, so the caller draws the quads.
-fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads: &[MeshQuad], alpha: f32) -> bool {
+/// one buffer, so the caller draws the quads. An image drawn is counted in the context of `r`.
+fn draw_mesh_raster(r: &mut Renderer, ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads: &[MeshQuad], alpha: f32) -> bool {
     let outline = m.outline().to_bezpath();
     let dev = f.view.transform_rect_bbox(craft_geom::Shape::bounding_box(&outline));
     // The outline is flattened whole in device pixels ([`grown_outline`]): one far past any
@@ -578,7 +578,9 @@ fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads:
     // The last paint set can leave one: that of a pattern, or of a gradient drawn as pixels.
     ctx.reset_paint_transform();
     ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler: peniko::ImageSampler::default() });
-    ctx.fill_path(&grown_outline(&(Affine::translate((-x0, -y0)) * f.view * outline), 0.5));
+    let grown = grown_outline(&(Affine::translate((-x0, -y0)) * f.view * outline), 0.5);
+    ctx.fill_path(&grown);
+    r.count_image(ctx, Affine::translate((x0, y0)), &grown);
     ctx.set_transform(Affine::IDENTITY);
     true
 }
@@ -1106,7 +1108,7 @@ impl Renderer {
         self.count_drawn(quads.len() as u64);
         ctx.set_fill_rule(peniko::Fill::NonZero);
         let alpha = self.alpha;
-        if draw_mesh_raster(ctx, f, m, &quads, alpha) {
+        if draw_mesh_raster(self, ctx, f, m, &quads, alpha) {
             ctx.set_transform(f.view);
             return;
         }

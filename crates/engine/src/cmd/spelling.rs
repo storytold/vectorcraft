@@ -366,6 +366,7 @@ fn in_paint_order(d: &Document, mut ids: Vec<NodeId>) -> Vec<NodeId> {
 fn suggest(_s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.spelling.suggest";
     let word = str_param(p, "word").map(str::trim).filter(|w| !w.is_empty()).ok_or_else(|| bad(C, "missing `word`"))?;
+    let lang = super::text_param(p, "lang", C)?;
     let max = whole_or(p, "max", 5, C)?;
     if !(1..=MAX_SUGGESTIONS).contains(&max) {
         return Err(bad(C, format!("`max` must be 1 to {MAX_SUGGESTIONS}")));
@@ -373,7 +374,7 @@ fn suggest(_s: &mut Session, p: &Value) -> Result<Value> {
     if word.len() > MAX_WORD_LEN {
         return Ok(json!({ "suggestions": [] }));
     }
-    let lang = ProofLang::from_tag(str_param(p, "lang"));
+    let lang = ProofLang::from_tag(lang);
     // `max` is at most MAX_SUGGESTIONS, so it fits.
     let suggestions = craft_proof::suggest_in(word, usize::try_from(max).unwrap_or(5), lang);
     Ok(json!({ "suggestions": suggestions }))

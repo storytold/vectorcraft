@@ -125,7 +125,7 @@ impl Store for SharedStore {
 }
 
 /// A font as a document names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Font {
     pub family: String,
     pub style: String,
