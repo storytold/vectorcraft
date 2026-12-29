@@ -4440,11 +4440,17 @@ fn mosaic_preserves_display_samples(gray: bool) {
 
 #[test]
 fn object_mosaic_preserves_tagged_working_rgb() {
+    if !in_own_process("tests::object_mosaic_preserves_tagged_working_rgb") {
+        return;
+    }
     mosaic_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
 }
 
 #[test]
 fn object_mosaic_uses_displayed_colors_of_other_rgb_profiles() {
+    if !in_own_process("tests::object_mosaic_uses_displayed_colors_of_other_rgb_profiles") {
+        return;
+    }
     mosaic_tagged_rgb(vectorcraft_color::cms::SRGB);
     mosaic_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
 }
@@ -4490,9 +4496,6 @@ fn object_mosaic_uses_displayed_colors_of_a_linear_gray_profile() {
 
 fn mosaic_tagged_rgb(working: &str) {
     use vectorcraft_color::{Paint, cms};
-    if !in_own_process("tests::object_mosaic_preserves_tagged_working_rgb") {
-        return;
-    }
     let [r, g, b] = TAGGED_INK;
     let png = prophoto_png(12, 4, |x, _| {
         if x < 4 {

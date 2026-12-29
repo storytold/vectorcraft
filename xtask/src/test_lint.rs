@@ -156,7 +156,8 @@
 //! - `shared-folder`: two tests of a file that use one folder under the system temporary folder,
 //!   when one of them removes it ([`shared_process`]).
 //! - `shared-color`: a unit test that assigns a document color profile or changes Color Settings in
-//!   the process it shares with the crate's other tests ([`shared_process`]).
+//!   the process it shares with the crate's other tests, itself or through a function of its file
+//!   ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
 //! - `export-date`: a comparison of two whole PDF, EPS or AI exports that hold the clock's
