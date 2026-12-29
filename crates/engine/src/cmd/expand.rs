@@ -676,7 +676,8 @@ fn blends_to_painted_steps(
 }
 
 /// Expand Repeats in the selection and record the copies that stay live and the instances that
-/// stay linked. In Object › Expand, the copies' group paint can add strokes and fills to expand.
+/// stay linked. Looks again at what the selection holds, `e`: the art of sampled symbols in the copies
+/// can add effects, strokes and type to expand, and so can the copies' group paint in Object › Expand.
 fn expand_selected_repeats(
     s: &mut Session,
     painting: bool,
@@ -694,11 +695,9 @@ fn expand_selected_repeats(
         super::patterncmds::expand_repeats(d, &roots, placed, (!painting).then_some(&mut kept_copies))
     })?;
     stays.note(&kept_copies);
-    if !painting {
-        let d = &s.doc()?.doc;
-        *e = Expandable::of(d, &roots);
-        e.leave(d, &roots, &kept_copies);
-    }
+    let d = &s.doc()?.doc;
+    *e = Expandable::of(d, &roots);
+    e.leave(d, &roots, &kept_copies);
     Ok(linked)
 }
 
