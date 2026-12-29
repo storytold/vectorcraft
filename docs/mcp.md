@@ -12573,7 +12573,15 @@ characters too; `item` aims at one appearance item, and with `aligned: true` at 
 without `item`, `fill` on a grayscale or 1-bit image colorized by
 `paint.setFill` sets whether its color overprints) and `attributes.info {ids?}` reads it back (`null` where the
 objects differ). Overprint Preview (`view.overprintPreview`) and Separations Preview show it; rendering approximates
-it by darkening (the stronger ink of each plate wins, so a colour overprinting itself stays that colour). In a
+it by darkening (the stronger ink of each plate wins, so a colour overprinting itself stays that colour). In an object
+or group with a blend mode, an overprinting paint leaves a plate that gets no ink from it as it is, unless the object or
+a group around it is isolated: there it covers what is below it in the group. A single plate in Separations Preview shows
+that for every mode on the fills and strokes of paths and type, in groups and symbols too, as printed separations do, but
+not for brushed strokes, pattern paints, colorized images, placed files, live blends, a Repeater that samples its
+colors and objects with effects such as shadows or 3D, nor for what is below the paint in the same isolated group, nor
+for a symbol that is also drawn in type, in an isolated group or by an instance that repaints it, nor for the art of a
+symbol whose blend mode comes from the overrides of an instance. Several plates together and Overprint Preview show it
+for Multiply and Color Burn on paths, type and groups of them without effects or brushes, but with several plates not in a symbol that is also drawn in an isolated group. In a
 see-through group, or in type or a symbol instance with an opacity below 100%, overprinting fills, strokes and
 characters leave the ink below the group as solid as it is, unless the group isolates its blending. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
@@ -22463,8 +22471,12 @@ one of them, in the layers, opacity-mask art, symbols, graph designs, patterns a
 errors, and nothing is relinked. Each call is one undo step. The Links panel's Relink… opens the `relink` dialog
 (`ui.relinkDialog`) with a Replace menu of these four choices. Its list groups links by their stored path and the file
 they find, if any, and gives each embedded image its own row. Rows with the same name also show the file's folder, or
-its path if the link finds a file with a different name. The list hides paths and folders outside the request's
-automation read roots.
+its path if the link finds a file with a different name. For an embedded image they show its layer and its artboard, if it is
+on one; for one in an opacity mask, the masked object as well; and for one in a symbol, graph design, pattern or brush,
+the name of that definition instead. If that text is the same for another embedded image of the name, both also show their
+positions, except in a definition. Images whose rows would still read the same are numbered from the front (`1/2`,
+`2/2`). When a linked file has the same name, the text of an embedded image starts with `Embedded:`. The list hides
+paths and folders outside the request's automation read roots.
 The web build cannot pick a file to link to, so there Relink… is dimmed and `ui.relinkDialog` is an error. Its OK relinks only in the document where the dialog
 opened; after File › Revert it relinks nothing and the status line reads "The document was reverted. Reopen this
 dialog to continue." A PNG, JPEG,
