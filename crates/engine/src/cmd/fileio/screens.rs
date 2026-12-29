@@ -20,7 +20,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use vectorcraft_cad::hpgl::write::{MANY_COLORS, MAX_PENS};
 
-use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param, switch_or};
+use super::super::{EngineError, NodeId, Result, Session, bad, str_param, switch_or};
 use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, draws_without_images, full_art_bounds, single_artboard};
 use super::export::{CropKind, OutputCrops, crop_by, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
@@ -1553,7 +1553,7 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
         let name = preset_name(&q.name).unwrap_or_else(|| "Export Preset".to_string());
         presets.push((name, settings));
     }
-    let replace = bool_or(p, "replace", false);
+    let replace = switch_or(p, "replace", false, IMPORT)?;
     let saved = &mut s.prefs.screen_export_presets;
     let saved_before = saved.len();
     // A built-in name, or a saved one that stays, gets a number.

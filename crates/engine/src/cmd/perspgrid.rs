@@ -465,7 +465,7 @@ fn free_name(base: &str, next: &mut HashMap<String, usize>, taken: impl Fn(&str)
         return base.to_string();
     }
     let cut = base.get(..base.floor_char_boundary(MAX_NAME_BYTES - 8)).unwrap_or(base).trim_end();
-    unique_name_from(cut, next, |n| n == cut || taken(n))
+    unique_name_from(cut, next, folded_name, |n| n == cut || taken(n))
 }
 
 /// The places of preset names, for looking up many: the first place of each name as it is and in any case.

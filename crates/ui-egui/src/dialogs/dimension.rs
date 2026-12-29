@@ -1,9 +1,11 @@
 //! Dimension Tool Options, the tool's control strip, and the Properties panel's Dimension section.
 //! Dialog values are drafts until Save, which sets the style of new dimensions.
 use crate::chrome::rank;
+use crate::dialogs::tool_options::{ToolRows, set_options};
 use crate::edits::apply_number;
 use crate::font_library::LibraryFonts;
-use crate::font_menu::{picker_settings, store_picker_settings};
+use crate::font_menu::{self, picker_settings, store_picker_settings};
+use crate::panels::properties::{RowEdits, range_message};
 use crate::panels::{color_key, live_run, srgba, stroke};
 use crate::{VectorcraftApp, i18n};
 use craft::behavior::{ColumnWidth, Proposal};
@@ -26,7 +28,7 @@ use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
-use craft::ui::patterns::form_dialogs::{FormCx, FormDialog, FormOutput, HostRequests, ResetFooter, ResetPick};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, FormCx, FormDialog, FormOutput, HostRequests, ResetFooter, ResetPick};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Env, Label};
@@ -35,11 +37,11 @@ use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::{ColorRequest, HostAnswer};
 use craft::ui::sections::GroupBox;
 use craft::ui::style::TypeRole;
-use craft::ui::text::{NumberField, TextField};
+use craft::ui::text::{NumberField, NumberOutput, TextField};
 use egui::{Rect, Ui};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -153,26 +155,31 @@ const TINTS: [Tint; 3] = [LINE_TINT, EXTENSION_TINT, TEXT_TINT];
 struct Edited {
     /// The active document is in CMYK mode, so the swatches draw the colors the dimension paints with.
     cmyk: bool,
+    /// The fields of a part stand one to a line at any width.
+    one_column: bool,
     inks: DimensionInks,
-    /// A control other than a number field changed a value.
+    /// A control other than a number field or the Scale field changed a value.
     set: bool,
+    /// What the number fields and the Scale field reported.
+    typed: RowEdits,
     /// The number fields' edits of the pass, with the number each one edits.
     numbers: Vec<(NumSlot, EditResponse<Option<f64>>)>,
     /// A swatch asked for a colour picker.
     pick: Option<ColorRequest>,
 }
 
-/// The Properties section's colour picker and the swatch, document and dimension it edits.
+/// The colour picker of the Properties panel's Dimension or Tool Options section, and the swatch, document and style it
+/// edits.
 #[derive(Clone, Debug)]
 pub(crate) struct Pick {
     /// The open colour picker.
     pub id: DialogId,
     /// The key of the swatch that asked.
     pub key: String,
-    /// The document and loaded contents that contain the dimension.
+    /// The document and loaded contents that were active when the picker opened.
     pub document: (u64, u64),
-    /// The dimension the colour goes to.
-    pub target: NodeId,
+    /// The dimension the colour goes to, or `None` for the style of new dimensions.
+    pub target: Option<NodeId>,
     /// The ink the picker's swatches preview; `pump` keeps its profiles those of the document.
     pub ink: PickedInk,
 }
@@ -373,8 +380,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         app.run("tool.select", json!({"tool":"selection"}))?;
         app.run("tool.select", json!({"tool":"dimension"}))?;
     }
-    let style = app.session.tool_options_of("dimension")["style"].clone();
-    let o: DimensionOptions = serde_json::from_value(style).unwrap_or_default();
+    let o = new_style(app);
     let document = app.session.active().map(|state| (state.uid, state.reverts));
     let library = crate::font_library::fonts(app);
     let dialog = DimensionDialog::new(o, picker_settings(app), library, document, crate::panels::color::cmyk_document(app));
@@ -440,11 +446,28 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         app.status(tl!("The document was reverted. Reopen this dialog to continue."));
         return;
     }
-    if let Some(mut o) = options_of(app, pick.target)
+    let style = match pick.target {
+        Some(id) => options_of(app, id),
+        None => Some(new_style(app)),
+    };
+    if let Some(mut o) = style
         && set_color(&mut o, &pick.key, picked.color)
     {
-        update(app, pick.target.0, &o);
+        match pick.target {
+            Some(id) => update(app, id.0, &o),
+            None => {
+                if let Err(e) = save_tool_style(app, "dimension", Map::from_iter([(STYLE.into(), json!(o))])) {
+                    app.status(e);
+                }
+            }
+        }
     }
+}
+
+/// The style of new dimensions.
+fn new_style(app: &vectorcraft_ui_dialogs::VectorcraftApp) -> DimensionOptions {
+    let style = app.session().tool_options_of("dimension")["style"].clone();
+    serde_json::from_value(style).unwrap_or_default()
 }
 
 /// The built-in stroke arrowhead `value` names. Only a short name is read: a draft may hold anything.
@@ -498,6 +521,124 @@ struct FontList<'a> {
     sets: &'a [FamilySet<'a>],
 }
 
+/// The fields of one part of a dimension's style, under the heading `title`.
+struct Part {
+    title: &'static str,
+    rows: fn(&mut Ui, &mut DimensionOptions, &mut Edited, &mut FontList<'_>),
+}
+
+const UNITS_AND_SCALE: &str = "Units & Scale";
+
+/// The parts of a dimension's style, for the dialog and the Properties panel's Tool Options section.
+const PARTS: [Part; 4] = [
+    Part { title: UNITS_AND_SCALE, rows: |ui, o, e, _| units_fields(ui, o, e) },
+    Part { title: "Dimension Lines", rows: |ui, o, e, _| line_fields(ui, o, e) },
+    Part { title: "Extension Lines", rows: |ui, o, e, _| extension_fields(ui, o, e) },
+    Part { title: "Dimension Text", rows: text_fields },
+];
+
+fn units_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
+    field_grid(ui, tl!("Units & Scale"), e.one_column, |ui| {
+        units_row(ui, o, e);
+        precision_row(ui, o, e);
+        scale_rows(ui, o, e);
+    });
+    e.set |= check_row(ui, "Hide Units", &mut o.hide_units);
+}
+
+fn line_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
+    field_grid(ui, tl!("Dimension Lines"), e.one_column, |ui| {
+        number_row(ui, o, e, LINE_WEIGHT);
+        e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.line_type);
+        arrow_style_row(ui, o, e);
+        number_row(ui, o, e, ARROW_SCALE);
+        captioned_color_row(ui, o, e, LINE_TINT);
+    });
+}
+
+fn extension_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
+    field_grid(ui, tl!("Extension Lines"), e.one_column, |ui| {
+        number_row(ui, o, e, EXTENSION_WEIGHT);
+        e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.extension_type);
+        number_row(ui, o, e, EXTENSION_OFFSET);
+        number_row(ui, o, e, EXTENSION_LENGTH);
+        captioned_color_row(ui, o, e, EXTENSION_TINT);
+    });
+    e.set |= check_row(ui, "Hide Extension Lines", &mut o.hide_extensions);
+}
+
+fn text_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, font: &mut FontList<'_>) {
+    field_grid(ui, tl!("Dimension Text"), e.one_column, |ui| {
+        font_rows(ui, o, e, font);
+        number_row(ui, o, e, FONT_SIZE);
+        captioned_color_row(ui, o, e, TEXT_TINT);
+        e.set |= choose(ui, "Position", POSITIONS, &mut o.text_position);
+        number_row(ui, o, e, TEXT_OFFSET);
+        e.set |= choose(ui, "Alignment", ALIGNMENTS, &mut o.text_alignment);
+    });
+}
+
+/// The option that holds the style of new dimensions.
+const STYLE: &str = "style";
+
+/// Saves the style of new dimensions, including measurement fields only when they changed.
+fn save_tool_style(app: &mut vectorcraft_ui_dialogs::VectorcraftApp, tool: &str, mut values: Map<String, Value>) -> Result<(), String> {
+    const MEASUREMENT_KEYS: [&str; 3] = ["units", "precision", "scale"];
+    let current = json!(new_style(app));
+    if let Some(style) = values.get_mut(STYLE).and_then(Value::as_object_mut)
+        && MEASUREMENT_KEYS.iter().all(|&key| style.get(key) == current.get(key))
+    {
+        for key in MEASUREMENT_KEYS {
+            style.remove(key);
+        }
+    }
+    set_options(app, tool, values)
+}
+
+/// The style of new dimensions as one value of a Tool Options section, which [`tool_style`] draws.
+pub(crate) fn rows(app: &vectorcraft_ui_dialogs::VectorcraftApp) -> ToolRows {
+    let mut fields = DialogFields::new();
+    fields.set(STYLE, FieldValue::Json(json!(new_style(app))));
+    ToolRows::new(Vec::new(), fields, save_tool_style)
+}
+
+/// Draws the style of new dimensions that `fields` hold as the dialog's fields, in a section for each part, and returns
+/// what they reported. A swatch opens a color picker, whose color [`pump`] saves.
+pub(crate) fn tool_style(app: &mut VectorcraftApp, ui: &mut Ui, fields: &mut DialogFields) -> RowEdits {
+    let Some(FieldValue::Json(style)) = fields.get(STYLE) else { return RowEdits::default() };
+    let mut o: DimensionOptions = serde_json::from_value(style.clone()).unwrap_or_default();
+    let mut edited = Edited { cmyk: crate::panels::color::cmyk_document(app), one_column: true, ..Edited::default() };
+    let mut hold = font_menu::hold(app);
+    let before = hold.settings.clone();
+    let sets = font_menu::family_sets(hold.document.as_deref(), &hold.recently_added, &hold.library);
+    let mut font = FontList { settings: &mut hold.settings, filters: &mut hold.filters, sets: &sets };
+    for part in PARTS {
+        crate::panels::section(tl!(part.title)).show(ui, |ui, _| (part.rows)(ui, &mut o, &mut edited, &mut font));
+    }
+    hold.store(app, &before);
+    fields.set(STYLE, FieldValue::Json(json!(o)));
+    let Edited { cmyk, inks, set, mut typed, pick, .. } = edited;
+    if let Some(request) = pick {
+        open_picker(app, request, None, &inks, cmyk);
+    }
+    typed.committed |= set;
+    typed
+}
+
+/// Opens the color picker that `request` asks for, over the color of the dimension `target` or of new dimensions.
+fn open_picker(app: &mut VectorcraftApp, request: ColorRequest, target: Option<NodeId>, inks: &DimensionInks, cmyk: bool) {
+    let Some(source) = app.session.active() else { return };
+    let Some(dialogs) = app.dialogs() else { return };
+    let document = (source.uid, source.reverts);
+    let key = request.key.clone();
+    let saved = TINTS.iter().find(|tint| tint.key == key).and_then(|tint| (tint.ink)(inks));
+    let ink = PickedInk::new(saved, &source.doc);
+    let preview = super::color_picker::SwatchPreview::Dimension(Some(ink.clone()));
+    let picker = super::color_picker::with_swatch_view(app, ColorPickerDialog::from_request(request), cmyk, None, preview);
+    let id = dialogs.with(|host| host.open(picker));
+    app.object_dialogs.dimension = Some(Pick { id, key, document, target, ink });
+}
+
 /// The rows of the dialog's body, in a box for each part of a dimension, with the colors drawn as [`Edited::cmyk`]
 /// says. Returns whether the draft can be saved.
 fn dialog_rows(
@@ -514,49 +655,14 @@ fn dialog_rows(
         }
     }
     let mut edited = Edited { cmyk, ..Edited::default() };
-    let e = &mut edited;
-    let units = tl!("Units & Scale");
-    GroupBox::new(units, None).show(ui, |ui, _| {
-        field_grid(ui, units, |ui| {
-            units_row(ui, o, e);
-            precision_row(ui, o, e);
-            scale_rows(ui, o);
+    for part in PARTS {
+        GroupBox::new(tl!(part.title), None).show(ui, |ui, _| {
+            (part.rows)(ui, o, &mut edited, font);
+            if part.title == UNITS_AND_SCALE {
+                Text::new(tl!("Drawing : real size — 1:10 labels 1 unit on the page as 10.")).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
+            }
         });
-        check_row(ui, "Hide Units", &mut o.hide_units);
-        Text::new(tl!("Drawing : real size — 1:10 labels 1 unit on the page as 10.")).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
-    });
-    let lines = tl!("Dimension Lines");
-    GroupBox::new(lines, None).show(ui, |ui, _| {
-        field_grid(ui, lines, |ui| {
-            number_row(ui, o, e, LINE_WEIGHT);
-            e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.line_type);
-            arrow_style_row(ui, o, e);
-            number_row(ui, o, e, ARROW_SCALE);
-            captioned_color_row(ui, o, e, LINE_TINT);
-        });
-    });
-    let extensions = tl!("Extension Lines");
-    GroupBox::new(extensions, None).show(ui, |ui, _| {
-        field_grid(ui, extensions, |ui| {
-            number_row(ui, o, e, EXTENSION_WEIGHT);
-            e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.extension_type);
-            number_row(ui, o, e, EXTENSION_OFFSET);
-            number_row(ui, o, e, EXTENSION_LENGTH);
-            captioned_color_row(ui, o, e, EXTENSION_TINT);
-        });
-        e.set |= check_row(ui, "Hide Extension Lines", &mut o.hide_extensions);
-    });
-    let text = tl!("Dimension Text");
-    GroupBox::new(text, None).show(ui, |ui, _| {
-        field_grid(ui, text, |ui| {
-            font_rows(ui, o, font);
-            number_row(ui, o, e, FONT_SIZE);
-            captioned_color_row(ui, o, e, TEXT_TINT);
-            e.set |= choose(ui, "Position", POSITIONS, &mut o.text_position);
-            number_row(ui, o, e, TEXT_OFFSET);
-            e.set |= choose(ui, "Alignment", ALIGNMENTS, &mut o.text_alignment);
-        });
-    });
+    }
     if let Some(request) = edited.pick {
         form.requests().request_color(request);
     }
@@ -581,12 +687,13 @@ fn dialog_rows(
     read(o).is_ok()
 }
 
-/// The fields of the box `title`, two to a line, or one to a line where the window is too narrow for two. The captions
-/// one above another share a label column.
-fn field_grid(ui: &mut Ui, title: &'static str, mut fields: impl FnMut(&mut Ui)) {
+/// The fields of the box `title`, two to a line, or one to a line with `one_column` or where the window is too narrow
+/// for two. The captions one above another share a label column.
+fn field_grid(ui: &mut Ui, title: &'static str, one_column: bool, mut fields: impl FnMut(&mut Ui)) {
+    let columns = if one_column { &FIELD_PAIR[..1] } else { &FIELD_PAIR[..] };
     FieldGroup::new(title).show(ui, |ui, _| {
         Row::new().wrap_width(WrapWidth::Room).show(ui, |ui, _| {
-            Grid::new(&FIELD_PAIR).cells(CellAlign::Top).show(ui, |ui, _| fields(ui));
+            Grid::new(columns).cells(CellAlign::Top).show(ui, |ui, _| fields(ui));
         });
     });
 }
@@ -619,14 +726,15 @@ fn check_row(ui: &mut Ui, label: &'static str, value: &mut bool) -> bool {
 /// edits go to `e`, for a caller that applies gestures itself.
 fn number_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, num: Num) {
     let value = *(num.slot)(o);
-    let mut edit = None;
+    let mut out = None;
     // A field whose visible label repeats another's carries its line in its name, so the label only describes it.
     let role = if num.name == num.label { FieldLabelRole::Names } else { FieldLabelRole::Describes };
     Field::new(tl!(num.label)).side(SideLabel::new().role(role)).show(ui, |ui, _| {
         let field = NumberField::new(tl!(num.name), Bind::given(Some(value))).range(num.min..=num.max).unit(num.unit).fixed_decimals(2);
-        edit = Some(field.show(ui).edit);
+        out = Some(field.show(ui));
     });
-    if let Some(edit) = edit {
+    if let Some(NumberOutput { edit, out_of_range, .. }) = out {
+        e.typed.note(&edit.events, edit.unparsed, out_of_range);
         if let Some(Some(v)) = edit.events.landed().copied() {
             *(num.slot)(o) = v;
         }
@@ -677,10 +785,11 @@ fn precision_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
 }
 
 /// The drawing:real scale as text, and the presets.
-fn scale_rows(ui: &mut Ui, o: &mut DimensionOptions) {
+fn scale_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
     let presets: Vec<Entry<String>> = SCALES.iter().map(|&scale| Entry::new(scale.to_owned(), scale)).collect();
     Field::new(tl!("Scale")).show(ui, |ui, _| {
-        TextField::new(tl!("Scale"), Bind::bound(&mut o.scale)).show(ui);
+        let edit = TextField::new(tl!("Scale"), Bind::bound(&mut o.scale)).show(ui);
+        e.typed.note(&edit.events, edit.unparsed, None);
     });
     let mut picked = None;
     Field::new(tl!("Presets")).side(SideLabel::new().role(FieldLabelRole::Describes)).show(ui, |ui, _| {
@@ -689,6 +798,7 @@ fn scale_rows(ui: &mut Ui, o: &mut DimensionOptions) {
     });
     if let Some(scale) = picked {
         o.scale = scale;
+        e.set = true;
     }
 }
 
@@ -729,7 +839,7 @@ fn arrow_style_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
 }
 
 /// The dimension text's family and style.
-fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, font: &mut FontList<'_>) {
+fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, font: &mut FontList<'_>) {
     let catalog = FontDb::global().catalog();
     Field::new(tl!("Font Family")).show(ui, |ui, _| {
         let before = o.font_family.clone();
@@ -743,6 +853,7 @@ fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, font: &mut FontList<'_>) {
             .picked_style;
         if o.font_family != before || picked.is_some() {
             o.font_style = picked.unwrap_or_else(|| "Regular".to_owned());
+            e.set = true;
         }
     });
     let styles = FontDb::global().styles(&o.font_family);
@@ -750,6 +861,7 @@ fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, font: &mut FontList<'_>) {
     Field::new(tl!("Font Style")).show(ui, |ui, _| {
         if let Some(style) = Select::new(tl!("Font Style"), Bind::given(o.font_style.clone()), &entries).show(ui).events.committed().cloned() {
             o.font_style = style;
+            e.set = true;
         }
     });
 }
@@ -895,18 +1007,11 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         });
     }
-    if let Some(request) = edited.pick
-        && let Some(source) = app.session.active()
-        && let Some(dialogs) = app.dialogs()
-    {
-        let document = (source.uid, source.reverts);
-        let key = request.key.clone();
-        let saved = TINTS.iter().find(|tint| tint.key == key).and_then(|tint| (tint.ink)(&edited.inks));
-        let ink = PickedInk::new(saved, &source.doc);
-        let preview = super::color_picker::SwatchPreview::Dimension(Some(ink.clone()));
-        let picker = super::color_picker::with_swatch_view(app, ColorPickerDialog::from_request(request), cmyk, None, preview);
-        let picker = dialogs.with(|host| host.open(picker));
-        app.object_dialogs.dimension = Some(Pick { id: picker, key, document, target: NodeId(id), ink });
+    if let Some(alert) = &edited.typed.out_of_range {
+        app.status(range_message(alert, &Env::of(ui)));
+    }
+    if let Some(request) = edited.pick {
+        open_picker(app, request, Some(NodeId(id)), &edited.inks, cmyk);
     }
     Row::new().show(ui, |ui, _| {
         if Button::new(tl!("Apply to All")).show(ui).clicked()
@@ -1321,6 +1426,26 @@ mod tests {
         assert_eq!(previews_of(&mut panel, paint), 3, "the Line, Extension Line and Text Color swatches draw K only");
         assert_eq!(previews_of(&mut panel, stored), 0);
         assert_eq!(previews_of(&mut panel, rich), 0);
+    }
+
+    #[test]
+    fn dimension_properties_reports_a_clamped_line_weight() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::text::TextWords;
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0]})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [made]})).unwrap();
+        let mut panel = Panel::new(app, properties_section);
+        panel.type_into("Line Weight", "200");
+
+        let env = Env::of_root(panel.ctx());
+        let words = env.words::<TextWords>();
+        let end = |value| words.range_end.fill(&[("n", &env.units().number(value, 2..=2)), ("unit", "pt")]);
+        let expected = words.range_value.fill(&[("low", &end(0.1)), ("high", &end(100.0))]);
+        assert_eq!(selected(&panel.app()).unwrap().1.line_weight, 100.0);
+        assert_eq!(panel.app().ui.status, expected);
     }
 
     #[test]

@@ -1424,7 +1424,11 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     let fonts_before = s.doc()?.doc.composite_fonts.to_vec();
     let fonts = family
         .and_then(|f| CompositeFont::named(&src.composite_fonts, f))
-        .map(|f| super::compositefonts::with_font(&fonts_before, f))
+        .map(|f| {
+            let mut after = fonts_before.clone();
+            super::compositefonts::put_font(&mut after, f);
+            after
+        })
         .filter(|after| *after != fonts_before);
     if let Some(after) = &fonts {
         super::compositefonts::check_set(after, &fonts_before, C)?;
