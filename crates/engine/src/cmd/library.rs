@@ -41,7 +41,7 @@ use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId,
 use super::clipboard::resources::Imported;
 use super::fileio::{Left, WriteFailed};
 use super::textstyles::StyleAttrs;
-use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, optional_point, str_param};
 use crate::history::Holds;
 use crate::{Clipboard, DocState};
 
@@ -2455,7 +2455,7 @@ fn numbered(base: &str, taken: impl Fn(&str) -> bool) -> String {
 /// The point `library.use` centers a graphic or text item on: `center`, else the center of the first
 /// artboard.
 fn place_center(s: &Session, p: &Value) -> Result<craft_geom::Point> {
-    Ok(match point_param(p, "center") {
+    Ok(match optional_point(p, "center", "library.use")? {
         Some(c) => c,
         None => s.doc()?.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default(),
     })
@@ -2489,7 +2489,7 @@ fn use_spot(s: &mut Session, set: &str, ink: &str, color: &Value, data: &Value, 
 
 /// The `to` param of `library.use`: whether the item paints the stroke (default: the kind's).
 fn to_stroke(p: &Value, kind: Kind) -> Result<bool> {
-    match super::text_param(p, "to", "library.use")? {
+    match super::recorded_text(p, "to", "library.use")? {
         Some("fill") => Ok(false),
         Some("stroke") => Ok(true),
         Some(_) => Err(bad("library.use", "to must be fill or stroke")),

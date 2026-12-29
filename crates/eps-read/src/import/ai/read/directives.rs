@@ -2025,7 +2025,7 @@ mod tests {
         assert!(nodes > 0);
         let draft = |i: usize| brush::BrushDraft {
             name: format!("Brush {i}"),
-            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None },
+            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None, color_read: true },
         };
         let drafts: Vec<_> = (0..5).map(draft).collect();
         let (kept, left_out) = brush::finish_brushes_within(drafts.clone(), &[], &reader.brush_art, None, 3 * nodes);
@@ -2051,7 +2051,7 @@ mod tests {
         let budget = 2 * weight(&reader, "A");
         let draft = |name: &str| brush::BrushDraft {
             name: name.to_string(),
-            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: name.to_string(), settings: None },
+            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: name.to_string(), settings: None, color_read: true },
         };
         let drafts = vec![draft("A"), draft("B")];
         let taken = [false, true].map(std::cell::Cell::new);
@@ -2097,7 +2097,7 @@ mod tests {
         // An Art brush after a Pattern brush takes its name and its share of the budget first.
         let ribbon = |name: &str| brush::BrushDraft {
             name: name.to_string(),
-            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None },
+            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None, color_read: true },
         };
         assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Ribbon")], &[], &reader.brush_art, 5 * nodes), [false, true]);
         assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Rail")], &[], &reader.brush_art, 6 * nodes), [false, true]);
