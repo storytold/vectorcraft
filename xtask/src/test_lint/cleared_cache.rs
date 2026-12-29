@@ -4,20 +4,24 @@
 //! frame has drawn already. A window that shows more pictures than the limit makes all of them again on
 //! each frame, and a texture that is freed before the frame is painted shows nothing.
 //!
-//! In code that ships, the rule reports `list.clear()` in the block of an `if` that compares `list.len()`
-//! with `>` or `>=`, when the list holds textures: the function adds a value to it that comes from
-//! `load_texture` or has a type that names a `Texture`, or the file declares `list` with such a type. It
-//! does not find a limit that another function checks, a map that is replaced with a new one, a texture
+//! In code that ships, the rule reports `list.clear()` anywhere in the then block of an `if` that tests
+//! whether `list.len()` exceeds or reaches a limit. The function must add a texture to the list, or
+//! the list's declaration must name a `Texture`. The rule recognizes calls to `load_texture` that keep
+//! the texture and added values with a declared type that names a `Texture`. It does not find a
+//! limit that another function checks, a map that is replaced with a new one, a texture
 //! added through `entry`, or a texture type that has another name in the file.
 
 use super::flow::{Callable, Source, Span, arguments, callables, receiver, source, type_name};
 use super::loops::{constant, is_word, shipped};
 use super::name_scan::GROWS;
 use super::shared_process::type_head;
-use super::{File, Hit, Rule, angle_end, calls_at, contains, enclosing_open, is_ident, matching, norm, skip_ws, statement_start, words};
+use super::{
+    File, Hit, Rule, angle_end, block_close, calls_at, contains, enclosing_open, is_ident, matching, norm, skip_turbofish, skip_ws, statement_start,
+    words,
+};
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    if !contains(&file.m, b".clear") || !contains(&file.m, b"exture") {
+    if !contains(&file.m, b"clear") || !contains(&file.m, b"exture") {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
@@ -30,9 +34,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     };
     // Whether the function `own` adds a texture to `list`.
     let takes_textures = |own: &Callable, list: &str| {
-        let made = |(from, to): Span| !words(m, b"load_texture", from, to).is_empty();
         let is_texture = |(name, at): (String, usize)| {
-            declares_textures(m, own, &name, at) || matches!(source(m, &functions, &name, at), Some(Source::Let(value)) if made(value))
+            declares_textures(m, own, &name, at) || matches!(source(m, &functions, &name, at), Some(Source::Let(value)) if loads_texture(m, value))
         };
         let grows = calls.iter().filter(|(at, name)| own.span.0 < *at && *at < own.span.1 && GROWS.contains(&name.as_str()));
         let added = grows.filter(|(at, _)| list_of(*at).1 == list).flat_map(|(at, _)| arguments(m, *at));
@@ -43,9 +46,9 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         .filter(|(_, name)| name == "clear")
         .filter_map(|&(at, _)| {
             let (from, list) = list_of(at);
-            let limit = limit_of(m, from, &list)?;
-            let holders = functions.iter().filter(|f| f.scope.is_none() && f.span.0 < at && at < f.span.1);
-            let own = holders.max_by_key(|f| f.span.0)?;
+            let holders = functions.iter().filter(|f| f.scope.is_none() && f.body.0 < at && at < f.body.1);
+            let own = holders.max_by_key(|f| f.body.0)?;
+            let limit = limit_of(m, from, &list, own.body.0)?;
             (takes_textures(own, &list) || declares_textures(m, own, &list, at)).then(|| {
                 let note = format!("empties `{list}`, which holds textures, when it is full");
                 Hit { column: file.lines.column(at), first: file.lines.of(limit), ..file.hit(at, Rule::ClearedCache, "", note) }
@@ -70,8 +73,8 @@ fn names_in(m: &[u8], (from, to): Span) -> Vec<(String, usize)> {
 /// Whether a value in `from..to` is a texture that is loaded there: not the `id()` of one.
 fn loads_texture(m: &[u8], (from, to): Span) -> bool {
     words(m, b"load_texture", from, to).into_iter().any(|at| {
-        let close = matching(m, skip_ws(m, at + "load_texture".len())).unwrap_or(to);
-        m.get(skip_ws(m, close + 1)) != Some(&b'.')
+        let open = skip_turbofish(m, skip_ws(m, at + "load_texture".len()));
+        m.get(open) == Some(&b'(') && matching(m, open).is_some_and(|close| close < to && !m[close + 1..to].trim_ascii_start().starts_with(b"."))
     })
 }
 
@@ -81,27 +84,36 @@ fn unlocked(code: &[u8]) -> String {
 }
 
 /// The `if` that compares the length of `list` with a limit and has the statement at `at` in its block.
-fn limit_of(m: &[u8], at: usize, list: &str) -> Option<usize> {
+fn limit_of(m: &[u8], at: usize, list: &str, body: usize) -> Option<usize> {
     if list.is_empty() {
         return None;
     }
-    let open = enclosing_open(m, at).filter(|&open| m[open] == b'{')?;
-    let start = words(m, b"if", statement_start(m, 0, open), open).pop()?;
-    let condition = unlocked(&m[start + "if".len()..open]);
     let length = format!("{list}.len()");
-    let limits = condition.match_indices(&length).any(|(at, _)| {
-        let (before, after) = (&condition[..at], &condition[at + length.len()..]);
-        // `other.tiles.len()` is the length of another list.
-        let whole = !before.bytes().last().is_some_and(|c| is_ident(c) || c == b'.');
-        whole && (after.starts_with('>') || before.ends_with('<') || before.ends_with("<="))
-    });
-    limits.then_some(start)
+    let opens = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open));
+    opens.take_while(|&open| open > body).filter(|&open| m[open] == b'{').find_map(|open| {
+        let parent = enclosing_open(m, open);
+        let start = words(m, b"if", statement_start(m, body, open), open).into_iter().rfind(|&at| enclosing_open(m, at) == parent)?;
+        let condition = unlocked(&m[start + "if".len()..open]);
+        let limits = condition.match_indices(&length).any(|(at, _)| {
+            let (before, after) = (&condition[..at], &condition[at + length.len()..]);
+            // `other.tiles.len()` is the length of another list.
+            let whole = !before.bytes().last().is_some_and(|c| is_ident(c) || matches!(c, b'.' | b'!'));
+            let greater = after.starts_with('>') && !after.starts_with(">>");
+            let left = before.strip_suffix('=').unwrap_or(before);
+            let less = left.ends_with('<') && !left.ends_with("<<");
+            whole
+                && (greater || less)
+                && !before.match_indices("!(").any(|(not, _)| matching(condition.as_bytes(), not + 1).is_some_and(|close| at < close))
+        });
+        limits.then_some(start)
+    })
 }
 
 /// Whether `list`, which the function `own` uses at `at`, is declared with a type that names a texture: a field of the
 /// function's own type (`self.tiles`), a local or a parameter, or a `static` of the file.
 fn declares_textures(m: &[u8], own: &Callable, list: &str, at: usize) -> bool {
-    let (name, (from, to)) = match list.strip_prefix("self.") {
+    let field = list.strip_prefix("self.");
+    let (name, (from, to)) = match field {
         Some(field) => match fields_of(m, own) {
             Some(fields) => (field, fields),
             None => return false,
@@ -112,12 +124,12 @@ fn declares_textures(m: &[u8], own: &Callable, list: &str, at: usize) -> bool {
     if name.is_empty() || !name.bytes().all(is_ident) {
         return false;
     }
-    let kinds = words(m, name.as_bytes(), from, to).into_iter().filter_map(|at| {
-        let kind = skip_ws(m, at + name.len());
-        (m.get(kind) == Some(&b':') && m.get(kind + 1) != Some(&b':')).then(|| (kind + 1, kind_end(m, kind + 1)))
+    let kinds = words(m, name.as_bytes(), from, to).into_iter().rev().find_map(|decl| {
+        let kind = skip_ws(m, decl + name.len());
+        let typed = m.get(kind) == Some(&b':') && m.get(kind + 1) != Some(&b':');
+        (typed && (field.is_some() || at < block_close(m, decl))).then(|| (kind + 1, kind_end(m, kind + 1)))
     });
-    // The last one before the use hides those above it.
-    kinds.last().is_some_and(|(from, to)| contains(&m[from..to], b"Texture"))
+    kinds.is_some_and(|(from, to)| contains(&m[from..to], b"Texture"))
 }
 
 /// The braces of the struct that the method `own` belongs to.
@@ -148,7 +160,7 @@ fn kind_end(m: &[u8], mut at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctx, finish, lint_file, touches};
+    use super::super::{Ctx, Origin, base_hits, counts_unchanged, finish, lint_file, touches, was_reported};
     use super::Hit;
 
     const FILE: &str = "crates/ui-x/src/tiles.rs";
@@ -175,6 +187,9 @@ mod tests {
             ("if 256 < cache\n.len() {\ncache.clear();\n}\ncache.push(made);", 5),
             ("if cache.contains_key(&key) {\nreturn;\n} else if cache.len() > 9 {\ncache.clear();\n}\ncache.insert(key, made);", 6),
             ("if c.len() > 9 {\nc.clear();\n}\nc.insert(key, ctx.load_texture(other, image, options));", 4),
+            ("if c.len() > MAX {\nif can_evict {\nc.clear();\n}\n}\nc.push(made);", 5),
+            ("if c.len() > MAX {\nrun(|| {\nc.clear();\n});\n}\nc.push(made);", 5),
+            ("let tex = kept.draw(draw).map(|color| ctx.load_texture(name, color, options));\nif c.len() > MAX {\nc.clear();\n}\nc.push(tex);", 5),
         ] {
             assert_eq!(lines_of(body), [line], "{body}");
         }
@@ -189,12 +204,15 @@ mod tests {
         assert!(hits_in(FILE, &numbers).is_empty(), "the list holds numbers");
         let beside = numbers + "struct Shown {\n    made: Vec<TextureHandle>,\n}\n";
         assert!(hits_in(FILE, &beside).is_empty(), "a list of another type has the same name");
-        for (head, list) in [
-            ("static MADE: Mutex<Vec<TextureHandle>> = Mutex::new(Vec::new());\nfn sweep() {", "MADE"),
-            ("fn sweep(limit: usize, made: &mut Vec<TextureHandle>) {", "made"),
+        for (head, list, count) in [
+            ("static MADE: Mutex<Vec<TextureHandle>> = Mutex::new(Vec::new());\nfn sweep() {", "MADE", 1),
+            ("fn sweep(limit: usize, made: &mut Vec<TextureHandle>) {", "made", 1),
+            ("fn sweep(made: &mut Vec<TextureHandle>) {\n{ let made: Vec<u32> = Vec::new(); }", "made", 1),
+            ("fn sweep(made: &mut Vec<u32>) {\n{ let made: Vec<TextureHandle> = Vec::new(); }", "made", 0),
+            ("fn sweep(made: &mut Vec<TextureHandle>) {\nlet mut made: Vec<u32> = Vec::new();", "made", 0),
         ] {
             let src = format!("{head}\nif {list}.len() > 9 {{\n{list}.clear();\n}}\n}}\n");
-            assert_eq!(hits_in(FILE, &src).len(), 1, "{src}");
+            assert_eq!(hits_in(FILE, &src).len(), count, "{src}");
         }
         let numbers = "fn sweep(made: &mut Vec<u32>, shown: &TextureHandle) {\nif made.len() > 9 {\nmade.clear();\n}\n}\n";
         assert!(hits_in(FILE, numbers).is_empty(), "the texture is the next parameter");
@@ -209,10 +227,18 @@ mod tests {
             // Every entry is out of date.
             "if c.generation != now {\nc.clear();\n}\nc.insert(key, made);",
             "c.clear();\nc.insert(key, made);",
+            "if c.len() > MAX {\nreturn;\n} else {\nc.clear();\n}\nc.push(made);",
+            "if c.len() > MAX {\nfn sweep(c: &mut Vec<TextureHandle>) {\nc.clear();\n}\n}",
+            "if !(c.len() > LIMIT) {\nc.clear();\n}\nc.push(made);",
+            "if (c.len() >> SHIFT) != 0 {\nc.clear();\n}\nc.push(made);",
+            "if (MASK << c.len()) != 0 {\nc.clear();\n}\nc.push(made);",
             // The list holds numbers, in a function that also makes a texture.
             "if sizes.len() > 256 {\nsizes.clear();\n}\nsizes.push(side);\ntiles.insert(key, made);",
             "if sizes.len() > 256 {\nsizes.clear();\n}\nsizes.insert(made.id(), made.size());",
             "if ids.len() > 256 {\nids.clear();\n}\nids.push(ctx.load_texture(other, image, options).id());",
+            "let id = ctx.load_texture(other, image, options).id();\nif ids.len() > MAX {\nids.clear();\n}\nids.push(id);",
+            "let id = load_texture;\nif ids.len() > MAX {\nids.clear();\n}\nids.push(id);",
+            "if ids.len() > MAX {\nids.clear();\n}\nids.push(load_texture);",
             // The limit keeps an entry out.
             "if c.len() < 256 {\nc.insert(key, made);\n}",
             // Only what this frame has not drawn goes.
@@ -229,11 +255,12 @@ mod tests {
 
     #[test]
     fn the_hit_is_the_clear_and_takes_a_reason() {
-        let src = format!("fn tile(ctx: &Context) {{\nlet made = ctx.load_texture(name, image, options);\n{PLAIN}\n}}\n");
-        let found = hits_in(FILE, &src);
+        let src = "fn tile(ctx: &Context) {\nlet made = ctx.load_texture(name, image, options);\nif c.len() > MAX {\n    if can_evict {\n        c.clear();\n    }\n}\nc.push(made);\n}\n";
+        let found = hits_in(FILE, src);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].note, "empties `c`, which holds textures, when it is full");
-        assert!(touches(&found[0], Some(&[4].into())));
+        assert_eq!((found[0].first, found[0].line), (3, 5));
+        assert!(touches(&found[0], Some(&[5].into())));
         assert!(touches(&found[0], Some(&[3].into())), "the limit");
         assert!(!touches(&found[0], Some(&[2].into())), "the line above");
         let failed = finish(&found, 0, 1, "main").unwrap_err();
@@ -241,5 +268,18 @@ mod tests {
         let allowed = src.replace("    c.clear", "    // test-lint: allow cleared-cache the pictures are of one frame\n    c.clear");
         assert_ne!(src, allowed);
         assert!(hits_in(FILE, &allowed).is_empty());
+    }
+
+    #[test]
+    fn a_new_texture_counts_with_an_unchanged_clear() {
+        let src = "fn keep(ctx: &Context) {\nif c.len() > MAX {\n    c.clear();\n}\nc.push(ctx.load_texture(name, image, options));\n}\n";
+        let base = src.replace("ctx.load_texture(name, image, options)", "1");
+        let known = base_hits([FILE].into(), &|_| Some(base.clone()), &Ctx::default());
+        let found = hits_in(FILE, src);
+        assert_eq!(found.len(), 1);
+        let hit = &found[0];
+        let origin = Origin { path: FILE.to_owned(), lines: (hit.line, hit.line), moved: false };
+        assert!(!touches(hit, Some(&[5].into())));
+        assert!(counts_unchanged(hit) && !was_reported(hit, Some(&origin), &known));
     }
 }

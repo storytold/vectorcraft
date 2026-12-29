@@ -71,7 +71,7 @@ struct Work {
     missing: usize,
     /// How many more textures the painter holds than before.
     more_held: isize,
-    /// How many images wait in the queue for a paint.
+    /// How many uploads and frees wait in the queue for a paint.
     waiting: usize,
 }
 
@@ -192,7 +192,7 @@ impl Scene {
             uploads: painter.uploads.clone(),
             missing: painter.missing,
             more_held: painter.held.len().cast_signed() - before.cast_signed(),
-            waiting: painter.queue.set.len(),
+            waiting: painter.queue.set.len() + painter.queue.free.len(),
         }
     }
 }
