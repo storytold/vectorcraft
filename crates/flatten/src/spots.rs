@@ -1033,8 +1033,11 @@ fn leave_knockouts_out(n: &mut Node, prints: &dyn Fn(&str) -> bool, overprinting
         found |= unlink_paint(item.paint_mut());
     }
     if !shows_overprints && !n.extras().symbol_overrides.is_empty() {
-        let overrides = n.extras_mut().symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]);
-        overrides.flatten().for_each(|p| found |= unlink_paint(p));
+        for o in &mut n.extras_mut().symbol_overrides {
+            for p in [&mut o.fill, &mut o.stroke].into_iter().flatten() {
+                found |= unlink_paint(p);
+            }
+        }
     }
     if n.extras().colorize.is_some() && !n.colorize_overprints() {
         found |= n.extras_mut().colorize.as_deref_mut().is_some_and(unlink_paint);
