@@ -244,6 +244,7 @@ impl<'a> Reader<'a> {
                     return;
                 }
                 self.notes.reading = Some((kind, number));
+                self.lists.start_again();
                 self.read_story(text);
                 self.end_story();
                 self.text_boxes();

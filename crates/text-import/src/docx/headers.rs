@@ -286,7 +286,6 @@ impl<'a> Reader<'a> {
         for (part, found) in boxes {
             // The pictures and shape types in a text box are its part's.
             self.pictures.enter(&part.name, &part.doc, cmd);
-            self.lists.start_again();
             self.boxes = found;
             self.text_boxes();
         }

@@ -22913,7 +22913,8 @@ never taken when its `Requires` names no prefix, more than 16 or one that isn't 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
 comes right after it, and blank paragraphs at its end are left out. Where the text goes is VectorCraft's own rule, and
-`warnings` says that text boxes were placed after the text. A text box anchored in hidden or deleted text or in a
+`warnings` says that text boxes were placed after the text. A list starts again in each text box, instead of counting on
+from the main text or the text box before. A text box anchored in hidden or deleted text or in a
 field's instructions is left out with that text, and so is a hidden one. Of a text box or picture that the file holds in
 several forms (`mc:AlternateContent`), at most one form is placed. A drawing can take its fills and its text from two
 forms: when a form's only pictures fill shapes, the text of the next form that has some is placed if it has none, and the
@@ -22934,7 +22935,7 @@ table without text is left out. Table styles, fills and borders are not placed.
 
 The footnotes, then the endnotes, of a Word document are placed after its text and text boxes with their formatting, in
 the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
-it comes right after it. The automatic marks are text, at the reference and in the note, with the number format, the
+it comes right after it. A list starts again in each note. The automatic marks are text, at the reference and in the note, with the number format, the
 starting number and the restarts at sections that the document's settings or the section of the reference give (each
 property of the section in place of the document's), or 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through
 the document. A starting number is that of the document's first note and of the first one after each restart. The formats
@@ -23049,7 +23050,8 @@ restarts the document gives the notes of each section, or 1, 2, 3 for footnotes 
 gives none. In files of Word 2002 and later, the numbers of a section that restart start at 1 whatever its starting
 number is. The notes whose references are placed are counted, also ones whose own text is blank or hidden, and letters
 and roman numerals past 3,999 are digits, as in numbered lists. With a warning, numbers in a format other than digits (01, 02, 03 included), letters and roman numerals are placed as 1, 2, 3 or i, ii, iii,
-numbers that restart on each page restart at each section instead, and settings of the numbers that can't be read are
+numbers that restart on each page restart at each section instead (the warning comes only when an earlier note could be
+on the same page: one of the same section, or of one before with no break to a new page known between them), and settings of the numbers that can't be read are
 the ones of a document that gives none. In files up to Word 2000, which give the numbers for the whole document, sections
 that can't be read lose only the restarts. The headers and footers come last,
 each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
@@ -23076,7 +23078,8 @@ size, or is missing or empty though the main text has anchors, and otherwise for
 position that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text
 that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
-`warnings` names the kinds of content left out or changed (drawn shapes, floating pictures and shapes that can't be read, symbols that can't be read, text that names
+A paragraph whose formatting is stored apart from the text and can't be read there places in the default paragraph style.
+`warnings` names the kinds of content left out or changed (drawn shapes, floating pictures and shapes that can't be read, paragraph formatting that can't be read, symbols that can't be read, text that names
 a symbol but isn't marked as one, fields, tracked changes, tables, text boxes, footnotes, endnotes, note numbers that
 differ from the document's, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or

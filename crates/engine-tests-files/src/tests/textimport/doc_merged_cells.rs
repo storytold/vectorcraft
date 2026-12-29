@@ -6,7 +6,7 @@ use vectorcraft_doc::Justify;
 use super::super::docx_pictures;
 use super::super::links::png;
 use super::doc_pictures::{PIB, floating, place, png_blip, shape};
-use super::{HEADERS_PLACED, Word97, prls, prm0, prm1, session, with_headers};
+use super::{HEADERS_PLACED, Word97, in_data, prls, prm0, prm1, session, with_headers};
 
 const TABLES: &str = "the Word document's tables were placed as paragraphs with their cells separated by tabs";
 const FIELDS: &str = "the Word document's fields were placed as the text of their results";
@@ -122,6 +122,16 @@ fn assert_document(document: &Word97, text: &str) {
 #[track_caller]
 fn assert_places(rows: &[Row], text: &str) {
     assert_document(&document(rows), text);
+}
+
+/// The properties of the marks can be in the `Data` stream.
+#[test]
+fn cells_whose_properties_are_in_the_data_stream_merge() {
+    let mut document = document(&[row(&[(ACROSS, "wide"), (AFTER, "x"), (0, "c")]), row(&[(0, "d"), (0, "e"), (0, "f")])]);
+    for (_, _, properties) in &mut document.papx {
+        *properties = in_data(&mut document.data, properties);
+    }
+    assert_document(&document, "wide\tc\nd\te\tf");
 }
 
 /// A cell below the first of a merged set is blank, and one after it is no cell. The same cells without
