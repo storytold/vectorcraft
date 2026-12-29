@@ -674,8 +674,8 @@ jobs:
         shell: bash
         run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
 
-  # The EPS, PDF, SVG, script, effect and drawing crates. None of them needs the interface,
-  # so this job does not compile it.
+  # The EPS, PDF, SVG, script, effect and drawing crates. None of them needs the engine or the
+  # interface, so this job compiles neither.
   formats:
     name: ${{ (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && 'gate / formats (ubuntu-24.04)' || 'formats (another label)' }}
     needs: turn

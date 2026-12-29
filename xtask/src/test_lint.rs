@@ -332,10 +332,10 @@
 //! directly with a list, whichever lines a change has ([`direct_files`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
-//! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
-//! or a test function.
+//! `benches` folder, `crates/testkit` or `crates/testkit-core`), an item under `#[cfg(test)]` or
+//! `#[cfg(all(test, …))]`, or a test function.
 //!
-//! An asserting helper is a function or macro in the crate's test code (or in `crates/testkit`)
+//! An asserting helper is a function or macro in the crate's test code (or in one of those two)
 //! that asserts, panics or calls one that does (every one of that name, when there are several),
 //! or a call whose name starts with `assert`, `check`, `verify`, `ensure` or `expect_`.
 //!
@@ -1319,7 +1319,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     // The changed lines without the code that moved, which counts when the lint did not report it at
     // its old place, as do the lines next to a place that code has left.
     let edited = changed_in(root, &diff, &read_verbatim, &|p, line| moves.is_gone(p, line));
-    let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
+    let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain(TESTKITS.map(str::to_owned)).collect();
     let engine_tests = crates.iter().any(|c| c.starts_with(ENGINE_TEST_CRATES));
     let interface_tests = crates.iter().any(|c| c.starts_with(INTERFACE_TEST_CRATES));
     let shared = |p: &str| (engine_tests && is_engine_test_helper(p)) || (interface_tests && crate_of(p) == INTERFACE_CRATE);
@@ -1466,9 +1466,9 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let base_ctx = if asked.iter().all(|(_, hit)| counts_unchanged(hit) || hit.rule == Rule::NeverRun) {
         base_ctx
     } else {
-        // Only the crates that a hit was in, the test kit and the helpers that every engine test can call.
+        // Only the crates that a hit was in, the test kits and the helpers that every engine test can call.
         let crates: BTreeSet<String> =
-            asked.iter().filter_map(|(origin, _)| Some(crate_of(&origin.as_ref()?.path))).chain([TESTKIT.to_owned()]).collect();
+            asked.iter().filter_map(|(origin, _)| Some(crate_of(&origin.as_ref()?.path))).chain(TESTKITS.map(str::to_owned)).collect();
         let is_read = |path: &str| crates.contains(&crate_of(path)) || is_engine_test_helper(path);
         let kept = beside.into_iter().filter(|(path, _)| is_read(path) && !changed.contains_key(path));
         let before = changed.keys().filter(|path| is_read(path)).filter_map(|path| Some((path.clone(), read_verbatim(path)?)));
@@ -3413,7 +3413,7 @@ fn checks_itself(m: &[u8], from: usize, to: usize) -> bool {
 }
 
 /// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder,
-/// `crates/testkit`, the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]), and the
+/// the [`TESTKITS`], the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]), and the
 /// interface's test crates and harness ([`INTERFACE_TEST_CRATES`], [`INTERFACE_HARNESS`]).
 fn is_test_file(path: &str) -> bool {
     let mut parts = path.split('/').rev();
@@ -3422,7 +3422,7 @@ fn is_test_file(path: &str) -> bool {
         || file.starts_with("tests_")
         || file.ends_with("_tests.rs")
         || parts.any(|d| d == "tests" || d == "benches")
-        || path.starts_with("crates/testkit/")
+        || TESTKITS.contains(&crate_of(path).as_str())
         || path.starts_with(ENGINE_TEST_CRATES)
         || path.starts_with(INTERFACE_HARNESS)
         || path.starts_with(INTERFACE_TEST_CRATES)
@@ -3493,7 +3493,7 @@ fn in_regions(regions: &[(usize, usize)], pos: usize) -> bool {
 type Def = (String, bool, Vec<String>);
 
 /// For each crate of `files` ([`crate_of`]), the names of the functions and macros in its test
-/// code, or in `crates/testkit`'s, that assert, panic or call one that does. Each file of `files`
+/// code, or in the [`TESTKITS`]', that assert, panic or call one that does. Each file of `files`
 /// also gets an entry under its path ([`helpers_for`]): a call in a top-level test reaches the
 /// function of that name the file defines only when all its definitions are at the file's top
 /// level and the file does not call that name with a path. Other names keep the crate's verdict.
@@ -3550,15 +3550,18 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
         defs.entry(crate_of(path)).or_default().extend(own.iter().cloned());
     }
     // `wait_until` panics when a wait takes too long, which checks nothing about the result.
-    let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
-    testkit.retain(|(name, ..)| name != "wait_until");
+    let testkits = TESTKITS.map(|kit| {
+        let mut own = defs.get(kit).cloned().unwrap_or_default();
+        own.retain(|(name, ..)| name != "wait_until");
+        (kit, own)
+    });
     let engine = defs.get(ENGINE_TEST_SUPPORT).cloned().unwrap_or_default();
     let harness: Vec<Def> =
         by_file.iter().filter(|(path, ..)| path.starts_with(INTERFACE_HARNESS)).flat_map(|(_, own, _)| own.iter().cloned()).collect();
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
         .map(|(krate, own)| {
-            let testkit = if krate == TESTKIT { &[][..] } else { &testkit[..] };
+            let testkit = testkits.iter().filter(|(kit, _)| kit != krate).flat_map(|(_, defs)| defs);
             let shared = match krate.as_str() {
                 k if k.starts_with(INTERFACE_TEST_CRATES) => &harness[..],
                 k if k.starts_with(ENGINE_TEST_CRATES) => &engine[..],
@@ -3658,8 +3661,9 @@ fn brace_depths(m: &[u8]) -> Vec<usize> {
         .collect()
 }
 
-/// The crate whose test helpers every crate can call.
-const TESTKIT: &str = "crates/testkit";
+/// The crates whose test helpers every crate can call: those that work on a session, and those that
+/// do not need the engine.
+const TESTKITS: [&str; 2] = ["crates/testkit", "crates/testkit-core"];
 
 /// The start of the paths of the crates that hold only the engine's tests
 /// (`crates/engine-tests-*`) and of the crate with the helpers they share
@@ -18457,8 +18461,12 @@ mod tests {
         let ctx = Ctx { helpers, ..Ctx::default() };
         assert_eq!(hits_in("crates/x/tests/it.rs", src, &ctx), []);
         assert_eq!(hits_in("crates/y/tests/it.rs", src, &ctx), [(8, "no-assertion")], "another crate's helper does not count");
-        let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
-        assert!(kit["crates/y"].contains("twice"), "testkit helpers count in every crate: {kit:?}");
+        for testkit in ["crates/testkit", "crates/testkit-core"] {
+            let kit = asserting_helpers(&[(format!("{testkit}/src/lib.rs"), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
+            assert!(kit["crates/y"].contains("twice"), "{testkit}'s helpers count in every crate: {kit:?}");
+        }
+        let kits = [("crates/testkit-core/src/lib.rs".to_owned(), src.to_owned()), ("crates/testkit/src/lib.rs".to_owned(), String::new())];
+        assert!(asserting_helpers(&kits)["crates/testkit"].contains("twice"), "one testkit calls the other's helpers");
         let waits = src.replace("same", "wait_until");
         let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), waits), ("crates/y/src/lib.rs".to_owned(), String::new())]);
         assert!(!kit["crates/y"].contains("wait_until"), "a wait checks no result: {kit:?}");
@@ -18676,6 +18684,7 @@ mod tests {
             "crates/x/src/widget_tests.rs",
             "crates/x/tests/it/a.rs",
             "crates/testkit/src/lib.rs",
+            "crates/testkit-core/src/lib.rs",
             "crates/engine-tests-draw/src/cmd/live/mesh.rs",
             "crates/engine-test-support/src/history.rs",
             "crates/ui-egui-tests-panels/src/panels/layers.rs",

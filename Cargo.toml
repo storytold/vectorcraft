@@ -101,8 +101,8 @@ vectorcraft-doc = { path = "crates/doc" }
 vectorcraft-brush = { path = "crates/brush" }
 vectorcraft-trace = { path = "crates/trace" }
 # Without its default `bundled-fonts`: a crate that wants the fonts asks for them (the apps and
-# vectorcraft-testkit through the engine's `bundled-fonts`), so a library crate never forces them on
-# an embedder that supplies its fonts at run time.
+# vectorcraft-testkit through the engine's `bundled-fonts`, and vectorcraft-testkit-core), so a
+# library crate never forces them on an embedder that supplies its fonts at run time.
 vectorcraft-text = { path = "crates/text", default-features = false }
 vectorcraft-effects = { path = "crates/effects" }
 vectorcraft-three-d = { path = "crates/three-d" }
@@ -130,6 +130,9 @@ vectorcraft-ui-dialogs = { path = "crates/ui-dialogs" }
 vectorcraft-overlay-gpu = { path = "crates/overlay-gpu" }
 vectorcraft-mcp = { path = "crates/mcp" }
 vectorcraft-testkit = { path = "crates/testkit" }
+# The helpers of vectorcraft-testkit that do not need the engine. Crates below the engine take it
+# under the name `vectorcraft-testkit` in their dev-dependencies.
+vectorcraft-testkit-core = { path = "crates/testkit-core" }
 vectorcraft-cad = { path = "crates/cad" }
 vectorcraft-cut = { path = "crates/cut" }
 vectorcraft-eps = { path = "crates/eps" }
