@@ -217,18 +217,23 @@ fn letters_set_apart_by_optical_kerning_keep_their_own_advances() {
 #[test]
 fn a_marker_with_a_ligature_and_layout_spacing_is_outlined() {
     use vectorcraft_doc::text::NumberStyle;
-    let live = |paragraphs: usize, optical_kerning: bool, kerning: Option<f64>, fractional_widths: bool| {
+    let written = |paragraphs: usize, optical_kerning: bool, kerning: Option<f64>, fractional_widths: bool| {
         let st = CharStyle { optical_kerning, kerning, ..style() };
         let mut t = TextObject::point(Point::new(20.0, 20.0), "x\n".repeat(paragraphs).trim_end(), st);
         t.para.list = Some(ParaList::numbered(NumberStyle::LowerLetters));
         t.fractional_widths = fractional_widths;
-        export_layouts_again(vec![t]).0.contains("<text")
+        let out = crate::export_full(&doc_of(t, vec![]), &crate::ExportOptions::default(), None);
+        (out.svg.contains("<text"), out.warnings.len())
     };
     for (optical_kerning, kerning, fractional_widths, outlined) in
         [(false, None, true, false), (false, None, false, true), (true, None, true, true), (true, Some(10.0), true, true)]
     {
-        let written = [31, 32].map(|paragraphs| live(paragraphs, optical_kerning, kerning, fractional_widths));
-        assert_eq!(written, [true, !outlined], "optical {optical_kerning}, kerning {kerning:?}, fractional widths {fractional_widths}");
+        let got = [31, 32].map(|paragraphs| written(paragraphs, optical_kerning, kerning, fractional_widths));
+        assert_eq!(
+            got,
+            [(true, 0), (!outlined, usize::from(outlined))],
+            "optical {optical_kerning}, kerning {kerning:?}, fractional widths {fractional_widths}"
+        );
     }
 }
 

@@ -1947,6 +1947,14 @@ fn layout_spacing_places_each_character() {
             assert_drawn_in_place(&d);
         }
     }
+
+    let tracked_wide = CharStyle { tracking: 80.0, h_scale: 150.0, ..style(9.0) };
+    let d = with_type(area_doc(vec![run("internationalization", tracked_wide)], 75.0, Justify::Left), |t| {
+        t.para.hyphenate = true;
+        t.fractional_widths = false;
+    });
+    assert!(canvas_glyph_positions(&d).0.iter().any(|(text, _, _)| text == "-"), "the layout adds a hyphen");
+    assert_drawn_in_place(&d);
 }
 
 /// Characters placed one by one would each draw a piece of the underline, with gaps between them: type
@@ -1970,6 +1978,27 @@ fn underlined_type_with_layout_spacing_is_outlined() {
                 assert_eq!((out.svg.contains("<text"), out.warnings.len()), (live, usize::from(!live)), "{name}: {:?} {}", out.warnings, out.svg);
             }
         }
+    }
+
+    let underlined = CharStyle { underline: true, ..style(9.0) };
+    let tab = area_doc(vec![run("i\tT", underlined.clone())], 280.0, Justify::Left);
+    let mut inline = area_doc(
+        vec![run("i", underlined.clone()), TextRun::inline(vectorcraft_doc::InlineArt::new("Square"), style(9.0)), run("T", underlined)],
+        280.0,
+        Justify::Left,
+    );
+    let art = Node::path(
+        inline.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    inline.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    for (separator, plain) in [("tab", tab), ("inline graphic", inline)] {
+        let d = with_type(plain, |t| t.fractional_widths = false);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let drawn = viewer_glyph_positions(&out.svg, &[]);
+        assert_eq!(drawn.iter().map(|(text, _, _)| text.as_str()).collect::<Vec<_>>(), ["i", "T"], "{separator}: {}", out.svg);
+        assert!(out.warnings.is_empty(), "{separator}: {:?}", out.warnings);
     }
 
     // At 9 pt, the advance of T rounds from 4.23 pt down to 4 pt, so the two bars only overlap.
