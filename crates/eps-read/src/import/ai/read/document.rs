@@ -2467,7 +2467,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let drafts = std::mem::take(&mut self.brush_drafts);
-        let (settings_unread, folds_unread) = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
+        let settings_unread = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
         let (lib, left_out) = brush::finish_brushes(drafts, &self.brushes_kept.taken, &self.brush_art, self.brush_order.as_deref());
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         let mut appearance_left_out = false;
@@ -2489,12 +2489,7 @@ impl<'a> Reader<'a> {
         if left_out > 0 {
             notes.push(brush::left_out_note(left_out));
         }
-        if settings_unread > 0 {
-            notes.push(brush::settings_unread_note(settings_unread));
-        }
-        if folds_unread > 0 {
-            notes.push(brush::folds_unread_note(folds_unread));
-        }
+        notes.extend(settings_unread);
         Some((lib, notes))
     }
 

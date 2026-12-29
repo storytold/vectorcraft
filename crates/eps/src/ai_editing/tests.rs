@@ -34539,6 +34539,8 @@ fn brushes_in_hue_shift_are_read_back_with_their_key_colors() {
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES), "{:?}", out.warnings);
     assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
+    let text = String::from_utf8_lossy(&out.program);
+    assert!(!text.contains("(FoldAdjustment)"), "no art style has a stroke with a brush");
     let back = read_back(&doc);
     let got = vectorcraft_brush::library(&back);
     let colorizations = |lib: &[Brush]| -> Vec<(String, Colorization)> {

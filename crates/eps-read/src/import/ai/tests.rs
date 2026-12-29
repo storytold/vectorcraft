@@ -26739,7 +26739,7 @@ fn a_pattern_brushs_five_slots_are_kept() {
 fn an_older_art_brush_comes_in_with_its_art() {
     const OLD_RIBBON: &str = "1 / Ribbon art/ / / / / 0 1 /  1 0 1 0 1 0 0 0";
     let d = brush::parse_tool_object(brush::Tool::Art, "Ribbon", OLD_RIBBON).unwrap();
-    assert!(matches!(d.kind, brush::DraftKind::Art { ref art, settings: None, .. } if art == "Ribbon art"), "{d:?}");
+    assert!(matches!(d.kind, brush::DraftKind::Art { ref art, settings: None, color_read: true, .. } if art == "Ribbon art"), "{d:?}");
     let brush::DraftKind::Art { ref brush, .. } = d.kind else { panic!("art") };
     assert_eq!(brush.colorization, vectorcraft_brush::ArtBrush::default().colorization, "the default colorization");
     // A count of numbers neither form has isn't read.
@@ -26749,7 +26749,7 @@ fn an_older_art_brush_comes_in_with_its_art() {
     assert_eq!(brush::parse_tool_object(brush::Tool::Scatter, "Spray", "1 /Dot art/ 0 1 /  1 0 1 0 1 0 0 0"), Err(brush::BrushError::Values));
     // 8 numbers are the older form whatever the first number says: read with the defaults.
     let d = brush::parse_tool_object(brush::Tool::Art, "Ribbon", "0 / Ribbon art/ / / / / 0 1 /  1 0 1 0 1 0 0 0").unwrap();
-    let brush::DraftKind::Art { ref brush, ref art, settings } = d.kind else { panic!("art") };
+    let brush::DraftKind::Art { ref brush, ref art, settings, .. } = d.kind else { panic!("art") };
     assert_eq!((art.as_str(), settings, brush.colorization), ("Ribbon art", None, vectorcraft_brush::ArtBrush::default().colorization));
     let objects = [plugin_object(ART_BRUSH, "Ribbon", OLD_RIBBON), plugin_object(ART_BRUSH, "Bare", "1 / / / / / / 0 1 /  1 0 1 0 1 0 0 0")].concat();
     let r = read_ok(&format!("{}{objects}{}", brush_art("Ribbon art", 4.0), layer("")));
@@ -26828,7 +26828,7 @@ fn a_pattern_brush_whose_tiles_are_known_comes_in() {
 /// A Scatter, Art or Pattern brush whose colorization code is 3 comes in in Hue Shift with the key
 /// color of the field before its numbers: a gray by its amount of black, a CMYK or an RGB color. An
 /// Art brush keeps its other settings with it. A key color of another kind, with a value missing or
-/// outside 0 to 1, leaves the art's own colors.
+/// outside 0 to 1, or no field for one leaves the art's own colors.
 #[test]
 fn a_brush_in_hue_shift_comes_in_with_its_key_color() {
     use brush::{DraftKind, Tool};
@@ -26840,14 +26840,13 @@ fn a_brush_in_hue_shift_comes_in_with_its_key_color() {
             _ => format!("2 / Post art/ / / / / 0 0/ {key} /  1 3 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"),
         };
         match brush::parse_tool_object(tool, "Hue", &params).unwrap().kind {
-            DraftKind::Scatter { brush, .. } => brush.colorization,
-            DraftKind::Art { brush, settings, .. } => {
-                let read = brush.colorization != Colorization::None;
-                assert_eq!(
-                    (brush.width, brush.flip_across, settings.is_some()),
-                    if read { (200.0, true, true) } else { (100.0, false, false) },
-                    "{key}"
-                );
+            DraftKind::Scatter { brush, color_read, .. } => {
+                assert_eq!(color_read, brush.colorization != Colorization::None, "{key}");
+                brush.colorization
+            }
+            DraftKind::Art { brush, settings, color_read, .. } => {
+                assert_eq!((brush.width, brush.flip_across, settings.is_some()), (200.0, true, true), "{key}");
+                assert_eq!(color_read, brush.colorization != Colorization::None, "{key}");
                 brush.colorization
             }
             DraftKind::Pattern { colorization, all_read, .. } => {
@@ -26875,9 +26874,63 @@ fn a_brush_in_hue_shift_comes_in_with_its_key_color() {
             assert_eq!(read(tool, key), want, "{tool:?} {key:?}");
         }
     }
-    // More fields than the files have: which one is the key color isn't known.
+    // The form without the field between the tiles and the key color, no key color, and more fields than
+    // the files have, where which one is the key color isn't known.
+    let red = Colorization::HueShift { key: Color::rgb(1.0, 0.0, 0.0) };
+    let art_numbers = "1 3 1 0 1 0 0 0 1 1 0 0 0 0 1";
+    for (params, want) in [
+        (format!("2 / Ribbon art/ / / / / 5 1 0 0 / {art_numbers}"), red),
+        (format!("2 / Ribbon art/ / / / / {art_numbers}"), Colorization::None),
+        (format!("2 / Ribbon art/ / / / / 0 0/ 5 1 0 0 / 5 1 0 0 / {art_numbers}"), Colorization::None),
+    ] {
+        let d = brush::parse_tool_object(Tool::Art, "Hue", &params).unwrap();
+        let DraftKind::Art { brush, color_read, .. } = d.kind else { panic!("{params}") };
+        assert_eq!(brush.colorization, want, "{params}");
+        assert_eq!(color_read, want != Colorization::None, "{params}");
+    }
     let more = brush::parse_tool_object(Tool::Scatter, "Hue", "2 /Dot art/ 0 0/ 5 1 0 0 / 3 1 1 0 1 1 0 0 0 0 0 0 0 0 0").unwrap();
     assert!(matches!(more.kind, DraftKind::Scatter { ref brush, .. } if brush.colorization == Colorization::None), "{more:?}");
+}
+
+/// Unread colorizations are noted even when another Art brush setting is unread.
+#[test]
+fn brushes_whose_colorization_isnt_read_are_noted() {
+    let file = |code: &str, key: &str, art_spacing: u8| {
+        let spray = format!("2 /Dot art/ {key} / {code} 1 1 0 1 1 0 0 0 0 0 0 0 0 0");
+        let ribbon = format!("2 / Dot art/ / / / / 0 0/ {key} /  1 {code} 1 {art_spacing} 1 0 0 0 1 1 0 0 0 0 1");
+        let objects = [plugin_object(SCATTER, "Spray", &spray), plugin_object(ART_BRUSH, "Ribbon", &ribbon)].concat();
+        read_ok(&format!("{}{objects}{}", brush_art("Dot art", 4.0), layer(""))).warnings
+    };
+    let note = brush::colors_unread_note(2);
+    for (code, key, art_spacing, noted) in
+        [("3", "5 1 0 0", 0, false), ("0", "3 1", 0, false), ("3", "3 1", 0, true), ("4", "5 1 0 0", 0, true), ("4", "5 1 0 0", 1, true)]
+    {
+        let warnings = file(code, key, art_spacing);
+        assert_eq!(warnings.contains(&note), noted, "{code}, {key}, {art_spacing}: {warnings:?}");
+    }
+}
+
+/// A corner with a tile that has no width stays bare beside a placeable tile.
+/// An empty corner stays bare beside a tile that has no width.
+#[test]
+fn a_pattern_brushs_corner_tile_without_width_isnt_replaced() {
+    use vectorcraft_brush::CornerSource;
+    let line = "%AI8_BeginBrushPattern\n(Line art)\n0 A\n0 G\n1 w\n0 0 m\n0 4 L\nS\n%AI8_EndBrushPattern\n";
+    let art = [brush_art("Post art", 4.0), brush_art("Knot art", 6.0), line.to_string()].concat();
+    let bare = Some(CornerSource::None);
+    for (outer, inner, sources) in [
+        ("Line art", "Knot art", (bare, None)),
+        ("Knot art", "Line art", (None, bare)),
+        ("", "Line art", (bare, None)),
+        ("Line art", "", (None, bare)),
+    ] {
+        let rail = plugin_object(PATTERN_BRUSH, "Rail", &format!("1 / Post art/ {outer}/ {inner}/ / / 0 1 /  1 0 1 0 1 0 0 0"));
+        let r = read_ok(&format!("{art}{rail}{}", layer("")));
+        let lib = vectorcraft_brush::library(&r.doc);
+        let p = pattern_named(&lib, "Rail");
+        assert_eq!((p.outer_corner.is_some(), p.inner_corner.is_some()), (!outer.is_empty(), !inner.is_empty()), "{outer}, {inner}");
+        assert_eq!((p.outer_source, p.inner_source), sources, "{outer}, {inner}");
+    }
 }
 
 /// Each tile of a Pattern brush comes in turned over from its section, as an Art brush's art does:
@@ -26944,8 +26997,8 @@ fn a_pattern_brushs_tiles_repeat_at_their_frames() {
     assert_eq!(frames(pattern_named(&lib, "Plain")), [None; 5]);
 }
 
-/// A Pattern brush that comes in without some of its settings is noted: spacing, a flip, another fit
-/// or a colorization that isn't read. One left out isn't counted for them, and one whose settings are
+/// A Pattern brush that comes in without some of its settings is noted: spacing, a flip, another fit,
+/// a scale of 0 or a colorization that isn't read. One left out isn't counted for them, and one whose settings are
 /// all read has no note.
 #[test]
 fn a_pattern_brush_with_settings_that_arent_read_is_noted() {
@@ -26962,6 +27015,7 @@ fn a_pattern_brush_with_settings_that_arent_read_is_noted() {
         "1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0 1",
         "1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0 0",
         "0 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0",
+        "1 0 0 0 1 0 0 0 0 0 0 0 0 0 0",
         "1 0 0.5 0.25 1 0 0 0 0.5 0.5 0 0 0 0 0",
         "1 0 0.5 0 2 0 0 0 0.5 0.5 0 0 0 0 0",
         "1 0 0.5 0 1 1 0 0 0.5 0.5 0 0 0 0 0",

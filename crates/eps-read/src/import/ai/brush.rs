@@ -83,7 +83,7 @@ use std::sync::Arc;
 use kurbo::Affine;
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{ART_SCALE, ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, CornerSource};
-use vectorcraft_brush::{PatternBrush, Scatter, Variation, marks_a_point, points_alone, strokes_bend, strokes_draw};
+use vectorcraft_brush::{PatternBrush, Scatter, Variation, marks_a_point, pattern_corner_placeable, points_alone, strokes_bend, strokes_draw};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind, Scaling, StrokeLayer};
 
@@ -195,10 +195,12 @@ pub(super) struct BrushDraft {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum DraftKind {
     Calligraphic(Calligraphic),
-    /// The art is the section named `art`.
+    /// The art is the section named `art`. `color_read`: the brush's colorization is one that is read
+    /// ([`brush_colorization`]).
     Scatter {
         brush: Scatter,
         art: String,
+        color_read: bool,
     },
     /// The art is the section named `art`. `settings`: the brush's settings when [`art_definition`]
     /// reads them, so [`Self::Art`]'s `brush` draws as the file's brush does (its guides set from
@@ -207,6 +209,8 @@ pub(super) enum DraftKind {
         brush: ArtBrush,
         art: String,
         settings: Option<ArtSettings>,
+        /// Whether the colorization was read. True for the older form.
+        color_read: bool,
     },
     /// The five art sections the brush names, in its order ([`PatternTiles`]), its scale (%), its
     /// colorization, and whether those are all the settings it has ([`all_settings_read`]).
@@ -1166,11 +1170,8 @@ fn key_color(fields: &[&str], slots: usize) -> Option<Color> {
     }
 }
 
-/// The brush of an Art brush object's settings `s` and key color `key`: [`art_options`]' brush, one in
-/// Hue Shift too, whose paths keep their drawn look ([`own_settings`]). `None` as [`art_options`] is,
-/// and for Hue Shift without a key color that is read.
-fn art_definition(s: &ArtSettings, key: Option<Color>) -> Option<ArtBrush> {
-    let colorization = brush_colorization(s[0], key)?;
+/// Builds an Art brush with its resolved colorization if [`art_options`] reads the other settings.
+fn art_definition(s: &ArtSettings, colorization: Colorization) -> Option<ArtBrush> {
     let mut uncolored = *s;
     uncolored[0] = 0.0;
     Some(ArtBrush { colorization, ..art_options(&uncolored)? })
@@ -1312,43 +1313,44 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
             let key = key_color(&fields, slots);
             match kind {
                 Tool::Scatter => {
-                    let [_, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, _] = n.as_slice() else { return Err(BrushError::Values) };
+                    let [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, _] = n.as_slice() else { return Err(BrushError::Values) };
                     let pct = |a: f64, b: f64| (a * 100.0, b * 100.0);
                     let values = [pct(*p2, *p3), pct(*p5, *p6), pct(*p8, *p9), (*p11, *p12)];
                     let codes = [*p4, *p7, *p10, *p13];
                     let modes = [0, 1, 2, 3].map(|i| mode(codes[i], values[i].0 != values[i].1));
                     let [size, spacing, scatter, rotation] = values;
+                    let color = brush_colorization(*p1, key);
                     let brush = Scatter {
                         size,
                         spacing,
                         scatter,
                         rotation,
                         rotation_relative_to_path: *p14 == 1.0,
-                        colorization: n.first().and_then(|c| brush_colorization(*c, key)).unwrap_or(Colorization::None),
+                        colorization: color.unwrap_or(Colorization::None),
                         modes: Some(modes),
                         ..Scatter::default()
                     };
-                    DraftKind::Scatter { brush, art: art()? }
+                    DraftKind::Scatter { brush, art: art()?, color_read: color.is_some() }
                 }
                 Tool::Art => {
                     // The older form's 8 numbers aren't known: its brush keeps the defaults and its
                     // paths their drawn look. The count tells the form, not the first number.
                     // Any other count isn't a form this reads. Settings that aren't read keep the
                     // defaults but the colorization, and their paths their drawn look.
-                    let (brush, settings) = if let Ok(&[first, ref settings @ ..]) = <&[f64; 15]>::try_from(n.as_slice()) {
-                        match art_definition(settings, key).filter(|_| first == 1.0) {
+                    let (brush, settings, color_read) = if let Ok(&[first, ref settings @ ..]) = <&[f64; 15]>::try_from(n.as_slice()) {
+                        let color = brush_colorization(settings[0], key);
+                        let colorization = color.unwrap_or(Colorization::None);
+                        let (brush, settings) = match art_definition(settings, colorization).filter(|_| first == 1.0) {
                             Some(brush) => (brush, Some(*settings)),
-                            None => {
-                                let colorization = brush_colorization(settings[0], key).unwrap_or(Colorization::None);
-                                (ArtBrush { colorization, ..ArtBrush::default() }, None)
-                            }
-                        }
+                            None => (ArtBrush { colorization, ..ArtBrush::default() }, None),
+                        };
+                        (brush, settings, color.is_some())
                     } else if n.len() == 8 {
-                        (ArtBrush::default(), None)
+                        (ArtBrush::default(), None, true)
                     } else {
                         return Err(BrushError::Values);
                     };
-                    DraftKind::Art { brush, art: art()?, settings }
+                    DraftKind::Art { brush, art: art()?, settings, color_read }
                 }
                 _ => {
                     let [_, p2, p3, ..] = n.as_slice() else { return Err(BrushError::Values) };
@@ -1558,14 +1560,14 @@ fn finished(d: BrushDraft, art: &HashMap<String, Node>) -> Option<Brush> {
     let copy = |name: &str| art.get(name).cloned();
     let kind = match d.kind {
         DraftKind::Calligraphic(c) => BrushKind::Calligraphic(c),
-        DraftKind::Scatter { brush, art: name } => {
+        DraftKind::Scatter { brush, art: name, .. } => {
             let mut a = copy(&name)?;
             // Each copy is the section turned over: its side with y up draws down the page before the
             // copy's rotation, and a brush draws art's y (down here) down the page.
             turn_over(&mut a);
             BrushKind::Scatter(Scatter { art: a, ..brush })
         }
-        DraftKind::Art { mut brush, art: name, settings } => {
+        DraftKind::Art { mut brush, art: name, settings, .. } => {
             let mut a = copy(&name)?;
             // The side of the section with y up draws on the right of the path, and a brush draws
             // art's y (down here) on the left of the path.
@@ -1585,20 +1587,31 @@ fn finished(d: BrushDraft, art: &HashMap<String, Node>) -> Option<Brush> {
     Some(b)
 }
 
-/// How many of the brushes [`finish_brushes`] makes of `drafts` lose settings of the file: Pattern
-/// brushes whose numbers hold more than is read ([`all_settings_read`]), and Art brushes whose
-/// `FoldAdjustment` of 0 comes in as 1. `taken`: as [`finish_brushes`] takes it.
-pub(super) fn settings_unread(drafts: &[BrushDraft], taken: &[Cell<bool>], art: &HashMap<String, Node>) -> (usize, usize) {
+/// The notes for the brushes [`finish_brushes`] makes of `drafts` that lose settings of the file:
+/// Pattern brushes whose numbers hold more than is read ([`all_settings_read`]), Art brushes whose
+/// `FoldAdjustment` of 0 comes in as 1, and Scatter and Art brushes whose colorization isn't read.
+/// `taken`: as [`finish_brushes`] takes it.
+pub(super) fn settings_unread(drafts: &[BrushDraft], taken: &[Cell<bool>], art: &HashMap<String, Node>) -> Vec<String> {
     let kept = kept_brushes(drafts, taken, art, MAX_BRUSH_ART_NODES);
-    let (mut patterns, mut folds) = (0, 0);
+    let (mut patterns, mut folds, mut colors) = (0, 0, 0);
     for (d, _) in drafts.iter().zip(kept).filter(|(_, kept)| *kept) {
         match &d.kind {
-            DraftKind::Pattern { all_read: false, .. } => patterns += 1,
-            DraftKind::Art { settings: Some(s), .. } if s[13] == 0.0 => folds += 1,
+            DraftKind::Pattern { all_read, .. } => patterns += usize::from(!all_read),
+            DraftKind::Art { settings, color_read, .. } => {
+                folds += usize::from(settings.as_ref().is_some_and(|s| s[13] == 0.0));
+                colors += usize::from(!color_read);
+            }
+            DraftKind::Scatter { color_read, .. } => colors += usize::from(!color_read),
             _ => {}
         }
     }
-    (patterns, folds)
+    let notes: [(usize, fn(usize) -> String); 3] = [(patterns, settings_unread_note), (folds, folds_unread_note), (colors, colors_unread_note)];
+    notes.into_iter().filter(|(n, _)| *n > 0).map(|(n, note)| note(n)).collect()
+}
+
+/// The note for the Scatter and Art brushes [`settings_unread`] counts for their colorization.
+pub(super) fn colors_unread_note(n: usize) -> String {
+    format!("Scatter and Art brushes came in without their colorization, which VectorCraft can't read yet ({n})")
 }
 
 /// The note for the Art brushes [`settings_unread`] counts.
@@ -1611,13 +1624,15 @@ pub(super) fn settings_unread_note(n: usize) -> String {
     format!("Pattern brushes came in without the settings VectorCraft can't read yet ({n})")
 }
 
-/// Do a Pattern brush's numbers `n` hold nothing past what is read, its colorization and its scale? The
-/// others are then as a brush has them that sets no option: 1 for the first and for `Adjustment` (5),
-/// the scale again (9, 10) and 0. Numbers past the 15th aren't known, whatever they are.
+/// Do a Pattern brush's numbers `n` hold nothing past what is read, its colorization and its scale, one
+/// within [`PatternBrush::SCALE_RANGE`]? The others are then as a brush has them that sets no option: 1
+/// for the first and for `Adjustment` (5), the scale again (9, 10) and 0. Numbers past the 15th aren't
+/// known, whatever they are.
 fn all_settings_read(n: &[f64]) -> bool {
     let [first, _, scale, rest @ ..] = n else { return false };
     let plain = [0.0, 1.0, 0.0, 0.0, 0.0, *scale, *scale, 0.0, 0.0, 0.0, 0.0, 0.0];
-    *first == 1.0 && plain.starts_with(rest)
+    let (least, most) = PatternBrush::SCALE_RANGE;
+    *first == 1.0 && (least..=most).contains(&(scale * 100.0)) && plain.starts_with(rest)
 }
 
 /// The art sections of a Pattern brush's tiles.
@@ -1645,9 +1660,10 @@ impl<'a> PatternTiles<'a> {
     }
 }
 
-/// The Pattern brush of the sections `slots` ([`PatternTiles::of`]) of `art`, at `scale` (%):
-/// `None` when it has no side tile or one tile's art isn't read. A corner whose slot is empty has no
-/// tile, where [`PatternBrush`] would give it the other corner's.
+/// Builds a Pattern brush from the named art sections at `scale` percent.
+/// Returns `None` if the side slot is empty or any named tile is missing.
+/// An empty corner stays bare if the other slot has art.
+/// An unplaceable corner stays bare if the other corner can be placed.
 fn pattern_brush(slots: &[Option<String>; 5], scale: f64, colorization: Colorization, art: &HashMap<String, Node>) -> Option<PatternBrush> {
     let tiles = PatternTiles::of(slots)?;
     // The tile's art without its frame, and the frame.
@@ -1677,17 +1693,13 @@ fn pattern_brush(slots: &[Option<String>; 5], scale: f64, colorization: Coloriza
     let (inner_corner, inner_corner_frame) = named(tiles.inner)?;
     let (start, start_frame) = named(tiles.start)?;
     let (end, end_frame) = named(tiles.end)?;
-    // Without this, the corners of an empty slot take the other corner's tile.
-    let bare = |corner: &Option<Node>, other: &Option<Node>| (corner.is_none() && other.is_some()).then_some(CornerSource::None);
-    Some(PatternBrush {
+    let mut brush = PatternBrush {
         side_frame,
         outer_corner_frame,
         inner_corner_frame,
         start_frame,
         end_frame,
         side,
-        outer_source: bare(&outer_corner, &inner_corner),
-        inner_source: bare(&inner_corner, &outer_corner),
         outer_corner,
         inner_corner,
         start,
@@ -1695,7 +1707,18 @@ fn pattern_brush(slots: &[Option<String>; 5], scale: f64, colorization: Coloriza
         scale,
         colorization,
         ..PatternBrush::default()
-    })
+    };
+    match (tiles.outer, tiles.inner) {
+        (None, Some(_)) => brush.outer_source = Some(CornerSource::None),
+        (Some(_), None) => brush.inner_source = Some(CornerSource::None),
+        (Some(_), Some(_)) => match [true, false].map(|outer| pattern_corner_placeable(&brush, outer)) {
+            [false, true] => brush.outer_source = Some(CornerSource::None),
+            [true, false] => brush.inner_source = Some(CornerSource::None),
+            _ => {}
+        },
+        (None, None) => {}
+    }
+    Some(brush)
 }
 
 /// The box a tile repeats at, that its frame gives: the unpainted rectangle behind the tile's art.
