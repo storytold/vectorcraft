@@ -1053,6 +1053,24 @@ impl<'a> Device<'a> for Builder<'_> {
         self.pop_frame();
     }
 
+    fn push_fill_stroke_group(&mut self, mask: Option<SoftMask<'a>>, blend_mode: craft::pdf::interpret::BlendMode) {
+        self.fill_stroke_blends.push(self.next_blend());
+        self.push_transparency_group(1.0, mask, blend_mode);
+        self.set_knockout();
+    }
+
+    /// The interpreter sets no blend mode for what an uncolored Type 3 glyph draws next, so the one from before the
+    /// group comes back here.
+    fn pop_fill_stroke_group(&mut self) {
+        self.pop_transparency_group();
+        if let Some(blend) = self.fill_stroke_blends.pop()
+            && blend != self.next_blend()
+            && !self.waits(0, || Change::Blend(blend))
+        {
+            self.use_blend(blend);
+        }
+    }
+
     fn begin_marked_content(&mut self, tag: &[u8], _mcid: Option<i32>) {
         if self.nested > 0 {
             return;

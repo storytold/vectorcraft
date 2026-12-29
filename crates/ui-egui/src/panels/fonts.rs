@@ -211,10 +211,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The panel stops being busy in the frame that shows how an install ended.
     let before = panel.is_busy();
     let applied = FontsPanelView::new(&mut panel).show(ui).apply;
-    let worked = before || panel.is_busy();
+    let busy = panel.is_busy();
     let settings = panel.settings().clone();
     drop(panel);
-    app.fonts_panel.worked |= worked;
+    app.fonts_panel.worked |= before || busy;
+    if before && !busy {
+        // The view takes up the end of a read of the sources itself, so the next tick does not see it.
+        app.font_downloads.list_changed();
+    }
     if app.ui.fonts_panel != settings {
         app.ui.fonts_panel = settings;
     }

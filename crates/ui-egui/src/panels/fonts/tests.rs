@@ -280,6 +280,43 @@ fn an_update_of_the_sources_that_no_tick_saw_running_is_taken_up() {
     update_ends_after_font_sources_closed(false);
 }
 
+/// The Fonts panel shows the end of a read that Font Sources started, before a tick sees it.
+#[test]
+fn a_read_of_the_sources_that_ends_in_the_fonts_panel_is_taken_up() {
+    use crate::font_downloads::tests::{ADDED_URL, added_file, one_file_family};
+
+    let folder = Folder::new("font-sources-read");
+    let file = added_file(&[one_file_family("Studio Only", "studio", 40)]);
+    let store = Arc::new(FakeStore::new(folder.to_path_buf(), HashMap::new()).with_index(list()).serving_index(ADDED_URL, file));
+    store.allow_downloads(true).unwrap();
+    store.add_user_source(ADDED_URL).unwrap();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut panel =
+        Panel::new(
+            app(store.clone(), jobs.clone()),
+            |app, ui| if sources::is_open(app) { crate::tests::picks::dialogs(app, ui) } else { show(app, ui) },
+        );
+    crate::menus::invoke(&mut panel.app(), sources::CMD, Value::Null);
+    panel.frame();
+    assert!(jobs.run_all() > 0);
+    panel.frame();
+    panel.frame();
+    tick(&mut panel.app());
+
+    panel.click("Remove");
+    assert!(store.user_sources().is_empty());
+    tick(&mut panel.app());
+    panel.click("Close");
+    tick(&mut panel.app());
+    assert!(!sources::is_open(&panel.app()) && panel.app().fonts_panel.is_busy(), "the sources are being read");
+    let version = panel.app().font_downloads.list_version();
+
+    assert!(jobs.run_all() > 0);
+    panel.frame();
+    assert!(!panel.app().fonts_panel.is_busy(), "the panel shows the list that was read");
+    assert_ne!(panel.app().font_downloads.list_version(), version);
+}
+
 #[test]
 fn font_sources_says_why_an_update_failed_that_ended_after_it_closed() {
     let folder = Folder::new("font-sources-failed");

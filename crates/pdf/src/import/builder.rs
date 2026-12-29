@@ -155,6 +155,7 @@ impl<'p> Builder<'p> {
             separation_paints: HashMap::new(),
             mixed_raster_declines: HashSet::new(),
             fill_overprint: (false, 0),
+            fill_stroke_blends: vec![],
             opaque: HashSet::new(),
             warnings: vec![],
             fonts: HashMap::new(),
@@ -380,6 +381,7 @@ impl<'p> Builder<'p> {
         self.plain_groups.clear();
         self.blend = BlendMode::Normal;
         self.fill_overprint = (false, 0);
+        self.fill_stroke_blends.clear();
         self.shown = Default::default();
         self.glyphs = KeptGlyphs::default();
         self.type3_run = None;

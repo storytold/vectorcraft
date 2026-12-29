@@ -2552,8 +2552,9 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn paint_image_mask(&mut self, dict: &Dict<'_>, mask: Option<MaskSelection>) {
-        // The interpreter discards the graphics-state mask for images with their own transparency.
-        if mask.is_some() && ![b"SMask".as_slice(), b"Mask", b"SMaskInData"].into_iter().any(|key| dict.contains_key(key)) {
+        // An `/SMask` or a stencil `/Mask` replaces the graphics-state mask; a color key does not. Opacity that
+        // `/SMaskInData` selects replaces it only when the data has some, which is not read here.
+        if mask.is_some() && ![b"SMask".as_slice(), b"Mask"].into_iter().any(|key| dict.get::<Stream<'_>>(key).is_some()) {
             self.paint_mask(mask);
         }
     }

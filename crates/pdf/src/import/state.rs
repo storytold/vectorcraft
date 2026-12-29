@@ -920,6 +920,8 @@ pub(super) struct Builder<'p> {
     /// The fill overprint (`/op`) and overprint mode (`/OPM`) the interpreter reported last. It
     /// reports them before each image it draws, and an image paints with the fill's overprint.
     pub(super) fill_overprint: (bool, u8),
+    /// The blend mode before each open group of a path that is filled and stroked.
+    pub(super) fill_stroke_blends: Vec<BlendMode>,
     /// These mask keys identify images whose decoded alpha is opaque.
     pub(super) opaque: HashSet<u128>,
     pub(super) warnings: Vec<String>,
