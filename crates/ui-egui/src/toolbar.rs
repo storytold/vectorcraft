@@ -1789,6 +1789,7 @@ fn puppet_warp_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 mod bar_options;
+pub(crate) use bar_options::commit_bar_tool_draft;
 pub(crate) mod card;
 /// Search and Edit Toolbar share a row in a wide rail. A one-column rail shows Edit Toolbar alone, so the default
 /// rail still fits a 1000 pt window; Search Commands stays in the title bar, the Help menu and on its shortcut.

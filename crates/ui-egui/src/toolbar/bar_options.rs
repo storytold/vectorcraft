@@ -13,9 +13,9 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::CommandRef;
-use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
-use egui::{IdSalt, Ui};
+use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_tools::addons::{anchor_eraser, extend_path};
 use vectorcraft_tools::builder::SHAPE_BUILDER_MAX_GAP;
@@ -27,6 +27,7 @@ use crate::addons::pathtools::EXTEND_MODES;
 use crate::canvas::rulers::general_lengths;
 use crate::chrome::rank;
 use crate::dialogs::{blend_options, freehand, tool_options};
+use crate::panels::properties::{EditTarget, ToolDraft, range_message, show_number, track_number_draft};
 
 /// How the bar shows a setting.
 #[derive(Clone, Debug)]
@@ -203,6 +204,29 @@ fn store(app: &mut VectorcraftApp, tool: &str, key: &str, value: Value) -> Resul
     }
 }
 
+/// Reports a refused setting write in the status bar.
+fn save(app: &mut VectorcraftApp, tool: &str, key: &str, value: Value) {
+    if let Err(why) = store(app, tool, key, value) {
+        app.status(why);
+    }
+}
+
+/// Saves a draft on the canvas press if the bar still shows the same setting.
+pub(crate) fn commit_bar_tool_draft(app: &mut VectorcraftApp) {
+    let Some(draft) = app.ui.properties_panel.bar_tool_draft.take() else { return };
+    let Some(value) = draft.value else { return };
+    if !app.ui.control_bar || !crate::chrome::group_on(app, "toolOptions") {
+        return;
+    }
+    let tool = app.session.tool_id();
+    let values = stored(app, tool);
+    if draft.matches_bar(&EditTarget::of(app), &values)
+        && settings(app, tool, &values).iter().any(|setting| setting.key == draft.key && setting.enabled(&values))
+    {
+        save(app, tool, draft.key, json!(value));
+    }
+}
+
 /// The number field of `setting`, which shows `shown` in the unit the option has in the dialog.
 fn number_field(setting: &Setting, tool: &str, shown: Option<f64>, lengths: LengthUnits) -> Option<NumberField<'static>> {
     let caption = setting.caption();
@@ -228,8 +252,14 @@ fn shown_per_stored(kind: &Kind) -> f64 {
     if matches!(kind, Kind::Fraction(_)) { 100.0 } else { 1.0 }
 }
 
+struct NumberEdits {
+    target: EditTarget,
+    draft: Option<ToolDraft>,
+    range_status: Option<String>,
+}
+
 /// Draws `setting` over its current `values` and returns the value it was given, if any.
-fn setting_field(ui: &mut Ui, tool: &str, setting: &Setting, values: &Value, target: IdSalt, lengths: LengthUnits) -> Option<Value> {
+fn setting_field(ui: &mut Ui, tool: &str, setting: &Setting, values: &Value, edits: &mut NumberEdits, lengths: LengthUnits) -> Option<Value> {
     let enabled = setting.enabled(values);
     let caption = setting.caption();
     let now = &values[setting.key];
@@ -259,8 +289,16 @@ fn setting_field(ui: &mut Ui, tool: &str, setting: &Setting, values: &Value, tar
             Field::new(caption).id_salt(("cb-tool", setting.key)).side(SideLabel::new().scrub(true)).show(ui, |ui, _| {
                 let Some(field) = number_field(setting, tool, shown, lengths) else { return };
                 // An unfinished value goes when the tool, the document or the setting itself changes under the field.
-                let field = field.enabled(enabled).scrub_by_label().edit_target((target, setting.key, enabled, number.map(f64::to_bits)));
-                if let Some(value) = field.show(ui).edit.events.committed().copied().flatten() {
+                let target = (edits.target.fields_id(), setting.key, enabled, number.map(f64::to_bits));
+                let field = field.enabled(enabled).scrub_by_label().edit_target(target);
+                let (out, text) = show_number(ui, field, &mut edits.range_status);
+                if let Some(alert) = &out.live_out_of_range {
+                    edits.range_status = Some(range_message(alert, &Env::of(ui)));
+                }
+                if enabled {
+                    track_number_draft(&mut edits.draft, edits.target, setting.key, number, shown, (&out, text), |value| value / factor);
+                }
+                if let Some(value) = out.edit.events.committed().copied().flatten() {
                     set = Some(value / factor);
                 }
             });
@@ -280,7 +318,10 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     let lengths = general_lengths(app);
-    let target = IdSalt::new((tool, app.session.general_unit().label(), app.session.active().map(|st| (st.uid, st.reverts))));
+    let target = EditTarget::of(app);
+    let draft = app.ui.properties_panel.bar_tool_draft.take().filter(|draft| draft.matches_bar(&target, &values));
+    let mut edits = NumberEdits { target, draft, range_status: None };
+    let status_sets = app.ui.status_sets;
     let row = || Row::new().fit_rank(rank::TOOL_MENU);
     row().show(ui, |ui, _| {
         Divider::vertical().show(ui);
@@ -288,15 +329,19 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     for setting in &shown {
         let mut set = None;
         row().show(ui, |ui, _| {
-            if let Some(value) = setting_field(ui, tool, setting, &values, target, lengths) {
+            if let Some(value) = setting_field(ui, tool, setting, &values, &mut edits, lengths) {
                 set = Some(value);
             }
         });
-        if let Some(value) = set
-            && let Err(why) = store(app, tool, setting.key, value)
-        {
-            app.status(why);
+        if let Some(value) = set {
+            save(app, tool, setting.key, value);
         }
+    }
+    app.ui.properties_panel.bar_tool_draft = edits.draft;
+    if let Some(message) = edits.range_status
+        && app.ui.status_sets == status_sets
+    {
+        app.status(message);
     }
     if opens_settings {
         row().show(ui, |ui, _| {

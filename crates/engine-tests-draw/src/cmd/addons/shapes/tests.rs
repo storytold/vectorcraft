@@ -272,6 +272,66 @@ fn angles_configured_on_a_whole_shape_are_kept_for_a_later_arc_mode() {
     }
 }
 
+fn ellipse_arc(s: &Session, id: NodeId) -> ((f64, f64), shapes::EllipseMode) {
+    let Some(CustomShape::Ellipse { pie, arc_mode, .. }) = CustomShape::read(s.doc().unwrap().doc.node(id).unwrap()) else {
+        panic!("expected an ellipse");
+    };
+    (pie, arc_mode)
+}
+
+#[test]
+fn cut_whole_uses_each_ellipses_own_angles() {
+    use shapes::EllipseMode::{Slice, Whole};
+
+    let mut s = new_session();
+    let [a, b] = [10, 120].map(|x| id_of(&mut s, "addon.shapes.ellipse", json!({"x": x, "y": 0, "width": 80, "height": 60})));
+    for (id, end) in [(a, 90), (b, 180)] {
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "endAngle": end})).unwrap();
+    }
+    let steps = s.doc().unwrap().history.undo.len();
+    let result = s.execute("addon.shapes.configure", &json!({"ids": [a.0, b.0], "startAngle": 90, "cutWhole": true})).unwrap();
+    assert_eq!(result["updated"], 1);
+    assert_eq!(ellipse_arc(&s, a), ((0.0, 90.0), Whole));
+    assert_eq!(ellipse_arc(&s, b), ((90.0, 180.0), Slice));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+
+    s.execute("addon.shapes.configure", &json!({"ids": [b.0], "endAngle": 90, "cutWhole": true})).unwrap();
+    assert_eq!(ellipse_arc(&s, b), ((90.0, 90.0), Slice));
+}
+
+#[test]
+fn cut_whole_with_a_full_turn_keeps_both_angles_and_adds_no_undo_step() {
+    let mut s = new_session();
+    let id = id_of(&mut s, "addon.shapes.ellipse", json!({"x": 0, "y": 0, "width": 80, "height": 60}));
+    let steps = s.doc().unwrap().history.undo.len();
+    for (key, angle) in [("startAngle", 360), ("endAngle", 0), ("endAngle", 720)] {
+        let result = s.execute("addon.shapes.configure", &json!({"ids": [id.0], (key): angle, "cutWhole": true})).unwrap();
+        assert_eq!(result["updated"], 0, "{key}: {angle}");
+        assert_eq!(ellipse_arc(&s, id), ((0.0, 360.0), shapes::EllipseMode::Whole));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    }
+    s.execute("addon.shapes.configure", &json!({"ids": [id.0], "endAngle": 90, "cutWhole": true})).unwrap();
+    assert_eq!(ellipse_arc(&s, id), ((0.0, 90.0), shapes::EllipseMode::Slice));
+}
+
+#[test]
+fn cut_whole_refuses_a_wrong_type_conflicts_and_missing_angles() {
+    let mut s = new_session();
+    let id = id_of(&mut s, "addon.shapes.ellipse", json!({"x": 0, "y": 0, "width": 80, "height": 60}));
+    for mut p in [
+        json!({"cutWhole": "true", "startAngle": 30}),
+        json!({"cutWhole": null, "startAngle": 30}),
+        json!({"cutWhole": true, "startAngle": 30, "arcMode": "pie"}),
+        json!({"cutWhole": true, "startAngle": 30, "reset": false}),
+        json!({"cutWhole": true}),
+    ] {
+        p["ids"] = json!([id.0]);
+        refused(&mut s, "addon.shapes.configure", p, "cutWhole");
+    }
+    s.execute("addon.shapes.configure", &json!({"ids": [id.0], "endAngle": 90, "cutWhole": false})).unwrap();
+    assert_eq!(ellipse_arc(&s, id), ((0.0, 90.0), shapes::EllipseMode::Whole));
+}
+
 /// Runs `cmd` with `p`, which must fail with `msg` and leave the document and its history as they
 /// were.
 fn refused(s: &mut Session, cmd: &str, p: serde_json::Value, msg: &str) {

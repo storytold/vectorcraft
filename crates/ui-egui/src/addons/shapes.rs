@@ -274,8 +274,8 @@ fn number(
 #[derive(Clone)]
 struct ShapeNumberGesture {
     id: GestureId,
-    /// Whether the gesture began on a whole shape, even if its preview is now cut.
-    was_whole: bool,
+    /// The mode the arc field showed at the start of the gesture.
+    displayed_arc_mode: Option<String>,
     tool: String,
     target: Option<(u64, u64, Vec<vectorcraft_doc::NodeId>)>,
     opening: Map<String, Value>,
@@ -284,6 +284,18 @@ struct ShapeNumberGesture {
 
 fn shape_target(app: &VectorcraftApp) -> Option<(u64, u64, Vec<vectorcraft_doc::NodeId>)> {
     app.session.active().map(|st| (st.uid, st.reverts, st.selection.objects.clone()))
+}
+
+/// Restores the tool options in field order. The radius writes the array with symmetry on, and the array writes the scalar.
+fn restore_tool_options(app: &mut VectorcraftApp, snapshot: &ShapeNumberGesture, keys: &[&str]) {
+    for key in keys {
+        if let Some(value) = snapshot.opening.get(*key)
+            && let Err(error) = app.run("tool.setOption", json!({"tool": snapshot.tool, "key": key, "value": value}))
+        {
+            app.status(error);
+            break;
+        }
+    }
 }
 
 /// Tracks the gesture's starting shape and restores the field's complete tool option group on cancel.
@@ -316,53 +328,43 @@ fn shape_number_edits(
     let key = response.response.id.with("shape-number-gesture");
     let mut held = ctx.data(|data| data.get_temp::<ShapeNumberGesture>(key));
     for event in response.events.iter() {
-        if let EditEvent::Begin { id, .. } = event {
-            let latest = if fields.sets_tool { app.session.tool_options() } else { Value::Null };
+        if fields.sets_tool
+            && let EditEvent::Begin { id, .. } = event
+        {
+            let latest = app.session.tool_options();
             held = Some(ShapeNumberGesture {
                 id: *id,
-                was_whole: fields.values["arcMode"].as_str() == Some("whole"),
+                displayed_arc_mode: fields.values["arcMode"].as_str().map(str::to_owned),
                 tool: app.session.tool_id().to_owned(),
                 target: shape_target(app),
                 opening: keys.iter().filter_map(|key| latest.get(*key).cloned().map(|value| ((*key).to_owned(), value))).collect(),
                 latest,
             });
         }
-        let restore = if let EditEvent::Cancel { id, before, reason, .. } = event {
-            if held.as_ref().is_some_and(|snapshot| snapshot.id == *id) {
+        let restore = match event {
+            EditEvent::Cancel { id, before, reason, .. } if held.as_ref().is_some_and(|snapshot| snapshot.id == *id) => {
                 held.take().filter(|snapshot| {
-                    fields.sets_tool
-                        && before.is_some()
+                    before.is_some()
                         && !reason.document_moved()
                         && *reason != CancelReason::Removed
                         && snapshot.tool == app.session.tool_id()
                         && snapshot.target == shape_target(app)
                         && snapshot.latest == app.session.tool_options()
                 })
-            } else {
-                None
             }
-        } else {
-            None
+            _ => None,
         };
         let gesture = held.as_ref().filter(|snapshot| event.id() == Some(snapshot.id));
-        edits::apply_event(app, event, &EditPath::Preview, &mut |app, value, phase| apply(app, value, phase, gesture));
+        if !edits::discard_unowned_cancel(app, event) {
+            edits::apply_event(app, event, &EditPath::Preview, &mut |app, value, phase| apply(app, value, phase, gesture));
+        }
         if let Some(snapshot) = restore {
-            // Radius writes the array with symmetry on; the array writes the scalar either way.
-            // Each row's order restores its full representation rather than sorted JSON keys.
-            for key in keys {
-                if let Some(value) = snapshot.opening.get(*key)
-                    && let Err(error) = app.run("tool.setOption", json!({"tool": snapshot.tool, "key": key, "value": value}))
-                {
-                    app.status(error);
-                    break;
-                }
-            }
+            restore_tool_options(app, &snapshot, keys);
         }
         match event {
-            EditEvent::Update { id, .. } if fields.sets_tool => {
+            EditEvent::Update { id, .. } => {
                 if let Some(snapshot) = held.as_mut().filter(|snapshot| snapshot.id == *id) {
-                    let latest = app.session.tool_options();
-                    snapshot.latest = latest;
+                    snapshot.latest = app.session.tool_options();
                 }
             }
             EditEvent::Commit { id, .. } if held.as_ref().is_some_and(|snapshot| snapshot.id == *id) => held = None,
@@ -408,44 +410,42 @@ impl ShapeFields {
         phase: Live,
         gesture: Option<&ShapeNumberGesture>,
     ) {
-        let was_whole = gesture.map_or_else(|| self.values["arcMode"].as_str() == Some("whole"), |gesture| gesture.was_whole);
-        let mode = cut_mode(was_whole, value, other);
-        let mut patch = json!({ (patch_key): value });
-        if let Some(mode) = mode {
-            patch["arcMode"] = json!(mode);
-        }
-        let tool_mode = mode.map(|mode| json!(mode)).or_else(|| {
-            let gesture = gesture.filter(|gesture| gesture.was_whole)?;
-            let opening = gesture.opening.get("arcMode")?;
-            (gesture.latest.get("arcMode") != Some(opening)).then(|| opening.clone())
-        });
+        let patch = json!({ (patch_key): value, "cutWhole": true });
         let angle = (tool_key, json!(value));
-        if let Some(mode) = tool_mode {
-            self.edit(app, &[angle, ("arcMode", mode)], patch, phase);
+        let mode = if self.sets_tool { self.angle_tool_mode(value, other, gesture) } else { None };
+        if let Some(mode) = mode {
+            self.edit(app, &[angle, ("arcMode", json!(mode))], patch, phase);
         } else {
             self.edit(app, &[angle], patch, phase);
         }
     }
+
+    /// The mode the field shows, with a whole shape cut to a pie when the angle leaves a gap.
+    fn angle_tool_mode<'a>(&'a self, value: f64, other: Option<f64>, gesture: Option<&'a ShapeNumberGesture>) -> Option<&'a str> {
+        let mode = gesture.and_then(|gesture| gesture.displayed_arc_mode.as_deref()).or(self.values["arcMode"].as_str())?;
+        if mode != "whole" {
+            return Some(mode);
+        }
+        let full_turn = other.is_some_and(|other| {
+            let span = (value.rem_euclid(360.0) - other.rem_euclid(360.0)).abs();
+            span.min(360.0 - span) < 1e-9
+        });
+        if !full_turn {
+            return Some("pie");
+        }
+        let opening = gesture.and_then(|gesture| gesture.opening.get("arcMode")).and_then(Value::as_str);
+        Some(opening.unwrap_or(mode))
+    }
 }
 
-/// The mode to send when an angle cuts a whole shape as a pie. A full turn keeps the starting mode.
-fn cut_mode(was_whole: bool, typed: f64, other: Option<f64>) -> Option<&'static str> {
-    let turn = |other: f64| {
-        let rest = (typed - other).rem_euclid(360.0);
-        rest.min(360.0 - rest) < 1e-4
-    };
-    (was_whole && !other.is_some_and(turn)).then_some("pie")
-}
-
-/// The Start and End fields and the arc choice. An angle means something else in each arc and nothing in a whole shape,
-/// so the angles are dimmed while the selected shapes differ in their arc.
+/// Start and End edit each selected shape using its own arc mode and other angle.
 fn draw_arc_controls(app: &mut VectorcraftApp, ui: &mut Ui, fields: &ShapeFields) {
     let (start_deg, end_deg, mode) = (fields.number("arcStart"), fields.number("arcEnd"), fields.values["arcMode"].as_str());
-    let start = |ui: &Ui| plain("Start:", start_deg, Some(UnitKind::Degrees), 1, None, ui).enabled(mode.is_some());
+    let start = |ui: &Ui| plain("Start:", start_deg, Some(UnitKind::Degrees), 1, None, ui);
     number(app, ui, fields, "arc-start", "Start:", start, |app, v, phase, gesture| {
         fields.edit_angle(app, ("arcStart", "startAngle"), v, end_deg, phase, gesture);
     });
-    let end = |ui: &Ui| plain("End:", end_deg, Some(UnitKind::Degrees), 1, None, ui).enabled(mode.is_some());
+    let end = |ui: &Ui| plain("End:", end_deg, Some(UnitKind::Degrees), 1, None, ui);
     number(app, ui, fields, "arc-end", "End:", end, |app, v, phase, gesture| {
         fields.edit_angle(app, ("arcEnd", "endAngle"), v, start_deg, phase, gesture);
     });

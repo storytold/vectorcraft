@@ -109,6 +109,7 @@ pub fn check_configure(p: &Value, c: &str) -> Result<()> {
         return Err(bad(c, "`corners` goes with `radius`, not with `radii`"));
     }
     arc_mode(p, c)?;
+    check_cut_whole(p, c)?;
     count(p, "sides", 6, c)?;
     ranged(p, "spokeRatio", 0.5, &SPOKE_RATIO, c)?;
     ranged(p, "rounded", 0.0, &ROUNDING, c)?;
@@ -123,16 +124,33 @@ fn num_param(p: &Value, k: &str) -> Option<f64> {
     p.get(k).and_then(Value::as_f64).filter(|v| v.is_finite())
 }
 
+fn check_cut_whole(p: &Value, c: &str) -> Result<()> {
+    let Some(cut) = p.get("cutWhole") else { return Ok(()) };
+    if !cut.is_boolean() {
+        return Err(bad(c, "`cutWhole` must be a boolean"));
+    }
+    if p.get("arcMode").is_some() || p.get("reset").is_some() {
+        return Err(bad(c, "`cutWhole` cannot be used with `arcMode` or `reset`"));
+    }
+    if num_param(p, "startAngle").is_none() && num_param(p, "endAngle").is_none() {
+        return Err(bad(c, "`cutWhole` requires `startAngle` or `endAngle`"));
+    }
+    Ok(())
+}
+
 fn apply_arc_params(p: &Value, pie: &mut (f64, f64), arc_mode: &mut shapes::EllipseMode) -> bool {
-    let mut changed = false;
-    if let Some(a0) = num_param(p, "startAngle") {
-        pie.0 = a0.rem_euclid(360.0);
-        changed = true;
+    let start = num_param(p, "startAngle").map(|angle| angle.rem_euclid(360.0));
+    let end = num_param(p, "endAngle").map(|angle| angle.rem_euclid(360.0));
+    let angles = (start.unwrap_or(pie.0), end.unwrap_or(pie.1));
+    if p["cutWhole"].as_bool() == Some(true) && *arc_mode == shapes::EllipseMode::Whole {
+        let span = (angles.1.rem_euclid(360.0) - angles.0.rem_euclid(360.0)).abs();
+        if span.min(360.0 - span) < 1e-9 {
+            return false;
+        }
+        *arc_mode = shapes::EllipseMode::Slice;
     }
-    if let Some(a1) = num_param(p, "endAngle") {
-        pie.1 = a1.rem_euclid(360.0);
-        changed = true;
-    }
+    let mut changed = start.is_some() || end.is_some();
+    *pie = angles;
     if let Some(m) = str_param(p, "arcMode").and_then(parse_mode) {
         *arc_mode = m;
         if *arc_mode == shapes::EllipseMode::Whole {

@@ -113,6 +113,29 @@ fn a_canceled_scrub_leaves_the_selected_shape_as_it_was() {
     assert_eq!((sides(&panel, id), steps(&panel)), (5, before));
 }
 
+/// The old field's cancellation leaves a preview started for the new selection running.
+#[test]
+fn a_shape_field_target_change_keeps_another_gestures_preview() {
+    let (app, [a, b]) = drawn([star(100.0, 5), star(300.0, 7)]);
+    let mut panel = bar(app);
+    select(&mut panel, &[a]);
+    panel.drag_hold_role("Points", Role::LABEL, vec2(30.0, 0.0));
+    assert_ne!(sides(&panel, a), 5);
+    let previewed = {
+        let mut app = panel.app();
+        app.session.cancel_interaction().unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.session.begin_interaction("Canvas move").unwrap();
+        app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+        app.session.active().unwrap().doc.clone()
+    };
+    panel.frame();
+    let app = panel.app();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.interaction.as_ref().map(|it| it.label.as_str()), Some("Canvas move"));
+    assert_eq!(st.doc, previewed);
+}
+
 /// The bar shows no shape fields when the selected objects are of different kinds, or one of them is no live shape.
 #[test]
 fn other_selections_show_no_shape_fields() {
@@ -129,24 +152,58 @@ fn other_selections_show_no_shape_fields() {
     }
 }
 
-/// An angle cuts a whole ellipse as a pie, and one that still spans the full turn leaves it whole. Ellipses that differ
-/// in their arc take no angle until they share one.
+/// An angle cuts a whole ellipse when it leaves a gap. A mixed selection keeps each shape's own arc settings.
 #[test]
 fn an_angle_cuts_a_whole_ellipse() {
     let ellipse = |x: f64| ("addon.shapes.ellipse", json!({"x": x, "y": 20, "width": 100, "height": 60}));
     let (app, [a, b]) = drawn([ellipse(20.0), ellipse(200.0)]);
     let mut panel = bar(app);
     select(&mut panel, &[a]);
+    let before = steps(&panel);
     enter(&mut panel, "Start", "360");
+    enter(&mut panel, "End", "720");
     assert_eq!(arc(&panel, a), ((0.0, 360.0), EllipseMode::Whole));
+    assert_eq!(steps(&panel), before);
     enter(&mut panel, "Start", "40");
     assert_eq!(arc(&panel, a), ((40.0, 360.0), EllipseMode::Slice));
     select(&mut panel, &[a, b]);
-    assert!(!panel.enabled_role("Start", Role::SPIN_BUTTON), "one is whole and one is a pie");
-    panel.click_role("Arc", Role::RADIO_BUTTON);
-    panel.frame();
-    assert_eq!([arc(&panel, a).1, arc(&panel, b).1], [EllipseMode::Arc; 2]);
     assert!(panel.enabled_role("Start", Role::SPIN_BUTTON));
+    assert!(panel.enabled_role("End", Role::SPIN_BUTTON));
+    enter(&mut panel, "End", "720");
+    assert_eq!(arc(&panel, a), ((40.0, 0.0), EllipseMode::Slice));
+    assert_eq!(arc(&panel, b), ((0.0, 360.0), EllipseMode::Whole));
+    assert_eq!(steps(&panel), before + 2);
+}
+
+#[test]
+fn whole_shapes_with_mixed_end_angles_cut_independently() {
+    let ellipse = |x: f64| ("addon.shapes.ellipse", json!({"x": x, "y": 20, "width": 100, "height": 60}));
+    let (mut app, [a, b]) = drawn([ellipse(20.0), ellipse(200.0)]);
+    for (id, end) in [(a, 90), (b, 180)] {
+        app.run("addon.shapes.configure", json!({"ids": [id], "endAngle": end})).unwrap();
+    }
+    let mut panel = bar(app);
+    select(&mut panel, &[a, b]);
+    assert_eq!(number(&panel, "End"), None);
+    let before = steps(&panel);
+    enter(&mut panel, "Start", "90");
+    assert_eq!(arc(&panel, a), ((0.0, 90.0), EllipseMode::Whole));
+    assert_eq!(arc(&panel, b), ((90.0, 180.0), EllipseMode::Slice));
+    assert_eq!(steps(&panel), before + 1);
+}
+
+#[test]
+fn editing_a_slice_with_its_tool_sets_the_mode_for_future_shapes() {
+    let (mut app, [id]) = drawn([("addon.shapes.ellipse", json!({"x": 20, "y": 20, "width": 100, "height": 60, "endAngle": 90, "arcMode": "pie"}))]);
+    app.run("tool.select", json!({"tool": "ellipse"})).unwrap();
+    assert_eq!(app.session.tool_options()["arcMode"], "whole");
+    let mut panel = bar(app);
+    select(&mut panel, &[id]);
+    enter(&mut panel, "End", "135");
+    assert_eq!(arc(&panel, id), ((0.0, 135.0), EllipseMode::Slice));
+    let tool = panel.app().session.tool_options();
+    assert_eq!(tool["arcMode"], "pie");
+    assert_eq!(tool["arcEnd"].as_f64(), Some(135.0));
 }
 
 /// Returning a Start scrub to its opening angle leaves the ellipse whole with either tool.
@@ -165,6 +222,7 @@ fn a_scrub_back_to_the_start_leaves_an_ellipse_whole() {
         panel.release();
         assert_eq!(arc(&panel, id), ((0.0, 360.0), EllipseMode::Whole), "{tool}");
         assert_eq!(steps(&panel), before, "{tool}");
+        assert_eq!(panel.app().session.tool_options_of("ellipse")["arcMode"], "whole", "{tool}");
     }
 }
 
@@ -181,15 +239,28 @@ fn selected_slices_keep_their_own_end_angles() {
     assert_eq!(arc(&panel, b), ((90.0, 180.0), EllipseMode::Slice));
 }
 
-/// 3D boxes that differ in an axis show its button as mixed, and each axis's button has its own name.
+/// Clicking the mixed X switch edits both boxes without changing their Y and Z switches.
 #[test]
-fn boxes_that_differ_in_an_axis_show_it_as_mixed() {
-    let cube = |x: f64, parallel: bool| ("addon.shapes.box3d", json!({"x": x, "y": 20, "width": 80, "height": 60, "parallelX": parallel}));
-    let (app, ids) = drawn([cube(20.0, false), cube(200.0, true)]);
+fn toggling_a_mixed_box_axis_edits_both_boxes() {
+    let cube = |x: f64, x_link: bool, y_link: bool, z_link: bool| {
+        ("addon.shapes.box3d", json!({"x": x, "y": 20, "width": 80, "height": 60, "parallelX": x_link, "parallelY": y_link, "parallelZ": z_link}))
+    };
+    let (app, ids) = drawn([cube(20.0, false, false, true), cube(200.0, true, true, false)]);
     let mut panel = bar(app);
     select(&mut panel, &ids);
     assert_eq!(panel.toggled("X Link"), Some(Mixed::Mixed));
-    assert_eq!(panel.toggled("Y Link"), Some(Mixed::Same(true)));
+    assert_eq!(panel.toggled("Y Link"), Some(Mixed::Mixed));
+    assert_eq!(panel.toggled("Angle Link"), Some(Mixed::Mixed));
+    let before = steps(&panel);
+    panel.click("X Link");
+    panel.frame();
+    for (id, y, z) in [(ids[0], false, true), (ids[1], true, false)] {
+        let CustomShape::Box3d { parallel_x, parallel_y, parallel_z, .. } = shape(&panel, id) else {
+            panic!("expected 3D box {id}");
+        };
+        assert_eq!((parallel_x, parallel_y, parallel_z), (true, y, z), "{id}");
+    }
+    assert_eq!(steps(&panel), before + 1);
 }
 
 /// Link switches between one radius and four without changing a rectangle, and a corner that rectangles do not share is

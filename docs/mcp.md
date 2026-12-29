@@ -32564,6 +32564,7 @@ The ranges are VectorCraft's own:
 | `divergence` | `spiral`, `configure` | 0 to 1000 (1) |
 | `innerRadius` | `spiral`, `configure` | 0 to 0.999 of the radius (0) |
 | `arcMode` | `rectangle`, `ellipse`, `polygon`, `star`, `configure` | `whole`, `pie` (or `slice`), `chord`, `arc` (or `open`) (`whole`) |
+| `cutWhole` | `configure` | Boolean (default `false`). Requires `startAngle` or `endAngle` and cannot be combined with `arcMode` or `reset`. When true, each whole shape becomes a pie unless its resulting angles span a full turn modulo 360°, in which case its angles and mode stay as they were. A shape with an arc keeps its mode. |
 
 A `configure` call that changes no shape records no undo step and returns `{updated: 0}`.
 A shape that is moved, turned, scaled, skewed or mirrored keeps its settings, and `configure` draws it where it is then.

@@ -24,8 +24,8 @@ use crate::panels::stroke as stroke_panel;
 /// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
 /// member that comes last; a row with no rank never leaves by rank.
 pub(crate) mod rank {
-    /// The fields of the selected live shapes with the Selection tool, which leave before every other member: the
-    /// shape's own tool and the Transform panel also have them.
+    /// The fields of the selected live shapes with the Selection tool. They leave before every other member.
+    /// Use the shape's own tool to reach them, including for spirals and 3D boxes.
     pub const SHAPE: u8 = 0;
     /// Keep Bounding Box Square to the Page, which leaves after [`SHAPE`] and before every other member: the Transform
     /// link's panel and the View menu also have it.
@@ -1136,6 +1136,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         || !app.edit_previews.is_empty()
         || app.ui.paint_popover.is_some()
         || app.ui.bar_popovers.any_open()
+        || app.ui.properties_panel.bar_tool_draft.is_some()
         || crate::panels::transform::memo_pending(app, ctx);
     let live = editing.then(|| ctx.cumulative_pass_nr());
     // This group owns a pass-scoped style popover and reads a private thumbnail preview

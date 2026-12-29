@@ -23,10 +23,14 @@ fn option(panel: &Panel, key: &str) -> Value {
     panel.app().session.tool_options()[key].clone()
 }
 
-fn enter(panel: &mut Panel, name: &str, value: &str) {
+fn type_over(panel: &mut Panel, name: &str, value: &str) {
     panel.click_role(name, Role::SPIN_BUTTON);
     panel.key(Key::A, Modifiers::COMMAND);
     panel.type_text(value);
+}
+
+fn enter(panel: &mut Panel, name: &str, value: &str) {
+    type_over(panel, name, value);
     panel.key(Key::Enter, Modifiers::NONE);
     panel.frame();
 }
@@ -54,6 +58,68 @@ fn a_number_in_the_bar_sets_the_tools_option() {
         assert_eq!(option(&panel, key).as_f64(), Some(stored), "{tool}: {name}");
         assert_eq!(panel.app().session.active().unwrap().doc, before, "{tool}: the document stays as it was");
     }
+}
+
+/// The press uses the typed width even though Enter was never pressed.
+#[test]
+fn a_canvas_press_uses_the_width_typed_in_the_bar() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.prefs.real_time_drawing = true;
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    app.run("shape.rectangle", json!({"x": 140, "y": 140, "width": 90, "height": 90})).unwrap();
+    app.run("tool.select", json!({"tool": "bloat"})).unwrap();
+    app.run("window.control", json!({})).unwrap();
+    app.run("window.control.dock", json!({"edge": "bottom"})).unwrap();
+    app.run("window.panel", json!({"panel": "properties", "open": false})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        app.tick(ui.ctx());
+        app.ui(ui);
+    });
+    panel.room(vec2(2200.0, 900.0));
+    let before = option(&panel, "width");
+    type_over(&mut panel, "Width", "180 pt");
+    assert_eq!(option(&panel, "width"), before);
+    let view = panel.app().canvas_view().unwrap();
+    panel.press_at_next_frame(view.to_screen(craft_geom::Point::new(225.0, 185.0)));
+    {
+        let app = panel.app();
+        let (command, params) = app.session.active().unwrap().interaction.as_ref().unwrap().preview.as_ref().unwrap();
+        assert_eq!(command, "object.liquify");
+        assert_eq!(params["width"].as_f64(), Some(180.0), "the first brush sample uses the typed width");
+    }
+    panel.release();
+}
+
+#[test]
+fn a_clamped_gap_length_reports_its_range() {
+    use craft::ui::runtime::env::{Env, UnitKind};
+    use craft::ui::text::TextWords;
+    use vectorcraft_tools::builder::SHAPE_BUILDER_MAX_GAP;
+
+    let mut panel = bar_with("shapeBuilder");
+    panel.click("Gap Detection");
+    panel.frame();
+    enter(&mut panel, "Gap Length", "-5 pt");
+    assert_eq!(option(&panel, "gapLength").as_f64(), Some(0.0));
+    let env = Env::of_root(panel.ctx());
+    let words = env.words::<TextWords>();
+    let units = env.units();
+    let end = |n| units.text(UnitKind::Points, n, 0..=3);
+    let expected = words.range_value.fill(&[("low", &end(0.0)), ("high", &end(SHAPE_BUILDER_MAX_GAP))]);
+    assert_eq!(panel.app().ui.status, expected);
+}
+
+#[test]
+fn a_refused_setting_keeps_its_value_and_reports_the_error() {
+    let app = crate::tests::plugin_runs::held_by_a_run(|app| app.select_tool("eraser"));
+    let mut panel = Panel::new(app, control_bar_options);
+    panel.room(vec2(2200.0, 300.0));
+    panel.frame();
+    let before = option(&panel, "size");
+    panel.app().ui.status.clear();
+    enter(&mut panel, "Size", "24");
+    assert_eq!(option(&panel, "size"), before);
+    assert_eq!(panel.app().ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string());
 }
 
 /// A switch in the bar flips the option, and one that another setting depends on dims that setting while it is off.
@@ -102,6 +168,49 @@ fn settings_kept_outside_the_tool_are_set_where_their_dialogs_read_them() {
     enter(&mut panel, "Steps", "9");
     let saved = panel.app().session.prefs.blend_options.unwrap_or_default().spacing;
     assert_eq!(saved, vectorcraft_doc::BlendSpacing::Steps(9));
+}
+
+/// The bar edits Blend defaults and leaves the settings button available while a blend is selected.
+#[test]
+fn blend_spacing_edits_defaults_across_selection_changes() {
+    use vectorcraft_doc::live::BlendSpacing;
+
+    let mut panel = bar_with("blend");
+    let id = {
+        let mut app = panel.app();
+        for x in [20, 200] {
+            app.run("shape.rectangle", json!({"x": x, "y": 20, "width": 30, "height": 30})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.blend.make", json!({"steps": 4})).unwrap()["id"].as_u64().unwrap()
+    };
+    let button = "Blend Tool Settings…";
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    panel.frame();
+    assert!(panel.shows(button));
+    assert!(!panel.shows_role("Spacing", Role::COMBO_BOX));
+    assert!(!panel.shows_role("Steps", Role::SPIN_BUTTON));
+
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.app().session.tool_id(), "blend");
+    assert!(panel.shows(button));
+    panel.click_role("Spacing", Role::COMBO_BOX);
+    panel.click("Specified Distance");
+    panel.frame();
+    assert!(panel.shows_role("Distance", Role::SPIN_BUTTON));
+    enter(&mut panel, "Distance", "27 pt");
+    assert_eq!(panel.app().session.prefs.blend_options.unwrap_or_default().spacing, BlendSpacing::Distance(27.0));
+
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    panel.frame();
+    assert!(panel.shows(button));
+    assert!(!panel.shows_role("Distance", Role::SPIN_BUTTON));
+    let app = panel.app();
+    assert_eq!(app.session.tool_id(), "blend");
+    let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+    let vectorcraft_doc::NodeKind::Blend { spec, .. } = &node.kind else { panic!("expected a blend") };
+    assert_eq!(spec.spacing, BlendSpacing::Steps(4));
 }
 
 /// The button opens the tool's whole settings. A tool without settings, or with a one-time command on its double-click,
