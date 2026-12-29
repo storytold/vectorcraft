@@ -628,7 +628,11 @@ fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
         let missing = name == "later-missing"
             || (name == "later-restored" && later_reads(name).len() == 1)
             || (name.starts_with("later-back-") && !LATER_BACK.load(std::sync::atomic::Ordering::SeqCst));
-        let bytes = if name == "later-holds-back" { "places later-back-deep" } else { name };
+        let bytes = match name {
+            "later-holds-back" => "places later-back-deep",
+            "later-holds-export" => "places later-back-export",
+            _ => name,
+        };
         return (!missing).then(|| bytes.as_bytes().to_vec());
     }
     if p.key == "draft-3d-missing" {
@@ -839,6 +843,42 @@ fn an_exact_render_reads_a_nested_file_during_the_canvas_pause() {
     let exact = RenderOptions { progressive_placed: false, ..opts };
     assert_ne!(r.render(&d, 100, 100, Affine::IDENTITY, &exact).pixel(50, 30), [255; 4], "the exact render shows the file's art");
     assert_eq!(later_reads(inner), [reads[0], here], "the exact render reads the file on this thread");
+}
+
+/// An export draws a pattern tile again that an earlier one drew without a file that an effect in it
+/// shows.
+#[test]
+fn an_export_draws_a_tile_again_once_a_file_in_it_can_be_read() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    can_read(false);
+    let d = tiled_placed("nested-tile-export", "places-moved later-back-tile-export");
+    assert_eq!(render(&d, false).pixel(50, 30), [255; 4], "the preview");
+    can_read(true);
+    assert_ne!(render(&d, false).pixel(50, 30), [255; 4], "the file's art");
+}
+
+/// Canvas frames that read files at once, as in the browser, share a pattern tile that shows the
+/// preview of a file that can't be read. An export draws the tile for itself.
+#[test]
+fn canvas_frames_that_read_at_once_keep_a_tile_with_an_unread_file() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    LATER_BACK.store(false, std::sync::atomic::Ordering::SeqCst);
+    let d = tiled_placed("nested-tile-at-once", "places-moved later-back-tile-at-once");
+    let frame = || {
+        let _reads = placed_document::CanvasReads::frame(true, false);
+        render(&d, false).pixel(50, 30)
+    };
+    let before = crate::pattern::tiles_drawn();
+    assert_eq!(frame(), [255; 4], "the preview");
+    let drawn = crate::pattern::tiles_drawn();
+    assert!(drawn > before, "the first frame draws the tile");
+    assert_eq!(frame(), [255; 4], "the preview again");
+    assert_eq!(crate::pattern::tiles_drawn(), drawn, "the next frame uses the tile that was kept");
+    assert_eq!(render(&d, false).pixel(50, 30), [255; 4], "the preview in an export");
+    assert!(crate::pattern::tiles_drawn() > drawn, "the export draws the tile again");
 }
 
 #[test]
@@ -2013,6 +2053,119 @@ fn an_effect_shows_a_nested_file_that_can_be_read_after_the_pause() {
     frame();
     assert_eq!(later_reads("later-restored").len(), 2);
     assert_ne!(frame(), [255; 4], "the file's art");
+}
+
+/// An envelope of the document drawn shows the preview of a file placed in the file it holds that
+/// could not be read, has it tried again only once the pause is over, and then shows its art.
+#[test]
+fn an_envelope_shows_a_nested_file_that_can_be_read_after_the_pause() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    let key = "bent-holds-later";
+    let d = remade(doc_with(key, b"places later-back-bent"), |_, placed| reshaped(placed, "envelope"));
+    let frame = || {
+        let pixel = render(&d, true).pixel(50, 30);
+        settle();
+        pixel
+    };
+    can_read(false);
+    for _ in 0..3 {
+        assert_eq!(frame(), [255; 4], "the preview");
+    }
+    assert_eq!(placed_document::scheduled(key), 1, "tried once");
+    can_read(true);
+    assert_eq!(frame(), [255; 4], "the preview during the pause");
+    assert_eq!(placed_document::scheduled(key), 1, "not tried again during the pause");
+    placed_document::end_pauses();
+    frame();
+    assert_eq!(placed_document::scheduled(key), 2, "tried again after the pause");
+    assert_ne!(frame(), [255; 4], "the nested file's art");
+    assert_eq!(placed_document::scheduled(key), 2, "and not again");
+}
+
+/// A canvas bitmap shows the preview of a nested file in an envelope during the read pause and
+/// the file's art afterward at the same zoom.
+#[test]
+fn a_bitmap_shows_a_nested_envelope_file_after_the_pause() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    let inner = "later-back-bitmap-envelope";
+    let d = doc_with("bitmap-holds-envelope", b"places-bent later-back-bitmap-envelope");
+    let frame = || {
+        let pixel = render(&d, true).pixel(50, 30);
+        settle();
+        pixel
+    };
+    can_read(false);
+    frame();
+    assert_eq!(frame(), [255; 4], "the preview");
+    let tried = later_reads(inner).len();
+    assert!(tried > 0, "the bitmap tried the file");
+    can_read(true);
+    assert_eq!(frame(), [255; 4], "the preview during the pause");
+    assert_eq!(later_reads(inner).len(), tried, "no read during the pause");
+    placed_document::end_pauses();
+    frame();
+    assert_ne!(frame(), [255; 4], "the nested file's art");
+    assert!(later_reads(inner).len() > tried, "tried again after the pause");
+}
+
+/// A bitmap that reuses a pattern tile with an unread file refreshes when the read pause ends.
+#[test]
+fn a_bitmap_that_reuses_an_unread_pattern_tile_refreshes_after_the_pause() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    let inner = "later-back-bitmap-tile";
+    let key = "bitmap-holds-unread-tile";
+    let d = doc_with(key, b"places-bent later-back-bitmap-tile");
+    let NodeKind::PlacedDocument(p) = &d.node(NodeId(50)).unwrap().kind else { panic!("expected a placed document") };
+    let bytes = &d.images[key].bytes;
+    let (mut source, nested, frame) = blue_page(p, bytes).unwrap();
+    let mut pattern = vectorcraft_doc::pattern::PatternDef::new("Cards", vec![Arc::new(nested)]);
+    pattern.tile = frame;
+    source.patterns.push(pattern);
+    // Both bitmap zooms reach the tile's raster size limit.
+    let fill = Paint::Pattern { pattern: "Cards".into(), xf: Affine::scale(64.0) };
+    let art = Node::path(source.alloc_id(), shapes::rectangle(frame), Appearance::basic(fill, Paint::None, 0.0));
+    vectorcraft_doc::placed_document::prime(p, bytes.clone(), (source, art, frame));
+    placed_document::make_here_for(key);
+    let draw = |zoom| Renderer::new().render(&d, 200, 200, Affine::scale(zoom), &draft_opts(true, false));
+
+    can_read(false);
+    draw(1.0);
+    let (tried, tiles) = (later_reads(inner).len(), crate::pattern::tiles_drawn());
+    assert!(tried > 0, "the first bitmap tries the file");
+    draw(2.0);
+    assert_eq!(placed_document::scheduled(key), 2, "each zoom makes a bitmap");
+    assert_eq!(crate::pattern::tiles_drawn(), tiles, "the second bitmap reuses the tile");
+    assert_eq!(later_reads(inner).len(), tried, "no read during the pause");
+
+    can_read(true);
+    placed_document::end_pauses();
+    draw(2.0);
+    assert_eq!(placed_document::scheduled(key), 3, "the second bitmap refreshes");
+    assert!(later_reads(inner).len() > tried, "the refreshed bitmap tries the file again");
+}
+
+/// An export shows the art of a file that an earlier one could not read, placed in a file that an
+/// envelope in a placed file holds.
+#[test]
+fn an_export_shows_a_file_in_an_envelope_that_could_not_be_read_before() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    let nested = "later-back-export";
+    let d = doc_with("export-holds-back", b"places-bent later-holds-export");
+    can_read(false);
+    assert_eq!(render(&d, false).pixel(50, 30), [255; 4], "the preview");
+    let tried = later_reads(nested).len();
+    assert!(tried > 0, "the export tried the file");
+    can_read(true);
+    assert_ne!(render(&d, false).pixel(50, 30), [255; 4], "the file's art");
+    assert!(later_reads(nested).len() > tried, "the next export tried it again");
 }
 
 /// A worker reads the files nested in a file that an effect shows only as deep as the frame that
