@@ -2029,7 +2029,10 @@ pub fn expanded_repeat_group_drawing(n: &Node, doc: &crate::Document, drawn: Vec
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
     let limit = *left;
     let _budget = PlacementBudget::enter(limit, false);
+    let copies_refused = COPY_WORK_LEFT.get().is_some_and(|work| work.refused);
     let (art, used) = build();
+    // A copy that is refused in this work refuses this limit, and not the one around it.
+    COPY_WORK_LEFT.set(COPY_WORK_LEFT.get().map(|work| CopyWork { refused: copies_refused, ..work }));
     let reserved = limit - PlacementBudget::left();
     if PlacementBudget::refused() {
         *left -= reserved;
@@ -2138,8 +2141,6 @@ pub fn within_placement_room<T>(room: usize, build: impl FnOnce() -> T) -> Optio
         Some(outer) if outer.refused || outer.anchors || outer.work || outer.left <= room => return Some(build()),
         _ => PlacementWork { left: room, refused: false, anchors: false, work: false },
     };
-    // Copies that a limit inside the one around this has refused do not end this work.
-    COPY_WORK_LEFT.set(COPY_WORK_LEFT.get().map(|work| CopyWork { refused: false, ..work }));
     let budget = PlacementBudget::replace(Some(limit));
     let made = build();
     let (spent, refused) = (room.saturating_sub(PlacementBudget::left()), PlacementBudget::refused());
@@ -3622,13 +3623,14 @@ mod placement_tests {
             ((), 0)
         });
         assert!(whole.is_some());
-        // An inner limit refuses a copy on its own, and a room that makes no copies comes after it.
+        // An inner limit refuses a copy on its own, before a room that makes no copies and inside one.
+        let refused_alone = || with_placement_work(&mut 5, || (fits_copied_path(11), 0)).is_none();
         let whole = with_placement_work_limiting_copies(&mut left, || {
-            assert!(with_placement_work(&mut 5, || (fits_copied_path(11), 0)).is_none());
-            assert!(within_placement_room(5, || reserve_placement_work(|| 1)).is_some());
-            ((), 0)
+            let before = refused_alone();
+            let after = within_placement_room(5, || reserve_placement_work(|| 1));
+            ((before, after, within_placement_room(4, refused_alone)), 0)
         });
-        assert!(whole.is_some());
+        assert_eq!(whole, Some(((true, Some(true), Some(true)), 0)));
     }
 
     #[test]

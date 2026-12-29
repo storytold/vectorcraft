@@ -2340,13 +2340,15 @@ fn crop_marked_text(doc: &mut Document, overprints: bool) -> Node {
 }
 
 /// Print takes framed type with a few copies, each with a shadow, and reports the artwork limit for type
-/// whose copies pass it, in the document and in the art of an instance whose fill has an effect.
+/// whose copies pass it, after a part of them, in the document and in the art of an instance whose fill
+/// has an effect.
 #[test]
 fn simulated_character_outlines_limit_the_copies_of_marked_type() {
     use vectorcraft_doc::Effect;
 
     for in_instance in [false, true] {
-        let print = |copies: u32| {
+        // The result, whether the document is unchanged, and how many objects the effects reserved.
+        let print = |copies: u32, remaining: usize| {
             let mut doc = Document::new(2000.0, 200.0);
             let mut framed = crop_marked_text(&mut doc, true);
             let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
@@ -2361,13 +2363,21 @@ fn simulated_character_outlines_limit_the_copies_of_marked_type() {
             }
             insert(&mut doc, framed);
             let before = doc.clone();
-            let printed = outline_simulated_characters("file.print", &mut doc, 1_000);
-            (printed.map_err(|error| error.to_string()), doc == before)
+            let around = 1_000_000;
+            let mut left = around;
+            let printed = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                (outline_simulated_characters("file.print", &mut doc, remaining).map_err(|error| error.to_string()), 0)
+            });
+            let (printed, _) = printed.expect("the limit around print takes all of this work");
+            (printed, doc == before, around - left)
         };
-        assert_eq!(print(3), (Ok(()), false), "in an instance: {in_instance}: outlined");
-        let (printed, unchanged) = print(1000);
+        let (printed, unchanged, _) = print(3, 1_000);
+        assert_eq!((printed, unchanged), (Ok(()), false), "in an instance: {in_instance}: outlined");
+        let (printed, unchanged, reserved) = print(1000, 100);
         assert!(printed.is_err_and(|error| error.contains("print artwork limit")), "in an instance: {in_instance}");
         assert!(unchanged, "in an instance: {in_instance}: the refused document stays as it was");
+        // Each copy holds at least one object.
+        assert!((1..1000).contains(&reserved), "in an instance: {in_instance}: {reserved} objects reserved for 1,000 copies");
     }
 }
 

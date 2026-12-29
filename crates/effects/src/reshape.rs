@@ -1165,7 +1165,8 @@ fn outline_hidden_type(c: &mut Arc<Node>, transfer: RowTransfer<'_>, frames: Mar
     let (doc, Some((_, reserve, _))) = (transfer.doc, transfer.print) else { return true };
     match c.kind {
         NodeKind::Text(_) => {
-            let room = transfer.work_room(c, c.count_with_masks());
+            // The symbols of the inline graphics are not placed, so the room does not count them.
+            let room = RowTransfer { doc: None, ..transfer }.work_room(c, c.count_with_masks());
             let outlined = || framed_hidden_type(doc, c, frames).or_else(|| as_art(doc, c, outline_text(c).as_ref()));
             let Some(made) = transfer.within_room(room, outlined) else { return false };
             let Some(mut art) = made else { return reserve(0) };
@@ -1221,8 +1222,18 @@ fn outline_live_inline_art(art: &mut Node, transfer: RowTransfer<'_>) -> bool {
 /// flat. Charges what drawing it adds. Returns `false` when print refuses it or a limit leaves art out.
 fn draw_printed_flat_art(art: &mut Node, transfer: RowTransfer<'_>) -> bool {
     let Some((_, reserve, _)) = transfer.print else { return true };
+    let mut flat = false;
+    art.walk(&mut |c| flat |= c.extras().flat_of.is_some());
+    if !flat {
+        return reserve(0);
+    }
     let (nodes, refusals) = (art.count_with_masks(), vectorcraft_doc::live::generation_refusals());
-    draw_flat_art(transfer.doc, art, &SymbolNodes::default());
+    // The effects of an instance and its plane each reserve the characters of type that is still to be
+    // outlined, those that draw nothing included.
+    let room = transfer.work_room(art, nodes).map(|room| room.saturating_add(characters(art).saturating_mul(2)));
+    if transfer.within_room(room, || draw_flat_art(transfer.doc, art, &SymbolNodes::default())).is_none() {
+        return false;
+    }
     if vectorcraft_doc::live::generation_refusals() != refusals {
         // Print reports art that a limit leaves out as past its own limit.
         return reserve(usize::MAX);
@@ -6548,10 +6559,12 @@ struct EffectStages<'a> {
 }
 
 impl EffectStages<'_> {
-    /// The visible effects of `n` and of its fills and strokes that draw, but for those that copies carry as
-    /// they are ([`crate::raster::on_copies`]), one for a live object or symbol instance, which places art,
-    /// and the most stages in one of its members, its opacity mask or the symbols it shows. A hidden root
-    /// counts. Hidden children count only in a Blend, whose steps can show them. Art nested deeper than
+    /// The visible effects of `n` and those of its fills and strokes that can change what it draws
+    /// ([`crate::group::draws_effects`]), but for those that copies carry as they are
+    /// ([`crate::raster::on_copies`]), one for a live object or symbol instance, which places art, one for
+    /// flat art that is drawn on a plane ([`draw_flat_art`]), and the most stages in one of its members, its
+    /// opacity mask or the symbols it shows. A hidden root counts. Hidden children count only as flat art
+    /// and in a Blend, whose steps can show them. Art nested deeper than
     /// [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`] has no stages. `usize::MAX` where
     /// Pathfinder combines art that is still to be made.
     fn of(&mut self, n: &Node) -> usize {
@@ -6562,11 +6575,13 @@ impl EffectStages<'_> {
         self.rows = self.rows.saturating_add(n.appearance.items.len());
         let making = |effects: &[Effect]| effects.iter().filter(|e| e.visible && !crate::raster::on_copies(e)).count();
         let places = matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n);
-        let items: usize = n.appearance.items.iter().filter(|item| crate::draws(item)).map(|item| making(item.effects())).sum();
-        let own = making(&n.appearance.effects) + items + usize::from(places);
+        let flat = |n: &Node| n.extras().flat_of.is_some();
+        let drawn = n.appearance.items.iter().filter(|item| crate::group::draws_effects(n, item));
+        let items: usize = drawn.map(|item| making(item.effects())).sum();
+        let own = making(&n.appearance.effects) + items + usize::from(places) + usize::from(flat(n));
         let mut within = n.extras().mask.as_ref().map_or(0, |mask| self.of(&mask.art));
         let blend = matches!(n.kind, NodeKind::Blend { .. });
-        for c in n.children().into_iter().flatten().filter(|c| c.visible || blend) {
+        for c in n.children().into_iter().flatten().filter(|c| c.visible || blend || flat(c)) {
             within = within.max(self.of(c));
         }
         match &n.kind {
@@ -16835,6 +16850,11 @@ mod row_effect_transfer_tests {
             let mut art = Node::group(NodeId(5), vec![Arc::new(with_shadowed_copies(member.clone(), copies))]);
             printed_graphics_as_drawn(&mut art, NodeId(5), transfer)
         });
+        check("an instance in perspective", &|transfer, copies| {
+            let mut flat = with_shadowed_copies(member.clone(), copies);
+            flat.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+            draw_printed_flat_art(&mut Node::group(NodeId(5), vec![Arc::new(flat)]), transfer)
+        });
     }
 
     /// The room for the work of effects grows with the effects that make art one after another, those in the
@@ -16863,6 +16883,14 @@ mod row_effect_transfer_tests {
             let room = effect_work_room(Some(&doc), &n, 10);
             assert_eq!(room, 10 * (2 * stages + 1), "{what}");
         }
+
+        // An instance passes the effects of a fill without paint on to its art. The art of the symbol has
+        // no fills or strokes.
+        let mut filled = instance(8);
+        let mut fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::None);
+        fill.effects.push(effect("distort.transform"));
+        filled.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+        assert_eq!(effect_work_room(Some(&doc), &filled, 10), 10 * (2 * 4 + 1) + 1);
 
         // A fill or stroke of a member takes room, also when it has nothing to paint.
         let mut empty = Node::group(NodeId(13), vec![]);
