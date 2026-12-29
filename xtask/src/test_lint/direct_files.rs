@@ -101,11 +101,12 @@ const DIRECT: &[Direct<'_>] = &[
         &[
             ("check", 3),
             ("file_identity", 2),
-            ("listed_entry", 1),
             ("listed_name", 2),
             ("name_in_folder", 2),
+            ("named_entry", 1),
             ("of", 1),
             ("open_font_source", 1),
+            ("same_entry", 1),
             ("same_file", 6),
             ("same_folder", 1),
         ],
