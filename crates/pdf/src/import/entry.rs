@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 
 use craft::pdf::syntax::object::ObjectIdentifier;
 use vectorcraft_doc::cancel;
@@ -109,6 +110,11 @@ pub(super) const SPAN_OUTLINES_OVER_LETTERS: &str = "some text with replacement 
 /// ([`super::builder`]).
 pub(crate) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
      they show the letters below them, which they replace in the file";
+
+/// Warning: the import's objects and memory left no room for the knockout group of filled type and a see-through stroke
+/// that replaces the fill in the file ([`crate::import_lines`]).
+pub(crate) const TYPE_STROKES_SHOW_FILLS: &str = "the file draws more objects than can be imported: \
+     some see-through strokes of type show the fill below them, which they replace in the file";
 
 /// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
 /// fills are over the fills of all of them, and strokes show through each other between type objects only
@@ -319,46 +325,31 @@ fn place_group(g: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mut Nesti
     slots.push(Slot::Group(child));
 }
 
-/// `slots`, stacked as `order` (top-level groups) says, with a layer for each group of `order` that no art
-/// was drawn in, right below the next group of `order` that has one: the layers with art keep their places among the
-/// pages' own. The groups that art was moved out of ([`Ocgs::left_out`]) get one in the same way, a
-/// sublayer at the top of the layer of the group it is listed under. A group that has a layer already,
-/// its own or a copy ([`Ocgs::group_of_layer`]), gets no empty one.
-fn with_empty_groups(slots: Vec<Slot>, order: &[usize], ocgs: &Ocgs, nesting: &mut Nesting) -> Vec<Slot> {
+/// Add empty layers for groups that have no layer of their own or a copy. Insert each empty top-level
+/// layer below the next placed group in `order`, or at the end if none follows. Placed layers keep their
+/// positions among the page layers. Fill in empty sublayers with [`nest_marked_groups`].
+fn with_empty_groups(slots: Vec<Slot>, order: &[usize], sublayers: &Sublayers, ocgs: &Ocgs, nesting: &mut Nesting) -> Vec<Slot> {
     // The first layer of each group: its own comes before the copies.
     let mut layers = HashMap::new();
-    let placed: Vec<usize> = (0..ocgs.list.len()).filter(|g| nesting.contains_key(g)).collect();
-    for &g in &placed {
+    for g in (0..ocgs.list.len()).filter(|g| nesting.contains_key(g)) {
         layers.entry(ocgs.group_of_layer(g)).or_insert(g);
     }
-    for &ancestor in placed.iter().flat_map(|&g| ocgs.left_out(g)) {
-        if layers.contains_key(&ancestor) {
-            continue;
-        }
-        layers.insert(ancestor, ancestor);
-        nesting.insert(ancestor, vec![]);
-        // The group round it is a layer above the same art, so it has a layer by now. A top-level
-        // ancestor is in `order` ([`marked_groups`]).
-        let round = ocgs.list.get(ancestor).and_then(|o| o.parent).and_then(|p| layers.get(&p));
-        if let Some(&layer) = round {
-            nesting.entry(layer).or_default().push(ancestor);
-        }
-    }
-    let mut has_layer: HashSet<usize> = layers.into_keys().collect();
+    let has_layer: HashSet<usize> = layers.keys().copied().collect();
+    nest_marked_groups(sublayers, layers, ocgs, nesting);
     let with_art: HashSet<usize> = slots.iter().filter_map(|s| if let Slot::Group(g) = s { Some(*g) } else { None }).collect();
     let mut below: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut empty = vec![];
+    let mut added = HashSet::new();
     for &g in order {
         if with_art.contains(&g) {
             below.insert(g, std::mem::take(&mut empty));
-        } else if nesting.contains_key(&g) {
-            empty.push(g);
-        } else {
-            // A copy has the print state of the content it was marked in: an empty layer is the group's own.
-            let own = top_group(ocgs.group_of_layer(g), ocgs);
-            if has_layer.insert(own) {
-                empty.push(own);
-            }
+            continue;
+        }
+        let nested = nesting.contains_key(&g);
+        // A copy has the print state of the content it was marked in: an empty layer is the group's own.
+        let own = if nested { g } else { top_group(ocgs.group_of_layer(g), ocgs) };
+        if (nested || !has_layer.contains(&own)) && added.insert(own) {
+            empty.push(own);
         }
     }
     let mut all = Vec::with_capacity(slots.len());
@@ -370,6 +361,77 @@ fn with_empty_groups(slots: Vec<Slot>, order: &[usize], ocgs: &Ocgs, nesting: &m
     }
     all.extend(empty.into_iter().map(Slot::Group));
     all
+}
+
+/// The groups that the pages mark, or that have a marked one listed under them, by the group they are
+/// listed under: bottom first, and as a set.
+type Sublayers = HashMap<usize, (Vec<usize>, HashSet<usize>)>;
+
+/// Create empty sublayers for groups that have no layer, including ancestors the pages mark through
+/// their descendants. Visit parents before their children and use the first layer of each parent.
+/// Place each empty sublayer below the next group in mark order that has a layer there, its own or that of
+/// a group listed under it, or at the end of the parent's contents if none follows.
+fn nest_marked_groups(sublayers: &Sublayers, mut layers: HashMap<usize, usize>, ocgs: &Ocgs, nesting: &mut Nesting) {
+    // Each group comes after the one it is listed under.
+    let mut parents: Vec<usize> = sublayers.keys().copied().filter(|&g| ocgs.list.get(g).is_some_and(|o| o.parent.is_none())).collect();
+    while let Some(parent) = parents.pop() {
+        let Some((order, _)) = sublayers.get(&parent) else { continue };
+        // A top-level group without a layer is in the stacking order ([`marked_groups`]).
+        let layer = *layers.entry(parent).or_insert(parent);
+        let held = nesting.remove(&layer).unwrap_or_default();
+        // The first layer there of each group, a copy too, or of one listed under it.
+        let mut first = HashMap::new();
+        for (at, &c) in held.iter().enumerate() {
+            let mut group = Some(ocgs.group_of_layer(c));
+            for _ in 0..=MAX_NESTING {
+                let Some(g) = group.filter(|&g| g != parent) else { break };
+                first.entry(g).or_insert(at);
+                group = ocgs.list.get(g).and_then(|o| o.parent);
+            }
+        }
+        // The groups without a layer, each with the place in `held` it goes right below.
+        let mut made = vec![];
+        let mut above = held.len();
+        for &g in order.iter().rev() {
+            if let Entry::Vacant(own) = layers.entry(g) {
+                own.insert(g);
+                nesting.insert(g, vec![]);
+                made.push((above, g));
+            }
+            above = first.get(&g).copied().unwrap_or(above);
+        }
+        made.reverse();
+        made.sort_by_key(|&(at, _)| at);
+        let mut made = made.into_iter().peekable();
+        let mut all = Vec::with_capacity(held.len() + made.len());
+        for (at, c) in held.into_iter().enumerate() {
+            all.extend(std::iter::from_fn(|| made.next_if(|&(below, _)| below == at)).map(|(_, g)| g));
+            all.push(c);
+        }
+        all.extend(made.map(|(_, g)| g));
+        nesting.insert(layer, all);
+        parents.extend(order);
+    }
+}
+
+/// Merge the groups that a page marks, its empty ones too, into `sublayers`: those listed under the same
+/// group in the order it first marks each, or one listed under it.
+fn merge_sublayers(scan: &Scan<'_>, ocgs: &Ocgs, sublayers: &mut Sublayers) {
+    let mut page: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut seen = HashSet::new();
+    for layer in scan.tags.iter().filter_map(|&(_, layer)| layer) {
+        let mut group = ocgs.group_of_layer(layer);
+        // The groups round one that was seen were seen with it.
+        while seen.insert(group) {
+            let Some(parent) = ocgs.list.get(group).and_then(|o| o.parent) else { break };
+            page.entry(parent).or_default().push(group);
+            group = parent;
+        }
+    }
+    for (parent, marked) in page {
+        let (order, known) = sublayers.entry(parent).or_default();
+        merge_order(order, known, &marked);
+    }
 }
 
 /// The top-level group that group `g` is listed under (`g` itself when it isn't a sublayer).
@@ -412,7 +474,7 @@ fn marked_groups(scan: &Scan<'_>, ocgs: &Ocgs) -> Vec<usize> {
     order
 }
 
-/// Merge the top-level groups a page marks (`page`, in the order it first marks each, its empty
+/// Merge the groups a page marks (`page`, in the order it first marks each, its empty
 /// ones too) into the stacking order of the pages before (`order`, bottom first; `known`: its
 /// groups). A group new to it goes right below the first group the page marks after it that it
 /// has: a layer whose art starts on a later page keeps its place among the others (#508).
@@ -865,6 +927,8 @@ fn read_pages(
     let mut first_trim_transform = Affine::IDENTITY;
     // The top-level groups in the order the pages mark them, bottom first.
     let (mut order, mut known) = (vec![], HashSet::new());
+    // Those listed under another one, in the order the pages mark them in its layer.
+    let mut sublayers = Sublayers::new();
     // Artboards on the trim boxes have the bleed boxes round them as the document's bleed, so the
     // art there shows and prints as bleed.
     if opts.crop == CropTo::Trim {
@@ -914,8 +978,8 @@ fn read_pages(
             scan.inks.clear();
         }
         if route {
-            let marked = marked_groups(&scan, &ocgs);
-            merge_order(&mut order, &mut known, &marked);
+            merge_order(&mut order, &mut known, &marked_groups(&scan, &ocgs));
+            merge_sublayers(&scan, &ocgs, &mut sublayers);
         }
         scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
         b.measure_type3(&mut scan, pdf.xref(), &settings);
@@ -1049,7 +1113,7 @@ fn read_pages(
     stack_groups(&mut slots, &order);
     let mut group_art = turns.restack(&mut b, &ocgs, &mut slots, &mut nesting, group_art);
     // A group the pages mark but draw nothing in is an empty layer, as the editor had it.
-    let slots = with_empty_groups(slots, &order, &ocgs, &mut nesting);
+    let slots = with_empty_groups(slots, &order, &sublayers, &ocgs, &mut nesting);
     // The fonts the file carries for families that aren't available, kept with the document: the
     // type set in them is drawn in them and spaced from the file's own widths.
     let kept = b.keep_fonts();
@@ -1065,6 +1129,8 @@ fn read_pages(
     #[cfg(test)]
     tests::ASSEMBLES_PAGES.set(true);
     let mut clips = clip_layers(&mut group_art, &std::mem::take(&mut b.shared_clips), &ocgs);
+    // The import has no room for another knockout group of type, on any layer.
+    let mut full = false;
     for (n, slot) in slots.into_iter().enumerate() {
         let mut layer = match slot {
             Slot::Page(l) => *l,
@@ -1076,9 +1142,23 @@ fn read_pages(
         };
         if let Some(art) = layer.children_mut() {
             keep_file_fonts(art, &b.lines, &kept, &b.images);
-            crate::import_lines::rebuild(art, &b.lines, &b.pages, &b.outlined_lines);
+            let lines = std::mem::take(&mut b.lines);
+            let pages = std::mem::take(&mut b.pages);
+            let outlined_lines = std::mem::take(&mut b.outlined_lines);
+            let mut ids = || {
+                let id = if full { None } else { b.group_id() };
+                full = id.is_none();
+                id
+            };
+            crate::import_lines::rebuild(art, &lines, &pages, &outlined_lines, &mut ids);
+            b.lines = lines;
+            b.pages = pages;
+            b.outlined_lines = outlined_lines;
         }
         doc.layers.push(Arc::new(layer));
+    }
+    if full {
+        b.warn(TYPE_STROKES_SHOW_FILLS);
     }
     for (k, blob) in b.images.drain() {
         doc.images.insert(k, blob);
