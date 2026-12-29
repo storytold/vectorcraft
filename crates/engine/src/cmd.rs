@@ -603,7 +603,8 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 
 // ---------- param helpers ----------
 
-pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
+/// Reads the params of a recorded step as playing it does, with a null as an omitted value.
+pub use vectorcraft_engine_base::params::reading_saved_step;
 pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_or_null, text_param};
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
@@ -961,7 +962,7 @@ pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_clips, refresh
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
-pub use object::{reflect_axis, scale_factors, shear_tangent};
+pub use object::{reflect_axis, scale_factors, shear_matrix, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
 pub(crate) use paint::{colorized_images, paint_from, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};

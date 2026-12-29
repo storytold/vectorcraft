@@ -303,6 +303,14 @@ fn lock_detail(lock: Lock) -> Option<&'static str> {
 const TRANSFORM_COMMANDS: [&str; 8] =
     ["object.transform", "object.move", "object.nudge", "object.rotate", "object.scale", "object.reflect", "object.shear", "object.transformAgain"];
 
+/// What an entry does more exactly than its command says: the kind of a matrix transform, the type of an effect, or
+/// `none` for a cleared fill or stroke.
+fn descriptor(command: &str, params: &serde_json::Value, doc: &Document) -> Option<String> {
+    transform_kind(command, params)
+        .or_else(|| effect_detail(command, params))
+        .or_else(|| color_detail(command, params, doc).filter(|color| parse_hex_color(color).is_none()))
+}
+
 /// A row's shown name and its bracketed extras on the same line. The most specific
 /// descriptor leads: a transform's kind, `none` for a cleared fill or stroke, or an
 /// effect's type. Solid fill and stroke colors keep their recorded command name (no
@@ -322,10 +330,7 @@ fn entry_parts(
 ) -> (String, String) {
     let copies = TRANSFORM_COMMANDS.contains(&command) && params.get("copy").is_some_and(|copy| copy.as_bool().unwrap_or(false));
     let mut parts = Vec::new();
-    let descriptor = transform_kind(command, params)
-        .or_else(|| effect_detail(command, params))
-        .or_else(|| color_detail(command, params, doc).filter(|color| parse_hex_color(color).is_none()));
-    let display = match descriptor {
+    let display = match descriptor(command, params, doc) {
         Some(descriptor) if is_renamed(name, command) => {
             parts.push(descriptor);
             name.to_string()
@@ -448,16 +453,17 @@ fn transform_kind(command: &str, params: &serde_json::Value) -> Option<String> {
     Change::of_matrix(params).map(|change| change.label().to_string())
 }
 
-/// An applied effect's type, from the effect catalog: `effect.apply` and
-/// `appearance.addEffect` rows name it.
+/// An applied effect's type, from the effect catalog, in the interface language:
+/// `effect.apply` and `appearance.addEffect` rows name it.
 fn effect_detail(command: &str, params: &serde_json::Value) -> Option<String> {
     if !matches!(command, "effect.apply" | "appearance.addEffect") {
         return None;
     }
     let id = params.get("effect")?.as_str()?;
-    let label = vectorcraft_effects::effect_info(id)?.label;
-    // Catalog labels end with an ellipsis, as the menus show them.
-    Some(label.trim_end_matches('\u{2026}').to_string())
+    crate::i18n::effect_name(crate::i18n::current(), id).or_else(|| {
+        // Catalog labels end with an ellipsis, as the menus show them.
+        Some(vectorcraft_effects::effect_info(id)?.label.trim_end_matches('\u{2026}').to_string())
+    })
 }
 
 /// Adds what an entry's and a group's bracketed detail end with: the function key, the lock and
@@ -1287,16 +1293,17 @@ pub(crate) fn replayed_name(app: &VectorcraftApp) -> Option<String> {
     }
 }
 
-/// The name of an entry's row with how much a transform changes, and without the bracketed detail after them. A fill or
-/// stroke of none keeps its detail, which says which of the two it is.
+/// The name of an entry's row with how much a transform changes, and without the rest of the bracketed detail. A fill or
+/// stroke of none keeps its detail, which says which of the two it is, and a renamed entry keeps its [`descriptor`].
 fn entry_name(e: &LiveEntry, doc: &Document, amounts: Option<&Amounts<'_>>) -> String {
     let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &None, Lock::None, false);
     let (name, amount) = with_amount(name, e, amounts);
-    let paint = matches!(e.command.as_str(), "paint.setFill" | "paint.setStroke") && !detail.is_empty();
-    match amount.or_else(|| paint.then_some(detail)) {
-        Some(after) => format!("{name} {after}"),
-        None => name,
-    }
+    let kept = if is_renamed(&e.name, &e.command) {
+        descriptor(&e.command, &e.params, doc).map(|kind| format!("[{kind}]"))
+    } else {
+        (matches!(e.command.as_str(), "paint.setFill" | "paint.setStroke") && !detail.is_empty()).then_some(detail)
+    };
+    std::iter::once(name).chain(amount).chain(kept).collect::<Vec<_>>().join(" ")
 }
 
 /// The rows of the active document's list, in the panel's order: each one's id, the name the panel shows for it, and
@@ -2042,6 +2049,10 @@ mod tests {
         let (name, detail) = entry_parts("Apply Effect", "effect.apply", &json!({ "effect": "stylize.dropShadow" }), &doc, &bare, Lock::None, false);
         assert_eq!(name, "Drop Shadow", "the effect type leads");
         assert!(detail.contains("Apply Effect"), "the command follows in brackets: {detail}");
+        let spanish = <crate::i18n::Lang as crate::i18n::LangExt>::from_code("es").expect("Spanish");
+        let shown = crate::i18n::in_language(spanish, || effect_detail("effect.apply", &json!({ "effect": "stylize.dropShadow" })));
+        assert_eq!(shown, crate::i18n::effect_name(spanish, "stylize.dropShadow"), "in the interface language");
+        assert_ne!(shown.as_deref(), Some("Drop Shadow"));
         let (name, detail) = entry_parts("Apply Effect", "effect.apply", &json!({}), &doc, &bare, Lock::None, false);
         assert_eq!(name, "Apply Effect", "without a known effect the name stays");
         assert!(detail.is_empty(), "and it shows no brackets: {detail}");

@@ -334,6 +334,28 @@ mod tests {
         }
     }
 
+    /// A renamed matrix transform, effect or paint of none keeps its kind in brackets, after the amount when it has one.
+    /// A renamed command of one kind shows no brackets.
+    #[test]
+    fn a_renamed_entry_keeps_its_kind() {
+        let (app, ctx) = recording_app();
+        let mut app = crate::testing::windowed_in(app, &ctx);
+        crate::testing::set_number_region(&mut app, &ctx, "en-US");
+        rectangle(&mut app, 10);
+        for (command, params, shown) in [
+            ("object.transform", json!({ "matrix": [1, 0, 0, 1, 72, 0] }), "Mine X +72 pt [Move]"),
+            ("object.move", json!({ "dx": 72, "dy": 0 }), "Mine X +72 pt"),
+            ("effect.apply", json!({ "effect": "stylize.dropShadow" }), "Mine [Drop Shadow]"),
+            ("paint.setFill", json!({ "none": true }), "Mine [none]"),
+        ] {
+            run(&mut app, command, params);
+            let id = app.session.active().and_then(|st| st.action_studio.newest_entry()).expect("the entry").id;
+            run(&mut app, "actionStudio.rename", json!({ "id": id, "name": "Mine" }));
+            assert_eq!(listed(&mut app, &ctx).last().map(String::as_str), Some(shown), "{command}");
+            assert_eq!(replay_row(&mut app, &ctx).0, format!("Replay {shown}"), "{command}");
+        }
+    }
+
     /// Clicks in the drawn menus: while the list is empty and recording is paused, the submenu says that nothing is
     /// recorded and resumes recording, and later a click on a row plays its entry.
     #[test]

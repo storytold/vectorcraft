@@ -1536,6 +1536,28 @@ pub fn shear_tangent(angle: f64) -> std::result::Result<f64, String> {
     Ok(if flat < SHEAR_ANGLE_TOLERANCE || 180.0 - flat < SHEAR_ANGLE_TOLERANCE { 0.0 } else { angle.to_radians().tan() })
 }
 
+/// The shear `object.shear` applies for its `axis` param and the slant `t` ([`shear_tangent`]): along a named axis
+/// (`"horizontal"`, the default, or `"vertical"`), or along a line on the page at an angle in degrees from -359 to 359,
+/// counter-clockwise from horizontal. Any other axis is an error.
+pub fn shear_matrix(axis: Option<&Value>, t: f64) -> std::result::Result<Affine, String> {
+    let horizontal = Affine::new([1.0, 0.0, -t, 1.0, 0.0, 0.0]);
+    match axis {
+        None | Some(Value::Null) => Ok(horizontal),
+        Some(Value::String(a)) if a == "horizontal" => Ok(horizontal),
+        Some(Value::String(a)) if a == "vertical" => Ok(Affine::new([1.0, t, 0.0, 1.0, 0.0, 0.0])),
+        Some(Value::Number(n)) if n.as_f64().is_some_and(|a| (-SHEAR_AXIS_MAX..=SHEAR_AXIS_MAX).contains(&a)) => {
+            // y is down, so the page's counter-clockwise angle turns the other way on screen.
+            let turn = craft_geom::rotate_deg(-n.as_f64().unwrap_or(0.0));
+            Ok(turn * horizontal * turn.inverse())
+        }
+        Some(v) => {
+            let given = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            let range = format!("from -{SHEAR_AXIS_MAX} to {SHEAR_AXIS_MAX}");
+            Err(format!("axis must be \"horizontal\", \"vertical\" or an angle in degrees {range}, not `{given}`"))
+        }
+    }
+}
+
 pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     if !p.is_object() {
         return Err(bad("object.shear", "params must be an object"));
@@ -1554,23 +1576,7 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     if s.depth == s.note_depth {
         s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
     }
-    let horizontal = Affine::new([1.0, 0.0, -t, 1.0, 0.0, 0.0]);
-    // A named axis, or a line on the page at an angle in degrees, counter-clockwise from horizontal.
-    let m = match p.get("axis") {
-        None | Some(Value::Null) => horizontal,
-        Some(Value::String(a)) if a == "horizontal" => horizontal,
-        Some(Value::String(a)) if a == "vertical" => Affine::new([1.0, t, 0.0, 1.0, 0.0, 0.0]),
-        Some(Value::Number(n)) if n.as_f64().is_some_and(|a| (-SHEAR_AXIS_MAX..=SHEAR_AXIS_MAX).contains(&a)) => {
-            // y is down, so the page's counter-clockwise angle turns the other way on screen.
-            let r = -n.as_f64().unwrap_or(0.0).to_radians();
-            Affine::rotate(r) * horizontal * Affine::rotate(-r)
-        }
-        Some(v) => {
-            let given = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-            let range = format!("from -{SHEAR_AXIS_MAX} to {SHEAR_AXIS_MAX}");
-            return Err(bad("object.shear", format!("axis must be \"horizontal\", \"vertical\" or an angle in degrees {range}, not `{given}`")));
-        }
-    };
+    let m = shear_matrix(p.get("axis"), t).map_err(|e| bad("object.shear", e))?;
     // A shear slants the axes instead of turning them: the boxes keep their angles. The flag is
     // recorded in the journal, and a saved step without it (recorded before shears kept the
     // angles) replays with the old tracking, so a later absolute rotation turns as far as when

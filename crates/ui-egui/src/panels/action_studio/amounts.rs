@@ -13,18 +13,11 @@ use vectorcraft_engine::Prefs;
 use crate::VectorcraftApp;
 use crate::canvas::rulers::unit_kind;
 
-/// The commands whose `dx` and `dy` are a distance on the page, in points with y down.
-const MOVES: [&str; 9] = [
-    "object.move",
-    "edit.duplicate",
-    "path.moveAnchors",
-    "path.moveHandles",
-    "artboard.move",
-    "text.reshapeArea",
-    "text.reshapePath",
-    "object.mesh.movePoints",
-    "object.slice.move",
-];
+/// The commands whose `dx` and `dy` are a distance on the page, in points with y down, and 0 when left out.
+const MOVES: [&str; 4] = ["object.move", "edit.duplicate", "path.moveAnchors", "artboard.move"];
+
+/// The commands with the same `dx` and `dy` that do not run without both.
+const MOVES_WITH_BOTH: [&str; 5] = ["path.moveHandles", "text.reshapeArea", "text.reshapePath", "object.mesh.movePoints", "object.slice.move"];
 
 /// The most decimals that an angle and a percentage show.
 const DECIMALS: usize = 2;
@@ -97,26 +90,36 @@ impl Change {
         (close(b, 0.0) || close(c, 0.0)).then_some(Change::Shear(None))
     }
 
-    /// Returns the change that `command` makes with its recorded `params`, if they describe an amount.
+    /// Returns the change that playing `command` with its recorded `params` makes, if they describe an amount that the
+    /// command takes. The other params, such as `copy`, are not checked. A null is an omitted value, as when a recorded
+    /// step is played.
     fn of(command: &str, params: &Value, prefs: &Prefs) -> Option<Change> {
-        let number = |key: &str, default: f64| match params.get(key) {
-            None | Some(Value::Null) => Some(default),
-            Some(value) => value.as_f64(),
+        vectorcraft_engine::cmd::reading_saved_step(true, || Change::of_step(command, params, prefs))
+    }
+
+    fn of_step(command: &str, params: &Value, prefs: &Prefs) -> Option<Change> {
+        let given = |key: &str| params.get(key).filter(|value| !value.is_null());
+        let number = |key: &str, default: f64| given(key).map_or(Some(default), Value::as_f64);
+        // Whether a scale or a reflection acts along the bounding box; `None` for a basis the commands refuse.
+        let on_box = || match given("basis").map(Value::as_str) {
+            None | Some(Some("page")) => Some(false),
+            Some(Some("box")) => Some(true),
+            Some(_) => None,
         };
         match command {
             "object.transform" => Change::of_matrix(params),
             // An entry does not say what it moved. This is the distance of art, which differs from that of ruler guides
             // while Constrain Angle is set.
             "object.nudge" => vectorcraft_engine::cmd::nudge_distance(prefs, params).ok().map(|(art, _)| Change::Move(art)),
-            "object.rotate" if params.get("absolute").and_then(Value::as_bool) != Some(true) => number("angle", 0.0).map(Change::Rotate),
+            "object.rotate" if given("absolute").is_none_or(|absolute| absolute == false) => number("angle", 0.0).map(Change::Rotate),
             "object.scale" => {
                 let sx = params.get("sx")?.as_f64()?;
                 let (sx, sy) = vectorcraft_engine::cmd::scale_factors(sx, number("sy", sx)?).ok()?;
                 let factors = [sx, sy];
-                let on_box = params.get("basis").and_then(Value::as_str) == Some("box");
-                Some(if on_box { Change::ScaleOnBox(factors) } else { Change::Scale(factors) })
+                Some(if on_box()? { Change::ScaleOnBox(factors) } else { Change::Scale(factors) })
             }
             "object.reflect" => {
+                on_box()?;
                 let axis = params.get("axis");
                 vectorcraft_engine::cmd::reflect_axis(axis).ok()?;
                 Some(Change::Reflect(Some(match axis {
@@ -128,9 +131,11 @@ impl Change {
             // The slant that is applied: 120° leans as -60° does.
             "object.shear" => {
                 let slant = vectorcraft_engine::cmd::shear_tangent(number("angle", 0.0)?).ok()?;
+                vectorcraft_engine::cmd::shear_matrix(params.get("axis"), slant).ok()?;
                 Some(Change::Shear(Some(slant.atan().to_degrees())))
             }
             _ if MOVES.contains(&command) => Some(Change::Move(Vec2::new(number("dx", 0.0)?, number("dy", 0.0)?))),
+            _ if MOVES_WITH_BOTH.contains(&command) => Some(Change::Move(Vec2::new(given("dx")?.as_f64()?, given("dy")?.as_f64()?))),
             _ => None,
         }
     }
@@ -271,6 +276,9 @@ mod tests {
         app.session.prefs.constrain_angle = 90.0;
         assert_eq!(text(&app, "object.nudge", &json!({ "dx": 1, "dy": 0 })).as_deref(), Some("Y -3 pt"), "right turned a quarter turn");
         assert_eq!(text(&app, "object.nudge", &json!({ "dx": 1, "dy": 0, "gridDelta": [4.5, 0] })).as_deref(), Some("X +4.5 pt"));
+        app.session.prefs.constrain_angle = 0.0;
+        let nulls = json!({ "dx": 1, "dy": null, "big": null, "fine": null, "gridDelta": null });
+        assert_eq!(text(&app, "object.nudge", &nulls).as_deref(), Some("X +3 pt"), "a null is an omitted value");
     }
 
     #[test]
@@ -291,6 +299,8 @@ mod tests {
             ("object.shear", json!({ "angle": 20 }), [1.0, 0.0, -slant, 1.0], "20°"),
             ("object.shear", json!({ "angle": -160 }), [1.0, 0.0, -slant, 1.0], "20°"),
             ("object.shear", json!({ "angle": 20, "axis": "vertical" }), [1.0, slant, 0.0, 1.0], "20°"),
+            ("object.shear", json!({ "angle": 20, "axis": 0 }), [1.0, 0.0, -slant, 1.0], "20°"),
+            ("object.shear", json!({ "angle": 20, "axis": null }), [1.0, 0.0, -slant, 1.0], "20°"),
         ] {
             let [a, b, c, d] = matrix;
             assert_eq!(text(&app, command, &params).as_deref(), Some(shown), "{command} {params}");
@@ -317,23 +327,23 @@ mod tests {
     }
 
     #[test]
-    fn move_commands_show_both_axes() {
+    fn move_commands_show_both_axes_and_an_omitted_one_only_where_it_is_optional() {
         let app = app_in("pt");
-        let commands = [
-            "object.move",
-            "edit.duplicate",
-            "path.moveAnchors",
-            "path.moveHandles",
-            "artboard.move",
-            "text.reshapeArea",
-            "text.reshapePath",
-            "object.mesh.movePoints",
-            "object.slice.move",
-        ];
-        assert_eq!(commands, MOVES);
-        let params = json!({ "dx": 3, "dy": -2 });
-        for command in commands {
-            assert_eq!(text(&app, command, &params).as_deref(), Some("X +3 pt, Y -2 pt"), "{command}");
+        for (command, optional) in [
+            ("object.move", true),
+            ("edit.duplicate", true),
+            ("path.moveAnchors", true),
+            ("artboard.move", true),
+            ("path.moveHandles", false),
+            ("text.reshapeArea", false),
+            ("text.reshapePath", false),
+            ("object.mesh.movePoints", false),
+            ("object.slice.move", false),
+        ] {
+            assert_eq!(text(&app, command, &json!({ "dx": 3, "dy": -2 })).as_deref(), Some("X +3 pt, Y -2 pt"), "{command}");
+            for params in [json!({ "dx": 3 }), json!({ "dx": 3, "dy": null })] {
+                assert_eq!(text(&app, command, &params).as_deref(), optional.then_some("X +3 pt"), "{command} {params}");
+            }
         }
     }
 
@@ -357,7 +367,13 @@ mod tests {
             ("object.shear", json!({ "angle": "30" })),
             ("object.shear", json!({ "angle": 90 })),
             ("object.shear", json!({ "angle": 360 })),
+            ("object.shear", json!({ "angle": 20, "axis": "diagonal" })),
+            ("object.shear", json!({ "angle": 20, "axis": true })),
+            ("object.shear", json!({ "angle": 20, "axis": 400 })),
             ("object.reflect", json!({ "axis": "diagonal" })),
+            ("object.reflect", json!({ "basis": "art" })),
+            ("object.scale", json!({ "sx": 150, "basis": "art" })),
+            ("object.rotate", json!({ "angle": 30, "absolute": "true" })),
             ("edit.duplicate", json!({})),
             ("shape.rectangle", json!({ "x": 20, "y": 20 })),
         ] {
