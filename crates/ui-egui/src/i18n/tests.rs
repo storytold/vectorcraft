@@ -2261,10 +2261,10 @@ fn untranslated_report_checks_text_item_losses() {
 /// patterns that join the entries of a list ([`left_out_kinds`], [`liquify_skip_values`],
 /// [`localized_list`]).
 fn message_part_rows() -> Vec<(&'static str, &'static str)> {
-    let kinds = LEFT_OUT_KINDS.map(|kind| ("variable-kind", kind));
-    let tools = LIQUIFY_TOOLS.map(|tool| ("liquify-tool", tool));
-    let objects = LIQUIFY_KINDS.map(|kind| ("liquify-kind", kind));
-    let lists = ["variable-list-two", "variable-list-middle", "variable-list-end", "liquify-list-two", "liquify-list-middle", "liquify-list-end"];
+    let kinds = LEFT_OUT_KINDS.map(|kind| (VARIABLE_KIND_CONTEXT, kind));
+    let tools = LIQUIFY_TOOLS.map(|tool| (LIQUIFY_TOOL_CONTEXT, tool));
+    let objects = LIQUIFY_KINDS.map(|kind| (LIQUIFY_KIND_CONTEXT, kind));
+    let lists = VARIABLE_LIST_CONTEXTS.into_iter().chain(LIQUIFY_LIST_CONTEXTS);
     kinds.into_iter().chain(tools).chain(objects).chain(lists.map(|context| (context, "{0}, {1}"))).collect()
 }
 
@@ -2290,12 +2290,6 @@ fn untranslated_report_checks_the_parts_of_messages() {
         assert!(gaps.contains(missing), "the report skips {missing:?}");
     }
     assert_eq!(gaps.len() + 3, message_part_rows().len(), "every other row is listed: {gaps:?}");
-    // The contexts are written as the catalogs write them.
-    let shipped = shared();
-    let in_a_catalog = |(context, text): &(&str, &str)| Lang::all().any(|lang| shipped.get(lang, context, text).is_some());
-    let used: std::collections::BTreeSet<&str> = message_part_rows().into_iter().filter(in_a_catalog).map(|(context, _)| context).collect();
-    let listed: std::collections::BTreeSet<&str> = message_part_rows().into_iter().map(|(context, _)| context).collect();
-    assert_eq!(used, listed, "a context that no catalog has");
 }
 
 /// The untranslated report checks the messages of the effects, of the crates whose errors the

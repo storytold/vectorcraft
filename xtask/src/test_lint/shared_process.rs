@@ -15,7 +15,8 @@
 //!   It follows a call of the test into a function of the same file, and from there into the next
 //!   one. A guard counts only for the test it names: another test that comes to it, also in a
 //!   function that both call, starts the named one instead, and checks nothing itself. The rule does
-//!   not follow a method called on a value, or a function when its module has two of that name.
+//!   not follow a method called on a value, a function called through a module path other than
+//!   `self` or `super`, or a function when its module has two of that name.
 //!
 //! A test that starts itself again in a process of its own (`in_own_process`, or `current_exe` with
 //! the output or status of a `Command`, in an `if` that reads the variable or argument the child is
