@@ -173,15 +173,20 @@ impl ShapedSymbols {
         }
         let mut todo: Vec<&str> =
             doc.symbols.iter().map(|s| s.name.as_str()).filter(|s| found.sized.contains(*s) || found.upright.contains(*s)).collect();
+        let mut seen = HashSet::new();
         while let Some(name) = todo.pop() {
             for holder in shown_by.get(name).into_iter().flatten() {
+                if !seen.insert(*holder) {
+                    continue;
+                }
+                // Those that show one that is kept show the shaped art in it as well.
+                todo.push(holder);
                 if found.sized.contains(*holder) || found.kept.contains(*holder) || found.upright.contains(*holder) {
                     continue;
                 }
                 let apart = doc.symbols.iter().find(|s| s.name == *holder).is_some_and(|s| bakes_apart(&s.art, doc));
                 let into = if apart { &mut found.upright } else { &mut found.kept };
                 into.insert((*holder).to_string());
-                todo.push(holder);
             }
         }
         // An instance of a symbol that shows one of those kept as they are scales it as well.
@@ -698,6 +703,31 @@ mod tests {
             // The group and its 40 squares.
             assert_eq!(w.symbol_nodes, times * 41);
         }
+    }
+
+    /// A symbol is baked where it is placed for the shaped art it shows, also through one that is kept as it
+    /// is for an effect in its mask.
+    #[test]
+    fn a_symbol_shows_shaped_art_through_one_with_an_effect_in_its_mask() {
+        let mut doc = Document::new(300.0, 300.0);
+        let offset = || fx("path.offsetPath", serde_json::json!({"offset": 3}));
+        let small = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut shaped = square(&mut doc, small);
+        shaped.appearance.effects = vec![offset()];
+        let mut mask = square(&mut doc, small);
+        mask.appearance.effects = vec![offset()];
+        let shows =
+            |doc: &mut Document, symbol: &str| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut masked = shows(&mut doc, "Shaped");
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let outer = shows(&mut doc, "Masked");
+        for (name, art) in [("Shaped", shaped), ("Masked", masked), ("Outer", outer)] {
+            doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let found = ShapedSymbols::of(&doc);
+        assert_eq!(["Shaped", "Masked", "Outer"].map(|s| found.sized.contains(s)), [true, false, false]);
+        assert_eq!(["Shaped", "Masked", "Outer"].map(|s| found.kept.contains(s)), [false, true, true]);
+        assert!(found.upright.contains("Outer"));
     }
 
     /// When a Pathfinder effect joins placed objects, the instance fits with room for exactly the
