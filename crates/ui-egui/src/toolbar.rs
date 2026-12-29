@@ -376,6 +376,16 @@ fn strip_tools(app: &VectorcraftApp, parent: &Owner, first: &str) -> Vec<&'stati
     groups_of(app, parent).into_iter().find(|g| g.first().is_some_and(|f| *f == first)).unwrap_or_default()
 }
 
+/// Whether `owner` has a rail to draw: the Tools panel, a toolbar the UI state holds, or a strip whose group its toolbar
+/// still has ([`held_strips`]).
+pub(crate) fn has_rail(app: &VectorcraftApp, owner: &Owner) -> bool {
+    match owner {
+        Owner::Tools => true,
+        Owner::Toolbar(id) => bar_of(&app.ui, *id).is_some(),
+        Owner::Strip(parent, _) => held_strips(app, parent).contains(&owner.panel()),
+    }
+}
+
 /// The dock grid of the rail panel `owner`: a cell for each tool slot and command button, and for a custom toolbar's
 /// Edit Toolbar and + buttons, so the widest toolbar of icons holds all of them in one row. The Tools panel keeps its
 /// actions in the host footer. The rail draws at the chrome's density.
