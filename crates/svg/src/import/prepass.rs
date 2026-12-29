@@ -386,8 +386,10 @@ pub(super) fn prepass<'s>(
     if markers.contains("script") {
         found.scripts = linked_scripts(xml, &mut found.warnings);
     }
-    found.sublayers = elements().filter(|g| marked_layer(*g)).map(|g| edits.id(svg, g)).collect();
     let root_start = xml.root_element().range().start;
+    // An id is not written into the value of an entity, whose quotes it could end.
+    let named = |g: &XNode| g.range().start >= root_start || g.attribute("id").is_some_and(|id| !id.is_empty());
+    found.sublayers = elements().filter(|g| marked_layer(*g)).filter(named).map(|g| edits.id(svg, g)).collect();
     let guide_layers =
         elements().filter(|g| g.tag_name().name() == "g" && g.range().start >= root_start).filter_map(|g| Some((g, g.attribute(GUIDE_LAYER)?)));
     found.guide_marks = guide_layers.map(|(g, mark)| (edits.id(svg, g), mark.to_string())).collect();

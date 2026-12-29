@@ -509,6 +509,12 @@ fn empty_layers_open_beside_style_rules_and_in_entities() {
         <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/></defs>
         <g id="First"><rect width="10" height="10"/></g>&layer;<g id="Last"><rect width="10" height="10"/></g></svg>"##;
     assert_eq!(outline(&import(entity).unwrap()), "L[o] L[o]");
+    let sublayer = r##"<!DOCTYPE svg [<!ENTITY layer "<g id='Holder'><g data-vc-layer='sublayer'><rect width='9' height='9'/></g></g>">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <g id="First"><rect width="10" height="10"/></g>&layer;<g id="Last"><rect width="10" height="10"/></g></svg>"##;
+    let back = import(sublayer).unwrap();
+    let named: Vec<Option<&str>> = back.layers.iter().map(|l| l.name.as_deref()).collect();
+    assert_eq!(named, [Some("First"), Some("Holder"), Some("Last")]);
 }
 
 /// An empty layer with a raster effect, and a clipping layer whose clipping path has no outline, come
