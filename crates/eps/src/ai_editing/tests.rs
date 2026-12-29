@@ -2608,6 +2608,71 @@ fn a_shadowed_group_whose_image_lacks_room_for_its_effects_warns_of_the_object_l
     }
 }
 
+/// The stop for a moved midpoint between a gray and a CMYK color has half of each one's inks in a CMYK document,
+/// as the canvas mixes them. In the art of an opacity mask, which the canvas draws in screen colors, it is their
+/// mix on screen.
+#[test]
+fn a_midpoint_beside_a_gray_mixes_on_screen_in_an_opacity_mask() {
+    let (black, cyan) = (Color::gray(1.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let mut doc = Document::new(200.0, 100.0);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let layer = doc.layers[0].id;
+    let filled = |doc: &mut Document, x: f64| {
+        let mut n = square(doc, Rect::new(x, 10.0, x + 40.0, 50.0), Color::BLACK);
+        let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, black), GradientStop::new(1.0, cyan)]);
+        g.stops[0].midpoint = 0.25;
+        n.appearance.fill_mut().unwrap().paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+        n
+    };
+    let plain = filled(&mut doc, 100.0);
+    let art = filled(&mut doc, 10.0);
+    let mut masked = square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0), cyan);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    doc.insert(Some(layer), usize::MAX, masked).unwrap();
+    doc.insert(Some(layer), usize::MAX, plain).unwrap();
+    let (_, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(!warnings.iter().any(|w| w == writer::MASK_SWATCH), "no swatch: {warnings:?}");
+    let middle = |n: &Node| {
+        let Some(Paint::Gradient(g)) = n.appearance.fill().map(|f| &f.paint) else { panic!("a gradient: {n:?}") };
+        let stop = g.gradient.stops.iter().find(|s| (s.offset - 0.25).abs() < 0.01).unwrap_or_else(|| panic!("a stop: {:?}", g.gradient.stops));
+        stop.color
+    };
+    let [masked, plain] = back.layers[0].children().unwrap().as_slice() else { panic!("two objects") };
+    let inks = middle(plain).to_cmyk();
+    assert_eq!(inks.map(|ink| (ink * 100.0).round()), [50.0, 0.0, 0.0, 50.0]);
+    let shown = middle(&masked.extras().mask.as_ref().unwrap().art).to_rgb();
+    let mix = Color::lerp(&black, &cyan, 0.5).to_rgb();
+    assert_eq!([0, 1, 2].map(|i| (shown[i] - mix[i]).abs() < 0.03), [true; 3], "{shown:?}, on screen {mix:?}");
+    // A swatch with the gradient holds the inks. The fill on the page keeps its link to it, and the one in the
+    // mask is written without it, with a warning.
+    let gradient = |n: &Node| n.appearance.fill().unwrap().paint.clone();
+    let paint = gradient(doc.layers[0].children().unwrap().last().unwrap());
+    let linked = |in_mask: bool| {
+        let mut doc = doc.clone();
+        doc.swatches.push(Swatch { name: "Ramp".into(), paint: paint.clone(), global: false, spot: false });
+        let link = |n: &mut Node| {
+            let Paint::Gradient(g) = &mut n.appearance.fill_mut().unwrap().paint else { panic!("a gradient") };
+            g.swatch = Some("Ramp".into());
+        };
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        let objects = layer.children_mut().unwrap();
+        if in_mask {
+            let mut extras = Arc::make_mut(&mut objects[0]).extras_mut();
+            link(Arc::make_mut(&mut extras.mask.as_mut().unwrap().art));
+        } else {
+            link(Arc::make_mut(&mut objects[1]));
+        }
+        let (_, back, warnings) = saved_as(&doc, AiVersion::default());
+        let objects = back.layers[0].children().unwrap();
+        let read = if in_mask { gradient(&objects[0].extras().mask.as_ref().unwrap().art) } else { gradient(&objects[1]) };
+        let Paint::Gradient(g) = read else { panic!("a gradient") };
+        // The reader names a gradient without a swatch after its own definition.
+        (g.swatch.as_deref() == Some("Ramp"), warnings.iter().filter(|w| *w == writer::MASK_SWATCH).count())
+    };
+    assert_eq!(linked(false), (true, 0), "on the page");
+    assert_eq!(linked(true), (false, 1), "in the mask");
+}
+
 /// An opacity mask whose art doesn't all fit within the object limit is left out with its art,
 /// and the object it masks is written without it; the art left out leaves room for the objects
 /// after it.
@@ -37844,8 +37909,8 @@ fn live_envelope_kinds() -> Vec<(&'static str, vectorcraft_doc::live::EnvelopeKi
         ("twist", warp("twist", -35.0, 0.0, 0.0, true)),
         ("mesh", EnvelopeKind::Mesh { rows: 2, cols: 3, points: points.clone(), handles }),
         ("smooth mesh", EnvelopeKind::Mesh { rows: 2, cols: 3, points, handles: vec![] }),
-        ("curved top object", EnvelopeKind::TopObject { path: PathData::from_bezpath(&curved), corners: None }),
-        ("six-anchor top object", EnvelopeKind::TopObject { path: PathData::from_bezpath(&six), corners: None }),
+        ("curved top object", EnvelopeKind::TopObject { path: PathData::from_bezpath(&curved), corners: None, axes: None }),
+        ("six-anchor top object", EnvelopeKind::TopObject { path: PathData::from_bezpath(&six), corners: None, axes: None }),
     ]
 }
 
@@ -37887,7 +37952,7 @@ fn same_envelope_kind(want: &vectorcraft_doc::live::EnvelopeKind, got: &vectorcr
                 && points.iter().zip(p).all(|(a, b)| near(*a, *b))
                 && own.iter().zip(hs).enumerate().all(|(i, (a, b))| (0..4).all(|s| !inside(i, s) || near(a[s].to_point(), b[s].to_point())))
         }
-        (EnvelopeKind::TopObject { path, corners }, EnvelopeKind::TopObject { path: p, corners: c }) => {
+        (EnvelopeKind::TopObject { path, corners, .. }, EnvelopeKind::TopObject { path: p, corners: c, .. }) => {
             let (Some(a), Some(b)) = (Coons::from_top_object(path, *corners), Coons::from_top_object(p, *c)) else { return false };
             (0..=8).all(|j| {
                 (0..=8).all(|i| a.eval(f64::from(i) / 8.0, f64::from(j) / 8.0).distance(b.eval(f64::from(i) / 8.0, f64::from(j) / 8.0)) < 1e-2)
@@ -39191,7 +39256,7 @@ fn envelopes_the_reader_cannot_open_live_are_written_as_their_art() {
     // A top side of 51 segments: more grid columns than the reader reads.
     let crowded = change(&|k| {
         if let NodeKind::Envelope { kind, .. } = k {
-            **kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&uneven_top_object(51)), corners: None };
+            **kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&uneven_top_object(51)), corners: None, axes: None };
         }
     });
     let fractional = change(&|k| {
@@ -39938,7 +40003,7 @@ fn uneven_top_object(top: usize) -> kurbo::BezPath {
 /// 32 × 32 grid?
 fn same_top_object_patch(a: &vectorcraft_doc::live::EnvelopeKind, b: &vectorcraft_doc::live::EnvelopeKind) -> bool {
     use vectorcraft_doc::live::{Coons, EnvelopeKind};
-    let (EnvelopeKind::TopObject { path, corners }, EnvelopeKind::TopObject { path: p, corners: c }) = (a, b) else { return false };
+    let (EnvelopeKind::TopObject { path, corners, .. }, EnvelopeKind::TopObject { path: p, corners: c, .. }) = (a, b) else { return false };
     let (Some(a), Some(b)) = (Coons::from_top_object(path, *corners), Coons::from_top_object(p, *c)) else { return false };
     let at = |i: u32| f64::from(i) / 32.0;
     (0..=32).all(|j| (0..=32).all(|i| a.eval(at(i), at(j)).distance(b.eval(at(i), at(j))) < 1e-3))
@@ -39961,7 +40026,7 @@ fn a_top_object_with_uneven_sides_is_read_back_live() {
     curved.close_path();
     let shapes = [("two over one", uneven_top_object(2), 6), ("three over one", uneven_top_object(3), 8), ("two over a curve", curved, 6)];
     for (name, path, anchors) in shapes {
-        let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None };
+        let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None, axes: None };
         for editing in [false, true] {
             let what = format!("{name}, editing {editing}");
             let doc = envelope_doc(kind.clone(), 50.0, editing, EnvelopeOptions::NEW);
@@ -39972,7 +40037,7 @@ fn a_top_object_with_uneven_sides_is_read_back_live() {
             assert!(!notes.iter().any(|w| w == crate::import::ENVELOPE_DRAWN), "{what}: {notes:?}");
             let NodeKind::Envelope { content, kind: got, fidelity, editing: e, options, frame } = &back.kind else { panic!("{what}: {back:#?}") };
             assert_eq!((*fidelity, *e, *options, **frame), (50.0, editing, EnvelopeOptions::NEW, Affine::IDENTITY), "{what}");
-            let EnvelopeKind::TopObject { path: outline, corners: Some(corners) } = &**got else { panic!("{what}: {got:?}") };
+            let EnvelopeKind::TopObject { path: outline, corners: Some(corners), .. } = &**got else { panic!("{what}: {got:?}") };
             let sp = &outline.subpaths[0];
             assert_eq!(sp.anchors.len(), anchors, "{what}: {outline:?}");
             let points = corners.map(|i| sp.anchors[i as usize].p);
@@ -39998,19 +40063,19 @@ fn a_top_object_with_uneven_sides_is_read_back_live() {
 fn an_edited_top_object_is_read_back_live() {
     use vectorcraft_doc::live::{Coons, EnvelopeKind, EnvelopeOptions, reshape_outline};
     let (mut path, mut corners) = (PathData::from_bezpath(&uneven_top_object(3)), None);
-    let moved: Result<(), ()> = reshape_outline(&mut path, &mut corners, |p| {
+    let moved: Result<(), ()> = reshape_outline(&mut path, &mut corners, None, |p| {
         p.anchor_mut(0, 0).unwrap().translate(kurbo::Vec2::new(60.0, 30.0));
         Ok(())
     });
     moved.unwrap();
-    let edited = EnvelopeKind::TopObject { path: path.clone(), corners };
+    let edited = EnvelopeKind::TopObject { path: path.clone(), corners, axes: None };
     let doc = envelope_doc(edited.clone(), 50.0, false, EnvelopeOptions::NEW);
     let (back, warnings, _) = envelope_back(&doc);
     assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
     let NodeKind::Envelope { kind, .. } = &back.kind else { panic!("{back:#?}") };
     assert!(same_top_object_patch(&edited, kind), "{kind:?}");
     // The content's corner went with the dragged anchor, which the outline alone wouldn't give.
-    let EnvelopeKind::TopObject { path: read, corners } = &**kind else { panic!("{kind:?}") };
+    let EnvelopeKind::TopObject { path: read, corners, .. } = &**kind else { panic!("{kind:?}") };
     let dragged = kurbo::Point::new(90.0, 40.0);
     assert!(Coons::from_top_object(read, *corners).unwrap().corners()[0].distance(dragged) < 1e-3, "{kind:?}");
     assert_ne!(Coons::from_top_object(&path, None).unwrap().corners()[0], dragged);
@@ -40031,7 +40096,7 @@ fn a_top_object_with_reverse_order_corners_is_read_back_live() {
     assert!(path.subpaths[0].signed_area() > 0.0);
     let at = [(30.0, 10.0), (170.0, 10.0), (170.0, 90.0), (30.0, 90.0)].map(kurbo::Point::from);
     assert_eq!(Coons::from_top_object(&path, corners).unwrap().corners(), at);
-    let original = EnvelopeKind::TopObject { path, corners };
+    let original = EnvelopeKind::TopObject { path, corners, axes: None };
     let doc = envelope_doc(original.clone(), 50.0, false, EnvelopeOptions::NEW);
     let (back, warnings, _) = envelope_back(&doc);
     assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
@@ -40149,7 +40214,7 @@ fn an_envelope_of_type_in_a_symbol_or_a_thread_is_written_as_its_art() {
 #[test]
 fn a_top_object_split_to_the_grids_limit_is_read_back_live() {
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
-    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&uneven_top_object(50)), corners: None };
+    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&uneven_top_object(50)), corners: None, axes: None };
     let doc = envelope_doc(kind.clone(), 50.0, false, EnvelopeOptions::NEW);
     let text = program(&doc);
     assert!(text.contains("[50 1] /Size X#"), "{text}");
@@ -40169,7 +40234,7 @@ fn a_top_object_whose_split_side_would_map_another_way_is_written_as_its_art() {
     path.curve_to((150.0, 110.0), (120.0, 110.0), (100.0, 90.0));
     path.curve_to((80.0, 95.0), (40.0, 80.0), (30.0, 90.0));
     path.close_path();
-    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None };
+    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None, axes: None };
     let doc = envelope_doc(kind, 50.0, false, EnvelopeOptions::NEW);
     assert!(!program(&doc).contains("AIDeformOptionsKey"));
     let (back, warnings, _) = envelope_back(&doc);
@@ -40188,7 +40253,7 @@ fn a_top_object_whose_split_side_differs_between_eighths_is_written_as_its_art()
     path.curve_to((168.0, 85.0), (164.0, 85.0), (162.0, 90.0));
     path.line_to((30.0, 90.0));
     path.close_path();
-    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None };
+    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None, axes: None };
     let doc = envelope_doc(kind, 50.0, false, EnvelopeOptions::NEW);
     assert!(!program(&doc).contains("AIDeformOptionsKey"));
     let (back, warnings, _) = envelope_back(&doc);
@@ -42982,6 +43047,33 @@ fn a_cut_clipping_object_keeps_its_name_mask_and_variables() {
         assert_eq!(masked, 1 + parts, "{case}");
         assert_eq!(back.variables.objects_of("show"), vec![carrier], "{case}");
     }
+}
+
+/// The frames of clipping type that paints as a group keep their names once each: a frame with
+/// fills and strokes on its fills, and a frame with strokes alone on its strokes.
+#[test]
+fn the_frames_of_painted_clipping_type_are_named_once() {
+    use vectorcraft_doc::TextObject;
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let frame = |doc: &mut Document, y: f64, fill: Paint, name: &str| {
+        let look = vectorcraft_doc::CharStyle { fill, stroke: solid(Color::BLACK), stroke_width: 1.0, ..style(24.0, Color::BLACK) };
+        named(text_node(doc, TextObject::point(craft_geom::Point::new(30.0, y), "Clip", look)), name)
+    };
+    let both = frame(&mut doc, 40.0, solid(Color::rgb(1.0, 0.0, 0.0)), "Both");
+    let stroked = frame(&mut doc, 80.0, Paint::None, "Stroked");
+    let mut story = group(&mut doc, vec![both, stroked], false);
+    story.extras_mut().clip_pieces = true;
+    let member = square(&mut doc, Rect::new(30.0, 10.0, 150.0, 90.0), LEAF);
+    let top = group(&mut doc, vec![story, member], true);
+    doc.insert(Some(layer), usize::MAX, top).unwrap();
+    let text = program(&doc);
+    for name in ["Both", "Stroked"] {
+        assert_eq!(text.matches(&format!("%_/XMLUID : ({name}) ; (AI10_ArtUID) ,")).count(), 1, "{name}\n{text}");
+    }
+    let mut names = vec![];
+    read_back(&doc).layers[0].walk(&mut |n| names.extend(n.name.clone().filter(|name| name.starts_with("Both") || name.starts_with("Stroked"))));
+    assert_eq!(names, ["Both", "Stroked"], "{text}");
 }
 
 /// With too little room for the unpainted object that carries a cut clipping object's dictionary,

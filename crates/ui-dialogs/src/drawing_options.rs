@@ -20,7 +20,7 @@ use vectorcraft_engine::cmd::fileio::dxf::preset_options;
 use super::form;
 
 /// The preset field of a drawing (the `dxfPreset` param).
-const DXF_PRESET: &str = "dxfPreset";
+pub(crate) const DXF_PRESET: &str = "dxfPreset";
 
 /// The Binary DXF field (the `binary` param), which DWG Options leave out.
 pub const DXF_BINARY: &str = "binary";
@@ -122,13 +122,18 @@ pub fn dxf_rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> 
     rows
 }
 
-/// Scale: 1 [unit] = [scale] Units (the `unit` and `scale` fields).
+/// Scale: 1 [unit] = [scale] Units (the `unit` and `scale` fields). A field that is absent or `null` shows its
+/// default. One of another type shows blank and keeps its value until its own control or the
+/// preset is changed, for the export to refuse.
 fn scale_param() -> Param {
     Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
         let units: Vec<Entry<String>> =
             Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(u.label().to_string(), tl!(u.label()))).collect();
-        let mut unit = fields.text("unit").map_or_else(|| Unit::Millimeters.label().to_string(), str::to_string);
-        let mut scale = Some(fields.number("scale").unwrap_or(1.0));
+        let is_unset = |key: &str| fields.get(key).is_none_or(|value| *value == FieldValue::Json(Value::Null));
+        let default_unit = if is_unset("unit") { Unit::Millimeters.label() } else { "" };
+        let shown_unit = fields.text("unit").unwrap_or(default_unit).to_string();
+        let shown_scale = if is_unset("scale") { Some(1.0) } else { fields.number("scale") };
+        let (mut unit, mut scale) = (shown_unit.clone(), shown_scale);
         let (lo, hi) = (*vectorcraft_cad::SCALE_RANGE.start(), *vectorcraft_cad::SCALE_RANGE.end());
         let shown = Row::new()
             .show(ui, |ui, _| {
@@ -139,12 +144,11 @@ fn scale_param() -> Param {
                 Text::new(tl!("Units")).show(ui);
             })
             .output;
-        let scale = scale.unwrap_or(1.0);
-        if fields.text("unit") != Some(unit.as_str()) {
+        if unit != shown_unit || !fields.contains("unit") {
             fields.set("unit", unit);
         }
-        if fields.number("scale") != Some(scale) {
-            fields.set("scale", scale);
+        if scale != shown_scale || !fields.contains("scale") {
+            fields.set("scale", scale.unwrap_or(1.0));
         }
         shown
     })
