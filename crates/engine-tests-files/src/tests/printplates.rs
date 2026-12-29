@@ -292,7 +292,8 @@ fn skip_blank_leaves_out_an_artboard_of_fully_transparent_art() {
 
 /// An artboard where only Crop Marks around unpainted art draw prints with Skip Blank Artboards:
 /// around a path, around a group of one, and around the frame of empty area type. With hidden Crop
-/// Marks the artboard is blank, and so it is inside the marks and where an opacity mask hides them.
+/// Marks the artboard is blank. It is also blank where the marks fall outside the artboard, or where
+/// an opacity mask or clipping path hides them.
 #[test]
 fn skip_blank_keeps_an_artboard_with_crop_marks_around_unpainted_art() {
     let (within, beyond) = (Rect::new(350.0, 50.0, 450.0, 150.0), Rect::new(250.0, -50.0, 550.0, 250.0));
@@ -306,6 +307,7 @@ fn skip_blank_keeps_an_artboard_with_crop_marks_around_unpainted_art() {
         ("type frame", beyond, true, 1),
         ("masked path", within, true, 1),
         ("masked group", within, true, 1),
+        ("clipped path", within, true, 1),
     ] {
         let mut s = session();
         run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
@@ -321,6 +323,14 @@ fn skip_blank_keeps_an_artboard_with_crop_marks_around_unpainted_art() {
             let mask = holder.starts_with("masked").then(|| Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
             let n = match holder {
                 "path" | "masked path" => Node::path(bare.id, shape, look),
+                "clipped path" => {
+                    let clip = craft_geom::shapes::rectangle(Rect::new(360.0, 60.0, 440.0, 140.0));
+                    let mut clip = Node::path(d.alloc_id(), clip, vectorcraft_doc::Appearance { items: vec![], ..Default::default() });
+                    clip.set_clipping_path(true);
+                    let marked = Node::path(bare.id, shape, look);
+                    let children = vec![std::sync::Arc::new(clip), std::sync::Arc::new(marked)];
+                    Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+                }
                 "group" | "masked group" => {
                     let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(bare)]);
                     group.appearance = look.into();

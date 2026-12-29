@@ -1484,6 +1484,42 @@ fn the_brush_art_of_live_objects_stays_within_its_limit() {
     }
 }
 
+/// A pattern brush that uses up the shared room gives each used tile once. A short stroke with
+/// fresh room gives the pieces where they lie along its path.
+#[test]
+fn pattern_brush_art_falls_back_to_tiles_when_it_uses_up_shared_room() {
+    use craft_geom::{PathData, Point, Rect, SubPath, shapes};
+    use vectorcraft_brush::{Brush, BrushKind, BrushLookup, PatternBrush};
+    use vectorcraft_doc::{Appearance, Node};
+    use vectorcraft_render::{BrushPlace, BrushRoom, each_brushed_stroke_in_art};
+
+    let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut points: Vec<_> = (0..4094).map(|i| Point::new(f64::from(i) * 10.0 / 4093.0, f64::from(i % 2))).collect();
+    points.extend([Point::new(10.0, 2.0), Point::new(0.0, 2.0)]);
+    let side = Node::path(NodeId(1), PathData::new(vec![SubPath::polyline(&points, true)]), fill.clone());
+    let end = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 2.0)), fill);
+    let kind = BrushKind::Pattern(PatternBrush { side, end: Some(end), ..Default::default() });
+    let mut doc = Document::new(600.0, 100.0);
+    vectorcraft_brush::store(&mut doc, &[Brush { name: "Pattern".into(), kind }]);
+
+    let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    stroke.stroke_mut().unwrap().brush = Some("Pattern".into());
+    let brushes = BrushLookup::default();
+    let draw = |length, room: &BrushRoom| {
+        let line = Node::path(NodeId(3), shapes::line(Point::ZERO, Point::new(length, 0.0)), stroke.clone());
+        let mut drawn = vec![];
+        each_brushed_stroke_in_art(&brushes, &doc, &line, None, room, &mut |_, place, pieces| drawn.push((place, pieces.len())));
+        drawn
+    };
+
+    // The long line fits 100 side pieces of about 4,096 anchors and one end piece. The 200,000 units
+    // run out well below the brush's own anchor and tile limits.
+    let room = BrushRoom::default();
+    assert_eq!(draw(1010.0, &room), [(BrushPlace::Anywhere, 2)], "past the room: each tile once");
+    assert_eq!(draw(30.0, &room), [(BrushPlace::Anywhere, 2)], "with no room left: each tile once");
+    assert_eq!(draw(30.0, &BrushRoom::default()), [(BrushPlace::OnPieces, 3)], "within the room: an end and two sides");
+}
+
 /// A shadow of a brushed stroke draws around the pieces of its brush. A Radial Blur turns a piece about
 /// the center of all of them, and an SVG filter can offset it, so those can draw it elsewhere.
 #[test]

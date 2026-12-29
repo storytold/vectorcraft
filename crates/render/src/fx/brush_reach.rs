@@ -135,8 +135,9 @@ pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 
 /// The limit on objects, anchors and bytes of type for a row of a scatter or art brush in
 /// [`each_brushed_stroke`], and the starting limit shared by all brushes in [`each_brushed_stroke_in_art`].
-/// The pieces along a path that no effect changes are made whole. A pattern brush is made whole
-/// while any shared room is left or when there is no shared limit.
+/// Without a shared limit, pattern brushes make all their pieces, as do scatter and art brushes
+/// on unchanged paths other than type while their row has room. With a shared limit, every brush
+/// uses that room.
 const COPIED_PIECES: usize = 200_000;
 
 /// Calls `f` with each stroke that `n` of `doc` paints with a brush that has art of its own, and the
@@ -189,9 +190,9 @@ impl Default for BrushRoom {
 /// [`each_brushed_stroke`] for object `n` in the art that geometry or Pathfinder effects around it make.
 /// A brush that places its copies at random also draws them [`BrushPlace::Anywhere`]. The objects in
 /// that art share `room`, and the pieces of every brush count toward it. When none is left, `f` gets
-/// the first copy of a scatter or art brush. For a pattern brush, `f` gets the art of each tile that the
-/// path uses once, as drawn [`BrushPlace::Anywhere`]. The tile art is transparent when the stroke does
-/// not paint.
+/// the first copy of a scatter or art brush. When a pattern brush starts with no room or uses up the
+/// remaining room, `f` gets the art of each tile that the path uses once, as drawn
+/// [`BrushPlace::Anywhere`]. The tile art is transparent when the stroke does not paint.
 pub fn each_brushed_stroke_in_art(
     brushes: &vectorcraft_brush::BrushLookup,
     doc: &Document,
@@ -539,9 +540,7 @@ impl BrushedStrokes<'_> {
             if !same_art && self.room.is_some_and(|room| room.0.get() == 0) {
                 path = path.or_else(|| node_bezpath(n).map(|path| effected_path(self.doc, n, &path)));
                 let Some(path) = &path else { return };
-                if let Some(tiles) = self.brushes.tiles_along(self.doc, &reshaped(own_effects, path, &ctx.item(item)), stroke) {
-                    self.give_art(stroke, BrushPlace::Anywhere, tiles, row.paints);
-                }
+                self.give_tiles(stroke, &reshaped(own_effects, path, &ctx.item(item)), row.paints);
                 continue;
             }
             let changed = row.has_effects || source.is_some_and(|source| !source.appearance.items.contains(item));
@@ -566,26 +565,39 @@ impl BrushedStrokes<'_> {
                 path = node_bezpath(n).map(|path| effected_path(self.doc, n, &path));
             }
             let Some(path) = &path else { return };
-            // The pieces along a path that no effect changes are made whole, as they are drawn.
-            let whole = !same_art || !is_type && place == Place::Kept && copies.left > 0;
+            // Pattern brushes make all their pieces without a shared limit. Scatter and art
+            // brushes make all their pieces on unchanged paths other than type while the row has room.
+            let whole = !same_art && self.room.is_none() || same_art && !is_type && place == Place::Kept && copies.left > 0;
             let most = if whole { usize::MAX } else { copies.left.max(1) };
             let mut room = most;
-            if let Some(pieces) = self.brushes.pieces_along(self.doc, &reshaped(own_effects, path, &ctx.item(item)), stroke, &mut room) {
-                copies.left = copies.left.saturating_sub(most - room);
-                if let Some(shared) = self.room {
-                    shared.0.set(shared.0.get().saturating_sub(most - room));
+            let path = reshaped(own_effects, path, &ctx.item(item));
+            let Some(pieces) = self.brushes.pieces_along(self.doc, &path, stroke, &mut room) else { continue };
+            copies.left = copies.left.saturating_sub(most - room);
+            if let Some(shared) = self.room {
+                shared.0.set(shared.0.get().saturating_sub(most - room));
+                if !same_art && room == 0 {
+                    self.give_tiles(stroke, &path, row.paints);
+                    continue;
                 }
-                let drawn = match place {
-                    _ if room == 0 => BrushPlace::Anywhere,
-                    Place::Kept => BrushPlace::OnPieces,
-                    Place::Reshaped | Place::Around if self.brushes.places_at_random(self.doc, stroke) => BrushPlace::Anywhere,
-                    Place::Reshaped => BrushPlace::OnPieces,
-                    Place::Around => BrushPlace::Around,
-                    Place::Anywhere => BrushPlace::Anywhere,
-                };
-                copies.anywhere |= drawn == BrushPlace::Anywhere && !pieces.is_empty();
-                self.give_art(stroke, drawn, pieces, piece_paints);
             }
+            let drawn = match place {
+                _ if room == 0 => BrushPlace::Anywhere,
+                Place::Kept => BrushPlace::OnPieces,
+                Place::Reshaped | Place::Around if self.brushes.places_at_random(self.doc, stroke) => BrushPlace::Anywhere,
+                Place::Reshaped => BrushPlace::OnPieces,
+                Place::Around => BrushPlace::Around,
+                Place::Anywhere => BrushPlace::Anywhere,
+            };
+            copies.anywhere |= drawn == BrushPlace::Anywhere && !pieces.is_empty();
+            self.give_art(stroke, drawn, pieces, piece_paints);
+        }
+    }
+
+    /// Gives each tile that the pattern brush of `stroke` uses along `path` once, for a brush whose pieces
+    /// do not fit in the shared limit.
+    fn give_tiles(&mut self, stroke: &StrokeLayer, path: &BezPath, paints: bool) {
+        if let Some(tiles) = self.brushes.tiles_along(self.doc, path, stroke) {
+            self.give_art(stroke, BrushPlace::Anywhere, tiles, paints);
         }
     }
 
