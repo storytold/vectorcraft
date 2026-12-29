@@ -208,6 +208,130 @@ fn a_filter_region_leaves_out_brush_art_that_is_not_drawn_there() {
     assert!((alone - beside).abs() < 1e-6, "a symbol inside the brush's box adds nothing: {alone} {beside}");
 }
 
+/// The region of a live SVG filter given in percentages of the object's box is measured against what
+/// the brushes of the object draw, wider or narrower than the strokes, in every user space.
+#[test]
+fn a_live_filters_region_is_measured_against_brush_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Calligraphic};
+
+    let xml = r#"<filter id="m" filterUnits="userSpaceOnUse" x="0%" y="0%" width="100%" height="100%"><feOffset dx="0"/></filter>"#;
+    let brushed = |path: &str, weight: f64| {
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg(path).unwrap());
+        let mut n = Node::path(NodeId(0), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), weight));
+        n.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        n
+    };
+    let nib = |size| BrushKind::Calligraphic(Calligraphic { size, ..Default::default() });
+    // Measure the region written for `n` with the given brush in the user space along `axes`.
+    let region = |n: Node, kind: BrushKind, axes: Option<[f64; 4]>| {
+        let mut d = Document::new(400.0, 400.0);
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), kind }]);
+        for (name, weight) in [("Thin", 1.0), ("Thick", 10.0)] {
+            let art = std::sync::Arc::new(brushed("M50 100H150", weight));
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+        }
+        let mut n = Node { id: d.alloc_id(), ..n };
+        let mut params = json!({ "xml": xml });
+        if let Some(axes) = axes {
+            params["axes"] = json!(axes);
+        }
+        n.appearance.effects.push(Effect { params, ..fx("svg.filter") });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let filters: Vec<_> = xml.descendants().filter(|n| n.has_tag_name(("http://www.w3.org/2000/svg", "filter"))).collect();
+        assert_eq!(filters.len(), 1, "{svg}");
+        ["x", "y", "width", "height"].map(|a| filters[0].attribute(a).unwrap().parse::<f64>().unwrap())
+    };
+    let group = |members: Vec<Node>, clip: bool| {
+        let children = members.into_iter().enumerate().map(|(i, n)| std::sync::Arc::new(Node { id: NodeId(1000 + i as u64), ..n })).collect();
+        Node::new(NodeId(0), NodeKind::Group { children, clip })
+    };
+    let line = |weight: f64| brushed("M50 100H150", weight);
+    let mut frame = brushed("M50 60H150V140H50Z", 1.0);
+    frame.set_clipping_path(true);
+    let inside =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(60.0, 70.0, 90.0, 90.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let instance = |symbol: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    // The nib draws half its size, times the weight of the stroke, past the line on every side.
+    let wide = [38.0, 88.0, 124.0, 24.0];
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let diagonal = Some([half, half, -half, half]);
+    // Along the diagonals the line goes from (150, 50) to (250, -50), divided by the root of 2.
+    let turned = [150.0 * half - 12.0, -50.0 * half - 12.0, 100.0 * half + 24.0, 100.0 * half + 24.0];
+    let framed = [38.0, 48.0, 124.0, 104.0];
+    let rectangle = "M50 60H150V140H50Z";
+    let mut zero_width = brushed(rectangle, 0.0);
+    zero_width.appearance.fill_mut().unwrap().paint = Paint::solid(Color::BLACK);
+    let mut zero_opacity = brushed(rectangle, 10.0);
+    zero_opacity.appearance.stroke_mut().unwrap().opacity = 0.0;
+    let mut text = TextObject::point(Point::ZERO, "Hi", CharStyle { size: 12.0, ..Default::default() });
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 140.0)) };
+    text.type_path_paint = Some(Box::new((*brushed(rectangle, 10.0).appearance).clone()));
+    let area_type = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+    let hidden = Node { visible: false, ..brushed("M50 300H350", 1.0) };
+    let transparent = Node { opacity: 0.0, ..brushed("M200 350H350", 1.0) };
+    let group_with_invisible_members = group(vec![line(1.0), hidden, transparent], false);
+    for (what, n, size, axes, expected) in [
+        ("a wide nib", line(1.0), 24.0, None, wide),
+        ("a narrow nib", line(10.0), 0.5, None, [47.5, 97.5, 105.0, 5.0]),
+        ("a wide nib in a group", group(vec![line(1.0)], false), 24.0, None, wide),
+        ("a narrow nib in a group", group(vec![line(10.0)], false), 0.5, None, [47.5, 97.5, 105.0, 5.0]),
+        ("a wide nib in a symbol", instance("Thin"), 24.0, None, wide),
+        ("a narrow nib in a symbol", instance("Thick"), 0.5, None, [47.5, 97.5, 105.0, 5.0]),
+        ("a clipping path", group(vec![inside.clone(), frame.clone()], true), 24.0, None, framed),
+        ("a wide nib, turned", line(1.0), 24.0, diagonal, turned),
+        ("a wide nib in a symbol, turned", instance("Thin"), 24.0, diagonal, turned),
+        ("a wide nib in a group, turned", group(vec![line(1.0)], false), 24.0, diagonal, turned),
+        ("a group with hidden and transparent brush lines, turned", group_with_invisible_members.clone(), 24.0, diagonal, turned),
+        ("a group with hidden and transparent brush lines", group_with_invisible_members, 24.0, None, wide),
+        (
+            "a filled rectangle with a zero-width brush stroke, turned",
+            zero_width,
+            24.0,
+            diagonal,
+            [110.0 * half, -90.0 * half, 180.0 * half, 180.0 * half],
+        ),
+        ("a rectangle with a transparent brush stroke", zero_opacity, 24.0, None, [50.0, 60.0, 100.0, 80.0]),
+        ("an area type frame with a narrow nib", area_type, 0.5, None, [47.5, 57.5, 105.0, 85.0]),
+    ] {
+        let found = region(n, nib(size), axes);
+        assert!(largest_difference(found, expected) < 0.5, "{what}: {found:?}, not {expected:?}");
+    }
+    // The frame's corners at (50, 60) and (150, 140) give the box along the diagonals.
+    let [x, _, width, _] = region(group(vec![inside, frame], true), nib(24.0), diagonal);
+    let (from, to) = (110.0 * half - 12.0, 290.0 * half + 12.0);
+    assert!((x - from).abs() < 0.5 && (x + width - to).abs() < 0.5, "a clipping path, turned: {x} and {width}, not {from} to {to}");
+
+    let rect = |bounds, fill| Node::path(NodeId(0), shapes::rectangle(bounds), Appearance::basic(fill, Paint::None, 0.0));
+    let frame = rect(Rect::new(0.0, 0.0, 100.0, 40.0), Paint::None);
+    let ink = rect(Rect::new(25.0, 15.0, 75.0, 25.0), Paint::solid(Color::BLACK));
+    let mut transparent = group(vec![rect(Rect::new(5.0, 5.0, 95.0, 35.0), Paint::solid(Color::BLACK))], false);
+    transparent.opacity = 0.0;
+    let art = group(vec![frame.clone(), ink.clone(), transparent], false);
+    let found = region(line(1.0), BrushKind::Art(ArtBrush { art, ..Default::default() }), diagonal);
+    // The ink spans (75, 95) to (125, 105) on the horizontal line.
+    let expected = [170.0 * half, -30.0 * half, 60.0 * half, 60.0 * half];
+    assert!(largest_difference(found, expected) < 0.5, "an Art brush with an unpainted frame, turned: {found:?}, not {expected:?}");
+
+    let mut ink = ink;
+    ink.appearance.effects.push(Effect { params: json!({"offset": 5.0}), ..fx("path.offsetPath") });
+    let art = group(vec![frame, ink], false);
+    let [x, y, w, h] = region(line(1.0), BrushKind::Art(ArtBrush { art, ..Default::default() }), diagonal);
+    // The offset grows the ink to span (70, 90) to (130, 110) in document space.
+    let expected = Rect::new(160.0 * half, -40.0 * half, 240.0 * half, 40.0 * half);
+    assert!(
+        x <= expected.x0 + 0.5 && y <= expected.y0 + 0.5 && x + w >= expected.x1 - 0.5 && y + h >= expected.y1 - 0.5,
+        "an Art brush with an offset effect, turned: {:?} should enclose {expected:?}",
+        Rect::new(x, y, x + w, y + h)
+    );
+}
+
+/// The largest difference between a number of `a` and the one of `b` in its place.
+fn largest_difference(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
+}
+
 /// `svg` drawn on white at 1 px/pt.
 fn drawn(svg: &str, (width, height): (u32, u32)) -> vectorcraft_testkit::raster::Image {
     use craft_svg::tree::draw::resvg;
