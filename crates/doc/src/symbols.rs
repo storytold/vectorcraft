@@ -95,6 +95,9 @@ const IDENTITY_LINEAR: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
 /// A symbol's name and the bits of the linear part of a transform that places its art.
 type Placing = (String, [u64; 4]);
 
+/// Placement, and the paints that the instance changes when they can move the art.
+type RepaintedPlacing = (Placing, Option<SlicedPaints>);
+
 /// Placement, measuring frame (linear parts only), and whether strokes contribute.
 type PlacementMeasure = (Placing, [u64; 4], bool);
 
@@ -457,7 +460,7 @@ pub struct SymbolBoxes<'a> {
     /// instances change.
     repainted_placements: RefCell<HashMap<(PlacementMeasure, SlicedPaints), Option<Rect>>>,
     /// The boxes [`Self::scaled_estimate`] has made, by the placement and paints.
-    scaled_estimates: RefCell<HashMap<(Placing, Option<SlicedPaints>), Option<Rect>>>,
+    scaled_estimates: RefCell<HashMap<RepaintedPlacing, Option<Rect>>>,
     /// What [`Self::nested_instances_use_guides`] has found, by the placement.
     nested_guides: RefCell<HashMap<Placing, bool>>,
     /// The effect reaches measured so far, by what they measure, symbol name and the paints that the
@@ -7941,10 +7944,10 @@ mod tests {
             .unwrap()
             .iter()
             .map(|cell| {
-                let [clip, grid] = cell.children().unwrap() else { panic!("expected a clipped grid") };
+                let [clip, grid] = cell.children().unwrap().as_slice() else { panic!("expected a clipped grid") };
                 clip.geometric_bounds_with(&boxes).unwrap().intersect(grid.geometric_bounds_with(&boxes).unwrap())
             })
-            .reduce(Rect::union)
+            .reduce(|a, b| a.union(b))
             .unwrap();
         assert!(drawn.y1 < art.geometric.y1);
         for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
@@ -8121,6 +8124,11 @@ mod tests {
         })
     }
 
+    /// Whether the corners `got` lie at `want`.
+    fn near_corners(got: [Point; 4], want: [Point; 4]) -> bool {
+        got.iter().zip(want).all(|(a, b)| a.distance(b) < 1e-6)
+    }
+
     /// The geometric box of `n` measured by default, exact and quick boxes.
     fn page_boxes(d: &Document, n: &Node) -> [Rect; 3] {
         [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry(), d.symbol_boxes().quick()].map(|boxes| n.geometric_bounds_with(&boxes).unwrap())
@@ -8155,7 +8163,7 @@ mod tests {
                 for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry(), d.symbol_boxes().quick(), limited] {
                     let got = n.drawn_corners(&boxes).unwrap();
                     let want = [(0.0, 0.0), (180.0, 0.0), (180.0, 40.0), (0.0, 40.0)].map(|p| place * Point::from(p));
-                    assert!(got.iter().zip(want).all(|(a, b)| a.distance(b) < 1e-6), "{name}, {place:?}: {got:?}, not {want:?}");
+                    assert!(near_corners(got, want), "{name}, {place:?}: {got:?}, not {want:?}");
                 }
             }
             // A shear along one axis keeps the art at its natural size, so the guides move nothing.
@@ -8163,7 +8171,7 @@ mod tests {
             for boxes in [d.symbol_boxes(), d.symbol_boxes().quick()] {
                 let got = sheared.drawn_corners(&boxes).unwrap();
                 let want = [(0.0, 0.0), (80.0, 0.0), (120.0, 40.0), (40.0, 40.0)].map(Point::from);
-                assert!(got.iter().zip(want).all(|(a, b)| a.distance(b) < 1e-6), "{name}, sheared: {got:?}");
+                assert!(near_corners(got, want), "{name}, sheared: {got:?}");
             }
             // At its natural size the art is drawn as it is.
             let n = instance(&mut d, name, Affine::IDENTITY);
@@ -8213,7 +8221,7 @@ mod tests {
             let want = want.map(Point::from);
             for boxes in [d.symbol_boxes(), d.symbol_boxes().quick()] {
                 let got = n.drawn_corners(&boxes).unwrap();
-                assert!(got.iter().zip(want).all(|(a, b)| a.distance(b) < 1e-6), "{name}: {got:?}, expected {want:?}");
+                assert!(near_corners(got, want), "{name}: {got:?}, expected {want:?}");
             }
         }
 
@@ -8228,7 +8236,7 @@ mod tests {
         assert!(boxes.slice_map("Panel", shear * authored).is_none());
         let got = n.drawn_corners(&boxes).unwrap();
         let want = [(-24.0, -18.0), (64.0, 48.0), (64.0, 98.0), (-24.0, 32.0)].map(Point::from);
-        assert!(got.iter().zip(want).all(|(a, b)| a.distance(b) < 1e-6), "{got:?}, expected {want:?}");
+        assert!(near_corners(got, want), "{got:?}, expected {want:?}");
     }
 
     /// The middle cell places an instance in the art in one piece, so it can draw past the frame. That
@@ -8377,7 +8385,7 @@ mod tests {
                         let got = n.drawn_corners(&boxes).unwrap();
                         let Rect { x0, y0, x1, y1 } = *drawn;
                         let want = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|p| place * Point::from(p));
-                        assert!(got.iter().zip(want).all(|(a, b)| a.distance(b) < 1e-6), "{name}, {place:?}: {got:?}, expected {want:?}");
+                        assert!(near_corners(got, want), "{name}, {place:?}: {got:?}, expected {want:?}");
                         // The stroke reaches 2 pt past the path, times the scale of the instance's strokes.
                         for k in [1.0, 2.0] {
                             let mut n = n.clone();
