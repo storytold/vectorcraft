@@ -249,6 +249,13 @@ pub fn shown_solid(doc: &Document, c: &Color) -> Color {
     }
 }
 
+/// Solid color `c` in 8-bit display RGB as `doc` shows it ([`shown_solid`]), for a file that holds
+/// one RGB color for a paint.
+pub fn shown_rgb8(doc: &Document, c: &Color) -> [u8; 3] {
+    let [r, g, b, _] = shown_solid(doc, c).to_rgba8(1.0);
+    [r, g, b]
+}
+
 /// Gradient `g` as the ink planes of a CMYK document draw it, for output that mixes display colors
 /// ([`Gradient::with_ink_curves`]), two spot inks side by side printed over each other
 /// ([`shown_gradient`]). `None` in an RGB document, for a freeform gradient, which draws from its

@@ -11,7 +11,7 @@ use crate::patch::{Patch, Xref};
 use crate::syntax::{Indirect, indirect};
 
 /// How far into an object the start of its array is looked for: past `4294967295 65535 obj`.
-const HEAD: usize = 48;
+pub(crate) const HEAD: usize = 48;
 
 /// The objects of `pdf` that are Separation or DeviceN spaces; `None` for one that can't be read.
 pub(crate) fn ink_spaces<'a>(pdf: &'a [u8], xref: &Xref) -> impl Iterator<Item = Option<Indirect<'a>>> + use<'a> {

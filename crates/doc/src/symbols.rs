@@ -115,7 +115,8 @@ pub(crate) struct ArtBox {
     /// it when nothing in it is drawn ([`SymbolBoxes::drawn_art`]).
     pub(crate) geometric: Rect,
     /// The geometric bounds of all of the art, hidden members included: the box that the symbol's
-    /// 9-slice guides cut ([`SymbolBoxes::art_bounds`]).
+    /// 9-slice guides cut ([`SymbolBoxes::art_bounds`]). In a document that keeps the boxes of another
+    /// ([`Document::keep_slice_boxes_of`]) it is the box there, which the art can reach past.
     pub(crate) frame: Rect,
     /// Nested placements or rotated or reflected Repeat copies need outline measurement even for a translation.
     has_transformed_placements: bool,
@@ -633,7 +634,8 @@ pub(crate) fn outside_inputs() -> OutsideInputs {
 }
 
 /// What the art boxes and nesting depths of a document's symbols depend on: each symbol's name and
-/// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), what
+/// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), the
+/// boxes the guides cut that the document keeps ([`Document::keep_slice_boxes_of`]), what
 /// boxes depend on outside the document ([`OutsideInputs`]), the symbols' natural sizes (how far
 /// the strokes of inline graphics reach, [`SymbolBoxes::inline_outset`]), which symbols are variants
 /// of others (the area of a Template Repeater that draws an instance,
@@ -651,6 +653,7 @@ pub(crate) struct KeptKey {
     open_fills_hidden: bool,
     guides: Option<serde_json::Value>,
     placed_guides: Arc<BTreeMap<String, crate::SymbolNineSlice>>,
+    slice_boxes: crate::symbol_nine_slice::KeptSliceBoxes,
     sizes: Option<serde_json::Value>,
     placed_sizes: Arc<BTreeMap<String, serde_json::Value>>,
     variants: Option<serde_json::Value>,
@@ -675,6 +678,7 @@ impl KeptKey {
             open_fills_hidden: doc.hides_open_fills() || doc.setup.dont_fill_open_paths,
             guides: doc.unknown.get(Self::GUIDES).cloned(),
             placed_guides: doc.placed_reads.symbol_guides.clone(),
+            slice_boxes: doc.kept_slice_boxes.clone(),
             sizes: doc.unknown.get(SYMBOL_SIZES).cloned(),
             placed_sizes: doc.placed_reads.symbol_sizes.clone(),
             variants: doc.unknown.get(crate::SYMBOL_VARIANTS).cloned(),
@@ -694,6 +698,7 @@ impl KeptKey {
             && self.open_fills_hidden == (doc.hides_open_fills() || doc.setup.dont_fill_open_paths)
             && self.guides.as_ref() == doc.unknown.get(Self::GUIDES)
             && self.placed_guides == doc.placed_reads.symbol_guides
+            && self.slice_boxes.same(&doc.kept_slice_boxes)
             && self.sizes.as_ref() == doc.unknown.get(SYMBOL_SIZES)
             && (Arc::ptr_eq(&self.placed_sizes, &doc.placed_reads.symbol_sizes) || self.placed_sizes == doc.placed_reads.symbol_sizes)
             && self.variants.as_ref() == doc.unknown.get(crate::SYMBOL_VARIANTS)
@@ -712,6 +717,7 @@ impl KeptKey {
             && self.open_fills_hidden == other.open_fills_hidden
             && self.guides == other.guides
             && self.placed_guides == other.placed_guides
+            && self.slice_boxes.same(&other.slice_boxes)
             && self.sizes == other.sizes
             && self.placed_sizes == other.placed_sizes
             && self.variants == other.variants
@@ -1440,7 +1446,8 @@ impl<'a> SymbolBoxes<'a> {
         #[cfg(any(test, feature = "symbol-read-count"))]
         ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
         let measure = |art: &Arc<Node>| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)));
-        self.with_all_copy_work(|| self.measure_art(name, measure)).flatten()
+        let art = self.with_all_copy_work(|| self.measure_art(name, measure)).flatten()?;
+        Some(ArtBox { frame: self.doc.kept_slice_boxes.get(name).unwrap_or(art.frame), ..art })
     }
 
     /// How far the strokes in the inline graphics of type `t` can paint past the room the layout
