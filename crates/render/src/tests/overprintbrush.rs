@@ -213,15 +213,18 @@ fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
         let params = serde_json::json!({"x": 5, "y": 5, "blur": 0, "opacity": 75, "color": "#0000ff"});
         Effect { id: "stylize.dropShadow".into(), params, visible: true }
     };
+    // Type with it is drawn as outlines.
+    let offset = || Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 1}), visible: true };
     // What draws an object, or a group around it, apart from what is below.
     type Change<'a> = &'a dyn Fn(&mut Node);
-    let apart: [(&str, Change); 7] = [
+    let apart: [(&str, Change); 8] = [
         ("as it is", &|_| {}),
         ("see-through", &|n| n.opacity = 0.5),
         ("masked", &|n| n.extras_mut().mask = Some(Box::new(OpacityMask::new(wide(910, Paint::solid(Color::WHITE)), true)))),
         ("isolated", &|n| n.isolate = true),
         ("a knockout group", &|n| n.knockout = Knockout::On),
         ("with a shadow", &|n| n.appearance.effects.push(shadow())),
+        ("with an Offset Path", &|n| n.appearance.effects.push(offset())),
         ("clipped", &|n| {
             if let NodeKind::Group { children, clip } = &mut n.kind {
                 // Its box places the copies of the brush.
@@ -237,12 +240,22 @@ fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
         ("letters", typed(vec![letter(yellow()), letter(yellow())])),
         ("a path", plain(906, yellow())),
         ("letters around a white one", typed(vec![letter(yellow()), letter(cmyk(0.0, 0.0, 0.0, 0.0)), letter(yellow())])),
+        (
+            "an inline symbol beside a white letter",
+            typed(vec![TextRun::inline(InlineArt::new("Dot"), style(yellow())), letter(cmyk(0.0, 0.0, 0.0, 0.0))]),
+        ),
     ];
     let mut arts = vec![];
     for (what, object) in &objects {
         for (how, change) in apart {
-            // In an isolated group with such a white, everything knocks out, as on the PDF plates.
-            if *what == "letters around a white one" && how == "isolated" {
+            // In an isolated group with such a white, everything knocks out, as on the PDF plates. The symbol beside
+            // a white one is there for its outlines.
+            let left_out = match *what {
+                "letters around a white one" => how == "isolated",
+                "an inline symbol beside a white letter" => !matches!(how, "as it is" | "with an Offset Path"),
+                _ => false,
+            };
+            if left_out {
                 continue;
             }
             let (mut alone, mut group) = (object.clone(), Node::group(NodeId(908), vec![Arc::new(object.clone())]));

@@ -2582,7 +2582,17 @@ pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> 
             // The group's own fills and strokes.
             darken_items(n, discards_white);
         }
-        _ => darken_brush_paints(n, discards_white),
+        _ => {
+            darken_brush_paints(n, discards_white);
+            // An effect that changes shapes, or a perspective, draws the outlines of the characters. With one that
+            // makes pixels or a solid of them too, the object covers what is below.
+            let covers = remakes(&n.appearance.effects);
+            if let NodeKind::Text(t) = &mut n.kind
+                && !covers
+            {
+                t.runs.iter_mut().for_each(|run| run.style.outlines_darken = true);
+            }
+        }
     }
 }
 

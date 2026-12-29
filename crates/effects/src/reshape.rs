@@ -3281,6 +3281,12 @@ fn outline_text_art<E>(
     // An Outline Stroke effect takes a hidden stroke from the path that it reshapes.
     let one_path = matches!(made, OutlineUse::Region | OutlineUse::Shapes) || n.extras().hidden_text_strokes || crate::outlines_as_one_path(n);
     let split = |piece: Node, paths: &TypePaths| if one_path { Ok(vec![Arc::new(piece)]) } else { row_pieces(piece, paths, t.xf, &reserve) };
+    // A color glyph or an inline graphic has paints of its own, so it darkens as one picture.
+    let darken_picture = |run: &vectorcraft_doc::TextRun, picture: &mut Node| {
+        if run.style.outlines_darken && picture.blend == vectorcraft_doc::color::BlendMode::Normal {
+            picture.blend = vectorcraft_doc::color::BlendMode::Darken;
+        }
+    };
     let mut children: Vec<Arc<Node>> = vec![];
     for (i, run) in t.runs.iter().enumerate() {
         children.extend(colours.remove(&i).into_iter().flatten().map(|mut piece| {
@@ -3288,6 +3294,7 @@ fn outline_text_art<E>(
             if let Some(doc) = doc {
                 rows.apply_to_art(doc, &mut piece);
             }
+            darken_picture(run, &mut piece);
             Arc::new(piece)
         }));
         let Some(paths) = letters.run(i) else {
@@ -3314,12 +3321,18 @@ fn outline_text_art<E>(
     if let Some(symbols) = symbols {
         let doc = symbols.document();
         let placements = layout.inlines.iter().filter_map(|inline| {
-            let art = t.runs.get(inline.run)?.inline.as_ref()?;
+            let run = t.runs.get(inline.run)?;
+            let art = run.inline.as_ref()?;
             let symbol = symbols.symbol(&art.symbol)?;
-            Some((symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf)))
+            Some((run, symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf)))
         });
-        for (symbol, placement) in placements {
-            children.extend(place_inline(symbol, placement)?);
+        for (run, symbol, placement) in placements {
+            children.extend(place_inline(symbol, placement)?.map(|mut picture| {
+                if run.style.outlines_darken {
+                    darken_picture(run, Arc::make_mut(&mut picture));
+                }
+                picture
+            }));
         }
     }
     children.extend(glyphs(above)?);
