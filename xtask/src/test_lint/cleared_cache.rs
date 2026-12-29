@@ -6,11 +6,10 @@
 //!
 //! In code that ships, the rule reports `list.clear()` anywhere in the then block of an `if` that tests
 //! whether `list.len()` exceeds, reaches, or equals a limit. Equality with a literal zero is left out.
-//! The function must add a texture to the list, or the list's declaration must name a `Texture`.
-//! The rule recognizes calls to `load_texture` that keep
-//! the texture and added values with a declared type that names a `Texture`. It does not find a
-//! limit that another function checks, a map that is replaced with a new one, a texture
-//! added through `entry`, or a texture type that has another name in the file.
+//! The rule checks the declared types of the list and the values added to it. It looks for
+//! `TextureHandle` or a name that starts or ends with `Texture`, excluding known metadata types.
+//! It also recognizes added values that keep the result of `load_texture`. It misses limits checked
+//! in another function, maps replaced with new ones, and textures added through `entry`.
 
 use super::flow::{Callable, Source, Span, arguments, callables, receiver, source, type_name};
 use super::loops::{constant, is_word, shipped};
@@ -151,7 +150,14 @@ fn declares_textures(m: &[u8], own: &Callable, list: &str, at: usize) -> bool {
         let typed = m.get(kind) == Some(&b':') && m.get(kind + 1) != Some(&b':');
         (typed && (field.is_some() || at < block_close(m, decl))).then(|| (kind + 1, kind_end(m, kind + 1)))
     });
-    kinds.is_some_and(|(from, to)| contains(&m[from..to], b"Texture"))
+    kinds.is_some_and(|(from, to)| {
+        m[from..to].split(|&c| !is_ident(c)).any(|name| match name {
+            b"SizedTexture" | b"TextureId" | b"TextureOptions" | b"TextureFilter" | b"TextureWrapMode" | b"TextureMeta" | b"TextureFormat"
+            | b"TextureDescriptor" => false,
+            b"TextureHandle" => true,
+            _ => name.starts_with(b"Texture") || name.ends_with(b"Texture"),
+        })
+    })
 }
 
 /// The braces of the struct that the method `own` belongs to.
@@ -234,6 +240,14 @@ mod tests {
         for (head, list, count) in [
             ("static MADE: Mutex<Vec<TextureHandle>> = Mutex::new(Vec::new());\nfn sweep() {", "MADE", 1),
             ("fn sweep(limit: usize, made: &mut Vec<TextureHandle>) {", "made", 1),
+            ("fn sweep(made: &mut Vec<CachedTexture>) {", "made", 1),
+            ("fn sweep(made: &mut Vec<Texture>) {", "made", 1),
+            ("fn sweep(made: &mut Vec<TextureLease>) {", "made", 1),
+            ("fn sweep(made: &mut Vec<egui::TextureId>) {", "made", 0),
+            ("fn sweep(made: &mut HashMap<TextureId, u32>) {", "made", 0),
+            ("fn sweep(made: &mut Vec<TextureOptions>) {", "made", 0),
+            ("fn sweep(made: &mut Vec<egui::load::SizedTexture>) {", "made", 0),
+            ("fn sweep(made: &mut Vec<CachedTextureInfo>) {", "made", 0),
             ("fn sweep(made: &mut Vec<TextureHandle>) {\n{ let made: Vec<u32> = Vec::new(); }", "made", 1),
             ("fn sweep(made: &mut Vec<u32>) {\n{ let made: Vec<TextureHandle> = Vec::new(); }", "made", 0),
             ("fn sweep(made: &mut Vec<TextureHandle>) {\nlet mut made: Vec<u32> = Vec::new();", "made", 0),

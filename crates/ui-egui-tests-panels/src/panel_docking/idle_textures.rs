@@ -64,6 +64,7 @@ impl Drop for Painter {
     }
 }
 
+/// Checks texture release in the stand-in painter only. It does not exercise eframe's painter.
 #[test]
 fn a_texture_free_waits_for_paint() {
     let ctx = Context::default();
