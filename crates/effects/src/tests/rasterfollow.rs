@@ -5123,7 +5123,7 @@ fn crop_marks_go_around_the_art_of_a_3d_effect() {
     let copies = || transform(json!({"moveH": 300, "copies": 1}));
     let path = |effects: Vec<Effect>| square(398, effects);
     let holder = |effects: Vec<Effect>| group(399, vec![square(398, vec![])], effects);
-    let objects: [(&str, &str, &dyn Fn(Vec<Effect>) -> Node); 4] =
+    let objects: [(&str, &str, &dyn Fn(Vec<Effect>) -> Node); _] =
         [("path", "shaded", &path), ("group", "shaded", &holder), ("path", "rendered", &path), ("group", "rendered", &holder)];
     for (kind, mode, object) in objects {
         let render = json!({"mode": mode, "quality": "low"});
@@ -5145,6 +5145,24 @@ fn crop_marks_go_around_the_art_of_a_3d_effect() {
         }
         assert_marks_at_each_depth(&object(vec![solid(), moved()]), by(40.0));
     }
+}
+
+/// Crop Marks listed before copies stay around the original of an object that a fill's Revolve draws, with
+/// or without an Extrude & Bevel effect on the object, which that Revolve replaces.
+#[test]
+fn crop_marks_follow_a_fill_revolve_before_object_copies() {
+    let d = Document::new(800.0, 800.0);
+    let mut n = square(398, vec![]);
+    let AppearanceItem::Fill(fill) = &mut n.appearance.items[0] else { panic!("expected a fill") };
+    fill.effects.push(fx(crate::REVOLVE, json!({"render": {"mode": "shaded"}})));
+    let built = crate::three_d_bounds_art_in(Some(&d), &n).unwrap().visual_bounds().unwrap();
+    n.appearance.effects = vec![crop_marks(), transform(json!({"moveH": 300, "copies": 1})), fx("threeD.extrude", json!({"depth": 60}))];
+    let visible = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+    n.appearance.effects[2].visible = false;
+    let hidden = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+    let want = [framed(built, 1.0)];
+    assert!(rects_near(&visible, &hidden), "marks with visible Extrude {visible:?} differ from marks with hidden Extrude {hidden:?}");
+    assert!(rects_near(&visible, &want), "marks {visible:?} should surround the original at {want:?}");
 }
 
 /// Crop Marks on a symbol instance, and on a group that holds it, go around the symbol's clip group as the

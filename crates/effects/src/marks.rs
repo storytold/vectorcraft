@@ -219,11 +219,12 @@ fn draws_three_d(doc: Option<&Document>, n: &Node) -> bool {
     crate::takes_three_d_art(doc, n) || n.children().into_iter().flatten().any(|c| c.visible && draws_three_d(doc, c))
 }
 
-/// The place among the effects of `n` of its own 3D effect that builds its art, Revolve before the others.
-/// `None` where that effect cannot take the art, and for a 3D effect of a fill or stroke alone.
+/// The index of the object-level 3D effect that sets the cutoff for crop marks. A visible Revolve
+/// on the object or on a visible fill or stroke limits the search to object-level Revolve, even
+/// when the item has no paint. `None` if no matching effect takes the art.
 fn three_d_index(d: &Document, n: &Node) -> Option<usize> {
-    let at = |found: fn(&str) -> bool| n.appearance.effects.iter().position(|e| e.visible && found(&e.id));
-    at(crate::is_revolve).or_else(|| at(crate::is_three_d)).filter(|_| crate::takes_three_d_art(Some(d), n))
+    let found: fn(&str) -> bool = if crate::has_revolve(n) { crate::is_revolve } else { crate::is_three_d };
+    n.appearance.effects.iter().position(|e| e.visible && found(&e.id)).filter(|_| crate::takes_three_d_art(Some(d), n))
 }
 
 /// Is `n` type, or does it hold some?
