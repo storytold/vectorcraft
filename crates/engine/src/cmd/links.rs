@@ -51,7 +51,7 @@ pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_ke
 use super::fileio::{self, FileBytes, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, ids_param, object_param, recorded_switch_or, str_param, switch_or, text_or_null,
+    CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, ids_param, object_param, recorded_switch_or, recorded_text, str_param, switch_or,
     text_param,
 };
 
@@ -4905,7 +4905,7 @@ fn other_instances(doc: &Document, base: LinkBase, ids: &[NodeId], there: impl F
 
 /// How the new file takes the image's place this time (default: its Placement Options).
 fn preserve_param(p: &Value, command: &str) -> Result<Option<Preserve>> {
-    let Some(v) = text_param(p, "preserve", command)? else { return Ok(None) };
+    let Some(v) = recorded_text(p, "preserve", command)? else { return Ok(None) };
     let preserve = Preserve::from_id(v);
     preserve.map(Some).ok_or_else(|| bad(command, format!("preserve `{v}` is not transforms|bounds|fileDimensions|fit|fill")))
 }
@@ -4918,7 +4918,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_str().and_then(Scope::from_id).ok_or_else(|| bad(C, format!("scope {v} is not each|selected|all|missingInFolder")))?,
     };
     let st = s.doc()?;
-    let (path_param, folder_param) = (text_or_null(p, "path", C)?, text_or_null(p, "folder", C)?);
+    // A null counts as left out.
+    let text = |key: &str| if p[key].is_null() { Ok(None) } else { recorded_text(p, key, C) };
+    let (path_param, folder_param) = (text("path")?, text("folder")?);
     match scope {
         Scope::Each if p.get("path").is_some() || folder_param.is_some() || p.get("ids").is_some() => return Err(each_mismatch(C)),
         Scope::Selected | Scope::All | Scope::MissingInFolder if p.get("paths").is_some() => return Err(each_mismatch(C)),
@@ -5544,11 +5546,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 fn list_with_plates(s: &Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
     const C: &str = "links.list";
     let st = s.doc()?;
-    let show = text_param(p, "show", C)?.unwrap_or("all");
+    let show = recorded_text(p, "show", C)?.unwrap_or("all");
     if !matches!(show, "all" | "missing" | "modified" | "embedded") {
         return Err(bad(C, format!("show `{show}`: all, missing, modified or embedded")));
     }
-    let sort = text_param(p, "sort", C)?;
+    let sort = recorded_text(p, "sort", C)?;
     if let Some(x) = sort.filter(|x| !matches!(*x, "name" | "kind" | "status" | "size")) {
         return Err(bad(C, format!("sort `{x}`: name, kind, status or size")));
     }

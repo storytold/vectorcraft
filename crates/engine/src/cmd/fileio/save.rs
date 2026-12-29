@@ -282,7 +282,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let source = st.confirmed_doc();
     let path = str_param(p, "path").map(str::to_string);
     let saved_template = mode == SaveMode::Template && crate::cmd::is_reading_saved_step();
-    let asked = if saved_template { str_param(p, "format") } else { crate::cmd::text_param(p, "format", cmd)? };
+    let asked = crate::cmd::recorded_text(p, "format", cmd)?;
     let format = match (mode, asked, path.as_deref().and_then(format_for_name)) {
         (SaveMode::Template, f, by_name) => match f.map_or(by_name, format).filter(|f| TEMPLATE_FORMATS.contains(&f.id)) {
             Some(f) => f,
@@ -320,12 +320,17 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     }
     // A saved step's value of another type is the default. The document remembers the options, and a
     // later save refuses such a value.
-    if let Some(v) = given.get_mut(if format.id == "eps" { "selectedOnly" } else { "separateArtboards" })
-        && !v.is_null()
-        && !v.is_boolean()
-        && s.replaying()
-    {
-        *v = json!(false);
+    if s.replaying() {
+        let switch = if format.id == "eps" { "selectedOnly" } else { "separateArtboards" };
+        if let Some(v) = given.get_mut(switch).filter(|v| !v.is_null() && !v.is_boolean()) {
+            *v = json!(false);
+        }
+        // The other formats always refused such a `range`.
+        if matches!(format.id, "vectorcraft" | "template")
+            && let Some(v) = given.get_mut("range").filter(|v| !v.is_string())
+        {
+            *v = Value::Null;
+        }
     }
     let use_remembered = match p.get("useRememberedOptions") {
         None | Some(Value::Bool(true)) => true,
@@ -913,7 +918,7 @@ fn separate_boards(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<V
     if !separate {
         return Ok(vec![]);
     }
-    let range = crate::cmd::text_param(p, "range", cmd)?.filter(|r| !r.trim().is_empty()).map(str::to_string);
+    let range = crate::cmd::text_or_null(p, "range", cmd)?.filter(|r| !r.trim().is_empty()).map(str::to_string);
     let n = doc.artboards.len();
     let picked = ArtboardPick { range, ..Default::default() }.resolve(n).map_err(|e| bad(cmd, e))?;
     Ok(picked.unwrap_or_else(|| (0..n).collect()))
@@ -2094,7 +2099,7 @@ fn carried_to_new_documents(key: &str) -> bool {
 fn format_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.formatOptions";
     let st = s.active();
-    let id = crate::cmd::text_param(p, "format", C)?.or(st.map(|d| d.format)).unwrap_or("vectorcraft");
+    let id = crate::cmd::recorded_text(p, "format", C)?.or(st.map(|d| d.format)).unwrap_or("vectorcraft");
     let f = format(id)
         .filter(|f| f.write || SAVE_FORMATS.contains(&f.id) || TEMPLATE_FORMATS.contains(&f.id))
         .ok_or_else(|| bad(C, format!("`{id}` is no writable format (see document.formats)")))?;

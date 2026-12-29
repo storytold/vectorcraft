@@ -163,7 +163,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "select the art to collect (or give its ids)"));
     }
-    let name = text_param(p, "name", C)?.and_then(clean_name);
+    let name = super::recorded_text(p, "name", C)?.and_then(clean_name);
     let multiple = recorded_switch_or(p, "multiple", true, C)?;
     let sets: Vec<Vec<NodeId>> = if multiple { ids.iter().map(|id| vec![*id]).collect() } else { vec![ids] };
     if name.is_some() && sets.len() > 1 {

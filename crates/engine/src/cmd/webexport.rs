@@ -647,7 +647,8 @@ fn is_builtin(name: &str) -> bool {
 
 /// The settings `p` asks for: its `preset`, one of `presets` (else `base`), with its settings keys.
 fn settings_over(presets: &[WebPreset], base: &WebSettings, p: &Value) -> std::result::Result<WebSettings, String> {
-    let start = match p.get("preset").filter(|v| !v.is_null()) {
+    // A saved step with a preset of another type plays without one, as when it was recorded.
+    let start = match p.get("preset").filter(|v| v.is_string() || !(v.is_null() || super::is_reading_saved_step())) {
         Some(name) => {
             let name = name.as_str().ok_or_else(|| format!("`{key}` must be a string", key = "preset"))?;
             let key = name.trim();
@@ -2078,7 +2079,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     let keys = Value::Object(keys);
     let settings = s.web_settings_over(&base, &keys).map_err(|e| bad(S, e))?;
     settings.output_settings.check_kept(&keys).map_err(|e| bad(S, e))?;
-    let name = match super::text_param(p, "newName", S)?.map(str::trim) {
+    let name = match super::recorded_text(p, "newName", S)?.map(str::trim) {
         Some("") => return Err(bad(S, "`newName` is empty")),
         Some(n) if is_builtin(n) || saved_index(&s.prefs.web_export_presets, n).is_some_and(|i| Some(i) != at) => {
             return Err(bad(S, format!("a preset named `{n}` exists")));

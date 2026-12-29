@@ -2486,7 +2486,7 @@ fn use_spot(s: &mut Session, set: &str, ink: &str, color: &Value, data: &Value, 
 
 /// The `to` param of `library.use`: whether the item paints the stroke (default: the kind's).
 fn to_stroke(p: &Value, kind: Kind) -> Result<bool> {
-    match super::text_param(p, "to", "library.use")? {
+    match super::recorded_text(p, "to", "library.use")? {
         Some("fill") => Ok(false),
         Some("stroke") => Ok(true),
         Some(_) => Err(bad("library.use", "to must be fill or stroke")),

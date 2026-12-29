@@ -280,7 +280,7 @@ fn grid_define(s: &mut Session, p: &Value) -> Result<Value> {
 /// the attached objects stay attached).
 pub(crate) fn grid_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.grid.preset";
-    let name = match (super::text_param(p, "name", C)?, super::index_opt(p, "kind", C)?) {
+    let name = match (super::recorded_text(p, "name", C)?, super::recorded_index(p, "kind", C)?) {
         (Some(n), _) => n.to_string(),
         (None, Some(k @ 1..=3)) => PerspectiveGrid::normal(k as u8, LETTER).name,
         _ => return Err(bad(C, "kind must be 1, 2 or 3, or give a preset `name` (see perspective.presets.list)")),
@@ -349,7 +349,7 @@ fn document_definition(s: &Session, p: &Value) -> Result<GridDefinition> {
 
 fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.presets.save";
-    let name = match super::text_param(p, "name", C)?.map(str::trim) {
+    let name = match super::recorded_text(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`name` is empty")),
         Some(n) => n.to_string(),
         None => s.new_perspective_preset_name(),
@@ -360,7 +360,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     let at = s.persp_saved_index(&name);
     let saved = at.and_then(|i| s.prefs.perspective_presets.get(i)).cloned();
     // A saved preset changes from its own fields unless `preset` says where to start.
-    let base = match (super::text_param(p, "preset", C)?, &saved) {
+    let base = match (super::recorded_text(p, "preset", C)?, &saved) {
         (Some(b), _) => {
             s.perspective_preset(b).ok_or_else(|| bad(C, format!("no perspective grid preset named `{b}` (see perspective.presets.list)")))?
         }
@@ -368,7 +368,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => document_definition(s, p)?,
     };
     let mut def = base.merged(p).map_err(|e| bad(C, e))?;
-    def.name = match super::text_param(p, "newName", C)?.map(str::trim) {
+    def.name = match super::recorded_text(p, "newName", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`newName` is empty")),
         Some(n) if s.persp_preset_taken(n, at) => return Err(bad(C, format!("a preset named `{n}` exists"))),
         Some(n) => n.to_string(),

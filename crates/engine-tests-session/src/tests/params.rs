@@ -2081,31 +2081,65 @@ fn a_save_accepts_a_null_switch_and_a_switch_it_does_not_read() {
     }
 }
 
-/// A saved step recorded with a null for one of these params plays as if the key was left out.
+/// A saved step recorded with a null, or with a value of another type, for one of these params plays as if
+/// the key was left out.
 #[test]
-fn a_saved_null_text_or_list_plays_as_an_omitted_one() {
-    for (command, params, key) in [
-        ("path.average", json!({"axis": null}), "axis"),
-        ("graphicStyle.new", json!({"name": null}), "name"),
-        ("node.move", json!({"index": null}), "index"),
-        ("select.magicWand", json!({"mode": null}), "mode"),
+fn a_saved_param_of_another_type_plays_as_an_omitted_one() {
+    let lock = json!([{"command": "variable.lock", "params": {"locked": true}}]);
+    for (command, omitted, key, wrong) in [
+        ("path.average", json!({}), "axis", json!(5)),
+        ("graphicStyle.new", json!({}), "name", json!(5)),
+        ("node.move", json!({}), "index", json!("0")),
+        ("select.magicWand", json!({}), "mode", json!(5)),
+        ("text.create", json!({"x": 0, "y": 0, "text": "Hi"}), "font", json!(5)),
+        ("text.create", json!({"x": 0, "y": 0, "text": "Hi"}), "size", json!("9 pt")),
+        ("perspective.plane.move", json!({"plane": "left", "by": 5}), "objects", json!(5)),
+        ("brush.addFromLibrary", json!({"library": "arrows", "name": "Double Arrow"}), "names", json!(5)),
+        ("view.saved.edit", json!({"name": "Front", "newName": "Back"}), "edits", json!("Front")),
+        ("view.saved.edit", json!({"name": "Front", "newName": "Back"}), "delete", json!("true")),
+        ("command.batch", json!({ "commands": lock }), "label", json!(5)),
+        ("prefs.set", json!({"key": "keyboardIncrement", "value": 3}), "values", json!(5)),
     ] {
+        for value in [Value::Null, wrong] {
+            let (mut s, id) = square();
+            let (mut other, other_id) = square();
+            assert_eq!(id, other_id);
+            for s in [&mut s, &mut other] {
+                s.execute("view.saved.new", &json!({"name": "Front", "center": [0, 0], "zoom": 1})).unwrap();
+            }
+            let mut omitted = omitted.clone();
+            if matches!(command, "node.move" | "select.magicWand") {
+                omitted["id"] = json!(id);
+            }
+            if command == "node.move" {
+                // Without a `parent` the square would go to the top level, which holds only layers.
+                omitted["parent"] = json!(s.doc().unwrap().doc.parent_of(crate::NodeId(id)).unwrap().0);
+            }
+            let mut params = omitted.clone();
+            params[key] = value;
+            let refused = s.execute(command, &params).unwrap_err().to_string();
+            assert!(refused.contains(key), "{command} {params}: {refused}");
+            let played = s.replay(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+            assert_eq!(played, other.execute(command, &omitted).unwrap(), "{command} {params}");
+            assert!(s.doc().unwrap().doc == other.doc().unwrap().doc, "{command} {params}");
+        }
+    }
+}
+
+/// A patch that an older version recorded with an `editLocked` or a `label` of another type plays with the
+/// defaults. The same patch is refused when it is new.
+#[test]
+fn a_saved_patch_with_a_wrong_switch_or_label_plays() {
+    for (key, value) in [("editLocked", json!("false")), ("editLocked", json!(1)), ("label", json!(5))] {
         let (mut s, id) = square();
-        let (mut other, other_id) = square();
-        assert_eq!(id, other_id);
-        let mut params = params;
-        if matches!(command, "node.move" | "select.magicWand") {
-            params["id"] = json!(id);
-        }
-        if command == "node.move" {
-            // Without a `parent` the square would go to the top level, which holds only layers.
-            params["parent"] = json!(s.doc().unwrap().doc.parent_of(crate::NodeId(id)).unwrap().0);
-        }
-        let mut omitted = params.clone();
-        omitted.as_object_mut().unwrap().remove(key);
-        assert!(s.execute(command, &params).unwrap_err().to_string().contains(key), "{command}: a live null is refused");
-        assert_eq!(s.replay(command, &params).unwrap(), other.execute(command, &omitted).unwrap(), "{command}");
-        assert!(s.doc().unwrap().doc == other.doc().unwrap().doc, "{command}");
+        let base = s.execute("document.inspect", &json!({})).unwrap();
+        let mut patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "remove": [id]});
+        patch[key] = value;
+        let refused = s.execute("document.patch", &patch).unwrap_err().to_string();
+        assert!(refused.contains(&format!("`{key}`")), "{patch}: {refused}");
+        assert!(s.doc().unwrap().doc.node(crate::NodeId(id)).is_some(), "{patch}");
+        s.replay("document.patch", &patch).unwrap_or_else(|e| panic!("{patch}: {e}"));
+        assert!(s.doc().unwrap().doc.node(crate::NodeId(id)).is_none(), "{patch}");
     }
 }
 

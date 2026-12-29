@@ -157,14 +157,17 @@ fn lock(sizes: &Mutex<HashMap<PathBuf, Seen>>) -> MutexGuard<'_, HashMap<PathBuf
     sizes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The `maxSeconds` of a search for files, 60 when it is left out. A number outside 1 to 600 is an
-/// error, except in a saved step, where the nearest end is used as when it was recorded.
+/// The `maxSeconds` of a search for files, 60 when it is left out. A number outside 1 to 600 and a value of
+/// another type are errors, except in a saved step, which uses the nearest end or 60 as when it was recorded.
 pub(super) fn seconds_param(p: &Value, cmd: &str) -> Result<f64> {
+    if super::is_reading_saved_step() {
+        return Ok(p.get("maxSeconds").and_then(Value::as_f64).map_or(60.0, |seconds| seconds.clamp(1.0, 600.0)));
+    }
     let seconds = super::number_or(p, "maxSeconds", 60.0, cmd)?;
-    if !(1.0..=600.0).contains(&seconds) && !super::is_reading_saved_step() {
+    if !(1.0..=600.0).contains(&seconds) {
         return Err(bad(cmd, format!("`maxSeconds` must be from 1 to 600, not {seconds}")));
     }
-    Ok(seconds.clamp(1.0, 600.0))
+    Ok(seconds)
 }
 
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
@@ -390,7 +393,7 @@ mod tests {
 
     #[test]
     fn a_saved_search_clamps_its_time_limit() {
-        for (seconds, expected) in [(0, 1.0), (900, 600.0)] {
+        for (seconds, expected) in [(json!(0), 1.0), (json!(900), 600.0), (json!("90"), 60.0), (json!(null), 60.0)] {
             let p = json!({"maxSeconds": seconds});
             let got = crate::cmd::reading_saved_step(true, || seconds_param(&p, "links.findFiles")).unwrap();
             assert_eq!(got, expected);

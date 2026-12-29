@@ -198,7 +198,7 @@ fn new_view(s: &mut Session, p: &Value) -> Result<Value> {
     if st.doc.views.len() >= SavedView::MAX {
         return Err(bad(C, format!("a document keeps at most {} views", SavedView::MAX)));
     }
-    let name = match super::text_param(p, "name", C)?.and_then(SavedView::clean_name) {
+    let name = match super::recorded_text(p, "name", C)?.and_then(SavedView::clean_name) {
         Some(n) => n,
         None => SavedView::default_name(&st.doc.views),
     };
@@ -221,7 +221,7 @@ fn has_views(s: &Session) -> std::result::Result<(), String> {
 
 fn edit_views(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "view.saved.edit";
-    let named = super::text_param(p, "name", C)?;
+    let named = super::recorded_text(p, "name", C)?;
     let (edits, one) = match super::list_param(p, "edits", C)? {
         Some(list) => (list, false),
         None if named.is_some() => (std::slice::from_ref(p), true),
@@ -234,10 +234,10 @@ fn edit_views(s: &mut Session, p: &Value) -> Result<Value> {
         let name = str_param(e, "name").ok_or_else(|| bad(C, "missing name"))?;
         let i = before.iter().position(|v| v.name == name).ok_or_else(|| bad(C, format!("no view named `{name}`")))?;
         let Some(slot) = after.get_mut(i) else { continue };
-        if switch_or(e, "delete", false, C)? {
+        if super::recorded_switch_or(e, "delete", false, C)? {
             *slot = None;
         } else if let Some(v) = slot {
-            v.name = super::text_param(e, "newName", C)?.and_then(SavedView::clean_name).ok_or_else(|| bad(C, "give newName or delete"))?;
+            v.name = super::recorded_text(e, "newName", C)?.and_then(SavedView::clean_name).ok_or_else(|| bad(C, "give newName or delete"))?;
         }
     }
     let after: Vec<SavedView> = after.into_iter().flatten().collect();
