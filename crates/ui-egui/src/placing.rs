@@ -657,7 +657,7 @@ pub(crate) fn update(
     let name = job.name();
     let label = format!("Updating {name}");
     let notes = app.ui.status_notes.clone().filter(|(status, _)| keeps_notes && *status == app.ui.status);
-    let notes_on_cancel = notes.clone();
+    let (notes_on_cancel, sets) = (notes.clone(), app.ui.status_sets);
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
         let links = read.links().cloned();
@@ -672,22 +672,25 @@ pub(crate) fn update(
             if left && let Err(e) = run(app, p) {
                 app.status(e);
             }
-            show_notes_again(app, notes);
+            show_notes_again(app, notes, sets);
         };
         Ok(Read::Update(Box::new(read), Box::new(run)))
     };
     spawn_labeled(app, name, label, false, None, read)?;
     if let Some(started) = app.placing.pending.last_mut() {
         started.update = true;
-        started.on_cancel = Some(Box::new(move |app| show_notes_again(app, notes_on_cancel)));
+        started.on_cancel = Some(Box::new(move |app| show_notes_again(app, notes_on_cancel, sets)));
     }
     Ok(())
 }
 
-/// The status bar shows the message and notes of `notes` again, unless it shows another message.
-fn show_notes_again(app: &mut VectorcraftApp, notes: Option<(String, Vec<String>)>) {
+/// The status bar shows the message and notes of `notes` again, unless it shows another message. `sets` is
+/// [`crate::state::UiState::status_sets`] from when they were shown: what clears the message once it is
+/// out of date looks for it ([`crate::io::clear_notes_left`]).
+fn show_notes_again(app: &mut VectorcraftApp, notes: Option<(String, Vec<String>)>, sets: u64) {
     if let Some((status, notes)) = notes.filter(|_| app.ui.status.is_empty()) {
         crate::io::show_with_notes(app, status, notes);
+        app.ui.status_sets = sets;
     }
 }
 

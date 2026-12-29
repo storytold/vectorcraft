@@ -633,6 +633,7 @@ fn the_open_notes_show_again_after_the_question_about_modified_links() {
         let (mut app, id, _) = updating_app(&format!("update-notes-{what}"), true);
         crate::io::show_opened(&mut app, None, vec!["a note".into(), "another note".into()]);
         let opened = (app.ui.status.clone(), app.ui.status_notes.clone());
+        let left = Some((app.ui.status.clone(), app.ui.status_sets));
         assert_eq!(opened.1.as_ref().map(|(_, notes)| notes.len()), Some(2), "{what}: the open left notes");
         ok_update_question(&mut app, id);
         assert_eq!(app.ui.status, "Updating photo.png…", "{what}");
@@ -640,6 +641,9 @@ fn the_open_notes_show_again_after_the_question_about_modified_links() {
         assert!(app.placing.pending.is_empty(), "{what}");
         if shown_again {
             assert_eq!((app.ui.status.clone(), app.ui.status_notes.clone()), opened, "{what}");
+            // What showed them first can still clear them.
+            crate::io::clear_notes_left(&mut app, left);
+            assert_eq!(app.ui.status, "", "{what}: cleared");
         } else {
             assert_eq!(app.ui.status, "no such file", "{what}");
         }
