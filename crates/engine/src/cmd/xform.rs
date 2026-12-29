@@ -252,7 +252,7 @@ pub(super) fn transform_for_distort(n: &mut Node, xf: Affine, warp_child: &dyn F
 /// [`transform_for_distort`] of `n` in the scope `outer`.
 fn distort_whole(n: &mut Node, xf: Affine, warp_child: &dyn Fn(&Node) -> bool, outer: MaskScope) -> Result<()> {
     check_affine_images(n, xf, warp_child, outer)?;
-    outer.transform(n, xf, false);
+    outer.transform(n, xf, Scaling::default().for_edit());
     Ok(())
 }
 

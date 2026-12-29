@@ -16,7 +16,7 @@ use super::clipboard::SwatchChoices;
 use super::{
     CommandSpec, Result, Session, always, bad, can_clear_history, can_redo, can_undo, check_numbers, checked_ids_param, clock_date, cmd, date_param,
     f64_req, finite_numbers, has_clipboard, has_doc, has_selection, has_selection_guides_or_artboard_tool, has_selection_or_guides, index, number_or,
-    object_param, ok, point_param, str_param, switch_or, u64_req,
+    object_param, ok, optional_point, str_param, switch_or, u64_req,
 };
 use crate::{Clipboard, DocState, EngineError, SourceLayer, inspect};
 
@@ -2152,17 +2152,41 @@ fn onto_artboards(doc: &Document, targets: Option<&[usize]>, clip: &Clipboard) -
     rects.iter().map(|o| Affine::translate(*o - src)).collect()
 }
 
+/// The `center` that `p` gives a paste of `mode`, for the modes that take one.
+fn paste_center(p: &Value, mode: PasteMode, cmd: &str) -> Result<Option<craft_geom::Point>> {
+    match mode {
+        PasteMode::Offset | PasteMode::Library => optional_point(p, "center", cmd),
+        _ => Ok(None),
+    }
+}
+
+/// The `artboardsAt` that `p` gives Paste.
+fn paste_artboards_at(p: &Value, cmd: &str) -> Result<Option<craft_geom::Point>> {
+    p.get("artboardsAt")
+        .map(|v| finite_numbers::<2>(v).map(|[x, y]| craft_geom::Point::new(x, y)).ok_or_else(|| bad(cmd, "`artboardsAt` must be [x, y]")))
+        .transpose()
+}
+
+/// Checks `swatchConflict` and `profileMismatch` for Edit paste commands, and `center`, `artboardsAt`,
+/// `dx`, and `dy` for Paste and Paste without Formatting. Errors name the requested command `id`.
+pub fn check_paste(id: &str, p: &Value) -> Result<()> {
+    match id {
+        "edit.paste" | "edit.pasteWithoutFormatting" => {
+            check_numbers(p, &["dx", "dy"], id)?;
+            paste_center(p, PasteMode::Offset, id)?;
+            paste_artboards_at(p, id)?;
+        }
+        "edit.pasteInFront" | "edit.pasteInBack" | "edit.pasteInPlace" | "edit.pasteOnAllArtboards" => {}
+        _ => return Ok(()),
+    }
+    super::clipboard::check_paste_answers(p, id)
+}
+
 /// Insert clipboard resources atomically in the active editable context using the requested placement mode.
 fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, choices: &SwatchChoices) -> Result<Value> {
     let off = s.prefs.paste_offset;
-    let boards_at = match p.get("artboardsAt") {
-        Some(v) if mode == PasteMode::Offset => Some(
-            point_param(p, "artboardsAt")
-                .filter(|c| v.as_array().is_some_and(|a| a.len() == 2) && c.x.is_finite() && c.y.is_finite())
-                .ok_or_else(|| bad("edit.paste", "`artboardsAt` must be [x, y]"))?,
-        ),
-        _ => None,
-    };
+    let boards_at = if mode == PasteMode::Offset { paste_artboards_at(p, "edit.paste")? } else { None };
+    let center = paste_center(p, mode, "edit.paste")?;
     let targets = match mode {
         PasteMode::Front => paste_targets(s, p, "edit.pasteInFront")?,
         PasteMode::Back => paste_targets(s, p, "edit.pasteInBack")?,
@@ -2223,7 +2247,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         None
     };
     // The point the objects are centered on, once the import below shows the bounds they have here.
-    let center = point_param(p, "center").filter(|_| boards.is_none() && matches!(mode, PasteMode::Offset | PasteMode::Library));
+    let center = center.filter(|_| boards.is_none());
     let mut placements: Vec<Affine> = match (mode, boards) {
         (_, Some((_, dv))) => vec![Affine::translate(dv)],
         (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match center {

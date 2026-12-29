@@ -589,7 +589,7 @@ pub(super) const TRANSFORM_SWITCHES: [&str; 13] = [
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
 /// `masks` is for all the objects of the edit, which go on sharing their opacity masks.
 pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool, masks: &mut TransformedMasks) -> bool {
-    let sc = Scaling { start_corner_axes: true, ..sc };
+    let sc = sc.for_edit();
     if objects {
         n.transform_with(xf, sc, masks);
         return super::pixelgrid::keep_pixel_aligned_with(n, sc, masks);
@@ -694,7 +694,7 @@ pub(crate) fn transform_node_in_frame(
     if !objects || frame == Affine::IDENTITY {
         return transform_node(n, stored, sc, objects, masks);
     }
-    let sc = Scaling { start_corner_axes: true, ..sc };
+    let sc = sc.for_edit();
     if sc.repeater_extent != RepeaterExtent::Whole && sc.patterns {
         n.transform_with(stored, Scaling { pattern_frame: Some(frame), ..sc }, masks);
     } else {
