@@ -3,7 +3,7 @@ use super::document::{BindingRef, holds_wrap_object, is_wrap_object, slot_frame,
 use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::{MASK_NOT_CLIPPED, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, is_painted};
 use super::masks::{copy_weight, fill_weight};
-use super::ops::{check_left_for, is_opaque, keep_contents, paints_apart, path_rule, put_mask, show_look_members, take_attributes, takes_room};
+use super::ops::{check_left_for, is_opaque, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::profile::{Foreign, ForeignColors};
 use super::types::{
     AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PendingEnvelope, PluginEnded, SetFor,
@@ -1796,8 +1796,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Splits the final group if it only applies an opacity mask and its second child is a type slot that can clip.
-    /// Both children keep their compositing settings and inherit the group's visibility, lock, and mask.
-    /// The copied mask art counts toward the object limit.
+    /// Both children keep their compositing settings and inherit the group's visibility, lock, and mask. An image look
+    /// whose alpha channel is its mask stays in the group, which has the mask. The copied mask art counts toward the
+    /// object limit.
     fn look_beside_type(&mut self, kids: &mut Vec<Node>) -> Result<(), String> {
         let Some(group) = kids.last().filter(|n| self.text_looks.contains_key(&n.id) && is_opaque(n)) else { return Ok(()) };
         let Some(mask) = &group.extras().mask else { return Ok(()) };
@@ -1805,13 +1806,24 @@ impl<'a> Reader<'a> {
         if !is_type_slot(text) {
             return Ok(());
         }
-        let [mut look, mut text] = [look, text].map(|n| {
-            let mut n = Node::clone(n);
+        let masked = |n: &Node| {
+            let mut n = n.clone();
             (n.visible, n.locked) = (group.visible, group.locked);
+            n.extras_mut().mask = Some(mask.clone());
             n
-        });
-        put_mask(&mut look, mask.clone(), &self.alpha_masked);
-        text.extras_mut().mask = Some(mask.clone());
+        };
+        let text = masked(text);
+        let look = if self.alpha_masked.contains(&look.id) {
+            let mut around = group.clone();
+            if let Some(held) = around.children_mut() {
+                held.truncate(1);
+            }
+            around
+        } else {
+            masked(look)
+        };
+        let own = self.own_states.get(&group.id).map(|own| (look.id, *own));
+        self.own_states.extend(own);
         let copied = self.copy_weight(&mask.art, 1);
         self.text_looks.remove(&group.id);
         kids.pop();
@@ -3277,7 +3289,7 @@ impl<'a> Reader<'a> {
         if holds_text_slot(read, 0) || masks_with_text_slot(read, 0) {
             self.copy_type(read, copy, depth);
         }
-        self.drawn_looks += put_looks_in(copy, whole, &mut drawn, depth);
+        self.drawn_looks += put_looks_in(copy, whole, &mut drawn, depth, &mut self.alpha_masked);
     }
 
     /// [`Self::copy_slots`] for the text slots of `copy`, which goes `level` deep in the document.
@@ -3329,7 +3341,7 @@ impl<'a> Reader<'a> {
             };
             let mut look = self.copy_of(&read);
             let mut drawn = self.copy_masked_looks(&read, &look);
-            self.drawn_looks += put_looks_in(&mut look, false, &mut drawn, slot_level);
+            self.drawn_looks += put_looks_in(&mut look, false, &mut drawn, slot_level, &mut self.alpha_masked);
             self.warped_slots.insert(slot, self.warped_type.len());
             self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
@@ -3370,7 +3382,7 @@ impl<'a> Reader<'a> {
         let none = std::collections::BTreeMap::new();
         for (from, to) in kept {
             let Some(look) = self.masked_looks.get(&from).cloned() else { continue };
-            let fits = takes_room(&look, &none, &mut self.looks_room);
+            let fits = takes_room(&look, &none, &mut self.looks_room, &self.alpha_masked);
             let look = self.copy_of(&look);
             if fits {
                 self.masked_looks.insert(to, look);
@@ -6348,10 +6360,11 @@ mod tests {
         let mut kids = vec![group];
         assert_eq!(reader.clipping_type(&mut kids).unwrap(), Some(slot_id));
         let [look, slot] = kids.as_slice() else { panic!("{kids:#?}") };
-        let alpha = look.extras().mask.as_ref().unwrap();
-        assert_eq!(alpha.art.id, NodeId(3));
-        assert_eq!(alpha.art.extras().mask.as_ref().unwrap().art.id, NodeId(5));
-        assert_eq!(slot.extras().mask.as_ref().unwrap().art.id, NodeId(5));
+        let art = |n: &Node| n.extras().mask.as_ref().unwrap().art.id;
+        assert_eq!((nesting_of(look), art(look)), ("group(1)".into(), NodeId(5)));
+        let image = &look.children().unwrap()[0];
+        assert_eq!((image.id, art(image)), (NodeId(1), NodeId(3)));
+        assert_eq!(art(slot), NodeId(5));
     }
 
     #[test]

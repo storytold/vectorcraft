@@ -39,7 +39,7 @@ use vectorcraft_doc::live::{
 };
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Arrowhead, CustomArrowhead, Document, Effect, ImageBlob, Knockout, LayerColor, LineCap, Node, NodeId, NodeKind,
-    OpacityMask, PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes,
+    PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes,
 };
 use vectorcraft_effects::EffectWork;
 use vectorcraft_render::Rendered;
@@ -47,6 +47,7 @@ use vectorcraft_render::Rendered;
 use super::image_look::without_raster_effects;
 use super::masked_type::{Around, InMask, compared_in_masks, fits, objects_in_masks, replace_in_masks, with_looks_in};
 use super::obj::{Obj, V};
+use super::read::{mask_for_look, put_mask};
 use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black};
 
 /// The plugin that writes envelopes.
@@ -1752,6 +1753,8 @@ pub struct WarpedType {
     /// with drawn looks put back in them. Whether a mask shows, and so whether the page shows the
     /// difference, is known once the layers are read ([`Self::settle_masked`]).
     pub(super) masked: BTreeMap<NodeId, Node>,
+    /// The images whose alpha channel is their opacity mask, those in the looks included.
+    pub(super) alpha_masked: HashSet<NodeId>,
     pub(super) envelopes: Vec<TypedEnvelope>,
     pub(super) checks: usize,
     pub(super) spent: Spent,
@@ -2245,7 +2248,7 @@ impl WarpedType {
         restyled: &mut Vec<Rect>,
     ) -> (usize, usize) {
         let non_printing = self.non_printing;
-        let Self { looks, checks, spent, pages, masked: waiting, .. } = self;
+        let Self { looks, checks, spent, pages, masked: waiting, alpha_masked, .. } = self;
         let looks = std::mem::take(looks);
         if !looks.is_empty() {
             spent.keep_type_shares();
@@ -2278,9 +2281,7 @@ impl WarpedType {
             // object taken apart that waits to be compared with its own look.
             let clips_apart = clips && !(draws_letters_alone(text) && clips_as_painted(&look, 0) && !holds_one_of(&look, waiting));
             let name = text.name.clone();
-            let mut look_masked = false;
-            look.walk(&mut |n| look_masked |= n.extras().mask.is_some());
-            let mask = whole.extras().mask.clone().filter(|_| !look_masked);
+            let mask = mask_for_look(&look, &whole, alpha_masked);
             let mut alike = false;
             if *checks > 0 {
                 *checks -= 1;
@@ -2300,8 +2301,8 @@ impl WarpedType {
             if alike {
                 continue;
             }
-            if mask.is_some() {
-                look.extras_mut().mask = mask;
+            if let Some(mask) = mask {
+                put_mask(&mut look, mask, alpha_masked);
             }
             if clips_apart || in_mask && !fits(&look, depth) {
                 kept += 1;
@@ -2350,7 +2351,7 @@ impl WarpedType {
             return 0;
         }
         let mut found = objects_in_masks(&doc.layers, aside, &masked.keys().copied().collect(), self.non_printing);
-        let compared = compared_in_masks(&doc.layers, &masked, self.non_printing);
+        let compared = compared_in_masks(&doc.layers, &masked, self.non_printing, &self.alpha_masked);
         let layer = doc.alloc_id();
         let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[], ppi: doc.raster_effects_ppi };
         let mut looks = HashMap::new();
@@ -2361,7 +2362,7 @@ impl WarpedType {
             let Some(look) = masked.get(id).filter(|_| matches!(f.node.kind, NodeKind::Image(_))) else { continue };
             if f.node.appearance.effects.iter().any(|e| !vectorcraft_effects::is_geometry(&e.id)) {
                 let mut image = without_raster_effects(&f.node, &f.node.appearance);
-                if let Some(mask) = mask_for(&f.node, look) {
+                if let Some(mask) = mask_for_look(look, &f.node, &self.alpha_masked) {
                     image.extras_mut().mask = Some(mask);
                 }
                 bare.insert(*id, image);
@@ -2380,13 +2381,13 @@ impl WarpedType {
             let placed = with_looks_in(&shown, &mut looks);
             let (mut live, mut drawn) = (placed.unwrap_or(shown), look.clone());
             // The mask would be on either, so what it covers is compared too.
-            if mask_for(&whole, &look).is_some() {
+            if mask_for_look(&look, &whole, &self.alpha_masked).is_some() {
                 live.extras_mut().mask = None;
             }
             for n in [&mut live, &mut drawn] {
                 (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
             }
-            take_place(&mut look, &whole);
+            take_place(&mut look, &whole, &self.alpha_masked);
             let stays = !can_go || !fits(&look, depth);
             let alike = checks > 0 && alike_on_pages(&live, &drawn, layer, &shared, &self.pages, &mut self.spent, stays);
             checks = checks.saturating_sub(1);
@@ -2408,18 +2409,12 @@ fn holds_one_of(n: &Node, masked: &BTreeMap<NodeId, Node>) -> bool {
     holds
 }
 
-/// The opacity mask of `whole`, which `look`, its drawn look, takes with its place unless it has masks.
-pub(super) fn mask_for(whole: &Node, look: &Node) -> Option<Box<OpacityMask>> {
-    let mut masked = false;
-    look.walk(&mut |n| masked |= n.extras().mask.is_some());
-    whole.extras().mask.clone().filter(|_| !masked)
-}
-
 /// `look`, the drawn look of `whole`, takes its place: its name, visibility, lock, transparency, text
-/// wrap, attributes, perspective plane and opacity mask ([`mask_for`]). The look keeps its own id.
-pub(super) fn take_place(look: &mut Node, whole: &Node) {
-    if let Some(mask) = mask_for(whole, look) {
-        look.extras_mut().mask = Some(mask);
+/// wrap, attributes, perspective plane and, where the look needs it, opacity mask ([`mask_for_look`]).
+/// `alpha_masked` has the images whose alpha channel is their opacity mask. The look keeps its own id.
+pub(super) fn take_place(look: &mut Node, whole: &Node, alpha_masked: &HashSet<NodeId>) {
+    if let Some(mask) = mask_for_look(look, whole, alpha_masked) {
+        put_mask(look, mask, alpha_masked);
     }
     look.name = whole.name.clone().or(look.name.take());
     (look.visible, look.locked, look.opacity, look.blend) = (whole.visible, whole.locked, whole.opacity, whole.blend);
@@ -5040,6 +5035,66 @@ mod tests {
         }
     }
 
+    /// The look that takes the place of an object in a mask takes the object's own opacity mask too where one
+    /// of its two pieces has none, and leaves it out where both have one.
+    #[test]
+    fn a_look_in_a_mask_takes_the_mask_that_its_pieces_do_not_all_have() {
+        // GUARDS: one masked piece in the look was enough for the object's mask to go.
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (masked_pieces, takes) in [(1, true), (2, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (mut live, mut look) = square_and_look(&mut doc, 20.0);
+            let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            let art = Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(page), white));
+            let mask = masked_square(&mut doc, &art).extras().mask.clone();
+            for piece in look.children_mut().unwrap().iter_mut().take(masked_pieces) {
+                Arc::make_mut(piece).extras_mut().mask = mask.clone();
+            }
+            live.extras_mut().mask = mask;
+            let id = live.id;
+            let mut warped = WarpedType { pages: vec![page], masked: BTreeMap::from([(id, look)]), ..Default::default() };
+            let object = masked_square(&mut doc, &Arc::new(live));
+            doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+            assert_eq!(warped.settle_masked(&mut doc, &mut []), 1, "{masked_pieces}");
+            let taken = mask_of(&doc.layers[0].children().unwrap()[0]);
+            assert_eq!((taken.id, taken.children().map(Vec::len)), (id, Some(2)), "{masked_pieces}");
+            assert_eq!(taken.extras().mask.as_ref().map(|m| m.art.id), takes.then_some(art.id), "{masked_pieces}");
+        }
+    }
+
+    /// The look that takes the place of warped type on a layer takes the type's opacity mask where a piece of
+    /// it has none or only an image's alpha channel, and leaves it out where all its pieces have one.
+    #[test]
+    fn a_look_takes_the_mask_of_warped_type_that_its_pieces_do_not_all_have() {
+        // GUARDS: a masked piece or an alpha channel in the look was enough for the type's mask to go.
+        for (what, masked_pieces, alpha, takes) in
+            [("one masked piece", 1, false, true), ("two masked pieces", 2, false, false), ("alpha channels", 2, true, true)]
+        {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(50.0, 50.0), "TILT", Default::default()))));
+            let mut appearance = Appearance::default();
+            appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true });
+            text.appearance = appearance.into();
+            let slot = text.id;
+            let (_, mut look) = square_and_look(&mut doc, 20.0);
+            let [own, on_piece] = [(); 2].map(|()| Arc::new(square_node(doc.alloc_id().0, Some(1.0))));
+            let piece_mask = masked_square(&mut doc, &on_piece).extras().mask.clone();
+            text.extras_mut().mask = masked_square(&mut doc, &own).extras().mask.clone();
+            for piece in look.children_mut().unwrap().iter_mut().take(masked_pieces) {
+                Arc::make_mut(piece).extras_mut().mask = piece_mask.clone();
+            }
+            let pieces: Vec<NodeId> = look.children().unwrap().iter().map(|n| n.id).collect();
+            let mut warped = WarpedType::unchecked(vec![(slot, look)]);
+            warped.alpha_masked.extend(pieces.into_iter().filter(|_| alpha));
+            doc.insert(Some(doc.layers[0].id), 0, text).unwrap();
+            let settled = warped.settle_with(&mut doc, &mut [], |s| Some((s, s)), &BTreeSet::new(), &mut vec![]);
+            assert_eq!(settled, (1, 0), "{what}");
+            let taken = doc.node(slot).unwrap();
+            assert_eq!(taken.children().map(Vec::len), Some(2), "{what}");
+            assert_eq!(taken.extras().mask.as_ref().map(|m| m.art.id), takes.then_some(own.id), "{what}");
+        }
+    }
+
     /// Past the share of a page, an object that draws as its look keeps its appearance, and one that differs
     /// from it takes the look.
     #[test]
@@ -5091,7 +5146,7 @@ mod tests {
         warped.masked.extend([(art.id, inner_look), (outer.id, outer_look)]);
         let own = HashSet::from([art.id, outer.id]);
         let object = masked_square(&mut doc, &Arc::new(outer));
-        assert_eq!(compared_in_masks(&[Arc::new(object)], &warped.masked, false), own);
+        assert_eq!(compared_in_masks(&[Arc::new(object)], &warped.masked, false, &HashSet::new()), own);
     }
 
     /// Mask art that objects share can show both in an object that waits to be compared and outside it. An
@@ -5120,7 +5175,7 @@ mod tests {
             for (at, object) in [holder, other].into_iter().enumerate() {
                 doc.insert(Some(doc.layers[0].id), at, object).unwrap();
             }
-            assert_eq!(compared_in_masks(&doc.layers, &warped.masked, false), own, "{shows}");
+            assert_eq!(compared_in_masks(&doc.layers, &warped.masked, false, &HashSet::new()), own, "{shows}");
             warped.settle_masked(&mut doc, &mut []);
             assert_eq!(warped.spent.compared, own.len(), "{shows}");
         }

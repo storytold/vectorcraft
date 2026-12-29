@@ -68,7 +68,7 @@ impl Reader<'_> {
         }
         for (look, part) in looks.iter_mut().zip(parts) {
             // It is the part's object, with the part's name and attributes.
-            take_place(look, part);
+            take_place(look, part, &self.alpha_masked);
             (look.visible, look.locked, look.opacity, look.blend, look.knockout_shape) = (true, false, 1.0, BlendMode::Normal, false);
         }
         Some(WholeLook { looks: looks.into_iter().map(Arc::new).collect(), boxes, apart })
@@ -91,7 +91,7 @@ impl Reader<'_> {
             }
             return n;
         }
-        take_place(&mut look, &n);
+        take_place(&mut look, &n, &self.alpha_masked);
         // The page draws this look, so its comparison counts what is there. The boxes were added last.
         for b in boxes {
             if let Some(at) = self.restyled.iter().rposition(|(_, r)| *r == b) {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::super::brush;
 use super::art::{MESH_LINKS_LIMIT, four, sane, two};
@@ -777,7 +777,7 @@ impl<'a> Reader<'a> {
         };
         let mut read: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
         drop_commented_copies(&mut read, &sub.hidden_ids, &Default::default(), std::iter::empty());
-        let art: Vec<Arc<Node>> = read.iter().map(|n| Arc::new(self.copy_from(n, &sub.foreign_groups))).collect();
+        let art: Vec<Arc<Node>> = read.iter().map(|n| Arc::new(self.copy_from(n, &sub.foreign_groups, &sub.alpha_masked))).collect();
         // The objects of the art linked to graphic styles, and what the import fills its text slots
         // with, by their ids in the document.
         let typed = !(sub.slot_names.is_empty() && sub.slot_frames.is_empty() && sub.painted_frames.is_empty() && sub.type_clips.is_empty());
@@ -981,7 +981,7 @@ impl<'a> Reader<'a> {
             None => art,
         };
         let read_art = art;
-        let art = self.copy_from(&read_art, &sub.foreign_groups);
+        let art = self.copy_from(&read_art, &sub.foreign_groups, &sub.alpha_masked);
         self.remap_symbol_ids(&read_art, &art, &mut sub, head.pattern_space);
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
         if !head.parts.is_empty() {
@@ -1109,7 +1109,7 @@ impl<'a> Reader<'a> {
                 let copies = steps
                     .iter()
                     .map(|step| {
-                        let copy = self.copy_from(step, &sub.foreign_groups);
+                        let copy = self.copy_from(step, &sub.foreign_groups, &sub.alpha_masked);
                         pair_ids(step, &copy, &mut ids, 0);
                         Arc::new(copy)
                     })
@@ -1181,23 +1181,33 @@ impl<'a> Reader<'a> {
     /// included ([`Self::copy_from`]).
     pub(super) fn copy_of(&mut self, read: &Node) -> Node {
         let foreign = std::mem::take(&mut self.foreign_groups);
-        let copy = self.copy_from(read, &foreign);
+        let alpha_masked = std::mem::take(&mut self.alpha_masked);
+        let copy = self.copy_from(read, &foreign, &alpha_masked);
         let copied = std::mem::replace(&mut self.foreign_groups, foreign);
         self.foreign_groups.extend(copied);
+        let copied = std::mem::replace(&mut self.alpha_masked, alpha_masked);
+        self.alpha_masked.extend(copied);
         copy
     }
 
-    /// A copy of `read`, art of the reader that has the groups of non-native art `foreign` by their ids,
-    /// with ids of this document, those of the art of its opacity masks included. The groups of
-    /// non-native art in it are known by those ids here too ([`Reader::foreign_groups`]).
-    fn copy_from(&mut self, read: &Node, foreign: &HashMap<NodeId, Foreign>) -> Node {
+    /// A copy of `read`, art of the reader that has the groups of non-native art `foreign` by their ids and
+    /// the images `alpha_masked`, with ids of this document, those of the art of its opacity masks included.
+    /// Those groups and images in it are known by those ids here too ([`Reader::foreign_groups`],
+    /// [`Reader::alpha_masked`]).
+    fn copy_from(&mut self, read: &Node, foreign: &HashMap<NodeId, Foreign>, alpha_masked: &HashSet<NodeId>) -> Node {
         let mut copy = self.doc.reid(read);
         self.reid_masks(&mut copy, 0);
-        if !foreign.is_empty() {
+        if !foreign.is_empty() || !alpha_masked.is_empty() {
             let mut ids = HashMap::new();
             pair_ids(read, &copy, &mut ids, 0);
-            let groups = ids.into_iter().filter_map(|(id, copies)| Some((copies, foreign.get(&id)?)));
-            self.foreign_groups.extend(groups.flat_map(|(copies, art)| copies.into_iter().map(|id| (id, art.clone()))));
+            for (id, copies) in ids {
+                if alpha_masked.contains(&id) {
+                    self.alpha_masked.extend(copies.iter().copied());
+                }
+                if let Some(art) = foreign.get(&id) {
+                    self.foreign_groups.extend(copies.into_iter().map(|id| (id, art.clone())));
+                }
+            }
         }
         copy
     }
@@ -1307,7 +1317,7 @@ impl<'a> Reader<'a> {
             && sub.frames.len() == 1
             && sub.doc.images.is_empty();
         let Some(frame) = sub.frames.pop().filter(|f| whole && !f.children.is_empty()) else { return };
-        let mut art: Vec<Arc<Node>> = frame.children.iter().map(|n| Arc::new(self.copy_from(n, &sub.foreign_groups))).collect();
+        let mut art: Vec<Arc<Node>> = frame.children.iter().map(|n| Arc::new(self.copy_from(n, &sub.foreign_groups, &sub.alpha_masked))).collect();
         let node = match art.len() {
             1 => art.pop().map(Arc::unwrap_or_clone),
             _ => Some(Node::group(self.doc.alloc_id(), art)),
@@ -1929,7 +1939,8 @@ mod tests {
     }
 
     /// A copy of a group of non-native art is known as one too, also in opacity mask art that two objects
-    /// share, whether the art is a definition's, whose ids are its own, or this document's.
+    /// share, whether the art is a definition's, whose ids are its own, or this document's. The images whose
+    /// alpha channel is their opacity mask are known by the ids of their copies in the same way.
     #[test]
     fn copies_of_non_native_art_are_known_by_their_new_ids() {
         let shared = Arc::new(Node::group(NodeId(1), vec![]));
@@ -1951,12 +1962,14 @@ mod tests {
             ids.sort_unstable();
             ids
         };
-        let copy = reader.copy_from(&read, &HashMap::from([1, 2].map(|id| (NodeId(id), Foreign::Members(None)))));
+        let foreign = HashMap::from([1, 2].map(|id| (NodeId(id), Foreign::Members(None))));
+        let copy = reader.copy_from(&read, &foreign, &HashSet::from([1, 2].map(NodeId)));
         assert_eq!(known(&reader), places(&copy));
         let again = reader.copy_of(&copy);
         let mut both = [places(&copy), places(&again)].concat();
         both.sort_unstable();
         assert_eq!(known(&reader), both);
+        assert_eq!(reader.alpha_masked, both.into_iter().collect::<HashSet<NodeId>>());
     }
 
     /// An object linked to a graphic style in opacity mask art that two objects of a symbol share stays
