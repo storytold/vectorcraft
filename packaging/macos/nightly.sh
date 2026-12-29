@@ -3,7 +3,8 @@
 #
 #   $DIST/vectorcraft-<version>-macos-$ARCH-nightly.zip   VectorCraft Nightly.app, unsigned
 #
-# Usage: packaging/macos/nightly.sh --arch aarch64|x86_64
+# Usage: packaging/macos/nightly.sh --arch aarch64|x86_64 [--stage all|libraries|link|package|link-package]
+# --stage builds or packages a part of it (../build-stage.sh); the default does all of it.
 #
 # Required env (nightly-common.sh): VECTORCRAFT_BUILD_CHANNEL=nightly-v1, VECTORCRAFT_VERSION,
 # VECTORCRAFT_BUILD_SHA, VECTORCRAFT_BUILD_DATE, absolute CARGO_TARGET_DIR and DIST; CRAFT_FONTS_DIR optional.
@@ -13,10 +14,12 @@
 # runs on the signed bundle (nightly-verify.sh).
 set -euo pipefail
 ARCH=
+BUILD_STAGE=all
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) [[ $# -ge 2 ]] || { echo 'missing --arch value' >&2; exit 2; }; ARCH="$2"; shift 2 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    --stage) [[ $# -ge 2 ]] || { echo 'missing --stage value' >&2; exit 2; }; BUILD_STAGE="$2"; shift 2 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "unsupported nightly argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -30,12 +33,13 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   exit 2
 }
 nightly_refuse_signing_env
-nightly_init macos "$ARCH" "$ARCH-apple-darwin"
+nightly_init macos "$ARCH" "$ARCH-apple-darwin" "$BUILD_STAGE"
 # Keep in sync with LSMinimumSystemVersion in Info.plist.in (as package.sh).
 export MACOSX_DEPLOYMENT_TARGET=11.0
 OUTPUT="$DIST/vectorcraft-$VERSION-macos-$ARCH-nightly.zip"
 [[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || nightly_die 'refusing to replace an existing nightly archive'
 nightly_compile_gui
+if stage_ends_before_packaging; then exit 0; fi
 
 APP="$NIGHTLY_WORK/stage/$MAC_NIGHTLY_APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/docs"
