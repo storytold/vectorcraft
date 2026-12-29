@@ -736,6 +736,14 @@ impl KeptFile {
         }
     }
 
+    /// The same file for a later read, which goes on when it is gone from its path by then.
+    fn detached(self) -> Self {
+        match self {
+            Self::OnDisk(file) => Self::OnDisk(file.again_without_path().map_or(file, Arc::new)),
+            bytes => bytes,
+        }
+    }
+
     fn given(&self) -> Given<'_> {
         match self {
             Self::Bytes(bytes) => Given::Bytes(bytes),
@@ -1350,31 +1358,34 @@ pub(crate) fn pdf_art(
 
 /// A thumbnail document of the requested zero-based page, with the same artwork and frame as File Place.
 /// A `file` the caller shares is read without a copy of it.
+/// If a page in the file can't be read, this returns the error File Place gives when it reads that page.
 pub fn pdf_preview_document<'a>(
     name: &str,
     file: impl Into<fileio::FileBytes<'a>>,
     path: Option<&str>,
     page: usize,
     opts: &fileio::LoadOptions,
-) -> Option<Document> {
+) -> Result<Document> {
+    const C: &str = "file.place";
+    let page_number = page.checked_add(1).ok_or_else(|| bad(C, "page must be a whole number from 1"))?;
     let art = pdf_art(
         name,
         (file.into(), None, true),
         Some(super::links::LinkBase::file(path)),
-        page.checked_add(1)?,
+        page_number,
         opts.clone(),
         opts.crop == CropTo::Bounding,
-        "file.place",
-    )
-    .ok()?;
+        C,
+    )?;
     let mut doc = art.doc;
-    let mut board = doc.artboards.get(if art.editing_data { page } else { 0 })?.clone();
+    let board = doc.artboards.get(if art.editing_data { page } else { 0 });
+    let mut board = board.ok_or_else(|| bad(C, "the document has no artboards"))?.clone();
     board.rect = art.frame;
     doc.artboards = vec![board];
     let layer = doc.add_layer(None);
-    doc.children_mut(Some(layer)).ok()?.extend(art.nodes.into_iter().map(Arc::new));
+    doc.children_mut(Some(layer))?.extend(art.nodes.into_iter().map(Arc::new));
     // The frame is measured without these sublayers.
-    Some(match doc.without_template_sublayers() {
+    Ok(match doc.without_template_sublayers() {
         Cow::Owned(drawn) => drawn,
         Cow::Borrowed(_) => doc,
     })
@@ -1989,6 +2000,7 @@ impl PlaceJob {
             self.reads_path = self.file.is_some();
         }
         let (loaded, psd, inks) = self.decode()?;
+        self.file = self.file.take().map(KeptFile::detached);
         if !given && inks.is_none() && loaded.format.id != "hpgl" {
             self.first = self.file.take().filter(|_| loaded.board.is_some());
         }
@@ -2107,34 +2119,6 @@ fn lost_images(first: &Art, second: &Art, path: Option<&str>) -> bool {
 }
 
 impl PlaceRead {
-    /// The art fitted into `room` when its natural size is wider or higher than that, as `rect` fits it. Art that fits
-    /// already keeps its size, and so does a place that says where or in whose place the art goes (`at`, `rect`,
-    /// `replace`). An HP-GL plot is measured with every page, also those that [`PlaceJob::read`] left out at the canvas's
-    /// edge, and is read again for that. An error when it can't be, or when the work is canceled.
-    pub fn shrunk_into(mut self, room: Rect) -> Result<Self> {
-        let is_larger = |natural: Rect| natural.width() > room.width() || natural.height() > room.height();
-        let placed = self.job.old.is_some() || ["at", "rect"].iter().any(|key| self.job.params.get(key).is_some_and(|v| !v.is_null()));
-        let plot = self.loaded.format.id == "hpgl";
-        if placed || !(plot || is_larger(self.loaded.natural)) {
-            return Ok(self);
-        }
-        self.job.params["rect"] = json!([room.x0, room.y0, room.width(), room.height()]);
-        if plot {
-            // With `rect` the reader keeps every page, as it does when the journal is replayed.
-            crate::cancel::check()?;
-            let (loaded, psd, inks) = self.job.decode()?;
-            crate::cancel::check()?;
-            if is_larger(loaded.natural) {
-                self.reader_warnings = loaded.warnings.len();
-                self.psd_uses_cmyk_context = psd.uses_cmyk_context;
-                (self.loaded, self.slices, self.inks) = (loaded, psd.slices, inks);
-            } else if let Some(params) = self.job.params.as_object_mut() {
-                params.remove("rect");
-            }
-        }
-        Ok(self)
-    }
-
     /// This read of a file that holds `bytes` from now on: what decoding it again reads (tests).
     #[cfg(test)]
     pub(crate) fn with_file_now(mut self, bytes: Vec<u8>) -> Self {
@@ -2286,10 +2270,20 @@ impl Session {
     /// the art is placed against the artboard under `at` as it is when [`Session::place_read`]
     /// places it.
     pub fn prepare_place(&self, params: &Value) -> Result<PlaceJob> {
-        let spec = super::find_command(PLACE).ok_or_else(|| super::params::unknown_command(PLACE))?;
-        super::params::check_file_values(PLACE, spec.params, params)?;
+        self.check_place_files(PLACE, params)?;
         has_doc(self).map_err(|why| EngineError::Disabled(PLACE.into(), why))?;
         prepare(self, params)
+    }
+
+    /// Checks the types of the files that `params` give the place command `id`. A saved step that is played can hold a
+    /// key the command no longer reads, which passes as it does when the command runs.
+    fn check_place_files(&self, id: &str, params: &Value) -> Result<()> {
+        let spec = super::find_command(id).ok_or_else(|| super::params::unknown_command(id))?;
+        if self.replaying() {
+            super::params::check_saved_file_values(id, spec.params, params)
+        } else {
+            super::params::check_file_values(id, spec.params, params)
+        }
     }
 
     /// Run `file.place` with the params of `read` as a command (checked and journaled as any
@@ -2936,8 +2930,7 @@ impl Session {
     /// `params` → what reads the files ([`QueueJob::read`]; on the
     /// desktop the Place dialog's OK with several files does this off the UI thread).
     pub fn prepare_place_queue(&self, params: &Value) -> Result<QueueJob> {
-        let spec = super::find_command(QUEUE).ok_or_else(|| super::params::unknown_command(QUEUE))?;
-        super::params::check_file_values(QUEUE, spec.params, params)?;
+        self.check_place_files(QUEUE, params)?;
         has_doc(self).map_err(|why| EngineError::Disabled(QUEUE.into(), why))?;
         check_switches(params, &["link", "template", "layers", "hiddenLayers", "importSlices"], QUEUE)?;
         check_numbers(params, &["thumbnail"], QUEUE)?;

@@ -431,9 +431,10 @@ impl MockupSpec {
     }
 }
 
-/// The handles of a grid of `cells` × `cells` whose smooth curves would turn back between two points,
-/// as they do where one cell is much shorter than the next: those of the smooth mesh, each at most
-/// half as long as its side of the cell. Empty, which is the smooth mesh, when no curve turns back.
+/// The handles of a grid of `cells` × `cells` whose smooth curves would run past the next point, as
+/// they do where one cell is much shorter than the next: those of the smooth mesh, each at most half as
+/// long as its side of the cell. Empty, which is the smooth mesh, when no handle is longer. They keep
+/// their directions: [`patches_fold`] finds a mesh that they turn over.
 fn short_handles(cells: u32, points: &[Point]) -> Vec<[Vec2; 4]> {
     let mut handles = smooth_handles(cells, cells, points);
     let width = cells as usize + 1;
@@ -767,6 +768,27 @@ mod tests {
         assert_eq!(mesh(&flat).1.len(), 81);
         let bent = MockupSpec { bend: [-0.9880422336003603, -0.7468409730466028], ..flat };
         assert_eq!(bent.envelope(&photo()).err(), Some(FOLDED));
+    }
+
+    /// Of three strong bends whose points do not turn over, two fold between their points. On the third
+    /// some edges only leave a point at more than a right angle to the next one, so it is drawn.
+    #[test]
+    fn a_strong_bend_is_refused_only_when_its_patches_fold() {
+        let corners = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(1.0, 1.0), Point::new(0.0, 1.0)];
+        let at = |x: f64, y: f64, width: f64, height: f64, rotation: f64| Placement { x, y, width, height, rotation };
+        let square = node(image(400, 400, Affine::IDENTITY));
+        for (bend, placement, folded) in [
+            ([0.8, -0.3], at(0.5, 0.2, 2.6, 2.6, 260.0), Some(FOLDED)),
+            ([0.9, -0.5], at(0.25, -0.75, 1.0, 0.5, 225.0), Some(FOLDED)),
+            (
+                [0.9462315279587412, -0.24293124558329304],
+                at(1.5424830990423795, 0.8111780941006732, 2.6386684226116173, 1.54594970266976, 13.0421),
+                None,
+            ),
+        ] {
+            let spec = MockupSpec { corners, aspect: 1.0, bend, relief: None, placement };
+            assert_eq!(spec.envelope(&square).err(), folded, "{bend:?}");
+        }
     }
 
     /// A file's surface that passes the checks of its values and still has no mesh on its photo.

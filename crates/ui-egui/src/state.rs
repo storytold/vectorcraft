@@ -416,8 +416,6 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("glyphs", "Glyphs", "dc-glyphs-panel"),
     #[cfg(not(target_arch = "wasm32"))]
     (crate::panels::FONTS_ID, "Fonts", "type"),
-    #[cfg(not(target_arch = "wasm32"))]
-    (crate::panels::ARTCRAFT_LIBRARY_ID, "ArtCraft Library", "image"),
     ("charStyles", "Character Styles", "type"),
     ("openType", "OpenType", "dc-touch-type"),
     ("paraStyles", "Paragraph Styles", "pilcrow"),
@@ -431,7 +429,6 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("separations", "Separations Preview", "printer"),
     ("imageTrace", "Image Trace", "image"),
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
-    (crate::artcraft_generate::ID, "Generate Image", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
     (crate::panels::find_replace_art::ID, "Advanced Find & Replace Art", "dc-find-replace-art"),
     (crate::panels::mockup::ID, "Mockup", "image"),
@@ -771,8 +768,6 @@ pub struct UiState {
     pub learn_practice: crate::panels::learn::Practice,
     /// The Learn panel's tutorials finished and steps marked done, saved with the preferences.
     pub learn_progress: crate::panels::learn::progress::Progress,
-    /// Preferences › ArtCraft Account: whether this app uses ArtCraft, on in a file that doesn't say.
-    pub artcraft: crate::artcraft_account::Settings,
     /// macOS: the bars, panels and documents are in one window ([`crate::application_frame`]).
     pub application_frame: bool,
     /// macOS: the app bar shows while the Application Frame is off.
@@ -1391,9 +1386,6 @@ pub struct UiState {
     /// Trace object again at once. Off, the changes wait in the panel until Trace applies them.
     #[serde(default = "yes")]
     pub image_trace_preview: bool,
-    /// AI Enlarge for an image that is not traced yet, as it was last set. An Image Trace object keeps its own setting.
-    #[serde(default = "yes")]
-    pub image_trace_enlarge: bool,
     /// The Glyphs panel's category, zoom and recent glyphs.
     #[serde(default)]
     pub glyphs_panel: craft::font_manager::glyphs::GlyphsPanelSettings,
@@ -1936,7 +1928,6 @@ impl Default for UiState {
             learn_locate: None,
             learn_practice: Default::default(),
             learn_progress: Default::default(),
-            artcraft: Default::default(),
             application_frame: true,
             application_bar: true,
             control_bar: false,
@@ -2108,7 +2099,6 @@ impl Default for UiState {
             symbols_view: Default::default(),
             image_trace_advanced: true,
             image_trace_preview: true,
-            image_trace_enlarge: true,
             glyphs_panel: Default::default(),
             fonts_panel: Default::default(),
             glyphs_font: None,

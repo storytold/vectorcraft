@@ -247,6 +247,7 @@ impl TextObject {
             whole_width: 1.0,
             list_count: 0,
             file_fonts: None,
+            placed_composite_fonts: None,
             source_lines: None,
             cap_height_lines: false,
             source_spacing: None,

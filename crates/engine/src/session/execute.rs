@@ -446,9 +446,22 @@ impl Session {
         r
     }
 
+    /// Whether these command-specific targets require only an open document.
+    pub(crate) fn names_its_target(&self, id: &str, params: &Value, has_given_ids: bool) -> bool {
+        let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+        match id {
+            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
+            "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
+            "type.changeCase" => !has_given_ids && has("selectedText"),
+            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
+            "object.mockup.make" => has("photo"),
+            "object.mockup.replaceArtwork" => has("id") || (has("ids") && cmd::mockup::selected_mockup(self).is_some()),
+            _ => false,
+        }
+    }
+
     /// Is command `id` available with `params`, which name the objects `given`? `selects_first` tells that it
-    /// selects those objects before it runs. Clear, Cut, Copy, Change Case and the commands of a graph or a
-    /// Mockup need only a document when their params name what they act on.
+    /// selects those objects before it runs.
     fn enabled_for_params(
         &mut self,
         spec: &CommandSpec,
@@ -457,17 +470,7 @@ impl Session {
         given: Option<Vec<NodeId>>,
         selects_first: bool,
     ) -> std::result::Result<(), String> {
-        let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
-        let names_its_target = match id {
-            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
-            "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
-            "type.changeCase" => given.is_none() && has("selectedText"),
-            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
-            "object.mockup.make" => has("photo"),
-            "object.mockup.replaceArtwork" => has("id") || (has("ids") && cmd::mockup::selected_mockup(self).is_some()),
-            _ => false,
-        };
-        if names_its_target {
+        if self.names_its_target(id, params, given.is_some()) {
             return cmd::has_doc(self);
         }
         if selects_first {
@@ -518,9 +521,11 @@ impl Session {
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again
         // as it runs, against the document the steps before it left (the effects `effect.setParams`
-        // edits). Of saved steps played with `replay`, only the files the command reads are checked.
+        // edits). Of saved steps played with `replay`, only the files the command reads and the way a
+        // Scribble's angle turns are checked, the latter in all steps of a batch before the first one.
         if self.replaying {
             cmd::params::check_saved_file_values(id, spec.params, params)?;
+            cmd::params::check_saved_scribble_angles(id, params)?;
         } else {
             self.check_params(id, params)?;
         }
@@ -633,6 +638,7 @@ impl Session {
         // the group of the document it starts in when it ends there too.
         let (doc, mut journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
+        let (art_before, art_from) = (self.next_art_ids(), journal);
         let stroke_before = self.action_studio_stroke_selection();
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
         // Colors are drawn and converted through the profiles of the document in front now, also
@@ -721,6 +727,7 @@ impl Session {
                 self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
                 self.journal.push((id.to_string(), p.clone()));
+                self.note_entry_art(&art_before, art_from);
                 // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
                 let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r));
@@ -1127,17 +1134,24 @@ impl Session {
     /// The journal from entry `start` on, as an action records it: without the params that only
     /// pin a replay to the original run ([`REPLAY_ONLY`]) or skip file output already written before a save.
     /// Omit preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
+    /// A step that names only art that earlier steps made while the journal was held
+    /// ([`crate::Journal::hold`]) says which steps made it, next to the ids ([`crate::action_art`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
-        self.journal
+        let first = start.max(self.journal.first_kept());
+        let mut steps: Vec<_> = self
+            .journal
             .since(start)
             .iter()
-            .filter(|(id, p)| Self::action_records(id, p))
-            .cloned()
-            .map(|(id, mut p)| {
-                strip_replay_only(&id, &mut p);
-                (id, p)
+            .enumerate()
+            .filter(|(_, (id, p))| Self::action_records(id, p))
+            .map(|(i, (id, p))| {
+                let mut p = p.clone();
+                strip_replay_only(id, &mut p);
+                (first + i, (id.clone(), p))
             })
-            .collect()
+            .collect();
+        crate::action_art::link(&self.journal, &mut steps);
+        steps.into_iter().map(|(_, step)| step).collect()
     }
 
     /// Whether an action records the journal entry `(id, params)`. The commands a canceled or replaced

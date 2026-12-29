@@ -346,6 +346,15 @@ impl Panel {
         self.after();
     }
 
+    /// Clicks the control named `name` with input the control channel injects, as an agent's click is.
+    pub fn click_injected(&mut self, name: &str) {
+        let at = self.find_aimed(name).center();
+        let window = craft::ui::runtime::windows::WindowHost::of(self.fixture.ctx());
+        window.inject_click(egui::ViewportId::ROOT, at, craft::behavior::PointerButton::Primary, 1, Default::default(), false);
+        self.fixture.run_injected();
+        self.after();
+    }
+
     /// The item named `name` of the open menu in the latest frame, where a control of the panel may have the same name.
     /// A row whose command has a checked state is a check box or radio item, checked or not. A picker's list
     /// (`ComboBox`, `Select`) shows its rows as list box options, so those are taken as menu items too.

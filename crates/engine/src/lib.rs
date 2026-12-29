@@ -12,6 +12,7 @@ use vectorcraft_font::{
     metadata as font_metadata, opentype as font_opentype, spacing as font_spacing, vertical as font_vertical,
 };
 
+pub mod action_art;
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
@@ -448,6 +449,11 @@ pub struct Session {
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
     /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<interaction::BatchStash>,
+    /// The art made by the steps played so far of an action that plays in several batches, for the
+    /// next one ([`Session::set_action_art`]).
+    pub(crate) action_art: Option<action_art::ActionArt>,
+    /// The art that the steps of the last journaled batch made while an action records.
+    pub(crate) step_art: Vec<action_art::BatchStepArt>,
     /// Pre-rotation pivot of the last `object.rotate` with an explicit `origin`, normalized to
     /// the target's oriented bounding box center and size: Action Studio records this as
     /// `originRel` instead of the artboard-space `origin`.
@@ -514,9 +520,6 @@ pub struct Session {
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
-    /// What enlarges a small image for a trace that an Image Trace command makes itself, when its
-    /// settings ask for it. `None` without one, or while nobody is signed in to use it.
-    pub trace_enlarger: Option<std::sync::Arc<dyn cmd::TraceEnlarger>>,
     /// What a [`cmd::CenterlineRun`] traced, until the next `addon.pathtools.centerline` takes it
     /// ([`cmd::CenterlineFound::hand_in`]).
     pub(crate) centerline_hand_off: Option<std::sync::Arc<cmd::CenterlineFound>>,

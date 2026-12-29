@@ -34,6 +34,8 @@ pub(super) struct Lexer<'a> {
     left: u64,
     /// The fewest bytes taken from `rest` at a time, while it has them.
     step: usize,
+    /// The place past which the skipped data of an instruction is not read on ([`Self::skip_until`]).
+    until: u64,
     /// Why the file couldn't be read to its end.
     error: Option<SourceError>,
     /// The file holds HP RTL or PCL raster image data.
@@ -44,7 +46,13 @@ impl<'a> Lexer<'a> {
     /// Borrows the complete input in memory and reads no additional bytes.
     pub(super) fn new(bytes: &'a [u8]) -> Self {
         let rest = Source::Borrowed(&[]).reader(0);
-        Self { window: Cow::Borrowed(bytes), at: 0, passed: 0, rest, left: 0, step: STEP, error: None, raster: false }
+        Self { window: Cow::Borrowed(bytes), at: 0, passed: 0, rest, left: 0, step: STEP, until: u64::MAX, error: None, raster: false }
+    }
+
+    /// From now on, an instruction whose data is skipped ends once the reader is past `place`, so that a
+    /// check of the first instructions doesn't read a long one to its end.
+    pub(super) fn skip_until(&mut self, place: u64) {
+        self.until = place;
     }
 
     /// The instructions of `file`: in place when it is in memory, through a window when it is on disk.
@@ -115,7 +123,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Skips matching bytes through the moving window.
+    /// Skips matching bytes through the moving window, up to the first window that ends past
+    /// [`Self::skip_until`]'s place.
     fn skip_while(&mut self, skip: impl Fn(u8) -> bool) {
         loop {
             if let Some(n) = self.unread().iter().position(|&c| !skip(c)) {
@@ -123,7 +132,7 @@ impl<'a> Lexer<'a> {
                 return;
             }
             self.at = self.window.len();
-            if !self.fill() {
+            if self.pos() > self.until || !self.fill() {
                 return;
             }
         }
@@ -132,7 +141,7 @@ impl<'a> Lexer<'a> {
     /// Skips up to and including the next `end`, or to the end of the file.
     fn skip_past(&mut self, end: u8) {
         self.skip_while(|c| c != end);
-        self.at += usize::from(!self.done());
+        self.at += usize::from(!self.unread().is_empty());
     }
 
     /// Whether everything has been read.
@@ -145,15 +154,26 @@ impl<'a> Lexer<'a> {
         self.passed + self.at as u64
     }
 
-    /// [`SharedLexer::op`].
+    /// Whether [`Self::skip_until`]'s place ended a skip before the bytes it skips did.
+    pub(super) fn is_cut(&self) -> bool {
+        self.pos() > self.until && self.unread().is_empty() && self.left > 0
+    }
+
+    /// [`SharedLexer::op`]. `None` too where the skip before it [is cut](Self::is_cut).
     pub(super) fn op(&mut self, strict: bool) -> Option<[u8; 2]> {
         self.skip_while(|c| (c < 0x20 && c != 0x1b) || matches!(c, b' ' | b',' | b';'));
+        if self.is_cut() {
+            return None;
+        }
         self.read(|lex| lex.op(strict))
     }
 
-    /// [`SharedLexer::number`].
+    /// [`SharedLexer::number`]. `None` too where the skip before it [is cut](Self::is_cut).
     pub(super) fn number(&mut self) -> Option<f64> {
         self.skip_while(|c| matches!(c, b' ' | b',' | b'\t' | b'\r' | b'\n' | 0));
+        if self.is_cut() {
+            return None;
+        }
         self.read(|lex| lex.number())
     }
 
@@ -178,19 +198,22 @@ impl<'a> Lexer<'a> {
     pub(super) fn params_have_numbers(&mut self) -> bool {
         let mut any = false;
         loop {
-            while self.number().is_some() {
+            while self.pos() <= self.until && self.number().is_some() {
                 any = true;
             }
-            if self.unread().first() != Some(&b'"') {
+            if self.pos() > self.until || self.unread().first() != Some(&b'"') {
                 return any;
             }
             self.quoted();
         }
     }
 
-    /// [`SharedLexer::closed_params`], right after an instruction's mnemonic.
+    /// [`SharedLexer::closed_params`], right after an instruction's mnemonic. They are read to their end, also
+    /// past [`Self::skip_until`]'s place.
     pub(super) fn closed_params(&mut self) -> bool {
+        let until = std::mem::replace(&mut self.until, u64::MAX);
         while self.number().is_some() {}
+        self.until = until;
         self.at > 0 && self.window.get(self.at - 1) == Some(&b';')
     }
 

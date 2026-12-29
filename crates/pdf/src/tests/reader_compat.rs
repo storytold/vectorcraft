@@ -86,11 +86,17 @@ pub(crate) fn text_pdf(content: &str) -> Vec<u8> {
 
 /// [`text_pdf`] with graphics state `/G` set by `state` (its entries, such as `/ca 0.5 /CA 0.5`).
 pub(crate) fn text_pdf_with(state: &str, content: &str) -> Vec<u8> {
+    text_pdf_with_widths(state, [600, 600, 600], content)
+}
+
+/// [`text_pdf_with`] where A, B and C are `widths` wide, in thousandths of an em. Inter's own widths are
+/// 690, 654 and 730: type is set as the file spaces it only where the file gives those.
+pub(crate) fn text_pdf_with_widths(state: &str, [a, b, c]: [u32; 3], content: &str) -> Vec<u8> {
     page(
         &format!("/Font << /F1 5 0 R >> /ExtGState << /G << {state} >> >>"),
         content.as_bytes(),
         &[
-            b"<< /Type /Font /Subtype /TrueType /BaseFont /Inter-Regular /Encoding /WinAnsiEncoding /FirstChar 65 /LastChar 67 /Widths [600 600 600] /FontDescriptor 6 0 R >>".to_vec(),
+            format!("<< /Type /Font /Subtype /TrueType /BaseFont /Inter-Regular /Encoding /WinAnsiEncoding /FirstChar 65 /LastChar 67 /Widths [{a} {b} {c}] /FontDescriptor 6 0 R >>").into_bytes(),
             b"<< /Type /FontDescriptor /FontName /Inter-Regular /Flags 32 /FontFile2 7 0 R >>".to_vec(),
             stream("", INTER),
         ],

@@ -643,6 +643,21 @@ pub(crate) fn paint_key(overrides: &[SymbolOverride]) -> PaintKey {
     overrides.iter().filter(|o| o.paints()).map(|o| (o.path.clone(), [extent(&o.fill), extent(&o.stroke)])).collect()
 }
 
+/// The objects of symbol art `art` that `overrides` show or hide by their opacity, by path and in the
+/// order of the paths: each one at 0% opacity in the art that gets more, with `true`, and each one with
+/// more that gets 0%, with `false`.
+pub(crate) fn opacity_switches(art: &Node, overrides: &[SymbolOverride]) -> Vec<(Vec<u32>, bool)> {
+    // The last override of an object counts, and a tint changes no opacity ([`SymbolOverride::apply`]).
+    let set = overrides.iter().filter(|o| o.tint.is_none());
+    let last: BTreeMap<&[u32], f32> = set.filter_map(|o| Some((o.path.as_slice(), o.opacity.filter(|v| v.is_finite())?))).collect();
+    let switched = last.into_iter().filter_map(|(path, opacity)| {
+        let shown = opacity > 0.0;
+        let stored = part(art, path)?.opacity > 0.0;
+        (shown != stored).then(|| (path.to_vec(), shown))
+    });
+    switched.collect()
+}
+
 /// What tells the overrides of two instances apart when the reach of the effects in their art is
 /// kept ([`crate::SymbolBoxes::effects_reach`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1790,6 +1805,32 @@ mod tests {
         assert_eq!(paints(&[0]), (green.clone(), red.clone()), "its own fill goes over the tint");
         assert_eq!(paints(&[1, 0]), (red.clone(), red));
         assert_eq!(paints(&[1, 1]), (blue, green), "the kept object");
+    }
+
+    /// Only an override that takes an object to 0% opacity or from it counts, the last one of an
+    /// object that has several, as they go on the art.
+    #[test]
+    fn opacity_switches_name_the_objects_that_overrides_show_or_hide() {
+        let mut faded = Node::clone(&square(2));
+        faded.opacity = 0.0;
+        let art = Node::group(NodeId(1), vec![Arc::new(faded), square(3)]);
+        let set = |path: &[u32], opacity: f32| SymbolOverride { path: path.to_vec(), opacity: Some(opacity), ..Default::default() };
+        let tint = SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), tint: Some(1.0), ..set(&[0], 1.0) };
+        let cases = [
+            (vec![set(&[1], 0.0), set(&[0], 0.5), set(&[], 0.0)], vec![(vec![], false), (vec![0], true), (vec![1], false)]),
+            (vec![set(&[0], 0.0), set(&[1], 0.5), set(&[], 1.0)], vec![]),
+            (vec![set(&[0], 1.0), set(&[0], -1.0)], vec![]),
+            (vec![set(&[0], 0.0), set(&[0], 1.0), set(&[0], f32::NAN)], vec![(vec![0], true)]),
+            (vec![tint, set(&[2], 0.0), set(&[1, 0], 0.0)], vec![]),
+        ];
+        for (overrides, switched) in cases {
+            assert_eq!(opacity_switches(&art, &overrides), switched, "{overrides:?}");
+            let mut shown = art.clone();
+            apply(&mut shown, &overrides);
+            for (path, visible) in switched {
+                assert_eq!(part(&shown, &path).unwrap().opacity > 0.0, visible, "{path:?} with {overrides:?}");
+            }
+        }
     }
 
     #[test]

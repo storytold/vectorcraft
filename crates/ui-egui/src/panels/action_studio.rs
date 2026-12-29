@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft::behavior::{DisplayOrder, EditEvent, IconId, ItemSource, Selection};
@@ -30,7 +30,7 @@ use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::style::StyleCx;
 use egui::{Color32, Rect, Ui};
 use serde_json::{Value, json};
-use vectorcraft_doc::{ActionStudio, Document, LiveNode, Lock};
+use vectorcraft_doc::{ActionStudio, Document, LiveEntry, LiveNode, Lock};
 
 use crate::VectorcraftApp;
 use crate::panels::actions::PlaybackSpeed;
@@ -55,9 +55,12 @@ pub struct ActionStudioUi {
     pub seen: u64,
     /// A group playback stepping through its entries, one at a time.
     pub playing: Option<LivePlaying>,
-    /// The number of entries played, pending announcement. The panel announces it in its own
+    /// The number of entries played since the last announcement. The panel announces it in its own
     /// window after drawing. If the panel is hidden, `advance_playback` announces it.
     pub played: Option<usize>,
+    /// A command-type pause change, or entries removed by unlocking, to announce in the panel's
+    /// window after drawing.
+    notice: Option<String>,
 }
 
 /// What screen readers hear when a playback of `count` entries ends.
@@ -65,10 +68,11 @@ fn played_text(count: usize) -> String {
     if count == 1 { tl!("1 item played").to_string() } else { crate::i18n::fmt(tl!("{n} items played"), &[("n", &count.to_string())]) }
 }
 
-/// Queues a nonzero playback count for announcement and requests a repaint when a UI context is available.
+/// Adds a nonzero playback count to the one waiting to be announced and requests a repaint when a UI context is
+/// available.
 fn queue_played(app: &mut VectorcraftApp, count: usize) {
     if count > 0 {
-        app.ui.action_studio_ui.played = Some(count);
+        *app.ui.action_studio_ui.played.get_or_insert(0) += count;
         if let Some(ctx) = app.ui_ctx.as_ref() {
             ctx.request_repaint();
         }
@@ -98,6 +102,9 @@ struct Row {
     name: String,
     detail: String,
     lock: Lock,
+    /// Whether recording of the entry's command is paused, by this entry or by another one of
+    /// the same command. Always false for a group.
+    paused: bool,
     /// A paint entry's recorded colour, for its swatch and editor.
     swatch: Option<Swatch>,
     /// An effect entry's effect id, when the catalog still holds it.
@@ -153,55 +160,64 @@ fn entry_display_name<'a>(name: &'a str, command: &str) -> &'a str {
 
 /// The rows the list shows for `live`: each group, then its children unless it is collapsed.
 fn flatten(live: &ActionStudio, doc: &Document) -> Vec<Row> {
+    let paused = paused_commands(live);
     let mut rows = Vec::new();
     for node in &live.nodes {
         match node {
-            LiveNode::Entry(e) => {
-                let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &e.hotkey, e.lock);
-                rows.push(Row {
-                    key: e.id,
-                    depth: 0,
-                    group: false,
-                    open: false,
-                    name,
-                    detail,
-                    lock: e.lock,
-                    swatch: entry_swatch(&e.command, &e.params, doc),
-                    effect: entry_effect(&e.command, &e.params),
-                });
-            }
+            LiveNode::Entry(e) => rows.push(entry_row(e, 0, doc, &paused)),
             LiveNode::Group(g) => {
+                // A collapsed group says what its hidden entries would.
+                let hides_paused = g.collapsed && g.children.iter().any(|e| paused.contains(e.command.as_str()));
                 rows.push(Row {
                     key: g.id,
                     depth: 0,
                     group: true,
                     open: !g.collapsed,
                     name: g.name.clone(),
-                    detail: group_detail(g.children.len(), &g.hotkey, g.lock),
+                    detail: group_detail(g.children.len(), &g.hotkey, g.lock, hides_paused),
                     lock: g.lock,
+                    paused: false,
                     swatch: None,
                     effect: None,
                 });
                 if !g.collapsed {
-                    for e in &g.children {
-                        let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &e.hotkey, e.lock);
-                        rows.push(Row {
-                            key: e.id,
-                            depth: 1,
-                            group: false,
-                            open: false,
-                            name,
-                            detail,
-                            lock: e.lock,
-                            swatch: entry_swatch(&e.command, &e.params, doc),
-                            effect: entry_effect(&e.command, &e.params),
-                        });
-                    }
+                    rows.extend(g.children.iter().map(|e| entry_row(e, 1, doc, &paused)));
                 }
             }
         }
     }
     rows
+}
+
+/// The row of one entry, `depth` levels in. `paused` holds the commands [`paused_commands`] names.
+fn entry_row(e: &LiveEntry, depth: usize, doc: &Document, paused: &HashSet<&str>) -> Row {
+    let paused = paused.contains(e.command.as_str());
+    let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &e.hotkey, e.lock, paused);
+    Row {
+        key: e.id,
+        depth,
+        group: false,
+        open: false,
+        name,
+        detail,
+        lock: e.lock,
+        paused,
+        swatch: entry_swatch(&e.command, &e.params, doc),
+        effect: entry_effect(&e.command, &e.params),
+    }
+}
+
+/// Every entry of the list, those inside groups included.
+fn all_entries(live: &ActionStudio) -> impl Iterator<Item = &LiveEntry> {
+    live.nodes.iter().flat_map(|node| match node {
+        LiveNode::Entry(e) => std::slice::from_ref(e),
+        LiveNode::Group(g) => g.children.as_slice(),
+    })
+}
+
+/// The commands whose recording is paused: those of the entries with a set pause field.
+fn paused_commands(live: &ActionStudio) -> HashSet<&str> {
+    all_entries(live).filter(|e| e.pause_type).map(|e| e.command.as_str()).collect()
 }
 
 /// A paint entry's recorded colour as the shown hex and the colour it paints: `None`
@@ -264,9 +280,17 @@ const TRANSFORM_COMMANDS: [&str; 8] =
 /// effect's type. Solid fill and stroke colors keep their recorded command name (no
 /// six-character hex code) beside their color swatch. The recorded command's label moves
 /// into the brackets behind a leading descriptor (`Rotate [Transform]`), then whether a
-/// transform copies, the hotkey and the lock. Rows with none of those show the recorded
-/// name alone.
-fn entry_parts(name: &str, command: &str, params: &serde_json::Value, doc: &Document, hotkey: &Option<String>, lock: Lock) -> (String, String) {
+/// transform copies, the hotkey, the lock and whether recording of the command is paused.
+/// Rows with none of those show the recorded name alone.
+fn entry_parts(
+    name: &str,
+    command: &str,
+    params: &serde_json::Value,
+    doc: &Document,
+    hotkey: &Option<String>,
+    lock: Lock,
+    paused: bool,
+) -> (String, String) {
     let copies = TRANSFORM_COMMANDS.contains(&command) && params.get("copy").is_some_and(|copy| copy.as_bool().unwrap_or(false));
     let mut parts = Vec::new();
     let display = if let Some(kind) = transform_kind(command, params).or_else(|| effect_detail(command, params)) {
@@ -286,12 +310,7 @@ fn entry_parts(name: &str, command: &str, params: &serde_json::Value, doc: &Docu
         }
         name.to_string()
     };
-    if let Some(key) = hotkey.as_deref() {
-        parts.push(key.to_string());
-    }
-    if let Some(lock_text) = lock_detail(lock) {
-        parts.push(lock_text.to_string());
-    }
+    push_state(&mut parts, hotkey, lock, paused);
     if parts.is_empty() { (display, String::new()) } else { (display, format!("[{}]", parts.join(" · "))) }
 }
 
@@ -433,14 +452,19 @@ fn effect_detail(command: &str, params: &serde_json::Value) -> Option<String> {
     Some(label.trim_end_matches('\u{2026}').to_string())
 }
 
-fn group_detail(count: usize, hotkey: &Option<String>, lock: Lock) -> String {
+/// Adds what an entry's and a group's bracketed detail end with: the function key, the lock and
+/// whether recording of a command is paused.
+fn push_state(parts: &mut Vec<String>, hotkey: &Option<String>, lock: Lock, paused: bool) {
+    parts.extend(hotkey.clone());
+    parts.extend(lock_detail(lock).map(str::to_string));
+    if paused {
+        parts.push(tl!("recording paused").to_string());
+    }
+}
+
+fn group_detail(count: usize, hotkey: &Option<String>, lock: Lock, paused: bool) -> String {
     let mut parts = vec![child_count(&count)];
-    if let Some(key) = hotkey.as_deref() {
-        parts.push(key.to_string());
-    }
-    if let Some(lock_text) = lock_detail(lock) {
-        parts.push(lock_text.to_string());
-    }
+    push_state(&mut parts, hotkey, lock, paused);
     format!("[{}]", parts.join(" · "))
 }
 
@@ -525,6 +549,10 @@ enum Act {
     Delete(u64),
     Hotkey(u64, Option<String>),
     SetLock(u64, Lock),
+    /// Pause (true) or resume recording of an entry's command.
+    PauseType(u64, bool),
+    /// Resume recording of every command.
+    ResumeTypes,
     Save(u64),
     /// Copy an entry's shown hex code to the clipboard.
     CopyColor(String),
@@ -534,13 +562,65 @@ enum Act {
     EffectSettings(u64),
 }
 
-/// Draws the panel, handles its input, and announces completed playback in the panel's window.
+/// The recording rows of a list row's menu: an entry's checked Pause Recording of This Command,
+/// and on every row, while a command is paused, the row that resumes them all.
+fn pause_items(ui: &mut Ui, row: &Row, any_type_paused: bool, acts: &mut Vec<Act>) {
+    if row.entry() && MenuItem::new(tl!("Pause Recording of This Command")).check(row.paused).show(ui).ran {
+        acts.push(Act::PauseType(row.key, !row.paused));
+    }
+    if any_type_paused && MenuItem::new(tl!("Resume Recording All Command Types")).show(ui).ran {
+        acts.push(Act::ResumeTypes);
+    }
+}
+
+/// Changes the pause for entry `id`'s command type and queues a live region announcement.
+/// A type stays paused while any entry's pause field is set, so resuming clears them all.
+fn pause_type(app: &mut VectorcraftApp, id: u64, paused: bool) {
+    let (command, mut ids, before) = {
+        let Some(live) = app.session.active().map(|st| &st.action_studio) else { return };
+        let Some(entry) = live.find_entry(id) else { return };
+        let ids = if paused { vec![id] } else { all_entries(live).filter(|e| e.pause_type && e.command == entry.command).map(|e| e.id).collect() };
+        (entry.command.clone(), ids, live.entry_count())
+    };
+    // Clearing each flag applies the history limit, so make older entries removable first.
+    ids.sort_unstable();
+    for id in ids {
+        if let Err(e) = app.run("actionStudio.setPauseType", json!({ "id": id, "paused": paused })) {
+            app.status(e);
+            return;
+        }
+    }
+    let label = vectorcraft_engine::cmd::find_command(&command).map_or(command.as_str(), |spec| crate::i18n::t(spec.label));
+    let said = if paused { tl!("Command type paused: {command}") } else { tl!("Command type no longer paused: {command}") };
+    pause_notice(app, before, crate::i18n::fmt(said, &[("command", label)]));
+}
+
+/// Clears all command-type pauses and queues a live region announcement.
+fn resume_types(app: &mut VectorcraftApp) {
+    let before = entry_count(app);
+    match app.run("actionStudio.clearPauseTypes", json!({})) {
+        Ok(_) => pause_notice(app, before, tl!("No command types are paused").to_string()),
+        Err(e) => app.status(e),
+    }
+}
+
+fn pause_notice(app: &mut VectorcraftApp, before: usize, notice: String) {
+    app.ui.action_studio_ui.notice = Some(match history_removal_notice(before, entry_count(app)) {
+        Some(removed) => format!("{notice}. {removed}"),
+        None => notice,
+    });
+}
+
+/// Draws the panel, handles input, and announces playback, pause changes and history removals.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     show_panel(app, ui);
-    if !ui.is_sizing_pass()
-        && let Some(count) = app.ui.action_studio_ui.played.take()
-    {
-        announce(ui.ctx(), played_text(count), Politeness::Polite);
+    if !ui.is_sizing_pass() {
+        if let Some(count) = app.ui.action_studio_ui.played.take() {
+            announce(ui.ctx(), played_text(count), Politeness::Polite);
+        }
+        if let Some(notice) = app.ui.action_studio_ui.notice.take() {
+            announce(ui.ctx(), notice, Politeness::Polite);
+        }
     }
 }
 
@@ -557,7 +637,8 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.action_studio_ui.selection = Selection::default();
         app.ui.action_studio_ui.manual = false;
         app.ui.action_studio_ui.seen = 0;
-        app.ui.action_studio_ui.playing = None;
+        // Playback started from the Edit menu may be this document's.
+        app.ui.action_studio_ui.playing.take_if(|playing| playing.document != doc_key);
     }
     let playing = app.ui.action_studio_ui.playing.is_some();
     let Some(active) = app.session.active() else { return };
@@ -606,6 +687,7 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
     let group_count = selected.iter().filter(|id| group_ids.contains(id)).count();
     let can_group = group_count > 0 || selected.len() - group_count >= 2;
     let live_ref = &active.action_studio;
+    let any_type_paused = all_entries(live_ref).any(|e| e.pause_type);
     Stack::new()
         .fill()
         .footer(|ui, _| {
@@ -798,6 +880,9 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
                             }
                         }
                     });
+                    if let Some(row) = row {
+                        pause_items(ui, row, any_type_paused, &mut acts);
+                    }
                     if MenuItem::new(tl!("Delete")).enabled(!locked).show(ui).ran {
                         acts.push(Act::Delete(key));
                     }
@@ -921,10 +1006,10 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
                     Lock::History => "history",
                     Lock::Full => "full",
                 };
-                if let Err(e) = app.run("actionStudio.setLock", json!({ "id": id, "lock": name })) {
-                    app.status(e);
-                }
+                set_lock(app, json!({ "id": id, "lock": name }));
             }
+            Act::PauseType(id, paused) => pause_type(app, id, paused),
+            Act::ResumeTypes => resume_types(app),
             Act::Save(id) => save_as_action(app, id),
             Act::CopyColor(hex) => {
                 ui.ctx().copy_text(hex.clone());
@@ -1094,33 +1179,151 @@ fn entry_is_full_locked(live: &ActionStudio, id: u64) -> bool {
     })
 }
 
-/// Play an entry or a group: at once with Accelerated, stepped with the other speeds.
+/// Play an entry or a group from the panel, which shows an error in the status bar.
 fn play(app: &mut VectorcraftApp, id: u64) {
-    let Some((count, entries)) = app.session.active().and_then(|st| {
+    if let Err(e) = play_item(app, id) {
+        app.status(e);
+    }
+}
+
+/// Play an entry or a group: at once with Accelerated, stepped with the other speeds. Edit › Recorded Operations and
+/// the panel both play through it.
+fn play_item(app: &mut VectorcraftApp, id: u64) -> Result<Value, String> {
+    if still_playing(app) {
+        return Err(STILL_PLAYING.into());
+    }
+    let entries: Vec<u64> = app.session.active().map_or_else(Vec::new, |st| {
         let live = &st.action_studio;
-        if live.find_entry(id).is_some() {
-            Some((1, vec![id]))
-        } else {
-            let group = live.find_group(id)?;
-            let ids: Vec<u64> = group.children.iter().map(|e| e.id).collect();
-            Some((ids.len(), ids))
+        match live.find_group(id) {
+            Some(group) => group.children.iter().map(|e| e.id).collect(),
+            None => live.find_entry(id).map(|e| e.id).into_iter().collect(),
         }
-    }) else {
-        return;
-    };
-    match app.ui.action_playback.speed {
-        PlaybackSpeed::Accelerated => match app.run("actionStudio.play", json!({ "id": id })) {
-            Ok(_) => queue_played(app, count),
-            Err(e) => app.status(e),
-        },
-        _ => {
-            let Some(document) = app.session.active().map(|st| (st.uid, st.reverts)) else { return };
-            if entries.is_empty() {
-                return;
-            }
+    });
+    let document = app.session.active().map(|st| (st.uid, st.reverts));
+    match (app.ui.action_playback.speed, document) {
+        (PlaybackSpeed::Step | PlaybackSpeed::Pause, Some(document)) if !entries.is_empty() => {
             app.ui.action_studio_ui.playing = Some(LivePlaying { document, entries, next: 0, due: 0.0, pause_pending: false });
+            Ok(Value::Null)
+        }
+        // The command says what is wrong with an id that names nothing to play.
+        _ => {
+            let result = app.run("actionStudio.play", json!({ "id": id }))?;
+            queue_played(app, entries.len());
+            Ok(result)
         }
     }
+}
+
+/// Whether a stepped playback has entries left to play.
+pub(crate) fn still_playing(app: &VectorcraftApp) -> bool {
+    app.ui.action_studio_ui.playing.is_some()
+}
+
+/// Play an entry or group from the Edit menu when its first step can run and playback is idle.
+fn play_from_menu(app: &mut VectorcraftApp, id: u64) -> Result<Value, String> {
+    if still_playing(app) {
+        return Err(STILL_PLAYING.into());
+    }
+    if let Some(why) = vectorcraft_engine::cmd::actionstudio::play_off_reason(&app.session, id) {
+        return Err(why);
+    }
+    play_item(app, id)
+}
+
+/// The command of Edit › Replay, which plays [`replay_target`].
+pub const REPLAY: &str = "ui.actionStudio.replay";
+/// The command of a row of Edit › Recorded Operations: plays the entry or group `{id}`.
+pub(crate) const PLAY_ENTRY: &str = "ui.actionStudio.playEntry";
+/// The command of the Edit menu's Pause Recording and Resume Recording, whose label says what it does now.
+pub const TOGGLE_RECORDING: &str = "ui.actionStudio.toggleRecording";
+/// The command of the panel menu's Pause Recording, which has a check while recording is paused.
+const PAUSE_RECORDING: &str = "ui.actionStudio.pauseRecording";
+/// The command that opens the History Limit dialog.
+pub const LIMIT: &str = "ui.actionStudio.limit";
+/// The command that shows this panel.
+pub const OPEN_PANEL: &str = "ui.actionStudio.openPanel";
+/// What Edit › Recorded Operations says while the list is empty, and why Replay is dimmed then.
+pub(crate) const NOTHING_RECORDED: &str = tl_later!("No recorded operations");
+/// Why the Edit menu's rows are dimmed while a stepped playback runs.
+pub(crate) const STILL_PLAYING: &str = tl_later!("Action Studio is still playing recorded operations");
+
+/// The ids of the rows the panel shows for `live`, each with whether it is an entry.
+fn shown_ids(live: &ActionStudio) -> impl Iterator<Item = (u64, bool)> {
+    live.nodes.iter().flat_map(|node| {
+        let children = match node {
+            LiveNode::Group(g) if !g.collapsed => g.children.as_slice(),
+            _ => &[],
+        };
+        std::iter::once((node.id(), matches!(node, LiveNode::Entry(_)))).chain(children.iter().map(|e| (e.id, true)))
+    })
+}
+
+/// The entry or group that Edit › Replay plays: the one selected in the panel while the panel shows, else the entry
+/// recorded last. An entry recorded since the panel was drawn counts as selected, as the panel selects it.
+pub(crate) fn replay_target(app: &VectorcraftApp) -> Option<u64> {
+    let st = app.session.active()?;
+    let (panel, live) = (&app.ui.action_studio_ui, &st.action_studio);
+    let selected = panel.selection.lead.filter(|lead| {
+        crate::panel_docking::panel_body_shown(app, ID)
+            && panel.doc == Some((st.uid, st.reverts))
+            && shown_ids(live).all(|(id, entry)| !entry || id <= panel.seen)
+            && shown_ids(live).any(|(id, _)| id == *lead)
+    });
+    selected.or_else(|| live.newest_entry().map(|e| e.id))
+}
+
+/// The name the panel shows for the entry or group that Edit › Replay plays.
+pub(crate) fn replayed_name(app: &VectorcraftApp) -> Option<String> {
+    let (st, id) = (app.session.active()?, replay_target(app)?);
+    match st.action_studio.find_group(id) {
+        Some(group) => Some(group.name.clone()),
+        None => st.action_studio.find_entry(id).map(|e| entry_name(e, &st.doc)),
+    }
+}
+
+/// The name of an entry's row, without the bracketed detail after it. A fill or stroke of none keeps its detail, which
+/// says which of the two it is.
+fn entry_name(e: &LiveEntry, doc: &Document) -> String {
+    let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &None, Lock::None, false);
+    if matches!(e.command.as_str(), "paint.setFill" | "paint.setStroke") && !detail.is_empty() { format!("{name} {detail}") } else { name }
+}
+
+/// The rows of the active document's list, in the panel's order: each one's id, the name the panel shows for it, and
+/// whether it is in a group. A collapsed group's entries have no row.
+pub(crate) fn shown_rows(app: &VectorcraftApp) -> Vec<(u64, String, bool)> {
+    let Some(st) = app.session.active() else { return Vec::new() };
+    let live = &st.action_studio;
+    let mut rows = Vec::with_capacity(live.nodes.len());
+    for node in &live.nodes {
+        match node {
+            LiveNode::Entry(e) => rows.push((e.id, entry_name(e, &st.doc), false)),
+            LiveNode::Group(g) => {
+                rows.push((g.id, g.name.clone(), false));
+                if !g.collapsed {
+                    rows.extend(g.children.iter().map(|e| (e.id, entry_name(e, &st.doc), true)));
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Why Edit › Replay can't run now: a playback still runs, nothing is recorded, or the entry it plays needs a selection
+/// ([`vectorcraft_engine::cmd::actionstudio::play_off_reason`]).
+pub(crate) fn replay_off_reason(app: &VectorcraftApp) -> Option<String> {
+    match replay_target(app) {
+        _ if still_playing(app) => Some(STILL_PLAYING.into()),
+        Some(id) => vectorcraft_engine::cmd::actionstudio::play_off_reason(&app.session, id),
+        None => Some(NOTHING_RECORDED.into()),
+    }
+}
+
+/// What the Edit menu's rows read from the panel and the list, for the key that decides when the menus are read again.
+pub(crate) fn menu_key(app: &VectorcraftApp) -> impl std::hash::Hash {
+    let panel = &app.ui.action_studio_ui;
+    let list = app.session.active().map(|st| (st.action_studio.revision(), st.action_studio.recording_paused));
+    let shown = crate::panel_docking::panel_body_shown(app, ID);
+    (list, panel.doc, panel.selection.lead, panel.seen, shown, still_playing(app))
 }
 
 /// Delete every selected entry or group in list order; locked ones stay behind.
@@ -1151,12 +1354,32 @@ fn delete_selected(app: &mut VectorcraftApp, ids: &[u64]) {
 fn lock_selected(app: &mut VectorcraftApp, rows: &[Row], ids: &[u64]) {
     let any_unlocked = ids.iter().any(|id| rows.iter().find(|r| r.key == *id).is_some_and(|r| r.lock == Lock::None));
     let lock = if any_unlocked { "full" } else { "none" };
-    for id in ids {
-        if let Err(e) = app.run("actionStudio.setLock", json!({ "id": id, "lock": lock })) {
-            app.status(e);
-            return;
-        }
+    if ids.is_empty() {
+        return;
     }
+    set_lock(app, json!({ "items": ids, "lock": lock }));
+}
+
+/// Runs `actionStudio.setLock` and queues a live region announcement when unlocking made the
+/// history limit remove entries.
+fn set_lock(app: &mut VectorcraftApp, params: Value) {
+    let before = entry_count(app);
+    if let Err(e) = app.run("actionStudio.setLock", params) {
+        app.status(e);
+        return;
+    }
+    if let Some(notice) = history_removal_notice(before, entry_count(app)) {
+        app.ui.action_studio_ui.notice = Some(notice);
+    }
+}
+
+fn entry_count(app: &VectorcraftApp) -> usize {
+    app.session.active().map_or(0, |st| st.action_studio.entry_count())
+}
+
+fn history_removal_notice(before: usize, after: usize) -> Option<String> {
+    let removed = before.saturating_sub(after);
+    (removed > 0).then(|| crate::i18n::fmt(tl!("Entries removed by the history limit: {n}"), &[("n", &removed.to_string())]))
 }
 
 /// Group the selected entries, or ungroup the selected groups: whichever fits.
@@ -1224,6 +1447,10 @@ fn ungroup_groups(app: &mut VectorcraftApp, groups: &[u64]) {
 /// Play the selected entries and groups one by one in list order: each at once with
 /// Accelerated, their steps queued back to back with the other speeds.
 fn play_all(app: &mut VectorcraftApp, ids: &[u64]) {
+    if still_playing(app) {
+        app.status(STILL_PLAYING);
+        return;
+    }
     let Some(items): Option<Vec<(u64, Vec<u64>)>> = app.session.active().map(|st| {
         let live = &st.action_studio;
         ids.iter()
@@ -1387,9 +1614,9 @@ fn fkey(name: &str) -> Option<egui::Key> {
 pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     vec![
         PanelRow::Command(CommandRef::new("ui.actionStudio.playbackOptions")),
-        PanelRow::Command(CommandRef::new("ui.actionStudio.limit")),
+        PanelRow::Command(CommandRef::new(LIMIT)),
         PanelRow::Separator,
-        PanelRow::Command(CommandRef::new("ui.actionStudio.pauseRecording")),
+        PanelRow::Command(CommandRef::new(PAUSE_RECORDING)),
         PanelRow::Command(CommandRef::new("ui.actionStudio.recordOnStart")),
         PanelRow::Command(CommandRef::new("ui.actionStudio.playSelected")),
     ]
@@ -1400,30 +1627,58 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let state = |title: &'static str, enabled: bool| CommandState::new().title(title).enabled(enabled);
     let live = app.session.active().map(|st| &st.action_studio);
     states.set(CommandRef::new("ui.actionStudio.playbackOptions"), state(tl!("Playback Options…"), true));
-    states.set(CommandRef::new("ui.actionStudio.limit"), state(tl!("History Limit…"), live.is_some()));
-    states.set(
-        CommandRef::new("ui.actionStudio.pauseRecording"),
-        state(tl!("Pause Recording"), live.is_some()).checked(live.is_some_and(|l| l.recording_paused)),
-    );
+    // Edit › Recorded Operations has this row too, which is off while the Home screen covers the document.
+    states.set(CommandRef::new(LIMIT), state(tl!("History Limit…"), crate::menus::shown_document(app).is_some()));
+    states.set(CommandRef::new(PAUSE_RECORDING), state(tl!("Pause Recording"), live.is_some()).checked(live.is_some_and(|l| l.recording_paused)));
     states.set(
         CommandRef::new("ui.actionStudio.recordOnStart"),
         state(tl!("Record on Start"), true).checked(app.session.prefs.action_studio_auto_record),
     );
     states.set(
         CommandRef::new("ui.actionStudio.playSelected"),
-        state(tl!("Play Selected Entry or Group"), app.ui.action_studio_ui.selection.lead.is_some()),
+        state(tl!("Play Selected Entry or Group"), app.ui.action_studio_ui.selection.lead.is_some() && !still_playing(app)),
     );
 }
 
-/// Runs the panel menu's own rows; `None` for an id that is not one of them.
-pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+/// Shows this panel, and expands its group when the group is minimized to its title bar.
+fn open_panel(app: &mut VectorcraftApp) -> Result<Value, String> {
+    let shown = crate::panel_docking::reveal_panel(app, ID)?;
+    if crate::panel_docking::group_minimized(crate::panel_docking::layout_of(&app.ui), ID) {
+        app.run("window.panel.minimize", json!({ "panel": ID, "minimized": false }))?;
+    }
+    Ok(shown)
+}
+
+/// Runs the panel menu's own rows and the rows of the Edit menu; `None` for an id that is not one of them.
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    let keys: Option<&[&str]> = match id {
+        REPLAY | TOGGLE_RECORDING | LIMIT | OPEN_PANEL => Some(&[]),
+        PLAY_ENTRY => Some(&["id"]),
+        _ => None,
+    };
+    if let Some(Err(why)) = keys.map(|keys| crate::menus::only_params(params, keys)) {
+        return Some(Err(why));
+    }
     match id {
+        REPLAY => {
+            if let Some(why) = replay_off_reason(app) {
+                return Some(Err(why));
+            }
+            Some(replay_target(app).ok_or_else(|| NOTHING_RECORDED.to_string()).and_then(|target| play_item(app, target)))
+        }
+        PLAY_ENTRY => Some(match params.get("id").and_then(Value::as_u64) {
+            Some(entry) => play_from_menu(app, entry),
+            None => Err(format!("{PLAY_ENTRY}: `id` must be the id of an entry or a group")),
+        }),
+        OPEN_PANEL => Some(open_panel(app)),
         "ui.actionStudio.playbackOptions" => {
             crate::dialogs::action_playback::open(app);
             Some(Ok(Value::Null))
         }
-        "ui.actionStudio.limit" => Some(crate::dialogs::action_studio_limit::open(app).map(|_| Value::Null)),
-        "ui.actionStudio.pauseRecording" => {
+        LIMIT => {
+            Some(vectorcraft_engine::cmd::has_doc(&app.session).and_then(|()| crate::dialogs::action_studio_limit::open(app)).map(|()| Value::Null))
+        }
+        PAUSE_RECORDING | TOGGLE_RECORDING => {
             let on = app.session.active().is_some_and(|st| st.action_studio.recording_paused);
             Some(app.run("actionStudio.setRecording", json!({ "paused": !on })))
         }
@@ -1432,6 +1687,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
             Some(app.run("prefs.set", json!({ "key": "actionStudioAutoRecord", "value": !on })))
         }
         "ui.actionStudio.playSelected" => {
+            if still_playing(app) {
+                return Some(Err(STILL_PLAYING.into()));
+            }
             let selected = {
                 let active = app.session.active()?;
                 // The selection belongs to its document (see `show`); another document's
@@ -1453,6 +1711,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 mod tests {
     use super::*;
     use crate::tests::panel_harness::{Panel, previews_of};
+    use craft::behavior::Mixed;
     use craft::ui::contract::Role;
     use vectorcraft_color::Color;
     use vectorcraft_engine::Session;
@@ -1636,7 +1895,7 @@ mod tests {
     fn transform_kinds_lead_and_the_command_follows_in_brackets() {
         let doc = Document::new(200.0, 200.0);
         let bare: Option<String> = None;
-        let row = |matrix: &[f64; 6]| entry_parts("Transform", "object.transform", &json!({ "matrix": matrix }), &doc, &bare, Lock::None);
+        let row = |matrix: &[f64; 6]| entry_parts("Transform", "object.transform", &json!({ "matrix": matrix }), &doc, &bare, Lock::None, false);
         let (name, detail) = row(&[1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
         assert_eq!(name, "Shear", "an axis shear leads with its kind");
         assert!(detail.contains("Transform"), "the command follows in brackets: {detail}");
@@ -1655,13 +1914,20 @@ mod tests {
     fn copies_name_themselves_in_the_transform_detail() {
         let doc = Document::new(200.0, 200.0);
         let bare: Option<String> = None;
-        let (name, detail) =
-            entry_parts("Transform", "object.transform", &json!({ "matrix": [1.0, 0.0, 0.5, 1.0, 0.0, 0.0], "copy": true }), &doc, &bare, Lock::None);
+        let (name, detail) = entry_parts(
+            "Transform",
+            "object.transform",
+            &json!({ "matrix": [1.0, 0.0, 0.5, 1.0, 0.0, 0.0], "copy": true }),
+            &doc,
+            &bare,
+            Lock::None,
+            false,
+        );
         assert_eq!(name, "Shear", "the kind still leads");
         assert!(detail.contains("Transform") && detail.contains("copy"), "the command and the copy follow: {detail}");
-        let (_, detail) = entry_parts("Rotate", "object.rotate", &json!({ "angle": 30.0, "copy": true }), &doc, &bare, Lock::None);
+        let (_, detail) = entry_parts("Rotate", "object.rotate", &json!({ "angle": 30.0, "copy": true }), &doc, &bare, Lock::None, false);
         assert!(detail.contains("copy"), "a copying rotate says it copies: {detail}");
-        let (_, detail) = entry_parts("Rotate", "object.rotate", &json!({ "angle": 30.0 }), &doc, &bare, Lock::None);
+        let (_, detail) = entry_parts("Rotate", "object.rotate", &json!({ "angle": 30.0 }), &doc, &bare, Lock::None, false);
         assert!(detail.is_empty(), "a rotate without a copy shows no detail: {detail}");
     }
 
@@ -1669,7 +1935,7 @@ mod tests {
     fn fill_and_stroke_details_omit_hex_and_keep_none() {
         let doc = Document::new(200.0, 200.0);
         let bare: Option<String> = None;
-        let row = |command: &str, params: Value| entry_parts("Fill", command, &params, &doc, &bare, Lock::None);
+        let row = |command: &str, params: Value| entry_parts("Fill", command, &params, &doc, &bare, Lock::None, false);
         let (name, detail) = row("paint.setFill", json!({ "color": "#ff0000" }));
         assert_eq!(name, "Fill", "a hex fill keeps the command name instead of the hex code");
         assert!(detail.is_empty(), "and shows no redundant bracket detail: {detail}");
@@ -1717,7 +1983,7 @@ mod tests {
             .iter()
             .filter_map(|n| match n {
                 LiveNode::Entry(e) if e.command == "paint.setFill" || e.command == "paint.setStroke" => {
-                    Some(entry_parts(&e.name, &e.command, &e.params, &doc, &e.hotkey, e.lock).0)
+                    Some(entry_parts(&e.name, &e.command, &e.params, &doc, &e.hotkey, e.lock, false).0)
                 }
                 _ => None,
             })
@@ -1729,10 +1995,10 @@ mod tests {
     fn an_applied_effect_names_its_type_first() {
         let doc = Document::new(200.0, 200.0);
         let bare: Option<String> = None;
-        let (name, detail) = entry_parts("Apply Effect", "effect.apply", &json!({ "effect": "stylize.dropShadow" }), &doc, &bare, Lock::None);
+        let (name, detail) = entry_parts("Apply Effect", "effect.apply", &json!({ "effect": "stylize.dropShadow" }), &doc, &bare, Lock::None, false);
         assert_eq!(name, "Drop Shadow", "the effect type leads");
         assert!(detail.contains("Apply Effect"), "the command follows in brackets: {detail}");
-        let (name, detail) = entry_parts("Apply Effect", "effect.apply", &json!({}), &doc, &bare, Lock::None);
+        let (name, detail) = entry_parts("Apply Effect", "effect.apply", &json!({}), &doc, &bare, Lock::None, false);
         assert_eq!(name, "Apply Effect", "without a known effect the name stays");
         assert!(detail.is_empty(), "and it shows no brackets: {detail}");
     }
@@ -1777,6 +2043,54 @@ mod tests {
         play_all(&mut app, &[group]);
         let playing = app.ui.action_studio_ui.playing.as_ref().expect("a stepped group play queues its entries");
         assert_eq!(playing.entries, first_two, "a played group starts from its first entry, in list order");
+        app.ui.action_studio_ui.doc = Some(playing.document);
+        app.ui.action_studio_ui.selection = Selection::single(first_two[0]);
+
+        let command = "ui.actionStudio.playSelected";
+        let mut states = CommandStates::default();
+        menu_states(&app, &mut states);
+        assert!(!states.get(&CommandRef::new(command)).unwrap().is_enabled());
+        assert_eq!(play_item(&mut app, first_two[0]), Err(STILL_PLAYING.into()));
+        play_all(&mut app, &first_two[..1]);
+        assert_eq!(app.ui.status, STILL_PLAYING);
+        app.ui_ctx = Some(crate::testing::ui_context());
+        let reply = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({ "command": command, "params": {} }));
+        assert_eq!(reply["error"], STILL_PLAYING);
+
+        let params = json!({ "id": first_two[0] });
+        let rows = crate::menus::menu_entries(&app);
+        let row = rows.iter().find(|row| row.command.as_deref() == Some(PLAY_ENTRY) && row.params == params).unwrap();
+        let reply = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({ "command": row.command, "params": row.params }));
+        assert_eq!(reply["error"], STILL_PLAYING);
+        let undo_steps = app.session.active().unwrap().history.undo.len();
+        app.run("actionStudio.play", params).unwrap();
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo_steps + 1, "the engine plays the same id immediately");
+        let playing = app.ui.action_studio_ui.playing.as_ref().unwrap();
+        assert_eq!(playing.entries, first_two, "another play request leaves the group queued");
+    }
+
+    #[test]
+    fn history_limit_requires_a_document() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.ui_ctx = Some(crate::testing::ui_context());
+        let reply = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({ "command": LIMIT, "params": {} }));
+        assert_eq!(reply["error"], "no document open");
+    }
+
+    /// The first frame of a panel that opens for a document keeps that document's stepped playback, which the Edit menu
+    /// can start while the panel is closed, and drops another document's.
+    #[test]
+    fn opening_the_panel_keeps_the_documents_playback() {
+        let (mut app, group) = grouped_app();
+        app.ui.action_playback.speed = PlaybackSpeed::Step;
+        let entries: Vec<u64> = app.session.active().unwrap().action_studio.find_group(group).unwrap().children.iter().map(|e| e.id).collect();
+        assert_eq!(entries.len(), 2);
+        app.run(PLAY_ENTRY, json!({ "id": group })).unwrap();
+        let mut panel = Panel::new(app, show);
+        assert_eq!(panel.app().ui.action_studio_ui.playing.as_ref().map(|playing| playing.entries.clone()), Some(entries));
+        run(&mut panel.app(), "file.new", json!({ "width": 100, "height": 100 }));
+        panel.frame();
+        assert!(panel.app().ui.action_studio_ui.playing.is_none(), "the playback is the other document's");
     }
 
     fn entry_ids(app: &VectorcraftApp, command: &str) -> Vec<u64> {
@@ -2130,6 +2444,34 @@ mod tests {
         assert_eq!(played_text(3), "3 items played");
     }
 
+    #[test]
+    fn playback_reports_placed_file_notes_in_the_status_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("placed.svg");
+        // The import keeps the filter as a live effect, except on art skewed as far as this.
+        std::fs::write(
+            &file,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+                <filter id="noise"><feTurbulence baseFrequency="0.05"/></filter>
+                <rect x="0.1" y="0.02" width="0.06" height="0.06" transform="skewX(89.95)" filter="url(#noise)"/>
+            </svg>"##,
+        )
+        .unwrap();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+        run(&mut app, "actionStudio.setRecording", json!({"paused": false}));
+        let placed = app.session.execute("file.place", &json!({"path": file, "link": false})).unwrap();
+        let warning = placed["warnings"].as_array().unwrap().iter().find_map(|note| note.as_str().filter(|text| text.contains("feTurbulence")));
+        let warning = warning.expect("the placed SVG reports its unsupported filter");
+        let entry = entry_ids(&app, "file.place")[0];
+        app.ui.action_playback.speed = PlaybackSpeed::Accelerated;
+        app.ui.status.clear();
+
+        super::play(&mut app, entry);
+
+        assert!(app.ui.status.contains(warning), "placement note appears after playing the entry: {}", app.ui.status);
+    }
+
     /// An app whose list holds one open group of two entries, "First step" and "Second step", and
     /// the group's id.
     fn grouped_app() -> (VectorcraftApp, u64) {
@@ -2231,6 +2573,23 @@ mod tests {
             !panel.take_said().iter().any(|said| said == &single_played || said.ends_with(" items played")),
             "failed playback has no completion announcement"
         );
+    }
+
+    /// Playbacks that end before the panel is drawn again are announced as one count.
+    #[test]
+    fn playbacks_that_end_in_one_frame_are_counted_together() {
+        let (app, _) = grouped_app();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.take_said();
+        queue_played(&mut panel.app(), 1);
+        queue_played(&mut panel.app(), 2);
+        panel.frame();
+        let counts = [1, 2, 3].map(played_text);
+        let said: Vec<String> = panel.take_said().into_iter().filter(|said| counts.contains(said)).collect();
+        assert_eq!(said, [played_text(3)]);
+        panel.frame();
+        assert_eq!(panel.app().ui.action_studio_ui.played, None, "announced once");
     }
 
     fn record_broken_step(app: &mut VectorcraftApp) -> u64 {
@@ -2335,6 +2694,160 @@ mod tests {
         let app = panel.app();
         assert_eq!(app.ui.action_studio_ui.selection.lead, Some(id), "the row is selected");
         assert!(!app.session.active().unwrap().action_studio.find_entry(id).unwrap().pause_type, "its command type still records");
+    }
+
+    /// How many rectangle and ellipse entries drawing one of each adds.
+    fn recorded_by_drawing(panel: &Panel) -> [usize; 2] {
+        let counts = |app: &VectorcraftApp| ["shape.rectangle", "shape.ellipse"].map(|command| entry_ids(app, command).len());
+        let mut app = panel.app();
+        let before = counts(&app);
+        for command in ["shape.rectangle", "shape.ellipse"] {
+            run(&mut app, command, json!({ "x": 20, "y": 90, "width": 60, "height": 60 }));
+        }
+        let after = counts(&app);
+        [after[0] - before[0], after[1] - before[1]]
+    }
+
+    #[test]
+    fn the_row_menu_pauses_and_resumes_recording_of_the_entrys_command() {
+        const PAUSE: &str = "Pause Recording of This Command";
+        const RESUME_ALL: &str = "Resume Recording All Command Types";
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        for x in [20, 90] {
+            run(&mut app, "shape.rectangle", json!({ "x": x, "y": 20, "width": 60, "height": 60 }));
+        }
+        let ids = entry_ids(&app, "shape.rectangle");
+        assert_eq!(ids.len(), 2);
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.secondary_click_nth(Role::TREE_ITEM, 0);
+        assert_eq!(panel.toggled(PAUSE), Some(Mixed::Same(false)), "nothing is paused yet");
+        assert!(!panel.shows(RESUME_ALL), "there is nothing to resume");
+        panel.click_menu_item(PAUSE);
+        panel.frame();
+        assert_eq!(panel.take_said().iter().filter(|said| *said == "Command type paused: Rectangle").count(), 1);
+        assert_eq!(recorded_by_drawing(&panel), [0, 1], "only rectangles are left out");
+        for both_paused in [false, true] {
+            if both_paused {
+                for id in &ids {
+                    run(&mut panel.app(), "actionStudio.setPauseType", json!({ "id": id, "paused": true }));
+                }
+            }
+            {
+                let app = panel.app();
+                let live = &app.session.active().unwrap().action_studio;
+                assert!(live.find_entry(ids[0]).unwrap().pause_type);
+                assert_eq!(live.find_entry(ids[1]).unwrap().pause_type, both_paused);
+            }
+            panel.frame();
+            panel.secondary_click_nth(Role::TREE_ITEM, 1);
+            assert_eq!(panel.toggled(PAUSE), Some(Mixed::Same(true)), "the second row shows the command type is paused");
+            assert!(panel.shows(RESUME_ALL), "a paused command can be resumed with all others");
+            panel.click_menu_item(PAUSE);
+            panel.frame();
+            assert_eq!(panel.take_said().iter().filter(|said| *said == "Command type no longer paused: Rectangle").count(), 1);
+            assert_eq!(recorded_by_drawing(&panel), [1, 1], "rectangles are recorded again");
+        }
+    }
+
+    #[test]
+    fn resuming_a_command_type_keeps_the_newer_entry_at_the_history_limit() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        for x in [20, 90] {
+            run(&mut app, "shape.rectangle", json!({ "x": x, "y": 20, "width": 60, "height": 60 }));
+        }
+        let ids = entry_ids(&app, "shape.rectangle");
+        let (older, newer) = (ids[0], ids[1]);
+        for id in [older, newer] {
+            run(&mut app, "actionStudio.setPauseType", json!({ "id": id, "paused": true }));
+        }
+        run(&mut app, "actionStudio.move", json!({ "id": newer, "index": 0 }));
+        run(&mut app, "actionStudio.setLimit", json!({ "limit": 1 }));
+        assert_eq!(entry_ids(&app, "shape.rectangle"), [newer, older]);
+        pause_type(&mut app, newer, false);
+        assert_eq!(entry_ids(&app, "shape.rectangle"), [newer]);
+        assert_eq!(
+            app.ui.action_studio_ui.notice.as_deref(),
+            Some("Command type no longer paused: Rectangle. Entries removed by the history limit: 1")
+        );
+    }
+
+    #[test]
+    fn unlocking_a_selection_keeps_the_newest_entry_at_the_history_limit() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        for x in [20, 90, 160] {
+            run(&mut app, "shape.rectangle", json!({ "x": x, "y": 20, "width": 60, "height": 60 }));
+        }
+        let ids = entry_ids(&app, "shape.rectangle");
+        let (oldest, middle, newest) = (ids[0], ids[1], ids[2]);
+        let group = run(&mut app, "actionStudio.group", json!({ "id": newest, "target": oldest }))["group"].as_u64().unwrap();
+        run(&mut app, "actionStudio.setLock", json!({ "items": [group, middle], "lock": "full" }));
+        run(&mut app, "actionStudio.setLimit", json!({ "limit": 1 }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.app().ui.action_studio_ui.selection = Selection::new(vec![group, middle], Some(group), None);
+        panel.frame();
+        panel.click_role("Lock Selected Entries", Role::BUTTON);
+        panel.frame();
+        assert_eq!(entry_ids(&panel.app(), "shape.rectangle"), [newest], "the group with the oldest entry disbands around the newest");
+        let removals = |panel: &mut Panel| -> Vec<String> {
+            panel.take_said().into_iter().filter(|said| said.contains("removed by the history limit")).collect()
+        };
+        assert_eq!(removals(&mut panel), ["Entries removed by the history limit: 2"]);
+        run(&mut panel.app(), "actionStudio.setLock", json!({ "id": newest, "lock": "full" }));
+        set_lock(&mut panel.app(), json!({ "id": newest, "lock": "none" }));
+        panel.frame();
+        assert_eq!(removals(&mut panel), Vec::<String>::new(), "unlocking within the limit removes nothing");
+    }
+
+    #[test]
+    fn resuming_all_command_types_says_what_the_history_limit_removed() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let id = entry_ids(&app, "shape.rectangle")[0];
+        run(&mut app, "actionStudio.setPauseType", json!({ "id": id }));
+        run(&mut app, "actionStudio.setLimit", json!({ "limit": 0 }));
+        resume_types(&mut app);
+        assert!(entry_ids(&app, "shape.rectangle").is_empty());
+        assert_eq!(app.ui.action_studio_ui.notice.as_deref(), Some("No command types are paused. Entries removed by the history limit: 1"));
+    }
+
+    #[test]
+    fn a_groups_menu_only_resumes_all_command_types() {
+        let (mut app, group) = grouped_app();
+        let first = app.session.active().unwrap().action_studio.find_group(group).unwrap().children[0].id;
+        run(&mut app, "actionStudio.setPauseType", json!({ "id": first }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.secondary_click_nth(Role::TREE_ITEM, 0);
+        assert!(!panel.shows("Pause Recording of This Command"), "a group records no command");
+        panel.click_menu_item("Resume Recording All Command Types");
+        panel.frame();
+        assert_eq!(panel.take_said().iter().filter(|said| *said == "No command types are paused").count(), 1);
+        assert_eq!(recorded_by_drawing(&panel), [1, 1], "every command is recorded again");
+    }
+
+    #[test]
+    fn rows_of_a_paused_command_say_so_and_a_collapsed_group_says_it_for_them() {
+        let (mut app, group) = grouped_app();
+        run(&mut app, "shape.ellipse", json!({ "x": 20, "y": 90, "width": 60, "height": 60 }));
+        let first = app.session.active().unwrap().action_studio.find_group(group).unwrap().children[0].id;
+        run(&mut app, "actionStudio.setPauseType", json!({ "id": first }));
+        let paused = |app: &VectorcraftApp| -> Vec<bool> {
+            let st = app.session.active().unwrap();
+            flatten(&st.action_studio, &st.doc).iter().map(|row| row.detail.contains("recording paused")).collect()
+        };
+        assert_eq!(paused(&app), [false, true, true, false], "both rectangles say it; the open group and the ellipse do not");
+        run(&mut app, "actionStudio.setCollapsed", json!({ "id": group, "collapsed": true }));
+        assert_eq!(paused(&app), [true, false], "the collapsed group says it");
     }
 
     #[test]

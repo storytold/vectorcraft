@@ -317,6 +317,45 @@ fn recent_preview_workers_keep_the_captured_read_scope() {
     assert!(shown(&source, &key).is_some(), "a check outside the scope reads the preview");
 }
 
+/// Home drawn for a request that may not read a recent file shows its icon, also when the preview was ready, and asks
+/// for no probe. The preview comes back once Home is drawn without the limit.
+#[test]
+fn a_ready_preview_is_not_drawn_for_a_request_that_may_not_read_the_file() {
+    let dir = TempDir::new("home-recent-preview-confined");
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let (path, inside) = (dir.join("outside.vectorcraft"), allowed.join("inside.vectorcraft"));
+    let recent = [RecentFile::new(path.clone(), "Outside"), RecentFile::new(inside.clone(), "Inside")];
+    let (key, kept) = (ThumbKey::Recent(path.clone()), ThumbKey::Recent(inside.clone()));
+    let ctx = egui::Context::default();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let now = Instant::now();
+    for (path, key) in [(&path, &key), (&inside, &kept)] {
+        write_document(path, Some((RED, 2)));
+        finish_probe(&mut source, &recent, key, &jobs, now);
+        assert!(shown(&source, key).is_some());
+        let revision = source.revision_with(key, SIDE, now, FileStamp::at);
+        source.thumbnails.cache().put(&ctx, key.clone(), revision, egui::ColorImage::filled([2, 1], egui::Color32::RED));
+    }
+
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[allowed.as_path()], &[]).unwrap().unwrap();
+    let request = ThumbRequest::for_cell(32.0, 1.0);
+    let revision = vectorcraft_engine::file_access::confine(Some(&roots), || {
+        source.collect(&recent, now);
+        source.revision(&key, &request)
+    });
+    assert_eq!(revision, Revision::default());
+    assert_eq!(shown(&source, &key), None);
+    assert!(source.thumbnails.cache().state(&ctx, &key, revision).shown().is_none(), "the picture drawn before does not stand in");
+    assert_eq!(source.probes.counts().queued, 0, "no probe for the denied file");
+    let revision = source.revision_with(&kept, SIDE, now, FileStamp::at);
+    assert!(source.thumbnails.cache().state(&ctx, &kept, revision).shown().is_some(), "a file the request may read keeps its picture");
+
+    finish_probe(&mut source, &recent, &key, &jobs, now + REFRESH);
+    assert!(shown(&source, &key).is_some());
+}
+
 /// A preview that is ready stays while it is read at the size of the other view, without waiting for the next check.
 /// A check of an unchanged file at the same size keeps the picture and its revision.
 #[test]

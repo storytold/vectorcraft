@@ -802,11 +802,14 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         }
         d
     };
-    let svg = export(&doc(2, &[20.0, 40.0], ""), &ExportOptions::default());
+    let limit_warning = |warnings: &[String]| warnings.iter().any(|warning| warning.contains("symbol instances") && warning.contains("object limit"));
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&doc(2, &[20.0, 40.0], ""), &ExportOptions::default());
     assert_eq!(svg.matches("<clipPath").count(), 18, "{svg}");
-    let svg = export(&doc(1_000, &[20.0, 40.0], ""), &ExportOptions::default());
+    assert!(!limit_warning(&warnings), "{warnings:?}");
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&doc(1_000, &[20.0, 40.0], ""), &ExportOptions::default());
     assert_eq!(svg.matches("<clipPath").count(), 9);
     assert_eq!(svg.matches("<use ").count(), 0);
+    assert!(limit_warning(&warnings), "{warnings:?}");
     let svg = export(&doc(1_000, &[], "knockout"), &ExportOptions::default());
     assert_eq!(svg.matches("<mask").count(), 1);
     assert_eq!(svg.matches("<clipPath").count(), 18);

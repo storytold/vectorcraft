@@ -1,0 +1,1 @@
+File › Place and File › Open of a Word `.docx` document read a package with [ZIP64](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT) records, such as one with more than 65,535 files or, in 64-bit builds, one over 4 GiB. The limits for each chunk of the package hold as before. Headline numbers unchanged.
