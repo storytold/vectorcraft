@@ -175,12 +175,39 @@ class StageBuild(Fixture):
         wrapper = self.base / "wrapper.sh"
         wrapper.write_text(f'#!/bin/sh\necho "$*" >>"{log}"\nexec "$@"\n')
         wrapper.chmod(0o755)
-        self.env["RUSTC_WRAPPER"] = str(wrapper)
-        self.run_ok(*self.driver("libraries"))
-        self.assertIn("--crate-name fixture_core", log.read_text())
-        self.assertNotIn("--crate-name vectorcraft ", log.read_text())
-        self.run_ok(*self.driver("link"))
-        self.assertIn("--crate-name vectorcraft ", log.read_text())
+        for variable in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"):
+            with self.subTest(variable=variable):
+                self.env[variable] = str(wrapper)
+                self.run_ok(*self.driver("libraries"))
+                self.assertIn("--crate-name fixture_core", log.read_text())
+                self.assertNotIn("--crate-name vectorcraft ", log.read_text())
+                self.run_ok(*self.driver("link"))
+                self.assertIn("--crate-name vectorcraft ", log.read_text())
+                del self.env[variable]
+                log.unlink()
+                shutil.rmtree(self.target)
+
+    def test_a_stage_without_a_commit_is_refused(self):
+        shutil.rmtree(self.repo / ".git")
+        self.run_refused("cannot read the checked-out commit", *self.driver("libraries"))
+        self.assertFalse((self.target / "packaging-stages").exists())
+
+    def test_the_wrapper_reads_an_argument_file(self):
+        """Cargo passes a long command line as `@file`, with one argument per line."""
+        wrapper, compiled = self.base / "stage-rustc", self.base / "compiled"
+        self.run_ok("rustc", "--edition", "2024", "-o", str(wrapper), "packaging/stage-rustc.rs")
+        rustc = self.base / "rustc.sh"
+        rustc.write_text(f'#!/bin/sh\necho "$*" >"{compiled}"\n')
+        rustc.chmod(0o755)
+        self.env |= {"VECTORCRAFT_STAGE": "libraries", "CARGO_CRATE_NAME": "vectorcraft", "CARGO_PRIMARY_PACKAGE": "1"}
+        arguments = self.base / "arguments"
+        self.run_refused("cannot read the argument file", str(wrapper), str(rustc), f"@{arguments}")
+        arguments.write_text("--crate-name\nvectorcraft\n--crate-type\nbin\n")
+        self.run_ok(str(wrapper), str(rustc), f"@{arguments}")
+        self.assertFalse(compiled.exists(), "the libraries stage compiled a program")
+        arguments.write_text("--crate-name\nvectorcraft\n--crate-type\nlib\n")
+        self.run_ok(str(wrapper), str(rustc), f"@{arguments}")
+        self.assertEqual(compiled.read_text(), f"@{arguments}\n")
 
 
 class PackagingScripts(Fixture):

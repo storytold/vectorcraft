@@ -23,6 +23,7 @@ STAGE_IDENTITY=
 # The files the link stage builds, set by the packaging script before stage_build.
 STAGE_PROGRAMS=()
 
+# Print an error and exit the calling script with status 2.
 stage_die() { printf 'error: %s\n' "$*" >&2; exit 2; }
 
 # Set BUILD_STAGE from the value of --stage.
@@ -44,8 +45,9 @@ stage_wrapper() {
 }
 
 # Run cargo build for one stage: stage_cargo libraries|link <folder> <cargo arguments...>
+# A rustc wrapper that the environment names still runs; one from a Cargo configuration file does not.
 stage_cargo() {
-  local stage="$1" folder="$2" inner="${RUSTC_WRAPPER:-}" wrapper
+  local stage="$1" folder="$2" inner="${RUSTC_WRAPPER-${CARGO_BUILD_RUSTC_WRAPPER:-}}" wrapper
   shift 2
   wrapper="$(stage_wrapper "$folder")"
   (cd "$ROOT" && VECTORCRAFT_STAGE="$stage" VECTORCRAFT_STAGE_INNER_WRAPPER="$inner" RUSTC_WRAPPER="$wrapper" cargo build "$@")
@@ -70,17 +72,18 @@ stage_program_hashes() {
 # The build of a packaging script: stage_build <name> <cargo build arguments...>
 # <name> tells apart the builds that share a target folder. Set STAGE_PROGRAMS first.
 stage_build() {
-  local name="$1" folder hashes
+  local name="$1" commit folder hashes
   shift
   if [[ "$BUILD_STAGE" == all ]]; then
     (cd "$ROOT" && cargo build "$@")
     return
   fi
+  commit="$(git -C "$ROOT" rev-parse HEAD)" || stage_die "--stage $BUILD_STAGE cannot read the checked-out commit"
   folder="$CARGO_TARGET_DIR/packaging-stages"
   [[ "$folder" == /* ]] || folder="$PWD/$folder"
   mkdir -p "$folder"
   STAGE_RECORD="$folder/$name"
-  STAGE_IDENTITY="$(printf '%s\n' "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)" "$VERSION" "${VECTORCRAFT_BUILD_SHA:-}" \
+  STAGE_IDENTITY="$(printf '%s\n' "$commit" "$VERSION" "${VECTORCRAFT_BUILD_SHA:-}" \
     "$VECTORCRAFT_BUILD_DATE" "${VECTORCRAFT_BUILD_CHANNEL:-}" "$*")"
   case "$BUILD_STAGE" in
     libraries)

@@ -27,7 +27,7 @@ function Invoke-StageCargo([string] $Root, [string] $Folder, [string] $CargoStag
   $previousWrapper = $env:RUSTC_WRAPPER
   try {
     $env:VECTORCRAFT_STAGE = $CargoStage
-    $env:VECTORCRAFT_STAGE_INNER_WRAPPER = $previousWrapper
+    $env:VECTORCRAFT_STAGE_INNER_WRAPPER = if ($null -ne $previousWrapper) { $previousWrapper } else { $env:CARGO_BUILD_RUSTC_WRAPPER }
     $env:RUSTC_WRAPPER = $wrapper
     Invoke-StageCommand "cargo build (stage $CargoStage)" { cargo build @CargoArguments }
   } finally {
@@ -44,6 +44,11 @@ function Assert-StageFinished([string] $Record, [string] $Needed, [string] $Buil
   if ([IO.File]::ReadAllText($path) -cne $Identity) {
     throw "-BuildStage $Needed ran for another commit, version, date, channel or cargo arguments than this -BuildStage $BuildStage"
   }
+}
+
+# Delete a stage's record if there is one; a record that cannot be deleted ends the build.
+function Remove-StageRecord([string] $Path) {
+  if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop }
 }
 
 # The SHA-256 of every program, one per line.
@@ -63,14 +68,15 @@ function Invoke-StageBuild([string] $BuildStage, [string] $Name, [string] $Root,
   $identity = @($head, $Version, $env:VECTORCRAFT_BUILD_SHA, $env:VECTORCRAFT_BUILD_DATE, $env:VECTORCRAFT_BUILD_CHANNEL, ($CargoArguments -join ' ')) -join "`n"
   switch ($BuildStage) {
     'libraries' {
-      Remove-Item -Force -ErrorAction SilentlyContinue "$record.libraries", "$record.link"
+      Remove-StageRecord "$record.libraries"
+      Remove-StageRecord "$record.link"
       Invoke-StageCargo $Root $folder 'libraries' $CargoArguments
       [IO.File]::WriteAllText("$record.libraries", $identity)
       Write-Output '==> compiled the library crates (-BuildStage libraries)'
     }
     { $_ -in 'link', 'link-package' } {
       Assert-StageFinished $record 'libraries' $BuildStage $identity
-      Remove-Item -Force -ErrorAction SilentlyContinue "$record.link"
+      Remove-StageRecord "$record.link"
       Invoke-StageCargo $Root $folder 'link' $CargoArguments
       [IO.File]::WriteAllText("$record.programs", (Get-StageProgramHashes $Programs))
       [IO.File]::WriteAllText("$record.link", $identity)

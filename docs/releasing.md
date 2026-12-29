@@ -100,7 +100,8 @@ and the `nightly.sh` scripts take it.
 - Every stage needs the same commit, version, build date, channel and target. Set
   `VECTORCRAFT_BUILD_DATE` when the jobs can run on different days. A stage fails when the stage
   before it has not finished in the target folder for the same values.
-- Between two jobs, hand over the target folder with its file times. The checkout and Cargo's home
+- Between two jobs, hand over the target folder with its file times, and Cargo's build folder when
+  `build.build-dir` puts it elsewhere. The checkout and Cargo's home
   folder need the same paths and file times in both jobs.
 - `link` and `link-package` fail when Cargo compiles a library crate again.
 - `package` fails when a program in the target folder changed after `link` built it. The stable packages still run
