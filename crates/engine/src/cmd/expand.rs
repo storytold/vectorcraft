@@ -89,7 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Options",
             [],
             None,
-            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; the objects, type, fills and strokes that Expand leaves as they are to keep the faces of a 3D effect around the selection do not count, nor do the symbol instances, placed documents, blends, Repeats and Intertwine groups that it leaves because a fill or stroke of a group around them stays; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on), strokeArt?: {fill, gradient} (present when a compound shape with a stroke has a gradient or pattern fill of its own that nothing else in the selection has: Fill expands it only with Stroke on, which makes the shape a path)",
+            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; the objects, type, fills and strokes that Expand leaves as they are to keep the faces of a 3D effect around the selection do not count, nor do the symbol instances, placed documents, blends, Repeats, Intertwine groups, envelopes, type and strokes that it leaves because a fill or stroke of a group around them stays; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on), strokeArt?: {fill, gradient} (present when a compound shape with a stroke has a gradient or pattern fill of its own that nothing else in the selection has: Fill expands it only with Stroke on, which makes the shape a path)",
             has_selection,
             |s, _| {
                 let roots = selected_roots(s)?;
@@ -269,7 +269,7 @@ struct Expandable {
     fills_of_stroked: bool,
     /// Leave those fills out: what Expand reaches with Stroke off.
     without_stroke: bool,
-    /// What is left out because it stays as it is to keep the faces of a 3D effect.
+    /// What is left out because it stays as it is, for the faces of a 3D effect or the paint of a group.
     unexpanded: Unexpanded,
 }
 
@@ -279,12 +279,15 @@ impl Expandable {
     }
 
     /// [`Self::of`], or with `without_stroke` only the fills that Fill expands with Stroke off. `keep_faces` leaves
-    /// out what stays as it is to keep the faces of the 3D effects around it ([`Unexpanded`]), and the instances and
-    /// live objects that stay because the paint of a group around them does ([`own_paint::left_as_they_are`]).
+    /// out what stays as it is to keep the faces of the 3D effects around it ([`Unexpanded`]), and what stays because
+    /// the paint of a group around it does ([`own_paint::left_as_they_are`], [`own_paint::leave_painted`]).
     fn reached(d: &Document, roots: &[NodeId], without_stroke: bool, keep_faces: bool) -> Self {
         let mut faces = keep_faces.then(KeptFaces::default);
         let baked = || Self::of(d, roots).effects;
-        let unexpanded = faces.as_mut().map(|faces| Unexpanded::under(d, roots, faces, baked)).unwrap_or_default();
+        let mut unexpanded = faces.as_mut().map(|faces| Unexpanded::under(d, roots, faces, baked)).unwrap_or_default();
+        if keep_faces {
+            own_paint::leave_painted(d, roots, &mut unexpanded);
+        }
         let mut e = Self { without_stroke, unexpanded, ..Self::default() };
         let drawn = super::effectcmd::DrawnFills::of(d);
         for n in roots.iter().filter_map(|r| d.node(*r)) {

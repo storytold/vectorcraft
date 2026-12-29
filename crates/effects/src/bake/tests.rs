@@ -8958,4 +8958,13 @@ fn type_with_graphics_or_color_glyphs_has_more_than_one_look() {
     let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
     t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb8(0, 128, 0)), Paint::None, 0.0)));
     assert!(paints_type_in_more_than_one_look(&framed), "a painted frame");
+
+    // Characters without paint, and a fill of the type itself.
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
+    t.runs[0].style.fill = Paint::None;
+    framed.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0).into();
+    assert!(paints_type_in_more_than_one_look(&framed), "a painted frame around letters in the type's own fill");
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
+    t.type_path_paint = None;
+    assert!(!paints_type_in_more_than_one_look(&framed), "letters in the type's own fill alone");
 }

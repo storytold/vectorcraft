@@ -8,14 +8,16 @@ use serde_json::{Value, json};
 use vectorcraft_doc::live::max_generated;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_flatten::own_paint::{
-    PaintScope, before_leaving, changes_shapes, collect_reaching_paint, is_replaced_live, kept_beside_art, kept_under, painted_roots, put_painted,
-    repeats_sampled,
+    PaintScope, before_leaving, changes_shapes, collect_reaching_paint, is_replaced_live, kept_beside_art, kept_under, left_beside_art,
+    painted_roots, put_painted, repeats_sampled,
 };
 pub(super) use vectorcraft_flatten::own_paint::{before_placed, is_placed};
 
 use super::super::brushsym::{expandable_instances, instances_fit, sampling_makes_art};
 use super::super::edit::selected_roots;
+use super::super::faces::Unexpanded;
 use super::super::live::reshaped_envelopes_under;
+use super::super::pathops::outlinable;
 use super::super::typecmd::{outlined_on_plane_first, outlines_change_group_paint};
 use super::super::{EngineError, Result, Session};
 use super::{Expandable, NOTHING_TO_EXPAND, append_warning};
@@ -91,6 +93,77 @@ pub(super) fn left_as_they_are(d: &Document, roots: &[NodeId]) -> HashSet<NodeId
         }
     }
     kept
+}
+
+/// The objects under some roots that the own fills and strokes of a group or layer around them paint, and that
+/// Expand can give other shapes.
+#[derive(Default)]
+struct Painted {
+    /// The outermost envelopes.
+    envelopes: Vec<NodeId>,
+    /// The type outside envelopes, which expand with their type as outlines.
+    types: Vec<NodeId>,
+    /// The paths, compound shapes and type with strokes to outline.
+    stroked: Vec<NodeId>,
+}
+
+impl Painted {
+    /// Adds those in `n`, which has `scope`. An object with a visible effect is left out with what it holds, as in
+    /// [`left_as_they_are`].
+    fn add(&mut self, n: &Node, scope: PaintScope, in_envelope: bool) {
+        if n.appearance.effects.iter().any(|e| e.visible) {
+            return;
+        }
+        let envelope = matches!(n.kind, NodeKind::Envelope { .. });
+        if scope.is_painted() {
+            let own_stroke = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)));
+            let stroked = match &n.kind {
+                NodeKind::Text(t) => own_stroke || t.runs.iter().any(|run| run.style.has_stroke()),
+                NodeKind::Path { .. } | NodeKind::Compound { .. } => own_stroke,
+                _ => own_stroke && n.is_compound_shape(),
+            };
+            self.stroked.extend(stroked.then_some(n.id));
+            self.types.extend((!in_envelope && matches!(n.kind, NodeKind::Text(_))).then_some(n.id));
+            self.envelopes.extend((!in_envelope && envelope).then_some(n.id));
+        }
+        // The members of a compound path have no strokes of their own to outline.
+        if matches!(n.kind, NodeKind::Compound { .. }) {
+            return;
+        }
+        let clip_at = n.clipping_path_index();
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            self.add(c, scope.member(n, clip_at == Some(i)), in_envelope || envelope);
+        }
+    }
+}
+
+/// Adds to `stays` the envelopes, with what they hold, the type and the strokes under `roots` of `d` that Expand
+/// leaves because the own fills and strokes of a group around them stay ([`left_beside_art`]). A shape is
+/// evaluated only where that paint reaches it.
+pub(super) fn leave_painted(d: &Document, roots: &[NodeId], stays: &mut Unexpanded) {
+    let mut painted = Painted::default();
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        painted.add(n, PaintScope::of(d, n.id), false);
+    }
+    let reached: Vec<NodeId> = left_beside_art(d, &painted.envelopes).into_iter().collect();
+    for n in reshaped_envelopes_under(d, &reached).iter().filter_map(|id| d.node(*id)) {
+        n.walk(&mut |c| {
+            stays.whole.insert(c.id);
+            stays.live.insert(c.id);
+        });
+    }
+    for n in left_beside_art(d, &painted.types).iter().filter_map(|id| d.node(*id)) {
+        if outlines_change_group_paint(d, n) {
+            stays.whole.insert(n.id);
+        }
+    }
+    for n in left_beside_art(d, &painted.stroked).iter().filter_map(|id| d.node(*id)) {
+        stays.strokes.insert(n.id);
+        // The fills of a compound shape expand once its strokes are outlined, which makes it a path.
+        if n.is_compound_shape() {
+            stays.fills.insert(n.id);
+        }
+    }
 }
 
 /// What a step of Expand replaces.

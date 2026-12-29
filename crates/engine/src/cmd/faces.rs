@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use craft_geom::{Rect, shapes};
 use serde_json::Value;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_flatten::expand::only_shapes;
 use vectorcraft_render::effects;
 
@@ -112,17 +113,18 @@ fn reshapes_paint(l: &Node, picked: fn(&AppearanceItem) -> bool) -> bool {
     l.appearance.items.iter().any(|i| picked(i) && effects::draws_effects(l, i) && effects::has_geometry(i.effects()))
 }
 
-/// What Expand leaves as it is in the selection to keep the faces of the 3D effects around it.
+/// What Expand leaves as it is in the selection: to keep the faces of the 3D effects around it, or because the
+/// own fills and strokes of a group around it stay.
 #[derive(Default)]
 pub(super) struct Unexpanded {
     /// The objects that stay whole.
     pub(super) whole: HashSet<NodeId>,
-    /// Those of them in a group that stays: blends, Repeats, Intertwine groups and placed documents outside such a
-    /// group expand before Expand Appearance.
+    /// Those of them in a group or an envelope that stays: blends, Repeats, Intertwine groups and placed documents
+    /// outside such an object expand before Expand Appearance.
     pub(super) live: HashSet<NodeId>,
-    /// The paths that keep their fills.
+    /// The paths that keep their fills, and the type whose outlines do.
     pub(super) fills: HashSet<NodeId>,
-    /// The paths that keep their strokes.
+    /// The paths that keep their strokes, and the type whose outlines do.
     pub(super) strokes: HashSet<NodeId>,
 }
 
@@ -164,9 +166,11 @@ impl Unexpanded {
         }
         let place = at.unwrap_or(n.id);
         match &n.kind {
-            NodeKind::Text(_) => {
+            NodeKind::Text(t) => {
                 if faces.keeps_type(d, n, place) {
                     self.whole.insert(n.id);
+                } else if faces.any_around(d, place) {
+                    self.add_outlines(d, n, t, place, faces);
                 }
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.add_path(d, n, place, faces),
@@ -179,6 +183,30 @@ impl Unexpanded {
                     self.add(d, c, at, faces);
                 }
             }
+        }
+    }
+
+    /// Adds type `n` (`t`), which becomes outlines, to those that keep their strokes or fills when all of its
+    /// outlines do. Those have the paint of the characters, and the fills and strokes of the type below and above
+    /// them.
+    fn add_outlines(&mut self, d: &Document, n: &Node, t: &TextObject, at: NodeId, faces: &mut KeptFaces) {
+        let (below, above) = n.appearance.split_contents();
+        let own = [below, above].map(|items| Appearance { items: items.to_vec(), ..Appearance::default() });
+        let runs = t.runs.iter().filter(|run| !run.text.trim().is_empty()).map(|run| run.style.appearance());
+        let (mut strokes, mut fills) = (true, true);
+        for look in runs.chain(own) {
+            let stroked = look.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)));
+            let filled = look.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) && effects::paints(i));
+            // The answers depend on the paint, and not on the shape.
+            let outline = Node::path(n.id, shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), look);
+            strokes &= !stroked || faces.keeps_strokes(d, &outline, at);
+            fills &= !filled || faces.keeps_fills(d, &outline, at);
+        }
+        if strokes {
+            self.strokes.insert(n.id);
+        }
+        if fills {
+            self.fills.insert(n.id);
         }
     }
 

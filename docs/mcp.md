@@ -16292,7 +16292,8 @@ only their art or that group holds it, which Fill and Stroke reach only with `ob
 `strokeArt: {fill, gradient}`, present when only a compound shape with a stroke of its own holds such a fill, which Fill
 expands only with `stroke` on, since that makes the shape a path; the objects, type, fills and strokes that `object.expand`
 leaves to keep the faces of a 3D effect around the selection do not count, nor do the symbol instances, placed documents,
-blends, Repeats and Intertwine groups that it leaves because a fill or stroke of a group around them stays), and
+blends, Repeats, Intertwine groups, envelopes, type and strokes that it leaves because a fill or stroke of a group around
+them stays), and
 `object.mesh.create` on a gradient-filled object colours the mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and

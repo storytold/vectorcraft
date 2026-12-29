@@ -769,7 +769,25 @@ fn expand_info_leaves_out_what_3d_faces_keep() {
     let of_type = || painted_group(100, vec![Arc::new(type_of_two_runs(101, Color::rgb8(255, 0, 0)))]);
     let mut held = of_type();
     held.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+    // Type whose characters have a fill and a stroke, and type with a gradient and a stroke of its own.
+    let type_with = |fill: Paint, stroke: Paint| {
+        let mut n = type_of_two_runs(100, Color::BLACK);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        for run in &mut t.runs {
+            (run.style.fill, run.style.stroke, run.style.stroke_width) = (fill.clone(), stroke.clone(), 2.0);
+        }
+        n
+    };
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let outlined = type_with(Paint::solid(Color::BLACK), red);
+    let mut own = type_with(Paint::None, Paint::None);
+    own.appearance = graded.appearance.clone();
     let cases = [
+        ("type with a stroke", outlined.clone(), "threeD.extrude", [true, false, false, false]),
+        ("type with a stroke, turned", outlined.clone(), "threeD.rotate", [true, false, true, false]),
+        ("type with a stroke, revolved", outlined, "threeD.revolve", [true, false, false, false]),
+        ("type with a gradient of its own", own.clone(), "threeD.extrude", [true, false, false, false]),
+        ("type with a gradient of its own, turned", own, "threeD.rotate", [true; 4]),
         ("a group with an effect", held, "threeD.extrude", [false; 4]),
         ("a group without effects", of_type(), "threeD.extrude", [true, false, false, false]),
         ("a fill and a stroke", stroked_square(100, true), "threeD.extrude", [false; 4]),
@@ -883,6 +901,44 @@ fn expand_info_leaves_out_instances_that_group_paint_keeps() {
         assert_eq!((&info["object"], &info["symbolArt"].is_null()), (&json!(any), &!any), "{what}: {info}");
         assert_eq!(crate::cmd::expand::has_expandable(&s), any, "{what}");
         assert_eq!(s.execute("object.expand", &json!({})).is_ok(), any, "{what}: Expand");
+    }
+}
+
+/// The options also leave out type, envelopes and strokes that Expand leaves because an effect keeps the stroke of the
+/// group around them live. Without that effect the stroke becomes a path, and they count. Plain letters become
+/// outlines in both groups, and the outlines keep the stroke of the letters.
+#[test]
+fn expand_info_leaves_out_type_envelopes_and_strokes_that_group_paint_keeps() {
+    let in_group = |member: &Node, reshaped: bool| {
+        let mut group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(member.clone())]);
+        group.appearance.effects.extend(reshaped.then(|| effect("path.offsetPath", json!({"offset": 4}))));
+        holding(vec![group], &[102])
+    };
+    let options = |s: &mut Session| {
+        let info = run(s, "object.expand.info", json!({}));
+        ["object", "fill", "stroke"].map(|key| info[key] == json!(true))
+    };
+    let members = type_with_more_than_letters(102).into_iter().chain(envelopes(102)).chain([("stroked path", stroked_square(102, true))]);
+    for (what, member) in members {
+        let mut s = in_group(&member, true);
+        assert_eq!(options(&mut s), [false; 3], "{what}");
+        assert!(!crate::cmd::expand::has_expandable(&s), "{what}");
+        assert!(s.execute("object.expand", &json!({})).is_err(), "{what}: Expand");
+
+        let mut s = in_group(&member, false);
+        assert!(options(&mut s).contains(&true), "{what}: the group's stroke becomes a path");
+        assert!(crate::cmd::expand::has_expandable(&s), "{what}: the group's stroke becomes a path");
+        run(&mut s, "object.expand", json!({}));
+    }
+
+    let [_, (_, mut letters)] = type_with_more_than_letters(102);
+    let NodeKind::Text(t) = &mut letters.kind else { panic!("type") };
+    t.xf = Affine::IDENTITY;
+    for (reshaped, stroke) in [(true, false), (false, true)] {
+        let mut s = in_group(&letters, reshaped);
+        assert_eq!(options(&mut s), [true, false, stroke], "stroked letters, reshaped: {reshaped}");
+        run(&mut s, "object.expand", json!({}));
+        assert_eq!(text_objects(&s), 0, "stroked letters, reshaped: {reshaped}");
     }
 }
 
@@ -1036,6 +1092,37 @@ fn breaking_a_link_in_a_painted_group_keeps_its_look() {
     doc.node_mut(layer).unwrap().appearance = red_stroke().into();
     command_keeps_look(&mut s, "symbol.breakLink", json!({}), "layer");
     assert_eq!(live_objects(&s), (0, 0));
+}
+
+/// The faces of a 3D effect around an instance follow the instance's own stroke, which its Outline Stroke effect
+/// outlines. The group of its art keeps that stroke there, and has none where no 3D effect reads it, as an instance
+/// does not draw it.
+#[test]
+fn breaking_a_link_in_a_3d_group_keeps_the_own_stroke_of_the_instance() {
+    let turn = effect("threeD.rotate", json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0}));
+    let around = |solid: bool, own: Appearance| {
+        let mut instance = Node::clone(&dot(100, 60.0, 60.0));
+        instance.appearance = Appearance { effects: vec![effect("path.outlineStroke", json!({}))], ..own }.into();
+        let mut group = Node::group(NodeId(200), vec![Arc::new(instance), square(201, 20.0, 150.0)]);
+        group.appearance.effects.extend(solid.then(|| turn.clone()));
+        holding(vec![group], &[100])
+    };
+    for solid in [true, false] {
+        for (command, params) in [("symbol.breakLink", json!({})), ("symbol.delete", json!({"name": "Dot"}))] {
+            let mut s = around(solid, red_stroke());
+            let before = render(&s);
+            let follows = differing(&render(&around(solid, Appearance::default())), &before, 32) > 100;
+            assert_eq!(follows, solid, "{command}: the faces follow the stroke");
+            run(&mut s, command, params);
+            let changed = differing(&before, &render(&s), 32);
+            assert!(changed < 40, "{command} changed {changed} pixels, with a 3D effect: {solid}");
+            let group = node(&s, NodeId(200));
+            let art = &group.children().unwrap()[0];
+            assert!(matches!(art.kind, NodeKind::Group { .. }), "{command}: a group of the art");
+            let own = if solid { red_stroke().items } else { vec![] };
+            assert_eq!(art.appearance.items, own, "{command}, with a 3D effect: {solid}");
+        }
+    }
 }
 
 /// Delete Symbol expands the instances in the art of the other symbols too. The instances of a dynamic

@@ -675,7 +675,7 @@ fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeI
 /// `id` stays as it is.
 fn break_link(d: &mut Document, id: NodeId) -> Result<Option<NodeId>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(None) };
-    let Some(mut art) = expanded_instance(d, &inst) else { return Ok(None) };
+    let Some(mut art) = expanded_instance(d, &inst, false) else { return Ok(None) };
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
     // The changes that the symbol's instances make to this one follow to its art by its id.
     if in_edited_dynamic_art(d, id) {
@@ -966,7 +966,7 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
         });
         take_costs(left, found.iter().map(|n| expanded_bound(d, n)))?;
     }
-    let mut take = Take { names, expand, left, in_dynamic: false, placed: vec![], painted_over: false };
+    let mut take = Take { names, expand, left, in_dynamic: false, placed: vec![], painted_over: false, solid: false };
     let mut masked = vec![];
     d.walk(|n| {
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| places_any(&m.art, names)) {
@@ -1068,6 +1068,8 @@ struct Take<'a> {
     /// Whether the own paint of a group around an instance can't become paths, so that it paints the art
     /// put there.
     painted_over: bool,
+    /// Whether a 3D effect around the art gone through builds faces from it.
+    solid: bool,
 }
 
 impl Take<'_> {
@@ -1140,7 +1142,10 @@ fn in_edited_dynamic_art(d: &Document, id: NodeId) -> bool {
 /// what names the instance, such as an appearance change to it, follows to the art.
 fn without_instances(d: &mut Document, mut n: Node, take: &mut Take) -> Option<Node> {
     if let Some(art) = n.extras().mask.as_deref().filter(|m| places_any(&m.art, take.names)).map(|m| Arc::clone(&m.art)) {
+        // A 3D effect builds no faces from an opacity mask.
+        let solid = std::mem::take(&mut take.solid);
         let art = Arc::new(art_without_instances(d, &art, take));
+        take.solid = solid;
         if let Some(mask) = n.extras_mut().mask.as_mut() {
             mask.art = art;
         }
@@ -1149,7 +1154,7 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take) -> Option<N
         if !take.expand {
             return None;
         }
-        let Some(mut art) = expanded_instance(d, &n) else { return Some(n) };
+        let Some(mut art) = expanded_instance(d, &n, take.solid) else { return Some(n) };
         if take.in_dynamic {
             art = with_own_look_inside(art, &n);
         }
@@ -1160,10 +1165,13 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take) -> Option<N
         take.placed.push(art.id);
         return Some(art);
     }
+    let solid = take.solid;
+    take.solid |= vectorcraft_render::effects::builds_faces(d, &n);
     if let Some(children) = n.children_mut() {
         let old = std::mem::take(children);
         *children = list_without_instances(d, old, take);
     }
+    take.solid = solid;
     Some(n)
 }
 
