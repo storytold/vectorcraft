@@ -1098,7 +1098,8 @@ fn an_expanded_gradient_of_a_process_swatch_keeps_its_colors() {
             assert!(reply["warning"].is_null(), "{what}: {reply}");
             for x in [30, 60, 99, 110, 140, 170] {
                 let (a, b) = (before.pixel(x, 100), after.pixel(x, 100));
-                assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8), "{what} at {x}: {b:?}, not {a:?}");
+                let off = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                assert!(off <= 8, "{what} at {x}: {b:?}, not {a:?}");
             }
         }
     }
