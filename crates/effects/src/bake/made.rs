@@ -12,9 +12,9 @@ use std::cell::Cell;
 #[cfg(test)]
 use vectorcraft_doc::live::MAX_GENERATED;
 use vectorcraft_doc::live::{charging_unreserved, reserve_placement_work, with_inner_placement_work};
-use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeKind};
 
-use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, subtree_makes_copies};
+use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, reshapes_repeater_masks, subtree_makes_copies};
 
 /// How many objects baking has added to written art and to omitted art, in that order.
 type Added = (usize, usize);
@@ -194,12 +194,38 @@ pub(super) fn reserve(count: usize) -> bool {
 
 /// Returns what `make` makes to replace `n` and charges the objects it adds. Returns `None` when they do
 /// not fit or a limit has already refused the art ([`refused`]). An instance outside symbol art uses its
-/// own allowance ([`take_for_instance`]).
-pub(super) fn made(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+/// own allowance ([`take_for_instance`]). `d` has the symbols of the instances in `n`.
+pub(super) fn made(d: &Document, n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
     if INSTANCE_DEPTH.get() == 0 && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return placed(n, make);
     }
-    placed(n, || within_work(n, make)).filter(|art| take(|| added(n, art)))
+    placed(n, || within_mask_work(d, n, false, || within_work(n, make)).flatten()).filter(|art| take(|| added(n, art)))
+}
+
+/// What `make` makes of `n`, whose distorted Repeaters in opacity masks that effects reshape
+/// ([`reshapes_repeater_masks`]) are expanded under a work limit of four times the object limit, as in
+/// [`within_work`]. The allowance for distorted Repeaters does not count those. `None` when they do not
+/// fit, or when the art that they count toward has passed its limit before. `instance`: `n` is the art of a
+/// symbol, which an instance of it reshapes, and the caller leaves that instance out. Otherwise the object
+/// being baked is refused. In a Repeater or live object they are charged there.
+pub(super) fn within_mask_work<T>(d: &Document, n: &Node, instance: bool, make: impl FnOnce() -> T) -> Option<T> {
+    if IN_REPEATER.get() || !(instance || limited()) || !reshapes_repeater_masks(d, n, instance) {
+        return Some(make());
+    }
+    let instances = instance || INSTANCE_DEPTH.get() > 0;
+    let mut made = None;
+    if count_of(instances) <= limit() {
+        let mut work = limit().saturating_mul(4);
+        made = with_inner_placement_work(&mut work, || (make(), 0)).map(|(art, _)| art);
+        if made.is_none() && reserve_placement_work(|| 0) {
+            // Exhausting this work limit stops later objects from expanding more.
+            add_to(instances, limit().saturating_add(1));
+        }
+    }
+    if made.is_none() && !instance {
+        REFUSED.set(true);
+    }
+    made
 }
 
 /// Runs `make` under a work limit when `n` or its descendants make copies outside symbols and Repeaters.

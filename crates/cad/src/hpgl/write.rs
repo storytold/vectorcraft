@@ -293,7 +293,10 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         d
     });
     let doc = outlined.as_ref().unwrap_or(doc);
+    let effects_kept = vectorcraft_effects::group_effects_kept();
     let baked = vectorcraft_effects::bake_document_without_masks(doc);
+    // A plot draws the objects that keep their effects without them.
+    let effects_kept = vectorcraft_effects::group_effects_kept() != effects_kept;
     let doc = baked.as_ref().unwrap_or(doc);
     // Baking adds the symbols of placed files.
     let along_lines = left_out::document_with_center_lines(doc);
@@ -350,6 +353,9 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
     let mut of_line = of_line.into_iter();
     let mut out = Vec::with_capacity(plots.len());
     for (lines, mut warnings, off_page) in plots {
+        if effects_kept && !lines.is_empty() {
+            warn(&mut warnings, vectorcraft_effects::GROUP_EFFECTS_LEFT_OUT);
+        }
         let empty = lines.is_empty();
         let left_out = LeftOut { off: if empty { off_page } else { left_out.off }, ..left_out };
         let mut by_pen: Vec<Vec<Vec<(i64, i64)>>> = vec![vec![]; pens.len()];
@@ -1431,7 +1437,8 @@ impl<'a> Walk<'a> {
             d
         });
         scratch.layers = vec![art];
-        let left_out = || (vectorcraft_effects::art_left_out(), vectorcraft_effects::group_effects_left_out());
+        let left_out =
+            || (vectorcraft_effects::art_left_out(), vectorcraft_effects::group_effects_left_out(), vectorcraft_effects::group_effects_kept());
         let before = left_out();
         // The files placed in the art get their effects when they are drawn ([`Walk::placed_file`]).
         let baked = vectorcraft_effects::bake_document_leaving_files_within(scratch, &mut self.symbol_effects);
