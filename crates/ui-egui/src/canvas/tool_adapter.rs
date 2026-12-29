@@ -1266,13 +1266,9 @@ fn format_rotate_degrees(deg: f64) -> String {
 /// Whether `Space+Shift` momentary Rotate View should run through [`RotateViewCanvasTool`] instead
 /// of the framework's internal compass-rose rotate tool. Dedicated `MomentaryCommands::RotateView`
 /// stays on `ToolHost`'s momentary handler so arbitrary rebound key releases are reconciled cleanly.
-fn want_momentary_rotate(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass, momentary: &Momentary) -> bool {
-    if app.session.tool_id() == "rotateView" {
-        return false;
-    }
-    let in_gesture = ToolHost::in_gesture(ui.ctx(), pass.id);
-    if in_gesture {
-        return app.canvas.rotate_view_tool.as_ref().is_some_and(|r| r.3.is_some());
+fn want_momentary_rotate(ui: &Ui, pass: &ToolPass, momentary: &Momentary, rotate_drag_active: bool) -> bool {
+    if ToolHost::in_gesture(ui.ctx(), pass.id) {
+        return rotate_drag_active;
     }
     let held = momentary
         .held()
@@ -1284,6 +1280,24 @@ fn want_momentary_rotate(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass, momenta
     let shift = ui_mods.shift || pass_mods.shift;
     let other = ui_mods.alt || ui_mods.command || ui_mods.ctrl || ui_mods.mac_cmd || pass_mods.alt || pass_mods.cmd || pass_mods.ctrl;
     shift && !other
+}
+
+/// Runs the selected [`RotateViewCanvasTool`] directly without double-taking `app.canvas.rotate_view_tool`,
+/// keeping `Space+Shift` rotating (instead of panning) through the same custom angle guide.
+fn host_run_rotate_selected(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, rotate: &mut RotateViewCanvasTool) -> ToolHostResponse {
+    let options = crate::app::view::navigation(&app.session.prefs);
+    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options));
+    momentary.set_options(options);
+    momentary.hand_selected(false);
+    let response = if want_momentary_rotate(ui, pass, &momentary, rotate.3.is_some()) {
+        rotate.5 = true;
+        ToolHost::new().navigates(crate::touch::finger_navigates_only()).run(ui, pass, rotate)
+    } else {
+        rotate.5 = false;
+        ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, rotate)
+    };
+    app.canvas.momentary = Some(momentary);
+    response
 }
 
 fn clear_unused_rotate_view(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
@@ -1300,7 +1314,8 @@ fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn C
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
-    let response = if want_momentary_rotate(app, ui, pass, &momentary) {
+    let rotate_active = app.canvas.rotate_view_tool.as_ref().is_some_and(|r| r.3.is_some());
+    let response = if want_momentary_rotate(ui, pass, &momentary, rotate_active) {
         let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
         rotate.2 = canvas_has_keys(app, pass.id);
         rotate.5 = true;
@@ -1475,8 +1490,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
                 app.canvas.zoom_tool = None;
                 let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
                 rotate.2 = canvas_has_keys(app, pass.id);
-                rotate.5 = false;
-                let response = host_run(app, ui, pass, &mut rotate);
+                let response = host_run_rotate_selected(app, ui, pass, &mut rotate);
                 for (direction, mods, arrow, patterns_only) in std::mem::take(&mut rotate.1) {
                     canvas_arrow(app, direction, mods, arrow, patterns_only);
                 }
@@ -1753,7 +1767,8 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
-    let response = if want_momentary_rotate(&app, ui, pass, &momentary) {
+    let rotate_active = app.canvas.rotate_view_tool.as_ref().is_some_and(|r| r.3.is_some());
+    let response = if want_momentary_rotate(ui, pass, &momentary, rotate_active) {
         let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
         rotate.2 = canvas_has_keys(&app, pass.id);
         rotate.5 = true;
