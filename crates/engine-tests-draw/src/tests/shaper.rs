@@ -1139,28 +1139,34 @@ fn shaper_scribble_reaches_a_clipped_stroke_endpoint_between_samples() {
     assert_eq!(v["strokes"], json!(1), "{v}");
 }
 
-/// Both Shaper commands refuse a non-boolean outline setting without changing the document, selection, isolation, or undo history.
+fn assert_shaper_error(s: &mut Session, command: &str, params: Value, message: &str) {
+    let st = s.doc().unwrap();
+    let before = (st.doc.clone(), st.selection.clone(), st.isolation, st.history.step(), st.history.undo.len(), st.history.redo.len());
+    let error = s.execute(command, &params).unwrap_err().to_string();
+    assert!(error.contains(message), "{command}: {error}");
+    let st = s.doc().unwrap();
+    assert_eq!((st.doc.clone(), st.selection.clone(), st.isolation, st.history.step(), st.history.undo.len(), st.history.redo.len()), before);
+}
+
+/// Both Shaper commands refuse options of the wrong type without changing the document, selection, isolation, or undo history.
 #[test]
-fn shaper_commands_refuse_an_invalid_outline_setting() {
+fn shaper_commands_refuse_invalid_option_types() {
     let mut s = session();
     rectangle(&mut s, 0.0, "#ff0000");
     let g = scribble(&mut s, &[[25.0, 20.0], [30.0, 25.0]]);
     let clip = masked_to_120(&mut s, &[g]);
     s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
     s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
-    let st = s.doc().unwrap();
-    let before = (st.doc.clone(), st.selection.clone(), st.isolation, st.history.step(), st.history.undo.len(), st.history.redo.len());
     for outline in [json!("false"), json!(1), Value::Null] {
         for (command, params) in [
             ("shaper.scribble", json!({"points": [[0, 20], [0, 25]], "outline": outline})),
             ("shaper.select", json!({"point": [0, 20], "outline": outline})),
         ] {
-            let error = s.execute(command, &params).unwrap_err().to_string();
-            assert!(error.contains("`outline` must be true or false"), "{command}: {error}");
-            let st = s.doc().unwrap();
-            assert_eq!((st.doc.clone(), st.selection.clone(), st.isolation, st.history.step(), st.history.undo.len(), st.history.redo.len()), before);
+            assert_shaper_error(&mut s, command, params, "`outline` must be true or false");
         }
     }
+    assert_shaper_error(&mut s, "shaper.scribble", json!({"points": [[0, 20], [0, 25]], "tolerance": "0.1"}), "`tolerance` must be a number");
+    assert_shaper_error(&mut s, "shaper.select", json!({"point": [0, 20], "source": "true"}), "`source` must be true or false");
 }
 
 /// Turning off a layer's Preview lets a scribble reach art that a clip group in the layer would hide.
@@ -1249,6 +1255,96 @@ fn shaper_scribble_leaves_out_hidden_art_of_another_group() {
     let scribbled = [[10, 10], [30, 15], [12, 30]];
     let made = s.execute("shaper.scribble", &json!({"points": scribbled, "ids": [hidden.0, seen.0]})).unwrap();
     assert_eq!(source_ids(&s, NodeId(made["id"].as_u64().unwrap())), vec![seen]);
+}
+
+/// An unfilled rectangle whose mask shows only its interior does not block a scribble on visible art in another container.
+#[test]
+fn shaper_scribble_ignores_the_unfilled_interior_of_masked_art() {
+    let mut s = session();
+    let unfilled = rectangle(&mut s, 0.0, "#0000ff");
+    s.execute("paint.setFill", &json!({"ids": [unfilled.0], "none": true})).unwrap();
+    let mask = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    mask_art(&mut s, &[unfilled], mask);
+    let seen = rectangle(&mut s, 0.0, "#ff0000");
+    let made = s.execute("shaper.scribble", &json!({"points": [[40, 40], [50, 50]], "ids": [unfilled.0, seen.0]})).unwrap();
+    assert_eq!(source_ids(&s, NodeId(made["id"].as_u64().unwrap())), vec![seen]);
+}
+
+/// A one-point scribble or repeated identical points erase a visible fill and leave the document and history unchanged on the hidden side.
+#[test]
+fn shaper_stationary_scribbles_erase_only_visible_fill() {
+    for count in [1, 3] {
+        let mut s = session();
+        let art = rectangle(&mut s, 50.0, "#ff0000");
+        let clip = masked_to_120(&mut s, &[art]);
+        s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+        let st = s.doc().unwrap();
+        let before = (st.doc.clone(), st.history.step(), st.history.undo.len(), st.history.redo.len());
+        let missed = s.execute("shaper.scribble", &json!({"points": vec![[135, 50]; count]})).unwrap();
+        assert_eq!(missed, json!({"id": null, "regions": 0, "strokes": 0}));
+        let st = s.doc().unwrap();
+        assert_eq!((st.doc.clone(), st.history.step(), st.history.undo.len(), st.history.redo.len()), before);
+
+        let made = s.execute("shaper.scribble", &json!({"points": vec![[90, 50]; count]})).unwrap();
+        assert_eq!(made["regions"], json!(1), "{made}");
+        let group = NodeId(made["id"].as_u64().unwrap());
+        assert_eq!(fill(&s, group, 90.0, 50.0), None);
+    }
+}
+
+/// A mask that cuts a scribble into too many parts causes a command error without changing the document, selection, isolation, or undo history.
+#[test]
+fn shaper_scribble_refuses_too_many_masked_parts() {
+    let mut s = session();
+    let art = rectangle(&mut s, 0.0, "#ff0000");
+    let mask = s
+        .edit("Sawtooth mask", |d, _| {
+            let teeth: Vec<_> = (0..=2000).map(|k| Point::new(f64::from(k) / 10.0, f64::from(k % 2))).collect();
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&teeth, true));
+            let mask = Node::path(d.alloc_id(), path, Default::default());
+            Ok(d.insert(d.default_layer(), 1, mask)?)
+        })
+        .unwrap();
+    let clip = mask_art(&mut s, &[art], mask.0);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    let points: Vec<_> = (0..=66).map(|k| [if k % 2 == 0 { -1.0 } else { 201.0 }, 0.5]).collect();
+    assert_shaper_error(&mut s, "shaper.scribble", json!({"points": points}), "a clipping mask cuts the scribble into too many parts");
+}
+
+/// A source pick skips a hidden original and a locked original in front of an editable one.
+#[test]
+fn shaper_source_pick_skips_hidden_and_locked_originals() {
+    let mut s = session();
+    let back = rectangle(&mut s, 0.0, "#ff0000");
+    let locked = rectangle(&mut s, 25.0, "#00ff00");
+    let hidden = rectangle(&mut s, 50.0, "#0000ff");
+    let group = scribble(&mut s, &[[20.0, 20.0], [80.0, 50.0], [130.0, 80.0]]);
+    assert_eq!(source_ids(&s, group), vec![back, locked, hidden]);
+    s.edit("Hide and lock originals", |d, _| {
+        d.node_mut(hidden).unwrap().visible = false;
+        d.node_mut(locked).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("shaper.select", &json!({"point": [75, 50], "source": true})).unwrap();
+    assert_eq!(result["id"], json!(back.0));
+}
+
+/// A source pick just outside a mask reaches a visible outline within six points while a hidden interior still misses.
+#[test]
+fn shaper_source_pick_reaches_an_outline_across_a_mask_edge() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    let front = rectangle(&mut s, 50.0, "#0000ff");
+    let group = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    masked_to_120(&mut s, &[group]);
+    for point in [[123, 50], [127, 0]] {
+        let missed = s.execute("shaper.select", &json!({"point": point, "source": true, "tolerance": 20})).unwrap();
+        assert_eq!(missed["id"], Value::Null, "{point:?}");
+    }
+    let picked = s.execute("shaper.select", &json!({"point": [123, 0], "source": true, "tolerance": 0.1})).unwrap();
+    assert_eq!(picked["id"], json!(front.0));
 }
 
 /// A click reaches a masked Shaper Group, and the outlines of its original shapes, only where the mask

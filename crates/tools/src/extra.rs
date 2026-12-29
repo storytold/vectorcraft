@@ -968,6 +968,37 @@ impl Tool for GraphTool {
 mod tests {
     use super::*;
 
+    /// The Shaper tool sends the view's outline setting with a tap, a scribble, and a double-click.
+    #[test]
+    fn shaper_gestures_send_the_view_outline_setting() {
+        use crate::testutil::*;
+        use vectorcraft_doc::Selection;
+
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        let mut tool = ShaperTool::default();
+        for outline in [false, true] {
+            cx.outline = outline;
+            let mut send = |kind, x, y| tool.pointer(&cx, &PointerEvent::new(kind, x, y));
+            send(PointerKind::Down, 100.0, 100.0);
+            let tap = send(PointerKind::Up, 100.0, 100.0);
+
+            send(PointerKind::Down, 100.0, 100.0);
+            for (x, y) in [(160.0, 105.0), (100.0, 110.0), (160.0, 115.0), (100.0, 120.0), (160.0, 125.0)] {
+                send(PointerKind::Drag, x, y);
+            }
+            let scribble = send(PointerKind::Up, 100.0, 130.0);
+            let double_click = send(PointerKind::DoubleClick, 100.0, 100.0);
+            for (actions, command) in [(tap, "shaper.select"), (scribble, "shaper.scribble"), (double_click, "shaper.select")] {
+                let Some(Action::Exec(id, params)) = actions.first() else { panic!("expected {command}, got {actions:?}") };
+                assert_eq!(id, command);
+                assert_eq!(params["outline"], json!(outline));
+            }
+        }
+    }
+
     /// The Flare Tool Options: kept within their ranges, and what the next drag draws with.
     #[test]
     fn flare_options_last_and_draw_the_next_flare() {

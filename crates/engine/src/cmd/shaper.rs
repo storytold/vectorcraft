@@ -3,8 +3,7 @@
 //! the same undo transaction. Rendering and exporters only see ordinary groups and paths.
 use super::pathops::Beside;
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, f64_or, has_doc, id_param, number_or, object_param, point_param,
-    switch_or,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, id_param, number_or, object_param, point_param, switch_or,
 };
 use craft_geom::{FillRule, PathData, Point, Rect, Shape as _};
 use craft_pathops as po;
@@ -21,6 +20,7 @@ use masks::{Gesture, MasksAround};
 const MAX_SOURCES: usize = 64;
 const MAX_POINTS: usize = 4096;
 const MAX_EDITS: usize = 8192;
+const SOURCE_REACH: f64 = 6.0;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -93,6 +93,12 @@ fn close_filled_subpaths(n: &Node, path: &mut PathData) {
     }
 }
 
+/// Counts the source's segments against Shaper's budget and checks its coordinates.
+fn source_fits(path: &PathData, count: &mut usize) -> bool {
+    *count = count.saturating_add(path.subpaths.iter().map(|s| s.segment_count()).sum::<usize>());
+    *count <= 4096 && path.subpaths.iter().flat_map(|s| &s.anchors).all(|a| finite(a.p) && finite(a.h_in) && finite(a.h_out))
+}
+
 fn map_of(src: &[Arc<Node>]) -> Result<BuilderMap> {
     if src.is_empty() || src.len() > MAX_SOURCES {
         return Err(bad("shaper.scribble", "Shaper needs 1–64 source paths"));
@@ -102,8 +108,7 @@ fn map_of(src: &[Arc<Node>]) -> Result<BuilderMap> {
     for (i, n) in src.iter().enumerate() {
         // test-lint: allow uncut-outline the planar map uses whole source paths
         let (mut path, rule) = b::node_outline(n).ok_or_else(|| bad("shaper.scribble", "use paths or compound paths"))?;
-        count = count.saturating_add(path.subpaths.iter().map(|s| s.segment_count()).sum::<usize>());
-        if count > 4096 || path.subpaths.iter().flat_map(|s| &s.anchors).any(|a| !finite(a.p) || !finite(a.h_in) || !finite(a.h_out)) {
+        if !source_fits(&path, &mut count) {
             return Err(bad("shaper.scribble", "source paths are too large for Shaper"));
         }
         if !n.visible {
@@ -712,7 +717,7 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|v| point_param(&json!({"p": v}), "p").filter(|p| finite(*p)).ok_or_else(|| bad(C, "invalid point")))
         .collect::<Result<Vec<_>>>()?;
-    let tolerance = f64_or(p, "tolerance", 4.0);
+    let tolerance = number_or(p, "tolerance", 4.0, C)?;
     if !tolerance.is_finite() || !(0.01..=1000.0).contains(&tolerance) {
         return Err(bad(C, "invalid tolerance"));
     }
@@ -840,27 +845,49 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id.0, "regions": touched.len(), "strokes": strokes}))
 }
 
-/// The topmost editable Shaper Group at `point`, measured by its source shapes in `construction`.
+/// The topmost editable Shaper Group at `point` and the object picked in it.
 /// When `within` is given, only that group is considered, and when `scope` is, only the groups in it.
-/// A group that the clipping masks around it, read with `opt`, hide at `point` is passed over.
-fn group_at(d: &Document, point: Point, construction: bool, within: Option<NodeId>, scope: Option<NodeId>, opt: HitOptions) -> Option<NodeId> {
+/// A source pick can reach a visible outline across a mask edge.
+fn group_at(
+    d: &Document,
+    point: Point,
+    construction: bool,
+    within: Option<NodeId>,
+    scope: Option<NodeId>,
+    opt: HitOptions,
+) -> Result<Option<(NodeId, NodeId)>> {
     let mut groups = vec![];
     let editable = d.editable();
-    let mut masks = MasksAround::new(d, opt);
     d.walk(|n| {
         if n.extras().shaper.is_some()
             && within.is_none_or(|g| g == n.id)
             && editable(n.id)
             && vectorcraft_tools::in_isolation(d, scope, n.id)
             && (if construction { source_group(n).and_then(Node::geometric_bounds) } else { n.geometric_bounds() })
-                .is_some_and(|b| b.inflate(6.0, 6.0).contains(point))
-            && masks.of(n.id).is_none_or(|m| m.contains_inclusive(point))
+                .is_some_and(|b| b.inflate(SOURCE_REACH, SOURCE_REACH).contains(point))
         {
-            groups.push(n.id)
+            groups.push(n);
         }
     });
-    groups.last().copied()
+    let mut around = MasksAround::new(d, opt);
+    let all = AncestorClips::default();
+    for n in groups.into_iter().rev() {
+        let masks = around.of(n.id).unwrap_or(&all);
+        let shown = masks.contains_inclusive(point);
+        if construction && let Some(source) = source_at(n, point, masks, shown)? {
+            return Ok(Some((n.id, source)));
+        }
+        if shown {
+            return Ok(Some((n.id, n.id)));
+        }
+    }
+    Ok(None)
 }
+
+fn editable_sources(n: &Node) -> impl Iterator<Item = &Node> {
+    source_group(n).and_then(Node::children).into_iter().flatten().rev().filter(|s| s.visible && !s.locked).map(AsRef::as_ref)
+}
+
 /// The topmost editable Shaper Group that is selected, or has a face selected, with a visible,
 /// unlocked original shape whose outline lies within `tolerance` of `point`, and the topmost such
 /// shape in it; `None` when a Shaper Group that [`group_at`] finds at `point` lies above it. When
@@ -891,7 +918,7 @@ fn outline_at(
         let masks = around.of(n.id).unwrap_or(&all);
         let found = || -> Result<_> {
             if picked {
-                for source in sources(n).iter().rev().filter(|s| s.visible && !s.locked) {
+                for source in editable_sources(n) {
                     if masks::outline_distance(masks, source, point, tolerance)? <= tolerance {
                         return Ok(Some((n.id, source.id)));
                     }
@@ -904,21 +931,20 @@ fn outline_at(
     hit
 }
 
-/// The topmost original shape of Shaper Group `node` that covers `point`, or whose outline shows within
-/// 6 pt of it inside `masks`, the masks around the group; the group itself when there is none.
-fn source_at(node: &Node, point: Point, masks: &AncestorClips) -> Result<NodeId> {
-    for source in sources(node).iter().rev() {
-        if masks::covers(source, point) || masks::outline_distance(masks, source, point, 6.0)? < 6.0 {
-            return Ok(source.id);
+/// The topmost editable original whose visible outline is within reach or whose area covers the point inside the masks.
+fn source_at(node: &Node, point: Point, masks: &AncestorClips, shown: bool) -> Result<Option<NodeId>> {
+    for source in editable_sources(node) {
+        if (shown && masks::covers(source, point)) || masks::outline_distance(masks, source, point, SOURCE_REACH)? < SOURCE_REACH {
+            return Ok(Some(source.id));
         }
     }
-    Ok(node.id)
+    Ok(None)
 }
 
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let point = point_param(p, "point").filter(|p| finite(*p)).ok_or_else(|| bad("shaper.select", "missing point"))?;
     let st = s.doc()?;
-    let source = bool_or(p, "source", false);
+    let source = switch_or(p, "source", false, "shaper.select")?;
     let tolerance = number_or(p, "tolerance", 3.0, "shaper.select")?;
     if !tolerance.is_finite() || !(0.0..=1000.0).contains(&tolerance) {
         return Err(bad("shaper.select", "invalid tolerance"));
@@ -931,16 +957,17 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
     // enters Construction mode with the topmost such shape selected, wherever the outline lies.
     let opt = masks::options(st.isolation, switch_or(p, "outline", false, "shaper.select")?);
     let outline = if source { None } else { outline_at(&st.doc, &st.selection, point, tolerance, scope, opt)? };
-    let Some(group) = outline.map(|(g, _)| g).or_else(|| group_at(&st.doc, point, source, isolated.filter(|_| source), scope, opt)) else {
+    let picked = match outline {
+        Some(hit) => Some(hit),
+        None => group_at(&st.doc, point, source, isolated.filter(|_| source), scope, opt)?,
+    };
+    let Some((group, picked)) = picked else {
         return Ok(json!({"id": null}));
     };
     let node = st.doc.node(group).ok_or(EngineError::NoNode(group))?;
     let source = source || outline.is_some();
-    let target = if let Some((_, id)) = outline {
-        id
-    } else if source {
-        let masks = AncestorClips::new(&st.doc, group, opt);
-        source_at(node, point, &masks)?
+    let target = if source {
+        picked
     } else if st.selection.contains(group) {
         node.children()
             .into_iter()

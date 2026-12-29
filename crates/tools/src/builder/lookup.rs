@@ -603,8 +603,8 @@ pub(super) fn live_paint_at_where(doc: &Document, p: Point, takes: impl Fn(NodeI
 
 /// Whether `n` contributes an outline with at least one segment to Live Paint Make, which leaves out
 /// paths that the clipping masks in `n` hide. A selected Live Paint group contributes its source
-/// paths. Cutting many paths to their masks takes long, so keep the answer where it is needed on
-/// each frame.
+/// paths. A path that cannot be cut to its masks counts so the command can report why. Cutting many
+/// paths to their masks takes long, so keep the answer where it is needed on each frame.
 pub fn has_live_paint_outline(n: &Node) -> bool {
     if is_live_paint(n) { sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| shows_an_outline(c)) } else { shows_an_outline(n) }
 }

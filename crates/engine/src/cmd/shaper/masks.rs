@@ -9,7 +9,7 @@ use vectorcraft_doc::hit::{AncestorClips, HitOptions};
 use vectorcraft_doc::{Document, Node, NodeId};
 use vectorcraft_tools::builder::{self as b, BuilderMap, Touched};
 
-use super::{Result, bad, close_filled_subpaths};
+use super::{Result, bad, close_filled_subpaths, source_fits};
 
 /// The maximum number of parts in a clipped outline or scribble.
 const MAX_PARTS: usize = 65_536;
@@ -146,7 +146,8 @@ impl<'a> MasksAround<'a> {
 fn reaches_source(source: &Node, masks: &AncestorClips, gesture: &Gesture<'_>, stretches: &[Vec<Point>], parts: &mut usize) -> Result<bool> {
     // test-lint: allow uncut-outline the stretches are visible and the stroke test clips the outline
     let Some((path, rule)) = b::node_outline(source) else { return Ok(false) };
-    if holds_any(source, &path, rule, stretches) {
+    // Keep oversized sources so the planar map can report the size error.
+    if !source_fits(&path, &mut 0) || holds_any(source, &path, rule, stretches) {
         return Ok(true);
     }
     gesture.nears_outline(masks, &path, rule, parts)
@@ -262,14 +263,19 @@ fn shown_stretches(masks: &AncestorClips, pts: &[Point]) -> Result<Vec<Vec<Point
     Ok(stretches)
 }
 
-/// Tests whether the source encloses a point of a visible stretch.
+/// Tests whether the source fill encloses a point of a visible stretch.
 fn holds_any(source: &Node, path: &PathData, rule: FillRule, stretches: &[Vec<Point>]) -> bool {
-    if stretches.is_empty() {
+    if stretches.is_empty() || source.appearance.fill_paint().is_none() {
         return false;
     }
     let mut path = path.clone();
     close_filled_subpaths(source, &mut path);
-    stretches.iter().flatten().any(|p| b::path_contains(&path, rule, *p))
+    let Some(bounds) = path.bounds().map(|b| b.inflate(1e-6, 1e-6)) else { return false };
+    let path = path.to_bezpath();
+    stretches.iter().flatten().filter(|p| bounds.contains(**p)).any(|p| {
+        let winding = path.winding(*p);
+        if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
+    })
 }
 
 /// Move the first point of `stretch` [`INSIDE`] along it, unless it is `end`, an end of the whole polyline.
