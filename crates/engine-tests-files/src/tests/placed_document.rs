@@ -1238,7 +1238,7 @@ fn a_save_for_an_older_version_keeps_the_combined_3d_faces_of_placed_documents()
     let older = vectorcraft_format::PLACED_SINCE - 1;
     const EXTRUDE: &str = "threeD.extrude";
     const ADD: &str = "pathfinder.add";
-    let cases: [(&String, &[&str], &str, &[&str]); 9] = [
+    let cases: [(&String, &[&str], &str, &[&str]); _] = [
         (&shapes_only, &[EXTRUDE, ADD], "layer", &[EXTRUDE, ADD]),
         (&shapes_only, &[ADD, EXTRUDE], "layer", &[ADD, EXTRUDE]),
         (&shapes_only, &[EXTRUDE, ADD], "brush", &[EXTRUDE, ADD]),
