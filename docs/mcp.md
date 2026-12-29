@@ -9520,12 +9520,12 @@ A page knockout group that is marked comes back as one knockout group in `Layer 
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own comes back as a
 neutral group, or as a sublayer, when it has an SVG id, `data-*` attributes, classes, events or attributes of other
 applications; a symbol's art keeps the group without them. Otherwise its members come back as elements of the group
-around it. When a knockout mask covers only some of its members, it is written and comes back in parts with the same
-attributes, except that the SVG id gets a number after the first part (`both`, `both-2`), and `warnings` reports it.
-Place and the `clipboard.import*` commands leave the layers of a file out, and put the objects of a knockout layer
+around it. When a knockout mask covers some, but not all, of its members together with other objects, it is
+written and comes back in parts with the same attributes, except that the SVG id gets a number
+after the first part (`both`, `both-2`), and `warnings` reports it. Place and the `clipboard.import*` commands leave the layers of a file out, and put the objects of a knockout layer
 in one knockout group, without its template sublayers and ruler guides (Place leaves out the paths made into guides too).
-Both also make a group of a layer with another look of its own (see Place). A layer that directly contains paths made into guides and nothing else makes no group. `clipboard.import*` brings
-those guides in loose.
+Both also make a group of a layer with another look of its own (see Place). A layer that directly contains paths made
+into guides and nothing else makes no group. `clipboard.import*` brings those guides in loose.
 `warnings` of a `clipboard.import*` command reports template sublayers left out this way. When
 `clipboard.importPdf` reads the page and not a file's editing data, the page has no layers.
 That group adds a level: `warnings` of the command reports art that is then too deep and is merged or left out.

@@ -829,16 +829,25 @@ fn nested_neutral_groups_come_back_in_a_knockout_group_and_a_symbol() {
 }
 
 /// With a mask around lower elements together, a neutral group around all of those is written once
-/// around the mask, and one that is only partly under it once in it and once above it.
+/// around the mask, and one that is only partly under it once in it and once above it. A group that
+/// is inside one mask goes around a second one inside that mask.
 #[test]
 fn a_neutral_group_goes_around_or_partly_into_a_shared_mask() {
-    for (grouped, want) in [(0..2, "Neutral[o On[Neutral[o o] o]]"), (1..3, "Neutral[o On[o Neutral[o] Neutral[o]]]")] {
+    // The opacities of the partly transparent shapes above the lowest object. Neighbors with one
+    // opacity share the mask around all the objects below them.
+    let cases: [(&[f32], std::ops::Range<usize>, &str); _] = [
+        (&[0.6, 0.4], 0..2, "Neutral[o On[Neutral[o o] o]]"),
+        (&[0.6, 0.4], 1..3, "Neutral[o On[o Neutral[o] Neutral[o]]]"),
+        (&[0.6, 0.4, 0.4, 0.8], 0..3, "Neutral[o On[Neutral[o o o] o o]]"),
+    ];
+    for (opacities, grouped, want) in cases {
         let mut d = Document::new(100.0, 100.0);
-        let mut children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 10.0, [0, 200, 0]), glass(&mut d, 20.0, [0, 0, 255])];
-        // Partly transparent shapes drawn at two opacities: the top one gets a mask around the others.
-        for (n, opacity) in children.iter_mut().skip(1).zip([0.6, 0.4]) {
+        let mut children = vec![glass(&mut d, 0.0, [255, 0, 0])];
+        for (inset, &opacity) in [8.0, 16.0, 24.0, 32.0].into_iter().zip(opacities) {
+            let mut n = glass(&mut d, inset, [0, 200, if inset > 10.0 { 255 } else { 0 }]);
             n.opacity = opacity;
             n.appearance.fill_mut().unwrap().opacity = 0.5;
+            children.push(n);
         }
         let at = grouped.start;
         let members = children.drain(grouped).map(Into::into).collect();

@@ -726,9 +726,10 @@ const TINY_MASKS: &str = "SVG Tiny 1.2 has no masks: opacity masks are left out 
 /// What SVG loses of a link in art written whole inside another link ([`Writer::linked`]).
 const NESTED_LINKS: &str = "links inside linked symbols, placed files and live art are left out: SVG links can't be nested";
 
-/// What happens to a group that a mask around some of its members splits ([`Writer::masked_elements`]).
-const SPLIT_GROUP: &str = "groups that a knockout mask covers in part are written in parts: each part has the group's data, classes and events, and an \
-     SVG id that is written gets a number after the first part";
+/// What happens to a group when a mask is around some of its members and other objects, but not
+/// around all of its members ([`Writer::masked_elements`]).
+const SPLIT_GROUP: &str = "groups that a knockout mask covers in part together with other objects are written in parts: each part has the group's \
+     data, classes and events, and an SVG id that is written gets a number after the first part";
 
 /// What a knockout group too large to mask is written as.
 const KNOCKOUT_SIZE: &str = "knockout groups with too many overlapping elements to mask are written as plain groups";
@@ -2933,8 +2934,9 @@ impl Writer<'_> {
     /// `around` what the flattened groups give it ([`Self::flattened`]). `blends`: whether an element
     /// over another without a mask can blend and is to be written in an isolated group
     /// ([`Self::knockout_element`]). `fill` is the lowest element when it is the fill of a clipping
-    /// path; `around` and the numbers in `hidden` don't count it. A flattened group whose members are
-    /// only partly in the mask around lower elements is written once inside it and once above it.
+    /// path; `around` and the numbers in `hidden` don't count it. A flattened group goes around each mask
+    /// around lower elements that has only its members in it. One with members in such a mask and above
+    /// it that does not go around it is written once inside the mask and once above it.
     fn masked_elements<'n>(
         &mut self,
         all: &[&Node],
@@ -2945,9 +2947,8 @@ impl Writer<'_> {
         mut fill: Option<ClipFill>,
     ) {
         let fills = usize::from(fill.is_some());
-        // The flattened groups around everything in the masks around lower elements go around those masks.
-        let widest = plan.below.iter().map(|(count, _)| *count).max().filter(|_| fills == 0).unwrap_or(0);
-        let outside = groups_around(around, &hidden, widest);
+        // The flattened groups that go around each mask around lower elements, the widest mask first.
+        let outside: Vec<_> = plan.below.iter().map(|(count, _)| if fills == 0 { groups_around(around, &hidden, *count) } else { vec![] }).collect();
         let none = Flattened::default();
         let around = |i: usize| i.checked_sub(fills).and_then(|i| around.get(i)).unwrap_or(&none);
         hidden.iter_mut().for_each(|(below, _, _)| *below += fills);
@@ -3000,23 +3001,22 @@ impl Writer<'_> {
         });
         let (own, below) = masks.ids.split_at(all.len().min(masks.ids.len()));
         let mut groups = vec![];
-        self.enter_groups(&mut groups, &outside);
         let mut open = Vec::with_capacity(plan.below.len());
-        for ((count, _), mid) in plan.below.iter().zip(below.iter().flatten()) {
+        for (((count, _), mid), outside) in plan.below.iter().zip(below.iter().flatten()).zip(&outside) {
+            self.enter_groups(&mut groups, outside);
             self.line(&format!("<g mask=\"url(#{mid})\">"));
             self.depth += 1;
             if let Some(c) = all.iter().take(*count).find(|c| self.holds_raster(c)) {
                 self.spanning_rect(c, &region);
             }
-            open.push(*count);
+            open.push((*count, outside));
         }
         for (i, ((c, mid), (_, body, ..))) in all.iter().zip(own).zip(written).enumerate() {
-            while open.last() == Some(&i) {
-                open.pop();
+            while let Some((_, outside)) = open.pop_if(|(count, _)| *count == i) {
                 if common_groups(&groups, next_groups(&hidden, i, around(i))) > outside.len() {
                     self.warn(SPLIT_GROUP);
                 }
-                self.enter_groups(&mut groups, &outside);
+                self.enter_groups(&mut groups, outside);
                 self.depth -= 1;
                 self.line("</g>");
             }
