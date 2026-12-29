@@ -4,7 +4,7 @@
 //! `Session::execute` refuses a parameter that the command's params text does not list. When the code
 //! of a command reads such a parameter, every use of it fails, and for a command in `UNCHECKED` the text
 //! hides it. The step reads the whole tree, because an edit of a text breaks tests that the change does
-//! not touch. It reports four things:
+//! not touch. It reports five things:
 //!
 //! - A key that the code of a command reads and its text does not list ([`unlisted_reads`]).
 //! - A key that a test gives a command and its text does not list: every hit of the `unlisted-param` rule
@@ -13,6 +13,8 @@
 //!   ([`super::unknown_command`]). A renamed command breaks tests of other files too.
 //! - A params text that cannot be read: every hit of the `unread-params` rule ([`unread_params`]). The
 //!   first two checks leave out the command of such a text.
+//! - A parameter that a command needs and a test leaves out: every hit of the `missing-param` rule
+//!   ([`super::missing_param`]).
 //!
 //! A read is `p.get("key")`, `p.contains_key("key")` or `p["key"]`, with a literal or a constant, where
 //! `p` is the second parameter of what runs the command. The parameters are followed as an argument (`p`
@@ -212,8 +214,9 @@ pub fn run(root: &Path) -> Result<(), String> {
         return Err(format!("command-params: no commands of the app found in {}", crate::ui_commands::MIRROR));
     }
     let (unread, found): (Vec<Hit>, Vec<Hit>) = in_files(&sources, &known).into_iter().partition(|hit| hit.rule == Rule::UnreadParams);
-    let (unknown, given): (Vec<Hit>, Vec<Hit>) = found.into_iter().partition(|hit| hit.rule == Rule::UnknownCommand);
-    if unlisted.is_empty() && given.is_empty() && unknown.is_empty() && unread.is_empty() {
+    let (given, runs): (Vec<Hit>, Vec<Hit>) = found.into_iter().partition(|hit| hit.rule == Rule::UnlistedParam);
+    let (missing, unknown): (Vec<Hit>, Vec<Hit>) = runs.into_iter().partition(|hit| hit.rule == Rule::MissingParam);
+    if unlisted.is_empty() && given.is_empty() && missing.is_empty() && unknown.is_empty() && unread.is_empty() {
         println!(
             "command-params: the params texts of {commands} commands list what the tests give them and what their code reads ({only_theirs} of {reads} reads checked), and the tests give {effects} effects parameters that they take"
         );
@@ -227,6 +230,10 @@ pub fn run(root: &Path) -> Result<(), String> {
             shown.len(),
             shown.join("\n")
         ));
+    }
+    if !missing.is_empty() {
+        let shown: Vec<String> = missing.iter().map(Hit::show).collect();
+        failed.push(format!("command-params: {} run(s) of a command without a parameter that it needs:\n{}", shown.len(), shown.join("\n")));
     }
     if !unknown.is_empty() {
         let shown: Vec<String> = unknown.iter().map(Hit::show).collect();
@@ -245,7 +252,7 @@ pub(super) fn source_of(sources: &[(String, String)], path: &str) -> Option<Stri
     sources.iter().find(|(own, _)| own == path).map(|(_, src)| src.clone())
 }
 
-/// The hits of `unlisted-param`, `unknown-command` and `unread-params` in all of `sources`.
+/// The hits of `unlisted-param`, `missing-param`, `unknown-command` and `unread-params` in all of `sources`.
 fn in_files(sources: &[(String, String)], known: &Known) -> Vec<Hit> {
     let hits = parallel::map(sources, |(path, src)| {
         let (runs, declares) = (known.concerns(path, src), unread_params::concerns(path, src));
