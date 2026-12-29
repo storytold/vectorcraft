@@ -104,6 +104,28 @@ fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule) -> bool 
         }
 }
 
+/// Does each copy that a Transform effect makes of `leaf`, a path or compound path with the outline
+/// `path`, become an object of its own? It does for a leaf with its own placement for an image, a
+/// gradient or a linked mask, and where one path of the copies paints differently ([`paints_copies_apart`]).
+fn needs_separate_copies(leaf: &Node, path: &PathData, rule: FillRule) -> bool {
+    crate::member_images::has_place(leaf)
+        || leaf.appearance.has_unplaced_gradient()
+        || leaf.appearance.has_placed_gradient()
+        || paints_copies_apart(&leaf.appearance, path, rule)
+        || leaf.extras().mask.as_ref().is_some_and(|m| m.linked)
+}
+
+/// Do the visible Transform effects in `effects` make copies of `leaf`, a path or compound path, that are
+/// objects of their own, rather than contours of one path with it?
+pub fn makes_separate_copies(effects: &[Effect], leaf: &Node) -> bool {
+    // Transform Patterns and Scale Strokes & Effects change the paint of each copy.
+    let changes_paint =
+        |e: &Effect| geometry_makes_copies(std::slice::from_ref(e)) && crate::distort::TransformOptions::of(&e.params).reach_appearance();
+    geometry_makes_copies(effects)
+        && (effects.iter().any(changes_paint)
+            || leaf_geometry(leaf).is_some_and(|(path, rule)| !path.is_empty() && needs_separate_copies(leaf, &path, rule)))
+}
+
 /// Is `n` a path or compound path with a visible Transform effect that makes copies? Expand
 /// Appearance makes each copy an object of its own ([`expand_outlined`]).
 pub fn has_transform_copies(n: &Node) -> bool {
@@ -2445,6 +2467,38 @@ fn outline_text_with_graphics_and_paint(doc: &Document, n: &Node, paint: Outline
 /// left inline artwork out or its geometry effects were incomplete ([`INLINES_DROPPED`]).
 pub fn outline_text_with_complete_graphics(doc: &Document, n: &Node) -> Option<Node> {
     with_complete_inlines(|| outline_text_with_marked_graphics(doc, n))
+}
+
+/// The art of each inline graphic of type `n`, a group of plain art where the canvas draws it in the
+/// type, without the geometry effects and the perspective of `n`. Empty for type without inline graphics.
+/// `None` when a limit left some of the art out ([`outline_text_with_complete_graphics`]).
+pub fn inline_graphics_art(doc: &Document, n: &Node) -> Option<Vec<Node>> {
+    collect_inline_graphics(n, || outline_text_with_complete_graphics(doc, n))
+}
+
+/// The art of each inline graphic of type `n` with its object geometry effects and perspective, as
+/// the canvas draws it. Empty for type without inline graphics. None if a limit left art out.
+pub fn drawn_inline_graphics_art(doc: &Document, n: &Node) -> Option<Vec<Node>> {
+    if !crate::has_geometry(&n.appearance.effects) && n.projection().is_none() {
+        return inline_graphics_art(doc, n);
+    }
+    // The reshaped art keeps its inline marks and applies the type's projection in as_art_opts.
+    collect_inline_graphics(n, || reshape_with_complete_inlines(Some(doc), n, None))
+}
+
+fn collect_inline_graphics(n: &Node, art: impl FnOnce() -> Option<Node>) -> Option<Vec<Node>> {
+    let NodeKind::Text(t) = &n.kind else { return Some(vec![]) };
+    if t.runs.iter().all(|r| r.inline.is_none()) {
+        return Some(vec![]);
+    }
+    let art = art()?;
+    let mut graphics = vec![];
+    each_inline(&art, &mut |graphic| {
+        let mut graphic = graphic.clone();
+        unmark_inlines(&mut graphic);
+        graphics.push(graphic);
+    });
+    Some(graphics)
 }
 
 /// [`outline_text_to_paint`] with the type's inline graphics as instances of their symbols in `doc`
@@ -9789,14 +9843,7 @@ impl Step<'_> {
                 // following that copy's map. Each copy of a member with a placed image has
                 // its own placement.
                 let rows = self.rows && copies > 0 && leaf.appearance.items.iter().any(follows_row_raster);
-                let separate = copies > 0
-                    && (self.apart
-                        || rows
-                        || crate::member_images::has_place(leaf)
-                        || leaf.appearance.has_unplaced_gradient()
-                        || leaf.appearance.has_placed_gradient()
-                        || paints_copies_apart(&leaf.appearance, &path, rule)
-                        || leaf.extras().mask.as_ref().is_some_and(|m| m.linked));
+                let separate = copies > 0 && (self.apart || rows || needs_separate_copies(leaf, &path, rule));
                 // The copies of a path replace it by a group of them, the path included. A compound
                 // path left as it is has members, not copies.
                 let copied = |leaf: &Node| if matches!(leaf.kind, NodeKind::Group { .. }) { leaf.children().map_or(0, Vec::len) } else { 0 };

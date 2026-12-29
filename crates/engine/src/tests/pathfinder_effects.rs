@@ -7,10 +7,15 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
 
-use crate::cmd::pathops::{node_path, operated_leaves, shape_count, shown_pf_leaves};
+use crate::cmd::pathops::{node_path, operated_leaves, shown_pf_leaves};
 use crate::*;
 
 include!("support/pathfinder_effects.rs");
+
+/// The shapes that a Shape Mode takes from `n`, which holds no inline graphics.
+fn shape_count(n: &Node) -> usize {
+    crate::cmd::pathops::shape_count(&vectorcraft_doc::Document::new(800.0, 600.0), n, crate::cmd::OperandTaker::ShapeMode)
+}
 
 fn area(n: &Node) -> f64 {
     let (path, rule) = node_path(n).unwrap();

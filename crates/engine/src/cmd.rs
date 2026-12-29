@@ -1108,8 +1108,8 @@ pub(crate) use buildcmds::TracePresetChanges;
 /// one.
 pub(crate) use buildcmds::{TRACE_NAME, is_seam_fills, is_trace_group, is_trace_source};
 
-/// The shapes a group selected alone gives the Pathfinder panel.
-pub use pathops::shape_count;
+/// How many shapes the selected objects give the Pathfinder panel.
+pub use pathops::{OperandTaker, operand_count};
 
 /// The tile counts Create Object Mosaic would use (the dialog's Use Ratio button sets them).
 pub use menucmds::mosaic_counts;

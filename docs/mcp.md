@@ -15181,6 +15181,19 @@ their opacity and blend mode to their shapes. A shape in it that its effects lea
 The copies a Transform of a group or layer makes take part as the live effects make them: as separate shapes, or as one
 shape with the original, which can happen for a group whose only path has a single fill or stroke.
 Trap makes its traps from the shapes without those geometry effects.
+Type takes part with its inline graphics. In a Shape Mode the letters and the graphics are one shape in the style of
+the type; the graphics of type whose own Pathfinder effect combines its letters are shapes of their own there. In
+Divide, Trim, Merge, Crop and Outline the art of each graphic is in front of the letters as shapes with their own fills
+and strokes and the opacity and blend mode of the type. An operation stops with an error and leaves the art unchanged
+when a limit leaves out some of that art. Trap, and a live Pathfinder effect or compound shape around the type, take the
+letters alone. Members of an expanded Intertwine that are raised over others in some areas stay in front there in Divide,
+Trim, Merge and Crop. When the raised objects are too complex to compare, or the shapes and those areas are too complex
+for one planar map, the operation reports an error that ends in "select fewer objects". Divide with open paths keeps the
+stacking order where cutting its pieces by those areas is too complex. If Divide with open paths gives the same pieces
+in the same order with and without the raised areas, the reply includes a `warning` that the raised objects may not be in front.
+The panel turns on its Shape Modes, Trap and Repeat by the number of shapes that take part: hidden objects among several
+selected ones, objects that hold only hidden art, and a path, compound path or type that clips a group do not count, and
+a path that a group's Transform copies into separate shapes counts as two, except for Trap.
 Hidden objects take no part. The result of a Shape Mode or a Pathfinder operation replaces a group with everything in
 it, so a hidden member goes with the group, as an image in it does; Trap keeps the selected art and adds its traps to
 it. A selected object that is hidden, that is inside a hidden group or layer, or that shows nothing
