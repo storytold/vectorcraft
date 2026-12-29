@@ -335,7 +335,7 @@ fn boundary(path: &PathData, rule: FillRule, line: &BezPath, band: &BezPath, ali
     }
     let band = PathData::from_bezpath(band);
     let inputs = [(&band, FillRule::NonZero), (path, rule)];
-    vectorcraft_pathops::try_boolean_n(&inputs[..if aligned { 2 } else { 1 }], |inside| {
+    craft_pathops::try_boolean_n(&inputs[..if aligned { 2 } else { 1 }], |inside| {
         inside.contains(&0) && (!aligned || (align == StrokeAlign::Inside) == inside.contains(&1))
     })
     .ok()
