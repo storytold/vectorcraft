@@ -241,8 +241,8 @@ fn shape_own_fill(d: &Document, art: &mut Node) {
     });
     crate::reshape::for_each_leaf(art, &mut |leaf| {
         *leaf = crate::group::shaped_by_paint(Some(d), leaf.clone());
-        let fills = leaf.appearance.items.iter().filter(|i| i.is_fill() && crate::paints(i));
-        let Some(fill) = fills.last().cloned() else { return };
+        let top_fill = leaf.appearance.items.iter().rfind(|i| i.is_fill() && crate::paints(i));
+        let Some(fill) = top_fill.cloned() else { return };
         leaf.opacity *= fill.opacity();
         if fill.blend() != BlendMode::Normal {
             leaf.blend = fill.blend();
@@ -294,7 +294,7 @@ fn beveled(d: &Document, n: &Node, own: Option<NodeId>) -> Option<Node> {
     base_node.appearance.effects.retain(|e| combines_letters && !e.goes_on_art());
 
     let mut is_clip = false;
-    let mut children = Vec::new();
+    let children;
     if matches!(base_node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         let mut own = own;
         if let Some(art) = art_before_bevel(d, n, at) {

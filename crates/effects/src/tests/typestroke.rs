@@ -681,6 +681,34 @@ fn the_stroke_of_a_group_follows_the_outside_of_overlapping_contours() {
     }
 }
 
+/// The shapes for the own stroke of a group with an own fill take nothing more from what distorted
+/// Repeaters may generate: a Repeater in the group fits in the room that it takes for the fill alone.
+#[test]
+fn a_repeater_counts_once_for_the_own_fill_and_stroke_of_its_group() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, live, repeater::BoundaryDistortion};
+
+    let boundary = Node::path(NodeId(10), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let mut spec = RepeatSpec::repeater(vec![std::sync::Arc::new(square())], std::sync::Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let moved = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20.0}), visible: true };
+    grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![moved] }));
+    let repeater = std::sync::Arc::new(Node::new(NodeId(9), NodeKind::Repeat(spec)));
+    // Whether the Repeater fits in `room`, and what it takes from it.
+    let taken = |items: Vec<AppearanceItem>, room: usize| {
+        let mut group = Node::group(NodeId(8), vec![repeater.clone()]);
+        group.appearance.items = items;
+        let mut left = room;
+        let shapes = live::with_distorted_repeater_work(&mut left, |_| false, false, || own_paint_shapes(None, &group, draws));
+        (shapes.is_some(), room - left)
+    };
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let (fits, alone) = taken(vec![fill.clone()], live::MAX_GENERATED);
+    assert!(fits && alone > 0, "{fits} {alone}");
+    assert_eq!(taken(vec![fill, stroke], alone), (true, alone));
+}
+
 /// In a moved group with an own stroke, the fills of crossed type and of the group keep all four
 /// font contours.
 #[test]

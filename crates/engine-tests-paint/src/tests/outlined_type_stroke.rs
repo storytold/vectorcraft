@@ -257,7 +257,13 @@ fn crossed_type_in_a_moved_group_fills_as_on_the_canvas() {
         for (format, read) in files(&live) {
             assert_crossed(&read, filled, open, &format!("{stroke_of:?}, {format}"));
         }
-        for command in ["effect.expandAppearance", "type.createOutlines"] {
+        let mut commands = vec!["effect.expandAppearance"];
+        // Create Outlines makes a path for each letter of type whose characters are painted, and each
+        // of those fills alone.
+        if stroke_of == StrokeOf::Object {
+            commands.push("type.createOutlines");
+        }
+        for command in commands {
             let mut s = moved();
             s.execute(command, &json!({})).unwrap();
             assert_crossed(&s.doc().unwrap().doc, filled, open, &format!("{stroke_of:?}, {command}"));
