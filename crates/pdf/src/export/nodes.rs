@@ -2729,6 +2729,27 @@ impl Exporter<'_> {
         // The tiles of an opaque Normal fill blend with what is below as their art does
         // ([`Self::clip_area`]).
         let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
+        if self.overprint && self.tiles_overprint && !can_overprint(s, mode) {
+            // The graphics state of the overprinting fill around the paint would keep the inks below it.
+            let outer = std::mem::take(&mut self.tiles_overprint);
+            crate::forms::form(s, Mark::KnockOut, |s| self.stand_in(s, (clip, rule), found, (opacity, mode), area, page));
+            self.tiles_overprint = outer;
+        } else {
+            self.stand_in(s, (clip, rule), found, (opacity, mode), area, page);
+        }
+    }
+
+    /// Fill `clip` with `found`, the one paint for a pattern ([`Self::one_paint_pattern`]), in `mode` and at
+    /// `opacity` times its own.
+    fn stand_in(
+        &mut self,
+        s: &mut Surface,
+        (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
+        found: vectorcraft_doc::StandIn,
+        (opacity, mode): (f32, BlendMode),
+        area: Rect,
+        page: Rect,
+    ) {
         let (p, opacity) = (found.paint, opacity * found.opacity);
         PaintOverprint::Object(found.overprint).draw(self, s, &p, mode, |ex, s| {
             let Some(paint) = ex.paint(s, &p, area) else {
