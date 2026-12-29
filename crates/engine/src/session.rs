@@ -19,7 +19,7 @@ mod undo;
 
 pub(crate) use documents::{each_text_in, each_text_where, has_text_where, remeasure_tree, sample_loaded_repeaters, text_trees, text_trees_mut};
 pub(crate) use edit::{
-    DragNumbers, Edit, EditValidation, TextAffinity, committed_matrix_transform, drag_numbers, drag_selection, drop_lost_targets,
+    DragNumbers, Edit, EditValidation, OUT_OF_RANGE, TextAffinity, committed_matrix_transform, drag_numbers, drag_selection, drop_lost_targets,
     finish_snap_candidate, moved_whole, pressed_art_renumbered, previews_copy, retain_drag_items, settle,
 };
 #[cfg(test)]
