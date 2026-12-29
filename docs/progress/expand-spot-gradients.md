@@ -9,7 +9,7 @@ Object › Expand of a gradient, and Outline Stroke of one along or across a str
 - The steps of a gradient that overprints lie side by side, not over each other, so the ink of one doesn't show through the next. One that prints nothing, as where an ink has faded out, still lets the inks below it print: it is a gradient of 0% of a swatch, since Discard White Overprint makes paper white knock out. PostScript plates leave it out, so the same ink below it stays too.
 - Freeform gradients, gradients mixed around the hue wheel and those that mix Registration with other colors become process colors as before, now with a warning.
 
-Midpoints mix the inks: half of each at the midpoint. The canvas of a CMYK document still mixes screen colors at a moved midpoint, so the art differs from it by a few levels there.
+Midpoints mix the inks: half of each at the midpoint.
 
 Not yet: Create Gradient Mesh and the live Outline Stroke effect mix the display colors between two inks. In an RGB document, PDF/X-1a and EPS export turn the multiplied parts into process colors, with a warning, because flattening keeps no two spot inks in one area there.
 

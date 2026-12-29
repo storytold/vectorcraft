@@ -2128,7 +2128,9 @@ played from the Actions panel keeps the earlier rules: `artboards` is rounded an
 `file.new` `canvas` is `standard` or `infinite`, and any other value is an error. Left out, it is the canvas of the
 preset, or `standard` without one. An infinite canvas holds
 art up to 1,000,000,000 pt from the origin, where a standard one holds it up to 4,000,000 pt. It zooms from 0.0001% to
-10,000,000%, where a standard one zooms from 3.13% to 64,000%. It keeps its artboards, whose sizes have the same limits
+10,000,000%. A standard canvas zooms from 3.13% to 64,000%. The minimum is 0.313% if the document is marked
+as a Large Canvas, as when its artboards together span more than 16,383 pt at creation, or if any artboard
+is wider or taller than 16,383 pt. An infinite canvas keeps its artboards, whose sizes have the same limits
 on both canvases. `document.setup` `canvas` changes it in one undo step, and the same canvas again records nothing. A
 change to `standard` is refused, and changes nothing, while objects, artboards, guides, slices, the ruler origin
 or an artboard's own ruler origin lie past 4,000,000 pt; the error says which, with counts. New superscript, subscript or small caps sizes
@@ -5006,8 +5008,11 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `profileChoice` or the answer to its question assigns it another CMYK profile than they went through. When a file
   can't be decoded again, for example for lack of memory, or only the merged image of a PSD or PSB file opened with its
   layers can, the inks converted to RGB keep the colors they were last read with, its layers stay, and it opens with a
-  warning. A CDR, FreeHand, Affinity, SVG, EPS or PostScript drawing or a Word file with images whose inks were
-  converted to RGB when it was read is decoded again the same way. Such a drawing or Word file of more than 64 MB that
+  warning. The pages of a PDF opened with `linkPages` are read again, with new previews, when the working RGB or CMYK
+  space, the intent or the black point compensation changed before the document opens, and when `profileChoice` or the
+  answer to its question assigns the document another profile. When a preview can't be made again, the pages keep the
+  previews they had, with the same warning. A CDR, FreeHand, Affinity, SVG, EPS or PostScript drawing or a Word file
+  with images whose inks were converted to RGB when it was read is decoded again the same way. Such a drawing or Word file of more than 64 MB that
   was read from disk in parts is not kept in memory for that. If it was changed or removed by then, it keeps the
   colors it was last read with, with the same warning. A change shows in the file's length, its times or, on macOS and
   Linux, which file is at its path. An edit in place that keeps the length and puts the modification time back is not
@@ -5024,7 +5029,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   colors it was first read in. A placed document is read again too when it shows such inks, so each open
   document shows the same file in its own colors. While a file that the placed document links to can't be read,
   it keeps the colors it was read in. Once a read finds that file, the canvas draws the placed document again.
-  Changed settings don't make its stored preview again, also when its file can be read. So a document saved without
+  Except for the pages of a PDF being opened with `linkPages`, changed settings don't make its stored preview again,
+  also when its file can be read. So a document saved without
   its linked files and opened again can show a placed document on the canvas in the colors its preview was made in.
   The inks of a file that a document links to go through that document's own settings also when
   `file.recovery.restore` opens it, or when it is the New Document profile `file.new` starts with, whatever document is
@@ -6318,8 +6324,9 @@ through `$`:
   has none. `views` has `length`, `[i]` and `index(i)`. The view (https://ai-scripting.docsforadobe.dev/jsobjref/View/) has `typename`,
   `parent`, `bounds` (`[left, top, right, bottom]` of the part of the document the canvas shows, the box around a
   rotated canvas), `centerPoint`, `zoom` and `screenMode`, in the run's coordinate system. `zoom` is 1 at the window's
-  displayed 100%. With Display Print Size at 100% Zoom off, the range is 0.0313 to 640 (VectorCraft's own range), and
-  0.000001 to 100000 for a document on an infinite canvas.
+  displayed 100%. With Display Print Size at 100% Zoom off, the range is 0.0313 to 640 on a standard canvas
+  and 0.000001 to 100000 on an infinite canvas. The standard minimum is 0.00313 if the document is marked
+  as a Large Canvas or any artboard is wider or taller than 16,383 pt.
   With it enabled, the app divides these limits by the window's scale at 100% (the screen points per inch used for
   that window divided by 72). A zoom outside that range, or a `centerPoint` outside the canvas after
   coordinate conversion, throws a `RangeError`. A `centerPoint` that is not two numbers throws a `TypeError`. `screenMode` reads Normal as
@@ -10533,8 +10540,10 @@ with guides unlocked, as the preference is off until `prefs.set` turns it on.
 `index` it releases that ruler guide, and with `ids` it releases those guide paths (and the guide paths inside them).
 Otherwise it releases the selected guide paths and ruler guides, and with no guide selected it releases every guide
 path. A released ruler guide becomes a straight path with no fill or stroke, at the top of the art of the guide's
-layer. An artboard guide becomes a line across its artboard, and a canvas guide
-becomes a line across the bounds of all the artboards. An angled artboard guide that misses its artboard or touches only
+layer. An artboard guide becomes a line across its artboard. A canvas guide becomes a line across the drawing area
+on a standard canvas or across the bounds of all artboards on an infinite canvas. An angled canvas guide that crosses
+the drawing area on a standard canvas ends at its edges. A canvas guide that misses the drawing area runs as far as
+the area's corners reach along its line. An angled artboard guide that misses its artboard or touches only
 one of its corners has no line to release and stays a ruler guide. `count` is the number of guides released. `skipped`
 counts selected or indexed ruler guides without a line to release. If the command skips guides and releases none, it
 returns an error that the selected guides have no line on their artboards to release. `index` and `ids` are refused while
@@ -14283,7 +14292,9 @@ visible sublayer that is a template or prints differently from the layer, leaves
 sublayer is kept whole, with its settings.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
-override it, at the top level or in `options`. When the command outlines type or replaces a symbol instance with its
+override it, at the top level or in `options`. With `antiAlias` off, as in `high`, the areas that become images get hard
+edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels, keep
+their fades. The rest of the art in the same image then has smooth edges too. When the command outlines type or replaces a symbol instance with its
 art, type and instances on a perspective plane become the art drawn on the plane, their geometry effects applied before
 the projection. Type that is the clipping path of a group or layer, or in it, still clips by its glyph outlines alone
 (flat ones for type on a plane), as it does on the canvas: its underline, strikethrough, color glyph art, strokes and
@@ -15107,6 +15118,18 @@ such place, and `ids` lists them back to front. A trap between art inside such a
 both, follows only what the clipping path shows, and has the opacity of the groups around the shape it spreads from. That
 shape's own opacity does not change the trap.
 
+A trap of one solid color into another only adds ink to the art it is made from. Where the color it lies on is CMYK or
+gray and has as much of one of its inks, the trap is a process color with the most of each ink that either has. Where
+that color is RGB or Lab, or the art below shows through its fill or object or Feather fades it, the trap leaves such an ink out. An object that another raster effect changes gets no solid trap on it, as its ink is not known. An edge where the trap adds nothing gets none: between yellow
+and a red with as much yellow, unless `reverseTraps` spreads the red, and one with paper white either way. A trap of an
+RGB or Lab color keeps its own color, because its plates depend on the conversion. On an object that overprints or that the art below shows through, a trap
+keeps clear of the objects below it that have more of an ink, and of those whose ink mixes there by Multiply or another
+blend mode or that a raster effect changes, but the command looks only at the selected ones. The command goes by the order of the objects also in an Intertwine group, and by the color of a fill without the color adjustments of the object. An object at 0% opacity takes no part. Isolate Blending is not
+taken into account: an object that overprints in a group with it counts as showing the art below that group, so a trap on it can be left out. The live effect doesn't tell apart what a group with opacity or a blend mode
+holds: an object in it counts as see-through to the others in it as well, so a trap on it can be left out where the object hides more of that ink. In PDF/A-2
+files, which are written without overprint mode 1, a trap still replaces the process inks it doesn't have. When the command finds no
+other edge, it fails with "no edges of different colours meet".
+
 Some groups get no traps inside them, because the group would draw a trap wrongly, lose it at the next redraw or change
 its own shape: compound shapes, graphs and other live or generated art, and groups that are locked, have Knockout on,
 have a Pathfinder, 3D or other effect that reshapes their members, or have fills or strokes of their own and no clipping
@@ -15134,7 +15157,8 @@ With the effect, that is the one an Intertwine raises over the other wherever th
 in the stack.
 `reverseTraps` turns each of these around, but a color or gradient does not spread where it has a rich black along the
 edge. Two fills make no trap when they have the same colors along the edge, from the same swatches in the same
-amounts: a spot color still traps next to a process color that looks the same. Two objects painted
+amounts: a spot color still traps next to a process color that looks the same. With
+`trapsWithProcessColor` the spot color does not spread into such a color, as its process inks are there already. Two objects painted
 with one gradient at one place make none either, because the trap would have the colors that are there already. A conic
 gradient whose start ray runs along the edge is read on that ray. Objects without a fill or filled with
 Registration, with a gradient that has a Registration stop or only transparent stops, or with a freeform or contour
@@ -15286,7 +15310,9 @@ and names Object › Path › Outline Stroke. The members stay editable (Direct 
 the Layers panel, isolation mode). `object.compoundShape.setMode {mode, ids?}` sets the mode of the members the
 selection is or is in, `object.compoundShape.release` gives the members back as they were, except
 that they can take the shape's text wrap options (see Text Wrap around groups), and
-`object.compoundShape.expand` turns each compound shape into the path, or compound path, of its area. A saved file
+`object.compoundShape.expand` turns each compound shape into the path, or compound path, of its area.
+`object.path.outlineStroke`, and `object.expand` with `stroke` on, turn a compound shape with a stroke of its own into the
+path of its area and the filled outline of that stroke, if the stroke is visible and has paint and a width above 0. The strokes its members keep paint nothing, so they are left out. A saved file
 keeps the compound shape (`compound_shape` on the group, `shape_mode` on each member); a mode the file doesn't name
 reads as Add.
 
@@ -16113,8 +16139,7 @@ no seams show; concentric ellipses for a radial one, largest first; just the ban
 `gradient: "mesh"` into a gradient mesh that paints the gradient (columns or rings where its colour changes, sharp at
 coincident stops), each inside a clip group shaped like the object. A freeform gradient becomes a mesh shaped like the
 object either way. Expanded colors keep the color model their stops share, except in a CMYK document, which the
-canvas draws as ink planes: there a linear, radial, conic or diamond gradient whose expanded stops (including
-generated midpoint colors) are not all CMYK or all gray, or that a method other than Classic mixes, has its curve
+canvas draws as ink planes: there a linear, radial, conic or diamond gradient whose stops are not all CMYK or all gray, or that a method other than Classic mixes, has its curve
 expanded into stops and separated into C, M, Y and K through the document's own profiles (the working spaces where
 none is assigned). Expand stores the mixes of those inks as CMYK, as the canvas mixes them. Freeform points
 that share CMYK, Gray, RGB or Lab mix in that model to color the mesh points, in either document mode. When the models differ, an RGB document mixes the
@@ -16158,7 +16183,7 @@ shape keeps its gradient and pattern fills, which the compound shape does not pa
 and those of the object shape the outline of the clip group, the gradient fits that outline and the tiles reach its
 box, as the canvas paints the fill; the expanded art does not keep them. With `fill: false` gradient and pattern fills
 stay live. `object.expand.info` answers which options have something to expand in the selection
-(`{object, fill, stroke, gradient, appearance, symbolArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
+(`{object, fill, stroke, gradient, appearance, symbolArt?, strokeArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
 Gradient To applies to, that it turns into art: it is false when every such fill repeats or reflects in more than 256
 runs across the box it fills, which for type, symbol art included, is the box of each outline Object makes of a character,
 ruby character, underline or strikethrough, and for a fill of the type object itself the box of its whole outline;
@@ -16167,7 +16192,9 @@ only when the type has an outline, which type of only spaces does not); `appeara
 for which Object → Expand… is dimmed in the menus; `symbolArt: {fill, stroke, gradient}`, present when the selection
 holds symbol instances that `object` expands, or when a group whose own fills and strokes `object` turns into paths adds
 a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
-only their art or that group holds it, which Fill and Stroke reach only with `object` on), and `object.mesh.create` on a gradient-filled object colours the
+only their art or that group holds it, which Fill and Stroke reach only with `object` on;
+`strokeArt: {fill, gradient}`, present when only a compound shape with a stroke of its own holds such a fill, which Fill
+expands only with `stroke` on, since that makes the shape a path), and `object.mesh.create` on a gradient-filled object colours the
 mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and
@@ -17410,14 +17437,18 @@ standard canvas or 1,000,000,000 pt on an infinite canvas), when `t` is not from
 when the path, subpath or segment does not exist.
 
 `view.curvatureComb` (View › Show Curvature Comb, or Hide Curvature Comb while it is on) turns on the curvature comb
-of the selected paths, and of each path in a selected compound path, while edges show. Each segment gets 16 evenly
-spaced teeth along the normal, on the outer side of the bend, each as long as the curvature at that point, and a line
-joins the teeth's tips, in the path's layer color. The line starts again where the path turns back on itself at a
-cusp, a straight segment included. A straight segment has teeth of no length, and a point of a curve
-where it has no direction (a handle on its anchor) has no tooth. The length is VectorCraft's own value: a bend with a
-radius of 100 screen points draws 20-point teeth at any zoom. The comb draws about 20,000 teeth at most, shared among
-the selected paths by their number of segments: a larger selection gets 2 teeth per segment, then teeth on every k-th
-segment. The setting belongs to the view: it is not saved in the document and makes no undo step.
+of the selected paths, and of each path in a selected compound path, while edges show. Each segment gets up to 16
+teeth, evenly spaced in the curve's parameter, along the normal, on the outer side of the bend, each longer where the
+curvature is greater, and a line joins the teeth's tips, in the path's layer color. The line starts again where the
+path turns back on itself at a cusp, a straight segment included. A straight segment has teeth of no length, and a
+point of a curve where it has no direction (a handle on its anchor) has no tooth. The length is VectorCraft's own value: on a large path
+a bend with a radius of 100 screen points draws 20-point teeth, and a bend with half that radius asks for teeth twice as
+long. No tooth is longer than 60 screen points or 15% of the longer side of the box round its subpath's anchors and
+handles at the current zoom, whichever is less: teeth up to a third of that limit keep their length, and longer ones
+approach the limit. The comb draws about 20,000 teeth at most, shared among the subpaths of the selected paths by their
+number of segments: a subpath with too small a share gets 2 teeth per segment, then teeth on every k-th segment, and
+with more than 10,000 subpaths that have segments only every k-th of them has a comb. The setting belongs to the view: it is not saved in
+the document and makes no undo step.
 
 The Curvature Circle tool, available in the Circle tool's flyout in the shipped toolbars, draws with this command. The
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
@@ -18998,7 +19029,8 @@ plain click of the Artboard tool on an object measures it the same way. Both com
 art: an object's drop shadow or glow adds its farthest reach on every side, and a brushed stroke in a blend, envelope
 or unclipped repeat adds room past its brush art. A brush with random values adds room for any of them in the symbol
 instances, placed files and live objects past the first 4,096. Both commands take 0-based indexes and resize the first
-artboard when the call names none. The desktop app adds
+artboard when the call names none. Both fail, and change nothing, when the fit would move an artboard from the drawing
+area outside it. The desktop app adds
 the selected artboards (those the Artboard tool has selected, else the active one) as `indices` to the
 `artboard.fitToArt` calls it runs without `index` or `indices`. It adds its active artboard as `index` to the
 `artboard.fitToSelection` calls it runs without `index`. Both include MCP's `run_command` calls in remote mode. The
@@ -19467,9 +19499,11 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   mode, which hides none of the art, exports and print do not change.
 - `isolationDimOpacity` (0–100%, 50 by default; changed from the Dim others control on the isolation mode bar): sets the
   opacity of non-isolated artwork in isolation mode in both Preview and Outline modes (0% skips drawing it, 100% draws it
-  without an extra dimming layer). In Preview mode, when `showClippedArtInIsolation` is on, the clipped-art overlay
-  outside the clipping paths also follows this setting (Outline mode draws isolated clip-group members without clipping
-  and does not apply the clipped-art overlay).
+  without an extra dimming layer). In Preview mode, the elements of a knockout group beside the isolated object knock
+  out what is below them by the same percentage, and the fill and stroke of a clipping path around the object are
+  dimmed too. In Outline mode, the clipping path's outline is dimmed. In Preview mode, when `showClippedArtInIsolation`
+  is on, the clipped-art overlay outside the clipping paths also follows this setting (Outline mode draws isolated
+  clip-group members without clipping and does not apply the clipped-art overlay).
 - `isolateActiveLayerWhenNothingSelected` (General › Enter Isolation Mode Isolates the Active Layer When Nothing Is
   Selected, off by default): on, `object.isolate` with no `id` and nothing selected isolates the active layer, when
   the document has more than one top-level layer and no isolation mode is active; an explicit `id` or a selection
@@ -19794,7 +19828,8 @@ default: on, a click away from a panel popped out of the icon column puts it awa
 default, `tint` or `glow`: the look of the lines between the sections of panels; `tint` and `glow` use the accent color,
 and with high contrast the setting has no effect), `hideStatusBarSnapping` (off by
 default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides
-and Snapping menus),
+and Snapping menus), `showStatusBarTimings` (off by default: on, the status bar shows how long the last canvas render
+and the last interface frame took, and the frame rate, when it has room for them; `ui.inspect` gives these values in `perf` either way),
 `hidePropertiesSnapOptions` (off by default: on, the Properties panel leaves out the Snap Options section it shows with
 nothing selected; neither setting changes snapping, the View menu, the shortcuts or the Control bar's Smart Guides and
 Snapping menus), `swatchGroupFolders` (Swatches panel menu ›
@@ -21368,6 +21403,20 @@ a light one), unless the legend labels have a fill of their own. The same applie
 pattern, brush or graph design that the paste brings in. Pasting back into the document the objects came from
 uses its resources as they are now and raises no conflict.
 
+Paths copied out of a compound path share its opacity mask, and each pasted path gets a copy of the mask. When the copies
+after the first would hold more than 250,000 objects in all, on every artboard the command pastes on, the paste is an
+error: the document and the clipboard stay as they were. `clipboard.conflicts` and `clipboard.profileMismatch` give the same error when
+one copy of the objects is over the limit. Cut also fails when one paste would exceed the limit. `edit.dropSelection`,
+`edit.duplicate`, `layer.duplicate`, and `artboard.duplicate` have the same limit for objects that share a mask, such as
+the pieces of a cut path. The limit also applies to `object.transform`, `layer.move`, and `artboard.move` with
+`copy: true`, and to the copies that `addon.contour.set` and `addon.pathtools.shape.duplicateReverseSlice` make.
+Artboard copies count the artwork from all artboards in the command together. A mask that only one of
+the objects has does not count.
+Copy keeps objects over the limit on VectorCraft's own clipboard, but offers other apps only the text of type, and the
+status bar says so: `clipboard.flavours` lists no other format, and `clipboard.exportSvg`, `clipboard.exportPng` and
+`clipboard.exportPdf` are errors. A library graphic has a mask for each object, so `library.add` and the `document.save`
+of a graphic that `library.editGraphic` opened have the same limit.
+
 Placement: `edit.paste {center}` centres the objects on a point (the app passes the view centre), else offsets them
 by `dx`/`dy` (the Paste Offset preference). With nothing selected, `edit.pasteInFront` / `edit.pasteInBack` put them
 on top / at the bottom of the current layer. `edit.pasteOnAllArtboards` keeps their offset to the artboard they were
@@ -21479,6 +21528,10 @@ and `showVideoSafeAreas` in `artboard.new`; `moveArt`, `copy`, `patterns` and `l
 and `art` and `lockedAndHidden` in `artboard.copy` and `artboard.cut`. `artboard.setProps` refuses an artboard's `x`, `y`, `width` or
 `height` that is not a number, and `artboard.move` refuses such a `dx` or `dy`, with
 `` `dx` must be a number, not "10" ``. An explicit null is refused; omit the key to keep its default.
+A supplied `width` or `height` below 1 becomes 1 pt.
+On a standard canvas, `artboard.setProps` fails with the error of `artboard.move` and changes nothing if a move would
+take an artboard from inside the drawing area to outside it. A move changes both edges on either axis. An artboard
+that is already partly or wholly outside can go anywhere. A resize that keeps the opposite edge in place is not checked.
 `artboard.new` refuses an `x`, `y`, `width` or `height` that is not a number with the same message, and
 `artboard.new` and `artboard.setProps` refuse a `name` that is not a string, such as 5, with
 `` `name` must be a string ``. Both leave the artboards and the undo history as they were. A null `name` is also refused; omit it
@@ -26651,8 +26704,9 @@ bound how many of the closest glyphs one lookup tries, so reaching either does n
 When outlines and letters traced from an image are matched against one index, the outlines take at most half of its
 budget first. The letters take the other half and what the outlines leave, and the outlines that ran short are then
 compared again with the rest. When an image has letters in its other ink, those letters are read first, and the
-outlines are compared again with what they leave. When an index runs out of its budget and a shape stays unmatched,
-the reply sets `truncated`. Reaching the budget of one lookup does not set it.
+outlines are compared again with what they leave. Before further fonts are searched, the outlines that ran short are
+compared once more. That pass has a budget of its own, as large as what the index has left, and an outline it matches keeps
+its glyphs and is not looked for in further fonts. When an index runs out of its budget and a shape stays unmatched, the reply sets `truncated`. Reaching the budget of one lookup does not set it.
 
 The 256 outlines can all belong to other fonts. If a whole shape has near matches only in fonts other than the
 preceding line's font and cannot join that line, Retype searches the main indexes for up to 256 of the closest
@@ -28416,7 +28470,8 @@ In the open window, `ui.retype` opens **Type › Retype**, also available in the
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
 first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
-matched whole at its default image tolerance. The original artwork stays unchanged.
+matched whole at its default image tolerance. Each letter in an image's other ink is compared with all of these fonts
+and with the installed fonts the search found, 96 at a time, also after a font matches it. The original artwork stays unchanged.
 When two versions of a font are loaded,
 only the version its family and style name gives is compared, which is the version that choosing the font sets. The
 fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style
@@ -28513,6 +28568,10 @@ scanned again, while it ran, the search first runs again. If the document or its
 again. `retype.find {installed: false}` lists the loaded fonts only. The control channel and scripts run the commands
 at once.
 
+When Type › Retype makes text and leaves something out, the status bar gives the counts of the reply: the shapes left as
+they were (`unmatched`), the image letters not matched (`imageLettersUnmatched`), the images not read (`imagesNotRead`)
+and the installed fonts not fully compared (`installed.skipped`). It also says when `truncated` is true.
+
 ```json
 {"name":"run_command","arguments":{"command":"type.retype","params":{"installed":false}}}
 ```
@@ -28571,7 +28630,13 @@ Of letters that touch or are united, each counts only when its own middle lies i
 shape they make lies outside it. The part
 of a placed image in the area is traced at the image's own resolution and with a threshold of its own, so light lettering on a dark
 ground and lettering on a plate with transparent surroundings are read too. So is the lettering on a dark plate and on a
-light one in the same area, when each holds two or more letters of the other tone. A part of more than 67,108,864 pixels is scaled
+light one in the same area, when each holds two or more letters of the other tone. Free-standing letters beside such a
+plate, in the tone of the letters on it, are read with them. When a letter or a mark in the area has both tones along its
+transparent surroundings, as a letter in two colors does, all opaque pixels in the area count as one ink instead, unless
+there are plates of both tones. A mark less than 6 pixels both wide and high does not count for this. A straight letter in the other ink, such as an I, is read when the letters near it, also
+those outside the area in the part of the image traced around it, show that it is lettering. The letters in the area are
+kept before those around it when there are more than the limit on shapes allows, and `truncated` is also true when only
+letters around the area are dropped, because a straight letter may then stay unread. A part of more than 67,108,864 pixels is scaled
 down before it is traced. A letter that the area cuts is read whole when it ends within 16 times the area's shorter side
 of the area, both measured in the image's pixels, and the part of the image that holds it is within the pixel and tracing
 limits; otherwise it is left out or read in part. A letter that goes on past the area on all four sides, as a large X does

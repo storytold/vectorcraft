@@ -2331,9 +2331,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// it. The box of art stretched through 9-slice guides can be larger than the art. Without
     /// geometry effects on the instance it finds that reach in the symbol's art with the instance's
     /// paint overrides and the strokes it scales, scaled and turned whole without 9-slice guides, past
-    /// the box of the art as the symbol has it and of the art with the overrides, or past the box of
-    /// the latter alone when the instance scales its strokes, with and without the hidden members of
-    /// the art ([`vectorcraft_doc::symbol_overrides::reach_past_scaled_art`]). Art that takes the
+    /// the box of the art as the symbol has it with the paint that the overrides draw farther, or past
+    /// the box of the art with the overrides when the instance scales its strokes, with and without the
+    /// hidden members of the art ([`vectorcraft_doc::symbol_overrides::reach_past_scaled_art`]). Art that takes the
     /// effects of the instance's fill or stroke is grown from the box with those effects, and then by
     /// the raster effects of that fill or stroke again.
     fn symbol_art_extent(&self, n: &Node, art: &Node) -> Option<Rect> {

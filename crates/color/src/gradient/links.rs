@@ -19,7 +19,7 @@ impl Gradient {
         if t == b.offset {
             return on(b);
         }
-        a.mixed_with(b, self.method, true, t, self.painted_midpoints().mix_at(a, b, t))
+        a.mixed_with(b, self.method, (true, false), t, self.painted_midpoints().mix_at(a, b, t))
     }
 }
 

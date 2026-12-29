@@ -67,6 +67,10 @@ struct Side {
     /// Standard in a copy from a version that did not write it.
     #[serde(default)]
     source_canvas: CanvasKind,
+    /// The document gives each object a mask of its own. 0 in a copy from a version that did not write
+    /// it.
+    #[serde(default)]
+    shared_mask_objects: usize,
     /// A new document's in a copy from a version that did not write them.
     #[serde(default)]
     source_settings: SourceSettings,
@@ -113,12 +117,14 @@ impl Clipboard {
     }
 
     /// Encodes the private clipboard flavour up to the system clipboard's byte limit. `None` past it, and
-    /// for a copy that holds more than [`Self::from_private`] takes.
+    /// for a copy that holds more than [`Self::from_private`] takes, or that would hold the opacity masks
+    /// the objects share too many times ([`Self::check_mask_copies`]).
     pub fn to_private_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
         self.private_with_limit(super::process_tag(), max_bytes)
     }
 
     fn private_with_limit(&self, process: Option<u64>, max_bytes: usize) -> Option<Vec<u8>> {
+        self.check_mask_copies(1).ok()?;
         let mut profiles = self.source_settings.carried_profiles();
         // A read takes the images and the profiles together up to a limit.
         let unpacked = self.images.values().map(|i| i.bytes.len()).chain(profiles.values().map(Vec::len)).fold(0_u64, |sum, n| sum + n as u64);
@@ -162,6 +168,7 @@ impl Clipboard {
             type_range: self.type_range.as_deref().cloned(),
             normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
+            shared_mask_objects: self.shared_mask_objects,
             source_settings: self.source_settings.clone(),
             rewrapped_designs: self.rewrapped_designs.clone(),
         };
@@ -255,6 +262,7 @@ impl Clipboard {
             type_measured: d.type_measured.clone(),
             rewrapped_designs,
             source_canvas: side.source_canvas,
+            shared_mask_objects: side.shared_mask_objects,
             source_settings,
             read_warnings,
             ..Clipboard::default()
@@ -345,6 +353,7 @@ mod tests {
             source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
+            shared_mask_objects: 5,
             source_settings: SourceSettings {
                 color_mode: vectorcraft_doc::ColorMode::Cmyk,
                 color_profiles: vectorcraft_doc::ColorProfiles { rgb: None, cmyk: Some("FOGRA39".into()) },
