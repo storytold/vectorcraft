@@ -89,6 +89,7 @@ mod replaced;
 mod report;
 pub mod spots;
 pub mod symbols;
+mod tile_depth;
 mod underlap;
 pub mod wraps;
 
