@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, PathData, Point, Rect};
 use serde::{Deserialize, Serialize};
+use vectorcraft_color::gradient::{MAX_SPREAD_STOPS, PremultipliedStops, premultiplied_stops};
 use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
@@ -483,7 +484,7 @@ fn period_decimals(period: f64, reach: f64, least: u8) -> u8 {
     if d.is_nan() || d == f64::INFINITY { 12 } else { d.clamp(f64::from(least), 12.0) as u8 }
 }
 
-/// Preserve distinct positions of an ink mix in CSS percentages.
+/// Preserve distinct positions of stops added for a mix in CSS percentages.
 fn mix_decimals<I: Iterator<Item = f64>>(mixes: bool, positions: impl Fn() -> I, decimals: u8) -> u8 {
     if mixes { crate::stop_decimals(positions, decimals, 12) } else { decimals }
 }
@@ -913,14 +914,18 @@ impl Rules<'_> {
     }
 
     /// A linear, radial, conic or diamond gradient over `b` at `opacity`, with the stops SVG export
-    /// writes (midpoints as stops of their own). `None` for freeform and contour gradients.
+    /// writes (midpoints as stops of their own) and the ones CSS needs where color and opacity both
+    /// change ([`premultiplied_stops`]). `None` for freeform and contour gradients.
     fn gradient(&mut self, g: &GradientPaint, b: Rect, opacity: f32) -> Option<String> {
+        let kind = g.gradient.kind;
+        if matches!(kind, GradientKind::Freeform | GradientKind::Contour) {
+            return None;
+        }
         let geom = g.resolve(b);
         // A linear, radial or diamond gradient that repeats or reflects: a repeating gradient of
         // one cycle (a run, or a run and its mirror) over that cycle's placement
         // (https://www.w3.org/TR/css-images-3/#repeating-gradients). A conic one: its stops
         // repeated around the turn. CSS holds no swatches, so the stops need no links.
-        let kind = g.gradient.kind;
         let shown = crate::export::shown_gradient(self.doc, &g.gradient, self.in_mask);
         let mixes = matches!(shown, std::borrow::Cow::Owned(_));
         let shown = shown.without_links();
@@ -947,11 +952,21 @@ impl Rules<'_> {
             }
             _ => 2,
         };
+        // The stops at the opacity they are written with. CSS mixes colors premultiplied by it, so
+        // stops are added between two that differ in color and opacity.
+        let expanded: Vec<_> = gradient.expanded().map(|(t, c, o, _)| (t, c, o * opacity)).collect();
+        let PremultipliedStops { stops: placed, limited } = premultiplied_stops(&expanded, MAX_SPREAD_STOPS);
+        if limited {
+            self.warn("a gradient has too many stops to match the canvas where color and opacity both change");
+        }
+        // The added stops are close together: their positions get at least four decimals, so rounding
+        // them doesn't shift the colors.
+        let added = matches!(placed, std::borrow::Cow::Owned(_));
+        let (mixes, least) = (mixes || added, if added { 4 } else { 2 });
         let stops = |pos: &dyn Fn(f32) -> f64, decimals: u8| {
             let percent = |t| pos(t) * 100.0;
-            let decimals = mix_decimals(mixes, || gradient.expanded().map(|s| percent(s.0)), decimals);
-            let stops: Vec<String> =
-                gradient.expanded().map(|(t, c, o, _)| format!("{} {}%", color_css(&c, o * opacity), fmt_num(percent(t), decimals))).collect();
+            let decimals = mix_decimals(mixes, || placed.iter().map(|s| percent(s.0)), decimals.max(least));
+            let stops: Vec<String> = placed.iter().map(|(t, c, o)| format!("{} {}%", color_css(c, *o), fmt_num(percent(*t), decimals))).collect();
             stops.join(", ")
         };
         match g.gradient.kind {
@@ -1014,15 +1029,14 @@ impl Rules<'_> {
                 if (geom.aspect.abs() - 1.0).abs() > 1e-9 && geom.unit_frame().is_some() {
                     self.warn("conic gradients are written circular (an elliptical sweep is left out)");
                 }
-                let mut stops: Vec<_> = gradient.expanded().collect();
+                let mut stops = placed.to_vec();
                 let mirrored = geom.is_mirrored();
                 if mirrored {
                     stops.reverse();
                 }
                 let percent = |t| conic_percent(t, mirrored, mixes);
-                let decimals = mix_decimals(mixes, || stops.iter().map(|s| percent(s.0)), 2);
-                let stops: Vec<String> =
-                    stops.iter().map(|(t, c, o, _)| format!("{} {}%", color_css(c, o * opacity), fmt_num(percent(*t), decimals))).collect();
+                let decimals = mix_decimals(mixes, || stops.iter().map(|s| percent(s.0)), least);
+                let stops: Vec<String> = stops.iter().map(|(t, c, o)| format!("{} {}%", color_css(c, *o), fmt_num(percent(*t), decimals))).collect();
                 let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
                 Some(format!("conic-gradient(from {}deg {at}, {})", fmt_num(from, 2), stops.join(", ")))
             }
