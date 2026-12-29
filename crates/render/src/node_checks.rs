@@ -183,8 +183,11 @@ pub(crate) fn holds_outlined_type(n: &Node) -> bool {
     holds
 }
 
-/// Has `n` a visible Rasterize effect of its own on white?
+/// Has `n` a visible Rasterize effect of its own on white? Guides draw without their effects.
 pub(crate) fn rasterizes_on_white(n: &Node) -> bool {
+    if n.is_guide() {
+        return false;
+    }
     let on_white = |e: &vectorcraft_doc::Effect| e.params.get("background").and_then(|b| b.as_str()).is_some_and(|b| b.eq_ignore_ascii_case("white"));
     n.appearance.effects.iter().any(|e| e.visible && e.id == effects::RASTERIZE && on_white(e))
 }

@@ -11698,6 +11698,31 @@ fn inner_glow_on_a_group_ends_at_an_image_without_its_hidden_guide() {
     assert_eq!([beside(false), beside(true)], [255, 0], "the image holds the guide, and nothing is drawn past the smaller image");
 }
 
+/// A guide draws without its Rasterize effect on white, and Inner Glow on the group around it paints
+/// nothing in the box that the image would have.
+#[test]
+fn inner_glow_on_a_group_leaves_out_the_image_of_a_guide() {
+    use vectorcraft_doc::NodeKind;
+
+    let [glow, _] = outline_effects();
+    let mut d = rasterized_triangle(json!({"background": "white"}), &[]);
+    let mut guide = Node::clone(&d.layers[0].children().unwrap()[0]);
+    let paint = Appearance { effects: vec![], ..guide.appearance.clone() };
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
+    *is_guide = true;
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(44.0, 20.0, 56.0, 34.0)), paint);
+    let members = vec![Arc::new(guide), Arc::new(square)];
+    let group = Node::group(d.alloc_id(), members);
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = Arc::new(group);
+    let d = in_group(d, glow);
+    for hide_guides in [false, true] {
+        let opts = RenderOptions { hide_guides, ..page_options(crate::AntiAlias::Art) };
+        let image = Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &opts);
+        assert_eq!(image.pixel(50, 27)[3], 255, "the square is drawn");
+        assert_eq!(image.pixel(20, 33)[3], 0, "nothing is drawn in the corner of the guide's box, hidden: {hide_guides}");
+    }
+}
+
 /// A member of a compound shape adds its own shape to the outline of the group around it, without the
 /// image of its Rasterize effect.
 #[test]

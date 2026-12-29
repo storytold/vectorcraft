@@ -296,6 +296,9 @@ impl Renderer {
             return None;
         }
         let undrawn = snap.frame.map_or(ViewItems::EXPORT, |f| ViewItems::left_out(f.opts));
+        if undrawn.hold(art) {
+            return None;
+        }
         self.shown_outline(snap, art, |symbols, art| fx::white_box_without(symbols, art, undrawn))
     }
 
