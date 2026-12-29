@@ -541,13 +541,13 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 // The place of the topmost leaf of the clipping path.
                 let clip_top = shown.filter(|_| n.clips()).map(|p| p.place_up_to(first));
                 // The parts of a painted clipping type beside its clip group are of the clipping path too.
-                let beside = shown.and_then(|p| Some((p, crate::reshape::painted_clip_inner(n)?.clipping_path()?.id)));
+                let inner = shown.and_then(|_| crate::reshape::painted_clip_inner(n));
                 // The original shapes of a Shaper group are not drawn, so they take no part.
                 let mut counts = vec![];
                 for c in art_members(n) {
                     let at = out.len();
                     operand_leaves(doc, c, hook, nodes, paint, out);
-                    if let Some((p, _)) = beside.filter(|(_, clip)| *clip == c.id) {
+                    if let Some(p) = shown.filter(|_| inner.is_some_and(|inner| crate::reshape::paints_beside(inner, c))) {
                         p.retain_from(at, out, |_, l| clipped::is_filled(l));
                     }
                     counts.push(out.len() - at);

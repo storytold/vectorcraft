@@ -163,7 +163,7 @@ pub use reshape::{
     follows_image_pixels, framed_group_art, framed_type_group, geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies,
     has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect, has_painted_type_frame, has_transform_art,
     has_transform_copies, has_transform_options, has_type_row_raster, image_paint, instance_as_art, instance_as_drawn, item_image_group,
-    needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text, outline_text_to_paint,
+    keep_pieces_told, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text, outline_text_to_paint,
     outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, outlining_clip_in,
     paint_groups_of_shared_ids, paint_run_piece, paint_type_piece, painted_row_effects, placed_image_group, places_art_images, places_item_images,
     project_leaves, project_leaves_reserving, remove_marked_type_frame, reshape, reshape_type_checked, reshape_type_rows_as,

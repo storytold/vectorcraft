@@ -185,7 +185,8 @@ pub(crate) fn with_frame_marks(text: Node, frame: Arc<Node>) -> Node {
 }
 
 /// The copy and its marks when `n` is a group that [`with_marks`] made. The three and the lines of the
-/// marks share an id, which objects of a document never do. The two copies of a path that an effect
+/// marks share an id, which objects of a document never do, or did before print gave them ids of their own
+/// ([`vectorcraft_doc::NodeExtras::told_pieces`]). The two copies of a path that an effect
 /// makes share one too, so the marks have to be a group. Copies that live objects make have the id 0
 /// and are not told apart, also once print gives them ids ([`untold_marked_copy`]). An object and its 3D
 /// art in a group that the art measures ([`vectorcraft_doc::NodeExtras::measured_by_last`]) share one as
@@ -207,10 +208,12 @@ fn copy_and_marks(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     }
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     let [piece, marks] = children.as_slice() else { return None };
-    let shared = n.id != NodeId(0) && piece.id == n.id && marks.id == n.id;
     let NodeKind::Group { children: lines, clip: false } = &marks.kind else { return None };
     let named = marks.name.as_deref() == Some(TrimMarks::GROUP_NAME);
-    (shared && named && lines.iter().all(|l| l.id == n.id)).then_some((piece, marks))
+    let shared = || piece.id == n.id && marks.id == n.id && lines.iter().all(|l| l.id == n.id);
+    // A group around a clip group and the stroke of its clipping type is marked too, and so is that clip group.
+    let told = n.extras().told_pieces && !(piece.clips() && piece.extras().told_pieces);
+    (n.id != NodeId(0) && named && (told || shared())).then_some((piece, marks))
 }
 
 /// Is `n`, in evaluated art, a copy with the crop marks it carries: a group of the copy, and of its
@@ -598,6 +601,46 @@ mod tests {
             }
             assert_eq!(keeps_shape(&group), clipping, "{case} of a clipping path");
         }
+    }
+
+    /// Give `n` and the objects in it ids from `next` on.
+    fn renumber(n: &mut Node, next: &mut u64) {
+        n.id = NodeId(*next);
+        *next += 1;
+        for c in n.children_mut().into_iter().flatten() {
+            renumber(Arc::make_mut(c), next);
+        }
+    }
+
+    /// The marks of a copy stay told apart from its shapes when the pieces get ids of their own, but for a
+    /// copy with the id 0, whose marks were not told apart before.
+    #[test]
+    fn marks_stay_told_apart_under_ids_of_their_own() {
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for (id, told) in [(7, true), (0, false)] {
+            let mut copy = with_frame_marks(square(id), Arc::new(square(id)));
+            assert_eq!(is_marked_copy(&copy), told, "id {id}, the ids that the pieces share");
+            crate::keep_pieces_told(&mut copy);
+            renumber(&mut copy, &mut 20);
+            assert_eq!(is_marked_copy(&copy), told, "id {id}, ids of their own");
+        }
+    }
+
+    /// A clip group stays told apart from the stroke that its clipping type paints beside it when the pieces
+    /// get ids of their own. That stroke is no crop marks, whatever the name of the type.
+    #[test]
+    fn a_clip_group_stays_told_apart_from_the_stroke_of_its_clipping_type() {
+        let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let mut inner = Node::group(NodeId(2), vec![square(3), square(4)]);
+        inner.set_clips(true);
+        let mut stroke = Node::group(NodeId(3), vec![square(3)]);
+        stroke.name = Some(TrimMarks::GROUP_NAME.into());
+        let mut art = Node::group(NodeId(2), vec![Arc::new(inner), Arc::new(stroke)]);
+        crate::keep_pieces_told(&mut art);
+        renumber(&mut art, &mut 20);
+        let clip = crate::reshape::painted_clip_inner(&art).map(|inner| inner.id);
+        assert_eq!(clip, Some(art.children().unwrap()[0].id), "the clip group is found");
+        assert!(!is_marked_copy(&art), "the stroke is no crop marks");
     }
 
     /// The unlinked mask of a graph's copy of a design moves with the graph when the copy has become
