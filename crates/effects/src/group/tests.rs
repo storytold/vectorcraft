@@ -3145,10 +3145,17 @@ fn a_plain_symbol_instance_that_cannot_be_drawn_stays_under_a_groups_offset() {
 /// Under an effect that reshapes paths, a symbol instance stays when its symbol shows itself, in its own
 /// art, through another symbol, in an opacity mask or in a line of type. An instance of a symbol that only
 /// shows such a symbol is drawn, with the instance in it left, and so is one of a symbol that holds itself
-/// hidden. Inside a drawing, which keeps what it finds, the answers are the same in any order.
+/// hidden, or in a disabled mask that is not linked. Inside a drawing, which keeps what it finds, the
+/// answers are the same in any order.
 #[test]
 fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() {
     let holding = |members: Vec<Node>| Node::group(NodeId(20), members.into_iter().map(Arc::new).collect());
+    let disabled = |mut masked: Node| {
+        if let Some(mask) = masked.extras_mut().mask.as_deref_mut() {
+            mask.disabled = true;
+        }
+        masked
+    };
     let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
     text.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("typed"), CharStyle::default())];
     let doc = doc_with_symbols(vec![
@@ -3156,6 +3163,9 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         ("first", holding(vec![square_at_100(), instance_of(7, "second")])),
         ("second", holding(vec![instance_of(7, "first")])),
         ("masked", holding(vec![masked_by(square_at_100(), instance_of(7, "masked"), true)])),
+        ("unlinked", holding(vec![masked_by(square_at_100(), instance_of(7, "unlinked"), false)])),
+        ("disabled", holding(vec![disabled(masked_by(square_at_100(), instance_of(7, "disabled"), true))])),
+        ("undrawn", holding(vec![disabled(masked_by(square_at_100(), instance_of(7, "undrawn"), false))])),
         ("typed", holding(vec![square_at_100(), Node::new(NodeId(8), NodeKind::Text(Box::new(text)))])),
         ("around", holding(vec![square_at_100(), instance_of(7, "itself")])),
         ("twice", holding(vec![instance_of(7, "s"), instance_of(8, "s")])),
@@ -3167,6 +3177,9 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         ("first", true),
         ("second", true),
         ("masked", true),
+        ("unlinked", true),
+        ("disabled", true),
+        ("undrawn", false),
         ("typed", true),
         ("around", false),
         ("twice", false),
@@ -3189,6 +3202,28 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         assert!(!itself || instances == 1, "{symbol}: {instances} instances");
     }
     assert_eq!(drawn("around").1, 1, "the instance in the drawn art stays");
+}
+
+/// Drawing the instances in a group reads the list of symbols once, however many different symbols they
+/// show.
+#[test]
+fn a_group_of_instances_reads_the_list_of_symbols_once() {
+    let holder = |i: u64| Node::group(NodeId(20 + i), vec![Arc::new(square_at_100()), Arc::new(instance_of(7, "s"))]);
+    let names: Vec<String> = (0..20).map(|i| format!("holder {i}")).collect();
+    let mut symbols: Vec<(&str, Node)> = names.iter().map(String::as_str).zip((0..20).map(holder)).collect();
+    symbols.push(("s", square_at_100()));
+    let doc = doc_with_symbols(symbols);
+    let read = |count: usize| {
+        let members = names.iter().take(count).map(|name| Arc::new(instance_of(6, name))).collect();
+        let mut group = Node::group(NodeId(10), members);
+        let _reshaped = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
+        let before = SYMBOL_LISTS_READ.get();
+        members_as_drawn(Some(&doc), &mut group);
+        let (paths, instances, _) = paths_and_rest(&group);
+        assert_eq!((paths.len(), instances), (2 * count, 0), "each instance is its two squares");
+        SYMBOL_LISTS_READ.get() - before
+    };
+    assert_eq!([read(2), read(20)], [1, 1]);
 }
 
 /// The search of a symbol for objects with 3D effects goes through the instances with effects of their own

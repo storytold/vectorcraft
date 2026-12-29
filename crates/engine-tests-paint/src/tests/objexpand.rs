@@ -537,6 +537,52 @@ fn crop_marks_around_copies_expand_as_the_canvas_draws_them() {
     }
 }
 
+/// The color adjustment of a group recolors what the group's Offset Path or Pathfinder effect makes of a
+/// symbol instance without effects of its own, and Expand Appearance keeps those colors. The instance shows
+/// a red square (20..40 across) and the group has another beside it (100..120 across). A green drop shadow
+/// listed with the effects keeps its color.
+#[test]
+fn a_groups_adjustment_recolors_reshaped_instances_when_expanded() {
+    let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
+    let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 60, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = ("distort.transform", json!({"moveV": 100, "copies": 1}));
+    let (cyan, green) = ([0, 255, 255, 255], [0, 255, 0, 255]);
+    for effect in [("path.offsetPath", json!({"offset": 6})), ("pathfinder.trim", json!({}))] {
+        for effects in [
+            vec![invert.clone(), effect.clone()],
+            vec![effect.clone(), invert.clone(), shadow.clone()],
+            vec![effect.clone(), invert.clone(), shadow.clone(), copies.clone()],
+        ] {
+            let what = format!("{:?}", effects.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            let mut s = session();
+            let squares = [20, 100].map(|x| {
+                let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+                run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+                run(&mut s, "paint.setStroke", json!({"none": true}));
+                id
+            });
+            let instance = run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [squares[0]]}))["id"].as_u64().unwrap();
+            assert!(matches!(node(&s, NodeId(instance)).kind, NodeKind::SymbolInstance { .. }));
+            let group = run(&mut s, "object.group", json!({"ids": [instance, squares[1]]}))["id"].as_u64().unwrap();
+            for (id, params) in &effects {
+                run(&mut s, "effect.apply", json!({"effect": id, "params": params, "ids": [group], "item": null}));
+            }
+            let before = render(&s);
+            run(&mut s, "effect.expandAppearance", json!({"ids": [group]}));
+            let after = render(&s);
+            for (state, image) in [("drawn", &before), ("expanded", &after)] {
+                assert_eq!([30, 110].map(|x| image.pixel(x, 30)), [cyan; 2], "{what}, {state}: the squares");
+                if effects.len() > 2 {
+                    assert_eq!([30, 110].map(|x| image.pixel(x, 90)), [green; 2], "{what}, {state}: their shadows");
+                }
+            }
+            let diff = differing(&before, &after, 64);
+            assert_eq!(diff, 0, "{what}: {diff} pixels differ");
+            assert!(node(&s, NodeId(group)).appearance.effects.is_empty(), "{what}: no effects are left on the group");
+        }
+    }
+}
+
 /// A group's shadow falls from its member's shadow too, and Expand Appearance keeps that part: the
 /// square (20..40) has its shadow 20 pt to its right, and the group's shadow is 15 pt below both.
 #[test]

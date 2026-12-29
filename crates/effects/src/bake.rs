@@ -7,7 +7,8 @@
 //! strokes and geometry effects of groups and layers ([`evaluate_container`]). Raster effects
 //! (shadows, glows, blur) stay on the objects for the exporter to translate (e.g. SVG filters).
 //! Colour adjustments recolour the objects ([`crate::adjust_in_document`]; recoloured embedded images
-//! become images of their own). A blend with a key that baking changes is evaluated into its steps
+//! become images of their own), and those of a group or layer the art that its geometry and Pathfinder
+//! effects make ([`adjusts_evaluated_art`]). A blend with a key that baking changes is evaluated into its steps
 //! before the keys are baked, since the canvas applies the effects to each step ([`bake_blend_steps`]).
 //!
 //! Type that Transform effects on it, or on its group or layer, only move and copy stays type in
@@ -39,6 +40,7 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
+use crate::adjust::{adjusts_evaluated_art, with_adjustments_of};
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::member_images::{placing_images, without_places};
@@ -2963,7 +2965,7 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
             Err(RepeaterRefused) => blend_steps_refused = true,
         }
     }
-    if has_adjustment(n) {
+    if has_adjustment(n) && !adjusts_evaluated_art(n) {
         match bake_adjustment(d, n, place.0, (faces, own_three_d), blend_steps_refused) {
             Ok(Some(baked)) => return Some(baked),
             Err(InstanceArtRefused) => return None,
@@ -3012,9 +3014,17 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
             return Some(bake_pieces(d, m));
         }
     }
-    // Groups and layers: Pathfinder, geometry effects and their own fills and strokes (type that
-    // Transform effects only move stays type). The new pieces (results, outlines, copies, the
-    // fills' and strokes' art) get ids of their own.
+    bake_evaluated(d, n, place.0, faces, blend_steps_refused)
+}
+
+/// [`bake_object`] for the objects left once the others have their art. Groups and layers: Pathfinder,
+/// geometry effects and their own fills and strokes (type that Transform effects only move stays type). The
+/// new pieces (results, outlines, copies, the fills' and strokes' art) get ids of their own. Their color
+/// adjustments recolor those pieces where the canvas recolors them ([`adjusts_evaluated_art`]), and the
+/// members where that art is refused. `place` and `faces` are those of `n`, and `steps_refused` as in
+/// [`bake_adjustment`].
+fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_refused: bool) -> Option<Node> {
+    let recolors = adjusts_evaluated_art(n);
     let mut repeaters_refused = false;
     let evaluated = made::made(n, || {
         evaluated_container(d, n, false).unwrap_or_else(|RepeaterRefused| {
@@ -3023,16 +3033,28 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
         })
     });
     if let Some(m) = evaluated {
-        return Some(bake_pieces(d, m));
+        let m = if recolors { with_adjustments_of(n, m) } else { m };
+        let adjusted = if recolors { crate::adjust::sharing_recolored_images(|| copies::adjusted(d, &m, None)) } else { None };
+        return Some(bake_pieces(d, adjusted.unwrap_or(m)));
     }
+    if recolors && let Some(m) = copies::adjusted(d, n, None) {
+        let baked = bake_unevaluated(d, &m, place, (faces, steps_refused), repeaters_refused);
+        return Some(baked.unwrap_or(m));
+    }
+    bake_unevaluated(d, n, place, (faces, steps_refused), repeaters_refused)
+}
+
+/// [`bake_evaluated`] for `n` without art of its own. `repeaters_refused`: the distorted Repeaters in it do
+/// not fit in that art.
+fn bake_unevaluated(d: &mut Document, n: &Node, place: Place, (faces, steps_refused): (bool, bool), repeaters_refused: bool) -> Option<Node> {
     if repeaters_refused {
         FACES.set(faces && crate::group::reshapes_three_d_members(n));
-        return Some(bake_around_repeaters(d, n, place.0));
+        return Some(bake_around_repeaters(d, n, place));
     }
     if made::refused() {
         return None;
     }
-    if !blend_steps_refused && let Some(m) = bake_live_object(d, n, place.0, faces) {
+    if !steps_refused && let Some(m) = bake_live_object(d, n, place, faces) {
         return Some(m);
     }
     if n.children().is_some() {

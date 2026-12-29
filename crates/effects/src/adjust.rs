@@ -501,6 +501,52 @@ fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
     }
 }
 
+/// Do the color adjustments of group or layer `n` recolor the art that its geometry and Pathfinder effects
+/// make, as the canvas draws it ([`adjust_evaluated_art`])? That art holds what the effects make of the
+/// symbol instances in `n`, which [`recolor_node`] leaves as they are, and a Pathfinder effect combines the
+/// members by their own colors. Transform effects alone move the recolored members, whose type can then stay
+/// type, unless a group in `n` has such effects and they carry no Crop Marks to the copies. A 3D effect, a
+/// Vector Bevel and a Vector Halftone of `n` itself are made from the recolored members.
+pub fn adjusts_evaluated_art(n: &Node) -> bool {
+    /// Is `n` a group or layer with an effect that combines its members or reshapes the instances in it?
+    fn reshapes(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+            && (crate::has_pathfinder(n) || crate::reshape::reshapes_instance_art(&n.appearance.effects))
+    }
+    fn holds_reshaped(n: &Node) -> bool {
+        n.children().into_iter().flatten().any(|c| reshapes(c) || holds_reshaped(c))
+    }
+    let moves_reshaped = || {
+        matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+            && crate::has_geometry(&n.appearance.effects)
+            && !crate::has_crop_marks(n)
+            && holds_reshaped(n)
+    };
+    has_adjustment(n)
+        && (reshapes(n) || moves_reshaped())
+        && !crate::has_solid(n)
+        && !crate::has_revolve(n)
+        && !crate::has_vector_bevel(n)
+        && !crate::addons::halftone::has_halftone(n)
+}
+
+/// `art`, what the effects of `n` make of it, with the visible color adjustments of `n` itself in place of
+/// those that evaluation left on it.
+pub(crate) fn with_adjustments_of(n: &Node, mut art: Node) -> Node {
+    art.appearance.effects.retain(|e| !is_adjustment(&e.id));
+    let own: Vec<Effect> = n.appearance.effects.iter().filter(|e| visible_adjustment(e)).cloned().collect();
+    art.appearance.effects.splice(0..0, own);
+    art
+}
+
+/// `art`, what the effects of `n` make of it, recolored for a document: by the color adjustments in it and
+/// then by those of `n` ([`adjusts_evaluated_art`], [`adjust_in_document`]). The copies of an image in it
+/// share one recolored image.
+pub fn adjust_evaluated_art(d: &mut Document, n: &Node, art: Node) -> Node {
+    let art = with_adjustments_of(n, art);
+    sharing_recolored_images(|| adjust_in_document(d, &art, None)).unwrap_or(art)
+}
+
 /// Whether `n` is an image that [`recolor_node`] recolours (embedded, not colorized, without
 /// pixels of its own) with a color mask made from its pixels.
 fn recoloured_with_mask(n: &Node) -> bool {

@@ -157,6 +157,99 @@ fn a_stained_instance_is_baked_in_its_stained_colors() {
     }
 }
 
+/// The color adjustment of a group (Invert Colors) recolors what the group's Offset Path or Pathfinder
+/// effect makes of its members, also of a symbol instance without effects of its own, whether it is listed
+/// before or after that effect.
+#[test]
+fn a_groups_adjustment_recolors_the_instances_that_its_effects_reshape() {
+    let invert = (crate::addons::color::INVERT, json!({}));
+    for effect in [("path.offsetPath", json!({"offset": 8.0})), ("pathfinder.trim", json!({})), ("pathfinder.add", json!({}))] {
+        for effects in [vec![invert.clone(), effect.clone()], vec![effect.clone(), invert.clone()]] {
+            let members = vec![Arc::new(instance(51, "Mark", craft_geom::Affine::IDENTITY)), Arc::new(blue_square(52, 100.0))];
+            let mut d = doc_with(with_effects(Node::group(NodeId(50), members), &effects));
+            add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+            let baked = bake_document(&d).unwrap();
+            let fills: std::collections::BTreeSet<String> = path_fills(&baked).iter().map(Color::to_hex).collect();
+            assert_eq!(Vec::from_iter(fills), ["#ffff00"], "{effects:?}");
+            let mut instances = 0;
+            baked.walk(|n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+            assert_eq!(instances, 0, "{effects:?}: the instance is reshaped");
+        }
+    }
+}
+
+/// A Pathfinder effect combines the members of a group by their own paints, without the color adjustments
+/// that the members have, and so does the export of a group with a color adjustment of its own, which then
+/// recolors the result.
+#[test]
+fn a_pathfinder_result_takes_the_groups_adjustment_and_not_its_members() {
+    let red_shift = ("adjust.hueSaturation", json!({"hue": 120}));
+    let (add, invert) = (("pathfinder.add", json!({})), (crate::addons::color::INVERT, json!({})));
+    for (effects, want) in [(vec![add.clone()], "#0000ff"), (vec![add, invert], "#ffff00")] {
+        let members = [(51, 10.0), (52, 20.0)].map(|(id, x)| Arc::new(with_effects(blue_square(id, x), std::slice::from_ref(&red_shift))));
+        let d = doc_with(with_effects(Node::group(NodeId(50), Vec::from(members)), &effects));
+        let fills: Vec<String> = path_fills(&bake_document(&d).unwrap()).iter().map(Color::to_hex).collect();
+        assert_eq!(fills, [want], "{effects:?}");
+    }
+}
+
+/// The adjustment of a group recolors the art of its geometry and Pathfinder effects. It recolors the members
+/// where the group has a 3D effect, and where Transform effects alone move them, unless a group among them
+/// has such effects.
+#[test]
+fn a_groups_adjustment_recolors_the_art_of_its_effects_or_its_members() {
+    let copies = ("distort.transform", json!({"moveH": 200, "copies": 1}));
+    let offset = ("path.offsetPath", json!({"offset": 8.0}));
+    let marks = (crate::CROP_MARKS, json!({}));
+    let cases = [
+        (vec![], [false, false]),
+        (vec![offset.clone()], [true, true]),
+        (vec![("pathfinder.add", json!({}))], [true, true]),
+        (vec![copies.clone()], [false, true]),
+        (vec![marks.clone(), copies.clone()], [false, false]),
+        (vec![marks, copies, offset.clone()], [true, true]),
+        (vec![offset.clone(), ("threeD.extrude", json!({"depth": 10}))], [false, false]),
+    ];
+    let plain = blue_square(52, 100.0);
+    let reshaped = with_effects(Node::group(NodeId(51), vec![Arc::new(plain.clone())]), &[offset]);
+    for (effects, art) in cases {
+        for (member, art) in [&plain, &reshaped].into_iter().zip(art) {
+            let mut group = with_effects(Node::group(NodeId(50), vec![Arc::new(member.clone())]), &effects);
+            assert!(!adjusts_evaluated_art(&group), "{effects:?}: no adjustment");
+            group.appearance.effects.push(fx(crate::addons::color::INVERT, json!({})));
+            assert_eq!(adjusts_evaluated_art(&group), art, "{effects:?} around {}", member.id.0);
+        }
+    }
+}
+
+/// A group whose Transform effect moves a group with an Offset Path effect recolors the symbol instance that
+/// the inner effect reshapes.
+#[test]
+fn a_moving_groups_adjustment_recolors_the_instance_reshaped_in_it() {
+    let inner = with_effects(
+        Node::group(NodeId(51), vec![Arc::new(instance(52, "Mark", craft_geom::Affine::IDENTITY))]),
+        &[("path.offsetPath", json!({"offset": 8.0}))],
+    );
+    let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
+    let mut d = doc_with(with_effects(Node::group(NodeId(50), vec![Arc::new(inner)]), &effects));
+    add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+    let fills: Vec<String> = path_fills(&bake_document(&d).unwrap()).iter().map(Color::to_hex).collect();
+    assert_eq!(fills, ["#ffff00"]);
+}
+
+/// A group whose copies do not fit keeps its effects, with its members recolored once.
+#[test]
+fn a_group_whose_repeaters_do_not_fit_is_recolored_once() {
+    let effects = [("path.offsetPath", json!({"offset": 8.0})), (crate::addons::color::INVERT, json!({}))];
+    let members = vec![Arc::new(distorted_repeater(900)), Arc::new(blue_square(52, 100.0))];
+    let d = doc_with(with_effects(Node::group(NodeId(50), members), &effects));
+    let baked = with_repeater_allowance(0, || bake(&d, None)).unwrap();
+    let group = baked.node(NodeId(50)).unwrap();
+    let ids: Vec<&str> = group.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["path.offsetPath"]);
+    assert_eq!(baked.node(NodeId(52)).unwrap().appearance.fill_paint().color().unwrap().to_hex(), "#ffff00");
+}
+
 #[test]
 fn a_baked_transform_moves_a_placed_gradient_with_the_path() {
     use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};

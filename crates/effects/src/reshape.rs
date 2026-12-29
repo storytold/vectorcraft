@@ -8185,6 +8185,7 @@ pub(crate) fn nested_art_nodes(doc: &Document, n: &Node) -> u64 {
     }
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return 0 };
     let all = ReshapedInstances::on() || reshapes_instance_art(&n.appearance.effects);
+    let _names = crate::group::SymbolNames::enter(Some(doc));
     let mut total = Count::default();
     add_symbol(doc, symbol, &mut Counts::default(), 0, (all, false), &mut total);
     total.nodes
