@@ -34592,6 +34592,64 @@ fn brushes_in_tints_and_shades_are_read_back_in_them() {
     assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Shaded"));
 }
 
+/// Scatter and Art brushes in Hue Shift are read back with their gray, CMYK or RGB key color. A path
+/// with one, or with an Art brush it gives Hue Shift of its own, is written as it is drawn.
+#[test]
+fn brushes_in_hue_shift_are_read_back_with_their_key_colors() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
+    // The last one is green by its last digits.
+    let keys = [Color::gray(0.25), Color::cmyk(0.0, 0.5, 1.0, 0.25), Color::rgb(0.1, 0.7, 0.3), Color::rgb(0.5, 0.500_000_36, 0.5)];
+    let brush = |i: usize, key: Color| {
+        let colorization = Colorization::HueShift { key };
+        [
+            Brush { name: format!("Art {i}"), kind: BrushKind::Art(ArtBrush { art: brush_art_node(), colorization, ..ArtBrush::default() }) },
+            Brush { name: format!("Spray {i}"), kind: BrushKind::Scatter(Scatter { art: brush_art_node(), colorization, ..Scatter::default() }) },
+        ]
+    };
+    let mut lib: Vec<Brush> = keys.into_iter().enumerate().flat_map(|(i, key)| brush(i, key)).collect();
+    lib.push(Brush { name: "Plain".into(), kind: BrushKind::Art(ArtBrush { art: brush_art_node(), ..ArtBrush::default() }) });
+    let mut doc = Document::new(300.0, 200.0);
+    vectorcraft_brush::store(&mut doc, &lib);
+    let mut own = Node::path(
+        doc.alloc_id(),
+        shapes::line((20.0, 100.0).into(), (280.0, 110.0).into()),
+        Appearance::basic(Paint::None, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0),
+    );
+    let stroke = own.appearance.stroke_mut().unwrap();
+    stroke.brush = Some("Plain".into());
+    stroke.brush_options.insert("colorization".into(), serde_json::json!(Colorization::HueShift { key: keys[2] }));
+    put(&mut doc, own);
+    brushed(&mut doc, "Art 2", (20.0, 50.0), (280.0, 60.0), 1.0);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
+    let text = String::from_utf8_lossy(&out.program);
+    assert!(!text.contains("(FoldAdjustment)"), "no art style has a stroke with a brush");
+    let back = read_back(&doc);
+    let got = vectorcraft_brush::library(&back);
+    let colorizations = |lib: &[Brush]| -> Vec<(String, Colorization)> {
+        let of = |b: &Brush| match &b.kind {
+            BrushKind::Art(a) => a.colorization,
+            BrushKind::Scatter(s) => s.colorization,
+            other => panic!("{other:?}"),
+        };
+        lib.iter().map(|b| (b.name.clone(), of(b))).collect()
+    };
+    assert_eq!(colorizations(&got), colorizations(&lib));
+    for (version, keeps_art) in [(AiVersion::V15, true), (AiVersion::V14, false)] {
+        let (_, back, warnings) = saved_as(&doc, version);
+        let got = vectorcraft_brush::library(&back);
+        let expected: Vec<_> = lib.iter().filter(|b| keeps_art || matches!(b.kind, BrushKind::Scatter(_))).cloned().collect();
+        assert_eq!(colorizations(&got), colorizations(&expected), "{version:?}");
+        assert_eq!(warnings.iter().any(|w| w == writer::BRUSHES), !keeps_art, "{version:?}: {warnings:?}");
+    }
+    let drawn = back.layers[0].children().unwrap();
+    assert_eq!(drawn.len(), 2);
+    for n in drawn {
+        n.walk(&mut |n| assert!(n.appearance.stroke().is_none_or(|s| s.brush.is_none()), "its drawn look: {n:#?}"));
+    }
+}
+
 /// In a CMYK document a path with an Art brush in Tints or in Tints and Shades keeps its brush where
 /// the brush colors its art from the stroke's CMYK color as it is drawn; else it is written as the
 /// brush's art, with the warning that brushed strokes are. An RGB red's shades mix toward black in
@@ -36008,7 +36066,7 @@ fn brushes_write_the_same_bytes_again() {
 /// that leaves it out: an Art brush whose art is a group with a fill of its own, a Scatter brush whose
 /// art is a path without points, an Art brush whose art is a group without members, Pattern and Bristle
 /// brushes, Art brushes overlapping, in another direction or with guides that leave no art between
-/// them, Art and Scatter brushes in Hue Shift, a brush whose name holds a slash and a second brush of a name. A brush left out doesn't take its
+/// them, Art and Scatter brushes in Hue Shift with a Lab key color, a brush whose name holds a slash and a second brush of a name. A brush left out doesn't take its
 /// name from a later one.
 #[test]
 fn brushes_the_reader_cant_read_are_left_out() {
@@ -36016,7 +36074,7 @@ fn brushes_the_reader_cant_read_are_left_out() {
     let lib = brush_library();
     let keep = lib[0].clone();
     let (BrushKind::Scatter(scatter), BrushKind::Art(art)) = (&lib[1].kind, &lib[2].kind) else { panic!("library") };
-    let hue = Colorization::HueShift { key: Color::rgb(1.0, 0.0, 0.0) };
+    let hue = Colorization::HueShift { key: Color::lab(50.0, 60.0, 40.0) };
     let art_with = |f: &dyn Fn(&mut ArtBrush)| {
         let mut a = art.clone();
         f(&mut a);
