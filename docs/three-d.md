@@ -85,7 +85,8 @@ pages describe it.
   draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern
   nested more than four deep shows one color instead of its tiles, so no 3D effect in it is drawn. A placed
   file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
-  which keeps the 3D at the quality it was saved with. Before the
+  which keeps the 3D at the quality it was saved with. One whose file is no longer in memory shows its preview until
+  the file has been read in the background. Before the
   value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control
   going away, each draws at its own quality again. Exports, printing and saved files always use the effect's own
   quality, and a drag of a mapped graphic's handle on the canvas keeps it.

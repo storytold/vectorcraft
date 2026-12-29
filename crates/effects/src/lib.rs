@@ -111,8 +111,8 @@ pub use clip::{
     warp_pieces_translucent, warp_pieces_translucent_under, without_clipped_raster,
 };
 pub use distort::{
-    TransformGrowth, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps, transform_growth,
-    transform_move, valid_placement_map,
+    TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps,
+    transform_growth, transform_move, valid_placement_map,
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
@@ -139,7 +139,7 @@ pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, last_pass, paints_silhouette};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
-pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file, plain_transforms};
+pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, has_random, place_from_file, plain_transforms, settle_random};
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
 pub use raster::{
@@ -228,7 +228,7 @@ pub use catalog::{
     EffectInfo, Lengths, WARP_STYLES, built_in_effect, effect_catalog, effect_info, is_length, length_range, level_range, number_range,
     plugin_effects, raster_px_range, texture_surface_range,
 };
-pub use distort::transform_translation;
+pub use distort::{transform_places, transform_translation};
 pub(crate) use geometry::{Budget, HiddenArt, apply_counted, painted_run_needs_document, spend_painted_run, trial_effects};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, STROKE_BOUNDS, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying,
