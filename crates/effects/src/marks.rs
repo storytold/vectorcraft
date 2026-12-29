@@ -206,7 +206,7 @@ pub(crate) fn copy_in_marks(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     if n.id == NodeId(0) { flagged() } else { copy_and_marks(n) }
 }
 
-/// `marks`, those that each copy of a group or layer carries ([`carried_marks`]), flagged when they have
+/// `marks`, those that each copy of an object carries ([`carried_marks`]), flagged when they have
 /// the id 0, for [`copy_in_marks`] to find them.
 pub(crate) fn flagged_marks(mut marks: Node) -> Node {
     if marks.id == NodeId(0) {

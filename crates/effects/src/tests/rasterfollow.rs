@@ -5512,6 +5512,51 @@ fn each_copy_of_a_live_object_carries_the_svg_filter_listed_before_it() {
     }
 }
 
+/// The copies of a live object or a symbol instance carry its SVG filter with the user space mapped, and the
+/// SVG filter of an object in it as the copies of any other such object have it, also when both have the id 0.
+#[test]
+fn the_svg_filters_in_a_live_object_or_instance_with_the_id_zero_do_not_follow_its_copies() {
+    let member = || {
+        let mut filter = placed_filter();
+        filter.params["origin"] = json!([5.0, 5.0]);
+        square(0, vec![filter])
+    };
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { name: "filtered".into(), art: Arc::new(group(0, vec![member()], vec![])), dynamic: false });
+    // Trim marks that the user made and grouped, which are no Crop Marks of the copies.
+    let mut trim = group(0, vec![square(0, vec![])], vec![]);
+    trim.name = Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME.into());
+    let kinds = [
+        ("intertwine", NodeKind::Intertwine { children: vec![Arc::new(member()), Arc::new(trim)] }),
+        ("repeat", repeated_once(member())),
+        ("instance", NodeKind::SymbolInstance { symbol: "filtered".into(), xf: Affine::IDENTITY }),
+    ];
+    for (what, kind) in kinds {
+        let [named, step] = [410, 0].map(|id| {
+            let mut n = Node::new(NodeId(id), kind.clone());
+            let copies = [json!({"scaleH": 200, "scaleV": 200, "copies": 1}), json!({"rotate": 90, "copies": 1})];
+            n.appearance.effects = std::iter::once(placed_filter()).chain(copies.map(transform)).collect();
+            filters_in(&crate::reshape(Some(&d), &n, None).unwrap())
+        });
+        assert!(named.len() > 4, "{what}: the filters of the four copies and of the objects in them: {named:?}");
+        assert_eq!(step, named, "{what}");
+    }
+}
+
+/// A path with the id 0 maps the SVG filter of each copy of its copies, also beside crop marks.
+#[test]
+fn the_svg_filters_of_copies_beside_crop_marks_are_mapped_with_the_id_zero() {
+    let effects = vec![placed_filter(), transform(json!({"moveH": 100, "copies": 1})), crop_marks(), transform(json!({"rotate": 90, "copies": 1}))];
+    let turned = [0.0, -1.0, 1.0, 0.0];
+    // The turn is about the center of the first two placements, (75, 25).
+    let want = [(2.0, [60.0, -10.0], turned), (2.0, [60.0, 90.0], turned), (2.0, [110.0, 10.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    for id in [329, 0] {
+        let art = crate::reshape(None, &square(id, effects.clone()), None).unwrap();
+        assert_eq!(marks_in(&art).len(), 2, "id {id}: marks around the first two placements and their copies");
+        assert!(has_spaces(&art, &want), "id {id}: {:?}", filters_in(&art));
+    }
+}
+
 /// Copies of copies of a live object each carry the shadows listed before the Transform effects that
 /// made them, as those of the plain group it expands to do.
 #[test]

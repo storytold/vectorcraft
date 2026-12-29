@@ -1871,6 +1871,32 @@ fn a_clip_groups_own_fill_goes_through_the_effects_of_the_group_when_its_clippin
     assert!(inner.appearance.items.is_empty(), "{:?}", inner.appearance.items);
 }
 
+/// The shadow of a clip group's own fill, which paints inside the clip beside the strokes of its clipping type,
+/// is scaled with each copy of the group, also with the id 0 on the group and its members.
+#[test]
+fn the_shadow_of_a_clip_groups_own_fill_follows_the_copies_with_the_id_zero() {
+    let mut group = clip_group(2, painted_type(3, false, true));
+    group.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0).into();
+    group.appearance.items[0].effects_mut().push(fx("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 2})));
+    group.appearance.effects =
+        vec![fx("stylize.feather", json!({"radius": 5})), fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "copies": 1}))];
+    let mut step = group.clone();
+    step.id = NodeId(0);
+    for member in step.children_mut().unwrap() {
+        Arc::make_mut(member).id = NodeId(0);
+    }
+    let [named, step] = [group, step].map(|group| {
+        let mut shadows = vec![];
+        crate::evaluate_container(None, &group).unwrap().walk(&mut |n| {
+            let effects = n.appearance.items.iter().flat_map(|i| i.effects());
+            shadows.extend(effects.filter(|e| e.id == "stylize.dropShadow").map(|e| e.params.clone()));
+        });
+        shadows
+    });
+    assert_ne!(named.first(), named.last(), "the copy, which is below, has a larger shadow: {named:?}");
+    assert_eq!(step, named);
+}
+
 #[test]
 fn a_clip_groups_own_gradient_spans_the_clip_when_its_clipping_type_strokes() {
     // A clip group with an unplaced linear gradient fill of its own and an Offset Path effect,

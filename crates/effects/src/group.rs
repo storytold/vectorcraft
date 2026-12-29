@@ -4633,68 +4633,6 @@ fn faces_bounds(doc: Option<&Document>, source: &Node, piece: &Node) -> Option<R
     measured_bounds(doc, &Node::group(source.id, members.iter().filter(|c| !is_own_paint_art(c, source.id)).cloned().collect()))
 }
 
-/// Take the open subpaths out of the art that the own fills of `n`, a group or layer, paint in `art`, its
-/// evaluated art, where those fills paint only closed ones ([`open_fills::fills_only_closed`]): in the
-/// art itself or in each copy that an earlier Transform effect made.
-fn settle_closed_parts(n: &Node, art: &mut Node) {
-    if crate::marks::copy_in_marks(art).is_some() {
-        if let Some(copy) = art.children_mut().and_then(|members| members.first_mut()) {
-            settle_closed_parts(n, Arc::make_mut(copy));
-        }
-        return;
-    }
-    if let Some(t) = crate::reshape::copied_container_raster_at(n) {
-        let mut before = n.clone();
-        before.appearance.effects.truncate(t);
-        for copy in art.children_mut().into_iter().flatten() {
-            settle_closed_parts(&before, Arc::make_mut(copy));
-        }
-        return;
-    }
-    // Inside the clip group of clipping type that paints strokes.
-    let inner_at = crate::reshape::painted_clip_inner_at(art);
-    let mut members = art.children_mut();
-    if let Some(at) = inner_at {
-        members = members.and_then(|members| members.get_mut(at)).and_then(|inner| Arc::make_mut(inner).children_mut());
-    }
-    if let Some(members) = members {
-        members.retain_mut(|c| !is_own_paint_art(c, n.id) || keep_closed_art(Arc::make_mut(c)));
-    }
-}
-
-/// Take the open subpaths out of the shapes in `art`, what an own fill or stroke of a group or layer
-/// paints, where it is a fill that paints only closed ones. Is anything left? A group of shapes stays
-/// when it is empty.
-fn keep_closed_art(art: &mut Node) -> bool {
-    if let NodeKind::Group { children, .. } = &mut art.kind {
-        children.retain_mut(|c| keep_closed_art(Arc::make_mut(c)));
-        return true;
-    }
-    if !art.appearance.items.iter().any(open_fills::fills_only_closed) {
-        return true;
-    }
-    for i in &mut art.appearance.items {
-        i.effects_mut().retain(|e| e.id != open_fills::CLOSED_PARTS);
-    }
-    keep_closed_subpaths(art)
-}
-
-/// Take the open subpaths out of `n`, a path or compound path: art with several subpaths is a
-/// compound path once an effect has reshaped it. Is anything left?
-fn keep_closed_subpaths(n: &mut Node) -> bool {
-    match &mut n.kind {
-        NodeKind::Path { path, .. } => {
-            path.subpaths.retain(|sp| sp.closed);
-            !path.subpaths.is_empty()
-        }
-        NodeKind::Compound { children, .. } => {
-            children.retain_mut(|c| keep_closed_subpaths(Arc::make_mut(c)));
-            !children.is_empty()
-        }
-        _ => true,
-    }
-}
-
 /// Calls `f` with the art of each own fill and stroke of `n`, a group or layer, in `art`, what
 /// [`evaluate_container`] makes of `n`, and the place of that fill or stroke among those with art.
 /// Each copy that a Transform effect makes with the raster effects before it gives its own.
@@ -4706,6 +4644,10 @@ pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node))
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         let mut before = n.clone();
         before.appearance.effects.truncate(t);
+        if has_pathfinder(n) {
+            // The operation made one copy of the shapes that a Shaper group draws ([`combine_members`]).
+            before.extras_mut().shaper = None;
+        }
         return members.iter().for_each(|copy| each_own_paint_art(&before, copy, f));
     }
     // Inside the clip group of clipping type that paints strokes.
@@ -4774,9 +4716,6 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     let mut ran = n.appearance.effects.clone();
     left.hide_skipped(&mut ran);
     let about = measure(&piece).zip(ran.get(t).map(|e| crate::reshape::params_on(&ran, e, &piece, n.id.0, measure)));
-    if closes_later {
-        settle_closed_parts(&source, &mut piece);
-    }
     // The source can hold its type as outlines already, whose marks go around the type itself.
     let mut listed = m.clone();
     listed.appearance.effects.clone_from(&source.appearance.effects);
@@ -4786,7 +4725,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
     }
     let piece = crate::marks::with_marks(piece, marks);
-    let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, about, &mut left);
+    let (art, effects) = crate::reshape::copied_container_art(doc, (n, &source), t, piece, about, &mut left);
     let copies = art.children().cloned().unwrap_or_default();
     // The copies take the place of the members and of a Shaper group's original shapes.
     drop_shaper_sources(&mut m);

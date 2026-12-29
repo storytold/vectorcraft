@@ -13380,6 +13380,13 @@ fn feathered() -> Effect {
     effect("stylize.feather", serde_json::json!({"radius": 5}))
 }
 
+/// Effects that combine the members, then copy them twice with an Offset Path effect between. That effect
+/// does not keep the first copies of a Shaper group with a fill of its own from carrying the feather: once
+/// its members are combined it is no Shaper group.
+fn combined_copies_of_copies() -> Vec<Effect> {
+    vec![effect("pathfinder.add", serde_json::json!({})), feathered(), doubled_copy(), offset_10(), doubled_copy()]
+}
+
 /// The copies of a Shaper group are made about the shapes it draws, without its own fill, also with the id 0
 /// on every object, and when an earlier Transform effect has made copies.
 #[test]
@@ -13402,15 +13409,16 @@ fn a_shaper_group_is_copied_about_its_shapes_with_the_id_zero_and_after_other_co
 #[test]
 fn the_own_paint_of_a_group_is_told_from_its_members_copies_and_marks() {
     let marks = || effect(crate::CROP_MARKS, serde_json::json!({}));
-    let mut group = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
-    group.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))))];
-    for (what, effects, copies) in [
-        ("no effect", vec![], 1),
-        ("copies without a raster effect", vec![doubled_copy()], 1),
-        ("copies with a feather", vec![feathered(), doubled_copy()], 2),
-        ("copies with crop marks", vec![marks(), doubled_copy()], 2),
-        ("copies of copies", vec![feathered(), doubled_copy(), marks(), doubled_copy()], 4),
+    let plain = || Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
+    for (what, mut group, effects, copies) in [
+        ("no effect", plain(), vec![], 1),
+        ("copies without a raster effect", plain(), vec![doubled_copy()], 1),
+        ("copies with a feather", plain(), vec![feathered(), doubled_copy()], 2),
+        ("copies with crop marks", plain(), vec![marks(), doubled_copy()], 2),
+        ("copies of copies", plain(), vec![feathered(), doubled_copy(), marks(), doubled_copy()], 4),
+        ("a combined Shaper group", shaper_group(vec![]), combined_copies_of_copies(), 4),
     ] {
+        group.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))))];
         group.appearance.effects = effects;
         for (ids, g) in [("ids of their own", group.clone()), ("the id 0", as_step(group.clone()))] {
             let art = evaluate_container(None, &g).unwrap();
@@ -13425,28 +13433,42 @@ fn the_own_paint_of_a_group_is_told_from_its_members_copies_and_marks() {
     }
 }
 
-/// A copy of a group carries the shadow of the group's own fill scaled with it, and the shadow of a member as
-/// a Transform effect that copies a group leaves it, also with the id 0 on every object.
+/// The copies of a group, and the copies of those, carry the raster effects and the SVG filter of the group and
+/// the shadow of its own fill scaled with them, and the shadow and the SVG filter of a member as a Transform
+/// effect that copies a group leaves them, also with the id 0 on every object.
 #[test]
-fn the_shadows_of_members_in_copies_do_not_follow_the_group_with_the_id_zero() {
+fn the_shadows_and_filters_of_members_in_copies_do_not_follow_the_group_with_the_id_zero() {
     let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
-    let member = with_effect(Node::clone(&sq(1, 0.0, Color::BLACK)), shadow());
-    let mut group = Node::group(NodeId(10), vec![Arc::new(member)]);
-    let mut fill = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
-    fill.effects = vec![shadow()];
-    group.appearance.items = vec![AppearanceItem::Fill(fill)];
-    group.appearance.effects = vec![feathered(), doubled_copy()];
-    let [named, step] = [group.clone(), as_step(group)].map(|g| {
-        let (mut of_members, mut of_fills) = (vec![], vec![]);
-        evaluate_container(None, &g).unwrap().walk(&mut |n| {
-            let shadows = |effects: &[Effect]| effects.iter().filter(|e| e.id == "stylize.dropShadow").map(|e| e.params.clone()).collect::<Vec<_>>();
-            of_members.extend(shadows(&n.appearance.effects));
-            of_fills.extend(n.appearance.items.iter().flat_map(|i| shadows(i.effects())));
+    let filter = |origin: f64| {
+        let xml = r#"<filter id="Shift"><feOffset dx="3"/></filter>"#;
+        effect(crate::SVG_FILTER, serde_json::json!({"name": "Shift", "xml": xml, "scale": 2.0, "origin": [origin, origin]}))
+    };
+    let marks = || effect(crate::CROP_MARKS, serde_json::json!({}));
+    let member = || with_effect(with_effect(Node::clone(&sq(1, 0.0, Color::BLACK)), shadow()), filter(5.0));
+    let plain = || Node::group(NodeId(10), vec![Arc::new(member())]);
+    for (what, mut group, effects, copies) in [
+        ("copies", plain(), vec![filter(10.0), feathered(), doubled_copy()], 2),
+        ("copies of copies", plain(), vec![filter(10.0), feathered(), doubled_copy(), marks(), doubled_copy()], 4),
+        ("a combined Shaper group", shaper_group(vec![]), combined_copies_of_copies(), 4),
+    ] {
+        let mut fill = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        fill.effects = vec![shadow()];
+        group.appearance.items = vec![AppearanceItem::Fill(fill)];
+        group.appearance.effects = effects;
+        let [named, step] = [group.clone(), as_step(group)].map(|g| {
+            let (mut of_objects, mut of_fills) = (vec![], vec![]);
+            evaluate_container(None, &g).unwrap().walk(&mut |n| {
+                let raster = |e: &&Effect| ["stylize.dropShadow", "stylize.feather", crate::SVG_FILTER].contains(&e.id.as_str());
+                let drawn = |effects: &[Effect]| effects.iter().filter(raster).map(|e| (e.id.clone(), e.params.clone())).collect::<Vec<_>>();
+                of_objects.extend(drawn(&n.appearance.effects));
+                of_fills.extend(n.appearance.items.iter().flat_map(|i| drawn(i.effects())));
+            });
+            (of_objects, of_fills)
         });
-        (of_members, of_fills)
-    });
-    assert!(named.0.len() > 1 && named.1.len() > 1, "the member and the fill, in the group and its copy: {named:?}");
-    assert_eq!(step, named);
+        let feathers = named.0.iter().filter(|(id, _)| id == "stylize.feather").count();
+        assert_eq!((feathers, named.1.len()), (copies, copies), "{what}: one feather and one shadow of the fill for each copy");
+        assert_eq!(step, named, "{what}");
+    }
 }
 
 /// An open part of a member keeps its stroke in a group with the id 0 on every object whose copies carry a
