@@ -1316,10 +1316,8 @@ fn guarded_tests(file: &File, run: &TestFn, to: usize) -> Vec<String> {
 fn guarded_test(file: &File, guard: usize) -> Option<String> {
     let m = &file.m;
     let open = skip_ws(m, guard + m[guard..].iter().take_while(|&&c| is_ident(c)).count());
-    if m.get(open) != Some(&b'(') {
-        return None;
-    }
-    literal(file, skip_ws(m, open + 1)).map(|(path, _)| path)
+    let name = (m.get(open) == Some(&b'(')).then(|| skip_ws(m, open + 1))?;
+    literal(file, name).map(|(path, _)| path)
 }
 
 /// Whether the test asserts that the call whose arguments are in `open..=close` returns an error.
