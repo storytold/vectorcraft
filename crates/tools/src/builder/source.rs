@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::clipped::clip_inputs;
 use super::lookup::{drawn_outlines, is_live_paint, shape_builder_shapes, shapes_for};
-use super::map::whole_roots;
+use super::map::{builder_roots, whole_roots};
 use super::{Arc, Document, Node, NodeId, NodeKind, PathData, ToolContext, po};
 use crate::select::outside_inputs;
 
@@ -125,7 +125,8 @@ pub(super) struct ArtSource {
 impl ArtSource {
     /// The selection of `cx`.
     pub(super) fn new(cx: &ToolContext, live: bool, open_filled_as_closed: bool) -> Self {
-        Self::of(cx.doc, whole_roots(cx.doc, &cx.selection.objects), live, open_filled_as_closed)
+        let roots = if live { whole_roots } else { builder_roots }(cx.doc, &cx.selection.objects);
+        Self::of(cx.doc, roots, live, open_filled_as_closed)
     }
 
     fn of(doc: &Document, roots: Vec<NodeId>, live: bool, open_filled_as_closed: bool) -> Self {

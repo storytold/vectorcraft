@@ -9311,8 +9311,8 @@ selected one does. In `object.blend.make`, the `object.envelope.make…` command
 `object.pattern.replaceArt`, `object.repeat.grid`, `object.repeat.radial`, `object.repeat.mirror`,
 `object.repeater.make`, `livePaint.make`, `livePaint.merge` and `livePaint.fill` it does so given alone too, so
 `object.blend.make` and `object.envelope.makeWithTopObject`, which need two objects, refuse the paths of one compound
-path without another object. The Live Paint Bucket and the Shape Builder tool read a selected path of a compound path
-the same way. For a path given by id, `shapeBuilder.merge` and `shapeBuilder.regions` leave it out if any path in its
+path without another object. The Live Paint Bucket reads a selected path of a compound path the same way. The Shape
+Builder tool, `shapeBuilder.merge` and `shapeBuilder.regions` leave out a selected or given path if any path in its
 compound path is hidden, locked, or on a locked artboard. `shapeBuilder.copyRegion` leaves out only the named path
 itself if it is hidden, locked, or on a locked artboard. Otherwise these commands use the compound path. A blend's
 `starts` entry for a path of a compound path is an error: give the id of the compound path.
