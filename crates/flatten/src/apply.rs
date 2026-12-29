@@ -1144,32 +1144,7 @@ fn plan_keeping(
                     return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
                 }
                 if vectorcraft_render::decode_failures() > failed {
-                    a.undecoded_anywhere = true;
-                    let outline = a.outline();
-                    if let Some(rs) = note_regions {
-                        let scale = raster_scale(a.rect, a.ppi);
-                        for r in rs {
-                            let part = a.rect.intersect(*r);
-                            // Check the mask within the raster if the page draw does not detect a decode failure.
-                            if part.area() <= 0.0
-                                || (!draws_undecoded(&baked, &drawn, part, scale, o)?
-                                    && !mask_drops_on(&baked, drawn.iter(), part, a.rect, (scale, scale), &undecoded_options(o))?)
-                            {
-                                continue;
-                            }
-                            let part_outline = shapes::rectangle(part);
-                            // An outline too complex to intersect counts as covering the page's part.
-                            let op = po::BoolOp::Intersect;
-                            let hit = po::try_boolean(&outline, FillRule::NonZero, &part_outline, FillRule::NonZero, op, po::DEFAULT_PRECISION)
-                                .unwrap_or(part_outline);
-                            if po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6) {
-                                a.undecoded.push(hit);
-                                break;
-                            }
-                        }
-                    } else {
-                        a.undecoded = vec![outline];
-                    }
+                    note_undecoded(a, &baked, &drawn, note_regions, o)?;
                 }
                 if raster.painted.is_none() {
                     a.loose.append(&mut a.gapped);
@@ -1213,6 +1188,38 @@ fn plan_keeping(
     let mut files = Files::new();
     out.work = out.kept.iter().map(|id| Kept::of(src, *id, o, &mut files)).collect();
     Ok((out, backdrops))
+}
+
+/// Notes in `a` where its image, drawn from the art `drawn` of `baked`, lacks an image that could not be
+/// decoded: the part of its outline in the first of `regions` that shows it, or the whole outline
+/// without `regions`.
+fn note_undecoded(a: &mut Area, baked: &Document, drawn: &[Node], regions: Option<&[Rect]>, o: &FlattenOptions) -> Result<()> {
+    a.undecoded_anywhere = true;
+    let outline = a.outline();
+    let Some(regions) = regions else {
+        a.undecoded = vec![outline];
+        return Ok(());
+    };
+    let scale = raster_scale(a.rect, a.ppi);
+    for r in regions {
+        let part = a.rect.intersect(*r);
+        // Check the mask within the raster if the page draw does not detect a decode failure.
+        if part.area() <= 0.0
+            || (!draws_undecoded(baked, drawn, part, scale, o)?
+                && !mask_drops_on(baked, drawn.iter(), part, a.rect, (scale, scale), &undecoded_options(o))?)
+        {
+            continue;
+        }
+        let part_outline = shapes::rectangle(part);
+        // An outline too complex to intersect counts as covering the page's part.
+        let op = po::BoolOp::Intersect;
+        let hit = po::try_boolean(&outline, FillRule::NonZero, &part_outline, FillRule::NonZero, op, po::DEFAULT_PRECISION).unwrap_or(part_outline);
+        if po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6) {
+            a.undecoded.push(hit);
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The names of the swatches of `src` and of the files `placed` in it that print a spot ink. Those in
