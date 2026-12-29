@@ -3092,8 +3092,16 @@ impl<'a> Scene<'a> {
         }
         let scale = self.doc.raster_effects_ppi / 72.0 * max_stretch(self.placed);
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        // The value of a channel without ink: a separated page samples inks, and a plate's grays are
+        // complemented coverage.
+        let paper = if self.in_rip { Some(0.0) } else { self.plate.then_some(1.0) };
         let sampled = |side: f64, channels: &dyn Fn(&Color) -> [f32; 3]| {
-            ContourRaster::within_on_page(&shown, path, rule == FillRule::EvenOdd, scale, true, (side, region), channels).map_err(|_| None::<f64>)
+            let (even_odd, shows) = (rule == FillRule::EvenOdd, (side, region));
+            match paper {
+                Some(paper) => ContourRaster::of_inks(&shown, path, even_odd, scale, shows, paper, channels),
+                None => ContourRaster::within_on_page(&shown, path, even_odd, scale, true, shows, channels),
+            }
+            .map_err(|_| None::<f64>)
         };
         // On a page that the output device separates, the samples are inks: cyan, magenta and
         // yellow here, black in a raster of its own.
@@ -3186,8 +3194,7 @@ impl<'a> Scene<'a> {
             // Level 2 has no transparent image color. Clip out completely clear cells so a contour's
             // rectangular image never puts down paper in the corners or through a hole.
             let mask = if self.o.level == Level::Two {
-                let max_edges = self.max_body.saturating_sub(self.size()).saturating_sub(self.field_cost(&image)) / 12;
-                let mask = raster.coverage_path(1, max_edges);
+                let mask = raster.coverage_path(1, self.clip_room(&image));
                 if mask.is_none() {
                     finest.get_or_insert(raster);
                     return Err(coarser);
@@ -3328,25 +3335,30 @@ impl<'a> Scene<'a> {
         }
         let image = if in_inks { self.encode_inks(&samples, w, h) } else { self.encode_image(&samples, w, h) };
         let Some(image) = image else { return };
-        let cells = blank.filter(|_| !keyed).map(|b| cell_runs(&b, usize::from(cols), area));
+        let blank = blank.filter(|_| !keyed);
         // Points of its own have no swatches; the automatic ones have the colors of its stops.
-        if self.place_field_within(image, place, cells.as_ref()) && !g.has_freeform_points() {
+        if self.place_field_within(image, place, blank.as_deref().map(|b| (b, usize::from(cols)))) && !g.has_freeform_points() {
             self.warn_registration(&g.gradient);
         }
     }
 
-    /// [`Self::place_field`] inside the clip `cells` ([`cell_runs`]), if any.
-    fn place_field_within(&mut self, image: ImageCode, place: Affine, cells: Option<&BezPath>) -> bool {
-        let Some(cells) = cells else { return self.place_field(image, place) };
-        // Each row's run of cells is a rectangle of five path elements, about 60 bytes. The
-        // image is a reference when one encoded the same is already drawn.
-        let cost = self.field_cost(&image);
-        if self.size().saturating_add(cells.elements().len().saturating_mul(12)).saturating_add(cost) > self.max_body {
+    /// The most elements that a clip around `image` can have on the page, at about 12 bytes for each. The
+    /// image is a reference when one encoded the same is already drawn.
+    fn clip_room(&self, image: &ImageCode) -> usize {
+        self.max_body.saturating_sub(self.size()).saturating_sub(self.field_cost(image)) / 12
+    }
+
+    /// [`Self::place_field`] without the cells that `blank` marks, if any: a grid of so many cells a
+    /// row over the image, rows from the top. `place` doesn't turn the image.
+    fn place_field_within(&mut self, image: ImageCode, place: Affine, blank: Option<(&[bool], usize)>) -> bool {
+        let Some((blank, cols)) = blank else { return self.place_field(image, place) };
+        let area = place.transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0));
+        let Some(cells) = cell_runs(blank, cols, area, self.clip_room(&image)) else {
             self.warn(TOO_LARGE);
             return false;
-        }
+        };
         self.line("q");
-        self.clip_path(cells, FillRule::NonZero);
+        self.clip_path(&cells, FillRule::NonZero);
         let placed = self.place_field(image, place);
         self.line("Q");
         placed
@@ -3372,13 +3384,10 @@ impl<'a> Scene<'a> {
             }
             let bare = data.contains(&0);
             let key = (bare && self.o.level == Level::Three).then_some(CLEAR);
-            let cells = (bare && key.is_none()).then(|| {
-                let blank: Vec<bool> = data.iter().map(|&v| v == 0).collect();
-                cell_runs(&blank, w as usize, place.transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0)))
-            });
+            let blank: Option<Vec<bool>> = (bare && key.is_none()).then(|| data.iter().map(|&v| v == 0).collect());
             let space = self.process_separation(i);
             let image = self.samples_code(&space, 1, (w, h), &data, key);
-            if !self.place_field_within(image, place, cells.as_ref()) {
+            if !self.place_field_within(image, place, blank.as_deref().map(|b| (b, w as usize))) {
                 return false;
             }
         }
@@ -4172,9 +4181,14 @@ fn image_code(prelude: String, dict: String, filter: &'static str, op: &'static 
 }
 
 /// The cells of a grid `cols` wide on `area` that `blank` (rows from the top) doesn't mark: a rectangle
-/// for each run of them in a row.
-fn cell_runs(blank: &[bool], cols: usize, area: Rect) -> BezPath {
+/// for each run of them in a row. `None` when that takes more than `max_elements` path elements.
+fn cell_runs(blank: &[bool], cols: usize, area: Rect, max_elements: usize) -> Option<BezPath> {
     let cols = cols.max(1);
+    // Counted first, so that a path without room is not built. A rectangle has five elements.
+    let runs: usize = blank.chunks(cols).map(|line| line.chunk_by(|a, b| a == b).filter(|run| run.first() == Some(&false)).count()).sum();
+    if runs.saturating_mul(5) > max_elements {
+        return None;
+    }
     let (cw, ch) = (area.width() / cols as f64, area.height() / blank.len().div_ceil(cols).max(1) as f64);
     let mut bp = BezPath::new();
     for (row, line) in blank.chunks(cols).enumerate() {
@@ -4188,7 +4202,7 @@ fn cell_runs(blank: &[bool], cols: usize, area: Rect) -> BezPath {
             }
         }
     }
-    bp
+    Some(bp)
 }
 
 /// The closed polygon through `pts`.

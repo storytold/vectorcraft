@@ -24050,7 +24050,7 @@ documents every field:
   note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
   composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
   colors. A freeform or contour gradient set to overprint is one image for each process
-  ink it puts down and leaves the inks below it where it has none of theirs. An image with spot plates, such as a
+  ink it puts down, and leaves the inks below where it does not put them down. An image with spot plates, such as a
   placed DCS file, is one image in the process inks and the spot inks of its plates (a DeviceN
   color space, section 4.8.4), so each plate prints on its own ink. A spot plate whose ink is converted, or that the
   document has no spot swatch of, prints in process colors, without a warning. When at least one plate has a spot swatch
