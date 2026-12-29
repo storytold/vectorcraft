@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node};
 
-use super::{Which, definitions_need, needs, needs_shown};
+use super::{Which, definitions_need, needs, needs_shown, scoped_when};
 
 /// `doc` with its opacity masks showing copies of what they use ([`vectorcraft_pdf::with_own_mask_art`]),
 /// and the names of the symbols and patterns and the keys of the placed files copied. `None` when no
@@ -17,10 +17,7 @@ use super::{Which, definitions_need, needs, needs_shown};
 pub(super) fn own_definitions(doc: &Document) -> Option<(Document, BTreeSet<String>)> {
     let tile = |art: &[Arc<Node>]| art.iter().any(|n| needs(n, Which::All));
     let files = |doc: &Document| doc.placed_files_where(|n| needs(n, Which::All));
-    if !definitions_need(doc, Which::All) && !doc.mounts_placed(vectorcraft_brush::brush_dependencies) {
-        return None;
-    }
-    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let scoped = scoped_when(definitions_need(doc, Which::All), doc)?;
     let mounted = scoped.with_placed_art();
     let doc = &*mounted;
     if !definitions_need(doc, Which::All) && files(doc).is_empty() {

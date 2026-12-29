@@ -2542,15 +2542,20 @@ fn definitions_need(doc: &Document, which: Which) -> bool {
 }
 
 /// `doc` with the brushes of its placed files as a writer resolves them
-/// ([`vectorcraft_brush::with_placed_brushes`]), when its layers, symbols or pattern tiles, or the art,
-/// symbols or pattern tiles of its placed files, hold raster effects that `which` turns into images
-/// ([`needs`]). `None` otherwise: without a placed file, no brushes are resolved then.
+/// ([`vectorcraft_brush::with_placed_brushes`]), when `own` says that the document itself needs images
+/// made, or when it, or a brush that it draws with, places a file. `None` otherwise: no brushes are
+/// resolved then.
+fn scoped_when(own: bool, doc: &Document) -> Option<Cow<'_, Document>> {
+    let needed = own || doc.mounts_placed(vectorcraft_brush::brush_dependencies);
+    needed.then(|| vectorcraft_brush::with_placed_brushes(doc))
+}
+
+/// [`scoped_when`] the layers, symbols or pattern tiles of `doc`, or the art, symbols or pattern tiles
+/// of its placed files, hold raster effects that `which` turns into images ([`needs`]). `None`
+/// otherwise.
 fn scoped_for_images(doc: &Document, which: Which) -> Option<Cow<'_, Document>> {
     let own = doc.layers.iter().any(|n| needs(n, which)) || definitions_need(doc, which);
-    if !own && !doc.mounts_placed(vectorcraft_brush::brush_dependencies) {
-        return None;
-    }
-    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let scoped = scoped_when(own, doc)?;
     let in_files = |mounted: &Document| definitions_need(mounted, which) || !mounted.placed_files_where(|n| needs(n, which)).is_empty();
     let needed = own || matches!(&scoped.with_placed_art(), Cow::Owned(mounted) if in_files(mounted));
     needed.then_some(scoped)

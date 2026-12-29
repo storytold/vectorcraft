@@ -148,7 +148,7 @@ mod tests {
     use craft_geom::{Affine, Rect, shapes};
 
     use super::*;
-    use crate::{LinkInfo, PlacedDocument};
+    use crate::{LinkInfo, OpacityMask, PlacedDocument};
 
     fn place(id: u64, key: &str) -> Node {
         let p = PlacedDocument {
@@ -205,5 +205,24 @@ mod tests {
         let baked = |second| group(0, vec![group(2, vec![place(3, key)]), group(9, vec![second])]);
         assert_eq!(lost(&source, &baked(place(8, key))), [""; 0]);
         assert_eq!(lost(&source, &baked(square(8))), [key]);
+        // Both groups are still there.
+        let kept = || group(2, vec![place(3, key)]);
+        assert_eq!(lost(&source, &group(0, vec![kept(), kept()])), [""; 0]);
+    }
+
+    /// A place in an opacity mask, beside one in the art.
+    #[test]
+    fn a_place_in_an_opacity_mask_counts_for_the_masked_object() {
+        let masked = |mask: Node| {
+            let mut n = square(2);
+            n.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            n
+        };
+        let source = group(0, vec![masked(place(3, "a")), place(5, "a")]);
+        let key = "placed:outer/a";
+        let baked = |mask| group(0, vec![masked(mask), place(5, key), place(6, key)]);
+        assert_eq!(lost(&source, &baked(place(3, key))), [""; 0]);
+        assert_eq!(lost(&source, &baked(place(9, key))), [""; 0]);
+        assert_eq!(lost(&source, &baked(square(3))), [key]);
     }
 }
