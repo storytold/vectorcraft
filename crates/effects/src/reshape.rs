@@ -3519,9 +3519,12 @@ pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
 /// Whether type's frame or path paints below its characters, including effects that create pixels
 /// without painted input.
 pub fn has_painted_type_frame(n: &Node) -> bool {
-    type_frame_appearance(n).is_some_and(|appearance| {
-        appearance.items.iter().any(crate::draws) || paints_pieces(&appearance.effects) || crate::raster::paints_without_input(&appearance.effects)
-    })
+    type_frame_appearance(n).is_some_and(paints_type_frame)
+}
+
+/// [`has_painted_type_frame`] for the appearance of a frame or path of type.
+fn paints_type_frame(frame: &Appearance) -> bool {
+    frame.items.iter().any(crate::draws) || paints_pieces(&frame.effects) || crate::raster::paints_without_input(&frame.effects)
 }
 
 /// The stored frame appearance without constructing its document-space geometry.
@@ -7327,8 +7330,7 @@ fn plain_piece(leaf: &Node, items: Vec<AppearanceItem>) -> Node {
 /// stroke that does, an effect that paints without them, or Crop Marks? A blur on a frame without
 /// them draws nothing.
 pub fn type_path_draws(frame: &Node) -> bool {
-    let a = &frame.appearance;
-    a.items.iter().any(crate::draws) || crate::raster::paints_without_input(&a.effects) || crate::has_crop_marks(frame) || has_painted_effects(frame)
+    paints_type_frame(&frame.appearance) || crate::has_crop_marks(frame) || has_painted_effects(frame)
 }
 
 /// Is `n` drawn through art other than its own shape, so that no image of it is placed: with a 3D

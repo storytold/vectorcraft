@@ -393,7 +393,8 @@ impl Writer<'_> {
 
     /// `art` baked with live and mounted symbols, keeping hidden members.
     /// Returns `None` when baking doesn't change the art. If baking leaves out copies at the anchor
-    /// limit, the whole room counts as made and the writer warns.
+    /// limit, the whole room counts as made and the writer warns. Blend steps that were made and then
+    /// dropped for the copies in their keys count as made too ([`BakedCopies::steps_refused`]).
     fn baked_with_symbols(&mut self, art: &Arc<Node>) -> Option<Arc<Node>> {
         let room = self.copied_anchor_room().min(self.made_room());
         let mut live_symbols = self.live_symbols.take().unwrap_or_else(|| self.symbols_for_baking());
@@ -404,7 +405,7 @@ impl Writer<'_> {
         std::mem::swap(&mut doc.symbols, &mut live_symbols);
         self.live_symbols = Some(live_symbols);
         let made = if copies.left_out { room.max(copies.anchors) } else { copies.anchors };
-        self.made_anchors = self.made_anchors.saturating_add(made);
+        self.made_anchors = self.made_anchors.saturating_add(made).saturating_add(copies.steps_refused);
         if copies.left_out {
             self.warn(OBJECT_LIMIT);
         }
@@ -658,6 +659,33 @@ mod tests {
         assert!(art.count() > placed.count());
         assert_eq!(art.count_with_masks(), art.count() + 1);
         assert_eq!(w.symbol_nodes, placed.count().max(art.count()) as u64);
+    }
+
+    /// Blend steps that are made and then dropped for the copy in a key count as made, so art placed over
+    /// and over makes them a bounded number of times. The limit is twice the copy, and four times the
+    /// limit may be made. Each blend takes the copy and the room its steps had, three times the copy, so
+    /// the first three keep theirs.
+    #[test]
+    fn dropped_blend_steps_in_placed_art_count_as_made() {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+        let mut doc = Document::new(400.0, 400.0);
+        let mut copied = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0));
+        copied.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveV": 60, "copies": 1}))];
+        let copy = vectorcraft_doc::live::own_anchors(&copied);
+        let other = square(&mut doc, Rect::new(250.0, 10.0, 270.0, 30.0));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        let children = vec![Arc::new(copied), Arc::new(other)];
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        w.max_copied_anchors = 2 * copy;
+        let kept: Vec<bool> = (0..6)
+            .map(|_| {
+                let baked = w.baked_where_placed(blend.clone(), false);
+                baked.children().unwrap()[0].geometric_bounds().unwrap().height() > 60.0
+            })
+            .collect();
+        assert_eq!(kept, [true, true, true, false, false, false]);
     }
 
     /// The hidden member that a Pathfinder effect leaves out of the art it makes is kept beside it in an

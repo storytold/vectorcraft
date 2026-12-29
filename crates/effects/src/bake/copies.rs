@@ -40,6 +40,11 @@ pub struct BakedCopies {
     pub anchors: usize,
     /// Whether an object was baked without its copies, in any of the bakes ([`bake_copies_again`]).
     pub left_out: bool,
+    /// The anchors that there was room for when blend steps were made and then dropped, as the copies in
+    /// the keys fit only without them: the sum over the objects of the last bake. None of them are in
+    /// `anchors`, and they don't set `left_out`. A writer that bakes many objects one at a time takes them
+    /// from what it may still make.
+    pub steps_refused: usize,
 }
 
 /// An object baked with a limit on its copies: its id, and which of the objects with that id it is.
@@ -147,9 +152,11 @@ pub fn with_copied_anchor_limit<T>(limit: usize, bake: impl FnOnce() -> T) -> (T
     let out = bake();
     let copies = COUNTING.with(|c| {
         let counting = c.borrow();
-        counting
-            .as_ref()
-            .map_or_else(BakedCopies::default, |c| BakedCopies { anchors: c.anchors.saturating_sub(c.in_instances), left_out: c.left_out })
+        counting.as_ref().map_or_else(BakedCopies::default, |c| BakedCopies {
+            anchors: c.anchors.saturating_sub(c.in_instances),
+            left_out: c.left_out,
+            steps_refused: c.steps_refused,
+        })
     });
     (out, copies)
 }
