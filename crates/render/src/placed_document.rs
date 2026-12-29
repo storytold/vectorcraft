@@ -1215,7 +1215,9 @@ fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
 
 /// `p`'s file for a canvas frame that draws a placed document of its own document exactly, as pattern
 /// tiles and proofing frames do, when only the preview is stored and the bytes are not at hand. A
-/// worker reads the file, and the preview shows until then. `None` outside a canvas frame.
+/// worker reads the file, and `None` shows the preview until then. `None` too when the frame does not
+/// defer its reads ([`reads_later`]). A read that ended meanwhile, or was made here because no worker
+/// started, is given at once.
 fn read_linked_later(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
     use vectorcraft_doc::placed_document::{full_bytes_cached, read_cached_file};
     if !reads_later() {
@@ -1701,20 +1703,22 @@ fn leave_file_without_bytes(p: &PlacedDocument, blob: &ImageBlob, doc: &Document
         return;
     }
     note_unread(&p.key, true);
+    // As in [`read_meanwhile`].
     if !matches!(later, Later::Unreadable) {
         STAND_INS.set(STAND_INS.get().wrapping_add(1));
     }
 }
 
 /// The placed documents that `n` shows ([`any_placed_document`]) whose files are still to be read
-/// (in the `background`: [`wants_read`]), one for each file. Those with a file that could not be read
-/// are among them, to be tried again ([`leave_reshaped_file`], [`tries_again`]): in the `background`
-/// once the pause is over ([`retries_after_pause`]).
+/// (in the `background`: [`wants_read`]), one for each file and path that links to it: one path can be
+/// broken where another works. Those with a file that could not be read are among them, to be tried
+/// again ([`leave_reshaped_file`], [`tries_again`]): in the `background` once the pause is over
+/// ([`retries_after_pause`]).
 fn unread_files(symbols: &SymbolBoxes, n: &Node, background: bool) -> Vec<PlacedDocument> {
     let mut unread: Vec<PlacedDocument> = vec![];
     let doc = symbols.document();
     any_placed_document(symbols, n, &mut |p| {
-        if !unread.iter().any(|u| u.key == p.key) && !doc.prepared_placement(&p.key) {
+        if !unread.iter().any(|u| u.key == p.key && u.link.path == p.link.path) && !doc.prepared_placement(&p.key) {
             let shown_later = if background { wants_bytes(p, doc) || retries_after_pause(p, doc) } else { holds_unreadable(p) };
             if wants_read(p, background) || shown_later {
                 unread.push(p.clone());
@@ -2294,8 +2298,9 @@ impl Renderer {
     }
 
     /// Draw placed document `p` as its box crossed from corner to corner ([`Self::crosses_placed`]).
-    /// Its file is still read, as when its art is drawn: once the frame shows images again, the art
-    /// its effects and its group's effects make comes from the read kept.
+    /// Its file is still read when its bytes are at hand: once the frame shows images again, the art
+    /// its effects and its group's effects make comes from the read kept. The box alone does not have
+    /// a linked file read from disk.
     pub(crate) fn draw_crossed_placed(&mut self, ctx: &mut RenderContext, f: &Frame, p: &PlacedDocument) {
         if let Some(blob) = f.doc.images.get(&p.key) {
             let _ = read_placed(p, blob);
@@ -2399,6 +2404,59 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::placed_document::{serial, white_preview};
+
+    /// A placement of file `key`, linked by `path`.
+    fn linked_placement(key: &str, path: &str) -> PlacedDocument {
+        PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new(path),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        }
+    }
+
+    /// A linked file that workers read too often is not read again before the pause ends. Art made with
+    /// its preview, drawn as it is or with an effect, counts as standing in for the file.
+    #[test]
+    fn a_linked_file_read_too_often_shows_its_preview_in_the_pause() {
+        let _serial = serial();
+        let (p, blob) = (linked_placement("linked-too-often", "/art/linked-too-often.vectorcraft"), white_preview());
+        let key = nested_key(&p, &blob, false);
+        lock(&NESTED).files.insert(key.clone(), NestedRead { reads: MAX_NESTED_READS, last_read: crate::clock::now(), ..Default::default() });
+        let mut doc = Document::new(100.0, 100.0);
+        doc.images.insert(p.key.clone(), blob.clone());
+        let _reads = CanvasReads::set(true);
+        let before = stand_ins();
+        assert!(read_linked_later(&p, &blob).is_none(), "the preview");
+        assert_eq!(stand_ins(), before + 1, "drawn as it is");
+        let ((), unread) = with_unread(|| leave_file_without_bytes(&p, &blob, &doc));
+        assert_eq!(unread, HashMap::from([(p.key.clone(), true)]), "a tile with an effect on it lists it");
+        assert_eq!(stand_ins(), before + 2, "with an effect");
+        let entry = lock(&NESTED).files.remove(&key).expect("the entry");
+        assert!(!entry.reading, "no worker reads it");
+    }
+
+    /// Two links to one file are both asked for, since one of them can be broken; a repeated link is
+    /// asked for once.
+    #[test]
+    fn unread_files_lists_each_path_that_links_to_a_file() {
+        let key = "unread-by-two-links";
+        let mut doc = Document::new(100.0, 100.0);
+        doc.images.insert(key.into(), white_preview());
+        let paths = ["/art/first.vectorcraft", "/art/second.vectorcraft"];
+        let placed = [paths[0], paths[1], paths[0]]
+            .map(|path| Arc::new(Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(linked_placement(key, path))))));
+        let group = Node::group(doc.alloc_id(), placed.to_vec());
+        let unread = unread_files(&doc.symbol_boxes(), &group, true);
+        let mut found: Vec<&str> = unread.iter().map(|p| p.link.path.as_str()).collect();
+        found.sort_unstable();
+        assert_eq!(found, paths);
+    }
 
     #[test]
     fn zoom_steps_are_powers_of_two_at_or_above_the_scale() {

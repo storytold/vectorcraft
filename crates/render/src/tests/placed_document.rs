@@ -444,7 +444,7 @@ fn shut_gate() -> Gate {
 /// generation and the jobs being made: one test's bitmaps don't push out another's, and
 /// [`settle`] waits for its own. Tests that load a color profile, which also makes the bitmaps
 /// again, run in a process of their own ([`super::in_own_process`]).
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -674,7 +674,7 @@ fn preview_only_doc(key: &str) -> Document {
 }
 
 /// The image of a placed file of which only a white preview is stored.
-fn white_preview() -> ImageBlob {
+pub(crate) fn white_preview() -> ImageBlob {
     let white = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 4])
         .expect("a 1×1 image");
     let png = craft_image_codecs::encode(&white, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
