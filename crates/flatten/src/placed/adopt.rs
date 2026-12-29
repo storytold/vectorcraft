@@ -1521,6 +1521,13 @@ fn share_source(dst: &mut Document, src: &Document, name: &str, held: &str) {
     }
 }
 
+/// [`share_source`] for the swatches of `names` that `dst` had already.
+fn share_sources(dst: &mut Document, src: &Document, names: &Renames) {
+    for (old, new) in names.iter().filter(|(_, (_, copy))| !copy).filter_map(|(old, (new, _))| Some((old, new.as_deref()?))) {
+        share_source(dst, src, old, new);
+    }
+}
+
 /// Copy the resources that `n` uses and `dst` lacks from `src`, a copy of `dst` that resources were
 /// added to, under the names they have there.
 pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
@@ -1825,9 +1832,7 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
             add_swatch(dst, src, old, w);
         }
     }
-    for (old, new) in swatches.iter().filter(|(_, (_, copy))| !copy).filter_map(|(old, (new, _))| Some((old, new.as_deref()?))) {
-        share_source(dst, src, old, new);
-    }
+    share_sources(dst, src, &swatches);
     leave_planes(nodes);
     Ok(images.iter().filter_map(|(old, (new, _))| new.as_ref().filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect())
 }

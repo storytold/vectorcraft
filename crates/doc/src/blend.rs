@@ -146,12 +146,14 @@ fn linked_stop(offset: f32, color: Color, opacity: f32, (swatch, tint, plates, t
 /// the tint and plates between theirs (unlinked when they differ), as [`Gradient::sample_with`] walks.
 /// Between a stop with a tint source and paper white, it is the ink's too.
 fn link_at(g: &Gradient, t: f32) -> Link {
-    link_in(&g.stops, g.painted_midpoints(), t)
+    link_in(&g.stops, g.painted_midpoints(), g.method.is_classic(), t)
 }
 
-/// [`link_at`] of a gradient's `stops`, with their midpoints on `curve`.
-fn link_in(stops: &[GradientStop], curve: MidpointCurve, t: f32) -> Link {
+/// [`link_at`] of a gradient's `stops`, with their midpoints on `curve`. Only a `classic` gradient mixes
+/// the tints of an ink from its source: the other methods give the colors in between.
+fn link_in(stops: &[GradientStop], curve: MidpointCurve, classic: bool, t: f32) -> Link {
     let link = |s: &GradientStop| (s.swatch.clone(), s.tint, s.plates, s.tints.filter(|_| s.tint_source().is_some()));
+    let source = |a: &GradientStop, b: &GradientStop, tint: f32| if classic { a.source_between(b, tint) } else { None };
     let Some(first) = stops.first() else { return (None, 1.0, None, None) };
     if t <= first.offset {
         return link(first);
@@ -165,12 +167,12 @@ fn link_in(stops: &[GradientStop], curve: MidpointCurve, t: f32) -> Link {
                 _ if v >= 1.0 => link(b),
                 (Some(x), Some(y)) if x == y => {
                     let tint = lerp_f32(a.tint, b.tint, v);
-                    (Some(x.clone()), tint, lerp_plates(a.plates, b.plates, v), a.source_between(b, tint))
+                    (Some(x.clone()), tint, lerp_plates(a.plates, b.plates, v), source(a, b, tint))
                 }
                 (Some(x), None) | (None, Some(x)) => {
                     let tint_of = |s: &GradientStop| if s.swatch.is_some() { s.tint } else { 0.0 };
                     let tint = lerp_f32(tint_of(a), tint_of(b), v);
-                    a.source_between(b, tint).map_or((None, 1.0, None, None), |source| (Some(x.clone()), tint, None, Some(source)))
+                    source(a, b, tint).map_or((None, 1.0, None, None), |source| (Some(x.clone()), tint, None, Some(source)))
                 }
                 _ => (None, 1.0, None, None),
             };
@@ -2614,6 +2616,7 @@ fn gradient_from(g: &Gradient, s: f32) -> Gradient {
     // come from its own stops unrolled as a Classic gradient's, which keep them.
     let hue_reflect = g.is_spread() && g.spread == GradientSpread::Reflect && g.method.is_hue();
     let classic = hue_reflect.then(|| Gradient { method: GradientMethod::Classic, ..g.clone() });
+    let mixes_tints = g.method.is_classic();
     let g = g.unrolled();
     let links = classic.as_ref().map_or_else(|| g.clone(), |c| c.unrolled());
     let (mut own, curve) = (links.stops.clone(), links.painted_midpoints());
@@ -2644,7 +2647,7 @@ fn gradient_from(g: &Gradient, s: f32) -> Gradient {
                     j = i + 1;
                     (o.swatch.clone(), o.tint, o.plates, o.tints.filter(|_| o.tint_source().is_some()))
                 }
-                None => link_in(own.get(j.saturating_sub(1)..(j + 1).min(own.len())).unwrap_or_default(), curve, p),
+                None => link_in(own.get(j.saturating_sub(1)..(j + 1).min(own.len())).unwrap_or_default(), curve, mixes_tints, p),
             };
             stops.push(linked_stop(at + (to - from) * st.offset, st.color, st.opacity, link));
         }
@@ -14986,6 +14989,11 @@ mod tests {
         assert!((middle.tint - 0.5).abs() < 1e-6, "{middle:?}");
         assert_eq!((middle.swatch.as_deref(), middle.color, middle.tint_source()), (Some("Quay Ink"), rgb.tinted(middle.tint), Some(rgb)));
         assert_eq!(m.gradient.stops[0].color, ink, "the full ink stays in CMYK");
+        // Another method has colors of its own between two stops.
+        let Paint::Gradient(mut hue) = two else { panic!() };
+        hue.gradient.method = GradientMethod::HueClockwise;
+        let resampled = resample_stops(&hue.gradient, &[0.0, 0.5, 1.0]);
+        assert_eq!(resampled.stops[1].color, hue.gradient.sample_keep_model(0.5).0);
     }
 
     #[test]
