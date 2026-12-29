@@ -7,7 +7,7 @@ use vectorcraft_doc::{Appearance, Document, Effect, Node};
 
 use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
-use crate::{RenderOptions, Rendered, Renderer};
+use crate::{RenderOptions, Rendered, Renderer, effects};
 
 #[test]
 fn reusing_placed_document_inputs_keeps_the_host_inputs() {

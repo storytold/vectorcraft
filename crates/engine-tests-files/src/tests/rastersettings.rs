@@ -418,7 +418,7 @@ fn a_clipping_mask_shows_the_letters_that_the_rasterize_image_moves_to_whole_pix
             s.execute("effect.expandAppearance", &json!({"ids": [group.0]})).unwrap();
         }
         let d = &s.doc().unwrap().doc;
-        let flat = if what == "PDF export" { crate::flatten_raster_effects(d).unwrap() } else { d.clone() };
+        let flat = if what == "PDF export" { crate::flatten_raster_effects(d).unwrap() } else { (**d).clone() };
         let (width, _, _, png, clip) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
         assert_eq!(width, columns, "{what}: the image holds the bar");
         assert!(end_of_bar(&png, columns).abs_diff(43) <= 4, "{what}: the bar covers a sixth of the last column");
