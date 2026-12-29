@@ -10,7 +10,7 @@
 //! in a group of the same kind. The opacity of an overprinting fill is a mask, since a group at that
 //! opacity is isolated and holds nothing to overprint (ISO 32000-1, 11.4.5).
 
-use vectorcraft_doc::PatternDef;
+use vectorcraft_doc::{Knockout, PatternDef};
 // Objects are compared over the tile instances that reach into one cell. Tiles with more knock out.
 use vectorcraft_doc::pattern::{
     MAX_COMPARED_TILE_OBJECTS as MAX_PAINTED, MAX_SEARCHED_TILE_LEVELS as MAX_LEVELS, MAX_SEARCHED_TILE_OBJECTS as MAX_VISITED,
@@ -112,6 +112,13 @@ impl Found {
 fn paints(i: &AppearanceItem) -> bool {
     let width = !matches!(i, AppearanceItem::Stroke(st) if st.width <= 0.0);
     i.visible() && width && !i.paint().is_none()
+}
+
+/// Whether the members of group or layer `n` in a tile draw as they do without it. Tiles take no part in a
+/// knockout group around the fill, so Knockout Group Off, which the art of a geometry effect has, draws as
+/// Neutral does.
+fn only_holds_members(n: &Node) -> bool {
+    n.opacity >= 1.0 && n.blend == BlendMode::Normal && !n.isolate && n.knockout != Knockout::On && !n.knockout_shape && n.extras().mask.is_none()
 }
 
 /// Whether a row below full opacity may use an isolated group. Patterns, path gradient slices, and
@@ -245,6 +252,17 @@ impl Exporter<'_> {
                     return None;
                 }
                 n.children_over_clipping_path().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1))?;
+            }
+            // Two objects can meet anywhere in the warp, so only one alone, or no gradient, can be compared.
+            NodeKind::Envelope { content, .. } if !painted => {
+                let mut inside = vec![];
+                content.iter().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut inside), level + 1))?;
+                let gradient = inside.iter().any(|p| p.gradient);
+                if gradient && inside.len() > 1 {
+                    return None;
+                }
+                let Some(area) = self.painted_box(n).filter(|_| !inside.is_empty()) else { return Some(()) };
+                drawn.push(Piece { area, gradient });
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let art = self.instance(n, symbol, *xf, found)?;
@@ -413,7 +431,7 @@ impl Exporter<'_> {
         }
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.find_rows(n, found),
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if n.has_default_transparency() && !n.appearance.items.iter().any(paints) => {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if only_holds_members(n) && !n.appearance.items.iter().any(paints) => {
                 // A clipping path's stroke is painted over the art it clips, and its fill under it.
                 if n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some()) {
                     return None;
