@@ -577,6 +577,46 @@ fn drawn_fonts_are_those_of_the_characters_ruby_and_markers_with_glyphs() {
     assert_eq!(drawn_families(&db, &listed), [["Source Sans 3"]]);
 }
 
+/// Line breaks draw no glyph, so the part they fall in doesn't count, and they keep the characters
+/// around them apart.
+#[test]
+fn drawn_fonts_leave_out_line_breaks() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Breaks"));
+    let t = TextObject::point(Point::ZERO, "漢\n字", style("Breaks", 20.0));
+    assert_eq!(drawn_families(&db, &t), [["Source Sans 3"]]);
+    let whole = db.composite_fonts_for("Breaks", "漢\n字").unwrap();
+    assert_eq!(whole, [("Source Sans 3".to_string(), "Regular".to_string())]);
+
+    let accent = TextObject::point(Point::ZERO, "漢\n\u{301}", style("Breaks", 20.0));
+    assert!(layout(&db, &accent).glyphs.iter().any(|g| g.byte == 4), "CONTROL: the accent has a glyph");
+    assert_eq!(drawn_families(&db, &accent), [["JetBrains Mono", "Source Sans 3"]]);
+}
+
+/// Type of a placed file counts the parts of that file's composite font, also when the document has
+/// another of the same name.
+#[test]
+fn drawn_fonts_of_placed_type_are_those_of_its_file() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Placed"));
+    let mut t = TextObject::point(Point::ZERO, "漢", style("Placed", 20.0));
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 3, "a")];
+    assert_eq!(drawn_families(&db, &t), [["JetBrains Mono", "Source Sans 3"]]);
+    let mut own = mixed("Placed");
+    own.parts.kanji.font = "Inter".into();
+    own.parts.roman.font = "Source Serif 4".into();
+    t.placed_composite_fonts = Some(vectorcraft_doc::Shared::new(vec![own]));
+    assert_eq!(drawn_families(&db, &t), [["Inter", "Source Serif 4"]]);
+    let expected = BTreeSet::from([("Source Serif 4".to_string(), "Regular".to_string())]);
+    assert_eq!(db.composite_ruby_fonts(&t), expected);
+
+    // Type on a path draws no readings.
+    let line = kurbo::Line::new((0.0, 0.0), (200.0, 0.0)).to_path(0.1);
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+    assert!(db.composite_ruby_fonts(&t).is_empty());
+    assert_eq!(drawn_families(&db, &t), [["Inter"]]);
+}
+
 /// A reading over a base on two lines is split between them, and each piece is set in the font of its
 /// own line's base text.
 #[test]

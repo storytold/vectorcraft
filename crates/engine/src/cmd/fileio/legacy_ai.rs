@@ -275,8 +275,11 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
                 enc.add_setting_notes([OMITTED.to_string()]);
                 let left_out = images.iter().filter_map(|(_, id)| d.node(*id)).flat_map(image_keys).collect();
                 for (_, id) in images {
+                    let parent = d.position(id).and_then(|(parent, ..)| parent);
                     let _ = d.remove(id); // Inside an image left out before: gone already.
                     omitted.push(id);
+                    // A layer or group whose effects made the image of all its art keeps its own id.
+                    omitted.extend(parent.filter(|p| d.node(*p).and_then(Node::children).is_some_and(|c| c.is_empty())));
                 }
                 // The contour gradients drawn for those images are not in the file.
                 let shown = d.layers.iter().flat_map(|l| image_keys(l)).collect();

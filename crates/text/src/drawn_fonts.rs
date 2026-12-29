@@ -5,12 +5,18 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 use vectorcraft_doc::{CharStyle, RubySpan, TextKind, TextObject, TextRun};
 
-use crate::{FontDb, TextLayout};
+use crate::{FontDb, LentCompositeFonts, TextLayout};
 
 /// A font as type names it: a family and a style.
 pub type FontName = (String, String);
 
 impl FontDb {
+    /// Lend the composite fonts of the placed file that `t` comes from, in which layout sets it.
+    /// `None` for type of the document itself.
+    pub fn lend_placed_fonts(&self, t: &TextObject) -> Option<LentCompositeFonts<'_>> {
+        t.placed_composite_fonts.as_deref().map(|fonts| self.lend_document_composite_fonts(fonts))
+    }
+
     /// Whether the run's style sets text in the parts of a composite font.
     fn sets_in_parts(&self, r: &TextRun) -> bool {
         r.style.file_font_id.is_none() && self.composite_font(&r.style.font_family).is_some()
@@ -19,6 +25,7 @@ impl FontDb {
     /// Whether some of the Ruby readings of `t` can be set in parts of a composite font that their
     /// base text doesn't use.
     pub fn has_composite_ruby(&self, t: &TextObject) -> bool {
+        let _fonts = self.lend_placed_fonts(t);
         !t.ruby.is_empty() && t.runs.iter().any(|r| self.sets_in_parts(r))
     }
 
@@ -50,6 +57,7 @@ impl FontDb {
         if matches!(t.kind, TextKind::OnPath { .. }) || !self.has_composite_ruby(t) {
             return;
         }
+        let _fonts = self.lend_placed_fonts(t);
         let lay = crate::layout(self, t);
         for reading in &lay.ruby_readings {
             if let Some(r) = t.runs.get(reading.run).filter(|r| self.sets_in_parts(r)) {
@@ -80,6 +88,7 @@ impl FontDb {
     /// Ruby readings fall in. A list marker takes the part of its paragraph's first character.
     /// An inline graphic contributes only the fonts of its laid out readings.
     pub fn drawn_fonts(&self, t: &TextObject, lay: &TextLayout) -> Vec<BTreeSet<FontName>> {
+        let _fonts = self.lend_placed_fonts(t);
         let mut spans: Vec<Vec<(usize, usize)>> = vec![vec![]; t.runs.len()];
         for g in lay.glyphs.iter().filter(|g| !g.off_path) {
             if let Some(run) = spans.get_mut(g.run) {
@@ -117,7 +126,7 @@ impl FontDb {
 }
 
 /// The grapheme clusters of `text`, whose first byte is `at`, that one of `spans` covers a byte of.
-/// `spans` are sorted.
+/// `spans` are sorted. Each cluster ends with a line break, which keeps it apart from the next one.
 fn characters_in(text: &str, at: usize, spans: &[(usize, usize)]) -> String {
     let mut next = 0;
     let mut reach = 0;
@@ -130,6 +139,7 @@ fn characters_in(text: &str, at: usize, spans: &[(usize, usize)]) -> String {
         }
         if reach > start {
             shown.push_str(cluster);
+            shown.push('\n');
         }
     }
     shown

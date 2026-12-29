@@ -820,6 +820,17 @@ fn saves_and_exports_of_outlined_type_name_a_missing_font_once() {
         assert!(!warnings(&r).iter().any(|w| w.contains(FONT)), "{effect}: {r}");
         s.execute("edit.undo", &json!({})).unwrap();
     }
+    // A blurred layer keeps its place in the file without its image.
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("effect.apply", &json!({"ids": [layer], "effect": "blur.gaussian", "params": {"radius": 4}, "item": null})).unwrap();
+    for (images, named) in [("flatten", 1), ("omit", 0)] {
+        for outline in [true, false] {
+            let export = json!({"format": "ai", "aiVersion": "7", "outlineText": outline, "transparentImages": images});
+            let r = s.execute("document.export", &export).unwrap();
+            assert_eq!(warnings(&r).iter().filter(|w| w.contains(FONT)).count(), named, "a blurred layer, {images}, outlined {outline}: {r}");
+        }
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
     let export = json!({"format": "ai", "aiVersion": "7", "outlineText": true, "hiddenObjects": "omit"});
     let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 80, "width": 200, "height": 120})).unwrap()["id"].as_u64().unwrap();
     s.execute("object.arrange.sendToBack", &json!({"ids": [rect]})).unwrap();

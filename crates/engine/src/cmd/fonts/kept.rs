@@ -4,12 +4,15 @@
 //! became other art before the writer had it, found by comparing the document with the one written.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem::discriminant;
+use std::sync::Arc;
 
+use craft_geom::Rect;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_text::{FontName, WrittenType};
 
-use super::*;
+use super::{HiddenArtwork, PrintAreas, Printed, UsedFont, export_font_warnings_of, paint_patterns, type_fonts};
 
 /// The type of a file that keeps type as text, where only the fonts of type it holds as outlines or
 /// pixels count. Live text names its font, which a reader draws when it has it.

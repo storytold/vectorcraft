@@ -12,7 +12,7 @@ use craft_geom::{FillRule, PathData, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    AppearanceItem, CharStyle, Digits, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject, TextRun,
+    AppearanceItem, Digits, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject, TextRun,
     VariantLookup,
 };
 use vectorcraft_text::TextLayout;
@@ -562,7 +562,9 @@ fn add_fonts(n: &Node, fonts: &mut BTreeSet<UsedFont>) {
 /// The fonts of all the runs of `t` ([`run_fonts`]) and of the Ruby readings over them, which a
 /// composite font can set in other parts than their base text.
 pub(super) fn type_fonts(t: &TextObject) -> BTreeSet<UsedFont> {
-    let readings = vectorcraft_text::FontDb::global().composite_ruby_fonts(t);
+    let db = vectorcraft_text::FontDb::global();
+    let _fonts = db.lend_placed_fonts(t);
+    let readings = db.composite_ruby_fonts(t);
     t.runs.iter().flat_map(run_fonts).chain(readings.into_iter().map(|(family, style)| (family, style, None))).collect()
 }
 
@@ -2974,6 +2976,7 @@ impl DrawnRuns<'_> {
     /// parts that the glyphs, Ruby readings and list markers use.
     fn fonts(&self, t: &TextObject) -> Vec<UsedFont> {
         let db = vectorcraft_text::FontDb::global();
+        let _fonts = db.lend_placed_fonts(t);
         let file = in_file_fonts(t);
         let composite = |r: &TextRun| db.composite_font(&r.style.font_family).is_some();
         let uses_layout = |r: &TextRun| r.inline.is_some() || composite(r);
@@ -3343,13 +3346,17 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     Ok(json!(list))
 }
 
+/// Grapheme clusters, each with whether it is whole rather than split across runs.
+type DrawnClusters = BTreeSet<(String, bool)>;
+
+/// What Find Font counts for one font.
 #[derive(Default)]
 struct InventoryFont<'a> {
     runs: usize,
     objects: usize,
     texts: Vec<Cow<'a, str>>,
-    /// The drawn clusters for each face. A cluster split across runs is marked as partial.
-    drawn: BTreeMap<(UsedFont, Option<u32>), BTreeSet<(String, bool)>>,
+    /// The drawn clusters for each face.
+    drawn: BTreeMap<(UsedFont, Option<u32>), DrawnClusters>,
 }
 
 /// Add glyph coverage for base text or a Ruby reading in the run that sets it.
@@ -3841,6 +3848,8 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_doc::CharStyle;
+
     use super::*;
 
     /// A change of the fonts that is counted while a change of the Language packs is being counted
