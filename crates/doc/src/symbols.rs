@@ -19,7 +19,7 @@ pub use empty_instances::EmptyInstances;
 use crate::image_quad::max_stretch;
 use crate::pattern::{MIN_GRID_PITCH, MaskScope};
 use crate::symbol_nine_slice::{
-    MAX_SLICE_DEPTH, draws_mapped_symbols, draws_symbol_art_with, has_visible_effects, keeps_size, keeps_slices, mask_draws, plain_paint,
+    MAX_SLICE_DEPTH, Nesting, draws_mapped_symbols, draws_symbol_art_with, has_visible_effects, keeps_size, keeps_slices, mask_draws, plain_paint,
     transformed, type_path_draws_symbols,
 };
 use crate::{
@@ -321,13 +321,29 @@ impl SlicedOverlap {
     }
 }
 
-/// An object of symbol art that 9-slice guides place in one piece.
+/// How 9-slice guides place an object of symbol art that crosses them.
+#[derive(Debug)]
+enum AcrossGuides {
+    /// In one piece, by the cell of its center ([`SymbolBoxes::stays_whole`]).
+    Whole,
+    /// As one path that they cut ([`is_cut`]).
+    Cut,
+    /// Once in each cell it reaches, clipped to the cell.
+    Clipped {
+        /// Where it lies in the art.
+        at: Nesting,
+        /// The object with its hidden members, which count in the box that picks the cells. `None`
+        /// when it has none.
+        full: Option<Box<Node>>,
+    },
+}
+
+/// An object of symbol art that 9-slice guides place in one piece when it lies in one cell, and
+/// across them too when it is [`AcrossGuides::Whole`].
 #[derive(Debug)]
 struct SlicedPiece {
-    /// Whether it stays in one piece when it crosses a guide too ([`SymbolBoxes::stays_whole`]). The
-    /// guides cut any other object there, and place one that rebuilds when scaled in one piece inside
-    /// a cell.
-    whole: bool,
+    /// How the guides place it when it crosses them.
+    across: AcrossGuides,
     /// How many objects `art` holds and copies its Repeats can lay out ([`placement_work`]), when it
     /// shows symbols with 9-slice guides of their own ([`SymbolBoxes::draws_sliced_symbols`]), which
     /// place their art again when a cell scales it.
@@ -3442,19 +3458,20 @@ impl<'a> SymbolBoxes<'a> {
     /// of the symbol named `name`, placed by `xf` through `map`, the symbol's 9-slice guides. `art` is
     /// the art's own box. The guides move the sides of the objects they cut
     /// ([`NineSliceMap::map_point`]). An object that they place in one piece is placed by the cell of
-    /// its center, so it can draw outside the corners of the art. Such objects, and the clipping paths
-    /// that clip by an overlap with them, are measured as drawn on the page, once for the instances
-    /// that differ only in where they are and in paint that leaves the box alone. Quick boxes, and
-    /// boxes past the work limit, place the boxes the objects have in the art, and those of an object
-    /// that shows symbols with guides of their own through those guides too. When the work runs out
-    /// before the paints of the instance are looked at, the box holds the art however those paints
-    /// make the guides place it.
+    /// its center, so it can draw outside the corners of the art. An object that they draw in each cell
+    /// and that rebuilds when scaled, such as a Repeat, can draw short of the moved sides. Such
+    /// objects, and the clipping paths that clip by an overlap with them, are measured as drawn on the
+    /// page, once for the instances that differ only in where they are and in paint that leaves the box
+    /// alone. Quick boxes, and boxes past the work limit, place the boxes the objects have in the art,
+    /// and those of an object that shows symbols with guides of their own through those guides too.
+    /// When the work runs out before the paints of the instance are looked at, the box holds the art
+    /// however those paints make the guides place it.
     fn placed_in_cells(&self, inst: &Node, name: &str, xf: Affine, art: Rect, map: &NineSliceMap) -> Rect {
         use vectorcraft_color::Paint;
         let cells = &map.along_axes();
         let sides = |r: Rect| Rect::from_points(cells.map_point(Point::new(r.x0, r.y0)), cells.map_point(Point::new(r.x1, r.y1)));
         let quick = |piece: &SlicedPiece| {
-            if !piece.whole {
+            if !matches!(piece.across, AcrossGuides::Whole) {
                 return sides(piece.drawn);
             }
             let cell = cells.cell_at(piece.slicing.center());
@@ -3514,18 +3531,24 @@ impl<'a> SymbolBoxes<'a> {
         let axes = map.axes();
         let upright = axes.with_translation(craft_geom::Vec2::ZERO) == Affine::IDENTITY;
         let (page, to_axes) = if upright { (cells, Affine::IDENTITY) } else { (map, axes.inverse()) };
+        let in_one_piece = |piece: &SlicedPiece| {
+            self.charge_group(&piece.art)?;
+            transformed(&piece.art, page.cell_at(piece.slicing.center())).bounds_in_frame(self, to_axes, false)
+        };
         let measured_piece = |piece: &SlicedPiece| {
-            if !piece.whole && cells.cells_reached(piece.slicing).len() > 1 {
-                return sides(piece.drawn);
-            }
-            let measured = self
-                .charge_group(&piece.art)
-                .and_then(|()| transformed(&piece.art, page.cell_at(piece.slicing.center())).bounds_in_frame(self, to_axes, false))
-                .filter(|_| !self.geometric_work_limit_hit());
-            measured.unwrap_or_else(|| quick(piece))
+            let measured = match &piece.across {
+                AcrossGuides::Whole => in_one_piece(piece),
+                _ if cells.cells_reached(piece.slicing).len() <= 1 => in_one_piece(piece),
+                AcrossGuides::Cut => return sides(piece.drawn),
+                AcrossGuides::Clipped { at, full } => {
+                    let art = full.as_deref().unwrap_or(&piece.art);
+                    self.measure_in_cells(art, *at, page, to_axes, true)
+                }
+            };
+            measured.filter(|_| !self.geometric_work_limit_hit()).unwrap_or_else(|| quick(piece))
         };
         let measured_overlap = |overlap: &SlicedOverlap| {
-            let measured = self.measure_overlap(&overlap.mask, page, to_axes);
+            let measured = self.measure_in_cells(&overlap.mask, Nesting::default(), page, to_axes, false);
             if self.geometric_work_limit_hit() { quick_overlap(overlap) } else { measured }
         };
         let placed = parts.placed(&sides, &measured_piece, &measured_overlap).unwrap_or_else(|| sides(art));
@@ -3535,12 +3558,21 @@ impl<'a> SymbolBoxes<'a> {
         placed
     }
 
-    /// The box, in the frame `to_axes` maps the page to, of the region that clip group `mask` clips to
-    /// once `map` places it. `None` when it shows nothing, and when the work runs out.
-    fn measure_overlap(&self, mask: &Node, map: &NineSliceMap, to_axes: Affine) -> Option<Rect> {
+    /// The box, in the frame `to_axes` maps the page to, of `n` once `map` places it: an object that
+    /// lies in symbol art as `at` says, or a clip group, measured by the region it clips to. `None`
+    /// when it shows nothing, when the work runs out, and with `reserve_copy` when these boxes may not
+    /// copy it ([`Self::may_copy`]).
+    fn measure_in_cells(&self, n: &Node, at: Nesting, map: &NineSliceMap, to_axes: Affine, reserve_copy: bool) -> Option<Rect> {
+        if self.geometric_work_limit_hit() || (reserve_copy && self.copy_limited.get()) {
+            return None;
+        }
         let map = map.for_geometric_box();
-        self.charge_geometric_work(self.in_art(|| map.most_placed_with(mask, self)))?;
-        let placed = self.in_art(|| map.place_with(mask, self));
+        let most = self.in_art(|| map.most_nested(n, at, self));
+        if reserve_copy && !self.may_copy(|| most) {
+            return None;
+        }
+        self.charge_geometric_work(most)?;
+        let placed = self.in_art(|| map.place_nested(n, at, self));
         self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.charges_repeats()))?;
         placed.bounds_in_frame(self, to_axes, false)
     }
@@ -3666,30 +3698,32 @@ impl<'a> SymbolBoxes<'a> {
     /// clipping path.
     fn sort_sliced_object(&self, n: &Node, clips: bool, painted: bool, depth: u32, parts: &mut SlicedArt) {
         let whole = self.stays_whole(n, clips, depth);
-        let shown = without_hidden_members(n, painted);
-        let shown = shown.as_ref().unwrap_or(n);
+        let pruned = without_hidden_members(n, painted);
+        let shown = pruned.as_ref().unwrap_or(n);
         let Some(drawn) = shown.geometric(Some(self)) else { return };
         // The hidden members of a live object count in the box that picks its cell.
         let slicing = if whole || self.rebuilds_when_scaled(n) { self.slicing_box(n) } else { None };
         match slicing {
             Some(slicing) => {
                 let resliced = (whole && self.draws_sliced_symbols(shown)).then(|| placement_work(shown, false, true, false));
-                parts.pieces.push(SlicedPiece { whole, resliced, slicing, drawn, art: shown.clone() });
+                let across = if whole {
+                    AcrossGuides::Whole
+                } else if is_cut(n, clips, depth) {
+                    AcrossGuides::Cut
+                } else {
+                    AcrossGuides::Clipped { at: Nesting { depth, clips, painted }, full: pruned.is_some().then(|| Box::new(n.clone())) }
+                };
+                parts.pieces.push(SlicedPiece { across, resliced, slicing, drawn, art: shown.clone() });
             }
             None => parts.cut = craft_geom::union_opt(parts.cut, Some(drawn)),
         }
     }
 
     /// Whether 9-slice guides place `n`, an object of symbol art at nesting depth `depth`, in one
-    /// piece: it draws symbol art ([`Self::draws_symbol_art`]) and is not a path that they cut. In a
-    /// clipping path (`clips`) they cut a path whatever its paint, and place any other object but an
-    /// image in one piece.
+    /// piece: it draws symbol art ([`Self::draws_symbol_art`]) and is not a path that they cut
+    /// ([`is_cut`]). In a clipping path (`clips`) they place any other object but an image in one piece.
     fn stays_whole(&self, n: &Node, clips: bool, depth: u32) -> bool {
-        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-        if depth < MAX_SLICE_DEPTH && path && (clips || plain_paint(n)) {
-            return false;
-        }
-        (clips && !matches!(n.kind, NodeKind::Image(_))) || self.draws_symbol_art(n)
+        !is_cut(n, clips, depth) && ((clips && !matches!(n.kind, NodeKind::Image(_))) || self.draws_symbol_art(n))
     }
 
     /// Whether drawing `n` draws the art of a symbol ([`draws_symbol_art_with`]), also by a pattern of
@@ -3875,6 +3909,12 @@ fn geometry_work(node: &Node) -> u64 {
         NodeKind::Mesh(mesh) => mesh.points.len() as u64,
         _ => 0,
     }
+}
+
+/// Whether 9-slice guides cut `n`, an object of symbol art at nesting depth `depth`, as one path: a
+/// path in plain paint, or any path in a clipping path (`clips`).
+fn is_cut(n: &Node, clips: bool, depth: u32) -> bool {
+    depth < MAX_SLICE_DEPTH && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && (clips || plain_paint(n))
 }
 
 /// Live geometry for which transforming a cached rectangle can miss the rebuilt outline.
@@ -7858,6 +7898,8 @@ mod tests {
         let n = instance(&mut d, "Sliced", Affine::scale_non_uniform(2.0, 1.0));
         let got = n.geometric_bounds_with(&d.symbol_boxes().with_exact_geometry()).unwrap();
         assert!(near(got, expected), "{got:?}, expected {expected:?}");
+        let [measured, exact, ..] = corner_boxes(&d, &n);
+        assert!(near(measured, expected) && near(exact, expected), "{measured:?}, exact {exact:?}, expected {expected:?}");
     }
 
     /// A clip group whose contents are all hidden counts in the box of an Intertwine only when a group
@@ -7968,6 +8010,68 @@ mod tests {
         for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
             let got = n.geometric_bounds_with(&boxes).unwrap();
             assert!(near(got, drawn), "{got:?}, expected {drawn:?}");
+            let corners = n.drawn_corners(&boxes).unwrap();
+            let want = [(drawn.x0, drawn.y0), (drawn.x1, drawn.y0), (drawn.x1, drawn.y1), (drawn.x0, drawn.y1)].map(Point::from);
+            assert!(near_corners(corners, want), "{corners:?}, expected {want:?}");
+        }
+        // Without the work to lay the grid out in each cell, the guides move the sides of its box.
+        let limited = d.symbol_boxes();
+        assert!(limited.art("Sliced").is_some());
+        limited.geometric_work.set(Some(1));
+        let [a, _, c, _] = n.drawn_corners(&limited).unwrap();
+        assert!(near(Rect::from_points(a, c), Rect::new(0.0, 0.0, 20.0, 40.0)), "{a:?} to {c:?}");
+        assert!(limited.geometric_work_limit_hit());
+        let object = d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let bottom = crate::connector::Binding { object, port: crate::connector::Port::Bottom };
+        let (at, _) = bottom.resolve(&d, &d.symbol_boxes()).unwrap();
+        assert!(at.distance(Point::new(drawn.center().x, drawn.y1)) < 1e-6, "{at:?}, expected the bottom of {drawn:?}");
+    }
+
+    /// Each cell lays out the Grid of a turned instance along the page, so the second tile across
+    /// lies past the cells and the corners end at the first, 10 pt wide. An Intertwine whose hidden
+    /// member reaches farther than its Grid also shows the tiles that move down into that room.
+    #[test]
+    fn the_corners_of_a_turned_grid_across_the_guides_lie_where_its_cells_end() {
+        for with_hidden in [false, true] {
+            let mut d = Document::new(400.0, 200.0);
+            let tile = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+            let mut art = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![tile], 5.0, 5.0)));
+            if with_hidden {
+                let unseen = hidden(rect(&mut d, Rect::new(0.0, 0.0, 90.0, 40.0), 0.0));
+                art = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(art), Arc::new(unseen)] });
+            }
+            let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 40.0), 0.0));
+            symbol(&mut d, "Sliced", vec![art, frame]);
+            d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+            let turn = Affine::rotate(std::f64::consts::FRAC_PI_2);
+            let xf = turn * Affine::scale_non_uniform(0.75, 1.0);
+            let n = instance(&mut d, "Sliced", xf);
+            for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
+                // A quarter turn keeps a box along the page a box along the instance.
+                let drawn = n.geometric_bounds_with(&boxes).unwrap();
+                assert!((drawn.width() - 10.0).abs() < 1e-6, "hidden member {with_hidden}: {drawn:?}");
+                // The guides map the right side of the Grid from 40 to 32.5.
+                assert_eq!(drawn.height() > 32.5 + 1e-6, with_hidden, "{drawn:?}");
+                let q = n.drawn_corners(&boxes).unwrap();
+                let got = q[1..].iter().fold(Rect::from_points(q[0], q[0]), |b, p| b.union_pt(*p));
+                assert!(near(got, drawn), "hidden member {with_hidden}: {got:?}, expected {drawn:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cells_of_a_sliced_grid_are_not_placed_once_measuring_them_uses_up_the_work() {
+        let mut d = Document::new(400.0, 200.0);
+        sliced_grid(&mut d, crate::LineJoin::Miter);
+        let boxes = d.symbol_boxes();
+        let art = boxes.symbol_art("Sliced").unwrap();
+        let map = boxes.slice_map("Sliced", Affine::scale_non_uniform(3.0, 1.0)).unwrap().for_geometric_box();
+        let cells = || boxes.in_art(|| map.place_with(art, &boxes)).children().unwrap()[0].children().unwrap().len();
+        assert!(cells() > 1);
+        for work in [Some(0), None] {
+            boxes.geometric_work.set(work);
+            assert_eq!(cells(), 0, "starting work: {work:?}");
+            assert!(boxes.geometric_work_limit_hit());
         }
     }
 
