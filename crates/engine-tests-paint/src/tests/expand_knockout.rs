@@ -334,6 +334,21 @@ fn an_expanded_neutral_object_in_a_knockout_group_keeps_its_shadow() {
     }
 }
 
+/// The document with its blurs as images. None stays an effect in the layers, the opacity masks or the
+/// symbols.
+fn with_blurs_as_images(s: &Session, what: &str) -> vectorcraft_doc::Document {
+    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).expect("the blur becomes an image");
+    let (mut blurs, mut images) = (0, 0);
+    for art in flat.layers.iter().chain(flat.symbols.iter().map(|symbol| &symbol.art)) {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            blurs += n.appearance.effects.iter().filter(|e| e.id == "blur.gaussian").count();
+            images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+        });
+    }
+    assert_eq!((blurs, images > 0), (0, true), "{what}: {images} images");
+    flat
+}
+
 /// For an output that has no raster effects, the image of an effect is made with the knockout of the place
 /// where its object is drawn: that of the page or of the group around the object. A symbol instance is one
 /// element there, whose art takes none.
@@ -372,8 +387,7 @@ fn an_effect_image_takes_the_knockout_of_the_place_it_is_drawn_in() {
             // The blue square lies on the red one here, or on the white page alone.
             let drawn = render(&s);
             assert_eq!(drawn.pixel(85, 85)[1] > 96, knocked_out && !symbol, "{what}: {:?}", drawn.pixel(85, 85));
-            let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).expect("the blur becomes an image");
-            let diff = differing(&drawn, &render_document(&flat));
+            let diff = differing(&drawn, &render_document(&with_blurs_as_images(&s, &what)));
             assert!(diff < 150, "{what}: {diff} pixels differ");
         }
     }
@@ -396,8 +410,7 @@ fn an_effect_image_in_an_opacity_mask_takes_no_knockout_from_the_page() {
     assert!(black.saturating_sub(both) > 16, "the white square shows through the black one: {both}, {black}");
     run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true}));
     assert_eq!(differing(&normal, &render(&s)), 0, "the page does not change the mask on the canvas");
-    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).expect("the blur becomes an image");
-    let diff = differing(&normal, &render_document(&flat));
+    let diff = differing(&normal, &render_document(&with_blurs_as_images(&s, "in an opacity mask")));
     assert!(diff < 150, "{diff} pixels differ");
 }
 
