@@ -10614,6 +10614,67 @@ fn wedge_legend_labels_show_the_fill_of_a_style_and_the_contrast_without_one() {
     });
 }
 
+/// Legend labels of a pie with Legends in Wedges follow an edit that gives their style a fill or takes it away, in the
+/// layers, an opacity mask, a symbol and a graph design. Without the fill, the pie picks white on the black wedge.
+#[test]
+fn wedge_legend_labels_follow_the_fill_an_edit_gives_their_style_wherever_the_pie_is() {
+    let (white, black, red) = ("#ffffff", "#000000", "#ff0000");
+    let places = ["layer", "mask", "symbol", "design"];
+    every_case(["charStyle", "paraStyle"].into_iter().flat_map(|kind| places.map(|place| (kind, place))), |(kind, place)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "rgb"})).unwrap();
+        s.execute(&format!("{kind}.new"), &json!({"name": "Own", "attrs": {}})).unwrap();
+        let under = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 500, "height": 500})).unwrap()["id"].as_u64().unwrap();
+        let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+        s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        let label = text_id(&s, id, "Legend", "a");
+        s.execute(&format!("{kind}.apply"), &json!({"name": "Own", "ids": [label.0]})).unwrap();
+        match *place {
+            "mask" => {
+                s.execute("transparency.makeOpacityMask", &json!({"ids": [under, id.0]})).unwrap();
+            }
+            "symbol" => {
+                s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap();
+            }
+            "design" => {
+                let art = std::sync::Arc::new(s.doc().unwrap().doc.node(id).unwrap().clone());
+                s.edit("Design", |d, _| {
+                    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Chart".into(), art });
+                    Ok(())
+                })
+                .unwrap();
+                s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+            }
+            _ => {}
+        }
+        // The fill each label "a" of the document shows, and whether its pie keeps that fill as the labels' own.
+        let shown = |s: &Session| {
+            let mut found = vec![];
+            for root in s.doc().unwrap().doc.art_roots() {
+                vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                    let Some(g) = n.extras().graph.as_deref() else { return };
+                    for t in group(n, "Legend").children().into_iter().flatten() {
+                        if let NodeKind::Text(text) = &t.kind
+                            && text.plain_text() == "a"
+                        {
+                            let fill = text.runs[0].style.fill.color().map(|c| c.to_hex()).unwrap_or_default();
+                            found.push((fill, g.label_styles.legend_fill_is_own()));
+                        }
+                    }
+                });
+            }
+            found
+        };
+        assert_eq!(shown(&s), [(white.to_string(), false)], "on the black wedge");
+        for (fill, want) in [(Some(black), (black, true)), (Some(red), (red, true)), (None, (white, false)), (Some(red), (red, true))] {
+            let attrs = fill.map_or(json!({}), |hex| json!({"fill": Paint::solid(vectorcraft_color::Color::from_hex(hex).unwrap())}));
+            let key = if *kind == "charStyle" { "attrs" } else { "charAttrs" };
+            s.execute(&format!("{kind}.setAttrs"), &json!({"name": "Own", key: attrs})).unwrap();
+            assert_eq!(shown(&s), [(want.0.to_string(), want.1)], "after the fill {fill:?}");
+        }
+    });
+}
+
 /// A gradient that a paragraph style places on its characters is kept without that placement for the labels in the style,
 /// and still follows the style: another style, or another paint in the style, replaces it.
 #[test]

@@ -862,7 +862,6 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new:
     let styles = TypeStyles::of(d);
     let painted = |style: &StyleAttrs| ["fill", "stroke"].into_iter().any(|k| style.attrs.contains_key(k) || style.chars.contains_key(k));
     let paints = painted(old) || painted(new);
-    let labels = if paints { graph_labels(d) } else { HashSet::new() };
     let (was, now) = match kind {
         Kind::Char => (styles.with_char(name, &old.attrs), styles.with_char(name, &new.attrs)),
         Kind::Para => (styles.with_para(name, &old.chars), styles.with_para(name, &new.chars)),
@@ -964,18 +963,16 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new:
         (changed, leading_at)
     };
     let mode = d.color_mode;
-    // The pies that pick the fill of their legend labels now that the style no longer gives it.
-    let mut picking = vec![];
+    // The labels of the graphs passed so far, which come after their graph, and the pies whose legend labels take black
+    // or white by the wedge after the edit.
+    let (mut labels, mut picking) = (HashSet::new(), HashSet::new());
     each_node_with_text_mut(d, &mut |n| {
-        // The labels of a graph follow when it is drawn again too.
-        if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
-            let settled = (paints && !g.picks_legend_fill()).then(|| LegendFill::of(&g.label_styles));
-            super::graph::update_kept_labels(g, mode, &mut |t| {
-                with_label_gradients_placed(&was, &para_names(t), t, &mut update);
-            });
-            if let Some(before) = settled {
-                before.settle(&mut g.label_styles, &was, &now, None);
-                picking.extend(g.picks_legend_fill().then_some(n.id));
+        if n.extras().graph.is_some() {
+            if paints {
+                labels.extend(super::graph::labels_of(n));
+            }
+            if update_graph_labels(n, [&was, &now], mode, paints, &mut update) {
+                picking.insert(n.id);
             }
         }
         if let NodeKind::Text(t) = &mut n.kind {
@@ -989,8 +986,44 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new:
         }
         Ok(())
     })?;
-    super::graph::set_wedge_contrast(d, &picking);
+    if !picking.is_empty() {
+        each_node_with_text_mut(d, &mut |n| {
+            if picking.contains(&n.id) {
+                super::graph::set_label_contrast(n, mode);
+            }
+            Ok(())
+        })?;
+    }
     Ok(())
+}
+
+/// Run `update`, an edit of a style that takes the styles from `was` to `now`, on what graph `n` keeps for its labels, so
+/// that they follow when the graph is drawn again too. `paints`: the style sets a fill or stroke before or after the
+/// edit. The white legend labels of a pie that picks their fill turn black first where the edit changes the fill the
+/// styles give them, so that they follow it. Returns whether the pie then draws them in black or white by the wedge
+/// ([`super::graph::set_label_contrast`]).
+fn update_graph_labels<R>(
+    n: &mut Node,
+    [was, now]: [&TypeStyles; 2],
+    mode: vectorcraft_doc::ColorMode,
+    paints: bool,
+    update: &mut impl FnMut(&mut TextObject) -> R,
+) -> bool {
+    let Some(before) = n.extras().graph.as_deref().map(|g| LegendFill::of(&g.label_styles)) else { return false };
+    let [old, new] = [was, now].map(|styles| if paints { LegendFill::given(styles, before.para.as_deref(), before.name.as_deref()) } else { None });
+    let given = new.as_ref().filter(|_| old != new);
+    let picked = n.extras().graph.as_deref().is_some_and(vectorcraft_doc::GraphSpec::picks_legend_fill);
+    if picked && old != new {
+        super::graph::drop_label_contrast(n, mode);
+    }
+    let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) else { return false };
+    super::graph::update_kept_labels(g, mode, given, &mut |t| {
+        with_label_gradients_placed(was, &para_names(t), t, &mut *update);
+    });
+    if paints && !picked {
+        before.settle(&mut g.label_styles, was, now, None);
+    }
+    paints && g.picks_legend_fill() && (!picked || old != new)
 }
 
 /// Change the style name of every run (char) or paragraph (para) in the document's type, and those
@@ -1897,17 +1930,6 @@ pub(crate) fn with_style_placement(styles: &TypeStyles, para: Option<&str>, kept
         }
     }
     st
-}
-
-/// The labels that the graphs of `d` generate.
-fn graph_labels(d: &Document) -> HashSet<NodeId> {
-    let mut texts = vec![];
-    d.walk(|n| {
-        if matches!(n.kind, NodeKind::Text(_)) {
-            texts.push(n.id);
-        }
-    });
-    super::graph::graph_labels_among(d, &texts)
 }
 
 /// Run `change`, which gives the characters of `t` another style, on graph label `t` with its gradients placed as
