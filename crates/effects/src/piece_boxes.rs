@@ -236,7 +236,12 @@ mod tests {
             .collect();
         let grid = PieceBoxes::new(boxes.iter().copied().map(Some), 0.0);
         for (i, b) in boxes.iter().enumerate() {
-            assert!(grid.above(i, Some(*b)).is_some(), "piece {i}");
+            let above = grid.above(i, Some(*b)).unwrap();
+            if i % 97 == 0 {
+                // The boxes are squares of one size: two meet when their corners are at most 3 apart both ways.
+                let meets = |j: &usize| (boxes[*j].x0 - b.x0).abs() <= 3.0 && (boxes[*j].y0 - b.y0).abs() <= 3.0;
+                assert_eq!(above, (i + 1..boxes.len()).filter(meets).collect::<Vec<_>>(), "piece {i}");
+            }
         }
     }
 
