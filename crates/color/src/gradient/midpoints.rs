@@ -5,7 +5,8 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Gradient, GradientMethod, GradientStop, PERCEPTUAL_DEPTH, curve_mixes, curve_stops, mix_position};
+use super::spot::prints_source;
+use super::{Gradient, GradientMethod, GradientStop, PERCEPTUAL_DEPTH, TintSource, curve_mixes, curve_stops, mix_position};
 use crate::Color;
 
 /// How the mix between two stops passes through a midpoint off center (the Gradient panel's
@@ -111,11 +112,36 @@ impl GradientStop {
         self.swatch == next.swatch || self.is_paper() || next.is_paper()
     }
 
+    /// The source ([`Self::tint_source`]) of the tint `tint` between this stop and `next`, for a stop that
+    /// holds the ink of the two ([`Self::shares_ink`]): both are tints mixed from one RGB color, or one is
+    /// beside paper white. `None` for any other two stops, beside process plates and for an ink whose own
+    /// color is paper white.
+    pub fn source_between(&self, next: &GradientStop, tint: f32) -> Option<TintSource> {
+        if !self.shares_ink(next) || self.plates.is_some() || next.plates.is_some() {
+            return None;
+        }
+        let linked = || [self, next].into_iter().filter(|s| s.swatch.is_some());
+        let ink = linked().find(|s| prints_source(s))?.tint_source()?;
+        // An ink that is paper white itself shows no color, whatever its RGB color is. A 0% tint is white too.
+        if linked().any(|s| s.tint_source() != Some(ink) || (s.tint > 0.0 && !prints_source(s))) {
+            return None;
+        }
+        if tint < 1.0 {
+            return Some(TintSource { shown: ink.tinted(tint), ink });
+        }
+        // At 100% the ink shows in its own color, which a stop at 100% has. A file can give two such
+        // stops of one ink different colors.
+        let mut full = [self, next].into_iter().filter(|s| s.swatch.is_some() && s.tint >= 1.0).map(|s| s.color);
+        let shown = full.next()?;
+        full.all(|color| color == shown).then_some(TintSource { shown, ink })
+    }
+
     /// The stop at `offset` where this stop and `next` mix at `v` (0..1), with a centered
     /// midpoint: its color mixed as `method` does (with `keep_model`, Classic in a color model the
     /// two share, as [`Gradient::sample_keep_model`] mixes them, and with `gray_ink` a gray beside a
     /// CMYK color in inks, as [`Gradient::with_ink_midpoints`] does), and the swatch the two link to,
-    /// or one links to beside paper white, at the tint and process plates between theirs.
+    /// or one links to beside paper white, at the tint and process plates between theirs. With
+    /// `keep_model`, the tint of an ink mixed from an RGB color is mixed from it ([`Self::source_between`]).
     fn mixed_with(&self, next: &GradientStop, method: GradientMethod, (keep_model, gray_ink): (bool, bool), offset: f32, v: f32) -> GradientStop {
         let color: Color = match method {
             _ if self.color == next.color => self.color,
@@ -136,6 +162,12 @@ impl GradientStop {
             if self.plates.is_some() || next.plates.is_some() {
                 let (a, b) = (self.plates.unwrap_or_default(), next.plates.unwrap_or_default());
                 stop.plates = Some(std::array::from_fn(|i| lerp(a[i], b[i])));
+            }
+            if keep_model
+                && method.is_classic()
+                && let Some(source) = self.source_between(next, stop.tint)
+            {
+                (stop.color, stop.tints) = (source.shown, Some(source));
             }
         }
         stop
