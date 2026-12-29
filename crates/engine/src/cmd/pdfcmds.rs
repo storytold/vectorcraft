@@ -129,7 +129,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pdf.preset.save";
-    let name = match super::text_param(p, "name", C)?.map(str::trim) {
+    let name = match super::recorded_text(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`name` is empty")),
         Some(n) => n.to_string(),
         None => s.new_pdf_preset_name(),
@@ -142,18 +142,18 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let old_name = saved.as_ref().map(|old| old.name.clone());
     // A saved preset changes from its own settings unless `preset` says where to start.
     let mut q = if p.is_object() { p.clone() } else { json!({}) };
-    if let (Some(old), None) = (&saved, super::text_param(p, "preset", C)?) {
+    if let (Some(old), None) = (&saved, super::recorded_text(p, "preset", C)?) {
         q["preset"] = json!(old.name);
     }
     let mut settings = resolve(C, &q, &s.prefs.pdf_presets)?;
     settings.clear_passwords();
-    let name = match super::text_param(p, "newName", C)?.map(str::trim) {
+    let name = match super::recorded_text(p, "newName", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`newName` is empty")),
         Some(n) if s.pdf_preset_taken(n, at) => return Err(bad(C, format!("a preset named `{n}` exists"))),
         Some(n) => n.to_string(),
         None => saved.as_ref().map_or(name, |old| old.name.clone()),
     };
-    let description = super::text_param(p, "description", C)?.map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
+    let description = super::recorded_text(p, "description", C)?.map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
     let preset = PdfPreset { name: name.clone(), description, settings: settings.clone() };
     preset_file(&preset).map_err(|e| bad(C, format!("`{name}` can't be kept: {e}")))?;
     s.store_pdf_preset(old_name.as_deref(), &preset);

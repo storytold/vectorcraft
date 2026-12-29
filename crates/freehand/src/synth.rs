@@ -1092,10 +1092,15 @@ pub fn placed_image_with(file: &[u8], version: u8, transparent: bool) -> Vec<u8>
 /// The page of [`placed_image`] with the image linked to a file outside the drawing. Its record holds
 /// the file name `name` and the bytes of its full path, `path`.
 pub fn linked_image(name: &str, path: &[u8], version: u8) -> Vec<u8> {
+    linked_image_with(name, path, version, false)
+}
+
+/// [`linked_image`], with the Transparent setting of the picture on or off.
+pub fn linked_image_with(name: &str, path: &[u8], version: u8, transparent: bool) -> Vec<u8> {
     let mut records = image_names();
     let name = push(&mut records, "UString", ustring(name));
     let link = push(&mut records, "FileDescriptor", file_descriptor(name, path));
-    image_page(records, [0, link], version, false)
+    image_page(records, [0, link], version, transparent)
 }
 
 fn image_names() -> Vec<(String, Vec<u8>)> {
