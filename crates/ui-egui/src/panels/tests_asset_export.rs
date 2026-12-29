@@ -1141,6 +1141,30 @@ fn thumbnail_uploads(ctx: &egui::Context, doc: &vectorcraft_doc::Document, asset
     uploads
 }
 
+/// An Asset Export panel shown from its recording keeps the thumbnails of its tiles when the cache is emptied, as closing
+/// another document does.
+#[test]
+fn a_replayed_panel_keeps_thumbnails_the_cache_dropped() {
+    use crate::tests::panel_harness::drawn_pictures;
+    use vectorcraft_ui_dialogs::panels::asset_export::{forget_thumbs, testing::thumb_count};
+    let _steady = crate::testing::steady_inputs();
+    let (mut app, _, ids) = app(false);
+    app.run("assets.add", json!({"ids": ids})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "assetExport"));
+    let mut draw = || drawn_pictures(&mut panel, "asset-thumb-");
+    for _ in 0..12 {
+        draw();
+    }
+    let (runs, shown) = (crate::dock::counts::runs(), draw());
+    assert!(shown.0 > 0 && thumb_count() > 0, "the panel shows its assets");
+    forget_thumbs();
+    for _ in 0..3 {
+        assert_eq!(draw(), shown);
+    }
+    assert_eq!((shown.1, thumb_count()), (0, 0), "nothing is freed or made again");
+    assert_eq!(crate::dock::counts::runs(), runs, "every frame came from the recording");
+}
+
 /// Profile changes upload a fresh asset texture; idle frames reuse it and missing art stays blank.
 #[test]
 fn asset_thumbnail_cache_follows_color_settings() {

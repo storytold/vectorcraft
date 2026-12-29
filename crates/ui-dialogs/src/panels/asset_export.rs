@@ -28,8 +28,8 @@ thread_local! {
     static THUMBS: crate::graphics::TexCache<Thumbs> = crate::graphics::TexCache::default();
 }
 
-/// Drops every asset thumbnail. A panel shown again from its recording keeps those it shows, and the next run of a view
-/// makes its own again.
+/// Empties the cache of asset thumbnails. The recording of a panel keeps those it shows; a thumbnail asked for after this
+/// is made again.
 pub fn forget_thumbs() {
     THUMBS.with(|c| *c.borrow_mut() = Thumbs::default());
 }
