@@ -1599,7 +1599,24 @@ mod tests {
         let plain = mesh_quad_nodes(&m, 8);
         assert!(!plain.is_empty());
         assert!(plain.iter().all(|n| n.extras().mesh_ink_sources.is_none()));
-        let tracked = crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8));
+        let inks_only = crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8));
+        assert!(!inks_only.is_empty());
+        assert!(inks_only.iter().all(|n| n.appearance.fill().unwrap().mesh_source.is_none()));
+        let tracked = crate::with_mesh_sources(|| crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)));
+        // Each piece names the mesh, and the mesh the colors of its pieces, until a piece is recolored.
+        let source = |n: &Node, recolor: Option<Paint>| match n.appearance.items.as_slice() {
+            [AppearanceItem::Fill(f)] => f.mesh_source.as_ref()?.of(recolor.as_ref().unwrap_or(&f.paint)).cloned(),
+            items => panic!("one fill: {items:?}"),
+        };
+        let cut = source(&tracked[0], None).unwrap();
+        assert_eq!(cut.mesh, m);
+        for n in &tracked {
+            assert!(source(n, None).is_some_and(|other| Arc::ptr_eq(&other, &cut)), "one mesh for all pieces");
+            let color = n.appearance.fill().unwrap().paint.color().unwrap();
+            assert!(cut.colors().iter().any(|(own, _)| *own == color), "{color:?}");
+            assert!(source(n, Some(Paint::solid(Color::BLACK))).is_none());
+        }
+        assert!(source(&plain[0], None).is_none());
         let uses_ink = |n: &Node| n.extras().mesh_ink_sources.as_ref().is_some_and(|s| s.iter().any(|(_, name)| name.as_deref() == Some("Ink")));
         assert!(tracked.iter().any(uses_ink));
         let process: Vec<_> = tracked.iter().filter(|n| n.geometric_bounds().unwrap().x1 <= 200.0).collect();

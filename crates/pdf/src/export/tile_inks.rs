@@ -246,6 +246,17 @@ impl Exporter<'_> {
                 }
                 n.children_over_clipping_path().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1))?;
             }
+            // Two objects can meet anywhere in the warp, so only one alone, or no gradient, can be compared.
+            NodeKind::Envelope { content, .. } if !painted => {
+                let mut inside = vec![];
+                content.iter().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut inside), level + 1))?;
+                let gradient = inside.iter().any(|p| p.gradient);
+                if gradient && inside.len() > 1 {
+                    return None;
+                }
+                let Some(area) = self.painted_box(n).filter(|_| !inside.is_empty()) else { return Some(()) };
+                drawn.push(Piece { area, gradient });
+            }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let art = self.instance(n, symbol, *xf, found)?;
                 self.find_pieces(&art, (found, &mut *drawn), level + 1)?;

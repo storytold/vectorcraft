@@ -2073,18 +2073,12 @@ impl Exporter<'_> {
             // Files without what baking made of them may not match a knockout mask of the same art.
             self.mask_art_left_out |= self.in_knockout_mask && vectorcraft_effects::files_shown_unbaked() != unbaked;
             let outer = piece.map(|p| self.piece_image.replace(*p));
-            let plates = match &n.kind {
-                NodeKind::Mesh(m) if !s.compositing().blends => self.mesh_plates(m, &g),
-                _ => None,
-            };
-            let outer_plates = std::mem::replace(&mut self.mesh_plates, plates);
             if let Some(children) = g.children() {
                 // Only a blend object gets here with this set, and the caller sets it back.
                 self.knockout &= g.knockout == vectorcraft_doc::Knockout::On && !self.knockout_adds_nothing(children);
                 // A clipped Repeater becomes the clip group of its boundary and copies.
                 if g.clips() { self.clip_children(s, children, page) } else { self.children(s, children, page) }
             }
-            self.mesh_plates = outer_plates;
             if let Some(outer) = outer {
                 self.piece_image = outer;
             }
@@ -2100,16 +2094,18 @@ impl Exporter<'_> {
         let mut painted = true;
         let expand = if self.knockout { vectorcraft_effects::expand_knockout_blend_mounted } else { vectorcraft_effects::expand_live_deep_mounted };
         let g = expanded.unwrap_or_else(|| {
-            vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-                let mut art = if let Some(source) = &n.extras().mounted_live_source {
-                    let mut art = expand(self.doc, source, craft_geom::Vec2::ZERO, self.tile_placement);
-                    vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
+            vectorcraft_doc::with_mesh_sources(|| {
+                vectorcraft_doc::symbol_overrides::with_source_inks(|| {
+                    let mut art = if let Some(source) = &n.extras().mounted_live_source {
+                        let mut art = expand(self.doc, source, craft_geom::Vec2::ZERO, self.tile_placement);
+                        vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
+                        art
+                    } else {
+                        expand(self.doc, n, self.mounted_origin, self.tile_placement)
+                    };
+                    painted = vectorcraft_effects::paint_groups(Some(self.doc), &mut art);
                     art
-                } else {
-                    expand(self.doc, n, self.mounted_origin, self.tile_placement)
-                };
-                painted = vectorcraft_effects::paint_groups(Some(self.doc), &mut art);
-                art
+                })
             })
         });
         if !painted {
@@ -2244,7 +2240,7 @@ impl Exporter<'_> {
     /// That is a mesh with see-through points (their opacities would be a soft mask of another
     /// patch shading, which a common viewer, Poppler, draws with gaps and too opaque; the quads
     /// carry their own opacity, and share the plates of the mesh where it overprints,
-    /// [`Self::mesh_plates`]), an invalid mesh, or one beyond the coordinates a file holds.
+    /// [`Self::mesh_piece_paint`]), an invalid mesh, or one beyond the coordinates a file holds.
     fn mesh(&mut self, s: &mut Surface, m: &vectorcraft_doc::live::GradientMesh) -> bool {
         if !m.is_valid() {
             return false;
@@ -2351,7 +2347,7 @@ impl Exporter<'_> {
                             ex.warn_mesh_ink_loss(n);
                             return;
                         }
-                        let Some(paint) = ex.mesh_piece_paint(fl).or_else(|| ex.paint(s, &fl.paint, bounds)) else {
+                        let Some(paint) = ex.mesh_piece_paint(s, fl).or_else(|| ex.paint(s, &fl.paint, bounds)) else {
                             ex.paint_past_limits(s, &fl.paint, bounds, (fl.opacity > 0.0).then_some(page));
                             return;
                         };

@@ -62,7 +62,7 @@ pub(crate) use nodes::{
     OPACITY_KNOCKS_OUT,
 };
 #[cfg(test)]
-pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, GRADIENTS_KNOCK_OUT, INK_COVERAGE, PDFA_KNOCKS_OUT};
+pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, GRADIENTS_KNOCK_OUT, INK_COVERAGE, INK_SPACES, PDFA_KNOCKS_OUT};
 #[cfg(test)]
 pub(crate) use tile_inks::TILES_KNOCK_OUT;
 pub(crate) use writer::{Sheet, Writer};
@@ -262,8 +262,8 @@ pub(crate) struct Exporter<'a> {
     /// being drawn in flat pieces, uses: a slice or piece that lacks one of them knocks it out, as the
     /// gradient does where the ink is 0%.
     slice_inks: [bool; 4],
-    /// The plates that every flat piece of the overprinting gradient mesh being drawn sets.
-    mesh_plates: Option<paint::MeshPlates>,
+    /// The overprinting gradient mesh whose flat pieces were drawn last, on their own or in other live art.
+    drawn_mesh: Option<paint::DrawnMesh>,
     /// Whether the art is inside a fallback cell whose nested patterns must explicitly knock out
     /// unless they can overprint.
     tiles_knock_out: bool,
