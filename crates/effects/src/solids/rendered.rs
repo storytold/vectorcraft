@@ -88,12 +88,21 @@ pub(crate) fn makes_image(doc: Option<&Document>, n: &Node) -> bool {
     }
 
     let revolves = crate::has_revolve(n);
-    let mut rows = n.appearance.items.iter().filter(|i| {
+    let rendered_rows = n.appearance.items.iter().filter(|i| i.visible()).filter_map(|i| {
         let effects = i.effects();
-        i.visible() && index(effects, revolves).is_some_and(|at| renders(effects, at))
+        let at = index(effects, revolves)?;
+        crate::renders_image(&effects[at]).then_some(&effects[at + 1..])
     });
-    // A warning identifies a fallback but does not say which row falls back.
-    rows.next().is_some() && (rows.next().is_some() || no_fallback())
+    // The warning covers the whole object, so it decides only when exactly one row uses Rendered.
+    // Count all rendered rows, including rows with a later path-only effect.
+    let mut can_make_image = false;
+    for (row, later) in rendered_rows.enumerate() {
+        can_make_image = can_make_image || !reshapes_paths_only(later);
+        if can_make_image && row > 0 {
+            return true;
+        }
+    }
+    can_make_image && no_fallback()
 }
 
 /// [`rendered_warning`] for `n` by itself, without the effects of the groups and layers around it.

@@ -553,10 +553,11 @@ fn outlines_unrecolored(n: &Node) -> bool {
 /// depth: a group or layer with a Pathfinder or reshaping effect, type with inline graphics, a symbol instance
 /// or placed document that its own geometry effects turn into paths, an instance, a placed document or an
 /// inline graphic in an envelope, in a live object with a reshaping effect or in a distorted Repeater whose
-/// boundary has one, or an object with a 3D effect. A member with a Vector Bevel is recolored first: its
-/// bevel is made after the effects around it. The members are recolored all the same in a group whose copies
-/// carry Crop Marks and can keep type as type: the marks above such copies are not told apart from the art,
-/// and would take the adjustments.
+/// boundary has one, or an object with a 3D effect showing such art. Shaded 3D faces also defer the
+/// adjustment when no member at any depth makes a Rendered 3D image. A member with a Vector Bevel is
+/// recolored first: its bevel is made after the effects around it. The members are recolored all the same
+/// in a group whose copies carry Crop Marks and can keep type as type: the marks above such copies are not
+/// told apart from the art, and would take the adjustments.
 ///
 /// Without a document, only a later path-only effect identifies a Rendered fallback.
 pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
@@ -576,31 +577,39 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
             _ => has_inline_graphics(n),
         }
     }
-    /// Is `n` drawn as shaded faces, or as a solid that shows art which [`recolor_node`] leaves as it is, or
-    /// is it a live object that reshapes such art?
-    fn reshapes_shown(doc: Option<&Document>, n: &Node) -> bool {
+    /// Is `n` a solid that shows art which [`recolor_node`] leaves as it is, or a live object that reshapes such art?
+    fn reshapes_shown(n: &Node) -> bool {
         let reshapes_live = || {
             matches!(n.kind, NodeKind::Envelope { .. })
                 || crate::reshape::reshapes_instance_art(&n.appearance.effects)
                 || crate::reshape::boundary_effects(n).is_some_and(crate::reshape::reshapes_instance_art)
         };
         let solid = crate::has_solid(n) || crate::has_revolve(n);
-        shades_solids(doc, n) || ((solid || vectorcraft_doc::live::is_live(n) && reshapes_live()) && holds_unrecolored(n))
+        (solid || vectorcraft_doc::live::is_live(n) && reshapes_live()) && holds_unrecolored(n)
     }
     /// Does `n`, with the places `around` that the objects around it give it, hold such an object?
-    fn holds_reshaped(doc: Option<&Document>, n: &Node, around: Spread) -> bool {
+    /// Record shaded 3D faces separately since a Rendered image can take precedence over them.
+    fn holds_reshaped(doc: Option<&Document>, n: &Node, around: Spread, shaded: &mut bool) -> bool {
         // An instance in a live object places no images.
         let around = if vectorcraft_doc::live::is_live(n) { Spread::MANY } else { around.in_group(n) };
-        n.children()
-            .into_iter()
-            .flatten()
-            .any(|c| reshapes(c) || becomes_paths(c, around) || reshapes_shown(doc, c) || holds_reshaped(doc, c, around))
+        n.children().into_iter().flatten().any(|c| {
+            if reshapes(c) || becomes_paths(c, around) || reshapes_shown(c) {
+                return true;
+            }
+            *shaded = *shaded || shades_solids(doc, c);
+            holds_reshaped(doc, c, around, shaded)
+        })
+    }
+    /// Does `n` hold, at any depth, an object whose 3D effect makes an image?
+    fn holds_rendered(doc: Option<&Document>, n: &Node) -> bool {
+        n.children().into_iter().flatten().any(|c| (crate::exports_three_d(c) && crate::rendered::makes_image(doc, c)) || holds_rendered(doc, c))
     }
     let moves_reshaped = || {
+        let mut shaded = false;
         matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
             && crate::has_geometry(&n.appearance.effects)
             && !(crate::marks::has_carried_crop_marks(n) && crate::bake::may_keep_moved_type(n))
-            && holds_reshaped(doc, n, Spread::ONE)
+            && (holds_reshaped(doc, n, Spread::ONE, &mut shaded) || (shaded && !holds_rendered(doc, n)))
     };
     if !has_adjustment(n) || crate::addons::halftone::has_halftone(n) {
         return false;

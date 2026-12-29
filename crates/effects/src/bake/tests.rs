@@ -288,9 +288,9 @@ fn a_placed_image_of_an_instance_keeps_its_colors_beside_a_recolored_one() {
 
 /// In a group that Transform effects move, the adjustment recolors the evaluated art when a symbol instance
 /// becomes paths in it, when type with an inline graphic or a placed document does, and when a 3D effect
-/// shades a member. An instance that stays one, as it does when its Transform effect places at most 64
-/// Rasterize images of it or when the boundary of a Repeater only moves its copies, does not count, and
-/// neither does a live object without instances.
+/// shades a member and no member makes a Rendered image. An instance that stays one, as it does when its
+/// Transform effect places at most 64 Rasterize images of it or when the boundary of a Repeater only moves
+/// its copies, does not count, and neither does a live object without instances.
 #[test]
 fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     let mark = instance(52, "Mark", craft_geom::Affine::IDENTITY);
@@ -316,6 +316,10 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     };
     let blend = |n: Node| Node::new(NodeId(51), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
     let repeater = |n: Node, (id, params): &(&str, serde_json::Value)| distorted_repeater_of(60, n, 100.0, fx(id, params.clone()));
+    let beside_shaded = |n: Node| {
+        let shaded = with_effects(blue_square(54, 100.0), std::slice::from_ref(&extrude));
+        Node::group(NodeId(51), vec![Arc::new(shaded), Arc::new(n)])
+    };
     let cases = [
         ("a plain instance", mark.clone(), false),
         ("a Repeater of an instance with a reshaping boundary", repeater(mark.clone(), &offset), true),
@@ -327,8 +331,10 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         ("a flattened image of an instance", with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), flat.clone()]), true),
         ("a turned image in a flattened copy of a group", with_effects(Node::group(NodeId(51), vec![Arc::new(image)]), &[flat]), true),
         ("a solid of an instance", with_effects(mark.clone(), std::slice::from_ref(&extrude)), true),
-        ("a solid of a path", with_effects(blue_square(53, 10.0), &[extrude]), true),
-        ("a rendered solid of a path", with_effects(blue_square(53, 10.0), &[rendered]), false),
+        ("a solid of a path", with_effects(blue_square(53, 10.0), std::slice::from_ref(&extrude)), true),
+        ("a rendered solid of a path", with_effects(blue_square(53, 10.0), std::slice::from_ref(&rendered)), false),
+        ("a shaded solid beside a rendered solid", beside_shaded(with_effects(blue_square(53, 10.0), &[rendered])), false),
+        ("a shaded solid beside a plain path", beside_shaded(blue_square(53, 10.0)), true),
         ("a beveled path", with_effects(blue_square(53, 10.0), &[(crate::VECTOR_BEVEL, json!({}))]), false),
         ("type", type_node(52), false),
         ("type with an inline graphic", graphic_type(52), true),
@@ -415,7 +421,7 @@ fn an_adjustment_recolors_the_shaded_faces_of_3d_and_vector_bevel() {
 }
 
 /// The adjustment waits for the object's own shaded Extrude. When two fills use Rendered Extrude,
-/// it recolors both fills first even if the gradient falls back to shaded faces.
+/// it recolors both fills first even if a gradient or a later Offset Path makes one fall back to shaded faces.
 #[test]
 fn rendered_fills_defer_to_object_extrude_and_keep_adjustments_when_one_falls_back() {
     let rendered = fx("threeD.extrude", json!({"depth": 10, "render": {"mode": "rendered", "quality": "low"}}));
@@ -428,10 +434,16 @@ fn rendered_fills_defer_to_object_extrude_and_keep_adjustments_when_one_falls_ba
 
     let mut gradient = FillLayer::new(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()))));
     gradient.effects.push(rendered);
-    square.appearance.items.push(AppearanceItem::Fill(gradient));
-    let d = doc_with(square.clone());
-    assert!(crate::own_rendered_warning(&d, &square).is_some());
-    assert!(!adjusts_evaluated_art(Some(&d), &square));
+    let mut offset = square.appearance.fill().unwrap().clone();
+    offset.effects.push(fx("path.offsetPath", json!({"offset": 8.0})));
+
+    for (what, fill) in [("gradient", gradient), ("later Offset Path", offset)] {
+        let mut square = square.clone();
+        square.appearance.items.push(AppearanceItem::Fill(fill));
+        let d = doc_with(square.clone());
+        assert!(crate::own_rendered_warning(&d, &square).is_some(), "{what}");
+        assert!(!adjusts_evaluated_art(Some(&d), &square), "{what}");
+    }
 }
 
 /// A see-through member makes Rendered Revolve fall back to shaded faces. The adjustment inverts

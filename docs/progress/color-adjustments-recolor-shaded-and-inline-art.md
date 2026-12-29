@@ -18,4 +18,6 @@ A group moved by Transform effects also applies its adjustment after the move if
 - It holds a placed document or inline graphic in an envelope, in a live object with a reshaping effect, in a Repeater with Distorted on and a reshaping effect on its boundary, or in an object with a 3D effect.
 - It holds an object with a 3D effect that draws shaded faces, including a Rendered effect that falls back to faces. A member's Vector Bevel still uses the recolored member.
 
+When shaded faces are the only reason to defer the adjustment, a Rendered 3D image anywhere in the group makes the group recolor its members before the move so the image takes the adjustment too.
+
 This note supersedes the paragraph about a group's own 3D effect or Vector Bevel in “Color adjustments of groups with geometry and Pathfinder effects.”
