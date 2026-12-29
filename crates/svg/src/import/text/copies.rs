@@ -529,7 +529,8 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         } else if names.is_none() {
             Some(REBOUND)
         } else {
-            chunks::fits(copied as u64, MAX_COPIED as u64, bytes as u64).err().map(|past| match past {
+            let more = (bytes as u64).saturating_mul(chunks::WRITTEN_COPIES);
+            chunks::fits(copied as u64, MAX_COPIED as u64, more).err().map(|past| match past {
                 Past::Limit => LIMIT,
                 Past::Memory => NO_ROOM_FOR_INSTANCES,
             })

@@ -2,9 +2,9 @@
 
 use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
 
-use super::budget::{self, Cost, MAX_COPIED_STYLES, MAX_RULE_TESTS, MAX_SELECTOR_TESTS, MAX_WALKED};
+use super::budget::{self, Cost, MAX_COPIED_STYLES, MAX_RULE_TESTS, MAX_SELECTOR_TESTS, MAX_WALKED, STYLE_COPIES};
 use super::*;
-use crate::chunks::{reading, with_at_least};
+use crate::chunks::{WRITTEN_COPIES, reading, with_at_least};
 
 fn svg(body: &str) -> String {
     format!(r#"<svg xmlns="{SVG_NS}" width="10" height="10">{body}</svg>"#)
@@ -46,6 +46,15 @@ fn what_an_svg_may_cost_grows_with_its_chunks() {
     assert!(with_at_least(2, || reading("<svg/>", || with_free(Some(SPARE_MEMORY), None, image))));
 }
 
+#[test]
+fn copied_styles_past_one_chunk_need_the_memory_they_take() {
+    let styles = Cost { bytes: MAX_COPIED_STYLES + 1, ..Cost::default() };
+    let fits =
+        |free: u64| with_at_least(2, || reading("<svg/>", || with_free(Some(SPARE_MEMORY + free), None, || styles.conversions_within(None).is_ok())));
+    let needed = STYLE_COPIES * styles.bytes;
+    assert_eq!((fits(needed), fits(needed - 1)), (true, false));
+}
+
 /// The elements written in an SVG don't count against it, however many there are. usvg reads them all.
 #[test]
 fn a_drawing_may_have_more_elements_than_one_chunk() {
@@ -85,7 +94,8 @@ fn inherited_values_past_one_chunk_need_free_memory() {
     let room = |chunks: u64, free: u64| with_at_least(chunks, || reading("<svg/>", || with_free(Some(free), None, super::prepass::inherited_room)));
     let one = room(1, 0);
     assert_eq!(one, 1 << 20);
-    assert_eq!([room(2, 0), room(2, SPARE_MEMORY + one as u64 + 5), room(2, u64::MAX)], [one, one + 5, 2 * one]);
+    let some_more = SPARE_MEMORY + WRITTEN_COPIES * (one as u64 + 5);
+    assert_eq!([room(2, 0), room(2, some_more), room(2, u64::MAX)], [one, one + 5, 2 * one]);
 }
 
 #[test]

@@ -932,7 +932,7 @@ impl Files {
                 return Err(Past::Memory);
             }
         }
-        Ok(match self.source(file, bytes, link) {
+        Ok(match self.source(file, bytes, link, reading.svg_text.saturating_sub(counted)) {
             Ok(Some(Source::Svg(svg))) => {
                 let inside = *inside.get_or_insert_with(|| depth::height(xml, MAX_ELEMENT_DEPTH).unwrap_or(MAX_ELEMENT_DEPTH));
                 self.svg_file(svg, file, inside, counted, reading)
@@ -1005,10 +1005,23 @@ impl Files {
         Outcome::shown(Source::Svg(Arc::new(SvgFile { id: svg.id.clone(), text, sources })))
     }
 
+    /// The copy that is kept of `text`, the text of SVG image data `bytes`. Past the limit of one chunk on what is
+    /// read, of which `read` bytes are and one chunk may have `limit`, or on what SVGZ data unpacks to, it needs the
+    /// memory for the copy.
+    fn kept_text(&self, bytes: &[u8], text: &str, read: u64, limit: u64) -> Result<Arc<str>, SvgError> {
+        let more = text.len() as u64;
+        let is_short = |total: u64, limit: u64| chunks::fits(total, limit, more) == Err(Past::Memory);
+        if is_short(read, limit) || (crate::is_svgz(bytes) && is_short(self.unpacked.load(Ordering::Relaxed), MAX_SVGZ)) {
+            return Err(SvgError::NoMemory);
+        }
+        Ok(Arc::from(text))
+    }
+
     /// What usvg gets for `file` (`bytes`, linked by `link`): a raster as [`shown`] gives it
     /// (formats usvg doesn't read are stored as PNG) or an SVG, its own links not read yet; `None`
-    /// for anything else, and an error for an image there isn't enough memory for.
-    fn source(&mut self, file: &str, bytes: Vec<u8>, link: LinkInfo) -> Result<Option<Source>, TooLarge> {
+    /// for anything else, and an error for an image there isn't enough memory for. The linked files before it have
+    /// `before` bytes of SVG text.
+    fn source(&mut self, file: &str, bytes: Vec<u8>, link: LinkInfo, before: u64) -> Result<Option<Source>, TooLarge> {
         let Some(format) = image_format(&bytes) else {
             // Unpacked once, here, within what the SVGZ images may unpack to.
             let text = match crate::text_within(&bytes, &self.unpacked) {
@@ -1016,8 +1029,11 @@ impl Files {
                 Err(SvgError::NoMemory) => return Err(TooLarge),
                 Err(_) => return Ok(None),
             };
-            let svg = || Source::Svg(Arc::new(SvgFile { id: identity(file), text: Arc::from(text.as_ref()), sources: HashMap::new() }));
-            return Ok(text.contains("<svg").then(svg));
+            if !text.contains("<svg") {
+                return Ok(None);
+            }
+            let text = self.kept_text(&bytes, &text, before.saturating_add(text.len() as u64), MAX_NESTED_SVG_TEXT).map_err(|_| TooLarge)?;
+            return Ok(Some(Source::Svg(Arc::new(SvgFile { id: identity(file), text, sources: HashMap::new() }))));
         };
         let Some(shown) = shown(Arc::new(bytes), format)? else { return Ok(None) };
         let extra_channels = shown.extra_channels;
@@ -1043,8 +1059,7 @@ impl Files {
         Decoded::Nothing
     }
 
-    /// The XML of SVG image text `text`; `None`, noted, when it can't be read or there isn't the memory for
-    /// its entities.
+    /// The XML of SVG image text `text`; `None`, noted, when it can't be read or there isn't the memory for it.
     fn xml<'t>(&self, text: &'t str) -> Option<roxmltree::Document<'t>> {
         match super::parse(text) {
             Ok(xml) => return Some(xml),
@@ -1480,8 +1495,9 @@ impl Files {
     /// images have left, so usvg unpacks nothing itself; past it, or when it isn't text, nothing,
     /// noted.
     fn svg_text(&self, bytes: &[u8]) -> Decoded {
-        match crate::text_within(bytes, &self.unpacked) {
-            Ok(text) => Decoded::Svg(Arc::from(text.as_ref())),
+        let read = self.data_bytes.load(Ordering::Relaxed);
+        match crate::text_within(bytes, &self.unpacked).and_then(|text| self.kept_text(bytes, &text, read, MAX_DATA_URL_BYTES)) {
+            Ok(text) => Decoded::Svg(text),
             Err(e) => {
                 let why = match e {
                     SvgError::TooBig(_) => &self.too_big,
@@ -1740,7 +1756,9 @@ impl Files {
         let Ok(reuse) = reuse else { return leave_out(&self.endless, true) };
         let outside = reuse.outside;
         // In a `style`, the edits can write links that the image has in text usvg doesn't read.
-        let height = match super::height_as_read(&opened, opens || matches!(keyed, Cow::Owned(_)), height, left) {
+        // usvg reads the text into an XML tree of its own beside the one here, as in the SVG holding it.
+        let room = chunks::need_tree(&opened);
+        let height = match room.and_then(|()| super::height_as_read(&opened, opens || matches!(keyed, Cow::Owned(_)), height, left)) {
             Ok(height) => height,
             Err(e) => {
                 // It isn't shown: only its text and selector tests stay counted.
@@ -2166,7 +2184,7 @@ mod tests {
     fn a_linked_svgz_file_unpacks_once() {
         let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="1"/></svg>"#;
         let mut files = Files::default();
-        let source = files.source("a.svgz", crate::compress(inner), LinkInfo::new("a.svgz")).unwrap().unwrap();
+        let source = files.source("a.svgz", crate::compress(inner), LinkInfo::new("a.svgz"), 0).unwrap().unwrap();
         files.sources.insert("a.svgz".into(), source);
         assert_eq!(files.unpacked.load(Ordering::Relaxed), inner.len() as u64);
         let resolver = files.resolver(2);
@@ -2174,7 +2192,7 @@ mod tests {
         assert_eq!(files.unpacked.load(Ordering::Relaxed), inner.len() as u64);
         drop(resolver);
         files.unpacked.store(MAX_SVGZ, Ordering::Relaxed);
-        assert!(files.source("b.svgz", crate::compress(inner), LinkInfo::new("b.svgz")).unwrap().is_none(), "past the cap");
+        assert!(files.source("b.svgz", crate::compress(inner), LinkInfo::new("b.svgz"), 0).unwrap().is_none(), "past the cap");
     }
 
     /// An SVG image gets what the SVGs around it leave of the depth cap.
@@ -2821,7 +2839,7 @@ mod tests {
         };
         let available = 8 << 20;
         // The room holds the image's own text and one byte more.
-        assert_eq!(read(SPARE_MEMORY + available as u64), (available + svg.len() + 1, true, false, false));
+        assert_eq!(read(SPARE_MEMORY + chunks::WRITTEN_COPIES * available as u64), (available + svg.len() + 1, true, false, false));
         assert_eq!(read(0), (2 * svg.len() + 1, false, true, false));
     }
 
@@ -2862,6 +2880,17 @@ mod tests {
             let expected = if at < 3 { (false, vec![NO_MEMORY.to_string()]) } else { (true, vec![]) };
             assert_eq!(read(2, 0, spend), expected, "{at}");
         }
+        // The text of an SVGZ image is copied once it is unpacked, which takes memory of its own.
+        let copied = |free: u64| read(2, vectorcraft_doc::source::SPARE_MEMORY + free, spends[2]);
+        assert_eq!(copied(1 << 20), (false, vec![NO_MEMORY.to_string()]));
+        assert_eq!(copied(8 << 20), (true, vec![]));
+        // So is the text of a linked SVG file, once the files before it have one chunk's worth.
+        let linked = |before: u64, free: u64| {
+            let read = || Files::default().source("a.svg", svg.as_bytes().to_vec(), LinkInfo::new("a.svg"), before).is_ok();
+            chunks::with_at_least(2, || chunks::reading("<svg/>", || with_free(Some(free), None, read)))
+        };
+        let full = MAX_NESTED_SVG_TEXT;
+        assert_eq!([linked(full - svg.len() as u64, 0), linked(full, 0), linked(full, u64::MAX)], [true, false, true]);
         // An image whose elements take the drawing past one chunk's limit.
         let shown = |free: u64| {
             let files = Files::default();

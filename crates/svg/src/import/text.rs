@@ -985,8 +985,8 @@ struct Instances {
 const MAX_INSTANCE_WORK: usize = 1 << 20;
 
 /// About the most bytes that a text built for a `<use>` takes for each unit of [`Instances::work`]: a character
-/// has a style of its own while the text is built.
-const INSTANCE_BYTES: u64 = 1 << 10;
+/// has a style of its own while the text is built, and may have another in a list of runs that grows.
+const INSTANCE_BYTES: u64 = 4 << 10;
 
 /// The warning about the texts that aren't built for a `<use>` because there isn't the memory for them.
 const NO_ROOM_FOR_INSTANCES: &str =

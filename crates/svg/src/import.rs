@@ -357,6 +357,8 @@ fn import_after(
     files.note_outside(read.input_text(), None, reuse.outside);
     files.spent_by_svg(spent, reuse.into_images(once));
     let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
+    // usvg reads the text into an XML tree of its own beside the one here.
+    chunks::need_tree(&src)?;
     let tree = {
         let opt = usvg::Options {
             dpi: units.dpi as f32,

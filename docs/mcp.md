@@ -3573,8 +3573,10 @@ others give no warning.
 An import has limits of its own: 999,999 elements, 2,000,000 objects, 64 MB of copied styles, 50,000,000 selector tests, 256 SVG
 images, and 512 MB each for the text of its SVG images, for its data URLs and for what its SVGZ images unpack to. They hold for each
 64 MB of the SVG's text or each 999,999 start and end tags in it, whichever gives the higher limit. An SVGZ file may unpack to 512 MB
-for each 4 MB of it. In the web app they hold for the whole file, with 500,000 elements and objects. An SVG may have 4,000,000 style
-sheet parts (selectors, declarations and values) in all. Installed memory or a container's memory limit can lower the element limit.
+for each 4 MB of it. In the web app they hold for the whole file, with 500,000 elements and objects. The style
+sheets of an SVG may have 4,000,000 parts (selectors, declarations and values) in all, and as many declarations when each counts once
+for every selector of its rule: a rule with 2,001 selectors and 2,000 declarations is past that. Each `style` attribute may have
+4,000,000 parts too. These two limits hold for a whole SVG, and an SVG image is counted alone. Installed memory or a container's memory limit can lower the element limit.
 Beyond one chunk's limits, only elements, copied styles, and text or bytes kept in memory require free memory. Selector tests, object
 counts, and image counts use the per-chunk limits alone. If the required memory is unavailable, the SVG is refused with
 `there isn't enough memory to read the file`, or an image is left out with a warning, or text shown through `<use>` elements comes in
