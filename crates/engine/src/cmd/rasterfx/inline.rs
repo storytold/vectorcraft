@@ -26,7 +26,7 @@ pub(super) struct StagedGraphics {
     order: Vec<String>,
     /// Their names.
     names: HashSet<String>,
-    /// The names of all symbols of the document, once a symbol is made.
+    /// Names reserved by symbol definitions, instances, and inline graphics, plus names used for generated symbols.
     taken: HashSet<String>,
 }
 
@@ -62,7 +62,7 @@ impl StagedGraphics {
     /// Add the symbol with the art `art` to `out` for graphics of `symbol`, and return its name.
     fn add(&mut self, out: &mut Document, symbol: &str, art: Node) -> String {
         if self.taken.is_empty() {
-            self.taken.extend(out.symbols.iter().map(|s| s.name.clone()));
+            self.taken = effects::reserved_symbol_names(out);
         }
         let name = vectorcraft_doc::name_symbol_copy(symbol, &mut self.taken);
         out.add_inline_symbol(symbol, &name, art);

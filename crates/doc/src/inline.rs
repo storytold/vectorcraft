@@ -37,8 +37,8 @@ pub(crate) fn holds_instances(art: &Node) -> bool {
         || art.children().into_iter().flatten().any(|c| holds_instances(c))
 }
 
-/// A name for a copy of symbol `symbol` that is not in `taken`, the names of the document's symbols, and is
-/// added to it.
+/// Returns a fresh name for a copy of `symbol` and adds it to `taken`. `taken` includes the names of
+/// existing symbols and the names that instances and inline graphics use, even for missing symbols.
 pub fn name_symbol_copy(symbol: &str, taken: &mut HashSet<String>) -> String {
     let mut at = taken.len();
     loop {

@@ -8688,6 +8688,41 @@ fn placing_symbols_bakes_the_art_of_inline_graphics_at_their_size() {
     assert_eq!(out.symbols[0].art.appearance.effects.len(), 1);
 }
 
+/// Inline graphics of symbols with different natural sizes get separate baked art even when they share the source art.
+#[test]
+fn inline_graphics_of_symbols_with_shared_art_bake_separately() {
+    use vectorcraft_doc::{InlineArt, SYMBOL_SIZES, Symbol};
+
+    // Both graphics fit the same cap height, so the type scales the larger symbol half as much.
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("Small"), InlineArt::new("Large")]));
+    let art = Arc::new(moved_square(800));
+    d.symbols.push(Symbol { name: "Small".into(), art: art.clone(), dynamic: false });
+    d.symbols.push(Symbol { name: "Large".into(), art, dynamic: false });
+    d.unknown.insert(SYMBOL_SIZES.into(), json!({"Small": [20, 20], "Large": [40, 40]}));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+    assert!(names.iter().all(|name| out.symbols.iter().skip(d.symbols.len()).any(|s| s.name == *name)));
+}
+
+/// Generating a symbol for an inline graphic leaves a separate graphic of a missing symbol unresolved.
+#[test]
+fn baking_inline_graphics_keeps_missing_symbols_missing() {
+    use vectorcraft_doc::InlineArt;
+
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S 1")]));
+    add_symbol(&mut d, "S", moved_square(800));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], "S");
+    assert_eq!(names[1], "S 1");
+    assert!(out.symbols.iter().all(|s| s.name != names[1]));
+}
+
 /// Inline graphics at different positions keep separate baked art when a nested mask stays in place.
 #[test]
 fn inline_graphics_with_an_unlinked_mask_bake_at_each_position() {

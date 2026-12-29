@@ -24,7 +24,7 @@ mod left_clips;
 mod made;
 pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
-pub use graphics::{inline_placement_key, inline_symbols, with_own_inline_symbols};
+pub use graphics::{inline_placement_key, inline_symbols, reserved_symbol_names, with_own_inline_symbols};
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -1558,7 +1558,7 @@ struct Placing {
     graphics: std::cell::RefCell<graphics::Baked>,
     /// Whether each source moves together under inline placement, by address. Keeps the art alive so its address stays unique.
     inline_moves: std::cell::RefCell<HashMap<usize, (Arc<Node>, bool)>>,
-    /// The names of the document's symbols and of those made for inline graphics, once one is made.
+    /// Names reserved by symbol definitions, instances, and inline graphics, plus names used for generated symbols.
     symbol_names: std::cell::RefCell<HashSet<String>>,
     /// The objects in the art of each symbol made for an inline graphic, by its name, those of the graphics
     /// in it included.

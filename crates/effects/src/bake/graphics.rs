@@ -22,6 +22,8 @@ pub(super) type Baked = HashMap<GraphicKey, Graphic>;
 /// The art of an inline graphic, and what baking it depends on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct GraphicKey {
+    /// The source symbol's index, which stays fixed when generated symbols are added or removed.
+    source_index: usize,
     /// The art of the symbol where it is baked.
     pub(super) at: MaskKey,
     placement: [u64; 6],
@@ -81,6 +83,21 @@ pub fn inline_symbols(n: &Node) -> impl Iterator<Item = &str> {
     runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str())
 }
 
+/// Returns the names of the document's symbols and the names its instances and inline graphics use,
+/// including missing symbols and references in opacity masks.
+pub fn reserved_symbol_names(d: &Document) -> HashSet<String> {
+    let mut names: HashSet<_> = d.symbols.iter().map(|s| s.name.as_str()).collect();
+    for root in d.art_roots() {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                names.insert(symbol.as_str());
+            }
+            names.extend(inline_symbols(n));
+        });
+    }
+    names.into_iter().map(str::to_owned).collect()
+}
+
 /// Type `n` with the inline graphics that show one of [`Placing::symbols`] showing symbols of their own,
 /// whose art is baked as the type places it. `None` for other objects, and when every graphic stays as it
 /// is: in a clipping path, to which graphics add nothing, in an object that the export leaves out, and where
@@ -136,14 +153,15 @@ pub(super) fn symbol_for(d: &mut Document, placing: &Placing, symbol: &str, plac
     if !placement.can_take_back() {
         return None;
     }
-    let source = d.symbols.iter().find(|s| s.name == symbol)?.art.clone();
+    let (source_index, definition) = d.symbols.iter().enumerate().find(|(_, s)| s.name == symbol)?;
+    let source = definition.art.clone();
     let moves = placing
         .inline_moves
         .borrow_mut()
         .entry(Arc::as_ptr(&source) as usize)
         .or_insert_with(|| (source.clone(), crate::inline_art_moves(d, &source)))
         .1;
-    let key = GraphicKey { at: MaskKey::here(&source), placement: inline_placement_key(placement, moves) };
+    let key = GraphicKey { source_index, at: MaskKey::here(&source), placement: inline_placement_key(placement, moves) };
     let alone = copies::counts_alone(&source);
     if !alone
         && let Some(graphic) = placing.graphics.borrow().get(&key)
@@ -163,7 +181,7 @@ pub(super) fn symbol_for(d: &mut Document, placing: &Placing, symbol: &str, plac
     };
     let mut names = placing.symbol_names.borrow_mut();
     if names.is_empty() {
-        names.extend(d.symbols.iter().map(|s| s.name.clone()));
+        *names = reserved_symbol_names(d);
     }
     let name = vectorcraft_doc::name_symbol_copy(symbol, &mut names);
     let at = d.symbols.len();
