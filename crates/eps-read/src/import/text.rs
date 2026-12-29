@@ -1164,6 +1164,12 @@ impl Interp<'_> {
             self.unalloc(held);
             return Ok(KeptGlyphs::No);
         }
+        // Beside a font kept from the file, characters fall back to a regular or bold face, upright or
+        // italic. In another style that is not the face their widths are measured in.
+        if !left_out.is_empty() && !["Regular", "Italic", "Bold", "Bold Italic"].contains(&style.as_str()) {
+            self.unalloc(held);
+            return Ok(KeptGlyphs::No);
+        }
         if !self.out.file_glyphs.leave_out(font, left_out) {
             self.unalloc(held);
             return Ok(KeptGlyphs::Outlines);

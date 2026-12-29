@@ -321,8 +321,9 @@ fn a_glyph_without_an_outline_leaves_the_rest_of_its_string_in_the_files_font() 
     let font = font_of(&strings(&with_varc(3)), &[1, 3]).replace("/g1", "/A").replace("/g2", "/B");
     let db = vectorcraft_text::FontDb::global();
     // Whether each character shows in the file's font, and where it starts along the line.
-    let shown = |show: &str| {
-        let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto {show}"));
+    let shown_in = |name: &str, show: &str| {
+        let font = font.replace("/Plain42", name);
+        let r = super::tests::read(&format!("{font} {name} findfont 50 scalefont setfont 10 20 moveto {show}"));
         assert_eq!(r.warnings.iter().filter(|w| *w == OTHER_OUTLINES).count(), 1, "{show}: {:?}", r.warnings);
         let nodes = super::tests::all(&r.document);
         let texts: Vec<_> = nodes.iter().filter_map(|n| if let vectorcraft_doc::NodeKind::Text(t) = &n.kind { Some(t) } else { None }).collect();
@@ -330,7 +331,10 @@ fn a_glyph_without_an_outline_leaves_the_rest_of_its_string_in_the_files_font() 
         let glyphs = vectorcraft_text::layout(db, texts[0]).glyphs;
         glyphs.iter().map(|g| (db.is_file_font(g.font_id), g.origin.x.round())).collect::<Vec<_>>()
     };
+    let shown = |show: &str| shown_in("/Plain42", show);
     assert_eq!(shown("<010201> show"), [(true, 0.0), (false, 30.0), (true, 60.0)]);
+    // Beside a font of another style the fallback face can differ from the measured one, so all are in that.
+    assert_eq!(shown_in("/Plain42-Light", "<010201> show"), [(false, 0.0), (false, 30.0), (false, 60.0)]);
     // A second font of that name draws the character: its string is outlines, so that the first one's
     // character keeps its font.
     let other = font_of(&strings(&with_varc(1)), &[3, 1]).replace("/g1", "/B").replace("/g2", "/A");
