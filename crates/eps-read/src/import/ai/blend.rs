@@ -57,7 +57,7 @@ use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{
     Lerp, appearance_weight, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, counts_by_color,
-    depends_on_start, member_pairs_of, pairs_prepared_to_count,
+    depends_on_start, member_pairs_of, pairs_read_to_count,
 };
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, expanded_group_with_children};
 use vectorcraft_doc::{
@@ -1233,10 +1233,11 @@ fn step_work(a: &Node, b: &Node) -> usize {
         .fold(group, usize::saturating_add)
 }
 
-/// The work of the pairs of `keys` that [`blend_steps`] prepares to count the steps of a blend of them
-/// with settings `spec`, each as the heaviest step between the two ([`step_work`]).
+/// The work of the pairs of `keys` that [`blend_steps`] reads or prepares to count the steps of a blend
+/// of them with settings `spec` ([`pairs_read_to_count`]), each as the heaviest step between the two
+/// ([`step_work`]).
 fn pairs_work(keys: &[Arc<Node>], spec: &BlendSpec) -> usize {
-    pairs_prepared_to_count(keys, spec).into_iter().map(|(a, b)| step_work(a, b)).fold(0, usize::saturating_add)
+    pairs_read_to_count(keys, spec).into_iter().map(|(a, b)| step_work(a, b)).fold(0, usize::saturating_add)
 }
 
 /// [`pairs_work`] of the blends in `n`, at any depth, `n` included, each as often as `times` says for
@@ -4796,6 +4797,14 @@ mod tests {
         // without steps.
         let counting = |spacing: BlendSpacing| counting_work(&keys, &BlendSpec { spacing, ..BlendSpec::default() });
         assert_eq!([counting(BlendSpacing::Steps(3)), counting(BlendSpacing::Distance(1e6))], [1_120 + 64_000, 0]);
+        // Profiles on the groups themselves count with their plain squares.
+        let groups = [1, 2].map(|id: u64| {
+            let mut n = Node::group(NodeId(id), vec![zigzag(id * 10, 100.0 * id as f64, 4)]);
+            n.appearance = stroked().into();
+            Arc::new(n)
+        });
+        let three = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+        assert_eq!(counting_work(&groups, &three), 1_100 + 64_000 + 120);
         let nine = Record { ids: vec!["A".into(), "B".into()], spacing: Some(BlendSpacing::Distance(10.0)), orientation: None };
         let mut budget = 145;
         for left in [79, 13, 13] {

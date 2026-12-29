@@ -9088,9 +9088,9 @@ impl StepCount {
 
     /// What each step between each pair of `keys` makes ([`Self::step`]), `want[i]` of them asked for
     /// between pair `i`. `keep` gets each pair prepared to weigh its turned strokes, with its place.
-    /// A pair is not prepared when its turned strokes cost nothing. One that makes no steps, as it has
-    /// none asked for or the budget, less the `inside` steps the keys make, leaves it none, counts 1
-    /// without its strokes being read.
+    /// A pair is not prepared when the budget, less the `inside` steps the keys make, leaves it no
+    /// steps, or when its turned strokes cost nothing. One with no steps asked for counts 1 without its
+    /// strokes being read.
     fn steps(&mut self, keys: &[Arc<Node>], spec: &BlendSpec, want: &[usize], inside: usize, mut keep: impl FnMut(usize, Lerp)) -> Vec<usize> {
         let stored = stored_matches(keys, spec);
         // Each step weighs at least 1, so a pair's share ([`fit_steps`]) is 0 when the room split by
@@ -9101,11 +9101,12 @@ impl StepCount {
             .enumerate()
             .map(|(i, w)| match w {
                 [a, b] => {
-                    let drawn = want.get(i).is_some_and(|&n| n > 0 && n as u128 * room >= least);
-                    if !drawn {
+                    let steps = want.get(i).copied().unwrap_or(0);
+                    if steps == 0 {
                         return 1;
                     }
-                    let turned = turning_can_cost(a, b).then(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
+                    let drawn = steps as u128 * room >= least;
+                    let turned = (drawn && turning_can_cost(a, b)).then(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
                     let made = self.step(a, b, turned.as_ref().map_or(StepStrokes::Own, StepStrokes::Turned));
                     if let Some(pair) = turned {
                         keep(i, pair);
@@ -9198,12 +9199,22 @@ fn placing_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rai
         })
 }
 
-/// The pairs of neighboring `keys` that [`blend_steps`] can prepare whole to count the steps between
-/// them: those with steps to make whose width profiles can cost a step more or less once turned.
-pub fn pairs_prepared_to_count<'a>(keys: &'a [Arc<Node>], spec: &BlendSpec) -> Vec<(&'a Node, &'a Node)> {
+/// The pairs of neighboring `keys` whose width profiles [`blend_steps`] reads to count the steps
+/// between them: those with steps to make and profiles long enough to cost something, as they are or
+/// once turned, for which the pair is prepared whole.
+pub fn pairs_read_to_count<'a>(keys: &'a [Arc<Node>], spec: &BlendSpec) -> Vec<(&'a Node, &'a Node)> {
     let steps = requested_steps(keys, spec, Rail::new(keys, spec).as_ref(), None);
     let pairs = keys.iter().zip(keys.iter().skip(1)).zip(steps);
-    pairs.filter(|((a, b), n)| *n > 0 && turning_can_cost(a, b)).map(|((a, b), _)| (&**a, &**b)).collect()
+    let read = |a: &Node, b: &Node| turning_can_cost(a, b) || own_profiles_can_cost(a, b);
+    pairs.filter(|((a, b), n)| *n > 0 && read(a, b)).map(|((a, b), _)| (&**a, &**b)).collect()
+}
+
+/// Whether the width profiles in the rows of `a` and `b`, or of two members paired between them, are
+/// long enough together to cost a step something ([`profiles_cost_nothing`]).
+fn own_profiles_can_cost(a: &Node, b: &Node) -> bool {
+    let points = |n: &Node| lower_profiles(&n.appearance, profile_points).saturating_add(n.appearance.stroke().map_or(0, profile_points));
+    !profiles_cost_nothing(points(a).saturating_add(points(b)))
+        || member_pairs_of(a, b).is_some_and(|pairs| pairs.into_iter().any(|pair| matches!(pair, (Some(x), Some(y)) if own_profiles_can_cost(x, y))))
 }
 
 /// The most anchor points that a step between `a` and `b`, paths or compound paths, can have. Two
