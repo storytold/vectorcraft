@@ -608,33 +608,82 @@ fn shift_space_momentary_rotate_view_uses_angle_guide() {
 
 #[test]
 fn momentary_rotate_view_command_uses_angle_guide() {
+    use craft::ui::contract::CommandSet as _;
+    fn app_run(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::Shape> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = crate::testing::app_frame(app, ctx, raw);
+        out.textures_delta.clear();
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    let overrides: craft::keymap::Overrides = serde_json::from_value(serde_json::json!({
+        MomentaryCommands::RotateView.id(): "F8"
+    }))
+    .unwrap();
+    app.shortcut_overrides = std::sync::Arc::new(overrides);
     app.select_tool("selection");
     let ctx = crate::testing::ui_context();
-    run_canvas(&mut app, &ctx, vec![]);
+    app_run(&mut app, &ctx, vec![]);
+    app_run(&mut app, &ctx, vec![]);
 
-    let mut momentary = Momentary::new(crate::app::view::navigation(&app.session.prefs)).shift(MomentaryShift::RotateView);
-    momentary.fired(MomentaryCommands::RotateView, craft::ui::runtime::commands::FirePhase::Press);
-    app.canvas.momentary = Some(momentary);
-
+    let key = |pressed| egui::Event::Key {
+        key: egui::Key::F8,
+        physical_key: Some(egui::Key::F8),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
     let center = app.canvas_view().unwrap().rect.center();
     let start = center + egui::vec2(0.0, -80.0);
     let end = center + egui::vec2(80.0, 0.0);
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
 
-    run_canvas(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
-    let during = run_canvas(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    fn collect_pivot_readouts(shapes: &[egui::Shape], center: egui::Pos2, out: &mut Vec<String>) {
+        for s in shapes {
+            match s {
+                egui::Shape::Text(t) if t.galley.text().contains('°') && t.pos.distance(center) < 120.0 => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => collect_pivot_readouts(v, center, out),
+                _ => {}
+            }
+        }
+    }
+
+    let pivot_readouts = |shapes: &[egui::Shape]| {
+        let mut out = Vec::new();
+        collect_pivot_readouts(shapes, center, &mut out);
+        out
+    };
+
+    app_run(&mut app, &ctx, vec![key(true)]);
+    app_run(&mut app, &ctx, vec![]);
+    app_run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    let during = app_run(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
     let rot = app.canvas_view().unwrap().rotation;
     assert!((rot - 90.0).abs() < 1.0, "expected ~90° rotation from MomentaryCommands::RotateView, got {rot}");
     assert!(!has_compass_rose(&during), "MomentaryCommands::RotateView must not draw compass rose");
-    assert_eq!(degree_readouts(&during).len(), 1, "exactly one degree readout");
+    let during_readouts = pivot_readouts(&during);
+    assert_eq!(during_readouts.len(), 1, "exactly one angle-guide readout: {during_readouts:?}");
 
-    let after = run_canvas(&mut app, &ctx, vec![button(end, false)]);
-    assert!(degree_readouts(&after).is_empty(), "angle guide hides on release");
-    if let Some(m) = &mut app.canvas.momentary {
-        m.fired(MomentaryCommands::RotateView, craft::ui::runtime::commands::FirePhase::Release);
-    }
+    let after = app_run(&mut app, &ctx, vec![button(end, false)]);
+    let after_readouts = pivot_readouts(&after);
+    assert!(after_readouts.is_empty(), "angle guide hides on release: {after_readouts:?}");
+
+    // Releasing the bound key must clear the hold so the next drag belongs to Selection.
+    app_run(&mut app, &ctx, vec![key(false)]);
+    app_run(&mut app, &ctx, vec![]);
+    assert!(!view_tool_held(&app), "releasing bound Rotate View (Hold) key ends the hold");
+    let after_release_rot = app.canvas_view().unwrap().rotation;
+    let next_drag = app_run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true), egui::Event::PointerMoved(end)]);
+    assert_eq!(app.canvas_view().unwrap().rotation, after_release_rot, "Selection drag after release must not rotate view");
+    let next_readouts = pivot_readouts(&next_drag);
+    assert!(next_readouts.is_empty(), "Selection drag after release must not show angle guide: {next_readouts:?}");
+    app_run(&mut app, &ctx, vec![button(end, false)]);
 }
 
 #[test]

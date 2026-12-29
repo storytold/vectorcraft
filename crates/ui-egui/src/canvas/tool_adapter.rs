@@ -1078,8 +1078,8 @@ fn fire_arrow_shortcut(app: &VectorcraftApp, mods: craft::keymap::Mods, arrow: K
 }
 
 /// The selected Rotate View tool: turns the view under a drag via [`ViewTurn`] (without the
-/// framework's cursor-tracking angle readout or compass rose) and draws an Illustrator-style angle
-/// guide (straight-up reference line, rotated angle line, arc, and degree readout) while dragging.
+/// framework's cursor-tracking angle readout or compass rose) and draws an angle guide
+/// (straight-up reference line, rotated angle line, arc, and degree readout) while dragging.
 /// Escape goes to the app, which first ends pattern editing, isolation mode or Global Edit and only
 /// then resets the view (`shortcuts::escape_ends_one_thing`). An arrow key is kept for the app,
 /// which runs it after the pass as it runs an arrow with the other tools ([`canvas_arrow`]). While
@@ -1210,7 +1210,7 @@ fn rotate_guide_sweep(rotation: f64, last_sign: f64, flip_x: bool) -> f64 {
     (if flip_x { -deg } else { deg }).to_radians()
 }
 
-/// Draws an Illustrator-style angle guide while dragging with the Rotate View tool: a straight-up
+/// Draws an angle guide while dragging with the Rotate View tool: a straight-up
 /// reference line, a line showing the newly rotated angle, an arc between them, a small pivot dot,
 /// and a pill showing the current rotation angle in degrees.
 fn paint_rotate_angle_guide(draw: &craft::ui::primitives::Draw<'_>, cx: &ToolContext<'_>, rotation: f64, last_sign: f64) {
@@ -1297,13 +1297,27 @@ fn space_binds_hand(ctx: &egui::Context) -> bool {
     matches!(keymap.lookup_where(&chord, false, &craft::keymap::Active::NONE, &[], &|c| c == &hand), craft::keymap::Lookup::Run(_))
 }
 
+/// Drains newly fired [`MomentaryCommands`] events while `MomentaryCommands::RotateView` is held
+/// so releasing a key bound to Rotate View (Hold) ends the hold even when the custom angle-guide
+/// host runs without `.momentary(&mut momentary)`.
+fn reconcile_rotate_view_release(ui: &Ui, pass: &ToolPass, momentary: &mut Momentary) {
+    if momentary.held() != Some(MomentaryCommands::RotateView) {
+        return;
+    }
+    let env = craft::ui::runtime::env::Env::of(ui);
+    while let Some((command, event)) = craft::ui::runtime::commands::take_around::<MomentaryCommands>(ui.ctx(), pass.id, env.view().command_chain()) {
+        momentary.fired(command, event.phase);
+    }
+}
+
 /// Whether momentary Rotate View (`Space+Shift` or dedicated `MomentaryCommands::RotateView`)
 /// should run through [`RotateViewCanvasTool`] so every way of turning the view uses the same
 /// angle guide. Latches the `Shift`-before-`Space` hold across frames until `Space` is released.
-fn want_momentary_rotate(ui: &Ui, pass: &ToolPass, momentary: &Momentary, momentary_drag_active: bool) -> bool {
+fn want_momentary_rotate(ui: &Ui, pass: &ToolPass, momentary: &mut Momentary, momentary_drag_active: bool) -> bool {
     if ToolHost::in_gesture(ui.ctx(), pass.id) {
         return momentary_drag_active;
     }
+    reconcile_rotate_view_release(ui, pass, momentary);
     if crate::touch::finger_navigates_only() {
         return false;
     }
@@ -1336,7 +1350,7 @@ fn host_run_rotate_selected(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, 
     momentary.set_options(options);
     momentary.hand_selected(false);
     let in_gesture = ToolHost::in_gesture(ui.ctx(), pass.id);
-    let use_custom_momentary = want_momentary_rotate(ui, pass, &momentary, rotate.5);
+    let use_custom_momentary = want_momentary_rotate(ui, pass, &mut momentary, rotate.5);
     let response = if use_custom_momentary {
         if !in_gesture {
             rotate.5 = true;
@@ -1368,7 +1382,7 @@ fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn C
     momentary.hand_selected(app.session.tool_id() == "hand");
     let in_gesture = ToolHost::in_gesture(ui.ctx(), pass.id);
     let momentary_active = app.canvas.rotate_view_tool.as_ref().is_some_and(|r| r.5);
-    let response = if want_momentary_rotate(ui, pass, &momentary, momentary_active) {
+    let response = if want_momentary_rotate(ui, pass, &mut momentary, momentary_active) {
         let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
         rotate.2 = canvas_has_keys(app, pass.id);
         if !in_gesture {
@@ -1824,7 +1838,7 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     momentary.hand_selected(app.session.tool_id() == "hand");
     let in_gesture = ToolHost::in_gesture(ui.ctx(), pass.id);
     let momentary_active = app.canvas.rotate_view_tool.as_ref().is_some_and(|r| r.5);
-    let response = if want_momentary_rotate(ui, pass, &momentary, momentary_active) {
+    let response = if want_momentary_rotate(ui, pass, &mut momentary, momentary_active) {
         let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
         rotate.2 = canvas_has_keys(&app, pass.id);
         if !in_gesture {
