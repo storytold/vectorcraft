@@ -233,6 +233,7 @@ impl Tool for TypeTool {
     }
     fn text_input(&mut self, cx: &ToolContext, s: &str) -> Vec<Action> {
         let insert_font = self.insert_font.take();
+        let ime_commit_style = self.ime_commit_style.take();
         if self.editing.is_none() {
             return vec![];
         }
@@ -246,6 +247,10 @@ impl Tool for TypeTool {
         if let Some(p) = self.preedit.take() {
             self.anchor = p.range.start;
             self.caret = p.range.end;
+            if let Some(style) = ime_commit_style {
+                self.clicks = (None, 0);
+                return self.replace(cx, "", Some(TypeFragment { runs: vec![TextRun::new(s, style)], ..Default::default() }));
+            }
         }
         let Some(s) = self.input_text(cx, s) else { return vec![] };
         self.clicks = (None, 0);
@@ -614,6 +619,8 @@ impl Tool for TypeTool {
                     .zip(v.get("style").and_then(Value::as_str))
                     .map(|(family, style)| (family.to_owned(), style.to_owned()));
             }
+            // The Glyphs panel supplies the style of a run that replaces the marked text.
+            "imeCommitStyle" => self.ime_commit_style = serde_json::from_value(v.clone()).ok(),
             "missingFontEdit" => {
                 if let (Some(token), Some(ok)) = (v.get("token").and_then(Value::as_u64), v.get("ok").and_then(Value::as_bool)) {
                     self.answer_edit(token, ok);

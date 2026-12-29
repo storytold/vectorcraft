@@ -278,6 +278,7 @@ pub(super) fn omitted<T>(bake: impl FnOnce() -> Option<T>) -> Option<T> {
     let out = bake();
     if REFUSED.get() {
         crate::note_incomplete_effect();
+        super::left_clips::note_left();
         return None;
     }
     out

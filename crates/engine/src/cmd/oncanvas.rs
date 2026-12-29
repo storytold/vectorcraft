@@ -93,6 +93,11 @@ fn settled(n: &Node, q: Point) -> Point {
     on_path().or_else(on_mesh).unwrap_or(q)
 }
 
+/// Convert a drawn point to stored coordinates and preserve exact existing points.
+pub(super) fn stored_point(n: &Node, transform: Affine, point: Point) -> Point {
+    if transform == Affine::IDENTITY { point } else { settled(n, transform.inverse() * point) }
+}
+
 /// The points of `n` that the pieces of `path.quickPen`'s params `p` can end on, each where `m` draws
 /// it and as it is stored: the first point of the subpath drawn on and the last one kept.
 fn piece_joints(n: &Node, m: Affine, p: &Value) -> Vec<(Point, Point)> {
@@ -142,7 +147,7 @@ pub(crate) fn on_canvas(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&m
     let mut q = p.clone();
     let number = |key: &str| p.get(key).and_then(Value::as_f64);
     if let (Some(x), Some(y)) = (number("x"), number("y")) {
-        let at = settled(n, back * Point::new(x, y));
+        let at = stored_point(n, m, Point::new(x, y));
         (q["x"], q["y"]) = (json!(at.x), json!(at.y));
     }
     for key in ["in", "out", "at"] {

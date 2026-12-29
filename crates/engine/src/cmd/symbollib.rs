@@ -147,9 +147,9 @@ impl SymbolLibrary {
 
 impl LibraryFile for SymbolLibrary {
     const EXTS: &[&str] = &[SYMBOLS_EXT];
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        let doc = vectorcraft_format::load(bytes).map_err(|e| e.to_string())?;
-        SymbolLibrary::from_document(&doc, &[], stem.to_string())
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
+        let file = vectorcraft_format::load_file(bytes).map_err(|e| e.to_string())?;
+        Ok((SymbolLibrary::from_document(&file.doc, &[], stem.to_string())?, file.depth_notes))
     }
     fn name(&self) -> &str {
         &self.name
@@ -1325,6 +1325,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let at = if place { Some(Point::new(number_or(p, "x", centre.x, C)?, number_or(p, "y", centre.y, C)?)) } else { None };
     let spot = if place { Some(Placement::of(s)?) } else { None };
     let mut out = json!({ "library": shown_library_id(s, &info.id) });
+    if imported.added > 0 {
+        Imported::warn(s.symbol_libraries.notes(&info.id), &mut out);
+    }
     if imported.added > 0 || place {
         let placed = s.edit("Add to Symbols", |d, sel| {
             let imported = clip.import_into(d, &choices, false)?;
