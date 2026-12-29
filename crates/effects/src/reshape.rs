@@ -5174,6 +5174,7 @@ impl<'a> TypeCount<'a> {
             && self.masks.is_some_and(|masks| masks.bends)
             && crate::clip::clip_paints(clip)
         {
+            // test-lint: allow unmarked-clip-paint the paint is only counted
             let paint = clip.clip_paint();
             let painted = usize::from(paint.fill.is_some()) + usize::from(paint.stroke.is_some());
             let masked = painted + usize::from(paint.background.is_some()) + usize::from(matches!(clip.kind, NodeKind::Text(_)));
@@ -5625,6 +5626,7 @@ pub(crate) fn clip_region_path_reserving(clip: &Node, reserve: Option<ReserveArt
 /// above it. The fills and strokes of the group or layer itself move with the glyph clip, as they
 /// paint inside it. Effects remain live for the caller to evaluate, and source ids are retained.
 pub fn separate_type_clip(n: &Node) -> Option<Node> {
+    // test-lint: allow unmarked-clip-paint the callers bake the art of a document, with no instance around it
     try_separate_type_clip(n, |_| Ok::<_, std::convert::Infallible>(())).ok().flatten()
 }
 
@@ -5652,6 +5654,7 @@ pub fn try_separate_type_clip_reserving<E>(
 /// effects. `None` when `n` does not clip or is empty.
 pub(crate) fn separate_clip(n: &Node) -> Option<Node> {
     let id = n.clipping_path()?.id;
+    // test-lint: allow unmarked-clip-paint around an instance only paths come here, and only type has the mark
     separate_clip_with(n, None, |part, _| {
         if part.id == id && part.is_clipping_path() {
             Arc::make_mut(part).set_clipping_path(false);

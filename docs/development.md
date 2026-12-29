@@ -810,6 +810,15 @@ A document opens without a value that this version cannot read, and a warning sa
 
 When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
 
+### Art of a symbol that an instance or a line of type shows
+
+Two rules read the code that ships for art that loses a mark or a size when code takes it apart or copies it.
+
+- `unmarked-clip-paint` reports code in `crates/effects/src` that takes what a clipping path paints from it, with `clip_paint()`, `separate_clip` or one of its variants, and does not name `mark_clip_paint`. The effects on the fill and stroke of a symbol instance leave the paint of clipping type as it is only while that paint has the mark. The rule reads `reshape.rs` and each function that names `RowTransfer`, `MarkedStrokes`, `MarkedCharacterStrokes` or `TypeRows`. A function that gives each part to a `visit` of its caller is not reported. The rule does not check that every part gets the mark.
+- `lost-symbol-size` reports a local copy of a document whose symbols get other art, in a function that does not call `keep_inline_sizes_of` on that copy. The box of that art gives a symbol in a line of type its size, so another box moves the characters after it. Call `copy.keep_inline_sizes_of(source)` with the document as it was. The rule does not follow a document that a function gets as a parameter, art that is changed through a reference to it, or a new list of symbols.
+
+When no instance is around the art, or the new art has the same box, write `// test-lint: allow <rule> <reason>` on the line above.
+
 ### Methods that code has to go through
 
 `shared-method` reports code that does by itself what a shared method does. `ROWS` in `xtask/src/test_lint/shared_method.rs` lists the methods:

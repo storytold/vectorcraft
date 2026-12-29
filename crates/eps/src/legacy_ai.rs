@@ -374,6 +374,9 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     let mut prepared = doc.clone();
     // The symbols whose hidden objects are written, and the symbol that each copy among them is of.
     let (in_hidden, copies) = if hidden == HiddenObjects::Omit { split_symbols(doc, &mut prepared) } else { Default::default() };
+    // The type is laid out by all of the art of the symbols in it.
+    let whole = prepared.clone();
+    prepared.keep_inline_sizes_of(&whole);
     let sampled = symbols_sampled(&prepared);
     let unsampled = prepared.symbols.iter_mut().filter(|s| !sampled.contains(&s.name));
     prepared.layers.iter_mut().chain(unsampled.map(|s| &mut s.art)).for_each(empty_masks);

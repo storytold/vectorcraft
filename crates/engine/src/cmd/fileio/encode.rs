@@ -968,6 +968,7 @@ fn with_open_parts(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, ent
     }
     for (s, new) in d.symbols.iter_mut().zip(arts) {
         if let Some(n) = new {
+            // test-lint: allow lost-symbol-size the paint of an open part does not change the box of the art
             s.art = n;
         }
     }
@@ -1271,6 +1272,7 @@ fn with_used_symbols(doc: &Document, brushes: &vectorcraft_brush::BrushLookup) -
     }
     for (s, new) in d.symbols.iter_mut().zip(arts) {
         if let Some(n) = new {
+            // test-lint: allow lost-symbol-size a copy that an instance shows has the art of its symbol
             s.art = n;
         }
     }

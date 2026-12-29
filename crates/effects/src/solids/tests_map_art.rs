@@ -1,10 +1,11 @@
 use craft_geom::shapes;
 use serde_json::json;
-use vectorcraft_doc::Symbol;
 use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+use vectorcraft_doc::{StrokeLayer, Symbol};
 
 use super::super::super::{
-    CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, map_surfaces_at_checked, solid_art_in, validate_three_d_at_in, validate_three_d_in,
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, map_surfaces_at_checked, profile, solid_art_in, validate_three_d_at_in,
+    validate_three_d_in,
 };
 use super::*;
 use crate::CLASSIC_REVOLVE;
@@ -718,6 +719,109 @@ fn an_object_draws_mapped_symbols_only_where_its_effect_draws_them() {
         text.appearance.effects = object(CLASSIC_EXTRUDE, json!({"mapArt": map(surface, "Mark")})).appearance.effects.clone();
         assert_eq!(crate::draws_mapped_symbols(&d, &text), drawn, "the effect on the type with a painted path, surface {surface}");
     }
+}
+
+/// On a flat face, a symbol wholly inside a hole of the face draws nothing. One that reaches the painted
+/// part does, whichever way the hole's outline runs.
+#[test]
+fn an_object_draws_no_mapped_symbol_in_a_hole_of_a_flat_face() {
+    let d = document();
+    let subpath = |r: Rect| shapes::rectangle(r).subpaths[0].clone();
+    let holed = PathData { subpaths: vec![subpath(Rect::new(0.0, 0.0, 100.0, 100.0)), subpath(Rect::new(30.0, 30.0, 70.0, 70.0))] };
+    let object = |id: &str, params: Value, holed: Option<&PathData>| {
+        let mut n = object(id, params);
+        if let NodeKind::Path { path, rule, .. } = &mut n.kind {
+            *path = holed.cloned().unwrap_or_else(|| path.clone());
+            *rule = FillRule::EvenOdd;
+        }
+        n
+    };
+    // The symbol is 10 pt wide and goes to the center of the object moved by `x`.
+    for (x, in_ring) in [(0.0, false), (14.0, false), (18.0, true), (35.0, true)] {
+        let cases = [
+            (CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": x}]})),
+            (CLASSIC_EXTRUDE, json!({"rotationY": 180, "mapArt": [{"surface": 2, "symbol": "Mark", "x": x}]})),
+            (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
+            (crate::INFLATE, json!({"volume": 0, "graphics": [{"symbol": "Mark", "x": x}]})),
+            (crate::ROTATE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
+        ];
+        for (id, params) in cases {
+            let drawn = [None, Some(&holed)].map(|path| crate::draws_mapped_symbols(&d, &object(id, params.clone(), path)));
+            assert_eq!(drawn, [true, in_ring], "{id} {params}");
+        }
+    }
+}
+
+#[test]
+fn an_empty_stroke_outline_keeps_mapped_symbols_within_the_frame() {
+    let d = document();
+    let mut stroke = StrokeLayer::new(Paint::solid(GREEN), 10.0);
+    // The entire perimeter of the square lies inside one dash gap.
+    stroke.dash = Some(vectorcraft_doc::Dash { pattern: vec![10.0, 1024.0], offset: 512.0, align_corners: false });
+    for (x, drawn) in [(0.0, true), (1000.0, false)] {
+        let mut n = object(crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark", "x": x}]}));
+        let (path, rule) = profile(&n).unwrap();
+        assert!(crate::stroke::outline_region(&path, rule, &stroke).subpaths.is_empty());
+        n.appearance.items.push(AppearanceItem::Stroke(stroke.clone()));
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "moved by {x}");
+    }
+}
+
+/// Classic Extrude and flat Inflate apply each solid's mask to the graphics that reach its face.
+/// Extrude and Rotate can share graphics across the fill and stroke under the last solid's mask.
+#[test]
+fn a_clear_gradient_hides_the_mapped_symbols_on_its_face_beside_a_visible_stroke() {
+    let d = document();
+    let stops = [0.0, 1.0].map(|at| GradientStop { opacity: 0.0, ..GradientStop::new(at, RED) });
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+    let stroked = |id: &str, params: Value| {
+        let mut n = object(id, params);
+        n.appearance.items = Appearance::basic(gradient.clone(), Paint::solid(GREEN), 10.0).items;
+        n
+    };
+    let map = |surface: usize, x: f64| json!({"mapArt": [{"surface": surface, "symbol": "Mark", "x": x}]});
+    let kinds: Vec<SurfaceKind> = surfaces(&stroked(CLASSIC_EXTRUDE, json!({}))).iter().map(|s| s.kind).collect();
+    let fronts: Vec<usize> = (1..).zip(&kinds).filter(|(_, k)| **k == SurfaceKind::End(PlanarFace::Front)).map(|(at, _)| at).collect();
+    let [fill, stroke] = fronts[..] else { panic!("the fronts of the fill and the stroke: {kinds:?}") };
+    for (surface, x, drawn) in [(fill, 0.0, false), (fill, 48.0, false), (stroke, 0.0, false), (stroke, 48.0, true)] {
+        let n = stroked(CLASSIC_EXTRUDE, map(surface, x));
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "surface {surface}, moved by {x}");
+        assert_eq!(crate::shown_graphic_symbols(&d, &n), ["Mark"]);
+    }
+    // Extrude and Rotate share graphics here when the fill and stroke have the same opacity. Inflate's
+    // clear fill hides its own graphic, so only the graphic that reaches the stroke shows.
+    let cases = [
+        ("a stroke over the fill", 1.0, false, [true, true]),
+        ("a fill over the stroke", 1.0, true, [false, false]),
+        ("a stroke at another opacity", 0.5, false, [false, true]),
+        ("a fill over a stroke at another opacity", 0.5, true, [false, true]),
+    ];
+    for id in [crate::EXTRUDE, crate::INFLATE, crate::ROTATE] {
+        for (what, opacity, fill_last, shared_drawn) in cases {
+            let shown = |shade: bool, x: f64| {
+                let params = json!({"volume": 0, "graphics": [{"symbol": "Mark", "x": x}], "shade": shade, "material": {"roughness": 0.5}});
+                let mut n = stroked(id, params);
+                if let Some(s) = n.appearance.stroke_mut() {
+                    s.opacity = opacity;
+                }
+                if fill_last {
+                    n.appearance.items.reverse();
+                }
+                crate::draws_mapped_symbols(&d, &n)
+            };
+            let drawn = if id == crate::INFLATE { [false, true] } else { shared_drawn };
+            assert_eq!([0.0, 48.0].map(|x| shown(true, x)), drawn, "{id}, {what}");
+            assert!(shown(false, 0.0), "{id}, {what}, without shading");
+        }
+    }
+    // The fill of a straight line has no face, so it does not hide what is on the face of the stroke.
+    let params = json!({"graphics": [{"symbol": "Mark"}], "shade": true, "material": {"roughness": 0.5}});
+    let mut line = stroked(crate::ROTATE, params);
+    line.appearance.items.reverse();
+    if let NodeKind::Path { path, .. } = &mut line.kind {
+        *path = shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 40.0));
+    }
+    assert!(crate::draws_mapped_symbols(&d, &line));
 }
 
 #[test]

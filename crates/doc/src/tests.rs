@@ -1590,7 +1590,12 @@ fn measuring_without_template_layers_places_art_as_the_page_does() {
             let symbols = d.symbol_boxes();
             d.layers[0].children().unwrap().iter().map(|n| n.geometric_bounds_with(&symbols).unwrap()).collect::<Vec<_>>()
         };
-        let (measured, page) = (boxes(&d.measuring_without_template_layers()), boxes(&d));
+        let measuring = d.measuring_without_template_layers();
+        let (measured, page) = (boxes(&measuring), boxes(&d));
+        // Type that shows the symbol keeps the layout that it has on the page.
+        let inline = d.inline_art_bounds("Square").unwrap();
+        assert!(inline.width() > 500.0, "the template art counts: {inline:?}");
+        assert_eq!(measuring.inline_art_bounds("Square"), Some(inline), "in type, with guides: {sliced}");
         let (alone, width) = (measured[0], if sliced { 10.0 } else { 20.0 });
         let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
         assert!(near(alone.x0, 0.0) && near(alone.y0, 0.0), "an instance alone, with guides: {sliced}: {alone:?}");

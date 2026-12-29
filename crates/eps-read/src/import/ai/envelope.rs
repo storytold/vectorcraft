@@ -2514,6 +2514,7 @@ pub(crate) fn without_clear_art(doc: &Document) -> Option<Box<Document>> {
     let mut d = Box::new(doc.clone());
     for (symbol, new) in d.symbols.iter_mut().zip(symbols) {
         if let Some(new) = new {
+            // test-lint: allow lost-symbol-size hidden members count in the box of the art
             symbol.art = Arc::new(new);
         }
     }

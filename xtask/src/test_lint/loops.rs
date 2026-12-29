@@ -70,7 +70,7 @@ impl Loop {
     }
 
     /// Just past the `in` of a `for`.
-    fn over(&self, m: &[u8]) -> Option<usize> {
+    pub(super) fn over(&self, m: &[u8]) -> Option<usize> {
         self.counted.then(|| list_start(m, self.start + "for".len())).flatten()
     }
 

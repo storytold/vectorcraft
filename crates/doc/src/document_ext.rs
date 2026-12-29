@@ -375,7 +375,8 @@ impl Document {
     /// ([`with_undrawn_objects_hidden`]). The guides of a symbol with 9-slice guides cut the box of
     /// all its art, hidden objects included, so its instances are placed as the page places them and
     /// measured by what they paint there. An instance in a blend, envelope or repeat keeps the art
-    /// that places it ([`Self::with_placing_art_of`]).
+    /// that places it ([`Self::with_placing_art_of`]), and the inline graphics in type keep the sizes
+    /// that lay out the type ([`Self::keep_inline_sizes_of`]).
     pub fn measuring_without_template_layers(&self) -> Document {
         // Emptied further, so that both have the same symbols.
         let drawn = self.without_template_sublayers();
@@ -386,6 +387,7 @@ impl Document {
             arts.map(|(whole, bare)| with_undrawn_objects_hidden(&symbols, &whole.art, &bare.art, &mut known)).collect()
         };
         let mut d = Document::clone(&drawn);
+        d.keep_inline_sizes_of(&drawn);
         d.layers.clone_from(&bare.layers);
         bare.empty_artless_objects(&mut d.layers);
         for (symbol, art) in d.symbols.iter_mut().zip(hidden) {

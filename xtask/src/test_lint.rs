@@ -269,6 +269,12 @@
 //! - `uncut-outline`: a tool or a command that takes the outline of a path without the clipping masks
 //!   around it ([`uncut_outline`]).
 //!
+//! Two read code that ships for a mark or a size that art loses on the way to a symbol instance or a file:
+//! - `unmarked-clip-paint`: what a clipping path paints, taken from it without the mark that keeps the
+//!   effects of a symbol instance off it ([`unmarked_paint`]).
+//! - `lost-symbol-size`: a copy of a document whose symbols get other art, without the sizes that the type
+//!   showing them has in the document ([`symbol_size`]).
+//!
 //! One more rule reads code that ships, for memory:
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
 //!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
@@ -403,6 +409,7 @@ mod shared_state;
 mod shared_test;
 mod silent_cut;
 mod subset;
+mod symbol_size;
 mod tag_count;
 mod thread_limit;
 mod thread_spawn;
@@ -411,6 +418,7 @@ mod unbounded_wait;
 mod uncut_outline;
 mod unheld_answer;
 mod unknown_command;
+mod unmarked_paint;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod unseeded_random;
@@ -553,6 +561,8 @@ pub enum Rule {
     ParamInEdit,
     DroppedNotes,
     IdleFrame,
+    UnmarkedClipPaint,
+    LostSymbolSize,
 }
 
 impl Rule {
@@ -645,6 +655,8 @@ impl Rule {
         Rule::ParamInEdit,
         Rule::DroppedNotes,
         Rule::IdleFrame,
+        Rule::UnmarkedClipPaint,
+        Rule::LostSymbolSize,
     ];
 
     pub fn id(self) -> &'static str {
@@ -737,6 +749,8 @@ impl Rule {
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
             Rule::IdleFrame => "idle-frame",
+            Rule::UnmarkedClipPaint => "unmarked-clip-paint",
+            Rule::LostSymbolSize => "lost-symbol-size",
         }
     }
 
@@ -956,6 +970,12 @@ impl Rule {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
+            Rule::UnmarkedClipPaint => {
+                "call `mark_clip_paint` on each part before anything reads its strokes, so the effects of an instance's fill and stroke leave it as it is. If no instance is around the art here, or the art is only counted, say so in an allow comment"
+            }
+            Rule::LostSymbolSize => {
+                "call `keep_inline_sizes_of(source)` on the copy, where `source` is the document as it was, so type that shows the symbol keeps its layout. If the new art has the same box, say so in an allow comment"
+            }
         }
     }
 
@@ -1056,8 +1076,8 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit` and `dropped-notes`, which read the
-/// code that ships too.
+/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes`,
+/// `unmarked-clip-paint` and `lost-symbol-size`, which read the code that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1075,6 +1095,8 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ParamInEdit
             | Rule::DroppedNotes
             | Rule::IdleFrame
+            | Rule::UnmarkedClipPaint
+            | Rule::LostSymbolSize
     )
 }
 
@@ -3766,6 +3788,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
+    hits.extend(unmarked_paint::hits(&file, inherited_cfgs));
+    hits.extend(symbol_size::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)
