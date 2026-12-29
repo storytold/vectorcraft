@@ -2183,6 +2183,33 @@ fn a_space_left_out_of_placed_type_is_only_measured() {
     }
 }
 
+/// A letter shown before `kshow`'s procedure sets the null device is in the document, so it warns that
+/// it may differ from the file's. Letters that all go to the null device don't.
+#[test]
+fn a_letter_shown_before_kshow_sets_the_null_device_warns() {
+    let set = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill";
+    let show = "10 20 moveto { pop pop 0 6 rmoveto nulldevice } <93fa93fa> kshow";
+    let cases = [("", vec!["日"], super::text::NEAR_CMAP), ("nulldevice", vec![], super::text::UNSHOWN_CMAP)];
+    for (device, letters, warning) in cases {
+        let r = super::tests::read(&format!("{set} {device} {show}"));
+        assert_eq!(plain_texts(&r), letters, "{device}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings), [warning], "{device}: {:?}", r.warnings);
+    }
+}
+
+/// Type left out because it is far off the page isn't in the document, so its characters give no
+/// warning that they may differ from the file's.
+#[test]
+fn type_left_out_far_off_the_page_is_only_measured() {
+    let set = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill 0 2000000 translate 10 20 moveto";
+    for show in ["<93fa93fa> show", "<93fa93fa> [0 30] yshow"] {
+        let r = super::tests::read(&format!("{set} {show}"));
+        assert_eq!(plain_texts(&r), Vec::<String>::new(), "{show}");
+        let notes: Vec<&String> = r.warnings.iter().filter(|w| [super::text::NEAR_CMAP, super::text::UNSHOWN_CMAP].contains(&w.as_str())).collect();
+        assert_eq!(notes, [super::text::UNSHOWN_CMAP], "{show}: {:?}", r.warnings);
+    }
+}
+
 /// Spaces in a named CIDFont are measured and produce no text objects or outlines.
 #[test]
 fn spaces_in_a_cmap_vectorcraft_lacks_are_only_measured() {

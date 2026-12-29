@@ -124,7 +124,16 @@ fn plane_type(d: &Data, what: &str) -> Result<Plane> {
 /// The document `this` names and its perspective grid, without the objects attached to it.
 fn grid(h: &Host, a: &[Data]) -> Result<(super::Doc, PerspectiveGrid)> {
     let doc = this_doc(h, a)?;
-    Ok((doc, with_doc(h, doc, |_, st| PerspectiveGrid::current(&st.doc))))
+    Ok((doc, readable_grid(h, doc)?))
+}
+
+/// The perspective grid of `doc`, without the objects attached to it; an error when the document stores
+/// one that can't be read.
+fn readable_grid(h: &Host, doc: super::Doc) -> Result<PerspectiveGrid> {
+    with_doc(h, doc, |_, st| match PerspectiveGrid::unreadable(&st.doc) {
+        Some(cause) => Err(HostError::Error(cause)),
+        None => Ok(PerspectiveGrid::current(&st.doc)),
+    })
 }
 
 /// `showPerspectiveGrid()`: shows the document's grid (its default one when none was defined).
@@ -195,7 +204,7 @@ fn bring_in_perspective(h: &Host, a: &[Data]) -> Answer {
     if plane == Plane::None {
         return Err(HostError::Range("INVALIDGRIDPLANETYPE is not a plane to bring an object into".into()));
     }
-    let g = with_doc(h, item.doc, |_, st| PerspectiveGrid::current(&st.doc));
+    let g = readable_grid(h, item.doc)?;
     if g.kind == 1 && plane == Plane::Right {
         return Err(HostError::Range("a one-point grid has no right plane to bring an object into".into()));
     }
