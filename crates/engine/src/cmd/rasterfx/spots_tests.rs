@@ -718,7 +718,10 @@ fn the_process_art_of_a_separated_image_keeps_its_cmyk_profile() {
     let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Image CMYK");
     let source = plates(128).separated().unwrap();
     let inks = BTreeSet::from(["Ink".to_owned()]);
-    for (amount, equivalent, tagged) in [(0, None, true), (102, Some([0.0, 0.0, 0.0, 0.5]), true), (102, None, false)] {
+    // Without an equivalent recorded in the profile of the image, the black of the plate is converted to it.
+    let cms = vectorcraft_color::cms::active();
+    let black = cms.inks_in(&cms.with_cmyk_icc(&icc).unwrap(), &Color::cmyk(0.0, 0.0, 0.0, 1.0), cms.settings().intent);
+    for (amount, equivalent) in [(0, None), (102, Some([0.0, 0.0, 0.0, 0.5])), (102, None)] {
         let mut plates = source.plates.clone();
         plates.iter_mut().find(|p| p.name == "Unknown").unwrap().data[0] = amount;
         let equivalents = equivalent.map(|inks| ("Unknown".to_owned(), inks)).into_iter().collect();
@@ -729,8 +732,14 @@ fn the_process_art_of_a_separated_image_keeps_its_cmyk_profile() {
         let (process, art) = found.process(&d, &art);
         let NodeKind::Image(im) = &art.kind else { panic!("an image") };
         let blob = process.image_blob(im).unwrap();
-        assert_eq!(blob.cmyk_icc_profile().as_deref(), tagged.then_some(icc.as_slice()));
-        assert_eq!(blob.cmyk().unwrap().data, [51, 0, 0, if equivalent.is_some() { 51 } else { amount }]);
+        assert_eq!(blob.cmyk_icc_profile().as_deref(), Some(icc.as_slice()));
+        let mut printed = Separated::new(1, 1, vec![source.plates[0].clone()]).unwrap().composite().data;
+        for (printed, ink) in printed.iter_mut().zip(equivalent.unwrap_or(black)) {
+            let clear = (1.0 - f32::from(*printed) / 255.0) * (1.0 - f32::from(amount) / 255.0 * ink.clamp(0.0, 1.0));
+            *printed = ((1.0 - clear) * 255.0).round() as u8;
+        }
+        let shown = blob.cmyk().unwrap().data;
+        assert!(shown.iter().zip(&printed).all(|(a, b)| a.abs_diff(*b) <= 1), "{shown:?} for {printed:?}");
     }
 }
 
