@@ -285,15 +285,19 @@ pub const SHAPE_MODE_OPEN_PATH_NO_AREA: &str = "a line or other open path that e
 /// contour traced twice), by the area its fill rule gives, so a self-crossing path whose signed
 /// area is zero (a bow tie) still counts as enclosing area, as Divide measures it.
 fn has_open_subpath_without_area(path: &PathData, rule: FillRule) -> bool {
-    path.subpaths.iter().filter(|sp| !sp.closed).any(|sp| {
-        // A point or a straight two-anchor line needs no area measurement.
-        if sp.anchors.len() < 2 || (sp.anchors.len() == 2 && sp.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p)) {
-            return true;
-        }
-        // The signed-area test alone only holds for nonzero: evenodd can fill nothing where the
-        // signed area is not zero (a contour traced twice).
-        !(rule == FillRule::NonZero && po::encloses_area(sp)) && fills_nothing(&PathData::single(sp.clone()), rule)
-    })
+    path.subpaths.iter().any(|sp| !sp.closed && subpath_without_area(sp, rule))
+}
+
+/// Whether `sp` fills no area under `rule` once closed. One that is too complex to measure counts as
+/// one with an area ([`fills_nothing`]).
+fn subpath_without_area(sp: &SubPath, rule: FillRule) -> bool {
+    // A point or a straight two-anchor line needs no area measurement.
+    if sp.anchors.len() < 2 || (sp.anchors.len() == 2 && sp.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p)) {
+        return true;
+    }
+    // The signed-area test alone only holds for nonzero: evenodd can fill nothing where the
+    // signed area is not zero (a contour traced twice).
+    !(rule == FillRule::NonZero && po::encloses_area(sp)) && fills_nothing(&PathData::single(sp.clone()), rule)
 }
 
 /// Whether `path` fills no area with its open subpaths closed, as the Shape Modes fill it. A path with
@@ -304,11 +308,16 @@ fn fills_nothing(path: &PathData, rule: FillRule) -> bool {
 }
 
 /// Closes the open subpaths of `path`, a filled operand of Divide, so they keep their implicit closing edge:
-/// those with a signed area, those that fill an area under `rule`, such as one that crosses itself and whose
-/// signed area is zero, and those that are too complex to measure. A line without area stays an open cutter.
+/// those that fill an area under `rule`, such as one that crosses itself and whose signed area is zero, and
+/// those that are too complex to measure. One that fills nothing, such as a line or an evenodd contour traced
+/// twice, stays an open cutter. If every subpath is open and their measured fill area is zero, they all
+/// stay open. If the combined area cannot be measured, each subpath is checked on its own.
 fn close_filled(path: &mut PathData, rule: FillRule) {
+    if path.subpaths.len() > 1 && path.subpaths.iter().all(|sp| !sp.closed) && po::try_area(path, rule).is_ok_and(|area| area <= 0.0) {
+        return;
+    }
     for sub in path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-        sub.closed = po::encloses_area(sub) || !fills_nothing(&PathData::single(sub.clone()), rule);
+        sub.closed = !subpath_without_area(sub, rule);
     }
 }
 
@@ -3767,9 +3776,15 @@ mod unite_tests {
         let down = (0..=2200).map(|i| Point::new(step(i), side(i)));
         let open = |points: Vec<Point>| PathData::single(SubPath::polyline(&points, false));
         let rule = FillRule::EvenOdd;
-        let tangle = open(across.chain(down).collect());
+        let tangle = open(across.clone().chain(down.clone()).collect());
         assert_eq!(po::try_area(&tangle, rule), Err(po::PathOpsError::TooComplex));
         assert!(!fills_nothing(&tangle, rule) && !has_open_subpath_without_area(&tangle, rule));
+
+        let mut split_tangle =
+            PathData::new(vec![SubPath::polyline(&across.collect::<Vec<_>>(), false), SubPath::polyline(&down.collect::<Vec<_>>(), false)]);
+        assert_eq!(po::try_area(&split_tangle, rule), Err(po::PathOpsError::TooComplex));
+        close_filled(&mut split_tangle, rule);
+        assert_eq!([split_tangle.subpaths[0].closed, split_tangle.subpaths[1].closed], [true, true]);
 
         let line = open([0.0, 5.0, 10.0].map(|x| Point::new(x, 0.0)).to_vec());
         assert!(fills_nothing(&line, rule) && has_open_subpath_without_area(&line, rule));
@@ -3780,12 +3795,46 @@ mod unite_tests {
         let mut invalid = corner.clone();
         invalid.subpaths[0].anchors[1].p.x = f64::NAN;
         assert_eq!(po::try_area(&invalid, rule), Err(po::PathOpsError::NonFinite));
-        for (what, mut path, closed) in
-            [("a tangle", tangle, true), ("a corner", corner, true), ("a line", line, false), ("an invalid point", invalid, false)]
-        {
+        let mut mixed = PathData::new(vec![invalid.subpaths[0].clone(), corner.subpaths[0].clone()]);
+        close_filled(&mut mixed, rule);
+        assert_eq!([mixed.subpaths[0].closed, mixed.subpaths[1].closed], [false, true]);
+
+        let point = open(vec![Point::new(5.0, 5.0)]);
+        for (what, mut path, closed) in [
+            ("a tangle", tangle, true),
+            ("a corner", corner, true),
+            ("a line", line, false),
+            ("a point", point, false),
+            ("an invalid point", invalid, false),
+        ] {
             close_filled(&mut path, rule);
             assert_eq!(path.subpaths[0].closed, closed, "{what}");
         }
+    }
+
+    /// Divide closes a filled contour traced twice only under the fill rule that paints it.
+    #[test]
+    fn a_filled_contour_traced_twice_is_closed_by_what_its_rule_paints() {
+        let corner = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(|(x, y)| Point::new(x, y));
+        let twice = PathData::single(SubPath::polyline(&[corner, corner].concat(), false));
+        for (rule, closed) in [(FillRule::EvenOdd, false), (FillRule::NonZero, true)] {
+            let mut path = twice.clone();
+            close_filled(&mut path, rule);
+            assert_eq!(path.subpaths[0].closed, closed, "{rule:?}");
+            assert_eq!(has_open_subpath_without_area(&twice, rule), !closed, "{rule:?}");
+
+            // The same with each trace a subpath of its own.
+            let trace = SubPath::polyline(&corner, false);
+            let mut path = PathData::new(vec![trace.clone(), trace]);
+            close_filled(&mut path, rule);
+            assert_eq!([path.subpaths[0].closed, path.subpaths[1].closed], [closed; 2], "two subpaths, {rule:?}");
+        }
+
+        let rule = FillRule::EvenOdd;
+        let mut path = PathData::new(vec![SubPath::polyline(&corner, true), SubPath::polyline(&corner, false)]);
+        close_filled(&mut path, rule);
+        assert_eq!([path.subpaths[0].closed, path.subpaths[1].closed], [true, true]);
+        assert_eq!(po::try_area(&path, rule), Ok(0.0));
     }
 
     #[test]
