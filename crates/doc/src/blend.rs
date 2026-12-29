@@ -22685,15 +22685,25 @@ mod tests {
         let stroke = StrokeLayer { join: LineJoin::Miter, miter_limit: 4.0, ..StrokeLayer::new(Paint::solid(Color::BLACK), 20.0) };
         narrow.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
         let wide = live(polygon(&[(-20.0, 0.0), (20.0, 0.0), (20.0, 20.0), (-20.0, 20.0)], Color::BLACK));
-        for (what, key) in [("a live object", live(narrow.clone())), ("a path", narrow.clone()), ("a group", group_of(vec![narrow.clone()]))] {
-            for (a, b) in [(&key, &wide), (&wide, &key)] {
-                let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..Default::default() };
-                let [bounds, painted, keys] = blend_boxes(a, b, spec);
-                assert!(painted.y0 < keys.y0 - 5.0, "{what}: steps paint past the keys, {painted:?} and {keys:?}");
-                assert!((bounds.y0 - painted.y0).abs() < 1e-6, "{what}: {bounds:?} and {painted:?}");
-                assert!(bounds.inflate(1e-9, 1e-9).contains_rect(painted), "{what}: {bounds:?} holds {painted:?}");
-            }
+        let (held, grouped) = (live(narrow.clone()), group_of(vec![narrow.clone()]));
+        for (what, a, b) in [
+            ("a live object behind", &held, &wide),
+            ("a live object in front", &wide, &held),
+            ("a path in front", &wide, &narrow),
+            ("a group behind", &grouped, &wide),
+            ("a group in front", &wide, &grouped),
+        ] {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..Default::default() };
+            let [bounds, painted, keys] = blend_boxes(a, b, spec);
+            assert!(painted.y0 < keys.y0 - 5.0, "{what}: steps paint past the keys, {painted:?} and {keys:?}");
+            assert!((bounds.y0 - painted.y0).abs() < 1e-6, "{what}: {bounds:?} and {painted:?}");
+            assert!(bounds.inflate(1e-9, 1e-9).contains_rect(painted), "{what}: {bounds:?} holds {painted:?}");
         }
+        // The steps do not draw the stroke of a path behind an object without a stroke of its own.
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..Default::default() };
+        let [bounds, painted, keys] = blend_boxes(&narrow, &wide, spec);
+        assert_boxes_match(painted, keys, "steps without the stroke of the path behind");
+        assert_boxes_match(bounds, keys, "the box of those steps");
         // Beside a blend in the key, the box has room for a copy at any place.
         let inner = blend_of(filled_square(-1.0, 10.0, 1.0), filled_square(1.0, 10.0, 1.0), BlendSpacing::Steps(1));
         let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..Default::default() };
