@@ -2033,8 +2033,7 @@ fn raster_margin_walk(
         // The renderer's clip_of uses clip_outline (render/src/renderer/nodes.rs).
         // Clip the source before the outer stack can cast a shadow from hidden child effects.
         if n.clips() {
-            use craft_geom::kurbo::Shape;
-            let clip = n.clipping_path().and_then(|c| vectorcraft_effects::clip_outline(c)).map(|(path, _)| path.bounding_box());
+            let clip = n.clipping_path().and_then(|c| vectorcraft_effects::preview::clip_region_box(c));
             children = children.into_iter().filter_map(|b| clip.map(|clip| b.intersect(clip)).filter(|b| !b.is_zero_area())).collect();
         }
         for region in children {

@@ -6,8 +6,7 @@ use super::predicates::{as_layers_draw, has_fx, has_object_fx, has_own_effects, 
 use super::raster::doc_raster_ppi;
 use super::renderer::MAX_PASS_SPLITS;
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
-    effects,
+    Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, SymbolBoxes, effects,
 };
 use crate::view_items::ViewItems;
 use std::collections::{HashMap, HashSet};
@@ -16,6 +15,7 @@ use vectorcraft_doc::contour_corners::painted_box;
 use vectorcraft_doc::symbol_overrides::{
     SymbolOverride, art_to_measure, changed_parts, count_images_around, dynamic_art, reach_past_art, reach_past_scaled_art, scales_art_strokes,
 };
+use vectorcraft_effects::preview::clip_region_box;
 use vectorcraft_effects::{glyphs_box, past_box};
 
 /// Maximum external art placements expanded for one output measurement before conservative fallback.
@@ -2478,7 +2478,7 @@ fn letters_clip_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pai
     if !holds_type {
         return None;
     }
-    let region = effects::clip_outline(clip).filter(|(bp, _)| !bp.elements().is_empty()).map(|(bp, _)| bp.bounding_box());
+    let region = clip_region_box(clip);
     let paint = clip.clip_paint();
     Some(
         [paint.background, paint.stroke]
@@ -2790,13 +2790,6 @@ fn clip_region_bounds(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> 
         }
         _ => b,
     }
-}
-
-/// The box of the region that clipping path `clip` clips to ([`effects::clip_outline`]), `None` when
-/// it clips to nothing, as when Offset Path shrinks it away.
-fn clip_region_box(clip: &Node) -> Option<Rect> {
-    let (region, _) = effects::clip_outline(clip)?;
-    (!region.elements().is_empty()).then(|| region.bounding_box())
 }
 
 /// What [`three_d_bounds`] measures.

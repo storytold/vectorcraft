@@ -2381,6 +2381,22 @@ fn review_cleanup_keeps_reshaped_masks() {
     assert!(plain.doc().unwrap().doc.node(g).is_none(), "disjoint plain masks still clean up");
 }
 
+/// Cleanup removes a clip group whose clipping path Offset Path shrinks to nothing, also where the
+/// hidden art covers the origin of the page, and keeps one of which part is left.
+#[test]
+fn cleanup_removes_a_clip_group_whose_path_is_shrunk_to_nothing() {
+    for (offset, kept) in [(-2, true), (-20, false)] {
+        let mut s = session();
+        let art = id_of(&s.execute("shape.rectangle", &json!({"x": -30, "y": -30, "width": 60, "height": 60})).unwrap());
+        let mask = id_of(&s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap());
+        select(&mut s, &[art, mask]);
+        let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+        s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": offset}, "ids": [mask.0], "item": null})).unwrap();
+        s.execute("addon.cleanup.fix", &json!({"scope": "document", "kinds": ["needlessClipGroups"]})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(g).is_some(), kept, "offset by {offset}");
+    }
+}
+
 /// Make Clipping Mask marks the clipping path whatever its kind (a compound path and type too, which
 /// had no mark), so that the clip group knows it wherever it is; Release, Ungroup, Deep Ungroup and
 /// the Layers panel's button take the mark off.

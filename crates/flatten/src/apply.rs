@@ -2073,11 +2073,11 @@ fn clip_fills(n: &Node) -> bool {
 }
 
 /// The part of `shown` inside the bounds of the clipping path of clip group or clipping layer `n`;
-/// all of `shown` for other art. `None` when the clipping path has no outline, which hides the art
-/// it clips.
+/// all of `shown` for other art. `None` when the clipping path has no outline or an empty one, which
+/// hides the art it clips.
 fn bounds_in_clip(n: &Node, shown: Rect) -> Option<Rect> {
     let Some(path) = n.clipping_path() else { return Some(shown) };
-    effects::clip_outline(path).map(|(outline, _)| craft_geom::Shape::bounding_box(&outline).intersect(shown))
+    effects::preview::clip_region_box(path).map(|region| region.intersect(shown))
 }
 
 /// The bounds of the area inside clipping path `clip`. `None` when it encloses no area, which hides the
@@ -2177,12 +2177,13 @@ fn over_fills_and_apart(
     let all: Vec<Vec<NodeId>> = g.iter().map(|&i| clip_ancestors(src, roots[i])).collect();
     let common: Vec<NodeId> = all.last()?.iter().copied().filter(|c| all.iter().all(|theirs| theirs.contains(c))).collect();
     let anywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-    // Where the fill of each clipping path is, `None` for a path without one. Effects can move it.
+    // Where the fill of each clipping path is, `None` for a path without one and for a fill that shows
+    // nowhere, as the path clips to nothing. Effects can move it.
     let mut fills: HashMap<NodeId, Option<Rect>> = HashMap::new();
     let mut fill_of = |id: NodeId| {
         *fills.entry(id).or_insert_with(|| {
             let n = src.node(id).filter(|n| clip_fills(n))?;
-            let shown = if has_effects(n) { anywhere } else { bounds_in_clip(n, anywhere).unwrap_or_default() };
+            let shown = if has_effects(n) { anywhere } else { bounds_in_clip(n, anywhere)? };
             // 1 pt for antialiasing.
             Some(shown.inflate(1.0, 1.0))
         })
@@ -10451,6 +10452,52 @@ mod tests {
             let covers: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
             assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{what}: art and paper");
             assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{what}");
+        }
+    }
+
+    /// `clipped` in a clip group whose clipping path, painted as `look`, is a 20 pt square around the
+    /// origin that Offset Path moves in by `inset` points.
+    fn inset_clip_group(d: &mut Document, inset: f64, look: Appearance, clipped: Node) -> Node {
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), look);
+        clip.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": -inset}), visible: true });
+        Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true })
+    }
+
+    /// A clipping path that Offset Path shrinks to nothing hides its art, also where that art covers the
+    /// origin of the page.
+    #[test]
+    fn a_clipping_path_shrunk_to_nothing_shows_no_art_at_the_origin() {
+        let mut d = Document::new(100.0, 100.0);
+        let page = Rect::new(-50.0, -50.0, 50.0, 50.0);
+        for (inset, shows) in [(2.0, true), (20.0, false)] {
+            // Art whose paint is not followed counts as over paper only when nothing of it shows.
+            let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Any".into(), xf: Affine::IDENTITY });
+            let group = inset_clip_group(&mut d, inset, Appearance::default(), art);
+            assert_eq!(bounds_in_clip(&group, page).is_some(), shows, "inset by {inset}");
+            assert_eq!(images_over_paper(&group, &d, &FlattenOptions::default(), page, &mut vec![]), !shows, "inset by {inset}");
+        }
+    }
+
+    /// The fill of a clipping path that Offset Path shrinks to nothing shows nowhere, so the objects
+    /// around it are not split at that fill.
+    #[test]
+    fn the_fill_of_a_clipping_path_shrunk_to_nothing_splits_no_group() {
+        for (inset, split) in [(2.0, Some((vec![1], vec![0, 2]))), (20.0, None)] {
+            let mut d = Document::new(200.0, 200.0);
+            let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let square = |d: &mut Document, at: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0)), black());
+            let under = square(&mut d, 150.0);
+            let inside = square(&mut d, 0.0);
+            let top = square(&mut d, 50.0);
+            let roots = [under.id, inside.id, top.id];
+            let filled = inset_clip_group(&mut d, inset, black(), inside);
+            let unfilled = inset_clip_group(&mut d, 2.0, Appearance::default(), top);
+            let layer = d.layers[0].id;
+            for (i, n) in [under, filled, unfilled].into_iter().enumerate() {
+                d.insert(Some(layer), i, n).unwrap();
+            }
+            let reaches = [150.0, 0.0, 50.0].map(|at| Some(Rect::new(at, at, at + 10.0, at + 10.0)));
+            assert_eq!(over_fills_and_apart(&d, &roots, &reaches, &[0, 1, 2], &[]), split, "inset by {inset}");
         }
     }
 }
