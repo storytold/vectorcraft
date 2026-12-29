@@ -1228,7 +1228,9 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     if !all.is_empty() {
         let (below, above) = n.appearance.split_contents();
         let tb = t.xf.transform_rect_bbox(lay.bounds);
-        let one_path = clipping || vectorcraft_render::effects::outlines_as_one_path(n);
+        // Past the limit on copies, the fills and strokes share the path that strokes follow.
+        let one_path =
+            clipping || vectorcraft_render::effects::outlines_as_one_path(n) || !vectorcraft_render::effects::take_row_copies(&all, &[below, above]);
         let mut whole = |items: &[AppearanceItem]| -> Vec<Arc<Node>> {
             let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
             ap.pin_gradients(tb);

@@ -243,12 +243,10 @@ fn one_image(group: &Node) -> Option<&Arc<Node>> {
 }
 
 /// The outline of what the raster effects of `group` ([`effects::placed_image_group`]) paint around:
-/// [`image_outline`] of the image in it, or [`images_together`].
+/// [`image_outline`] of the image in it, or [`images_together`], also when its one member is art of
+/// several objects that no image is placed of.
 pub(super) fn group_outline(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
-    match one_image(group) {
-        Some(image) => image_outline(symbols, image),
-        None => images_together(symbols, group),
-    }
+    one_image(group).and_then(|image| image_outline(symbols, image)).or_else(|| images_together(symbols, group))
 }
 
 /// The outline of the images and paths of several fills and strokes in `group` as one area:
@@ -270,10 +268,8 @@ fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>
         effects::white_image_outline(&ran.appearance.effects, b, doc_raster_ppi(doc), n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
     };
     if let Some(group) = effects::placed_image_group(n) {
-        return white(&group).or_else(|| match one_image(&group) {
-            Some(image) => image_places(symbols, image),
-            None => Some((images_together(symbols, &group)?, vec![Affine::IDENTITY])),
-        });
+        let together = || Some((images_together(symbols, &group)?, vec![Affine::IDENTITY]));
+        return white(&group).or_else(|| one_image(&group).and_then(|image| image_places(symbols, image))).or_else(together);
     }
     if let Some((stage, maps)) = rasterize_stage(doc, n) {
         let (outline, inner) = image_places(symbols, &stage).or_else(|| Some((stage_outline(symbols, &stage)?, vec![Affine::IDENTITY])))?;

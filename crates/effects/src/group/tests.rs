@@ -3758,7 +3758,8 @@ fn outer_region(art: &Node) -> (Rect, f64) {
 }
 
 /// A distorted image in the clipping path of a symbol's art gives the region that it gives in a group with
-/// the instance's effect: alone, beside a compound shape, and inside a nested clip group.
+/// the instance's effect: alone, beside a compound shape, inside a nested clip group, and in a clip group
+/// that is itself the clipping path.
 #[test]
 fn a_distorted_image_that_clips_takes_an_instances_effect_as_in_a_group() {
     let ring = || {
@@ -3771,7 +3772,10 @@ fn a_distorted_image_that_clips_takes_an_instances_effect_as_in_a_group() {
     let nested = Node::group(NodeId(24), vec![Arc::new(clipped_by(distorted_image(30)))]);
     let doc = doc_with_symbols(vec![]);
     let alone = clipped_by(distorted_image(30));
-    for (what, art) in [("alone", alone), ("beside a compound shape", clipped_by(beside)), ("nested", nested)] {
+    let mut clip = clipped_by(distorted_image(30));
+    clip.id = NodeId(25);
+    let cases = [("alone", alone), ("beside a compound shape", clipped_by(beside)), ("nested", nested), ("a clip group clips", clipped_by(clip))];
+    for (what, art) in cases {
         let (frame, _) = outer_region(&art);
         for e in [offset_10(), effect("warp.arc", serde_json::json!({"bend": 40.0}))] {
             let (bounds, area) = outer_region(&drawn_instance_of(&art, &with_effect(instance_of(6, "s"), e.clone())));

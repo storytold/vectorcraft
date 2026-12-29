@@ -430,6 +430,39 @@ impl<'a> Defs<'a> {
             index: DefIndex::default(),
         }
     }
+
+    /// What the references of each definition but the images lead out of. It reads the brush library.
+    fn sources(&self) -> Vec<(DefKey, Source<'a>)> {
+        fn all<'s>(res: Res, name: &str, sources: impl IntoIterator<Item = Source<'s>>) -> impl Iterator<Item = (DefKey, Source<'s>)> {
+            sources.into_iter().map(move |source| ((res, name.to_string()), source))
+        }
+        let mut out = vec![];
+        for s in self.symbols {
+            out.extend(all(Res::Symbol, &s.name, [Source::Node(&s.art)]));
+        }
+        for p in self.patterns {
+            out.extend(all(Res::Pattern, &p.name, p.art.iter().map(|art| Source::Node(art))));
+        }
+        for w in &self.swatches {
+            out.extend(all(Res::Swatch, &w.name, [Source::Paint(&w.paint)]));
+        }
+        for g in self.styles {
+            out.extend(all(Res::GraphicStyle, &g.id.to_string(), [Source::Appearance(&g.appearance)]));
+        }
+        for s in self.char_styles {
+            out.extend(all(Res::CharStyle, &s.name, [Source::Attrs(&s.attrs)]));
+        }
+        for s in self.para_styles {
+            out.extend(all(Res::ParaStyle, &s.name, [Source::Attrs(&s.attrs), Source::Attrs(&s.char_attrs)]));
+        }
+        for b in self.brushes.get() {
+            out.extend(all(Res::Brush, &b.name, b.art().into_iter().map(Source::Node)));
+        }
+        for g in self.graph_designs {
+            out.extend(all(Res::GraphDesign, &g.name, [Source::Node(&g.art)]));
+        }
+        out
+    }
 }
 
 /// What references lead out of.
@@ -440,6 +473,19 @@ enum Source<'a> {
     Appearance(&'a Appearance),
     Attrs(&'a Map<String, Value>),
     Paint(&'a Paint),
+}
+
+impl Source<'_> {
+    /// Every reference in it.
+    fn refs(&self, f: Visit) {
+        match self {
+            Source::Node(n) => node_refs(n, f),
+            Source::Placed(n) => node_refs(n, f),
+            Source::Appearance(a) => appearance_refs(a, f),
+            Source::Attrs(a) => attrs_refs(a, f),
+            Source::Paint(p) => paint_refs(p, f),
+        }
+    }
 }
 
 /// The resources a set of objects uses, through the definitions they lead to.
@@ -506,14 +552,7 @@ impl Used {
     /// Note the references of `todo`'s sources and of the definitions they lead to.
     fn follow<'a>(&mut self, defs: &Defs<'a>, mut todo: Vec<Source<'a>>) {
         while let Some(src) = todo.pop() {
-            let mut found = |r: Ref<'_>| self.note(defs, r, &mut todo);
-            match src {
-                Source::Node(n) => node_refs(n, &mut found),
-                Source::Placed(n) => node_refs(&n, &mut found),
-                Source::Appearance(a) => appearance_refs(a, &mut found),
-                Source::Attrs(a) => attrs_refs(a, &mut found),
-                Source::Paint(p) => paint_refs(p, &mut found),
-            }
+            src.refs(&mut |r| self.note(defs, r, &mut todo));
         }
     }
 
@@ -674,12 +713,64 @@ pub(in crate::cmd) fn retain_art_symbols_and_patterns(doc: &mut Document) {
     doc.patterns.retain(|p| used.has(Res::Pattern, &p.name));
 }
 
-/// Whether the art of `n` itself names a symbol, a pattern or a brush, whose art can hold images.
-pub(in crate::cmd) fn names_art_resources(n: &Node) -> bool {
-    let mut names = false;
-    let mut found = |r: Ref<'_>| names |= matches!(r, Ref::Name(Res::Symbol | Res::Pattern | Res::Brush, _) | Ref::PlacedBrush(..));
-    node_refs(n, &mut found);
-    names
+/// Finds the objects whose art uses one of some symbols and patterns of a document, directly or through
+/// the definitions it reaches.
+pub(in crate::cmd) struct ArtUsers {
+    /// Those symbols and patterns, and the definitions that use one of them.
+    leading: BTreeSet<DefKey>,
+}
+
+/// A definition by its kind and name, a graphic style by its id.
+type DefKey = (Res, String);
+
+/// The definition that `r` leads to, except images and fonts, which use no others.
+fn definition_of(r: &Ref<'_>) -> Option<DefKey> {
+    Some(match r {
+        Ref::Name(Res::Image, _) => return None,
+        Ref::Name(res, name) => (*res, name.to_string()),
+        Ref::Swatch(name, _) => (Res::Swatch, name.to_string()),
+        Ref::PlacedBrush(_, name) => (Res::Brush, name.to_string()),
+        Ref::Style(id) => (Res::GraphicStyle, id.to_string()),
+        _ => return None,
+    })
+}
+
+impl ArtUsers {
+    /// For the symbols and patterns of `doc` with art that `holds` is true for. It reads each definition
+    /// once, whichever of them use each other, and none when `holds` is true for no art.
+    pub(in crate::cmd) fn of(doc: &Document, holds: impl Fn(&Node) -> bool) -> Self {
+        let symbols = doc.symbols.iter().filter(|s| holds(&s.art)).map(|s| (Res::Symbol, s.name.clone()));
+        let patterns = doc.patterns.iter().filter(|p| p.art.iter().any(|art| holds(art))).map(|p| (Res::Pattern, p.name.clone()));
+        let mut todo: Vec<DefKey> = symbols.chain(patterns).collect();
+        let mut leading = BTreeSet::new();
+        if todo.is_empty() {
+            return Self { leading };
+        }
+        let brushes = OnceCell::new();
+        let mut users: BTreeMap<DefKey, Vec<DefKey>> = BTreeMap::new();
+        for (key, source) in Defs::of(doc, &brushes).sources() {
+            let mut uses = BTreeSet::new();
+            source.refs(&mut |r| uses.extend(definition_of(&r)));
+            for used in uses {
+                users.entry(used).or_default().push(key.clone());
+            }
+        }
+        while let Some(key) = todo.pop() {
+            todo.extend(users.remove(&key).into_iter().flatten());
+            leading.insert(key);
+        }
+        Self { leading }
+    }
+
+    /// Whether the art of `n` uses one of the symbols and patterns.
+    pub(in crate::cmd) fn includes(&self, n: &Node) -> bool {
+        if self.leading.is_empty() {
+            return false;
+        }
+        let mut uses = false;
+        node_refs(n, &mut |r| uses = uses || definition_of(&r).is_some_and(|key| self.leading.contains(&key)));
+        uses
+    }
 }
 
 /// What a preview of some art shows besides the art itself ([`art_resources`]).
@@ -4114,6 +4205,41 @@ mod tests {
         let mut d = Document::new(100.0, 100.0);
         d.graphic_styles = vec![style("Low", 1, 0.5), style("High", u32::MAX, 0.7)].into();
         assert_eq!(paste_styles(&mut d, vec![style("New", 7, 0.1)], false), [Some(2)]);
+    }
+
+    /// Art counts as a user of a symbol when it places it, also through another symbol or a pattern, and
+    /// not when it places only others.
+    #[test]
+    fn art_users_are_those_that_reach_the_symbol() {
+        let mut d = Document::new(100.0, 100.0);
+        let square = |d: &mut Document| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let place = |d: &mut Document, name: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Default::default() });
+        let mut marked = square(&mut d);
+        marked.name = Some("Marked".into());
+        for (name, art) in [("Holds", marked), ("Plain", square(&mut d)), ("Nested", place(&mut d, "Holds")), ("Apart", place(&mut d, "Plain"))] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        for (name, inside) in [("Tile", "Nested"), ("Plain tile", "Apart")] {
+            let art = place(&mut d, inside);
+            d.patterns.push(PatternDef::new(name, vec![Arc::new(art)]));
+        }
+        let mut filled = |name: &str| {
+            let mut n = square(&mut d);
+            n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: name.into(), xf: Default::default() };
+            n
+        };
+        let (tile, plain_tile) = (filled("Tile"), filled("Plain tile"));
+        let mut art = vec![(tile, true), (plain_tile, false), (square(&mut d), false)];
+        for (name, uses) in [("Holds", true), ("Plain", false), ("Nested", true), ("Apart", false), ("Missing", false)] {
+            art.push((place(&mut d, name), uses));
+        }
+        let users = ArtUsers::of(&d, |n| n.name.as_deref() == Some("Marked"));
+        let found: Vec<bool> = art.iter().map(|(n, _)| users.includes(n)).collect();
+        let expected: Vec<bool> = art.iter().map(|(_, uses)| *uses).collect();
+        assert_eq!(found, expected);
     }
 }
 

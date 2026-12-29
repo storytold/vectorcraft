@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
+use vectorcraft_doc::appearance::MAX_RASTERIZE;
 use vectorcraft_doc::intertwine::MarkRaised;
 use vectorcraft_doc::live::{DepthOutliner, Hooks, TileArt};
 use vectorcraft_doc::marks::MarkedFramesLeftOut;
@@ -944,8 +945,9 @@ fn outlines_own_type(n: &Node) -> bool {
 
 /// Replace the type in `n`, the evaluated art of a live object at the drawing level of `transfer`, by
 /// the outlines that print's outliner makes of it. The outliner checks the drawing depth and charges the
-/// outlines and the inline graphics before it makes them. The paint of clipping type is outlined apart
-/// from its region ([`try_separate_type_clip_reserving`]). Clipping type that paints nothing stays for
+/// outlines and the inline graphics before it makes them. The paint of clipping type, or of a clipping
+/// path's pieces that hold type ([`Node::clips_as_type`]), is outlined apart from its region
+/// ([`try_separate_type_clip_reserving`]). Clipping type that paints nothing stays for
 /// [`outline_nested_text`], as its region holds no inline graphics. Returns `false` when print refuses
 /// the art.
 fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>) -> bool {
@@ -959,9 +961,15 @@ fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>) -> bool {
     }
     let _frames = takes_type_shapes(n).then(MarkedFramesLeftOut::enter);
     let member = RowTransfer { level: transfer.level + 1, ..transfer };
-    if n.clipping_path().is_some_and(|c| c.visible && matches!(c.kind, NodeKind::Text(_)) && crate::clip::clip_paints(c)) {
+    if let Some(clip) = n.clipping_path().filter(|c| c.visible && c.clips_as_type() && crate::clip::clip_paints(c)).map(|c| c.id) {
         let charge = |nodes| reserve(nodes).then_some(()).ok_or(());
-        let outline = |c: &mut Arc<Node>| outline_printed_member(c, member).then_some(()).ok_or(());
+        let outline = |c: &mut Arc<Node>| {
+            // The painted parts are art, without the mark of a clipping path.
+            if c.id == clip && c.is_clipping_path() {
+                Arc::make_mut(c).set_clipping_path(false);
+            }
+            outline_printed_member(c, member).then_some(()).ok_or(())
+        };
         let Ok(separated) = try_separate_type_clip_reserving(n, charge, outline) else { return false };
         if let Some(separated) = separated {
             *n = separated;
@@ -3249,19 +3257,25 @@ impl LetterOutlines {
     }
 
     /// Whether the outlines that [`Self::paint_rows`] copies for `parts`, the fills and strokes below
-    /// and above the characters, fit the limit on the copies of one effect. Those that fit are taken
-    /// from the room for copies. A part copies one outline for each run of fills or strokes when it has
-    /// several runs and its fills need contours of their own ([`TypePaths::rows`]).
+    /// and above the characters, fit the limit on copies ([`take_row_copies`]).
     fn take_row_copies(&self, parts: [&[AppearanceItem]; 2]) -> bool {
-        let (fill, stroke) = (self.all.fill().elements().len(), self.all.stroke().elements().len());
-        let copied = parts
-            .into_iter()
-            .filter(|items| row_runs(items).nth(1).is_some())
-            .flat_map(row_runs)
-            .map(|run| if run.iter().any(AppearanceItem::is_fill) { fill } else { stroke })
-            .fold(0, usize::saturating_add);
-        copied == 0 || self.all.fills_alike() || take_outline_copies(copied)
+        take_row_copies(&self.all, &parts)
     }
+}
+
+/// Whether the outlines of `all` that are copied for `parts`, lists of fills and strokes that each paint
+/// on their own, fit the limit on the copies of one effect. Those that fit are taken from the room for
+/// copies. A part copies one outline for each run of fills or strokes when it has several runs and its
+/// fills need contours of their own ([`TypePaths::rows`]).
+pub fn take_row_copies(all: &TypePaths, parts: &[&[AppearanceItem]]) -> bool {
+    let (fill, stroke) = (all.fill().elements().len(), all.stroke().elements().len());
+    let copied = parts
+        .iter()
+        .filter(|items| row_runs(items).nth(1).is_some())
+        .flat_map(|items| row_runs(items))
+        .map(|run| if run.iter().any(AppearanceItem::is_fill) { fill } else { stroke })
+        .fold(0, usize::saturating_add);
+    copied == 0 || all.fills_alike() || take_outline_copies(copied)
 }
 
 /// `items` as runs of fills and runs of strokes.
@@ -7303,11 +7317,14 @@ pub(crate) fn art_stage_maps_within(doc: Option<&Document>, stage: &Node, n: &No
 /// The group that draws `n`, a path, compound path, type, image or symbol instance, with images that
 /// Transform effects place: a group with `n`'s id, name, transparency and opacity mask, whose effects
 /// are raster effects that paint around its members. Each image keeps its pixel grid in each place the Transform effects
-/// put it ([`crate::rasterize_stage`]). There are two:
+/// put it ([`crate::rasterize_stage`]). There are three:
 ///
 /// - for an object whose own effects list a Rasterize effect, Transform effects that move its image and
 ///   then raster effects only ([`own_image_group`]), the one member is `n` with the effects before those
 ///   last raster effects;
+/// - for a path or compound path in an image that its own Transform effects place, whose Rasterize effect
+///   makes that image of copies that are objects of their own ([`copies_in_image_end`]), the one member is
+///   `n` with the effects that make the copies, and no image is placed in the group;
 /// - for a path or compound path with a fill or stroke whose own effects list a Rasterize effect, and
 ///   Transform effects after it in that list or in the object's ([`item_image_group`]), each such fill
 ///   or stroke is a member of its own. It is `None` while Transform effects of the object place the
@@ -7656,16 +7673,44 @@ fn inlines_place_images(doc: Option<&Document>, n: &Node) -> bool {
     false
 }
 
+/// Where the effects of `n`, a path or compound path in an image that its own Transform effects place
+/// ([`crate::staged`]), split when a Rasterize effect makes that image of art of several objects, such as
+/// the copies of a path with a fill and a stroke: the index after its last effect that is no raster
+/// effect. The effects before it make the art ([`has_transform_art`]), and the raster effects from it on
+/// paint around that art. With Transform Patterns or Scale Strokes & Effects on, Rasterize makes one
+/// image of all the copies and this returns `None`.
+///
+/// Returns `None` also for a path drawn as one path, a path whose preceding effects place another
+/// image, or a path with a fill or stroke whose raster effects its copies carry or whose image is
+/// placed. A later Rasterize effect is required, and the list can have at most [`MAX_RASTERIZE`] of them.
+pub(crate) fn copies_in_image_end(n: &Node) -> Option<usize> {
+    // Checked first: this runs for every object drawn.
+    if n.extras().image_marks.as_ref().is_none_or(|marks| marks.images <= marks.symbol_images) {
+        return None;
+    }
+    let effects = &n.appearance.effects;
+    let end = effects.iter().rposition(|e| e.visible && !crate::is_raster(&e.id))? + 1;
+    let rasterizes = |e: &Effect| e.visible && e.id == crate::RASTERIZE;
+    // Past the limit, an earlier Rasterize effect is left out for the later ones in the same list.
+    if !effects.iter().skip(end).any(rasterizes) || effects.iter().filter(|e| rasterizes(e)).count() > MAX_RASTERIZE {
+        return None;
+    }
+    let copied = (has_gradient_copies(n) || has_layered_copies(n)) && !has_transform_options(n);
+    let places = || crate::raster::placed_image_end(n).is_some();
+    (copied && !has_copied_row_raster(n) && !has_item_image(n) && !places()).then_some(end)
+}
+
 /// The group of [`placed_image_group`] for `n`, a path, compound path, type, image or symbol instance,
 /// whose own effects list a Rasterize effect, Transform effects that move its image and then raster
 /// effects only ([`crate::raster::placed_image_end`]): its effects are those last raster effects, and its
-/// one member is `n` with the effects before them.
+/// one member is `n` with the effects before them. A path in a placed image that is drawn through copies
+/// of its art has one too ([`copies_in_image_end`]), whose member places no image.
 pub(crate) fn own_image_group(n: &Node) -> Option<Node> {
     let placed = places_art_images(n) || matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
     if !placed || n.projection().is_some() {
         return None;
     }
-    let end = crate::raster::placed_image_end(n)?;
+    let end = crate::raster::placed_image_end(n).or_else(|| copies_in_image_end(n))?;
     if places_no_image(n) {
         return None;
     }

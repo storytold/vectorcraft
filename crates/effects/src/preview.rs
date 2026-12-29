@@ -2643,10 +2643,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
             crate::white_image_outline(effects, self.image_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
         };
         if let Some(group) = self.placed_group(n) {
-            return white(&group).or_else(|| match group.children().map(|c| &c[..])? {
+            let image = || match group.children().map(|c| &c[..])? {
                 [image] => self.image_places(image),
-                _ => Some((self.images_together(&group)?, vec![Affine::IDENTITY])),
-            });
+                _ => None,
+            };
+            let together = || Some((self.images_together(&group)?, vec![Affine::IDENTITY]));
+            return white(&group).or_else(image).or_else(together);
         }
         if let Some(RasterStage { node, maps }) = self.raster_stage(n).as_deref() {
             let outline = || match leaf_geometry(node) {

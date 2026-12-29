@@ -1033,6 +1033,36 @@ fn copies_of_an_image_of_copies_are_drawn_within_the_limit() {
     assert_eq!((pixel(&r, 80, 75)[3], pixel(&r, 80, 90)[3], pixel(&r, 5, 40)[3]), (255, 0, 0));
 }
 
+/// The image of copies that are objects of their own, as with two fills, is turned with its pixel grid
+/// like the image of copies that one path holds, and what is painted around it follows the same outline.
+/// So it is past the limit on draws, where the first Rasterize effect makes no image of its own.
+#[test]
+fn the_image_of_copies_that_are_objects_of_their_own_is_turned() {
+    let raster = || ("rasterize", hard(json!({})));
+    let copies = |key: &str, by: u32, count: u32| ("distort.transform", json!({key: by, "copies": count}));
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let feather = || ("stylize.feather", json!({"radius": 3}));
+    let cases = [
+        ("one image", vec![copies("moveH", 30, 1), raster(), turn()]),
+        ("a feather in the image", vec![copies("moveH", 30, 1), raster(), feather(), turn()]),
+        // 61 × 2 × 61 = 7442 draws of the first image.
+        ("past the limit", vec![raster(), copies("moveH", 1, 60), raster(), copies("moveV", 1, 60), turn()]),
+    ];
+    // The edges of every copy lie between pixels of the image, so a second fill adds no coverage.
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    for (what, fx) in cases {
+        let one = doc(square.clone(), &fx, 72.0);
+        let mut two = one.clone();
+        let items = &mut first_mut(&mut two).appearance.items;
+        let fill = items[0].clone();
+        items.push(fill);
+        let maps = |d: &Document| crate::rasterize_stage(d, &first(d)).map(|(_, maps)| maps);
+        let want = maps(&one).expect("the image is placed");
+        assert_eq!(maps(&two), Some(want), "{what}");
+        assert_same_picture(&draw(&two, 4.0, 400), &draw(&one, 4.0, 400), what);
+    }
+}
+
 /// What [`art_doc`] makes: a red letter, an image of 7 × 7 pixels over 10..30 pt, each of a color of
 /// its own, or an instance of the symbol "Mark" over 10..30 pt, a red square with a blue corner.
 #[derive(Clone, Copy, Debug)]
