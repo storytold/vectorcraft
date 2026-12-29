@@ -219,15 +219,17 @@ pub(crate) fn placing_images(evaluate: impl Fn() -> Option<Node>) -> Option<Node
     try_placement(placed).unwrap_or_else(|()| without_places(&evaluate))
 }
 
-/// Keep the work, image entries and place counts, and report incomplete effects, only when the placement succeeds.
+/// Keep the work, image entries, place counts and loss reports only when the placement succeeds.
 pub(crate) fn try_placement<T>(evaluate: impl FnOnce() -> Result<T, ()>) -> Result<T, ()> {
     let entries = PLACES.with_borrow(|places| places.as_ref().map_or(0, |places| places.list.len()));
     let counted = places_counted();
     let nested = crate::bake::nested_counts();
-    let (attempt, incomplete) = crate::trial_effects(|| undoing_failed_work(evaluate));
+    let inlines = crate::reshape::inline_counts();
+    let (attempt, incomplete) = crate::trial_effects(|| crate::bake::keeping_retained_losses(|| undoing_failed_work(evaluate)));
     if attempt.is_err() {
         uncount_places(counted);
         crate::bake::restore_nested(nested);
+        crate::reshape::set_inline_counts(inlines);
         PLACES.with_borrow_mut(|places| {
             if let Some(places) = places {
                 places.list.truncate(entries);
@@ -517,8 +519,8 @@ pub(crate) fn own_images(doc: Option<&Document>, n: &Node, room: impl FnOnce() -
         return None;
     }
     let at = crate::rasterize_stage(n).filter(|_| room())?;
-    let maps = crate::group::probing_art(|| art_stage_maps_within(doc, &crate::staged(n, &at), n, &at, MAX_IMAGES))?;
-    (!maps.is_empty() && maps.iter().all(|m| m.determinant().abs() > 1e-12)).then_some(maps.len())
+    let maps = crate::group::probing_art(|| art_stage_maps_within(doc, &crate::staged(n, &at), n, &at, MAX_IMAGES, || {}))?;
+    (!maps.is_empty() && maps_are_invertible(&maps)).then_some(maps.len())
 }
 
 /// For type, placed image or symbol instance `n` with raster effects after the Transform effects that place
@@ -615,8 +617,10 @@ fn reshaped_images_of(doc: Option<&Document>, n: &Node, left: &mut Room, member:
     if !(member.room)(&stage) {
         return None;
     }
-    let maps = crate::group::probing_art(|| image_maps(doc, &stage, n, &at, left.images))?;
-    if maps.is_empty() || !places_fit([(n.id, MAX_IMAGES - left.images + maps.len())]) {
+    // Keep the report from the final maps separate from reports made while measuring their art.
+    let mut omitted = false;
+    let maps = crate::group::probing_art(|| art_stage_maps_within(doc, &stage, n, &at, left.images, || omitted = true))?;
+    if maps.is_empty() || !maps_are_invertible(&maps) || !places_fit([(n.id, MAX_IMAGES - left.images + maps.len())]) {
         return None;
     }
 
@@ -651,7 +655,11 @@ fn reshaped_images_of(doc: Option<&Document>, n: &Node, left: &mut Room, member:
         placed.appearance.effects.push(named(placed.id, Rc::clone(&look), map)?);
         Some(Arc::new(placed))
     };
-    maps.into_iter().map(place).collect()
+    let images = maps.into_iter().map(place).collect::<Option<Vec<_>>>()?;
+    if omitted {
+        crate::note_incomplete_effect();
+    }
+    Some(images)
 }
 
 /// The art that `art_of` makes of `stage`, type, a placed image or a symbol instance without the Transform
@@ -1058,16 +1066,21 @@ fn path_art(doc: Option<&Document>, stage: &Node) -> Option<(Node, Vec<Effect>)>
 /// object that is neither a path nor one that [`places_art_images`] finds.
 fn image_maps(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usize], most: usize) -> Option<Vec<Affine>> {
     let maps = if matches!(stage.kind, NodeKind::Text(_)) {
-        art_stage_maps_within(doc, stage, n, at, most)?
+        art_stage_maps_within(doc, stage, n, at, most, crate::note_incomplete_effect)?
     } else if places_art_images(stage) {
-        crate::group::probing_art(|| art_stage_maps_within(doc, stage, n, at, most))?
+        crate::group::probing_art(|| art_stage_maps_within(doc, stage, n, at, most, || {}))?
     } else {
         let (path, _) = leaf_geometry(stage)?;
         let ctx = GeomContext { doc, ..GeomContext::of(stage) };
         let geometry = |fx: &[Effect]| crate::apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
         crate::raster::stage_maps_within(n, at, &geometry, most)?
     };
-    maps.iter().all(|m| m.determinant().abs() > 1e-12).then_some(maps)
+    maps_are_invertible(&maps).then_some(maps)
+}
+
+/// Whether each map keeps the image from flattening.
+fn maps_are_invertible(maps: &[Affine]) -> bool {
+    maps.iter().all(|m| m.determinant().abs() > 1e-12)
 }
 
 #[cfg(test)]
@@ -1147,6 +1160,29 @@ mod tests {
             assert_eq!((made, nested_counts()), (result, counts));
         }
         restore_nested((0, 0));
+    }
+
+    /// Export losses from a refused placement are discarded, and losses from a retained one count.
+    #[test]
+    fn a_placement_reports_only_retained_export_losses() {
+        use crate::bake::{nested_has_room, raster_staging_losses};
+
+        let cleanup: Result<(), ()> = try_placement(|| {
+            assert!(!nested_has_room(u64::MAX));
+            let (groups, art, refused) = raster_staging_losses();
+            for result in [Err(()), Ok(())] {
+                assert_eq!(
+                    try_placement(|| {
+                        assert!(!nested_has_room(u64::MAX));
+                        result
+                    }),
+                    result
+                );
+                assert_eq!(raster_staging_losses(), (groups, art, refused.wrapping_add(u64::from(result.is_ok()))));
+            }
+            Err(())
+        });
+        assert_eq!(cleanup, Err(()));
     }
 
     /// The path or compound path that `art` draws of the member of [`group`] when its image is made of its
@@ -1915,6 +1951,21 @@ mod tests {
         assert_eq!(places(copies, true), (Some(5), copies as u64, copies));
         assert_eq!(places(copies - 1, true), (None, 0, 0), "one object too few");
         assert_eq!(places(copies, false), (None, 0, 0), "no room to measure the art");
+    }
+
+    /// A retained placement reports a Transform copy that extends beyond the coordinate limit.
+    #[test]
+    fn reshaped_places_report_a_copy_past_the_coordinate_limit() {
+        let (doc, [_, instance]) = image_and_instance(&json!({"scaleH": 100_000, "scaleV": 100_000, "copies": 3}));
+        let drawn = Node::group(instance.id, vec![doc.symbols[0].art.clone()]);
+        let member = MemberArt { room: &|_| true, art: &|_| Some(drawn.clone()), takes: &|_| true };
+        let _places = Places::enter(Some(Placement::default()));
+        let _reshaping = ReshapedInstances::enter(&[fx("path.offsetPath", json!({"offset": 2}))]);
+        let whole = crate::try_whole_effects(|| {
+            let art = reshaped_images_art(Some(&doc), &instance, &member).unwrap();
+            assert_eq!(art.children().unwrap().len(), 3);
+        });
+        assert_eq!(whole, Err(crate::IncompleteEffect));
     }
 
     /// Where the limit on the work takes the reshaped art of a placed image and not the group that names its

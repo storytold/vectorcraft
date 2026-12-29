@@ -5226,11 +5226,11 @@ fn symbol_holds_three_d(doc: &Document, art: &Arc<Node>) -> bool {
 }
 
 /// What `probe` finds from art that it makes and drops. That art names no places, and the enclosing
-/// evaluation keeps its work allowances and its incomplete-effect state.
+/// evaluation keeps its work allowances and its loss reports.
 pub(crate) fn probing_art<T>(probe: impl FnOnce() -> T) -> T {
     let (drawn, before) = (DRAWN.get(), Charged::now());
     let discarded = vectorcraft_doc::live::undoing_failed_work(|| {
-        three_d::undoing_failed_work(|| Err::<T, T>(crate::measuring_effects(|| without_places(probe))))
+        three_d::undoing_failed_work(|| crate::bake::keeping_retained_losses(|| Err::<T, T>(crate::measuring_effects(|| without_places(probe)))))
     });
     DRAWN.set(drawn);
     before.restore_counts();

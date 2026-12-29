@@ -1614,8 +1614,19 @@ pub fn stage_maps(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathD
 /// [`stage_maps`], or `None` when it would give more than `most` maps. No copy after the first one past
 /// `most` is made to find that out, and no map of the Transform effect that makes it.
 pub(crate) fn stage_maps_within(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), most: usize) -> Option<Vec<Affine>> {
+    stage_maps_within_reporting(n, at, geometry, most, crate::note_incomplete_effect)
+}
+
+/// Like [`stage_maps_within`], with a separate report for copies omitted from the returned maps.
+pub(crate) fn stage_maps_within_reporting(
+    n: &Node,
+    at: &[usize],
+    geometry: &dyn Fn(&[Effect]) -> (PathData, Carry),
+    most: usize,
+    omitted: impl FnMut(),
+) -> Option<Vec<Affine>> {
     let moves_art = image_marks_within(n).moves_art;
-    let (maps, _) = placed_art((&n.appearance.effects, &moves_art), at, geometry, n.id.0, (most, &mut |_, _| Some(())))?;
+    let (maps, _) = placed_art((&n.appearance.effects, &moves_art), at, geometry, n.id.0, (most, &mut |_, _| Some(())), omitted)?;
     lowest_first(maps)
 }
 
@@ -1626,7 +1637,7 @@ type EachStep<'a> = &'a mut dyn FnMut(&mut Value, Affine) -> Option<()>;
 /// [`stage_maps`] that calls `each` for each of the Transform effects, in order.
 pub(crate) fn stage_maps_with(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), each: EachStep<'_>) -> Option<Vec<Affine>> {
     let moves_art = image_marks_within(n).moves_art;
-    let (maps, _) = placed_art((&n.appearance.effects, &moves_art), at, geometry, n.id.0, (usize::MAX, each))?;
+    let (maps, _) = placed_art((&n.appearance.effects, &moves_art), at, geometry, n.id.0, (usize::MAX, each), crate::note_incomplete_effect)?;
     lowest_first(maps)
 }
 
@@ -1661,7 +1672,8 @@ impl StagedArt {
         let paints = |s: &ImageStep| matches!(s, ImageStep::Paint | ImageStep::Image);
         let inner = last_image_run(effects, moves_art, seed, &ImageRoom::WHOLE).filter(|run| run.tail.iter().all(paints));
         match inner {
-            Some(run) => placed_art((effects, moves_art), &run.at, geometry, seed, (usize::MAX, &mut |_, _| Some(()))).map(|(_, art)| art),
+            Some(run) => placed_art((effects, moves_art), &run.at, geometry, seed, (usize::MAX, &mut |_, _| Some(())), crate::note_incomplete_effect)
+                .map(|(_, art)| art),
             None => {
                 let (path, carry) = geometry(effects);
                 Some(StagedArt { path, places: vec![Affine::IDENTITY], carry })
@@ -1722,13 +1734,14 @@ impl StagedArt {
 /// The maps of [`stage_maps`], the original's first and then each copy's, and the art with those
 /// Transform effects applied. The Transform effects of `effects` at `moves_art` move the art
 /// ([`within_image_limits`]). `None` past `most` maps ([`stage_maps_within`]). `each` is called for
-/// each of the Transform effects at `at`.
+/// each of the Transform effects at `at`. `omitted` reports copies left out of these maps.
 fn placed_art(
     (effects, moves_art): (&[Effect], &[usize]),
     at: &[usize],
     geometry: &dyn Fn(&[Effect]) -> (PathData, Carry),
     seed: u64,
     (most, each): (usize, EachStep<'_>),
+    mut omitted: impl FnMut(),
 ) -> Option<(Vec<Affine>, StagedArt)> {
     if most == 0 {
         return None;
@@ -1764,7 +1777,7 @@ fn placed_art(
                 return None;
             }
             if made < copies && !vectorcraft_doc::live::copies_left_out() {
-                crate::note_incomplete_effect();
+                omitted();
             }
             let placed = maps.clone();
             let mut xf = Affine::IDENTITY;
