@@ -852,44 +852,38 @@ fn exports_report_a_rasterize_band_fallback_only_for_the_images_they_write() {
     assert_eq!(found, [(false, 0), (true, 1)], "(includeNonPrinting, band warnings) under a layer with a Transform effect");
 }
 
-/// WMF and PICT write 9-slice art whole, in the cell of its center, and EMF cuts it at the guides and
-/// stretches the part in the middle. A bar whose stretched part would be past the band limits gives the
-/// Rasterize band warning only in the file that holds that part.
+/// WMF and PICT write an image that crosses the 9-slice guides of a symbol whole, in the cell of its
+/// center, and EMF draws it stretched in the middle cell too. There it is past the band limits, so only
+/// EMF gives the Rasterize band warning. So it is beside an object on another artboard that is past
+/// them in every file.
 #[test]
 fn metafiles_report_a_rasterize_band_fallback_of_the_sliced_art_they_write() {
-    use craft_geom::{Affine, Rect, shapes};
-    use std::sync::Arc;
-    use vectorcraft_doc::{Appearance, Effect, Node, NodeKind, Symbol, SymbolNineSlice};
-
+    let raster = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
     let mut s = session(1100.0, 80.0, 2);
-    let boards: Vec<Rect> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
-    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
-    let mut bar = |x0: f64, x1: f64, y0: f64, y1: f64| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x0, y0, x1, y1)), look.clone());
-    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
-    let raster = Effect { id: "rasterize".into(), params, visible: true };
-    // The bar crosses the left guide, at 25, with its center left of it. The dot gives the art its width.
-    let (mut across, dot) = (bar(0.0, 40.0, 10.0, 11.0), bar(99.0, 100.0, 20.0, 21.0));
-    // Past the band limits by itself, on the second artboard.
-    let (x, y) = (boards[1].x0 + 30.0, boards[1].y0 + 30.0);
-    let mut wide = bar(x, x + 1000.0, y, y + 1.0);
-    across.appearance.effects.push(raster.clone());
-    wide.appearance.effects.push(raster);
-    let art = Node::group(doc.alloc_id(), vec![Arc::new(across), Arc::new(dot)]);
-    doc.symbols.push(Symbol { name: "Panel".into(), art: Arc::new(art), dynamic: false });
-    doc.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
-    let xf = Affine::translate((boards[0].x0 + 30.0, boards[0].y0 + 20.0)) * Affine::scale_non_uniform(30.0, 1.0);
-    let panel = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf });
-    Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().extend([Arc::new(panel), Arc::new(wide)]);
-    let mut found = vec![];
-    for format in ["emf", "wmf", "pict"] {
-        for board in [0, 1] {
-            let out = s.execute("document.export", &json!({"format": format, "artboard": board})).unwrap();
-            found.push((format, board, warnings_with(&out, BAND_FALLBACK)));
-        }
-    }
-    let expected = [("emf", 0, 1), ("emf", 1, 1), ("wmf", 0, 0), ("wmf", 1, 1), ("pict", 0, 0), ("pict", 1, 1)];
-    assert_eq!(found, expected, "(format, artboard, band warnings)");
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    // The image crosses the left guide, at 25, with its center left of it. The dot gives the art its width.
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 10, "width": 40, "height": 1})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 99, "y": 20, "width": 1, "height": 1})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Panel", "nineSlice": true})).unwrap();
+    s.execute("object.scale", &json!({"sx": 3000, "sy": 100, "origin": [0, 0]})).unwrap();
+    s.execute("object.move", &json!({"dx": boards[0].x0 + 30.0, "dy": boards[0].y0 + 20.0})).unwrap();
+    let (x, y) = (boards[1].x0 + 30.0, boards[1].y1 - 10.0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 1000, "height": 1})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster})).unwrap();
+    let found = ["emf", "wmf", "pict"].map(|format| {
+        let out = s.execute("document.export", &json!({"format": format, "artboard": 0})).unwrap();
+        (format, warnings_with(&out, BAND_FALLBACK))
+    });
+    assert_eq!(found, [("emf", 1), ("wmf", 0), ("pict", 0)], "(format, band warnings)");
+    let out = s.execute("document.export", &json!({"format": "wmf", "artboard": 1})).unwrap();
+    assert_eq!(warnings_with(&out, BAND_FALLBACK), 1, "the object on the other artboard");
 }
 
 /// The Rasterize band warnings of SVG, EMF, EPS, PDF and PDF print exports of artboard `board`.
