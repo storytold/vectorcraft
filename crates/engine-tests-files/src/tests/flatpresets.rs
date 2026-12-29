@@ -130,9 +130,32 @@ fn preset_imports_reject_a_non_boolean_replace_without_changing_preferences() {
         let before = serde_json::to_value(&s.prefs).unwrap();
 
         let import = format!("{commands}.import");
-        let err = s.execute(&import, &json!({"data": data, "replace": "true"})).unwrap_err();
-        assert!(err.to_string().contains("`replace`"), "{import}: {err}");
-        assert_eq!(serde_json::to_value(&s.prefs).unwrap(), before, "{import} changed saved preferences");
+        for replace in [json!("true"), Value::Null] {
+            let err = s.execute(&import, &json!({"data": data, "replace": replace})).unwrap_err();
+            assert!(err.to_string().contains("`replace`"), "{import} with replace {replace}: {err}");
+            assert_eq!(serde_json::to_value(&s.prefs).unwrap(), before, "{import} with replace {replace} changed saved preferences");
+        }
+    }
+}
+
+#[test]
+fn print_and_pdf_preset_imports_number_repeated_accented_names_separately() {
+    for commands in ["print.presets", "pdf.preset"] {
+        let mut s = Session::new();
+        run(&mut s, &format!("{commands}.save"), json!({"name": "Preset"}));
+        let exported = run(&mut s, &format!("{commands}.export"), json!({}));
+        let mut file: Value = serde_json::from_str(exported["data"].as_str().unwrap()).unwrap();
+        let mut preset = file["presets"][0].take();
+        file["presets"] = ["É", "É", "é", "é"]
+            .into_iter()
+            .map(|name| {
+                preset["name"] = json!(name);
+                preset.clone()
+            })
+            .collect();
+        let import = format!("{commands}.import");
+        let reply = run(&mut Session::new(), &import, json!({"data": file.to_string()}));
+        assert_eq!(reply["imported"], json!(["É", "É 2", "é", "é 2"]), "{import}");
     }
 }
 

@@ -300,7 +300,7 @@ fn a_font_whose_faces_are_not_all_read_counts_as_refused() {
 }
 
 /// A legacy `.ai` file opens with the layers and the rectangles of its program, whether the program
-/// is run or not.
+/// runs to its end or not.
 #[test]
 fn the_legacy_ai_files_open_with_all_their_layers_and_paths() {
     let _one = measuring();

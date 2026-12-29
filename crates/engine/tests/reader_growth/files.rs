@@ -335,8 +335,9 @@ pub fn ai_nested_groups(n: usize) -> Vec<u8> {
     editing(&ai::layer("Art", &list(n, stack)), &list(n, page_rect))
 }
 
-/// A legacy `.ai` file, which is a PostScript program: `layers` in the operators of the editing data.
-/// Its prolog doesn't define them, so the layers are read and the program isn't run.
+/// A legacy `.ai` file with layers encoded as PostScript operators.
+/// The reader starts to run the program, stops at the first operator the prolog doesn't define,
+/// and then reads the layers.
 fn legacy_ai(layers: &str) -> Vec<u8> {
     ai::editing_data(200.0, 200.0, layers).into_bytes()
 }
