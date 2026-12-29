@@ -1840,6 +1840,12 @@ impl WarpSeams {
         piece.and_then(|piece| self.alphas.get(piece.alpha)).is_some_and(|(_, _, translucent)| translucent.is_none())
     }
 
+    /// Whether piece `at` (an index into the pieces) is known to cover its whole outline with opaque pixels.
+    /// It then shows through over no piece that [`Self::paints_opaque`] holds for.
+    pub fn covers_outline(&self, at: usize) -> bool {
+        self.paints_opaque(at) && self.pieces.get(at).and_then(Option::as_ref).is_some_and(|piece| piece.whole)
+    }
+
     /// Whether piece `above` (an index into the pieces) drawn over piece `below` can show the
     /// lower piece through where they overlap: either piece or its image is partly transparent, an
     /// opacity mask that is not opaque white, a color mask or a colorize paint changes its alpha, a

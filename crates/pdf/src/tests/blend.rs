@@ -1724,6 +1724,38 @@ fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
     assert!(r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_WARP_PIECES), "{:?}", r.warnings);
 }
 
+/// The thousands of pieces of an opaque distorted image are drawn without soft masks, except below the
+/// one whose image was moved, and without a warning.
+#[test]
+fn a_moved_piece_of_a_distorted_image_is_masked_without_an_overlap_warning() {
+    use craft_geom::{Affine, Point};
+    use std::sync::Arc;
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+
+    for moved in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        d.images.insert("pic".into(), ImageBlob::new("image/png", png.into_inner()));
+        let im =
+            ImageObject { key: "pic".into(), width: 64, height: 64, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(im)));
+        n.set_image_corners([(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(Point::from)).unwrap();
+        let mut art = vectorcraft_doc::image_quad::distorted_art(&n).unwrap();
+        if moved {
+            let mesh = Arc::make_mut(&mut art.children_mut().unwrap()[1]);
+            let piece = Arc::make_mut(mesh.children_mut().unwrap().last_mut().unwrap());
+            let image = Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+            let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
+            im.xf = Affine::translate((-30.0, 0.0)) * im.xf;
+        }
+        add(&mut d, art);
+        assert_eq!(text(&d).contains("/Luminosity"), moved);
+        let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+        assert!(!r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_WARP_PIECES), "moved {moved}: {:?}", r.warnings);
+    }
+}
+
 /// A piece whose image was moved off part of its triangle knocks out the piece below it over the whole
 /// triangle, also when it blends with the art below the group.
 #[test]

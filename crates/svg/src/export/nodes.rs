@@ -3285,15 +3285,20 @@ impl Writer<'_> {
             .map(|c| c.knocked_out_outline().and_then(|_| vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::BLACK)))
             .collect();
         let last_silhouette = silhouettes.iter().rposition(Option::is_some);
-        let silhouette_boxes = wide.iter().zip(&silhouettes).map(|(c, shape)| shape.as_ref().and_then(|_| self.outline_box(c)));
-        let outlines = vectorcraft_effects::PieceBoxes::new(silhouette_boxes, 2.0);
+        let silhouette_boxes: Vec<Option<Rect>> =
+            wide.iter().zip(&silhouettes).map(|(c, shape)| shape.as_ref().and_then(|_| self.outline_box(c))).collect();
         let cut: Vec<&Node> = cut.iter().map(|c| &***c).collect();
         let drawn: Vec<&Node> = wide.iter().map(|c| &**c).collect();
         let boxes = self.paint_boxes(&drawn);
         let seams = vectorcraft_effects::WarpSeams::new(self.doc, &cut, self.links_images()).drawn_as(&drawn);
+        // An opaque piece needs no mask of the pieces that cover their outlines, which are most of a mesh.
+        let uncovered = silhouette_boxes.iter().enumerate().map(|(j, b)| b.filter(|_| !seams.covers_outline(j)));
+        let over_opaque = vectorcraft_effects::PieceBoxes::new(uncovered, 2.0);
+        let over_others = vectorcraft_effects::PieceBoxes::new(silhouette_boxes.iter().copied(), 2.0);
         for (i, c) in wide.iter().enumerate() {
             self.hidden_up_to(&mut hidden, i);
             let url = links.get(i).copied().flatten();
+            let outlines = if seams.paints_opaque(i) { &over_opaque } else { &over_others };
             let near = if last_silhouette.is_some_and(|last| i < last) {
                 // A piece whose box can't be told can reach any other.
                 match boxes[i] {
