@@ -227,6 +227,11 @@ pub struct Highlights {
 static NEXT_HIGHLIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// The revision of a new set of outlines the canvas shows, never given to another set.
+pub(crate) fn next_outlines_revision() -> u64 {
+    NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`Highlights`] with no outline, shared so the frames that show none allocate nothing.
 static NO_HIGHLIGHTS: std::sync::LazyLock<std::sync::Arc<Highlights>> = std::sync::LazyLock::new(Default::default);
 
@@ -243,7 +248,7 @@ impl Highlights {
                 None => groups.push((color, vec![path])),
             }
         }
-        let revision = NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let revision = next_outlines_revision();
         std::sync::Arc::new(Highlights { revision, groups: groups.into_iter().map(|(c, paths)| (c, paths.into())).collect() })
     }
 
@@ -1028,6 +1033,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         source_inks: _,
         plate_source: _,
         brush_placement: _,
+        measure_in_clip_fill: _,
         darkened: _,
         paint,
         width,
@@ -1751,9 +1757,9 @@ fn same_holder(a: &Node, b: &Node) -> bool {
     let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
     let kinds = match (kind, &b.kind) {
         (
-            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images },
-            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di },
-        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di,
+            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images, dim_all_art },
+            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di, dim_all_art: da },
+        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di && dim_all_art == da,
         (NodeKind::Group { children: _, clip }, NodeKind::Group { children: _, clip: c }) => clip == c,
         _ => false,
     };

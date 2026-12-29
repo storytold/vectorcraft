@@ -444,12 +444,16 @@ pub(crate) fn continue_read(
 /// `file.place` params `place` in the document active now, where new art goes now and, with
 /// `replace`, in place of the object selected now, or else to open it.
 pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, file: Held, origin: (Option<String>, ReadOrigin), place: Option<Value>) {
-    convert_drawing_with(app, name, file, origin, place, |file, converts| {
-        let held = converts.then(|| vectorcraft_cad::dwg::hold_from(file.source())).transpose()?;
-        let info = vectorcraft_cad::info_of(file.source())?;
-        file.source().finish().map_err(|e| e.to_string())?;
-        Ok((info, held))
-    });
+    convert_drawing_with(app, name, file, origin, place, read_drawing);
+}
+
+/// The layouts and units of the drawing `file`, with its DWG conversion when it `converts` one. When the
+/// file changed meanwhile, the error says that, also where what it holds now can't be read.
+fn read_drawing(file: &Held, converts: bool) -> DrawingInfo {
+    let held = converts.then(|| vectorcraft_cad::dwg::hold_from(file.source())).transpose();
+    let read = held.and_then(|held| Ok((vectorcraft_cad::info_of(file.source())?, held)));
+    file.source().finish().map_err(|e| e.to_string())?;
+    read
 }
 
 /// Runs the drawing reader in a background job under the conversion's cancellation token.
@@ -533,17 +537,29 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
     // Deferred questions and unconsumed answers still belong to the current file, even when
     // no dialog is visibly asking.
     if app.file_asks.waiting_for_pick()
-        || app.asking_dialog_open()
         || app.plugin_dialog.is_some()
         || app.pending_plugin_install.is_some()
-        || app.pending_profile_open.is_some()
-        || !app.queued_profile_opens.is_empty()
         || !app.import_opens.is_empty()
-        || crate::dialogs::missing_fonts::waiting(app)
+        || asks_about_file(app)
     {
         return false;
     }
     !crate::canvas::edit_in_progress(app)
+}
+
+/// Whether a dialog asks something, or an opened file's question about its profile or fonts waits to be asked or for
+/// its answer to be used.
+fn asks_about_file(app: &mut VectorcraftApp) -> bool {
+    app.asking_dialog_open()
+        || app.pending_profile_open.is_some()
+        || !app.queued_profile_opens.is_empty()
+        || crate::dialogs::missing_fonts::waiting(app)
+}
+
+/// Whether files are being read, wait their turn or have questions left to answer, so that a message about one of them
+/// may still come.
+pub(crate) fn under_way(app: &mut VectorcraftApp) -> bool {
+    can_cancel(app) || !app.opening.activate.is_empty() || asks_about_file(app)
 }
 
 /// Replays queued activations in order and returns whether the active document may still change.

@@ -155,6 +155,7 @@ impl TextObject {
             baked.push(style);
         }
         let breaks_as_in_file = self.source_lines_in_use().is_some();
+        let spaced_as_in_file = self.source_spacing_in_use().is_some();
         for (run, style) in self.runs.iter_mut().zip(baked) {
             run.style = style;
             if let Some(inline) = &mut run.inline {
@@ -192,6 +193,9 @@ impl TextObject {
         // The type and its frame grew together: its lines are the same.
         if breaks_as_in_file && let Some(inputs) = self.line_break_inputs() {
             self.source_lines.iter_mut().for_each(|lines| lines.inputs = inputs);
+        }
+        if spaced_as_in_file {
+            self.renew_source_spacing();
         }
         self.cached_bounds = None;
         self.cached_baselines.clear();
@@ -243,7 +247,10 @@ impl TextObject {
             whole_width: 1.0,
             list_count: 0,
             file_fonts: None,
+            placed_composite_fonts: None,
             source_lines: None,
+            cap_height_lines: false,
+            source_spacing: None,
             list_level_counts: Vec::new(),
             type_path_paint: None,
             fitted: None,
@@ -752,6 +759,12 @@ impl TextObject {
             fitted.distance = -fitted.distance;
         }
         true
+    }
+    /// Make this area type in the new frame `frame` (in text space), whose lines are measured as those
+    /// of new type are ([`Self::cap_height_lines`]). [`Self::reframe`] changes the frame of area type.
+    pub fn set_new_frame(&mut self, frame: PathData) {
+        self.kind = TextKind::Area { frame };
+        self.cap_height_lines = true;
     }
     /// Area type's frame (the type area) in document space; None for other type.
     pub fn area_frame(&self) -> Option<PathData> {

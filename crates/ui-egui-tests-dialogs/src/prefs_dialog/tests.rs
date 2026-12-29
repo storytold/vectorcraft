@@ -53,6 +53,7 @@ fn a_toggle_command_changes_its_row_in_the_open_window() {
         ("view.preciseCursors", "usePreciseCursors"),
         ("view.boundingBoxStaysSquare", "boundingBoxStaysSquare"),
         ("file.saveToFileAutomatically", "saveToFileAutomatically"),
+        ("window.panelsInOneList", "windowPanelsInOneList"),
     ] {
         let mut a = app();
         open(&mut a, None);
@@ -391,6 +392,20 @@ fn old_pref_files_keep_their_brightness() {
     a.ui.engine_prefs = Value::Null;
     restore(&mut a);
     assert_eq!(a.session.prefs.ui_brightness, "light");
+}
+
+/// The notices about saved preferences go before a notice the start already shows.
+#[test]
+fn notices_about_saved_preferences_keep_an_earlier_start_notice() {
+    let label = vectorcraft_engine::cmd::prefscmds::spec("lockGuidesByDefault").unwrap().label;
+    for (saved, named) in [(json!({"lockGuidesByDefault": "yes"}), label), (json!([7]), "")] {
+        let mut a = app();
+        a.status("an earlier notice");
+        a.ui.engine_prefs = saved;
+        restore(&mut a);
+        let added = a.ui.status.strip_suffix("; an earlier notice").unwrap_or_else(|| panic!("{}", a.ui.status));
+        assert!(!added.is_empty() && added.contains(named), "{added}");
+    }
 }
 
 /// A saved preference of the wrong type starts with its default and the status bar names it, and the preferences

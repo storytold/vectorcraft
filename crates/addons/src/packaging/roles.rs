@@ -118,6 +118,12 @@ impl RoleTable {
         }
     }
 
+    /// The role of the top stroke when it is visible and has positive width and opacity.
+    pub fn drawn_role_of(&self, n: &Node) -> Option<Role> {
+        n.appearance.stroke().filter(|s| s.visible && s.width > 0.0 && s.opacity > 0.0)?;
+        self.role_of(n)
+    }
+
     pub fn to_value(&self) -> Value {
         Value::Object(Role::ALL.into_iter().map(|r| (r.id().to_string(), json!(self.swatch(r)))).collect::<Map<_, _>>())
     }

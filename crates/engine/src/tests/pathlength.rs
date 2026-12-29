@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::lengths_measured;
 use crate::cmd::select::OBJECTS_WALKS;
+use crate::cmd::{lengths_measured, path_metrics_measured};
 use crate::*;
 
 include!("support/pathlength.rs");
@@ -52,6 +52,157 @@ fn the_length_is_measured_once_for_each_document_and_selection() {
     assert_eq!(lengths_measured() - before, 3, "a picked segment alone is a new selection");
     assert_eq!(s.selection_path_length(), refused);
     assert_eq!(lengths_measured() - before, 3, "the refusal is kept");
+}
+
+/// The metrics of the selected paths are what `document.info` gives for them, and they are measured once for a document
+/// version and selection.
+#[test]
+fn the_path_metrics_match_document_info_and_are_measured_once() {
+    let mut s = session();
+    assert_eq!(Session::new().selection_path_metrics(), None);
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 2.0, 2.0, 6.0, 6.0));
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 0, "y1": 50, "x2": 30, "y2": 50})).unwrap());
+    let other = rect(&mut s, 50.0, 0.0, 5.0, 5.0);
+    select(&mut s, &[a, b]);
+    let ring = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    select(&mut s, &[other, line]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    // (the selection, its paths, their length, their area): a member selected with its group or compound path counts once.
+    for (ids, paths, length, area) in [
+        (vec![], 0, 0.0, 0.0),
+        (vec![line], 1, 30.0, 0.0),
+        (vec![ring, a], 3, 64.0, 64.0),
+        (vec![a], 1, 40.0, 100.0),
+        (vec![ring, group, other], 5, 114.0, 89.0),
+    ] {
+        select(&mut s, &ids);
+        let (before, _) = path_metrics_measured();
+        let got = s.selection_path_metrics().unwrap();
+        assert_eq!(s.selection_path_metrics(), Some(got));
+        assert_eq!(path_metrics_measured().0 - before, 1, "{ids:?}");
+        assert_eq!((got.paths, got.unmeasured), (paths, 0), "{ids:?}");
+        assert!((got.length - length).abs() < 1e-6 && (got.area - area).abs() < 1e-6, "{ids:?}: {got:?}");
+        let info = s.execute("document.info", &json!({"selectionOnly": true})).unwrap();
+        assert_eq!((info["pathLength"].as_f64(), info["pathArea"].as_f64()), (Some(got.length), Some(got.area)), "{ids:?}");
+    }
+    select(&mut s, &[other]);
+    assert_eq!(s.selection_path_metrics().map(|m| m.area), Some(25.0));
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let scaled = s.selection_path_metrics().unwrap();
+    assert!((scaled.area - 100.0).abs() < 1e-6, "an edit is measured again: {scaled:?}");
+}
+
+/// After an edit, only the areas of the shapes it changed are measured again: none for a move, and one when one of
+/// several selected paths changes.
+#[test]
+fn an_edit_measures_only_the_areas_it_changes() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 10.0, 10.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    select(&mut s, &[a, b]);
+    // (the command, its params, the areas measured after it, the total area)
+    for (command, params, measured, area) in [
+        ("object.move", json!({"dx": 33.3, "dy": -7.1}), 0, 500.0),
+        ("object.scale", json!({"ids": [b.0], "sx": 200, "sy": 100}), 1, 900.0),
+        ("object.scale", json!({"sx": 50, "sy": 50}), 2, 225.0),
+    ] {
+        s.selection_path_metrics().unwrap();
+        s.execute(command, &params).unwrap();
+        // `ids` selects the objects it names.
+        select(&mut s, &[a, b]);
+        let (_, before) = path_metrics_measured();
+        let got = s.selection_path_metrics().unwrap();
+        assert_eq!(path_metrics_measured().1 - before, measured, "{command} {params}");
+        assert!((got.area - area).abs() < 1e-6, "{command} {params}: {got:?}");
+    }
+
+    let st = s.doc_mut().unwrap();
+    let doc = Arc::make_mut(&mut st.doc);
+    let NodeKind::Path { path, .. } = &mut doc.node_mut(a).unwrap().kind else { panic!("expected a path") };
+    let anchor = &mut path.subpaths[0].anchors[1];
+    anchor.p.x += 1e-10;
+    anchor.h_in.x += 1e-10;
+    anchor.h_out.x += 1e-10;
+    st.revision += 1;
+
+    let (_, before) = path_metrics_measured();
+    s.selection_path_metrics().unwrap();
+    assert_eq!(path_metrics_measured().1 - before, 1, "a tiny shape edit");
+}
+
+/// The metrics follow a fill rule changed without moving a point, and the document in front.
+#[test]
+fn the_path_metrics_follow_the_fill_rule_and_the_document() {
+    use craft_geom::{FillRule, Point, SubPath};
+
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let square = |at: f64, side: f64| {
+        SubPath::polyline(&[(at, at), (at + side, at), (at + side, at + side), (at, at + side)].map(|(x, y)| Point::new(x, y)), true)
+    };
+    for (new_rule, area) in [(FillRule::NonZero, 100.0), (FillRule::EvenOdd, 64.0)] {
+        let st = s.doc_mut().unwrap();
+        let doc = Arc::make_mut(&mut st.doc);
+        let NodeKind::Path { path, live, rule, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        path.subpaths = vec![square(0.0, 10.0), square(2.0, 6.0)];
+        *live = None;
+        *rule = new_rule;
+        st.revision += 1;
+        let got = s.selection_path_metrics().unwrap();
+        assert!((got.area - area).abs() < 1e-6, "{new_rule:?}: {got:?}");
+    }
+
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let same_id = rect(&mut s, 0.0, 0.0, 5.0, 5.0);
+    assert_eq!(same_id, id, "the documents number their objects alike");
+    s.doc_mut().unwrap().revision = 7;
+    assert_eq!(s.selection_path_metrics().map(|m| m.area), Some(25.0));
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.doc_mut().unwrap().revision = 7;
+    assert!((s.selection_path_metrics().unwrap().area - 64.0).abs() < 1e-6, "the first document again");
+}
+
+#[test]
+fn a_distant_single_anchor_does_not_change_the_area_of_a_thin_strip() {
+    use craft_geom::{Point, SubPath};
+
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 1.0);
+    let st = s.doc_mut().unwrap();
+    let doc = Arc::make_mut(&mut st.doc);
+    let NodeKind::Path { path, live, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a path") };
+    let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 0.001), (0.0, 0.001)].map(|(x, y)| Point::new(x, y));
+    path.subpaths = vec![SubPath::polyline(&[Point::new(0.0, -1e9)], true), SubPath::polyline(&corners, true)];
+    *live = None;
+    st.revision += 1;
+
+    let got = s.selection_path_metrics().unwrap();
+    // Measured from the distant point, the strip's height is rounded and the area is off by about 5e-6.
+    assert!((got.area - 0.1).abs() < 1e-9, "{got:?}");
+}
+
+/// An anchor far away, whose own coordinates round more than a thin strip is high, does not hide that the
+/// strip got higher, in place or with a move of the whole path.
+#[test]
+fn a_distant_anchor_does_not_hide_an_edit_of_a_thin_strip() {
+    use craft_geom::{Point, SubPath, Vec2};
+
+    for by in [Vec2::ZERO, Vec2::new(8.0, 0.0)] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 100.0, 1.0);
+        let mut areas = vec![];
+        for (height, by) in [(0.001, Vec2::ZERO), (0.001001, by)] {
+            let st = s.doc_mut().unwrap();
+            let doc = Arc::make_mut(&mut st.doc);
+            let NodeKind::Path { path, live, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a path") };
+            let corners = [(0.0, 0.0), (1e5, 0.0), (1e5, height), (0.0, height)].map(|(x, y)| Point::new(x, y) + by);
+            path.subpaths = vec![SubPath::polyline(&[Point::new(0.0, -9e8) + by], true), SubPath::polyline(&corners, true)];
+            *live = None;
+            st.revision += 1;
+            areas.push(s.selection_path_metrics().unwrap().area);
+        }
+        let [low, high] = areas[..] else { panic!("two areas: {areas:?}") };
+        assert!((low - 100.0).abs() < 1e-6 && (high - 100.1).abs() < 1e-6, "moved by {by:?}: {areas:?}");
+    }
 }
 
 /// Putting the shown picks back takes one selection change and the same walks over the selected objects for 2 paths and

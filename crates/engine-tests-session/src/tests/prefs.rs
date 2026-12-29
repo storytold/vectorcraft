@@ -100,6 +100,34 @@ fn the_entries_of_a_saved_list_that_can_be_read_are_kept_and_the_others_are_name
     assert_eq!(unread, expected);
 }
 
+/// A group of options saved as a list of its fields in order, and a choice saved as an object of one key, are values
+/// of the wrong type too, alone or in a list or a group.
+#[test]
+fn saved_options_in_a_list_and_choices_in_an_object_are_not_read() {
+    let mut saved = json!({"keyboardIncrement": 7, "printPresets": [{"name": "Proof"}]});
+    let (expected, _) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(expected.print_presets.len(), 1);
+    for (key, value) in [
+        ("pathfinder", json!([0.5, true])),
+        ("pluginInstructionBudget", json!({"large": null})),
+        ("transparencyGridSize", json!({"large": null})),
+        ("printPresets", json!([{"name": "Proof"}, ["Lost"]])),
+    ] {
+        saved[key] = value;
+    }
+    let (prefs, mut unread) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(prefs, expected);
+    unread.sort_unstable();
+    let left_out = |key: &str, entries: &[&str]| UnreadPreference { key: key.into(), entries: entries.iter().map(|e| (*e).into()).collect() };
+    let named = [
+        left_out("pathfinder", &[]),
+        left_out("pluginInstructionBudget", &[]),
+        left_out("printPresets", &["#2"]),
+        left_out("transparencyGridSize", &[]),
+    ];
+    assert_eq!(unread, named);
+}
+
 /// A saved version that can't be read does not make the settings saved with it older ones: they stay as saved.
 #[test]
 fn a_saved_version_that_cannot_be_read_updates_no_setting() {
@@ -324,6 +352,21 @@ fn contrast_takes_standard_high_and_system() {
     }
     assert!(s.execute("prefs.set", &json!({"key": "uiContrast", "value": "auto"})).is_err());
     assert_eq!(s.prefs.ui_contrast, "standard");
+}
+
+/// Panel Dividers starts at Gray, also in preferences saved without it, and takes its three choices by id or label.
+#[test]
+fn panel_dividers_take_gray_tint_and_glow() {
+    let old: Prefs = serde_json::from_value(json!({"uiContrast": "high"})).unwrap();
+    assert_eq!(old.panel_dividers, "gray");
+    let mut s = Session::new();
+    assert_eq!(s.prefs.panel_dividers, "gray");
+    for (value, saved) in [("Accent Glow", "glow"), ("tint", "tint"), ("Gray", "gray"), ("glow", "glow")] {
+        s.execute("prefs.set", &json!({"key": "panelDividers", "value": value})).unwrap();
+        assert_eq!(s.prefs.panel_dividers, saved);
+    }
+    assert!(s.execute("prefs.set", &json!({"key": "panelDividers", "value": "red"})).is_err());
+    assert_eq!(s.prefs.panel_dividers, "glow");
 }
 
 #[test]
@@ -1147,6 +1190,7 @@ fn use_precise_cursors_swaps_the_tools_own_pointers_for_a_crosshair() {
     // Off: the pointer of each tool whose own pointer the preference replaces.
     let own = [
         ("pen", Cursor::Pen),
+        ("quickPen", Cursor::QuickPen),
         ("addAnchor", Cursor::PenAdd),
         ("deleteAnchor", Cursor::PenDelete),
         ("anchorPoint", Cursor::AnchorPoint),
@@ -1246,6 +1290,7 @@ fn precise_cursors_replace_every_pen_state() {
     use vectorcraft_tools::Cursor;
     for c in [
         Cursor::Pen,
+        Cursor::QuickPen,
         Cursor::PenDrawing,
         Cursor::PenAdd,
         Cursor::PenDelete,

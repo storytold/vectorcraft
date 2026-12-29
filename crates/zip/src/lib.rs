@@ -2,7 +2,8 @@
 //! [`deflate`] deflates each file that gets smaller and stores the others.
 //!
 //! [`Archive`] reads the files of a ZIP archive, stored or deflated, as PKWARE's APPNOTE.TXT
-//! describes the format (<https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT>).
+//! describes the format (<https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT>), with the
+//! 64-bit (ZIP64) records of an archive over 4 GiB or with more files than 16 bits count.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -12,8 +13,12 @@ use std::io::{Read as _, Write as _};
 use flate2::Crc;
 
 mod input;
+mod zip64;
 
 use input::{Input, Packed, Records};
+use zip64::Directory;
+#[cfg(any(test, feature = "test-access"))]
+pub use zip64::with_zip64_records;
 
 /// The DOS date of every entry: 1980-01-01, the earliest a ZIP date can say (no clock on the web,
 /// and a fixed date keeps archives of the same files identical).
@@ -170,8 +175,6 @@ pub enum ReadError {
     NotZip,
     /// More files than the reader was asked to accept.
     TooManyFiles,
-    /// The archive needs the 64-bit (ZIP64) records, which the reader does not read.
-    Zip64,
     /// The file is encrypted.
     Encrypted(String),
     /// The file is compressed with a method other than stored (0) or deflated (8).
@@ -188,6 +191,10 @@ fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     bytes.get(at..)?.first_chunk().copied().map(u32::from_le_bytes)
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    bytes.get(at..)?.first_chunk().copied().map(u64::from_le_bytes)
 }
 
 /// One file of an archive, as its central directory record describes it.
@@ -214,20 +221,35 @@ pub struct Archive<'a> {
 impl<'a> Archive<'a> {
     /// The archive `zip`, with at most `max_files` files.
     pub fn open(zip: &'a [u8], max_files: usize) -> Result<Self, ReadError> {
-        Self::list(Input::Memory(zip), max_files)
+        Self::open_checked(zip, max_files, |_, _| Ok(()))
+    }
+
+    /// [`Self::open`], checking the entry count and estimated index bytes before allocating it.
+    pub fn open_checked(zip: &'a [u8], max_files: usize, check: impl FnOnce(usize, u64) -> Result<(), ReadError>) -> Result<Self, ReadError> {
+        Self::list(Input::Memory(zip), max_files, check)
     }
 
     /// The archive of `len` bytes that `read` gives in parts, with at most `max_files` files: `read`
     /// is asked for the bytes at an offset, by their number, and gives `None` when it can't read them.
     /// What it can't read counts as damaged, so a caller that wants the reason keeps it.
-    /// Opening reads the end of the archive (up to 64 KiB plus the fixed end record) and its list
-    /// of files. These reads can include bytes of files that weren't requested.
+    /// Opening reads the end of the archive (up to 64 KiB plus the fixed end record), its ZIP64 end
+    /// record when it needs one, and its list of files. These reads can include bytes of files that weren't requested.
     pub fn open_parts(len: u64, read: impl Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync + 'a, max_files: usize) -> Result<Self, ReadError> {
-        let len = usize::try_from(len).map_err(|_| ReadError::Damaged(String::new()))?;
-        Self::list(Input::Parts { len, read: Box::new(read) }, max_files)
+        Self::open_parts_checked(len, read, max_files, |_, _| Ok(()))
     }
 
-    fn list(zip: Input<'a>, max_files: usize) -> Result<Self, ReadError> {
+    /// [`Self::open_parts`], with the index check of [`Self::open_checked`].
+    pub fn open_parts_checked(
+        len: u64,
+        read: impl Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync + 'a,
+        max_files: usize,
+        check: impl FnOnce(usize, u64) -> Result<(), ReadError>,
+    ) -> Result<Self, ReadError> {
+        let len = usize::try_from(len).map_err(|_| ReadError::Damaged(String::new()))?;
+        Self::list(Input::Parts { len, read: Box::new(read) }, max_files, check)
+    }
+
+    fn list(zip: Input<'a>, max_files: usize, check: impl FnOnce(usize, u64) -> Result<(), ReadError>) -> Result<Self, ReadError> {
         let damaged = || ReadError::Damaged(String::new());
         // The end record is 22 bytes followed by a comment of at most 65535 bytes: the signature
         // whose comment ends the archive, else the last signature (the archive has bytes after it).
@@ -240,19 +262,17 @@ impl<'a> Archive<'a> {
             .find(|&at| u16_at(&tail, at + 20).map(usize::from) == Some(last - at))
             .or_else(|| candidates().next())
             .ok_or(ReadError::NotZip)?;
-        let count = u16_at(&tail, end + 10).ok_or_else(damaged)?;
-        let start = u32_at(&tail, end + 16).ok_or_else(damaged)?;
-        let directory_size = u32_at(&tail, end + 12);
-        if count == 0xFFFF || start == 0xFFFF_FFFF || directory_size == Some(0xFFFF_FFFF) {
-            return Err(ReadError::Zip64);
-        }
-        let end = tail_at + end;
+        let directory = tail.get(end..).and_then(|record| Directory::read(&zip, record, tail_at + end)).ok_or_else(damaged)?;
         drop(tail);
-        let count = usize::from(count);
-        if count > max_files {
-            return Err(ReadError::TooManyFiles);
+        let count = usize::try_from(directory.count).ok().filter(|count| *count <= max_files).ok_or(ReadError::TooManyFiles)?;
+        let start = usize::try_from(directory.start).map_err(|_| damaged())?;
+        let mut at = start;
+        // A record takes at least 46 bytes, so the rest of the archive bounds how many there can be.
+        let rest = zip.len().saturating_sub(at);
+        if count > rest / 46 {
+            return Err(damaged());
         }
-        let mut at = start as usize;
+        check(count, index_bytes(count, rest))?;
         let mut entries = Vec::with_capacity(count);
         let mut records = Records::new(&zip);
         for _ in 0..count {
@@ -260,26 +280,31 @@ impl<'a> Archive<'a> {
             let short = |off: usize| u16_at(record, off).ok_or_else(damaged);
             let long = |off: usize| u32_at(record, off).ok_or_else(damaged);
             let (name_len, extra, comment) = (usize::from(short(28)?), usize::from(short(30)?), usize::from(short(32)?));
-            let mut entry = Entry {
-                name: String::new(),
-                flags: short(8)?,
-                method: short(10)?,
-                crc: long(16)?,
-                packed: long(20)? as usize,
-                size: long(24)? as usize,
-                local: long(42)? as usize,
-            };
+            let (flags, method, crc) = (short(8)?, short(10)?, long(16)?);
+            let fields = [long(24)?, long(20)?, long(42)?];
             let name_at = at.checked_add(46).ok_or_else(damaged)?;
-            entry.name = String::from_utf8_lossy(records.get(name_at, name_len).ok_or_else(damaged)?).into_owned();
-            entries.push(entry);
+            let name = String::from_utf8_lossy(records.get(name_at, name_len).ok_or_else(damaged)?).into_owned();
+            // The extra fields are read only for a value that the record has no room for.
+            let extra_len = if fields.contains(&u32::MAX) { extra } else { 0 };
+            let held = records.get(name_at + name_len, extra_len).ok_or_else(damaged)?;
+            // A value past what this device can address is past the archive too, and reading the file fails.
+            let [size, packed, local] = zip64::values(held, fields).map(|value| usize::try_from(value).unwrap_or(usize::MAX));
+            entries.push(Entry { name, flags, method, crc, packed, size, local });
             at = name_at.checked_add(name_len + extra + comment).ok_or_else(damaged)?;
+        }
+        // A count of 65,535 can also be one that a damaged ZIP64 record was to give: a file more is listed then.
+        if count == usize::from(u16::MAX)
+            && directory.start.checked_add(directory.size).is_some_and(|end| (at as u64) < end)
+            // A record that can't be read may be that file.
+            && records.get(at, 4).is_none_or(|record| u32_at(record, 0) == Some(0x0201_4b50))
+        {
+            return Err(damaged());
         }
         let mut names = HashMap::with_capacity(count);
         for (i, e) in entries.iter().enumerate() {
             names.entry(e.name.to_ascii_lowercase()).or_insert(i);
         }
-        let start = start as usize;
-        let joined = directory_size.and_then(|size| start.checked_add(size as usize)) == Some(end);
+        let joined = directory.start.checked_add(directory.size) == Some(directory.end as u64);
         Ok(Self { zip, entries, names, directory: joined.then_some(at - start) })
     }
 
@@ -290,9 +315,10 @@ impl<'a> Archive<'a> {
         self.directory
     }
 
-    /// The bytes by which the archive's files are larger packed than unpacked, added up.
+    /// The bytes by which the archive's files are larger packed than unpacked, added up to at most
+    /// [`u64::MAX`].
     pub fn padding(&self) -> u64 {
-        self.entries.iter().map(|e| e.packed.saturating_sub(e.size) as u64).sum()
+        self.entries.iter().fold(0, |padding, e| padding.saturating_add(e.packed.saturating_sub(e.size) as u64))
     }
 
     /// The file `name`, matched in any ASCII case.
@@ -344,7 +370,9 @@ impl<'a> Archive<'a> {
             0 if e.packed != e.size => return Err(damaged()),
             0 => self.zip.get(start, e.packed).ok_or_else(damaged)?.into_owned(),
             8 => {
-                let mut out = Vec::with_capacity(e.size);
+                // Deflated data unpacks to at most 1,032 times its size, whatever the archive says
+                // (<https://zlib.net/zlib_tech.html>).
+                let mut out = Vec::with_capacity(e.size.min(e.packed.saturating_mul(1032)));
                 let packed = Packed { input: &self.zip, at: start, end };
                 flate2::read::DeflateDecoder::new(packed).take((max as u64).saturating_add(1)).read_to_end(&mut out).map_err(|_| damaged())?;
                 if out.len() > max {
@@ -361,6 +389,13 @@ impl<'a> Archive<'a> {
         }
         Ok(Some(bytes))
     }
+}
+
+/// Estimates room for the entries, hash table, and both copies of the names after UTF-8 decoding.
+fn index_bytes(count: usize, directory: usize) -> u64 {
+    let names = directory.saturating_sub(count.saturating_mul(46)).min(count.saturating_mul(u16::MAX as usize));
+    let entry = size_of::<Entry>() + 3 * (size_of::<(String, usize)>() + 1);
+    (count as u64).saturating_mul(entry as u64).saturating_add((names as u64).saturating_mul(8))
 }
 
 /// The entries of an archive written by [`store`] or [`deflate`] (read through its central

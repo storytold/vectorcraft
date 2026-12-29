@@ -15,7 +15,7 @@ use craft::behavior::{IconId, Selection, SelectionModel as _};
 use craft::keymap::Mods;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, DropAt, DropPlace, Entry, ListDrag, MemoProps, PopupKind, Props as _, SelectMode, Show as _, ShowContainer as _, Trigger,
+    Bind, DropAt, DropPlace, Entry, ListDrag, MemoProps, PopupKind, Props as _, SelectMode, Show as _, ShowContainer as _, Sizing, Trigger,
 };
 use craft::ui::display::Divider;
 use craft::ui::form::Field;
@@ -388,8 +388,8 @@ const AT_START: usize = 4;
 /// The panel: the document's symbols in a preset browser, over the footer's actions.
 ///
 /// A click makes a symbol current and a double click edits it; a symbol drags out to the canvas,
-/// onto New Symbol (duplicated) or onto Delete Symbol. Art dragged off the canvas and dropped on the
-/// list becomes a symbol (Shift at the release keeps the art as ordinary art); dropped on a symbol
+/// onto New Symbol (duplicated) or onto Delete Symbol. Art dragged off the canvas and dropped on
+/// the panel's body becomes a symbol (Shift at the release keeps the art as ordinary art); dropped on a symbol
 /// with Alt it redefines that symbol in one undo step, and Alt+Shift also keeps the art.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((doc, revision, uid, reverts, has_sel)) =
@@ -440,9 +440,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .collection_body()
         .footer(|ui, _| *footer.borrow_mut() = Some(FooterBar::actions(actions.clone()).at_start(AT_START).show_footer(ui)))
         .show(ui, |ui, _| {
-            // Art dropped anywhere on the list becomes a symbol; dropped on a symbol, the browser's
-            // own target takes it.
-            DropAction::<PanelDrag>::new(move |drag| art_of(drag, uid, reverts).is_some()).show(ui, |ui, _| {
+            // Art dropped anywhere in the panel's body becomes a symbol, in the blank space beside and below the
+            // symbols or the empty message too; dropped on a symbol, the browser's own target takes it.
+            let art = DropAction::<PanelDrag>::new(move |drag| art_of(drag, uid, reverts).is_some()).sizing(Sizing::Fill);
+            art.show(ui, |ui, _| {
                 // With no symbols the body says how to make one, as the other panels' empty states do.
                 if doc.symbols.is_empty() {
                     super::empty_state(ui, ICON, tl!("No symbols in this document"), tl!("Select art and click New Symbol to make one."));

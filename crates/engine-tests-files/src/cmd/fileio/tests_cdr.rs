@@ -16,7 +16,7 @@ fn every_version_opens_as_editable_art() {
         let r = open_bytes(&mut s, "drawing.cdr", &synth::sample_file(version, version >= 700), None).unwrap();
         assert_eq!(r["format"], "cdr", "{version}");
         let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-        assert!(w.iter().any(|w| w.contains("CDR blends, drop shadows")), "{version}: {w:?}");
+        assert!(w.iter().any(|w| w.contains("CDR drop shadows, extrusions")), "{version}: {w:?}");
         let doc = &s.doc().unwrap().doc;
         assert_eq!(doc.artboards.len(), 1);
         assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0));
@@ -61,7 +61,7 @@ fn versions_1_and_2_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.len() == 1 && w[0].contains("CDR blends, drop shadows"), "{w:?}");
+            assert!(w.len() == 1 && w[0].contains("CDR drop shadows, extrusions"), "{w:?}");
         }
         assert_eq!(detect("drawing.cdt", &bytes).map(|f| f.id), Some("cdt"));
         let doc = &s.doc().unwrap().doc;
@@ -193,7 +193,7 @@ fn a_drawing_the_open_left_things_out_of_is_not_written_over_unasked() {
     std::fs::write(&src, &original).unwrap();
     let mut s = Session::new();
     let opened = s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
-    assert!(opened["warnings"].to_string().contains("CDR blends, drop shadows"), "{opened}");
+    assert!(opened["warnings"].to_string().contains("CDR drop shadows, extrusions"), "{opened}");
     let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg" })).unwrap_err().to_string();
     assert!(e.contains("acknowledgeLoss"), "{e}");
     assert_eq!(std::fs::read(&src).unwrap(), original);

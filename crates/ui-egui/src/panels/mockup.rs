@@ -58,9 +58,10 @@ fn depth_picture(app: &VectorcraftApp, mockup: u64) -> Option<NodeId> {
     images.next().filter(|_| images.next().is_none())
 }
 
+/// Draws the panel: Make Mockup, and the settings of the selected Mockup or how to make one.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let selected = vectorcraft_engine::cmd::mockup::selected_mockup(&app.session);
-    if button(ui, tl!("Make Mockup"), selected.is_none() && crate::menus::enabled(app, "object.mockup.make")) {
+    if button(ui, tl!("Make Mockup"), crate::menus::enabled(app, "object.mockup.make")) {
         app.run("object.mockup.make", json!({})).ok();
     }
     let info = selected.and_then(|id| app.session.execute("object.mockup.info", &json!({ "id": id.0 })).ok());
@@ -136,7 +137,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
-/// The places of the surface's corners from the rulers' origin, as the canvas handles set them.
+/// The places of the surface's corners from the rulers' origin, as the canvas handles set them. They
+/// are all dimmed when a corner has no place on the page, as past the vanishing line of a distorted
+/// photo.
 fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, target: IdSalt, info: &Value) {
     let labels = [
         [tl!("Top Left X:"), tl!("Top Left Y:")],
@@ -145,12 +148,13 @@ fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, target: IdSalt, info: &V
         [tl!("Bottom Left X:"), tl!("Bottom Left Y:")],
     ];
     let (origin, lengths) = (app.ruler_origin(), general_lengths(app));
+    let placed = info["corners"].as_array().is_some_and(|corners| !corners.iter().any(Value::is_null));
     FieldGroup::new(tl!("Corners")).show(ui, |ui, _| {
         for (corner, labels) in labels.into_iter().enumerate() {
             for (axis, (label, zero)) in labels.into_iter().zip([origin.x, origin.y]).enumerate() {
                 Field::new(label).show(ui, |ui, _| {
                     let now = info["corners"][corner][axis].as_f64().map(|v| v - zero);
-                    let out = NumberField::length(label, Bind::given(now), lengths).edit_target(target).show(ui);
+                    let out = NumberField::length(label, Bind::given(now), lengths).enabled(placed).edit_target(target).show(ui);
                     apply_number(app, &out.edit, |app, v, phase| {
                         let mut corners = info["corners"].clone();
                         corners[corner][axis] = json!(v + zero);

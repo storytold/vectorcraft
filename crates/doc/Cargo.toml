@@ -22,6 +22,8 @@ visual-box-count = []
 # `vectorcraft_doc::cmyk::with_image_room` for other crates' tests (dev-dependencies only).
 # It also gives `with_max_raster_alloc` and `source::with_free`.
 image-room = []
+# `vectorcraft_doc::live::with_max_generated` for other crates' tests (dev-dependencies only).
+generated-limit = []
 
 [dependencies]
 craft-geom = { workspace = true }
@@ -60,6 +62,6 @@ jpeg-encoder = { workspace = true }
 proptest = { workspace = true }
 # The files `source`'s tests read. Already in Cargo.lock (vectorcraft-format), so this adds no new crate.
 tempfile = "3"
-# The counters vectorcraft-ui-egui's tests turn on, also when this crate is tested without
-# vectorcraft-ui-egui (`cargo xtask ci shard`).
-vectorcraft-doc = { path = ".", features = ["swatch-scans", "visual-box-count"] }
+# The counters and the limit that the tests of vectorcraft-ui-egui and the engine turn on, also when this
+# crate is tested without them (`cargo xtask ci shard`).
+vectorcraft-doc = { path = ".", features = ["swatch-scans", "visual-box-count", "generated-limit"] }

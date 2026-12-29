@@ -21,14 +21,17 @@ fn read_saved(app: &mut VectorcraftApp) -> Prefs {
         Value::Null => return Prefs::default(),
         _ => {
             log::warn!("the saved engine preferences are not a table, so they are not read");
-            app.status("The saved preferences could not be read, so the defaults are used");
+            app.status_first("The saved preferences could not be read, so the defaults are used");
             return Prefs::default();
         }
     };
     if !unread.is_empty() {
         let notes: Vec<String> = unread.iter().map(unread_preference_warning).collect();
         log::warn!("saved preferences with a value that can't be read: {}", unread_preferences_log(&unread));
-        app.status_with_command_warnings(&notes.iter().map(String::as_str).collect::<Vec<_>>());
+        // Each goes before the ones already shown, so the last goes first.
+        for note in notes.into_iter().rev() {
+            app.status_first(note);
+        }
     }
     prefs
 }

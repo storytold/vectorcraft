@@ -5131,6 +5131,36 @@ fn expanded_symbol_art_keeps_the_opacity_of_its_pieces_in_a_saved_file() {
     assert_eq!(pieces(&saved), [0.5], "saved and opened again");
 }
 
+/// The document after Expand Envelope on a placed file, scaled to 200% and turned by `angle`, that holds
+/// a red 10 × 50 pt rectangle with a Transform effect of `params`.
+fn expanded_transform_effect(dir: &Folder, params: &Value, angle: f64) -> Arc<Document> {
+    let mut d = Document::new(100.0, 50.0);
+    let mut art = rect(502, 0.0, 10.0, look(RED));
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: params.clone(), visible: true });
+    d.raise_next_id(1000);
+    let src = dir.file("transform.vectorcraft");
+    write_with_effect(&src, d, art, "path");
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200})).unwrap();
+    s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+    s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    s.execute("object.envelope.expand", &json!({})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    assert!(!doc.has_placed());
+    doc
+}
+
+/// The params of every effect on the objects of `doc`.
+fn effect_params(doc: &Document) -> Vec<Value> {
+    let mut effects = vec![];
+    doc.walk(|n| effects.extend(n.appearance.effects.iter().map(|e| e.params.clone())));
+    effects
+}
+
 /// A Transform effect that Expand Envelope leaves live on the art of a turned placed document shows
 /// its move in the values that can be edited, with Random on and for a move over the longest one.
 #[test]
@@ -5138,41 +5168,53 @@ fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Folder::new("placed-expanded-transform");
     // Placing takes only the art that draws on the artboard. With a copy, the object stays there and
-    // the copy takes the long move.
-    let (random, long) = (json!({"moveH": 80, "scaleH": 150, "random": true}), json!({"moveH": 1.0e7, "copies": 1}));
-    for (i, params) in [random, long].into_iter().enumerate() {
-        for (angle, scale) in [(30.0_f64, 200), (90.0, 200)] {
-            let mut d = Document::new(100.0, 50.0);
-            let mut art = rect(502, 0.0, 10.0, look(RED));
-            art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: params.clone(), visible: true });
-            d.raise_next_id(1000);
-            let src = dir.file(&format!("move{i}.vectorcraft"));
-            write_with_effect(&src, d, art, "path");
-
-            let mut s = session();
-            let id = place(&mut s, &src);
-            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-            s.execute("object.scale", &json!({"sx": scale})).unwrap();
-            s.execute("object.rotate", &json!({"angle": angle})).unwrap();
-            s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
-            s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
-            s.execute("object.envelope.expand", &json!({})).unwrap();
-            let doc = &s.doc().unwrap().doc;
-            assert!(!doc.has_placed());
-            let mut effects = vec![];
-            doc.walk(|n| effects.extend(n.appearance.effects.iter().map(|e| e.params.clone())));
+    // the copy takes the long move. A scale of one axis stays live only at quarter turns.
+    let scaled = json!({"moveH": 80, "scaleH": 150, "random": true});
+    let (turned, long) = (json!({"moveH": 80, "rotate": 40, "random": true}), json!({"moveH": 1.0e7, "copies": 1}));
+    for (params, angles) in [(scaled, &[90.0_f64][..]), (turned, &[30.0, 90.0]), (long, &[30.0, 90.0])] {
+        for &angle in angles {
+            let effects = effect_params(&expanded_transform_effect(&dir, &params, angle));
             let [e] = effects.as_slice() else { panic!("{params}, turned by {angle}: one effect stays: {effects:?}") };
             for hidden in ["moveMap", "scaleSharesSwapped"] {
                 assert!(e.get(hidden).is_none(), "turned by {angle}: {e} has {hidden}");
             }
-            // The scale of the random effect has a reference point, which the bounds of turned art miss.
-            assert_eq!(e.get("referenceMap").is_some(), i == 0 && angle == 30.0, "turned by {angle}: {e}");
+            // The turn of the random effect has a reference point, which the bounds of turned art miss.
+            assert_eq!(e.get("referenceMap").is_some(), params["random"] == true && angle == 30.0, "turned by {angle}: {e}");
             let (h, v) = (e["moveH"].as_f64().unwrap().abs(), e["moveV"].as_f64().unwrap().abs());
             let (sin, cos) = angle.to_radians().sin_cos();
             let across = (h * sin - v * cos).abs();
             assert!(h.max(v) > 0.0 && across < 1e-6 * h.max(v), "turned by {angle}: {e} does not move along the turned axis");
         }
     }
+}
+
+/// A Transform effect that scales one axis needs a skew on art turned by 30°, which the effect does
+/// not have: Expand Envelope gives the shape that the effect draws in the file, turned.
+#[test]
+fn expanded_placed_art_keeps_the_shape_of_a_scale_that_a_turn_would_skew() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-expanded-scale");
+    let doc = expanded_transform_effect(&dir, &json!({"scaleH": 150}), 30.0);
+    assert_eq!(effect_params(&doc), Vec::<Value>::new());
+    let mut paths = vec![];
+    doc.walk(|n| paths.extend(n.path_data().filter(|_| n.appearance.fill().is_some_and(|f| !f.paint.is_none())).cloned()));
+    let [path] = paths.as_slice() else { panic!("one filled path: {paths:?}") };
+    let [outline] = path.subpaths.as_slice() else { panic!("one outline: {path:?}") };
+    let (sin, cos) = 30.0_f64.to_radians().sin_cos();
+    // The lengths of the sides along and across the turned axis.
+    let (mut along, mut across) = (0.0, 0.0);
+    for (i, a) in outline.anchors.iter().enumerate() {
+        let side = outline.anchors[(i + 1) % outline.anchors.len()].p - a.p;
+        let (x, y) = (side.x.abs(), side.y.abs());
+        if (x * sin - y * cos).abs() < 1e-6 {
+            along += side.hypot();
+        } else {
+            assert!((x * cos - y * sin).abs() < 1e-6, "a side is skewed: {side:?}");
+            across += side.hypot();
+        }
+    }
+    // Twice the size of the file's rectangle, 10 pt wide before the effect and 50 pt high.
+    assert!((along - 60.0).abs() < 1e-6 && (across - 200.0).abs() < 1e-6, "{along} along, {across} across");
 }
 
 /// The effects on the path of type, and on that path's fill, take the scale of the placement.
@@ -7702,6 +7744,8 @@ fn flattening_a_clipping_layer_keeps_its_hidden_objects_and_guides() {
             let holders = d.ancestry(id).unwrap();
             assert!(holders.iter().any(|a| d.node(*a).unwrap().clips()), "a path made into a guide stays clipped");
         }
+        let kept = d.node(d.parent_of(hidden[2]).unwrap()).unwrap();
+        assert_eq!(kept.clipping_path_index(), Some(kept.children().unwrap().len() - 1), "the clipping path lies on top");
         for (x, y) in [(200, 95), (200, 150), (20, 20)] {
             assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "at {x}, {y}");
         }
@@ -8378,6 +8422,40 @@ fn flattening_a_nested_clipping_layer_keeps_its_art_out_of_the_sublayer_above() 
         assert_eq!(objects_in(d, id), 1, "each sublayer keeps flat art of its own");
     }
     assert_eq!(d.parent_of(below_id), Some(lower), "the art below keeps its layer");
+}
+
+/// A clipping layer in another one is flattened with it when both clipping paths, on top of what they
+/// clip, paint something see-through.
+#[test]
+fn flattening_a_clipping_layer_takes_in_the_clipping_layer_below_its_clipping_path() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let see_through_clip = |d: &mut Document, rect| {
+        let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::None, red, 20.0));
+        clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+        clip.set_clipping_path(true);
+        Arc::new(clip)
+    };
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+    let mut inner = Node::layer(d.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(1));
+    *inner.children_mut().unwrap() = vec![Arc::new(art), see_through_clip(d, Rect::new(150.0, 130.0, 250.0, 170.0))];
+    inner.set_clips(true);
+    let outer_clip = see_through_clip(d, Rect::new(100.0, 100.0, 300.0, 200.0));
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let layer = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(inner), outer_clip];
+    l.set_clips(true);
+    let preview = s.execute("flattener.preview", &json!({"ids": [layer.0]})).unwrap();
+    assert_eq!(preview["counts"]["transparentObjects"], 1, "the inner layer counts with the outer one: {preview}");
+    let before = picture(&s);
+    s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+    let after = picture(&s);
+    for (x, y) in [(200, 95), (200, 125), (200, 150), (20, 20)] {
+        assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "at {x}, {y}");
+    }
+    assert!(!s.doc().unwrap().doc.node(layer).unwrap().clips(), "the outer clipping layer was flattened");
 }
 
 /// Hidden sublayers, template and non-printing ones too, do not keep a clipping layer from being

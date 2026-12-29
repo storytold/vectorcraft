@@ -56,6 +56,8 @@ heic-rs = { version = "=0.1.4", default-features = false, features = ["std"], op
 # The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
 heic-rs = { version = "=0.1.4", default-features = false, features = ["std", "parallel"], optional = true }
 rayon = { version = "1.12", optional = true }
+# The parts of a large turned TIFF until its rows are put together.
+tempfile = "3"
 
 [dev-dependencies]
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
@@ -73,7 +75,8 @@ craft-cdr = { workspace = true, features = ["synth"] }
 crc32fast = { workspace = true }
 # Files on disk for the tests of the readers that take parts of them.
 tempfile = "3"
-# JPEG XL files for the `.jxl` tests.
+# JPEG XL files for the `.jxl` tests. craft-jxl writes the ones with an ICC profile.
+craft-jxl = { workspace = true }
 zune-core = { workspace = true }
 zune-jpegxl = { workspace = true }
 

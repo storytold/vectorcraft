@@ -2708,7 +2708,8 @@ fn message_scan_reads_tool_statuses() {
     use vectorcraft_tools::builder::{NO_REGION, SELECT_ALL_PATHS};
     use vectorcraft_tools::objects_on_path::{CLICK_PATH, SELECT_OBJECTS};
     let messages = tool_statuses();
-    for status in [CLICK_PATH, SELECT_OBJECTS, NO_REGION, SELECT_ALL_PATHS, "Click a path or compound path to fill with the selected shapes"] {
+    let literal = "Click a path, compound path, text object or image to fill with the selected shapes";
+    for status in [CLICK_PATH, SELECT_OBJECTS, NO_REGION, SELECT_ALL_PATHS, literal] {
         assert!(messages.contains(status), "{status}");
     }
     for other in ["`space` must be doc or screen", "tool `{_1}`: {e}", "a Shape Builder merge gate is already waiting on this thread"] {
@@ -3082,7 +3083,8 @@ const MESSAGE_MARKERS: &[&str] = &[".status(", "ui.status = ", "status = ", "Oth
 /// `.type_error(msg)`, `.throw(kind, msg)` and the XPath evaluator's `.error(msg)`, with the reasons
 /// it gives for a property it cannot define or assign (`.reject_bool(throw, key, why)` and
 /// `.reject(throw, key, why)`), and the interface's `unavailable(tool, reason)` (a tool's place that
-/// no toolbar can show, which Help puts in the status bar) and `let label = format!(…)`, the name of a job
+/// no toolbar can show, which Help puts in the status bar) and `let label = format!(…)`, also as
+/// `let label = if converts { format!(…)` for a drawing that is converted first, the name of a job
 /// that the status bar and the progress window show with `…` after it (`opening.rs`, `io/save.rs`). A helper that starts with `.` is a method of any receiver; any other
 /// is a function, not a type's own function of the same name (`Grays::param(C, p)`).
 const ERROR_HELPERS: &[(&str, &str, usize)] = &[
@@ -3108,6 +3110,7 @@ const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("js", ".reject(", 2),
     ("ui-egui", "unavailable(", 1),
     ("ui-egui", "let label = format!(", 0),
+    ("ui-egui", "let label = if converts { format!(", 0),
 ];
 
 /// Error variants whose first argument is a name, not a message: a command id

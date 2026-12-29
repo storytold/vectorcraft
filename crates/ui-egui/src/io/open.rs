@@ -1,3 +1,4 @@
+use vectorcraft_engine::cmd::mojikumi_sets;
 use vectorcraft_engine::cmd::plugin::InstallApproval;
 use vectorcraft_plugins::permissions;
 pub(crate) use vectorcraft_ui_dialogs::io::open::EXPORT_PRESETS;
@@ -21,7 +22,7 @@ const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vectorcraft", "drawcraft"
 
 /// Open bytes of any readable format as a new document (templates open untitled); swatch and
 /// graphic style library files open in the library panel, Libraries panel files are added to it,
-/// flattener, PDF, print, perspective grid and export presets files are imported, a shortcut set another
+/// flattener, PDF, print, perspective grid and export presets, composite fonts and Mojikumi sets are imported, a shortcut set another
 /// app saved (`.kys`) opens Import Shortcut Set, and a script written for the reference app
 /// (`.js`, `.mjs`, `.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
 /// a document opened now (its `warnings` say what didn't come in as it was), `{dialog}` for a
@@ -60,6 +61,9 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, pa
         return dialogs::tracing_presets::open_file(app, bytes).map(|_| Value::Null);
     }
     if let Some(OpensAs::Presets { import, what }) = opens {
+        if import == mojikumi_sets::IMPORT && bytes.len() > mojikumi_sets::MAX_FILE_BYTES {
+            return Err(tl!("the file is larger than 4 MB").into());
+        }
         import_presets(app, import, what, serde_json::json!({"dataBase64": vectorcraft_format::base64_encode(bytes)}))?;
         return Ok(Value::Null);
     }
@@ -110,8 +114,8 @@ pub enum OpensAs {
     ShortcutSet,
     /// A script written for the reference app: checked without running it (Check Script…).
     Script,
-    /// Flattener, PDF, print, perspective grid or export presets: imported with command `import`, and
-    /// `what` names them in the status bar.
+    /// Flattener, PDF, print, perspective grid or export presets, composite fonts or Mojikumi sets:
+    /// imported with command `import`, and `what` names them in the status bar.
     Presets { import: &'static str, what: &'static str },
     /// A Libraries panel file: added to the Libraries panel as a new library.
     Library,
@@ -124,11 +128,13 @@ pub enum OpensAs {
 }
 
 /// Run presets command `import` with `p` (the file) and say in the status bar which presets
-/// (`what`) it added → its result.
+/// (`what`) it added, then its `warnings` → its result.
 pub(crate) fn import_presets(app: &mut VectorcraftApp, import: &str, what: &str, p: Value) -> Result<Value, String> {
     let r = app.run(import, p)?;
-    let names: Vec<&str> = r["imported"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    app.status(format!("Imported {what}: {}", names.join(", ")));
+    let texts = |key: &str| r[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+    let names = texts("imported").join(", ");
+    let imported = if names.is_empty() { format!("No new {what}") } else { format!("Imported {what}: {names}") };
+    app.status([vec![imported.as_str()], texts("warnings")].concat().join("; "));
     Ok(r)
 }
 
@@ -146,6 +152,7 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
         (vectorcraft_engine::cmd::TRACE_PRESET_EXTS, "imageTrace.presets.import", "tracing presets"),
         (fileio::SCREEN_EXPORT_PRESET_EXTS, "document.exportPresets.import", EXPORT_PRESETS),
         (vectorcraft_engine::cmd::compositefonts::EXTS, "type.compositeFonts.import", "composite fonts"),
+        (mojikumi_sets::EXTS, mojikumi_sets::IMPORT, "Mojikumi sets"),
     ];
     if vectorcraft_engine::cmd::plugin::EXTS.contains(&ext.as_str()) {
         Some(OpensAs::Plugin)
@@ -226,7 +233,18 @@ pub(crate) fn open_document_then(
 
 /// [`open_document`] of `file`, opened at `path` and left on disk for a reader that takes parts of it.
 pub(crate) fn open_document_on_disk(app: &mut VectorcraftApp, path: &str, file: &OpenFile, p: &Value) -> Result<Value, String> {
-    open_document_read(app, Some(path.to_string()), p, None, |from, p, update_links, low_res_proxy_eps| {
+    open_document_on_disk_then(app, path, file, p, None)
+}
+
+/// [`open_document_on_disk`] with a completion that runs only after the document opens successfully.
+pub(crate) fn open_document_on_disk_then(
+    app: &mut VectorcraftApp,
+    path: &str,
+    file: &OpenFile,
+    p: &Value,
+    then: Option<crate::opening::Then>,
+) -> Result<Value, String> {
+    open_document_read(app, Some(path.to_string()), p, then, |from, p, update_links, low_res_proxy_eps| {
         fileio::read_open_file_for_open(path, file, from, p, update_links, low_res_proxy_eps, true)
     })
 }
@@ -1065,8 +1083,10 @@ pub(crate) fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> R
 }
 
 /// Brings the tab open from the file at `path`, asked for with `document.open`'s params `p`, to the front
-/// as File › Open does; false when no tab is ([`document_index_for_path`]).
+/// as File › Open does; false when no tab is ([`document_index_for_path`]). A path that may not be read is
+/// an error, whether or not a tab is open from it.
 pub(crate) fn show_open(app: &mut VectorcraftApp, path: &str, p: &Value) -> Result<bool, String> {
+    vectorcraft_engine::file_access::check_read(path)?;
     let canonical = std::fs::canonicalize(path).ok();
     if document_index_for_path(app, path, canonical.as_deref(), p).is_none() {
         return Ok(false);
@@ -1113,7 +1133,9 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
             return Err(vectorcraft_plugins::import::too_large().to_string());
         }
     }
-    let bytes = head(path, limit + 1)?;
+    // Without a limit nothing has to be known before the whole file is read.
+    let Some(past) = limit.checked_add(1) else { return read(app, path) };
+    let bytes = head(path, past)?;
     if bytes.len() <= limit {
         return Ok(bytes);
     }
@@ -1151,15 +1173,15 @@ fn document_in_parts(path: &str, file: &OpenFile, p: &Value) -> Result<bool, Str
 
 /// The file at `path` to open with `document.open`'s params `p`, left on disk when a built-in reader
 /// or an importer plug-in takes it in parts ([`probe`]). If `ask_options` is true, a text file that needs
-/// import options and a DXF or DWG drawing up to [`fileio::MAX_HELD_DRAWING`] are read whole so the dialog can
-/// keep their bytes.
+/// import options and a DXF or DWG drawing, each up to [`fileio::MAX_HELD_DRAWING`], are read whole so the
+/// dialog can keep their bytes.
 fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value, ask_options: bool) -> Result<Option<OpenFile>, String> {
     // An importer that was named reads the file whatever else it could open as.
     let named = p.get("importer").is_some_and(|importer| !importer.is_null());
     probe(app, path, |file| {
         let head = file.head();
         if ask_options && dialogs::text_import::asks(app, path, head, p) {
-            return Ok(false);
+            return Ok(dialogs::text_import::stays_on_disk(file) && document_in_parts(path, file, p)?);
         }
         let imports = (named || opens_as_content(path, head).is_none()) && fileio::imports_in_parts(path, head, file.len(), p);
         let held = || ask_options && dialogs::dxf_import::is_drawing(path, head) && !dialogs::dxf_import::stays_on_disk(path, file);
@@ -1256,6 +1278,12 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         note_recent(app, path);
         return Ok(Value::Null);
     }
+    // An `.mjk` file is read by its import command, up to its size limit.
+    if let Some(OpensAs::Presets { import: mojikumi_sets::IMPORT, what }) = opens_as(path) {
+        import_presets(app, mojikumi_sets::IMPORT, what, json!({ "path": path }))?;
+        note_recent(app, path);
+        return Ok(Value::Null);
+    }
     // A JavaScript plug-in's manifest is read by `plugin.install {path}`, with the script it names.
     if opens_as(path) == Some(OpensAs::Plugin) && vectorcraft_plugins::registry::is_js_package(std::path::Path::new(path)) {
         install_module(app, json!({ "path": path }))?;
@@ -1274,7 +1302,8 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
             dialogs::dxf_import::convert_in_background(app, path, &Held::OnDisk(Arc::new(file)), from, None);
             return Ok(Value::Null);
         }
-        // A large drawing, and a PSD file with several layers or with slices, ask for their import options first.
+        // A large drawing or text file, and a PSD file with several layers or with slices, ask for their
+        // import options first.
         let Some(file) = dialogs::import_opens::offer_on_disk(app, path, file, p) else { return Ok(Value::Null) };
         if background {
             let params = dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
@@ -1385,6 +1414,26 @@ fn a_confined_open_checks_the_file_that_was_opened() {
     }
 }
 
+/// Looking for the tab of a file outside the read root is refused, as reading the file is.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_confined_look_for_an_open_tab_checks_the_path() {
+    use vectorcraft_engine::file_access::{AutomationRoots, check_read, confine};
+    let dir = vectorcraft_testkit::TempDir::new("open-tab-checks");
+    for folder in ["in", "outside"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        std::fs::write(dir.join(folder).join("a.pdf"), folder).unwrap();
+    }
+    let roots = AutomationRoots::new(&[&dir.join("in")], &[]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    let inside = dir.join("in").join("a.pdf").to_string_lossy().into_owned();
+    let outside = dir.join("outside").join("a.pdf").to_string_lossy().into_owned();
+    let refusal = confine(roots.as_ref(), || check_read(&outside)).unwrap_err();
+    assert_eq!(confine(roots.as_ref(), || show_open(&mut app, &outside, &Value::Null)), Err(refusal));
+    assert_eq!(confine(roots.as_ref(), || show_open(&mut app, &inside, &Value::Null)), Ok(false));
+    assert_eq!(show_open(&mut app, &outside, &Value::Null), Ok(false), "a person's look is not checked");
+}
+
 #[test]
 fn a_changed_open_probe_stops_the_open() {
     let services = crate::Services {
@@ -1488,6 +1537,18 @@ fn a_zip_file_on_disk_is_a_drawing_or_a_material_by_its_members() {
         let found = open_in_parts(&app, &path.to_string_lossy(), &Value::Null, false).unwrap();
         assert_eq!(found.is_some(), on_disk, "{member}");
     }
+}
+
+#[test]
+fn a_file_without_a_limit_is_read_once() {
+    let services = crate::Services {
+        read: Some(Box::new(|_| Ok(b"AGD6.....".to_vec()))),
+        read_head: Some(Box::new(|_, max| panic!("a read of {max} bytes"))),
+        ..Default::default()
+    };
+    let app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    let limit = vectorcraft_doc::source::with_free(Some(8 << 30), None, fileio::freehand_input_limit);
+    assert_eq!(read_for_open(&app, "large.fh11", limit).unwrap(), b"AGD6.....");
 }
 
 #[test]

@@ -21,8 +21,10 @@ pub struct OpenedFile {
 }
 
 impl OpenedFile {
-    /// `file`, opened by `path`, with the real path the system gives the open file. What `path` leads
-    /// to by now doesn't matter.
+    /// `file`, opened by `path`, with the real path of the open file
+    /// ([`opened_path`](vectorcraft_plugins::registry::opened_path)). What `path` leads to by now doesn't
+    /// matter where the system names an open file. Elsewhere, as on FreeBSD, `path` is looked up again, and
+    /// the real path isn't known when it no longer leads to `file`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(file: std::fs::File, path: &str) -> Self {
         let real = vectorcraft_plugins::registry::opened_path(&file, std::path::Path::new(path)).ok();
@@ -207,13 +209,6 @@ pub struct Services {
     /// processor, recent commands and frame times, and the hang reports of this session and the
     /// one before). Without it the command copies the version only ([`crate::troubleshooting`]).
     pub troubleshooting: Option<Box<dyn Fn() -> String>>,
-    /// Preferences › ArtCraft Account and Window › Generate Image: the account service, where the sign-in and the pictures
-    /// are kept, and what opens the approval page (desktop). Without it the window has neither.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub artcraft: Option<crate::artcraft_account::ArtCraftHost>,
-    /// Image Trace's AI Enlarge: what enlarges a small picture on this computer (desktop). Without it, or without
-    /// `artcraft`, Image Trace has no such setting.
-    pub enlarger: Option<std::sync::Arc<dyn crate::ai_enlarge::PictureEnlarger>>,
 }
 
 /// The density of a display as far as the host has read it ([`Services::screen_ppi`]).

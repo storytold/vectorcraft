@@ -1,8 +1,8 @@
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Document, EDGE_NAME, EngineError, FACE_NAME, GapOptions, GapSize, LIVE_PAINT_NAME, Node, NodeId,
-    PathData, Point, Rect, Result, SOURCES_NAME, Selection, Session, SubPath, Value, b, bad, build_children, edge_near, face_at, finite,
-    fit_to_old_edge, ids_json, is_live_paint, json, lp_too_many, number_or, object_param, paint_from, po, point_param, repaint_from, replace_roots,
-    root_ids, source_nodes, source_shapes, switch_or, whole_root_ids,
+    PathData, Point, Rect, Result, SOURCES_NAME, Selection, Session, SubPath, Value, b, bad, build_children, checked_source_shapes, edge_near,
+    face_at, finite, fit_to_old_edge, ids_json, is_live_paint, json, lp_too_many, number_or, object_param, paint_from, po, point_param, repaint_from,
+    replace_roots, root_ids, source_nodes, source_shapes, switch_or, whole_root_ids,
 };
 use crate::cmd::edit::{check_editable, check_named_editable};
 use crate::cmd::shaper::editing_layer;
@@ -54,6 +54,7 @@ fn make_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId]) -> Result<
     let gid = d.alloc_id();
     let mut g = Node::group(gid, children);
     g.name = Some(LIVE_PAINT_NAME.into());
+    crate::cmd::object::mark_replacement(d, roots, &mut g);
     gather_text_wrap(&mut g);
     d.keep_template_sources(roots, |d| replace_roots(d, roots, vec![g]))?;
     crate::cmd::intertwine::check_placed(d, &[gid], "livePaint.make")?;
@@ -675,10 +676,10 @@ fn gap_options_json(o: GapOptions) -> Value {
     json!({ "detect": o.detect, "size": size, "points": o.size.points(), "color": format!("#{r:02x}{g:02x}{b:02x}") })
 }
 
-/// The gaps up to `options`' size wide among a Live Paint group's sources, or the work-limit
-/// status when the gap search passes its work limit.
-fn open_gaps(group: &Node, options: GapOptions) -> Result<Vec<[Point; 2]>> {
-    po::try_find_gaps(&source_shapes(&source_nodes(group)).0, options.size.points()).map_err(lp_too_many)
+/// Find gaps up to the chosen size after cutting the source paths to their masks.
+fn open_gaps(sources: &[Arc<Node>], options: GapOptions) -> Result<Vec<[Point; 2]>> {
+    let (shapes, _) = checked_source_shapes(sources)?;
+    po::try_find_gaps(&shapes, options.size.points()).map_err(lp_too_many)
 }
 
 /// The gaps `livePaint.info` and `livePaint.gapOptions` list for a Live Paint group with `options`,
@@ -740,7 +741,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
                 break;
             }
             // Close Gaps With Paths needs every gap, so past the work limit it stops with the status.
-            let (open, past) = if close { (open_gaps(old, options)?, false) } else { listed_gaps(old, options) };
+            let (open, past) = if close { (open_gaps(&source_nodes(old), options)?, false) } else { listed_gaps(old, options) };
             if close && !open.is_empty() {
                 same = false;
                 break;
@@ -765,7 +766,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
             let mut added = 0;
             if close {
                 // Close Gaps With Paths adds an unpainted line across each gap to the group's paths.
-                for gap in po::try_find_gaps(&source_shapes(&sources).0, options.size.points()).map_err(lp_too_many)? {
+                for gap in open_gaps(&sources, options)? {
                     let line = PathData::single(SubPath::polyline(&gap, false));
                     sources.push(Arc::new(Node::path(d.alloc_id(), line, Appearance::default())));
                     added += 1;
@@ -784,7 +785,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
             // The reply lists the gaps Info lists, with gapsLimited past the work limit. The lines
             // Close Gaps With Paths adds are searched too, so past the limit it stops with the status
             // and adds no path.
-            let (open, past) = if close { (open_gaps(&n, options)?, false) } else { listed_gaps(&n, options) };
+            let (open, past) = if close { (open_gaps(&source_nodes(&n), options)?, false) } else { listed_gaps(&n, options) };
             gaps.extend(open);
             limited |= past;
             changed.put(d, *g, vec![n])?;

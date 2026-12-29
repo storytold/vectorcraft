@@ -400,6 +400,19 @@ fn type_on_a_path_does_not_stack_warichu() {
     // spacing after the block may differ, since the block is shaped apart from the text after it).
     let placed = |l: &TextLayout| l.glyphs[..6].iter().map(|g| g.origin).collect::<Vec<_>>();
     assert_eq!(placed(&l), placed(&p));
+    // Turned characters take the room of their turned cells, as they do without the mark.
+    let turned = |st: CharStyle| {
+        let mut t = with_block("cdef", CharStyle { rotation: 30.0, ..st });
+        t.kind = plain.kind.clone();
+        layout(db(), &t)
+    };
+    let (l, p) = (turned(marked(20.0)), turned(style(20.0)));
+    let advances = |l: &TextLayout| l.glyphs[..5].iter().map(|g| g.advance).collect::<Vec<_>>();
+    let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+    assert!(same(&advances(&l), &advances(&p)), "{:?} {:?}", advances(&l), advances(&p));
+    assert!((advances(&l)[3] - advances(&layout(db(), &plain))[3]).abs() > 0.1, "the turned cell has another width");
+    let along = |l: &TextLayout| placed(l).iter().map(|o| o.x).collect::<Vec<_>>();
+    assert!(same(&along(&l), &along(&p)), "{:?} {:?}", along(&l), along(&p));
 }
 
 /// A line may break between two blocks with different settings, and a block longer than its line

@@ -512,7 +512,8 @@ pub fn insert_stop(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 /// Ungroup step holds `includeClipGroups` as General › Ungroup Keeps Clipping Masks sets it then,
 /// an Object › Repeat › Release step holds `selectShapesOnly` as General › Repeat › Select Only
 /// the Shapes When Releasing a Repeater sets it then, and a Convert to Artboards step holds `offset` as
-/// General › Artboards › Convert to Artboards Offset sets it then. The step keeps these values for playback.
+/// General › Artboards › Convert to Artboards Offset sets it then. An Effect › Path › Outline Stroke step holds
+/// `defaultOnArt: true`, as the journal records it. The step keeps these values for playback.
 /// A View or Window menu item that the app runs itself
 /// ([`crate::menus::plays_in_app`]) plays on its own, with no undo step. The place is as
 /// [`insert_stop`] takes it, and the step is selected as a stop is. A command and params that no such
@@ -558,6 +559,7 @@ pub fn insert_menu_item(app: &mut VectorcraftApp, p: &Value) -> Result<Value, St
     {
         fields.entry("offset").or_insert_with(|| json!(app.session.prefs.convert_to_artboards_offset));
     }
+    vectorcraft_engine::cmd::set_new_effect_step_defaults(command, &mut params);
     insert(app, p, ActionStep::new(command, params))
 }
 
@@ -849,6 +851,16 @@ pub fn delete_sets(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
         }
     }
     Ok(json!({ "deleted": at.len() }))
+}
+
+/// Copies one step with its flags and gives the copy its own art marks.
+pub(super) fn duplicate_step(app: &mut VectorcraftApp, action: usize, step: usize) -> Result<(), String> {
+    let source = app.ui.actions.action(action).ok_or("no such action")?;
+    let mut copy = source.steps.get(step).cloned().ok_or("no such action step")?;
+    vectorcraft_engine::action_art::rename_marks(&mut copy.params)?;
+    app.ui.actions.duplicate_step(action, step).map_err(list_error)?;
+    app.ui.actions.replace_step(action, step + 1, copy).map_err(list_error)?;
+    Ok(())
 }
 
 /// `ui.actionSet.duplicate {set?: index, action?: index}`: copies the action at index `action`

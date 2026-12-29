@@ -18,6 +18,7 @@ mod object;
 mod para_style;
 mod runs;
 mod source_lines;
+mod source_spacing;
 mod style_layers;
 mod tabs_lists;
 mod wrap;
@@ -49,6 +50,7 @@ pub use runs::PATH_LEAD_MAX;
 pub(crate) use runs::reverse_from_end;
 pub use runs::{INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, TextKind, TextRun, TextStyleDef, TypeAntiAlias};
 pub use source_lines::SourceLines;
+pub use source_spacing::{OpticalSpacing, SourceSpacing};
 pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
 pub use tabs_lists::{
     Bullet, DEFAULT_TAB_INTERVAL, LIST_HANGING_INDENT, LIST_LEVEL_INDENT, LIST_LEVELS, ListAlign, ListCounts, MAX_LIST_START, NumberStyle, ParaList,
@@ -180,10 +182,26 @@ pub struct TextObject {
     /// which draw it until its text is edited ([`FileFonts`]); `None` for other type.
     #[serde(default, rename = "fileFonts", skip_serializing_if = "Option::is_none")]
     pub file_fonts: Option<Box<FileFonts>>,
+    /// Composite fonts used by temporary text expanded from a linked file for flattening.
+    #[serde(skip)]
+    pub placed_composite_fonts: Option<crate::Shared<Vec<CompositeFont>>>,
     /// The lines the file this area type came from laid it out in, which it keeps until what decides
     /// them is edited ([`SourceLines`]); `None` for other type.
     #[serde(default, rename = "sourceLines", skip_serializing_if = "Option::is_none")]
     pub source_lines: Option<Box<SourceLines>>,
+    /// Area type in a frame that isn't a rectangle: a horizontal line is as wide as the frame is from
+    /// nine tenths of its cap height above its baseline down to the baseline, not across the font's
+    /// full ascent and descent. On for area type made in a new frame ([`Self::set_new_frame`]) or
+    /// read from an `.ai` file, off for documents from before it, and saved only when on. Editing
+    /// the type keeps it. A line beside a wrap object is measured across its full height either way.
+    /// Even without `capHeightLines`, lines kept from an `.ai` file (`sourceLines`) are measured by
+    /// their cap height until the type is edited.
+    #[serde(default, rename = "capHeightLines", skip_serializing_if = "crate::skip::is_default")]
+    pub cap_height_lines: bool,
+    /// The spacing the file this type came from set its characters with, which it keeps until its
+    /// text or what shapes it is edited ([`SourceSpacing`]); `None` for other type.
+    #[serde(default, rename = "sourceSpacing", skip_serializing_if = "Option::is_none")]
+    pub source_spacing: Option<Box<SourceSpacing>>,
     /// Threaded text: as [`Self::list_count`], the counts the earlier frames carry into this frame
     /// at list levels 2 on, level 2 first ([`ListCounts::from_parts`]). Empty when they are all 0,
     /// and the file saves them only when not empty. A file's longer list opens with the first 8.

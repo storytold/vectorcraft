@@ -1,0 +1,1 @@
+The font that EPS import keeps for type in fonts the file carries has the strictest license of the font programs its glyphs come from. A program whose glyphs all lie too far out to be written into that font no longer restricts it. Tests: `crates/eps-read/src/import/file_fonts.rs`.

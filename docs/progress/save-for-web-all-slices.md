@@ -1,0 +1,1 @@
+Save for Web: with slices, All Slices writes a file for each image slice, the auto slices too, and All User Slices leaves the auto slices out (`slices: all` and `user` of `document.exportForWeb`). Scores and estimates are unchanged.

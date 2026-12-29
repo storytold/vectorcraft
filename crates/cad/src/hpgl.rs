@@ -36,7 +36,8 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::source::{Source, SourceError};
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::source::{Chunks, Source, SourceError, need_memory};
 use vectorcraft_doc::{
     ARTBOARD_GAP, Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, LayerColor, MAX_COORD, Node, NodeId, NodeKind, StrokeLayer,
 };
@@ -91,11 +92,51 @@ pub fn head_tells_hpgl(head: &[u8]) -> bool {
     start(&mut Lexer::new(head), false) == Start::Plot
 }
 
+/// Do the escape sequences and printer job lines that may come before a plot take up all of `head`, the
+/// first bytes of a longer file? The bytes after it then tell whether the file is a plot.
+pub fn ends_in_prolog(head: &[u8]) -> bool {
+    let mut lex = Lexer::new(head);
+    // The bytes that the lexer passes over before an instruction may come before the first sequence.
+    let passed = |c: u8| (c < 0x20 && c != 0x1b) || matches!(c, b' ' | b',' | b';');
+    let escaped = head.iter().find(|&&c| !passed(c)) == Some(&0x1b);
+    if !escaped || lex.op(true).is_some() {
+        return false;
+    }
+    // The first letter of an instruction may be the last byte.
+    lex.pos() + 1 >= head.len() as u64 || ends_in_device_control(head, lex.pos())
+}
+
+/// Does `head`, read up to `at`, end in the parameters of a device control sequence (`ESC.`, a letter and
+/// up to 80 bytes that a colon ends)? The lexer doesn't pass over them without the colon.
+fn ends_in_device_control(head: &[u8], at: u64) -> bool {
+    let Some(start) = head.iter().rposition(|&c| c == 0x1b).filter(|&start| (start as u64) < at) else { return false };
+    let Some((&[_, b'.', _], params)) = head.get(start..).and_then(|sequence| sequence.split_first_chunk()) else { return false };
+    params.len() < 80 && params.iter().all(|c| c.is_ascii_digit() || matches!(c, b';' | b' ' | b','))
+}
+
 /// Does `bytes` start like a file named as an HP-GL plot file ([`import`] reads it)? As
 /// [`is_hpgl`] checks, but any instruction may come first.
 pub fn is_named_hpgl(bytes: &[u8]) -> bool {
     start(&mut Lexer::new(bytes), false) != Start::Other
 }
+
+/// Does `file` start like an HP-GL file, as [`is_named_hpgl`] checks when `named` is set and as
+/// [`is_hpgl`] does otherwise? A file on disk is read in steps that may go past the instructions
+/// checked. The prolog and each comment are held in memory as single parts. Read errors and
+/// cancellation are reported. The caller ends with [`Source::finish`].
+pub fn file_is_hpgl(file: Source<'_>, named: bool) -> Result<bool, SourceError> {
+    starts_plot(Lexer::of(file), !named)
+}
+
+/// [`start`] of what `lex` gives, for a whole file. An error when the file can't be read that far.
+fn starts_plot(mut lex: Lexer<'_>, strict: bool) -> Result<bool, SourceError> {
+    let holds = start(&mut lex, strict);
+    cancel::check()?;
+    lex.take_error().map_or(Ok(holds != Start::Other), Err)
+}
+
+/// How many bytes after a file's first instruction are checked for more of them ([`start`]).
+const CHECKED: u64 = 4096;
 
 /// What the start of a file holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,12 +159,19 @@ fn start(lex: &mut Lexer, strict: bool) -> Start {
     let mut any_known = false;
     let known_or_other = |known: bool, start: Start| if known { start } else { Start::Other };
     for n in 0..8 {
-        if n > 0 && lex.pos() > first + 4096 {
+        if n > 0 && lex.pos() > first + CHECKED {
             return known_or_other(any_known, Start::Plot);
         }
-        let Some(op) = lex.op(true) else { return known_or_other(n > 0 && any_known && lex.done(), Start::Short) };
+        let Some(op) = lex.op(true) else {
+            if lex.is_cut() {
+                return known_or_other(any_known, Start::Plot);
+            }
+            return known_or_other(n > 0 && any_known && lex.done(), Start::Short);
+        };
         if n == 0 {
             first = lex.pos();
+            // What the check needs of an instruction that goes on past its end is known there.
+            lex.skip_until(first + CHECKED);
         }
         if strict && n == 0 && !FIRST.contains(&op) {
             return Start::Other;
@@ -171,16 +219,23 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
 }
 
 /// Read an HP-GL file as [`import`] does, reading a file on disk in parts.
-/// Reading stops early when the plot reaches the import limit for objects or points.
+/// The import limits for objects and points hold for each 4 MiB of the plot, and reading stops early
+/// when the plot reaches one. A plot that passes the limits of its first 4 MiB is an error when the
+/// memory for it runs out.
 /// The caller ends with [`Source::finish`].
 pub fn import_file(file: Source<'_>) -> Result<Imported, ReadError> {
-    read(file.head(), || Lexer::of(file), Keep::Canvas, true)
+    read(file.head(), || Lexer::of(file), chunks(file), Keep::Canvas, true)
+}
+
+/// The chunks of the plot `file` that each get the import limits.
+fn chunks(file: Source<'_>) -> Chunks {
+    Chunks::of(file.len(), plot::CHUNK_BYTES)
 }
 
 /// Why a plot file isn't read.
 #[derive(Debug)]
 pub enum ReadError {
-    /// The file can't be read to its end.
+    /// The file can't be read to its end, or there is not enough memory for its art.
     Source(SourceError),
     /// What the file holds isn't a plot.
     Plot(String),
@@ -216,13 +271,15 @@ impl From<&str> for ReadError {
 /// before it, placed that way, would pass the canvas's edge. Without it (placing scales the art
 /// into a rectangle), no page is left out for passing the canvas's edge.
 pub fn import_to_place(bytes: &[u8], placed: Option<Affine>) -> Result<Imported, String> {
-    import_to_place_with_limit(bytes, placed, MAX_COORD)
+    import_to_place_with_limit(Source::Borrowed(bytes), placed, MAX_COORD).map_err(|e| e.to_string())
 }
 
-/// Read a plot for placement within the destination document's coordinate limit.
-pub fn import_to_place_with_limit(bytes: &[u8], placed: Option<Affine>, limit: f64) -> Result<Imported, String> {
+/// Read a plot as [`import_to_place`] does for placement within the destination document's coordinate
+/// limit, reading a file on disk in parts, with the limits of [`import_file`].
+/// The caller ends with [`Source::finish`].
+pub fn import_to_place_with_limit(file: Source<'_>, placed: Option<Affine>, limit: f64) -> Result<Imported, ReadError> {
     let keep = placed.map_or(Keep::All, |m| Keep::Placed(m, limit));
-    read(bytes, || Lexer::new(bytes), keep, false).map_err(|e| e.to_string())
+    read(file.head(), || Lexer::of(file), chunks(file), keep, false)
 }
 
 /// Which pages of a plot [`build`] keeps for the canvas's edge.
@@ -237,23 +294,16 @@ enum Keep {
     All,
 }
 
-/// The plot of the file that starts with `head` and that `open` gives from its start, its pages kept
-/// for the canvas's edge by `keep` and its artboards limited to [`MAX_PAGES`] when `cap` is set (see
-/// [`build`]).
-fn read<'a>(head: &[u8], open: impl Fn() -> Lexer<'a>, keep: Keep, cap: bool) -> Result<Imported, ReadError> {
+/// The plot of the file that starts with `head` and that `open` gives from its start, with the import
+/// limits for each of its `chunks`, its pages kept for the canvas's edge by `keep` and its artboards
+/// limited to [`MAX_PAGES`] when `cap` is set (see [`build`]).
+fn read<'a>(head: &[u8], open: impl Fn() -> Lexer<'a>, chunks: Chunks, keep: Keep, cap: bool) -> Result<Imported, ReadError> {
     // The first bytes nearly always tell, without a read of a long first instruction to its end.
-    if !head_tells_hpgl(head) {
-        let mut lex = open();
-        let holds = start(&mut lex, false);
-        if let Some(e) = lex.take_error() {
-            return Err(e.into());
-        }
-        if holds == Start::Other {
-            return Err("not an HP-GL file".into());
-        }
+    if !head_tells_hpgl(head) && !starts_plot(open(), false)? {
+        return Err("not an HP-GL file".into());
     }
     let mut lex = open();
-    let mut plot = Plot::new();
+    let mut plot = Plot::new(chunks);
     while !plot.full
         && let Some(op) = lex.op(false)
     {
@@ -264,7 +314,44 @@ fn read<'a>(head: &[u8], open: impl Fn() -> Lexer<'a>, keep: Keep, cap: bool) ->
     }
     let raster = lex.raster;
     drop(lex);
-    Ok(build(plot.finish(raster), keep, cap))
+    let plot = plot.finish(raster);
+    if plot.no_memory {
+        return Err(SourceError::Memory.into());
+    }
+    Ok(build(plot, keep, cap)?)
+}
+
+/// Memory for one path element while its shape becomes an object: the element and the anchor made of it.
+const ELEMENT_BYTES: usize = 128;
+/// The path elements that the rest of an object takes as much memory as.
+const OBJECT_ELEMENTS: usize = 8;
+
+/// The shapes of `plot`, taken out of it, as objects, moved by `to_points`. The free memory is checked
+/// along the way when the plot has more art than one chunk may make. An error when it runs out or the
+/// work is canceled.
+fn objects(plot: &mut Plot, to_points: Affine) -> Result<Vec<Node>, SourceError> {
+    let checked = plot.is_past_one_chunk();
+    let shapes = std::mem::take(&mut plot.shapes);
+    if checked {
+        need_memory(shapes.len().saturating_mul(size_of::<Node>()) as u64)?;
+    }
+    let mut nodes = Vec::with_capacity(shapes.len());
+    let mut unchecked = 0;
+    for shape in shapes {
+        unchecked += OBJECT_ELEMENTS + shape.path.elements().len();
+        if checked && unchecked >= plot::MAX_ELEMENTS / plot::MEMORY_CHECKS {
+            cancel::check()?;
+            need_memory(unchecked.saturating_mul(ELEMENT_BYTES) as u64)?;
+            unchecked = 0;
+        }
+        nodes.push(node(shape, to_points));
+    }
+    cancel::check()?;
+    if checked {
+        // Each object moves into a shared copy of its own.
+        need_memory(nodes.len().saturating_mul(size_of::<Node>()) as u64)?;
+    }
+    Ok(nodes)
 }
 
 fn rgb(c: [u8; 3]) -> Paint {
@@ -280,11 +367,11 @@ fn rgb(c: [u8; 3]) -> Paint {
 /// placed by the transform from its center, would pass the destination limit on either side.
 /// With `cap` set, the pages past the [`MAX_PAGES`]th go on the last artboard, with a warning; when
 /// they don't fit there, it holds the [`MAX_PAGES`]th page alone if that fits, and the pages after
-/// it are left out.
-fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
+/// it are left out. An error when there is not enough memory or the work is canceled ([`objects`]).
+fn build(mut plot: Plot, keep: Keep, cap: bool) -> Result<Imported, SourceError> {
     // Plotter units, y up, to points, y down.
     let flip = Affine::scale_non_uniform(PT_PER_PLU, -PT_PER_PLU);
-    let mut nodes: Vec<Node> = plot.shapes.iter().map(|s| node(s, flip)).collect();
+    let mut nodes = objects(&mut plot, flip)?;
     // Where each page's shapes end. A page advance after the last art starts no page.
     let mut ends: Vec<usize> = plot.page_ends.iter().copied().filter(|&e| e < nodes.len()).collect();
     // Where the last artboard's own page ends when later pages are merged onto it.
@@ -324,6 +411,7 @@ fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
     let mut art: Option<Rect> = None;
     let mut kept = nodes.len();
     for (i, &whole) in ends.iter().enumerate() {
+        cancel::check()?;
         let mut end = whole;
         let mut frame = frame_of(&nodes[start..end]);
         let mut at = place(frame, x, y, row_bottom, art);
@@ -394,12 +482,14 @@ fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
         *c = nodes.into_iter().take(kept).map(Arc::new).collect();
     }
     doc.layers = vec![Arc::new(layer)];
-    Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![] }
+    doc.recenter_canvas();
+    cancel::check()?;
+    Ok(Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![], checked_xrefs: vec![] })
 }
 
 /// A shape as a path, its plotter units through `to_points`.
-fn node(s: &plot::Shape, to_points: Affine) -> Node {
-    let mut path = s.path.clone();
+fn node(s: plot::Shape, to_points: Affine) -> Node {
+    let mut path = s.path;
     path.apply_affine(to_points);
     let mut items = vec![];
     if let Some((c, _)) = s.fill {

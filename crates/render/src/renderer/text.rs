@@ -6,7 +6,9 @@ use super::{
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
 use crate::text_geom::{GlyphPlacement, RunItems};
+use crate::thin::Outline;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
+use std::borrow::Cow;
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
 use vectorcraft_doc::symbol_overrides::shared_art_in_images;
 
@@ -393,17 +395,16 @@ impl Renderer {
                 && gradient.contour().is_some()
             {
                 overprint(ctx, run.style.overprint_fill);
-                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
+                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, (true, false));
             } else {
                 let blend = darken(overprint_fill);
                 let probed = f.probes_paint(fill, blend);
                 overprint(ctx, overprint_fill && !probed);
                 let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
                     ctx.set_transform(f.view * t.xf);
-                    ctx.set_fill_rule(peniko::Fill::NonZero);
                     if paint::set_fill_paint(ctx, fill, g.bounds, f, r) {
                         r.fold_alpha(ctx, f.ink, fill);
-                        ctx.fill_path(path);
+                        r.fill_shown(ctx, f, Cow::Borrowed(path), Outline::Fill(FillRule::NonZero));
                     }
                 };
                 if probed {
@@ -541,7 +542,8 @@ impl Renderer {
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());
-        let inputs = own.then(|| self.raster_inputs(f, n, fx::Reads::of(n)));
+        // The pixels count as made art where they are drawn in it.
+        let inputs = own.then(|| self.on_own_pixels(|r| r.raster_inputs(f, n, fx::Reads::of(n))).with(self.in_made_art));
         let whole = |v: f64| (v - v.round()).abs() < 1e-6;
         let kept = inputs.as_ref().and_then(|inputs| {
             let e = self.type_edges.get(&key, self.stamp)?;
@@ -555,20 +557,21 @@ impl Renderer {
                     crate::effects::stroke::note_lobe_fallback();
                 }
                 e.nesting.note();
-                fx::add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
-                (e.image.clone(), ox, oy, e.contours, e.band_pixels.clone())
+                e.warnings.replay();
+                (e.image.clone(), ox, oy, (e.contours, e.made), e.band_pixels.clone())
             })
         });
         let (image, ox, oy) = match kept {
-            Some((image, x, y, contours, band_pixels)) => {
+            Some((image, x, y, (contours, made), band_pixels)) => {
                 self.stats.add_contours(contours);
+                self.made_drawn = self.made_drawn.saturating_add(made);
                 self.replay_band_pixels(&band_pixels);
                 (image, x, y)
             }
             None => {
-                let before = self.stats.contours();
+                let (before, made_before) = (self.stats.contours(), self.made_drawn);
                 let sized = (self.stats.drafted, self.stats.view_sized);
-                let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
+                let (warnings, work_fallbacks) = (crate::paint::DrawMark::now(), fx::band_work_fallbacks());
                 let (((pm, lobe_fallback), nesting), band_pixels) = self.record_band_pixels(|r| {
                     crate::pattern::with_nesting(|| {
                         crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
@@ -593,8 +596,9 @@ impl Renderer {
                         lobe_fallback,
                         nesting,
                         image: image.clone(),
+                        made: self.made_drawn.saturating_sub(made_before),
                         contours,
-                        rasterize_band_fallbacks: fx::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
+                        warnings: warnings.warnings(),
                         band_pixels,
                     };
                     self.type_edges.insert(key, e, bytes, self.stamp);
@@ -638,11 +642,8 @@ impl Renderer {
         let draw = |r: &mut Self, frame: &Frame, n: &Node, t: &TextObject| {
             let mut off = single_threaded_context(w, h);
             off.set_aliasing_threshold(threshold);
-            r.inside_layer(|r| r.draw_text_geom(&mut off, frame, n, t, g, kept));
-            off.flush();
-            let mut pm = Pixmap::new(w, h);
-            off.render_with(&mut pm, &mut r.resources, r.raster);
-            pm
+            let settings = r.raster;
+            r.on_own_pixels(|r| r.render_apart(&mut off, settings, |r, off| r.draw_text_geom(off, frame, n, t, g, kept)))
         };
         let mut sharp = TextObject { anti_alias: TypeAntiAlias::Sharp, ..t.clone() };
         // The edge method runs only for knockout paint. Coverage uses black as a proxy for it.
@@ -751,10 +752,9 @@ impl Renderer {
                         if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                             && g.contour().is_some()
                         {
-                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
+                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, (true, false));
                         } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, r) {
-                            ctx.set_fill_rule(peniko::Fill::NonZero);
-                            ctx.fill_path(all);
+                            r.fill_shown(ctx, f, Cow::Borrowed(all), Outline::Fill(FillRule::NonZero));
                         }
                     });
                 }

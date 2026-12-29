@@ -64,24 +64,25 @@ pub(super) struct GuideObjects {
 type Copies<K> = HashMap<K, Vec<usize>>;
 type PointKey = ([u64; 2], Kind);
 type LineKey = (u64, [u64; 2], Kind);
+/// The anchors that a drag moved, by object, subpath and index, and the one place they are at.
+type MovedAnchors<'a> = (&'a HashSet<(NodeId, usize, usize)>, Point);
 
-/// Targets gathered for a gesture, with filtered copies made when guides are locked or hidden.
+/// Targets gathered for a gesture, with a copy without the guides made once they are hidden.
 pub(crate) struct ShownTargets {
     pub(super) all: Targets,
-    without_hidden: [OnceLock<Targets>; 2],
+    without_hidden: OnceLock<Targets>,
 }
 
 impl ShownTargets {
     pub(crate) fn new(all: Targets) -> Self {
-        Self { all, without_hidden: Default::default() }
+        Self { all, without_hidden: OnceLock::new() }
     }
 
     pub(crate) fn of(&self, cx: &ToolContext) -> &Targets {
         if !self.all.holds_hidden_guides(cx) {
             return &self.all;
         }
-        let [locked, hidden] = &self.without_hidden;
-        if cx.guides_visible { locked } else { hidden }.get_or_init(|| {
+        self.without_hidden.get_or_init(|| {
             let mut t = self.all.clone();
             t.forget_hidden_guides(cx);
             t
@@ -301,7 +302,7 @@ impl<'a> Visited<'a> {
         // Layers round the isolated node that are shown in outline do not lift the masks from it, as they
         // do from the art beside it, so it shares none with that.
         let isolated = view.scope == Some(self.node.id);
-        let is_mask = || holder.node.children().and_then(|c| c.first()).is_some_and(|mask| mask.id == self.node.id);
+        let is_mask = || holder.node.clips_by(self.node);
         if !isolated && (!holder.masks_children || !holder.node.clips() || is_mask()) {
             return holder.masks(view);
         }
@@ -325,7 +326,7 @@ fn holds_any(n: &Node, ids: &HashSet<NodeId>) -> bool {
 /// Does the clipping mask of `n` stay put while the nodes in `moving` are dragged? One that is moved,
 /// resized or reshaped hides nothing: where it stood is not where it will be.
 fn mask_stays(n: &Node, moving: &HashSet<NodeId>) -> bool {
-    moving.is_empty() || !n.clips() || !n.children().and_then(|c| c.first()).is_some_and(|mask| holds_any(mask, moving))
+    moving.is_empty() || n.clipping_path().is_none_or(|mask| !holds_any(mask, moving))
 }
 
 /// [`walk_but`] from the children of `holder` (`None` for the layers), with the containers of each node,
@@ -843,7 +844,7 @@ impl Targets {
     pub fn for_drawing<'a>(art: impl Into<SnapArt<'a>>, exclude: &[NodeId], visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
         let art = art.into();
         let mut t = Self::collect_inner(art, exclude, &[], visible, Gather::Drawing);
-        t.push_paths(art.doc, exclude, true, None);
+        t.push_paths(art.doc, exclude, true, None, |_| AncestorClips::default());
         if let Some(o) = glyphs {
             t.push_glyphs(art, exclude, visible, o);
         }
@@ -913,38 +914,47 @@ impl Targets {
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle<'a>(art: impl Into<SnapArt<'a>>, id: NodeId) -> Self {
         let art = art.into();
-        Self::for_handle_at(art, art.doc, id, None)
+        Self::for_handle_at(art, art.doc, &[id], None)
     }
 
-    /// Handle targets with the dragged anchor at its current position.
-    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, id: NodeId, moved: Option<((NodeId, usize, usize), Point)>) -> Self {
-        let mut t = Self::collect_inner(art, &[id], &[], None, Gather::Midpoints);
-        t.push_paths(path_doc, &[id], false, moved);
+    /// Handle targets with the dragged anchors at their current position. `ids` are the paths with a handle
+    /// that moves, the dragged one's first. An anchor of the others gives a target where its clipping masks show it.
+    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, ids: &[NodeId], moved: Option<MovedAnchors<'_>>) -> Self {
+        let mut t = Self::collect_inner(art, ids, &[], None, Gather::Midpoints);
+        let masks = |id: NodeId| if ids.first() == Some(&id) { AncestorClips::default() } else { AncestorClips::as_drawn(path_doc, id, art.masks) };
+        t.push_paths(path_doc, ids, false, moved, masks);
         t.index()
     }
 
-    /// The anchors of the paths `ids` as targets, on them and in line, and their segments too
-    /// when `segments`. The moved anchor remains a target beyond the usual budget.
-    fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool, mut moved: Option<((NodeId, usize, usize), Point)>) {
+    /// The anchors of the paths `ids` that `masks` show as targets, on them and in line, and their segments
+    /// too when `segments`. The moved anchors share one target even beyond the usual budget.
+    fn push_paths(
+        &mut self,
+        doc: &Document,
+        ids: &[NodeId],
+        segments: bool,
+        moved: Option<MovedAnchors<'_>>,
+        masks: impl Fn(NodeId) -> AncestorClips,
+    ) {
         let (mut anchors, mut segment_budget) = (BUDGET, if segments { BUDGET } else { 0 });
+        let mut moved_target = moved.map(|(_, at)| at);
         for (id, path) in ids.iter().filter_map(|&id| Some((id, crate::drawn::path(doc, id)?))) {
+            let masks = masks(id);
             for (si, sp) in path.subpaths.iter().enumerate() {
                 for (ai, a) in sp.anchors.iter().take(anchors).enumerate() {
-                    let p = if let Some((key, at)) = moved
-                        && key == (id, si, ai)
-                    {
-                        moved = None;
-                        at
-                    } else {
-                        a.p
-                    };
-                    self.push_anchor(p);
+                    if moved.is_some_and(|(keys, _)| keys.contains(&(id, si, ai))) {
+                        if let Some(at) = moved_target.take() {
+                            self.push_anchor(at);
+                        }
+                    } else if masks.contains_inclusive(a.p) {
+                        self.push_anchor(a.p);
+                    }
                     anchors -= 1;
                 }
                 self.push_segments(sp, |_| false, &mut segment_budget);
             }
         }
-        if let Some((_, at)) = moved {
+        if let Some(at) = moved_target {
             self.push_anchor(at);
         }
     }
@@ -1518,25 +1528,25 @@ impl Targets {
         self
     }
 
-    /// View → Snap to Point: only these targets' anchors pull, and the ruler guides (shown and
-    /// unlocked, as the selection tools pick them) pull the pointer into line where they run. It
-    /// snaps without Smart Guides, so it draws none of their labels and lines.
+    /// View → Snap to Point: only these targets' anchors pull, and the ruler guides shown, locked
+    /// or not, pull the pointer into line where they run. It snaps without Smart Guides, so it
+    /// draws none of their labels and lines.
     pub(super) fn for_snap_to_point(mut self, cx: &ToolContext) -> Self {
         self.style = GuideStyle { lines: false, labels: false, ..GuideStyle::of(cx) };
         self.anchors_only().with_rulers(cx)
     }
 
-    /// These targets and the ruler guides, when they are shown (and so unlocked to the selection
-    /// tools): they pull a point into line where they run, and onto an angled one.
+    /// These targets and the ruler guides, when they are shown: they pull a point into line where
+    /// they run, and onto an angled one. Lock Guides keeps them from being picked, not from pulling.
     pub(super) fn with_rulers(mut self, cx: &ToolContext) -> Self {
-        if cx.guides {
+        if cx.guides_visible {
             let (angled, square): (Vec<_>, Vec<_>) =
                 cx.doc.ruler_guides().into_iter().filter(|g| cx.doc.guide_shown(g)).partition(|g| g.slant().is_some());
-            self.rulers = square.iter().map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: cx.doc.guide_span(g) }).collect();
+            self.rulers = square.iter().map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: cx.doc.guide_effective_span(g) }).collect();
             self.ruler_lines = angled
                 .into_iter()
                 .map(|g| {
-                    let span = cx.doc.guide_span(&g);
+                    let span = cx.doc.guide_effective_span(&g);
                     (g, span)
                 })
                 .collect();
@@ -1577,19 +1587,17 @@ impl Targets {
     /// Whether [`Self::forget_hidden_guides`] has anything to take out.
     fn holds_hidden_guides(&self, cx: &ToolContext) -> bool {
         let rulers = !self.rulers.is_empty() || !self.ruler_lines.is_empty();
-        (rulers && !cx.guides) || (!cx.guides_visible && (self.guide_objects.is_some() || self.boxes_without_guides.is_some()))
+        !cx.guides_visible && (rulers || self.guide_objects.is_some() || self.boxes_without_guides.is_some())
     }
 
-    /// These targets without the guides `cx` does not show: the ruler guides once the guides are
-    /// hidden or locked, and the guide objects (paths made into guides) once they are hidden. The
-    /// anchors and segments of a guide object being reshaped or drawn stay.
+    /// These targets without the ruler guides and the guide objects (paths made into guides) once
+    /// the guides are hidden. Locked guides stay, and so do the anchors and segments of a guide
+    /// object being reshaped or drawn.
     pub(crate) fn forget_hidden_guides(&mut self, cx: &ToolContext) {
-        if !cx.guides {
-            self.forget_rulers();
-        }
         if cx.guides_visible {
             return;
         }
+        self.forget_rulers();
         if let Some(boxes) = self.boxes_without_guides.take() {
             self.boxes = boxes;
         }
@@ -1701,14 +1709,14 @@ impl Targets {
             if !reaches(&with_corners(b, corners)) {
                 return;
             }
-            // The masks are prepared once for all the art of a container, but for its first object, which may
-            // be its clipping path, and for the isolated object, which is masked on its own.
+            // The masks are prepared once for all the art of a container, but for its clipping path and for
+            // the isolated object, which is masked on its own.
             let lineage = doc.ancestry(c.id).unwrap_or_default();
             let holder = lineage.iter().rev().nth(1).and_then(|id| doc.node(*id));
-            let first = holder.and_then(|h| h.children()).and_then(|ch| ch.first()).is_some_and(|n| n.id == c.id);
+            let is_mask = holder.is_some_and(|h| h.clips_by(c));
             let prepare = || Rc::new(AncestorClips::as_drawn(doc, c.id, art.masks));
             let masks = match holder {
-                Some(h) if !first && art.masks.scope != Some(c.id) => prepared.entry(h.id).or_insert_with(prepare).clone(),
+                Some(h) if !is_mask && art.masks.scope != Some(c.id) => prepared.entry(h.id).or_insert_with(prepare).clone(),
                 _ => prepare(),
             };
             let shows = |p: &Point| masks.contains_inclusive(*p);

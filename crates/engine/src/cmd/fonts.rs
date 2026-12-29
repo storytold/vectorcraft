@@ -1230,7 +1230,7 @@ impl<'a> Printed<'a> {
                 .iter()
                 .enumerate()
                 .filter(|(_, n)| n.opacity > 0.0)
-                .filter_map(|(i, n)| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).map(|b| (i, b)))
+                .filter_map(|(i, n)| self.painted_bounds(n).map(|b| (i, b)))
                 .filter(|(_, b)| b.area() > 0.0)
                 .collect(),
         );
@@ -1250,7 +1250,7 @@ impl<'a> Printed<'a> {
     fn knockout_shape(&mut self, n: &Node, lower: &KnockoutBounds, order: usize, areas: Option<&PrintAreas<'_>>) {
         let mut shape = n.clone().with_mask(None);
         shape.opacity = 1.0;
-        let Some(bounds) = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), &shape).filter(|b| b.area() > 0.0) else { return };
+        let Some(bounds) = self.painted_bounds(&shape).filter(|b| b.area() > 0.0) else { return };
         let clipped = PrintAreas::Clip(bounds, areas);
         let overlap = PrintAreas::Knockout(lower, order, &clipped);
         if clipped.meets(bounds) && overlap.meets(bounds) {
@@ -1299,9 +1299,7 @@ impl<'a> Printed<'a> {
             _ => None,
         };
         let open = !moved && container_clip == Some(false);
-        let bounds = (!open && (areas.is_some() || container_clip == Some(true)))
-            .then(|| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n))
-            .flatten();
+        let bounds = (!open && (areas.is_some() || container_clip == Some(true))).then(|| self.painted_bounds(n)).flatten();
         if let Some(a) = areas
             && !open
             && !bounds.is_some_and(|b| a.meets(b))
@@ -1761,7 +1759,7 @@ impl<'a> Printed<'a> {
     /// clipped Repeater clips to its boundary.
     fn region_templates(&mut self, n: &Node) {
         let art: &[Arc<Node>] = match &n.kind {
-            NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().map_or(&[], std::slice::from_ref),
             NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => &[],
             NodeKind::Repeat(r) => r.repeated(),
             _ => n.children().map(Vec::as_slice).unwrap_or_default(),
@@ -1890,7 +1888,7 @@ impl<'a> Printed<'a> {
     /// The clip of the opacity mask of `n`, moved by `shift`, when it clips: the box its art paints.
     fn mask_clip(&self, n: &Node, shift: Vec2) -> Option<Clip> {
         let m = n.extras().mask.as_deref().filter(|m| !m.disabled && m.clip)?;
-        let b = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), &m.art);
+        let b = self.painted_bounds(&m.art);
         Some(Clip::new(ClipShape::Rect(b), shift))
     }
 
@@ -1965,7 +1963,7 @@ impl<'a> Printed<'a> {
             None => {
                 // What type paints holds its glyphs: no outlines are built for type that paints
                 // wholly inside or outside each page.
-                let bounds = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).or_else(|| n.geometric_bounds().filter(|_| in_cut));
+                let bounds = self.painted_bounds(n).or_else(|| n.geometric_bounds().filter(|_| in_cut));
                 if !bounds.is_some_and(|b| self.crosses_a_page(b + self.shift)) {
                     return false;
                 }
@@ -2092,9 +2090,15 @@ impl<'a> Printed<'a> {
         vectorcraft_render::effects::preview::clip_region_box(n.clipping_path()?)
     }
 
+    /// Where `n` paints, its effects applied as far as the output applies them
+    /// ([`vectorcraft_render::bounds_within_limit`]).
+    fn painted_bounds(&self, n: &Node) -> Option<Rect> {
+        vectorcraft_render::bounds_within_limit(&self.boxes.unmeasured(), n, vectorcraft_render::painted_bounds_with)
+    }
+
     /// Whether what `n` paints, its effects applied, meets one of `areas`.
     fn meets(&self, n: &Node, areas: &PrintAreas<'_>) -> bool {
-        vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).is_some_and(|b| areas.meets(b))
+        self.painted_bounds(n).is_some_and(|b| areas.meets(b))
     }
 }
 
@@ -2200,10 +2204,9 @@ fn holds(n: &Node, id: NodeId) -> bool {
 }
 
 /// Whether `n` draws the area its members make instead of its members: a compound shape, or a
-/// group or layer with a visible Pathfinder effect other than Trap.
+/// group or layer with a Pathfinder effect that replaces them.
 fn cuts_members(n: &Node) -> bool {
-    use vectorcraft_render::effects as fx;
-    n.is_compound_shape() || (fx::has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && fx::takes_pathfinder_options(&e.id)))
+    vectorcraft_render::effects::cuts_members(n)
 }
 
 /// The area `n` draws instead of its members ([`cuts_members`]), moved by `shift`, as a clip of
@@ -3159,9 +3162,10 @@ fn glyph_categories(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A count of the changes of the fonts every open document may draw in (Refresh Font List) and of
-/// the Language packs its type may hyphenate with, in every session of the process. A document whose
-/// [`vectorcraft_doc::Document::type_measured`] is another value has type laid out in other fonts or
-/// with other packs ([`Session::poll_fonts`]). It starts at 1, so 0 stays "not measured yet".
+/// the Language packs and hyphenation exceptions its type may hyphenate with, in every session of the
+/// process. A document whose [`vectorcraft_doc::Document::type_measured`] is another value has type laid
+/// out in other fonts or with other packs or exceptions ([`Session::poll_fonts`]). It starts at 1, so 0
+/// stays "not measured yet".
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// [`GENERATION`] now, one more once the first scan of the installed fonts ends that type was laid
@@ -3170,8 +3174,8 @@ pub(crate) fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire).wrapping_add(vectorcraft_text::FontDb::global().late_scans())
 }
 
-/// The fonts every document may draw in changed: every open document's type is measured again
-/// ([`Session::poll_fonts`]).
+/// The fonts every document may draw in or the hyphenation exceptions changed: every open document's type
+/// is measured again ([`Session::poll_fonts`]).
 pub(crate) fn fonts_changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
@@ -3384,9 +3388,12 @@ mod tests {
             Arc::new(Node::path(doc.alloc_id(), square, Default::default()))
         };
         let (mask, on_page) = (square(0.0), square(720.0));
-        let nested = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![mask, clipped], clip: true }));
+        let mut mask_on_top = square(0.0);
+        Arc::make_mut(&mut mask_on_top).set_clipping_path(true);
+        let nested = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![mask, clipped.clone()], clip: true }));
+        let below = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![clipped, mask_on_top], clip: true }));
         let mut repeat = |source: Vec<Arc<Node>>| Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(source, 5.0, 5.0)));
-        let (all, only_template) = (repeat(vec![drawn, region.clone(), nested, mark]), repeat(vec![region]));
+        let (all, only_template) = (repeat(vec![drawn, region.clone(), nested, below, mark]), repeat(vec![region]));
         let (set, inner) = (doc.alloc_id(), doc.alloc_id());
         let clip_group = |clip: Node| Arc::new(Node::new(set, NodeKind::Group { children: vec![Arc::new(clip)], clip: true }));
         let families = |art: Arc<Node>, areas: Option<&PrintAreas<'_>>| -> Vec<String> {

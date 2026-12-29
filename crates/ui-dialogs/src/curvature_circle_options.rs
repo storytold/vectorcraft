@@ -14,7 +14,8 @@ use craft::ui::runtime::env::UnitKind;
 use serde_json::{Value, json};
 use vectorcraft_tools::curvature_circle::{DEFAULT_SNAP, ID as TOOL, SNAP_RANGE};
 
-use super::{form, host, tool_options};
+use super::tool_options::{self, ToolRows};
+use super::{form, host};
 use crate::VectorcraftApp;
 
 /// The dialog kind of Curvature Circle Tool Options.
@@ -35,11 +36,14 @@ fn params() -> Vec<Param> {
     std::iter::once(snap).chain(SWITCHES.iter().map(|(key, label)| Param::new(*key, tl!(*label), ParamKind::bool(true)))).collect()
 }
 
+/// The tool's option rows with their current values.
+pub fn rows(app: &VectorcraftApp) -> ToolRows {
+    ToolRows::of(app, TOOL, params())
+}
+
 /// Open the tool's options with their current values; an error when there is no window to show them in.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let params = params();
-    let options = app.session().tool_options_of(TOOL);
-    let fields = options.as_object().map(|m| form::fields_of(&params, m)).unwrap_or_default();
+    let ToolRows { params, fields, .. } = rows(app);
     let (title, shown) = (tool_options::title(TOOL), params.clone());
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| tool_options::set_options(app, TOOL, form::json_of(&params, &result.fields));
     let opened = app.ui_ctx().and_then(|ctx| {

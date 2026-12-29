@@ -4,6 +4,7 @@ pub(crate) use vectorcraft_engine_test_support::{
     tagged_ink::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display},
 };
 
+mod action_art;
 mod anchor_edit_work;
 mod bboxrotate;
 mod bend_near_pointer;
@@ -18,11 +19,13 @@ mod compound_shape;
 mod constrain_new;
 mod constrain_tools;
 mod curvature_circle;
+mod curvature_undo;
 mod cut;
 mod delete_keeps_joined;
 mod double_click_adds_anchor;
 mod drag_tool_switch;
 mod draw2;
+mod draw_from_path_ends;
 mod ease_arc_ends;
 mod fill_area;
 mod guide_clipboard;
@@ -65,6 +68,7 @@ mod reflecthit;
 mod repeat_edit;
 mod repeater;
 mod segment_nudge;
+mod shape_builder_clips;
 mod shaper;
 mod shapetools;
 mod simplify_part;

@@ -1013,27 +1013,43 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     }
 }
 
-/// File → Show in Folder: the document's file in the system file manager.
+/// File → Show in Folder: the document's file in the system file manager. Refused when automation asked for it.
 pub fn reveal(app: &mut VectorcraftApp) -> Result<Value, String> {
     let path = app.session.active().and_then(|d| d.path.clone()).ok_or("the document has never been saved")?;
-    reveal_path(app, &path)?;
+    reveal_path(app, "file.reveal", &path)?;
     Ok(json!({ "path": path }))
 }
 
-/// Show the file at `path` in the system file manager (desktop).
-pub(crate) fn reveal_path(app: &mut VectorcraftApp, path: &str) -> Result<(), String> {
+/// Whether there is a file manager to show a file in ([`reveal_path`]).
+pub(crate) fn can_reveal(app: &VectorcraftApp) -> bool {
+    app.services.reveal.is_some()
+}
+
+/// Show the file at `path` in the system file manager (desktop) for `id`, a UI command or the name of
+/// a button. Refused when automation asked for it.
+pub(crate) fn reveal_path(app: &mut VectorcraftApp, id: &str, path: &str) -> Result<(), String> {
+    app.refuse_automation(id)?;
+    show_in_file_manager(app, path)
+}
+
+/// [`reveal_path`] for a caller that already knows that a person asked for it.
+fn show_in_file_manager(app: &mut VectorcraftApp, path: &str) -> Result<(), String> {
     app.services.reveal.as_mut().ok_or("no file manager here")?(path)
 }
 
-/// Open `path` (a file or a folder) in the system's default app for it (desktop).
-pub(crate) fn open_in_app(app: &mut VectorcraftApp, path: &str) -> Result<(), String> {
+/// Open `path` (a file or a folder) in the system's default app for it (desktop) for `id`, a UI
+/// command or the name of a button. Refused when automation asked for it.
+pub(crate) fn open_in_app(app: &mut VectorcraftApp, id: &str, path: &str) -> Result<(), String> {
+    app.refuse_automation(id)?;
     app.services.open_file.as_mut().ok_or("no app to open files here")?(path)
 }
 
-/// Edit Original: open `path` in the system's default app for it, or with Preferences › File
+/// Edit Original (`id`): open `path` in the system's default app for it, or with Preferences › File
 /// Handling › Use System Defaults for Edit Original off, in a native-picked raster editor (#5804),
 /// then PhotoCraft where installed (#5236). Other files, or no installed editor, use the system's app.
-pub(crate) fn open_original(app: &mut VectorcraftApp, path: &str) -> Result<(), String> {
+/// Refused when automation asked for it.
+pub(crate) fn open_original(app: &mut VectorcraftApp, id: &str, path: &str) -> Result<(), String> {
+    app.refuse_automation(id)?;
     let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     let raster = vectorcraft_engine::cmd::fileio::readable_format(&ext).is_some_and(|f| f.raster);
     if !app.session.prefs.edit_original_system_defaults && raster && crate::original_editor::try_open(app, path)? {
@@ -1046,13 +1062,25 @@ pub(crate) fn open_original(app: &mut VectorcraftApp, path: &str) -> Result<(), 
     {
         return Ok(());
     }
-    open_in_app(app, path)
+    open_in_app(app, id, path)
+}
+
+/// Whether the export that `params` asks for now shows its first file in the file manager once it is
+/// written: with `openLocation`, unless automation asked for it, as [`view_file`] opens no viewer then.
+/// An export that ends later may end during a control request, so this is read when it is asked for.
+/// A value other than true, false or null is an error.
+fn opens_location(app: &VectorcraftApp, params: &Value) -> Result<bool, String> {
+    match &params["openLocation"] {
+        Value::Bool(open) => Ok(*open && !app.automation_asked()),
+        Value::Null => Ok(false),
+        _ => Err("`openLocation` is true or false".into()),
+    }
 }
 
 /// File → Export for Screens with `document.exportForScreens` params: the files go into `folder`;
 /// without one the web downloads them (the ZIP, or each file) and the other frontends get them
-/// back as base64. With `openLocation`, the file manager shows the first file written. When an
-/// export into a folder or a download has warnings, the status bar shows them as [`report_saved`]
+/// back as base64. With `openLocation`, the file manager shows the first file written, unless
+/// automation asked for the export. When an export into a folder or a download has warnings, the status bar shows them as [`report_saved`]
 /// shows a save's notes: "Saved <folder, ZIP or first download> with n notes: …", and hovering the
 /// message lists up to 30 of them, fewer when the window is small, with how many were left out.
 pub fn export_for_screens(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
@@ -1105,7 +1133,7 @@ fn export_files_remembering(
     forget_stopped_notes(app);
     let asking = ReplaceAsk::for_params(app, "", &params);
     let (again, p) = (id.to_string(), params.clone());
-    let open_location = params.get("openLocation").and_then(Value::as_bool).unwrap_or(false);
+    let open_location = opens_location(app, &params)?;
     let meshes = id == EXPORT_3D;
     // `assets.export3D` takes no `openLocation`.
     if meshes && let Some(o) = params.as_object_mut() {
@@ -1120,7 +1148,11 @@ fn export_files_remembering(
     // Without a folder the files come back in the reply, which the caller waits for.
     let in_background = exports_in_background(app) && !folder.is_empty();
     if !in_background && (folder.is_empty() || meshes && is_web(app)) {
-        let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { run_asking(app, &asking, id, params) }?;
+        let r = if folder.is_empty() && is_web(app) {
+            if meshes { app.run_for_download(id, params)? } else { pictures_for_download(app, id, params)? }
+        } else {
+            run_asking(app, &asking, id, params)?
+        };
         let mut replaces = ReplaceAsk::replaces(&r);
         if hidden.is_some() {
             replaces = replaces.into_iter().map(|p| format!("{folder}/{p}")).collect();
@@ -1154,6 +1186,45 @@ fn export_files_remembering(
         let step = step.map(|step| step.after_waiting(app, doc.as_ref()));
         write_prepared(app, work, to, asking, step, settings)
     })
+}
+
+/// Runs the export `id` (`document.exportForScreens` or `assets.export`) for a browser download.
+/// When `zip` is omitted or false, a single drawing with its images downloads as one ZIP.
+fn pictures_for_download(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    let one_file = matches!(params.get("zip"), None | Some(Value::Bool(false))) && names_one_file(app, id, &params);
+    let r = app.run_for_download(id, params)?;
+    if one_file { zip_with_images(r) } else { Ok(r) }
+}
+
+/// Do the rows of the export `id` (`document.exportForScreens` or `assets.export`) with `params` make one file,
+/// not counting the images a drawing links to?
+fn names_one_file(app: &VectorcraftApp, id: &str, params: &Value) -> bool {
+    let names = if id == "assets.export" {
+        vectorcraft_engine::cmd::asset_export_file_names(&app.session, params)
+    } else {
+        fileio::screen_file_names(&app.session, params)
+    };
+    names.is_ok_and(|names| names.len() == 1)
+}
+
+/// The reply `r` of an export that returned a drawing and the images it links to, as the reply of one ZIP named
+/// after the drawing: files a browser downloads one by one can get other names. A reply with one file stays as it is.
+fn zip_with_images(r: Value) -> Result<Value, String> {
+    let returned = r["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let [first, _, ..] = returned else { return Ok(r) };
+    let mut files: Vec<(&str, Vec<u8>)> = Vec::with_capacity(returned.len());
+    for file in returned {
+        let bytes = file["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode);
+        files.push((file["name"].as_str().unwrap_or_default(), bytes.ok_or("the export returned unreadable data")?));
+    }
+    let zip = fileio::zip::deflate(&files, fileio::zip::FIXED_TIME, cancel::is_cancelled);
+    cancel::check().map_err(|e| e.to_string())?;
+    let zip = zip?;
+    let drawing = fileio::file_name(first["name"].as_str().unwrap_or_default());
+    let stem = drawing.rsplit_once('.').map_or(drawing.as_str(), |(stem, _)| stem);
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    let data = vectorcraft_format::base64_encode(&zip);
+    Ok(json!({ "name": format!("{stem}.zip"), "dataBase64": data, "bytes": zip.len(), "files": names, "warnings": r["warnings"] }))
 }
 
 /// What the status bar shows for an export into `folder`.
@@ -1531,7 +1602,7 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
         let notes = notes_of(&r);
         if open_location
             && let Some(first) = first
-            && let Err(e) = reveal_path(app, &first)
+            && let Err(e) = show_in_file_manager(app, &first)
         {
             let error = if hidden.is_some() { e.replace(folder, shown) } else { e };
             show_with_notes(app, format!("{status} ({error})"), notes);
@@ -1606,6 +1677,8 @@ pub(crate) struct JointAssets {
     meshes: Value,
     command: &'static str,
     pictures: Value,
+    /// Whether the file manager shows the first file once they are written ([`opens_location`]).
+    open_location: bool,
     /// How many of the files are the mesh export's, once they are made. They come first.
     mesh_files: usize,
     /// The warnings of the mesh export, reported before those of the pictures, and also when the
@@ -1806,8 +1879,7 @@ impl JointAssets {
                     Some(files) => files.extend(meshes),
                     None => reply["files"] = json!(meshes),
                 }
-                let open = batch.pictures["openLocation"].as_bool().unwrap_or(false);
-                let reply = report_exported(app, reply, &batch.folder, None, open)?;
+                let reply = report_exported(app, reply, &batch.folder, None, batch.open_location)?;
                 // Recording warnings must remain visible after reporting the successful write.
                 WrittenStep::journal_together(app, steps);
                 Ok(reply)
@@ -1852,7 +1924,7 @@ impl JointAssets {
 pub(crate) fn download_joint_assets(app: &mut VectorcraftApp, meshes: Value, (command, pictures): PictureExport) -> Result<(), String> {
     forget_stopped_notes(app);
     let meshes = app.run_for_download(EXPORT_3D, meshes)?;
-    let mut pictures = app.run_for_download(command, pictures)?;
+    let mut pictures = pictures_for_download(app, command, pictures)?;
     // The name of a reply's ZIP, or of its first file.
     let first = |r: &Value| r["name"].as_str().or_else(|| r["files"][0]["name"].as_str()).unwrap_or("Export.zip").to_string();
     // A prefix can give the pictures' ZIP the name of the mesh files' ZIP.
@@ -1883,10 +1955,12 @@ pub(crate) fn download_joint_assets(app: &mut VectorcraftApp, meshes: Value, (co
 /// meshes and encodes the pictures.
 pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, (command, pictures): PictureExport) -> Result<JointAssets, String> {
     forget_stopped_notes(app);
+    opens_location(app, &meshes)?;
     if let Some(o) = meshes.as_object_mut() {
         o.remove("openLocation");
     }
     let folder = meshes["folder"].as_str().ok_or("no export folder")?.to_string();
+    let open_location = opens_location(app, &pictures)?;
     let at = app.session.journal.len();
     let mesh_export = app.session.prepare_mesh_export(&meshes);
     app.session.take_back_journaled(at, EXPORT_3D);
@@ -1912,6 +1986,7 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, (c
         settings,
         meshes,
         command,
+        open_location,
         pictures,
         mesh_notes: vec![],
         reply: Value::Null,

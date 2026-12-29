@@ -698,8 +698,10 @@ fn a_picked_clipping_path_is_outlined_by_its_own_geometry() {
     s.execute("effect.apply", &json!({"ids": [clip.0], "effect": "path.offsetPath", "params": {"offset": 10}})).unwrap();
     let group = top(&s);
     assert!(node(&s, group).clips());
+    let at = node(&s, group).clipping_path_index().unwrap();
+    assert_eq!(node(&s, group).children().unwrap()[at].id, clip);
     let inst = id(&s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap());
-    let b = part_outline_box(&s, inst, &[0]);
+    let b = part_outline_box(&s, inst, &[u32::try_from(at).unwrap()]);
     assert!((b.x0 - 10.0).abs() < 0.5 && (b.x1 - 50.0).abs() < 0.5, "the clipping path's own edge: {b:?}");
 }
 
@@ -869,6 +871,21 @@ fn commands_on_the_selection_leave_a_picked_objects_instance_alone() {
     assert_ne!(node(&s, other).kind, doc.node(other).unwrap().kind, "the named object turns");
     s.execute("transparency.setOpacityMask", &json!({"id": inst.0, "invert": true})).unwrap();
     assert!(node(&s, inst).extras().mask.as_ref().is_some_and(|m| m.invert), "the named instance's mask changes");
+}
+
+/// While an opacity mask is edited, `transparency.set` without ids sets the masked object that `transparency.info`
+/// answers for, also with an object of a dynamic instance in the mask picked.
+#[test]
+fn mask_editing_sets_the_masked_object_with_a_part_of_the_masks_art_picked() {
+    let mut s = session();
+    let masked = square(&mut s, 150.0);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [masked.0]})).unwrap();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+    assert_eq!(s.transparency_info().opacity, Some(40.0));
+    assert_eq!(s.transparency_info_of(&[masked]).opacity, Some(40.0));
+    assert!(node(&s, inst).extras().symbol_overrides.is_empty(), "the picked part keeps its opacity");
 }
 
 #[test]
@@ -2189,7 +2206,8 @@ fn a_placed_template_repeater_keeps_the_copies_of_a_changed_instance() {
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     s.execute("file.place", &place).unwrap();
     let d = &s.doc().unwrap().doc;
-    assert!(d.symbol_variants().is_empty());
+    let variants: Vec<(String, String)> = d.symbol_variants().into_iter().map(|(name, variant)| (name, variant.of)).collect();
+    assert_eq!(variants, [("Card [0: Star]".to_string(), "Card".to_string())], "the placed instance keeps its link to the dynamic symbol");
     let mut counts = vec![];
     let mut count = |n: &Node| {
         if let NodeKind::Repeat(spec) = &n.kind {

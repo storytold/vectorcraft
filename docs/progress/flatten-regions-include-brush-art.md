@@ -1,0 +1,1 @@
+Export prepares flattening regions using the bounds of brush art after the stroke's effects. A region reached by the painted brush can include an object whose plain stroke falls outside it. This also applies to brush art painted by clipping paths. Scores unchanged.

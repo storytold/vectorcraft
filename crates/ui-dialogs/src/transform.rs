@@ -15,7 +15,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, 
 use craft::ui::runtime::memory::SaveKey;
 use serde_json::{Map, Value, json};
 
-use super::form::{fields_of, grid_params};
+use super::form::{fields_of, grid_params, paired};
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
@@ -262,7 +262,12 @@ fn ok(app: &mut VectorcraftApp, kind: Kind, ctx: &egui::Context, result: &ParamR
     if kind == Kind::Scale {
         params = with_scale_options(app, fields, params)?;
     }
-    app.run(cmd, params)?;
+    if let Err(e) = app.run(cmd, params) {
+        if e.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+            super::confirm::tell_over(app, result.id, &e, "");
+        }
+        return Err(e);
+    }
     if kind == Kind::Move {
         // Move's Transform Patterns stays as confirmed: it is the preference it starts from.
         let patterns = transform_patterns(app, fields);
@@ -312,7 +317,7 @@ fn rows(app: &VectorcraftApp, kind: Kind, opening: &Map<String, Value>) -> Vec<P
         let row = Param::new(key, label, ParamKind::bool(default));
         if key == "patterns" { row.not_remembered() } else { row }
     }));
-    rows
+    paired(rows, &[("corners", "strokes"), ("objects", "patterns")])
 }
 
 /// `[dx, dy, distance, angle]` of the offset `(dx, dy)`. The angle is counter-clockwise on the page and

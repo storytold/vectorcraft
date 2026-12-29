@@ -108,7 +108,7 @@ impl Clipboard {
     }
 
     /// [`Self::to_private`] as the process tagged `process` ([`process_tag`](super::process_tag)) writes it.
-    fn private_from(&self, process: u64) -> Vec<u8> {
+    fn private_from(&self, process: Option<u64>) -> Vec<u8> {
         self.private_with_limit(process, usize::MAX).unwrap_or_default()
     }
 
@@ -118,7 +118,7 @@ impl Clipboard {
         self.private_with_limit(super::process_tag(), max_bytes)
     }
 
-    fn private_with_limit(&self, process: u64, max_bytes: usize) -> Option<Vec<u8>> {
+    fn private_with_limit(&self, process: Option<u64>, max_bytes: usize) -> Option<Vec<u8>> {
         let mut profiles = self.source_settings.carried_profiles();
         // A read takes the images and the profiles together up to a limit.
         let unpacked = self.images.values().map(|i| i.bytes.len()).chain(profiles.values().map(Vec::len)).fold(0_u64, |sum, n| sum + n as u64);
@@ -134,7 +134,12 @@ impl Clipboard {
 
     /// The private flavour in at most `max_bytes` bytes, with `profiles`. `max_document`: the most the
     /// document's JSON, and the images and profiles after it, may each unpack to.
-    fn private_with_profiles(&self, process: u64, (max_bytes, max_document): (usize, u64), profiles: BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+    fn private_with_profiles(
+        &self,
+        process: Option<u64>,
+        (max_bytes, max_document): (usize, u64),
+        profiles: BTreeMap<String, Vec<u8>>,
+    ) -> Option<Vec<u8>> {
         let mut d = self.own_document();
         d.images = self.images.clone();
         for (name, options) in &self.symbol_options {
@@ -145,8 +150,9 @@ impl Clipboard {
             symbol_variants: self.symbol_variants.clone(),
             source_artboard: self.source_artboard,
             source_layers: self.source_layers.iter().map(|l| l.as_ref().map(|l| (l.ids.clone(), l.names.clone()))).collect(),
-            process,
-            source_doc: self.source_doc,
+            process: process.unwrap_or_default(),
+            // Without a tag, no process can tell that the document is its own.
+            source_doc: self.source_doc.filter(|_| process.is_some()),
             artboards: self.artboards.clone(),
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
@@ -207,6 +213,7 @@ impl Clipboard {
         let side: Side = serde_json::from_slice(side).map_err(|e| bad(CMD, e.to_string()))?;
         let fonts = crate::cmd::fonts::generation();
         let file = vectorcraft_format::load_file_capped(doc, MAX_DOCUMENT).map_err(|e| bad(CMD, e.to_string()))?;
+        let mut read_warnings = file.depth_notes;
         let mut source_settings = side.source_settings.within_limits();
         source_settings.adopt_profiles(&file.profiles);
         let mut d = file.doc;
@@ -226,6 +233,7 @@ impl Clipboard {
             crate::Session::refresh_text_bounds_keeping_wrap(&mut d, false);
             before.and_then(|before| track_rewrapped_designs(&mut d, &mut rewrapped_designs, |d| refresh_stored_alone_after_measurement(&before, d)))
         };
+        read_warnings.extend(kept_shapes.map(str::to_string));
         d.type_measured.set(fonts);
         let symbol_options = side.symbol_options.into_iter().map(|name| (SymbolOptions::of(&d, &name), name)).map(|(o, n)| (n, o)).collect();
         let here = Clipboard {
@@ -234,7 +242,7 @@ impl Clipboard {
             symbol_variants: side.symbol_variants,
             source_artboard: side.source_artboard,
             source_layers: side.source_layers.into_iter().map(|l| l.map(|(ids, names)| SourceLayer { ids, names })).collect(),
-            source_doc: side.source_doc.filter(|_| side.process == super::process_tag()),
+            source_doc: side.source_doc.filter(|_| super::process_tag() == Some(side.process)),
             artboards: side.artboards,
             guides: side.guides,
             set_densities: side.set_densities,
@@ -248,7 +256,7 @@ impl Clipboard {
             rewrapped_designs,
             source_canvas: side.source_canvas,
             source_settings,
-            read_warnings: kept_shapes.into_iter().map(str::to_string).collect(),
+            read_warnings,
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))
@@ -363,7 +371,7 @@ mod tests {
     #[test]
     fn a_copy_counts_its_document_against_the_limit_of_a_read() {
         let clip = copy();
-        let made = |limit: u64, profiles: BTreeMap<String, Vec<u8>>| clip.private_with_profiles(1, (usize::MAX, limit), profiles);
+        let made = |limit: u64, profiles: BTreeMap<String, Vec<u8>>| clip.private_with_profiles(Some(1), (usize::MAX, limit), profiles);
         let (mut refused, mut taken) = (0, 1 << 20);
         while taken - refused > 1 {
             let limit = (refused + taken) / 2;
@@ -426,8 +434,13 @@ mod tests {
     #[test]
     fn a_copy_from_another_process_has_no_source_document() {
         let clip = copy();
-        let back = Clipboard::from_private(&clip.private_from(!super::super::process_tag())).unwrap();
-        assert_eq!(back, Clipboard { source_doc: None, ..clip });
+        let tag = super::super::process_tag().unwrap();
+        assert_eq!(Clipboard::from_private(&clip.private_from(Some(tag))).unwrap(), clip);
+        // `None` is a process without random numbers.
+        for process in [Some(!tag), None] {
+            let back = Clipboard::from_private(&clip.private_from(process)).unwrap();
+            assert_eq!(back, Clipboard { source_doc: None, ..clip.clone() }, "{process:?}");
+        }
     }
 
     #[test]
