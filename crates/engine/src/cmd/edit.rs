@@ -778,6 +778,9 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     let settled = match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
+                if by_tool {
+                    s.mark_pen_endpoint(&cmd);
+                }
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     s.note_settled_warning(w);
                 }

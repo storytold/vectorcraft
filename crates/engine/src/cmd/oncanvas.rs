@@ -77,13 +77,18 @@ pub(crate) fn placed_anew(mut ids: Vec<NodeId>, began: &Document, doc: &Document
     placements(began) != placements(doc)
 }
 
-/// Returns the objects that `cmd` edits. Uses `id` or `ids` from `p` if given, otherwise the
-/// selected objects and the paths of selected anchors. Also includes the `id` of each list item
-/// in `p`. Returns an empty list for a command that does not take `drawn`.
+/// Returns the objects that `cmd` edits ([`edited_objects`]). Returns an empty list for a command that does not take
+/// `drawn`.
 pub(crate) fn edited_on_canvas(cmd: &str, p: &Value, selection: &Selection) -> Vec<NodeId> {
     if !super::find_command(cmd).is_some_and(|spec| super::plugin_call::takes_param(spec, "drawn")) {
         return vec![];
     }
+    edited_objects(p, selection)
+}
+
+/// Returns the objects that a command with the params `p` edits. Uses `id` or `ids` from `p` if given, otherwise the
+/// selected objects and the paths of selected anchors. Also includes the `id` of each list item in `p`.
+pub(crate) fn edited_objects(p: &Value, selection: &Selection) -> Vec<NodeId> {
     let Some(params) = p.as_object() else { return vec![] };
     let ids = params.get("ids").and_then(Value::as_array).into_iter().flatten();
     let mut edited: Vec<NodeId> = params.get("id").into_iter().chain(ids).filter_map(Value::as_u64).map(NodeId).collect();

@@ -333,8 +333,14 @@ fn snap_undoes(
     Ok(doc == *st.doc)
 }
 
+/// An error when the Pen draws on for `cmd` on the path `id`, which a command or a patch hid or locked during the drag.
+fn check_drawn_path(s: &Session, id: NodeId, cmd: &str) -> Result<()> {
+    if s.in_tool_actions { super::edit::check_editable(&s.doc()?.doc, &[id], cmd) } else { Ok(()) }
+}
+
 fn append_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "path.appendAnchor")?.ok_or_else(|| bad("path.appendAnchor", "missing id"))?;
+    check_drawn_path(s, id, "path.appendAnchor")?;
     let a = anchor_from_json(p, "path.appendAnchor")?;
     let subpath = index_opt(p, "subpath", "path.appendAnchor")?;
     let fit = s.swatch_fit(id);
@@ -376,6 +382,7 @@ fn append_anchor(s: &mut Session, p: &Value) -> Result<Value> {
 /// `at` first moves the anchor, its handles with it (the Pen's closing drag with Space held).
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "path.close")?.ok_or_else(|| bad("path.close", "missing id"))?;
+    check_drawn_path(s, id, "path.close")?;
     let subpath = index_opt(p, "subpath", "path.close")?;
     let handle = |key: &str| match p.get(key).filter(|h| !h.is_null()) {
         None => Ok(None),

@@ -1833,19 +1833,15 @@ impl Session {
         let reselect = (active && st.selection != *it.selection)
             .then(|| selection_steps(&it.selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
         // The objects the drag's preview names leave out those the command removed, hid or locked.
-        if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
-            it.preview = None;
-            it.preview_warn_on_snap = false;
-            it.clear_preview_commands();
-        }
+        drop_lost_targets(&mut it, &began);
         it.keep_preview_on_canvas();
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();
         // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
         // preview is applied again even when it left the document unchanged, since the command can change what it sets.
         // A gesture of a plug-in's tool ends when the command edited the document, so its preview is not applied to it.
-        let again = it.preview.clone().filter(|_| active && !gesture_ends && (previewed || (field && !it.preview_queued)));
-        let (warn_on_snap, tool_preview) = (it.preview_warn_on_snap, it.tool_preview);
+        let again = it.preview_to_repeat().filter(|_| active && !gesture_ends && (previewed || (field && !it.preview_queued)));
+        let tool_preview = it.tool_preview;
         // Without a preview to apply, the drag's own selection is on show, as a preview would leave
         // it before it acts.
         if again.is_none() && st.selection != *it.selection {
@@ -1864,7 +1860,7 @@ impl Session {
             self.journal_in_undo_groups(Some(uid), &grouped, from);
         }
         self.clear_deferred_overlay_cache();
-        if let Some((cmd, p)) = again {
+        if let Some(((cmd, p), warn_on_snap)) = again {
             let count = self.preview_count;
             self.preview_again(&cmd, &p, warn_on_snap, tool_preview);
             // The field's gesture still holds the interaction's latest preview.
@@ -2002,22 +1998,70 @@ impl Session {
     }
 
     /// Runs a patch beneath the interaction in progress. If the patch changes where the tool's
-    /// shown preview belongs, the preview runs again. The reply keeps the revision from before
-    /// that run, so it can be older than the document's revision if the preview changes the document.
+    /// shown preview belongs, or hides or locks an object it edits, the preview runs again. The reply
+    /// keeps the revision from before that run, so it can be older than the document's revision if the
+    /// preview changes the document.
     fn patch_beneath(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        let shown = |s: &Self| {
-            let st = s.active()?;
-            let it = st.interaction.as_ref()?;
-            (it.tool_preview && !it.preview_queued).then(|| (it.id, it.doc.clone(), st.doc.clone()))
-        };
-        let before = shown(self);
+        let before = self.active().and_then(|st| {
+            let it = st.interaction.as_ref().filter(|it| it.follows_tool())?;
+            Some((it.id, it.doc.clone(), it.selection.clone(), st.doc.clone()))
+        });
         let r = f(self);
-        if let Some((id, began, preview)) = before
-            && shown(self).is_some_and(|(now, doc, _)| now == id && !Arc::ptr_eq(&doc, &began))
-        {
+        let Some((id, began, dragged, preview)) = before else { return r };
+        self.journal_drag_selection(&began, &dragged);
+        let shown = |it: &&Interaction| it.id == id && it.tool_preview && !it.preview_queued && !Arc::ptr_eq(&it.doc, &began);
+        let Some(it) = self.active().and_then(|st| st.interaction.as_ref()).filter(shown) else { return r };
+        let edited = it.preview.as_ref().map(|(_, p)| cmd::oncanvas::edited_objects(p, &dragged));
+        if edited.is_some_and(|ids| loses_editable(ids, &began, &it.doc)) {
+            self.preview_without_lost_targets(&began);
+        } else {
             self.preview_where_drawn(&began, &preview);
         }
         r
+    }
+
+    /// After a patch hid or locked objects of `dragged`, the selection of the tool's drag that began on `began`: journals
+    /// the selection the drag goes on with, so that the drag replays on the same objects.
+    fn journal_drag_selection(&mut self, began: &Document, dragged: &Selection) {
+        let Some(st) = self.active() else { return };
+        // A patch that ended the drag left its selection on show.
+        let (doc, selection) = st.interaction.as_ref().map_or((&st.doc, &st.selection), |it| (&it.doc, &*it.selection));
+        if !loses_editable(dragged.objects.iter().copied(), began, doc) {
+            return;
+        }
+        let mut replayed = dragged.clone();
+        replayed.prune(doc);
+        let steps = selection_steps(selection, &replayed, doc, st.active_layer, &st.highlighted_rows());
+        let (uid, from, grouped) = (st.uid, self.journal.len(), self.undo_group_docs());
+        for (id, mut params) in steps {
+            params[cmd::fileio::RESTORED_SELECTION] = Value::Bool(true);
+            // The patch skips loading basic paints but still runs appearance inheritance.
+            if self.prefs.new_art_basic {
+                params[cmd::fileio::KEEP_NEW_ART_PAINTS] = Value::Bool(true);
+            }
+            self.journal.push((id, params));
+        }
+        self.journal_in_undo_groups(Some(uid), &grouped, from);
+    }
+
+    /// Runs the tool's shown preview again without the objects that a patch hid or locked since `began`. When the
+    /// preview names objects and none of them is left, takes it off the document.
+    fn preview_without_lost_targets(&mut self, began: &Document) {
+        let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) else { return };
+        it.keep_preview_on_canvas();
+        let Some(((cmd, mut p), warn_on_snap)) = it.preview_to_repeat() else { return };
+        if drag_targets(&mut p, began, &it.doc) {
+            self.preview_again(&cmd, &p, warn_on_snap, true);
+            return;
+        }
+        // Queuing a preview takes the shown one off the document.
+        if let Err(e) = self.queue_tool_preview(cmd, p) {
+            self.note_settled_warning(&e.to_string());
+        }
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.preview = None;
+            it.preview_queued = false;
+        }
     }
 
     /// Runs the tool's shown preview again if the patch changes the placement of an object it
@@ -2039,9 +2083,20 @@ impl Session {
             return;
         }
         it.keep_preview_on_canvas();
-        let (warn_on_snap, tool_preview) = (it.preview_warn_on_snap, it.tool_preview);
-        if let Some((cmd, p)) = it.preview.clone() {
+        let tool_preview = it.tool_preview;
+        if let Some(((cmd, p), warn_on_snap)) = it.preview_to_repeat() {
             self.preview_again(&cmd, &p, warn_on_snap, tool_preview);
+        }
+    }
+
+    /// Marks the anchor that the Pen's `path.appendAnchor` added and selected as the Pen's own pick
+    /// ([`Selection::pen_endpoint`]). Does nothing for another `cmd` or tool.
+    pub(crate) fn mark_pen_endpoint(&mut self, cmd: &str) {
+        if cmd != "path.appendAnchor" || self.tool.id() != "pen" {
+            return;
+        }
+        if let Some(st) = self.active_mut() {
+            st.selection.pen_endpoint.0 = st.selection.anchors.iter().next().and_then(|(&id, refs)| refs.first().map(|&anchor| (id, anchor)));
         }
     }
 
@@ -2061,6 +2116,9 @@ impl Session {
         };
         match self.preview_with_snap_warning(cmd, p, warn_on_snap) {
             Ok(v) => {
+                if tool_preview {
+                    self.mark_pen_endpoint(cmd);
+                }
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     self.note_settled_warning(w);
                 }
@@ -2143,6 +2201,7 @@ impl Session {
             kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
             preview: None,
+            preview_request: None,
             preview_stroke_art: None,
             preview_warn_on_snap: false,
             preview_queued: false,
@@ -2361,6 +2420,7 @@ impl Session {
                 Err(error) => (None, Some(error)),
             }
         };
+        let request = (rw.is_some() && cmd == "object.setBounds").then(|| (cmd.to_string(), params.clone()));
         let (cmd, params, warn_on_snap, flat_warning) =
             rw.as_ref().map_or((cmd, params, stored_snap_warning, None), |(c, p, warn, flat)| (c.as_str(), p, *warn, *flat));
         // A selected object's converted appearance must not replace the current paints while
@@ -2435,6 +2495,7 @@ impl Session {
                 .ok()
                 .filter(|result| !no_handles && !crate::command_sets::svg_source_unchanged(cmd, result))
                 .map(|_| (cmd.to_string(), params));
+            it.preview_request = request.filter(|_| it.preview.is_some());
             it.preview_stroke_art = r.as_ref().ok().and_then(|result| cmd::actionstudio::stroke_art(cmd, result));
             it.preview_warn_on_snap = it.preview.is_some() && warn_on_snap;
             it.preview_queued = false;
@@ -3394,7 +3455,7 @@ fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Docu
 
 /// The selection a drag began with, without the objects that a command run during it removed,
 /// hid or locked in `doc`.
-fn drag_selection(began: &Selection, doc: &Document) -> Selection {
+pub(crate) fn drag_selection(began: &Selection, doc: &Document) -> Selection {
     let mut selection = began.clone();
     selection.prune(doc);
     let editable = doc.editable();
@@ -3405,15 +3466,38 @@ fn drag_selection(began: &Selection, doc: &Document) -> Selection {
 
 /// Take out of the `ids` of a drag's preview `params` the objects that a command run during the
 /// drag removed from `doc`, or hid or locked there while they were editable in `began` → false
-/// when the preview named objects and none of them is left.
+/// when the preview named objects and none of them is left, or its one object (`id`) is not.
 fn drag_targets(params: &mut Value, began: &Document, doc: &Document) -> bool {
+    let (was, now) = (began.editable(), doc.editable());
+    let left = |id: NodeId| doc.node(id).is_some() && (now(id) || !was(id));
+    if params.get("id").and_then(Value::as_u64).map(NodeId).is_some_and(|id| began.node(id).is_some() && !left(id)) {
+        return false;
+    }
     let Some(ids) = params.get_mut("ids").and_then(Value::as_array_mut) else { return true };
     if ids.is_empty() {
         return true;
     }
-    let (was, now) = (began.editable(), doc.editable());
-    ids.retain(|v| v.as_u64().map(vectorcraft_doc::NodeId).is_none_or(|id| doc.node(id).is_some() && (now(id) || !was(id))));
+    ids.retain(|v| v.as_u64().map(NodeId).is_none_or(left));
     !ids.is_empty()
+}
+
+/// Takes out of the preview of `it` the objects it names that the baseline replacing `began` no longer has, or has
+/// hidden or locked ([`drag_targets`]). Drops the preview when none of them is left.
+pub(crate) fn drop_lost_targets(it: &mut Interaction, began: &Document) {
+    if let Some((_, p)) = &mut it.preview_request {
+        drag_targets(p, began, &it.doc);
+    }
+    if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, began, &it.doc)) {
+        it.preview = None;
+        it.preview_warn_on_snap = false;
+        it.clear_preview_commands();
+    }
+}
+
+/// Whether one of `ids`, editable in `began`, is in `doc` but hidden or locked there.
+fn loses_editable(ids: impl IntoIterator<Item = NodeId>, began: &Document, doc: &Document) -> bool {
+    let (was, now) = (began.editable(), doc.editable());
+    ids.into_iter().any(|id| doc.node(id).is_some() && was(id) && !now(id))
 }
 
 /// Leave locked or hidden paths out of a shared handle preview and its journal entry. An entry that names no handle

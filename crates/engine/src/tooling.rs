@@ -3686,7 +3686,7 @@ impl Session {
     }
 
     /// Replaces the shown preview with a command to apply when the tool commits.
-    fn queue_tool_preview(&mut self, cmd: String, p: Value) -> Result<()> {
+    pub(crate) fn queue_tool_preview(&mut self, cmd: String, p: Value) -> Result<()> {
         self.clear_deferred_overlay_cache();
         self.journal_dropped_preview_commands();
         let menu = self.menu.clone();
@@ -3709,6 +3709,7 @@ impl Session {
             let isolation = it.isolation;
             let isolation_changes = it.isolation_changes;
             it.preview = Some((cmd, p));
+            it.preview_request = None;
             it.preview_warn_on_snap = false;
             it.preview_queued = true;
             it.tool_preview = true;
@@ -3851,6 +3852,7 @@ impl Session {
                 it.repeater_last.clone(),
                 it.preview_run,
                 it.tool_preview,
+                it.preview_request.clone(),
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -3889,6 +3891,7 @@ impl Session {
                 it.repeater_last = interaction_fields.10;
                 it.preview_run = interaction_fields.11;
                 it.tool_preview = interaction_fields.12;
+                it.preview_request = interaction_fields.13;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);

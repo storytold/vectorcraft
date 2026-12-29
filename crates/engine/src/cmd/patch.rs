@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind, Selection};
 use super::globaledit::MeshEffect;
 use super::patterncmds::PatternOptions;
 use super::{CommandSpec, bad, cmd, has_doc};
-use crate::session::{DragNumbers, Edit, drag_numbers, moved_whole};
+use crate::session::{DragNumbers, Edit, drag_numbers, drag_selection, drop_lost_targets, moved_whole};
 use crate::{Result, Session};
 
 pub(crate) const CMD: &str = "document.patch";
@@ -656,11 +656,16 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // it as pending: they stay one.
     let shared = Arc::ptr_eq(&it.doc, &st.doc);
     // The same new ids in both documents: both count on from the higher of their counters. Both
-    // change, or neither.
+    // change, or neither. A patch that makes no art leaves the base its own counter, so what the next
+    // preview makes has the ids that a replay gives it.
     let next = it.doc.peek_next_id().max(st.doc.peek_next_id());
+    let makes_art =
+        !(ops.inserts.is_empty() && ops.symbols.is_empty() && ops.patterns.is_empty()) || ops.replaces.iter().any(|(node, _)| holds_mask_art(node));
     let mut base = it.doc.clone();
     Arc::make_mut(&mut base).clear_checked_templates();
-    Arc::make_mut(&mut base).reserve_ids(next);
+    if makes_art {
+        Arc::make_mut(&mut base).reserve_ids(next);
+    }
     Arc::make_mut(&mut base).clear_clipping_records();
     let ids = apply(Arc::make_mut(&mut base), ops)?;
     // Both settle as an edit does: what follows art follows the patch.
@@ -683,9 +688,15 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
         Arc::make_mut(doc).clear_clipping_records();
         Ok(selection)
     };
-    let base_selection = settle(&mut base, &it.doc, &it.selection)?;
+    let mut base_selection = settle(&mut base, &it.doc, &it.selection)?;
+    // A tool's drag leaves alone what the patch hid or locked, as it does after a command.
+    let follows_tool = it.follows_tool();
+    if follows_tool {
+        base_selection = drag_selection(&base_selection, &base);
+    }
     let (preview, selection) = if shared {
-        (base.clone(), st.selection.clone())
+        let selection = if follows_tool { drag_selection(&st.selection, &base) } else { st.selection.clone() };
+        (base.clone(), selection)
     } else {
         let mut preview = st.doc.clone();
         Arc::make_mut(&mut preview).clear_checked_templates();
@@ -711,8 +722,9 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     }
     it.move_box = std::sync::OnceLock::new();
     // A queued preview runs on the patched document. One on show was patched as it is, and runs again
-    // when the patch turned what it edits ([`Session::patch_beneath`]).
+    // when the patch turned, hid or locked what it edits ([`Session::patch_beneath`]).
     if it.preview_queued {
+        drop_lost_targets(it, &began);
         it.keep_preview_on_canvas();
     }
     st.doc = preview;
