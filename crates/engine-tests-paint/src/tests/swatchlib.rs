@@ -2748,12 +2748,31 @@ fn css_libraries_hold_a_long_spot_gradient_to_the_stop_limit() {
     translucent.stops.push(GradientStop { opacity: 0.1, ..GradientStop::new(1.0, Color::BLACK) });
     assert_eq!(css(&mut s, translucent).matches('%').count(), MAX_SPREAD_STOPS);
 
+    let mut fades = gradient.without_links();
     // A gradient with more stops of its own than the limit gets no more than those.
     let own = MAX_SPREAD_STOPS + 1;
     let mut longer = gradient;
     let last = (own - 1) as f32;
     longer.stops = (0..own).map(|i| GradientStop { offset: i as f32 / last, ..longer.stops[i % 2].clone() }).collect();
     assert_eq!(css(&mut s, longer).matches('%').count(), own);
+
+    for stop in fades.stops.iter_mut().skip(1).step_by(2) {
+        stop.opacity = 0.0;
+    }
+    s.edit("Swatches", |d, _| {
+        let paint = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(fades)));
+        let fade = vectorcraft_color::Swatch { name: "Fade".into(), paint, global: false, spot: false };
+        let at = d.swatches.iter().position(|w| w.name == "Long").unwrap();
+        d.swatches.insert(at, fade.clone());
+        let grouped = vectorcraft_color::Swatch { name: "Long".into(), ..fade };
+        d.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Kit".into(), swatches: vec![grouped] });
+        Ok(())
+    })
+    .unwrap();
+    let r = run(&mut s, "swatch.library.save", json!({"format": "css", "names": ["Fade", "Long"]}));
+    let warnings = r["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().ends_with(": Fade, Long, Long"), "{warnings:?}");
 }
 
 #[test]

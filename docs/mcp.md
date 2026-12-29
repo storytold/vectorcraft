@@ -13607,8 +13607,9 @@ Perceptual and hue gradients keep their own mix. `.gpl` and CSS hold the colors
 the document shows and write a Lab spot color as its CMYK equivalent when `swatch.spotOptions` has
 `useLab: false`. Without `path`
 it returns `{data}`, or `{dataBase64}` for `.ase`, and `user: true` saves into the user library
-folder of the desktop app (listed as category `user`, User Defined). The reply's `count` is the number of swatches
-written: `.gpl` and `.ase` hold solid colors only, and CSS leaves freeform and contour gradients out. When CSS leaves
+folder of the desktop app. VectorCraft lists `.vcswatches`, `.gpl` and `.ase` files there under User Defined (category
+`user`). CSS files are written to the folder and do not appear under User Defined. The reply's `count` is the number
+of swatches written. `.gpl` and `.ase` hold solid colors only, and CSS leaves freeform and contour gradients out. When CSS leaves
 out stops from gradients that need more than 16,384, the warning names the first 20 affected swatches and counts
 the rest. The app shows the warning in the status bar. `swatch.library.load {path? | data? |
 dataBase64?, name?}` loads a `.vcswatches`, `.gpl`, swatch exchange (`.ase`) or color book (`.acb`) file, or another

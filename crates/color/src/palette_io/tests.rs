@@ -428,6 +428,7 @@ fn css_names_the_gradient_swatches_the_stop_limit_cut() {
         name: "x".into(),
         swatches: vec![
             swatch("Short", bands(2, 0.0)),
+            Swatch { name: "None".into(), paint: Paint::None, global: false, spot: false },
             swatch("Curve", curve),
             swatch("Whole", bands(over, 1.0)),
             swatch("Midpoint", midpoint),
@@ -436,9 +437,11 @@ fn css_names_the_gradient_swatches_the_stop_limit_cut() {
         groups: vec![SwatchGroup { name: "Kit".into(), swatches: vec![swatch("Fades", bands(3000, 0.0))] }],
     };
     let css = write_noting(&lib, PaletteFormat::Css).unwrap();
-    assert_eq!(css.limited, ["Curve", "Midpoint", "Runs", "Fades"]);
+    let swatches: Vec<_> = lib.iter().collect();
+    let names: Vec<_> = css.limited.iter().map(|&i| swatches[i].name.as_str()).collect();
+    assert_eq!(names, ["Curve", "Midpoint", "Runs", "Fades"]);
     let native = write_noting(&lib, PaletteFormat::Native).unwrap();
-    assert_eq!(native.limited, [""; 0], "a lossless file leaves nothing out");
+    assert!(native.limited.is_empty(), "a lossless file leaves nothing out");
 }
 
 #[test]

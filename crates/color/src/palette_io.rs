@@ -187,12 +187,12 @@ pub fn write(lib: &SwatchLibrary, format: PaletteFormat) -> Result<Vec<u8>, Stri
 pub struct WrittenLibrary {
     /// The file's bytes.
     pub bytes: Vec<u8>,
-    /// The names of the gradient swatches written without some of the stops that show their
-    /// colors, because those are more than [`MAX_SPREAD_STOPS`]. Only `.css` files have any.
-    pub limited: Vec<String>,
+    /// The positions in [`SwatchLibrary::iter`] of gradient swatches whose stops were cut to
+    /// fit [`MAX_SPREAD_STOPS`]. Only `.css` files have any.
+    pub limited: Vec<usize>,
 }
 
-/// Like [`write()`], also reporting the names of any gradient swatches whose stops were cut to
+/// Like [`write()`], also reporting the positions of any gradient swatches whose stops were cut to
 /// fit the CSS stop limit.
 pub fn write_noting(lib: &SwatchLibrary, format: PaletteFormat) -> Result<WrittenLibrary, String> {
     let mut limited = Vec::new();
@@ -200,8 +200,8 @@ pub fn write_noting(lib: &SwatchLibrary, format: PaletteFormat) -> Result<Writte
     Ok(WrittenLibrary { bytes, limited })
 }
 
-/// The bytes of [`write_noting`]; the names of the swatches the stop limit cut go into `limited`.
-fn write_bytes(lib: &SwatchLibrary, format: PaletteFormat, limited: &mut Vec<String>) -> Result<Vec<u8>, String> {
+/// The bytes of [`write_noting`]. The positions of the swatches the stop limit cut go into `limited`.
+fn write_bytes(lib: &SwatchLibrary, format: PaletteFormat, limited: &mut Vec<usize>) -> Result<Vec<u8>, String> {
     let keep = |w: &&Swatch| format.holds(&w.paint);
     let text = match format {
         PaletteFormat::Native => {
@@ -266,14 +266,15 @@ fn css_stops(g: &Gradient) -> (Vec<ExpandedStop>, bool) {
     (mixed.stops.into_owned(), limited)
 }
 
-/// `lib` as CSS custom properties; the names of the gradients the stop limit cut go into `limited`.
-fn write_css(lib: &SwatchLibrary, keep: impl Fn(&&Swatch) -> bool, limited: &mut Vec<String>) -> String {
+/// `lib` as CSS custom properties. The positions of the gradients the stop limit cut go into `limited`.
+fn write_css(lib: &SwatchLibrary, keep: impl Fn(&&Swatch) -> bool, limited: &mut Vec<usize>) -> String {
     let mut out = format!("/* {} */\n:root {{\n", css_comment(&lib.name));
     let mut taken: HashSet<String> = HashSet::new();
     // The next number to try for each base, so repeated names don't search the ones used before.
     let mut next: HashMap<String, usize> = HashMap::new();
+    let mut start = 0;
     let mut props = |out: &mut String, list: &[Swatch]| {
-        for w in list.iter().filter(&keep) {
+        for (i, w) in list.iter().enumerate().filter(|(_, w)| keep(w)) {
             let value = match &w.paint {
                 Paint::Solid { color, .. } => css_color(color, 1.0),
                 Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform => {
@@ -286,7 +287,7 @@ fn write_css(lib: &SwatchLibrary, keep: impl Fn(&&Swatch) -> bool, limited: &mut
                     };
                     let (expanded, cut) = css_stops(&g.gradient);
                     if cut {
-                        limited.push(w.name.clone());
+                        limited.push(start + i);
                     }
                     let stops: Vec<String> = if mirrored { expanded.iter().rev().map(stop).collect() } else { expanded.iter().map(stop).collect() };
                     match g.gradient.kind {
@@ -335,6 +336,7 @@ fn write_css(lib: &SwatchLibrary, keep: impl Fn(&&Swatch) -> bool, limited: &mut
             let note = if w.spot { " /* spot */" } else { "" };
             out.push_str(&format!("  {name}: {value};{note}\n"));
         }
+        start += list.len();
     };
     props(&mut out, &lib.swatches);
     for g in &lib.groups {
