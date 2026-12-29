@@ -43,6 +43,7 @@ use craft_geom::PathData;
 use vectorcraft_color::Paint;
 
 use crate::coverage::draws_color;
+use crate::node::Looked;
 use crate::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
 
 /// The geometry effect that keeps the closed subpaths of the art a fill paints. It exists only in
@@ -429,16 +430,34 @@ struct Entry {
     of: Weak<Node>,
     made: Option<Arc<Node>>,
     /// The live objects at or under `of` whose Pathfinder operation acts or not by what a symbol or a
-    /// placed document shows, each with whether it did. That can change while the objects do not.
+    /// placed document shows. That can change while the objects do not.
     asked: Vec<Asked>,
 }
 
-type Asked = (Weak<Node>, bool);
+/// A live object of [`Entry::asked`].
+#[derive(Clone)]
+struct Asked {
+    of: Weak<Node>,
+    /// Did its operation act?
+    acts: bool,
+    /// The art that decided it.
+    looked: Arc<[Looked]>,
+}
 
-impl Entry {
-    /// Do the operations of [`Self::asked`] still act as they did, given the art of `doc`?
-    fn holds(&self, doc: &Document) -> bool {
-        self.asked.iter().all(|(n, acts)| n.upgrade().is_some_and(|n| first_operation(Some(doc), &n).is_some() == *acts))
+impl Asked {
+    /// Does the operation still act as it did, given the art of `doc`? The object is searched again
+    /// only when some of that art is other art now.
+    fn holds(&mut self, doc: &Document) -> bool {
+        if self.looked.iter().all(|art| art.is_current(doc)) {
+            return true;
+        }
+        let Some(n) = self.of.upgrade() else { return false };
+        let (operation, looked) = operation_looking(Some(doc), &n);
+        if operation.is_some() != self.acts {
+            return false;
+        }
+        self.looked = looked.into();
+        true
     }
 }
 
@@ -491,7 +510,9 @@ impl Kept {
     /// `n` as it draws in `doc`; `None` when that is `n` itself.
     fn shared(&mut self, doc: &Document, n: &Arc<Node>, at: Within) -> Option<Arc<Node>> {
         let key = (Arc::as_ptr(n) as usize, at);
-        if let Some(entry) = self.made.get(&key).filter(|entry| entry.holds(doc)) {
+        if let Some(entry) = self.made.get_mut(&key)
+            && entry.asked.iter_mut().all(|asked| asked.holds(doc))
+        {
             self.asked.extend_from_slice(&entry.asked);
             return entry.made.clone();
         }
@@ -534,9 +555,11 @@ impl Kept {
             }
             _ => {
                 // Only an object with members has any to join.
-                let (operation, looked) = if n.children().is_some() { operation_looking(Some(doc), n) } else { (None, false) };
-                if looked && let Some(held) = held {
-                    self.asked.push((Arc::downgrade(held), operation.is_some()));
+                let (operation, looked) = if n.children().is_some() { operation_looking(Some(doc), n) } else { (None, Vec::new()) };
+                if !looked.is_empty()
+                    && let Some(held) = held
+                {
+                    self.asked.push(Asked { of: Arc::downgrade(held), acts: operation.is_some(), looked: looked.into() });
                 }
                 // A group in a joined one whose Crop applies after the paint draws its own members.
                 let joins = n.is_compound_shape() || operation.is_some_and(|e| !crops_paint(e));
@@ -610,10 +633,10 @@ fn first_operation<'a>(doc: Option<&Document>, n: &'a Node) -> Option<&'a Effect
     operation_looking(doc, n).0
 }
 
-/// [`first_operation`], and whether the answer depends on the art of a symbol or a placed document.
-fn operation_looking<'a>(doc: Option<&Document>, n: &'a Node) -> (Option<&'a Effect>, bool) {
+/// [`first_operation`], and the art of symbols and placed documents that the answer depends on.
+fn operation_looking<'a>(doc: Option<&Document>, n: &'a Node) -> (Option<&'a Effect>, Vec<Looked>) {
     let operates = |e: &&Effect| e.visible && PATHFINDER_OPERATIONS.contains(&e.id.as_str()) && !e.leaves_members();
-    let Some(operation) = n.appearance.effects.iter().find(operates) else { return (None, false) };
+    let Some(operation) = n.appearance.effects.iter().find(operates) else { return (None, Vec::new()) };
     let (acts, looked) = n.runs_pathfinder_looking(doc);
     (acts.then_some(operation), looked)
 }
@@ -1811,14 +1834,21 @@ mod tests {
     #[test]
     fn an_image_in_the_art_of_a_symbol_leaves_no_faces_to_join() {
         let nested = Node::group(NodeId(32), vec![Arc::new(instance(33, "Photo", Affine::IDENTITY))]);
-        let d = with_symbols(
-            doc(vec![]),
-            vec![("Photo", picture(30)), ("Plain", path(31, &[true], filled())), ("Nested", nested), ("Outside", clipped(34, 40.0, picture(36)))],
-        );
+        let mut hidden = picture(37);
+        hidden.visible = false;
+        let symbols = vec![
+            ("Photo", picture(30)),
+            ("Hidden", hidden),
+            ("Plain", path(31, &[true], filled())),
+            ("Nested", nested),
+            ("Outside", clipped(34, 40.0, picture(36))),
+        ];
+        let d = with_symbols(doc(vec![]), symbols);
         let moved = Affine::translate((40.0, 0.0));
         for (what, member, joined) in [
             ("an image", instance(20, "Photo", Affine::IDENTITY), false),
             ("a path", instance(20, "Plain", Affine::IDENTITY), true),
+            ("an image that is hidden in the symbol, which its instances show", instance(20, "Hidden", Affine::IDENTITY), false),
             ("an instance of a symbol with an image", instance(20, "Nested", Affine::IDENTITY), false),
             ("an image outside a clipping path in the symbol", instance(20, "Outside", Affine::IDENTITY), true),
             ("an image that the instance moves out of a clipping path", clipped(20, 0.0, instance(22, "Photo", moved)), true),
@@ -1847,7 +1877,8 @@ mod tests {
     }
 
     /// The art of a placed document counts too, with the symbols of its own file. A file that is not read
-    /// yet shows nothing to count.
+    /// yet shows nothing to count, nor does the crossed box of Outline mode, whose answer is not kept for
+    /// Preview.
     #[test]
     fn an_image_in_a_placed_document_leaves_no_faces_to_join() {
         let frame = craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0);
@@ -1869,15 +1900,20 @@ mod tests {
                 placement: Default::default(),
             };
             // The document has a symbol of the same name without an image.
-            let mut host = with_symbols(doc(vec![]), vec![("Art", path(30, &[true], filled()))]);
+            let member = Node::new(NodeId(20), NodeKind::PlacedDocument(Box::new(placed.clone())));
+            let mut host = with_symbols(doc(vec![solid_blend(member)]), vec![("Art", path(30, &[true], filled()))]);
             let blob = crate::ImageBlob::new("application/json", key.as_bytes().to_vec());
             if let Some(art) = art {
                 let file = with_symbols(Document::new(40.0, 20.0), vec![("Art", picture(41))]);
                 crate::placed_document::prime(&placed, blob.bytes.clone(), (file, art, frame));
             }
             host.images.insert(key.into(), blob);
-            let member = Node::new(NodeId(20), NodeKind::PlacedDocument(Box::new(placed)));
-            assert_eq!(open_member_keeps(&host, &solid_blend(member)), joined, "{key}");
+            for (outline, keeps) in [(true, true), (false, joined)] {
+                let _mode = crate::placed_document::Crossed::set(outline);
+                let drawn = host.with_open_fills_hidden();
+                let blend = &drawn.layers[0].children().unwrap()[0];
+                assert_eq!(keeps_fill(&blend.children().unwrap()[1]), keeps, "{key}, in Outline mode: {outline}");
+            }
         }
     }
 

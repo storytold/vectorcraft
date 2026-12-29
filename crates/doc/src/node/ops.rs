@@ -212,13 +212,13 @@ impl Node {
         self.runs_pathfinder_looking(doc).0
     }
 
-    /// [`Node::runs_pathfinder`], and whether the answer depends on the art of a symbol or a placed
-    /// document of `doc`.
-    pub(crate) fn runs_pathfinder_looking(&self, doc: Option<&crate::Document>) -> (bool, bool) {
+    /// [`Node::runs_pathfinder`], and the art of the symbols and placed documents of `doc` that the
+    /// answer depends on.
+    pub(crate) fn runs_pathfinder_looking(&self, doc: Option<&crate::Document>) -> (bool, Vec<super::shown_image::Looked>) {
         match self.kind {
-            NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => (true, false),
-            NodeKind::Group { clip: true, .. } => (three_d(&self.appearance.effects), false),
-            _ if !self.has_faces() => (false, false),
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => (true, Vec::new()),
+            NodeKind::Group { clip: true, .. } => (three_d(&self.appearance.effects), Vec::new()),
+            _ if !self.has_faces() => (false, Vec::new()),
             _ => {
                 let image = self.shows_image_in(doc);
                 (!image.shows, image.looked)

@@ -1,22 +1,86 @@
 //! Whether an object shows art that no 3D effect builds faces from: an image, at any depth, in the
 //! art of its symbols and placed documents too.
 
+use std::collections::HashSet;
+use std::sync::{Arc, Weak};
+
 use super::{Affine, Node, NodeKind, Rect};
 use crate::depth::MAX_DRAWN_DEPTH;
-use crate::{Document, PlacedDocument};
+use crate::placed_document::ReadDocument;
+use crate::{Document, PlacedDocument, SymbolNineSlice};
 
 /// The most objects looked at for one object, the art of its symbols and placed documents counted at
 /// each place. The 3D effects refuse art that takes more steps than this.
 const MAX_OBJECTS: usize = 1 << 18;
 
 /// What [`Node::shows_image_in`] found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct ShownImage {
     /// Does the object show art that no 3D effect builds faces from?
     pub shows: bool,
-    /// Did the search look in the art of a symbol or a placed document, which can change while the
-    /// object stays the same?
-    pub looked: bool,
+    /// The art of symbols and placed documents that the search looked at. The answer stays the same
+    /// while the object and all of that art stay the same ([`Looked::is_current`]).
+    pub looked: Vec<Looked>,
+}
+
+/// Art outside an object that a document has for it. The weak pointers keep other art from getting
+/// the address of art that was dropped.
+#[derive(Clone, Debug)]
+pub(crate) enum Looked {
+    /// The art and the 9-slice guides of the symbol called `name`.
+    Symbol { name: String, art: Option<Weak<Node>>, guides: Option<SymbolNineSlice> },
+    /// What a placed document shows.
+    File(Box<(PlacedDocument, FileArt)>),
+}
+
+/// What a placed document shows: the read of its file and the art that the document has in place of
+/// that, or the crossed box of Outline mode.
+#[derive(Clone, Debug)]
+pub(crate) struct FileArt {
+    read: Option<Weak<ReadDocument>>,
+    baked: Option<Weak<Node>>,
+    crossed: bool,
+}
+
+/// Do `a` and `b` point to the same thing, or both to none?
+fn same<T>(a: Option<&Weak<T>>, b: Option<&Weak<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.ptr_eq(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl FileArt {
+    fn of(doc: &Document, p: &PlacedDocument) -> Self {
+        if crate::placed_document::crossed() {
+            return Self { read: None, baked: None, crossed: true };
+        }
+        let read = p.art_read(Some(doc)).0;
+        Self { read: read.as_ref().map(Arc::downgrade), baked: doc.baked_placed_art(&p.key).map(Arc::downgrade), crossed: false }
+    }
+}
+
+impl Looked {
+    fn symbol(doc: &Document, name: &str) -> Self {
+        let art = doc.symbol(name).map(|def| Arc::downgrade(&def.art));
+        Self::Symbol { name: name.to_owned(), art, guides: doc.symbol_nine_slice(name) }
+    }
+
+    /// Does `doc` still have this art?
+    pub(crate) fn is_current(&self, doc: &Document) -> bool {
+        match self {
+            Self::Symbol { name, art, guides } => {
+                let now = doc.symbol(name).map(|def| Arc::downgrade(&def.art));
+                same(art.as_ref(), now.as_ref()) && *guides == doc.symbol_nine_slice(name)
+            }
+            Self::File(file) => {
+                let (p, was) = &**file;
+                let now = FileArt::of(doc, p);
+                was.crossed == now.crossed && same(was.read.as_ref(), now.read.as_ref()) && same(was.baked.as_ref(), now.baked.as_ref())
+            }
+        }
+    }
 }
 
 /// The place of the art that is looked at.
@@ -35,7 +99,11 @@ struct Place<'a> {
 #[derive(Default)]
 struct Search {
     objects: usize,
-    looked: bool,
+    looked: Vec<Looked>,
+    /// The names of the symbols in `looked`.
+    symbols: HashSet<String>,
+    /// The keys and paths of the placed documents in `looked`.
+    files: HashSet<(String, String)>,
 }
 
 impl Node {
@@ -89,28 +157,37 @@ impl Search {
                 let inside = |clip: Rect| n.geometric_bounds().is_none_or(|b| xf.transform_rect_bbox(b).intersect(clip).area() > 0.0);
                 n.appearance.items.iter().any(|i| i.visible()) || shown.is_none_or(inside)
             }
-            NodeKind::SymbolInstance { symbol, xf } => {
-                let Some(place) = place else { return false };
-                self.looked = true;
-                let Some(def) = place.symbols.symbol(symbol) else { return false };
-                // 9-slice guides place the parts of the art apart.
-                let shown = shown.filter(|_| place.symbols.symbol_nine_slice(symbol).is_none());
-                def.art.visible && self.shows(&def.art, Some(Place { xf: place.xf * *xf, ..place }), shown, depth + 1)
-            }
+            NodeKind::SymbolInstance { symbol, xf } => place.is_some_and(|place| self.symbol_shows((symbol.as_str(), *xf), place, shown, depth)),
             NodeKind::PlacedDocument(p) => place.is_some_and(|place| self.file_shows(p, place, shown, depth)),
             _ => self.members_show(n, place, shown, depth),
         }
     }
 
+    /// [`Self::shows`] of the instance with matrix `xf` of the symbol `name`, at `place`.
+    fn symbol_shows(&mut self, (name, xf): (&str, Affine), place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
+        // The symbols of a file stay the same as long as its read does.
+        if std::ptr::eq(place.symbols, place.host) && !self.symbols.contains(name) {
+            self.symbols.insert(name.to_owned());
+            self.looked.push(Looked::symbol(place.host, name));
+        }
+        let Some(def) = place.symbols.symbol(name) else { return false };
+        // 9-slice guides place the parts of the art apart.
+        let shown = shown.filter(|_| place.symbols.symbol_nine_slice(name).is_none());
+        // An instance draws the root of the art even when that is hidden.
+        self.shows(&def.art, Some(Place { xf: place.xf * xf, ..place }), shown, depth + 1)
+    }
+
     /// [`Self::shows`] of the art of `p`, a placed document at `place`.
     fn file_shows(&mut self, p: &PlacedDocument, place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
+        let nested = place.file.map(|outer| p.within(outer, Some(place.host)));
+        let p = nested.as_ref().unwrap_or(p);
+        if self.files.insert((p.key.clone(), p.link.path.clone())) {
+            self.looked.push(Looked::File(Box::new((p.clone(), FileArt::of(place.host, p)))));
+        }
         // Outline mode shows a crossed box in place of the art.
         if crate::placed_document::crossed() {
             return false;
         }
-        self.looked = true;
-        let nested = place.file.map(|outer| p.within(outer, Some(place.host)));
-        let p = nested.as_ref().unwrap_or(p);
         let Some(read) = p.art_read(Some(place.host)).0 else { return false };
         if read.is_preview() {
             return true;
