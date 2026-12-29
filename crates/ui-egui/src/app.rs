@@ -622,7 +622,7 @@ impl VectorcraftApp {
     }
 
     /// Prepares input before Windows clipboard routing and reports the indices of removed keys.
-    pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, removed: impl FnMut(usize)) {
+    pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut removed: impl FnMut(usize)) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
         // Poll before the runtime orders the press and release in this frame's input.
         if let Some(menu) = self.services.native_menu.as_mut() {
@@ -631,8 +631,9 @@ impl VectorcraftApp {
         // Before any of its keys is taken out.
         menus::model::note_input(self, raw);
         crate::doc_windows::note_input(self, ctx, raw);
-        crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        crate::type_editing::keep_layout_text(self, ctx, raw, &mut removed);
         self.check_text_pastes(ctx, raw);
+        crate::canvas::note_rotate_box_toggle(self, ctx, raw, &mut removed);
     }
 
     /// Saves the input that reached the Windows router's output, before the runtime filters it.

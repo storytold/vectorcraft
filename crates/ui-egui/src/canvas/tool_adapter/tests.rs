@@ -481,3 +481,165 @@ fn a_pencil_pass_of_four_moves_off_the_canvas_previews_once() {
     assert_eq!(revision(&app) - before, one, "a pass of 4 moves off the canvas previews the stroke once");
     assert!(craft::ui::runtime::drag::active::<crate::canvas::drops::CarriedArt>(&ctx).is_none(), "a stroke carries no art");
 }
+
+#[test]
+fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 140, "y": 110, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let node_id = vectorcraft_doc::NodeId(id);
+    app.select_tool("rotate");
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut app_step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        time += 0.05;
+        let raw = egui::RawInput {
+            events,
+            focused: true,
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    app_step(&mut app, vec![]);
+
+    let view = app.canvas_view().unwrap();
+    let start = view.to_screen(Point::new(220.0, 130.0));
+    let moved = view.to_screen(Point::new(190.0, 200.0));
+    let btn = |pos, pressed, modifiers| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+    let key_b = |pressed, repeat, key, modifiers| egui::Event::Key { key, physical_key: Some(egui::Key::B), pressed, repeat, modifiers };
+    let tap_b = |key, modifiers| vec![key_b(true, false, key, modifiers), key_b(false, false, key, modifiers)];
+    let esc = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: Some(egui::Key::Escape),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let esc_up = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: Some(egui::Key::Escape),
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let obj_count = |app: &VectorcraftApp| app.session.doc().unwrap().doc.layers[0].children().unwrap().len();
+    let node_geom = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node(node_id).unwrap().geometric_bounds().unwrap();
+    let box_angle = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node(node_id).unwrap().bbox_angle;
+    let undo_len = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
+    let undo_label = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.last().map(|h| h.label.clone());
+
+    let orig_bounds = node_geom(&app);
+    let orig_angle = box_angle(&app);
+    let base_undo = undo_len(&app);
+
+    // 7a. Pre-threshold B is consumed without switching to Paintbrush.
+    app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
+    app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
+    assert_eq!(app.session.tool_id(), "rotate", "pre-threshold B must not switch to Paintbrush");
+    app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
+    app_step(&mut app, vec![btn(start, false, egui::Modifiers::NONE)]);
+    // Releasing the pre-threshold click placed the custom pivot at `start`; reset it to center for the drag tests.
+    app.run("tool.setOption", json!({"tool": "rotate", "values": {"origin": null}})).unwrap();
+    assert!(crate::chrome::hint_strings().contains(&": Toggle bounding box only  |  "));
+
+    // 1. Default Rotate drag rotates the object.
+    app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    let rotated_bounds = node_geom(&app);
+    assert_ne!(rotated_bounds, orig_bounds, "default drag rotates the object");
+
+    // 2. Pressing and holding physical KeyB (even with non-US logical key + Shift) resets object and rotates only bounding box.
+    app_step(&mut app, vec![key_b(true, false, egui::Key::I, egui::Modifiers::SHIFT)]);
+    assert_eq!(app.session.tool_id(), "rotate");
+    assert_eq!(node_geom(&app), orig_bounds, "artwork resets to pre-drag orientation in box-only mode");
+    assert!((box_angle(&app) - orig_angle).abs() > 1.0, "bounding box rotates in box-only mode");
+    let box_angle_after_on = box_angle(&app);
+
+    // 3. Key-repeat KeyB events while held (both explicit `repeat: true` and native egui-winit `repeat: false`)
+    // do not flip-flop mode; a second non-repeat B after release toggles back cleanly with zero drift.
+    app_step(&mut app, vec![key_b(true, true, egui::Key::B, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![key_b(false, false, egui::Key::B, egui::Modifiers::NONE)]);
+    assert_eq!(node_geom(&app), orig_bounds, "key repeat must not toggle out of box-only mode");
+    assert!((box_angle(&app) - box_angle_after_on).abs() < 1e-6);
+
+    app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
+    assert_eq!(node_geom(&app), rotated_bounds, "toggling back restores exact object rotation with zero drift");
+
+    // 3b. Pointer-up followed by B in the same frame commits normal rotation and lets B switch to Paintbrush.
+    app_step(
+        &mut app,
+        vec![
+            btn(moved, false, egui::Modifiers::NONE),
+            key_b(true, false, egui::Key::B, egui::Modifiers::NONE),
+            key_b(false, false, egui::Key::B, egui::Modifiers::NONE),
+        ],
+    );
+    assert_eq!(app.session.tool_id(), "paintbrush", "pointer-up then B in one frame switches to Paintbrush");
+    assert_eq!(node_geom(&app), rotated_bounds, "release committed normal rotation before B ran");
+    app.run("edit.undo", json!({})).unwrap();
+    app.select_tool("rotate");
+    assert_eq!(node_geom(&app), orig_bounds);
+
+    // 3c. Pointer-down followed by B in the same frame applies box-only mode to the new drag without switching to Paintbrush.
+    app_step(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(start),
+            btn(start, true, egui::Modifiers::NONE),
+            key_b(true, false, egui::Key::B, egui::Modifiers::NONE),
+            key_b(false, false, egui::Key::B, egui::Modifiers::NONE),
+        ],
+    );
+    assert_eq!(app.session.tool_id(), "rotate", "pointer-down then B in one frame must stay on Rotate");
+    app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    assert_eq!(node_geom(&app), orig_bounds, "deferred B turned the new drag into box-only mode");
+    assert!((box_angle(&app) - orig_angle).abs() > 1.0);
+    app_step(&mut app, vec![esc.clone(), esc_up.clone()]);
+    app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE)]);
+
+    // Restore a fresh active normal drag for the Esc and Alt+B checks below.
+    app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    assert_eq!(node_geom(&app), rotated_bounds);
+
+    // 5. Canceling (Esc) restores both artwork and bounding-box snapshots with zero undo entry.
+    app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
+    assert!((box_angle(&app) - orig_angle).abs() > 1.0);
+    app_step(&mut app, vec![esc.clone(), esc_up.clone()]);
+    assert_eq!(node_geom(&app), orig_bounds);
+    assert!((box_angle(&app) - orig_angle).abs() < 1e-6);
+    assert_eq!(undo_len(&app), base_undo, "Esc adds no undo step");
+
+    // 4 & 6. Alt + B during drag does not duplicate on release; commits one "Rotate Bounding Box" undo step;
+    // next drag rotates the object by default.
+    app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::ALT)]);
+    app_step(&mut app, vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT), egui::Event::PointerMoved(moved)]);
+    assert_eq!(obj_count(&app), 2, "Alt-drag previews a copy in normal mode");
+    app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::ALT));
+    assert_eq!(obj_count(&app), 1, "box-only mode suppresses active Alt copy preview");
+    assert_eq!(node_geom(&app), orig_bounds);
+    let committed_box_angle = box_angle(&app);
+    assert!((committed_box_angle - orig_angle).abs() > 1.0);
+    app_step(&mut app, vec![btn(moved, false, egui::Modifiers::ALT)]);
+    assert_eq!(obj_count(&app), 1, "releasing in box-only mode with Alt held must never duplicate");
+    assert_eq!(undo_len(&app), base_undo + 1);
+    assert_eq!(undo_label(&app).as_deref(), Some("Rotate Bounding Box"));
+    assert!((box_angle(&app) - committed_box_angle).abs() < 1e-6);
+
+    // Next drag rotates the object by default (box_only auto-reset).
+    app_step(
+        &mut app,
+        vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)],
+    );
+    app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    assert_ne!(node_geom(&app), orig_bounds, "next drag rotates the object by default");
+    app_step(&mut app, vec![esc, esc_up]);
+    app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE)]);
+
+    // 7b. Idle B still switches to the Paintbrush tool.
+    app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
+    assert_eq!(app.session.tool_id(), "paintbrush", "idle B must switch to Paintbrush");
+}

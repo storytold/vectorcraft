@@ -2677,6 +2677,7 @@ impl Session {
             ("Copy Guide", "guide.move", false) => it.label = "Move Guide".into(),
             ("Width Point", "stroke.widthPoint.copy", _) => it.label = "Copy Width Point".into(),
             ("Copy Width Point", "stroke.widthPoint.set", _) => it.label = "Width Point".into(),
+            ("Rotate", "object.rotateBoundingBox", _) => it.label = "Rotate Bounding Box".into(),
             _ => {}
         }
         // A preview that left the document as it was records no Transform Again either (as
