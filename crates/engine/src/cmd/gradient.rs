@@ -1412,6 +1412,7 @@ fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
         object.keys().any(|key| {
             !["stop", "keepModel", "stroke", "item", "aligned", "ids", "id", "defaultsOnly", "target"].contains(&key.as_str())
                 && !(key == "typePath" && frame_target)
+                && !(matches!(key.as_str(), "recordedTypePath" | "recordedLiteralTypePathRow") && params["recordedTypePath"] == true)
         })
     }) {
         return Err("`stop` cannot be combined with other gradient edits".into());
@@ -1678,7 +1679,7 @@ struct GradientEditSetup {
 }
 
 fn gradient_edit_setup(s: &mut Session, p: &Value, cmd: &str) -> Result<GradientEditSetup> {
-    let replay_targets = p.get("typePath").map(|value| replay_gradient_type_path(s, p, value).map(|id| vec![id])).transpose()?;
+    let replay_targets = recorded_gradient_targets(s, p, cmd)?;
     let replay = replay_targets.is_some();
     let for_tool = if replay { None } else { super::paint::tool_gradient_params(s, p, cmd)? };
     let p = for_tool.as_ref().unwrap_or(p);
@@ -1873,6 +1874,8 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     let new_default = edited_default(p, default_paint, selected, mode, &stored, model.as_ref()).map_err(|e| bad(C, e))?;
     if !type_paths.is_empty() {
         let rows = super::typepath::row_items(s, p, &type_paths, !stroke, C)?;
+        let row = type_paths.first().and_then(|id| rows.get(id)).copied().flatten();
+        note_multi_frame_gradient_edit(s, p, &type_paths, row, stroke);
         let shapes: std::collections::BTreeMap<_, _> =
             type_paths.iter().filter_map(|id| Some((*id, super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?))).collect();
         let mut skipped = vec![];
@@ -2077,6 +2080,16 @@ fn gradient_has_text_range(s: &Session) -> bool {
     s.proxy_text_selection().is_some()
 }
 
+fn recorded_gradient_targets(s: &Session, p: &Value, cmd: &str) -> Result<Option<Vec<NodeId>>> {
+    if let Some(value) = p.get("typePath") {
+        return Ok(Some(vec![replay_gradient_type_path(s, p, value)?]));
+    }
+    if p.get("recordedTypePath").is_some() && !s.replaying() {
+        return Err(bad(cmd, "`recordedTypePath` is an internal action replay marker"));
+    }
+    super::typepath::recorded_targets(s, p, cmd)
+}
+
 /// Resolve a recorded frame edit against the raw selection before resolving appearance rows.
 fn replay_gradient_type_path(s: &Session, p: &Value, marker: &Value) -> Result<NodeId> {
     const CMD: &str = "paint.editGradient";
@@ -2099,6 +2112,14 @@ fn replay_gradient_type_path(s: &Session, p: &Value, marker: &Value) -> Result<N
         return Err(one_frame());
     }
     Ok(*id)
+}
+
+/// The legacy single-frame marker remains unchanged. A new multi-frame step keeps the row and
+/// the fill or stroke that the live edit resolved.
+fn note_multi_frame_gradient_edit(s: &mut Session, p: &Value, paths: &[NodeId], row: Option<usize>, stroke: bool) {
+    if paths.len() > 1 && p.get("typePath").is_none() && p.get("recordedTypePath").is_none() && super::typepath::replayable_frames(s) == Some(paths) {
+        super::typepath::note_frame_edit(s, p, row, Some(stroke));
+    }
 }
 
 /// Ordinary edits keep type-path filtering. A recording can use the single-frame marker only

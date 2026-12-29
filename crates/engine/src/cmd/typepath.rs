@@ -68,7 +68,7 @@ pub(crate) fn recorded_targets(s: &Session, p: &Value, cmd: &str) -> Result<Opti
     }
     let ids = replayable_frames(s).ok_or_else(invalid)?;
     // The gradient commands leave out the art of graph designs, as `gradient_targets` does live.
-    let gradient = cmd == "paint.setGradientGeom" || cmd.starts_with("paint.freeform.");
+    let gradient = matches!(cmd, "paint.setGradientGeom" | "paint.editGradient") || cmd.starts_with("paint.freeform.");
     let kept = |id: &NodeId| !gradient || s.active().is_some_and(|st| !st.doc.is_graph_design_art(*id));
     if p.get("recordedSingleTypePath") == Some(&Value::Bool(true)) && ids.len() != 1 {
         return Err(super::bad(cmd, "the saved point edit needs exactly one text frame selected"));
