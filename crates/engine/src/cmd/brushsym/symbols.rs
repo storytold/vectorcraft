@@ -221,7 +221,7 @@ fn instances_in<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<NodeId> {
 
 /// The symbols that the objects of `n` (its opacity masks included) show, pushed onto `out`: as an
 /// instance, as an inline graphic of type, or as a graphic of a type path's or their own 3D effect.
-pub(super) fn art_symbols(n: &Node, out: &mut Vec<String>) {
+pub(crate) fn art_symbols(n: &Node, out: &mut Vec<String>) {
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
         match &m.kind {
             NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.clone()),

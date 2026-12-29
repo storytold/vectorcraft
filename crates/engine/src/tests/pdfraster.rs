@@ -398,6 +398,106 @@ fn large_symbol_art_shown_small_warns_of_no_low_resolution() {
     assert_written("a small instance of large art", &d);
 }
 
+/// The 9-slice guides of a symbol in another symbol's art apply at the size that an inline graphic or a
+/// repeat draws that art at. An instance of the outer symbol beside them still gets art at its size.
+#[test]
+fn guides_in_a_nested_symbol_apply_at_the_size_type_and_repeats_draw() {
+    use vectorcraft_doc::{InlineArt, RepeatSpec, SymbolNineSlice, TextRun};
+
+    // "Outer" shows "Panel", 40 pt square with a red square in each corner and a blurred dot, at twice its width.
+    let nested = || {
+        let mut d = Document::new(240.0, 160.0);
+        let corners = [(0.0, 0.0), (30.0, 0.0), (0.0, 30.0), (30.0, 30.0)].map(|(x, y)| Rect::new(x, y, x + 10.0, y + 10.0));
+        let mut art = corners.map(|r| Arc::new(rect(&mut d, r, Color::rgb(0.9, 0.2, 0.0)))).to_vec();
+        let dot = rect(&mut d, Rect::new(18.0, 18.0, 22.0, 22.0), Color::BLACK);
+        art.push(Arc::new(with(dot, Effect { params: json!({"radius": 0.5}), ..blur() })));
+        let art = Node::group(d.alloc_id(), art);
+        d.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+        let wide = instance(&mut d, "Panel", Affine::scale_non_uniform(2.0, 1.0));
+        d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(wide) });
+        d
+    };
+    let mut type_holds = nested();
+    let style = CharStyle { size: 40.0, ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(20.0, 130.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt { scale: 2.5, ..InlineArt::new("Outer") }, style)];
+    let line = Node::new(type_holds.alloc_id(), NodeKind::Text(Box::new(t)));
+    add(&mut type_holds, line);
+    type_holds.resolve_inline_art();
+
+    let mut repeat_holds = nested();
+    let large = instance(&mut repeat_holds, "Outer", Affine::translate((20.0, 20.0)) * Affine::scale(2.5));
+    let grid = Node::new(repeat_holds.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(large)], 300.0, 300.0)));
+    add(&mut repeat_holds, grid);
+
+    for (what, mut d) in [("an inline graphic", type_holds), ("a repeat", repeat_holds)] {
+        let canvas = render(&d);
+        let blank = mean_diff(&canvas, &render(&Document::new(240.0, 160.0)));
+        assert!(blank > 0.003, "{what}: the canvas draws it, {blank}");
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        let diff = mean_diff(&canvas, &render(&vectorcraft_pdf::import(&r.bytes).unwrap()));
+        assert!(diff < blank / 4.0, "{what}: {:.2}% off, {:.2}% for a blank page", diff * 100.0, blank * 100.0);
+
+        let beside = instance(&mut d, "Outer", Affine::IDENTITY);
+        let id = beside.id;
+        add(&mut d, beside);
+        let id =
+            d.layers[0].children().unwrap().iter().find(|n| n.id == id).map_or_else(|| d.layers[0].children().unwrap().last().unwrap().id, |n| n.id);
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let symbol = |n: &Node| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { symbol.clone() } else { String::new() };
+        assert_ne!(symbol(flat.node(id).unwrap()), "Outer", "{what}: the instance beside it");
+    }
+}
+
+/// Runs `f` with room for `objects` and `anchors` in the art made for the sizes of instances.
+fn with_sized_room<T>((objects, anchors): (usize, usize), f: impl FnOnce() -> T) -> T {
+    use crate::cmd::rasterfx::SIZED_ROOM;
+
+    let before = SIZED_ROOM.replace((objects, anchors));
+    let out = f();
+    SIZED_ROOM.set(before);
+    out
+}
+
+/// Every export that makes images of the effects in symbols, and print, tells when there was no room for
+/// art at the size of each instance.
+#[test]
+fn exports_and_print_warn_about_symbols_without_room_for_their_size() {
+    let mut d = marked(effect("blur.radial", json!({"amount": 10})));
+    let large = instance(&mut d, "Mark", Affine::translate((100.0, 100.0)) * Affine::scale(3.0));
+    add(&mut d, large);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = d;
+    let exports = ["pdf", "svg", "emf", "wmf", "pict"].map(|format| ("document.export", format));
+    let prints = ["pdf", "postscript"].map(|format| ("file.print", format));
+    for (command, format) in exports.into_iter().chain(prints) {
+        let mut told = |room: (usize, usize)| {
+            let out = with_sized_room(room, || s.execute(command, &json!({"format": format})).unwrap());
+            let warnings = out["warnings"].as_array().cloned().unwrap_or_default();
+            warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("too many different sizes of symbols"))).count()
+        };
+        assert_eq!((told((0, usize::MAX)), told((usize::MAX, usize::MAX))), (1, 0), "{command} {format}");
+    }
+}
+
+/// Art made for the sizes of instances has a limit on its anchors apart from the one on its objects:
+/// instances past it keep the art of the symbol.
+#[test]
+fn art_for_the_sizes_of_instances_has_a_limit_on_anchors() {
+    let mut d = marked(blur());
+    for (i, scale) in [2.0, 3.0, 4.0].into_iter().enumerate() {
+        let one = instance(&mut d, "Mark", Affine::translate((40.0 + 60.0 * i as f64, 100.0)) * Affine::scale(scale));
+        add(&mut d, one);
+    }
+    // Each size holds the four anchors of a square.
+    for (anchors, made) in [(12, 3), (11, 2), (3, 0)] {
+        let flat = with_sized_room((usize::MAX, anchors), || crate::flatten_raster_effects(&d).unwrap());
+        assert_eq!(flat.symbols.iter().filter(|s| s.name.starts_with("Mark ")).count(), made, "room for {anchors} anchors");
+    }
+}
+
 /// A symbol whose instance is drawn at another size keeps its own art while anything else draws it:
 /// its name is looked for in every place that shows a symbol's art.
 #[test]

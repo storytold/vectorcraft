@@ -53,6 +53,8 @@ mod spots_tests;
 pub(super) use lost::{LostImages, any_undecodable};
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
+#[cfg(test)]
+pub(crate) use sized::ROOM as SIZED_ROOM;
 pub(super) use vectorcraft_flatten::inks::InkPixels;
 use vectorcraft_flatten::{inks, spots};
 
