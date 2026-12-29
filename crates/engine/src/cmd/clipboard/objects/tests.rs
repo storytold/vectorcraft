@@ -2051,6 +2051,28 @@ fn a_painted_group_with_an_effect_around_a_placed_document_copies_as_paths() {
     }
 }
 
+/// A clip group keeps the paint of a group around it off its members, so the shapes of a painted group in
+/// it are compared on their own.
+#[test]
+fn clipboard_expansion_checks_painted_shapes_inside_a_clip() {
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, intertwine_with(9010, offset_path())).unwrap();
+    let (_dir, mut clip) = copy_document_placed_whole("clipboard-placed-painted-inside-clip", &doc);
+
+    let black = || fill(Paint::solid(Color::BLACK));
+    let placed = clip.nodes.pop().unwrap();
+    let bounds = placed.geometric_bounds().unwrap().inflate(10.0, 10.0);
+    let inner = painted_group(9020, black(), vec![placed]);
+    let outline = path(9021, shapes::rectangle(bounds), vec![]);
+    let children = vec![Arc::new(outline), Arc::new(inner)];
+    let clipped = Node::new(NodeId(9022), NodeKind::Group { children, clip: true });
+    clip.nodes.push(painted_group(9023, black(), vec![clipped]));
+
+    let error = expand_for_clipboard(&clip).unwrap_err().to_string();
+    assert!(error.contains("would paint other shapes"), "{error}");
+}
+
 /// The midpoint is a visible painted group with a placed document from the hidden group key.
 #[test]
 fn a_painted_blend_step_with_a_placed_document_copies_as_paths() {

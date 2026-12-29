@@ -735,52 +735,88 @@ pub(super) fn paints_effects_under(d: &Document, roots: &[NodeId]) -> bool {
 /// What the own fills and strokes of a group paint.
 struct PaintedShapes {
     group: NodeId,
-    shapes: Vec<(PathData, FillRule)>,
+    /// The shapes, for a group that no other painted group paints.
+    shapes: Option<Vec<(PathData, FillRule)>>,
     /// The group's fills and strokes with their gradients placed where they are drawn, for a group with a
     /// gradient that is fitted to the bounds of its members. `None` in it when that place is not known.
     gradients: Option<Option<Appearance>>,
 }
 
 /// The [`PaintedShapes`] of some groups.
-struct GroupShapes(Vec<PaintedShapes>);
+struct GroupShapes {
+    groups: Vec<PaintedShapes>,
+    /// How many more paths and anchors the shapes can have, those of all the groups before and after together.
+    left: usize,
+}
 
 impl GroupShapes {
     /// Those of the groups under `roots` that still have their own fills or strokes and hold a placed
     /// document. An error when a limit leaves some of the shapes out.
     fn around_placed(d: &Document, roots: &[NodeId]) -> Result<Self> {
-        /// Adds the painted groups in `n`, those in other painted groups too.
-        fn collect(n: &Node, ids: &mut Vec<NodeId>) {
-            if !n.visible {
-                return;
-            }
-            if paints_members(n) && in_group_paint(n, false, &own_paint::is_placed) {
-                ids.push(n.id);
-            }
-            n.children().into_iter().flatten().for_each(|c| collect(c, ids));
+        let mut before = Self { groups: vec![], left: MAX_EXPAND_NODES };
+        for n in roots.iter().filter_map(|id| d.node(*id)) {
+            before.collect(d, n, false)?;
         }
-        let mut ids = vec![];
-        roots.iter().filter_map(|id| d.node(*id)).for_each(|n| collect(n, &mut ids));
-        Ok(Self(ids.into_iter().map(|id| PaintedShapes::of(d, id)).collect::<Result<_>>()?))
+        Ok(before)
+    }
+
+    /// Records painted groups and returns whether a placed document contributes to ancestor paint.
+    fn collect(&mut self, d: &Document, n: &Node, painted: bool) -> Result<bool> {
+        if !n.visible {
+            return Ok(false);
+        }
+        if own_paint::is_placed(n) {
+            return Ok(true);
+        }
+        let own = paints_members(n);
+        let clipped = matches!(&n.kind, NodeKind::Repeat(spec) if is_clipped_repeater(spec));
+        let clip_at = n.clipping_path_index();
+        let mut placed = false;
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            let reaches = !clipped && clip_at.is_none_or(|at| at == i);
+            let child_placed = self.collect(d, c, reaches && (painted || own))?;
+            placed |= reaches && child_placed;
+        }
+        if placed && own && (!painted || n.appearance.has_unplaced_gradient()) {
+            self.groups.push(PaintedShapes::of(d, n, !painted, &mut self.left)?);
+        }
+        Ok(placed)
     }
 
     /// An error when one of the groups in `d` paints other shapes now, or has a gradient at another place.
-    fn check(&self, d: &Document) -> Result<()> {
-        self.0.iter().try_for_each(|before| refuse_painted(!before.same(&PaintedShapes::of(d, before.group)?)))
+    fn check(self, d: &Document) -> Result<()> {
+        let Self { groups, mut left } = self;
+        for before in groups {
+            let n = d.node(before.group).ok_or(EngineError::NoNode(before.group))?;
+            let after = PaintedShapes::of(d, n, before.shapes.is_some(), &mut left)?;
+            refuse_painted(!before.same(&after))?;
+        }
+        Ok(())
     }
 }
 
 impl PaintedShapes {
-    /// Those of group `id` of `d`.
-    fn of(d: &Document, id: NodeId) -> Result<Self> {
+    /// Those of group `n` of `d`, with its shapes when `compare_shapes`, which count against `left`.
+    fn of(d: &Document, n: &Node, compare_shapes: bool, left: &mut usize) -> Result<Self> {
         use vectorcraft_doc::live::generation_refusals;
 
         let refusals = generation_refusals();
-        let n = d.node(id).ok_or(EngineError::NoNode(id))?;
-        let shapes = vectorcraft_render::effects::member_shapes(Some(d), n);
+        let shapes = if compare_shapes {
+            refuse_painted(*left == 0)?;
+            let shapes = vectorcraft_render::effects::member_shapes(Some(d), n);
+            for (path, _) in &shapes {
+                let cost = path.anchor_count().saturating_add(1);
+                refuse_painted(cost > *left)?;
+                *left -= cost;
+            }
+            Some(shapes)
+        } else {
+            None
+        };
         let fitted = n.appearance.has_unplaced_gradient();
         let gradients = fitted.then(|| vectorcraft_render::effects::pinned_container_appearance(d, n));
         refuse_painted(generation_refusals() != refusals)?;
-        Ok(Self { group: id, shapes, gradients })
+        Ok(Self { group: n.id, shapes, gradients })
     }
 
     /// Do `self` and `other` look the same? Not when the place of a gradient is not known.
@@ -791,8 +827,11 @@ impl PaintedShapes {
             _ => false,
         };
         gradients
-            && self.shapes.len() == other.shapes.len()
-            && self.shapes.iter().zip(&other.shapes).all(|((a, ra), (b, rb))| ra == rb && same_path(a, b))
+            && match (&self.shapes, &other.shapes) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|((a, ra), (b, rb))| ra == rb && same_path(a, b)),
+                _ => false,
+            }
     }
 }
 
