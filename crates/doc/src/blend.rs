@@ -5520,8 +5520,12 @@ struct Excess {
     /// differs from the shape position.
     strokes: (f64, f64),
     /// How much farther the strokes of the other object reach with the join, cap, alignment, arrowheads
-    /// and visibility of this one, which the steps nearer to it in color have.
+    /// and visibility of this one, which the steps nearer to it in color have, and with the larger miter
+    /// limit of the two.
     switched: (f64, f64),
+    /// How much farther the strokes of this object reach with the larger miter limit of the two. Any step
+    /// nearer to it in color can have a miter where this object has a bevel.
+    raised: (f64, f64),
     /// How much farther copies of this object paint than the other object. The steps nearer to it are
     /// such copies.
     copied: (f64, f64),
@@ -5535,6 +5539,7 @@ impl Excess {
         Self {
             strokes: both(self.strokes, other.strokes),
             switched: both(self.switched, other.switched),
+            raised: both(self.raised, other.raised),
             copied: both(self.copied, other.copied),
             unpaired: both(self.unpaired, other.unpaired),
         }
@@ -5551,15 +5556,15 @@ impl Excess {
     }
 
     fn is_none(self) -> bool {
-        [self.strokes, self.switched, self.copied, self.unpaired].iter().all(|side| side.0.max(side.1) <= 1e-9)
+        [self.strokes, self.switched, self.raised, self.copied, self.unpaired].iter().all(|side| side.0.max(side.1) <= 1e-9)
     }
 
     /// The excess of the step whose shape is at `t` and whose colors are at `tc`.
     fn at(self, t: f64, tc: f64) -> f64 {
         let strokes = self.strokes.0 * (tc - t).max(0.0) + self.strokes.1 * (t - tc).max(0.0);
-        let switched = if tc < 0.5 { self.switched.0 * tc } else { self.switched.1 * (1.0 - tc) };
+        let outline = if tc < 0.5 { self.switched.0 * tc + self.raised.0 * (1.0 - tc) } else { self.switched.1 * (1.0 - tc) + self.raised.1 * tc };
         let copied = if t < 0.5 { self.copied.0 * t } else { self.copied.1 * (1.0 - t) };
-        strokes + switched + copied + (self.unpaired.0 * t).max(self.unpaired.1 * (1.0 - t))
+        strokes + outline + copied + (self.unpaired.0 * t).max(self.unpaired.1 * (1.0 - t))
     }
 }
 
@@ -5674,8 +5679,7 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
 
     /// The excess of the strokes between `x` on object `a` and `y` on object `b`.
     fn strokes(&self, (a, x): (&Node, Option<&StrokeLayer>), (b, y): (&Node, Option<&StrokeLayer>), along: Along) -> Excess {
-        let shows = |s: &StrokeLayer| s.visible && !s.paint.is_none();
-        let (shown_x, shown_y) = (x.filter(|s| shows(s)), y.filter(|s| shows(s)));
+        let (shown_x, shown_y) = (x.filter(|s| stroke_shows(s)), y.filter(|s| stroke_shows(s)));
         let (rx, ry) = (shown_x.map_or(0.0, StrokeLayer::reach), shown_y.map_or(0.0, StrokeLayer::reach));
         let against = painted_against_none(x.map_or(&Paint::None, source_paint), y.map_or(&Paint::None, source_paint), 0.5);
         if against == Some(Side::A) {
@@ -5687,28 +5691,52 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
             excess.strokes = self.uneven_strokes((a, shown_x, rx), (b, shown_y, ry), along);
         }
         if let (Some(x), Some(y), None) = (x, y, against) {
-            let edges = along == Along::PathEdges && blends_edges(x, y);
-            let gained = |n: &Node, own: &StrokeLayer, reach: f64, near: &StrokeLayer| {
-                if !shows(near) || (shows(own) && same_outline(own, near)) {
-                    return 0.0;
-                }
-                let mut drawn = drawn_as(own, near);
-                if edges {
-                    drawn.align = own.align;
-                }
-                let more = (drawn.reach() - reach).max(0.0);
-                let more = if more > 1e-9 { more * self.stroke_share(n, &drawn, along) } else { 0.0 };
-                if along == Along::Outside {
-                    return more;
-                }
-                // Two joins can reach as far and paint other corners.
-                let before = if shows(own) { stroke_margins(n, own, self.measure) } else { Some([0.0; 4]) };
-                let Some((after, before)) = stroke_margins(n, &drawn, self.measure).zip(before) else { return more };
-                after.iter().zip(before).map(|(after, before)| after - before).fold(more, f64::max)
-            };
-            excess.switched = (gained(b, y, ry, x), gained(a, x, rx, y));
+            excess.switched = (self.switched(b, y, x, along), self.switched(a, x, y, along));
+            excess.raised = (self.raised(a, x, y.miter_limit, along), self.raised(b, y, x.miter_limit, along));
         }
         excess
+    }
+
+    /// How much farther stroke `own` paints object `n` as the steps nearer to `near` draw it, with the
+    /// larger miter limit of the two.
+    fn switched(&self, n: &Node, own: &StrokeLayer, near: &StrokeLayer, along: Along) -> f64 {
+        let shown = stroke_shows(own);
+        if !stroke_shows(near) || (shown && same_outline(own, near)) {
+            return 0.0;
+        }
+        let mut drawn = drawn_as(own, near);
+        drawn.miter_limit = own.miter_limit.max(near.miter_limit);
+        if along == Along::PathEdges && blends_edges(own, near) {
+            drawn.align = own.align;
+        }
+        let farther = |before: f64| (drawn.reach() - before).max(0.0);
+        let reach = if shown { own.reach() } else { 0.0 };
+        if along == Along::Outside {
+            return farther(reach);
+        }
+        let before = if shown { stroke_margins(n, own, self.measure) } else { Some([0.0; 4]) };
+        let Some((after, before)) = stroke_margins(n, &drawn, self.measure).zip(before) else { return farther(reach) };
+        // The margins show what a larger miter limit adds. The reach would count miters that the object
+        // does not have.
+        let limited = if shown { StrokeLayer { miter_limit: drawn.miter_limit, ..own.clone() }.reach() } else { 0.0 };
+        let more = farther(limited);
+        let more = if more > 1e-9 { more * painted_share(n, &drawn, self.measure) } else { 0.0 };
+        // Two joins can reach as far and paint other corners.
+        after.iter().zip(before).map(|(after, before)| after - before).fold(more, f64::max)
+    }
+
+    /// How much farther stroke `own` paints object `n` with miter limit `limit`, when that is larger than
+    /// its own.
+    fn raised(&self, n: &Node, own: &StrokeLayer, limit: f64, along: Along) -> f64 {
+        if !stroke_shows(own) || own.join != LineJoin::Miter || own.miter_limit >= limit {
+            return 0.0;
+        }
+        let drawn = StrokeLayer { miter_limit: limit, ..own.clone() };
+        let margins = || stroke_margins(n, &drawn, self.measure).zip(stroke_margins(n, own, self.measure));
+        match (along != Along::Outside).then(margins).flatten() {
+            Some((after, before)) => after.iter().zip(before).map(|(after, before)| after - before).fold(0.0, f64::max),
+            None => drawn.reach() - own.reach(),
+        }
     }
 
     /// How much farther either stroke paints than the other when colors and shapes change at different rates.
@@ -5844,9 +5872,18 @@ fn stroke_margins(n: &Node, s: &StrokeLayer, measure: &impl Fn(&Node, bool) -> O
     Some([shape.x0 - painted.x0, shape.y0 - painted.y0, painted.x1 - shape.x1, painted.y1 - shape.y1].map(|m| m.max(0.0)))
 }
 
-/// Whether strokes `x` and `y` have the join, cap, alignment and arrowheads of each other ([`drawn_as`]).
+/// Whether stroke `s` is shown and has paint.
+fn stroke_shows(s: &StrokeLayer) -> bool {
+    s.visible && !s.paint.is_none()
+}
+
+/// Whether strokes `x` and `y` have the join, cap, alignment and arrowheads of each other ([`drawn_as`]),
+/// and the same limit for the miters of these joins.
 fn same_outline(x: &StrokeLayer, y: &StrokeLayer) -> bool {
-    (x.join, x.cap, x.align, x.arrow_align) == (y.join, y.cap, y.align, y.arrow_align) && x.start_arrow == y.start_arrow && x.end_arrow == y.end_arrow
+    (x.join != LineJoin::Miter || x.miter_limit == y.miter_limit)
+        && (x.join, x.cap, x.align, x.arrow_align) == (y.join, y.cap, y.align, y.arrow_align)
+        && x.start_arrow == y.start_arrow
+        && x.end_arrow == y.end_arrow
 }
 
 /// How the strokes of an appearance go with an object, for [`ExcessWalk::strokes`].
@@ -21262,6 +21299,24 @@ mod tests {
             assert!(painted.x1 > keys.x1 + 1.0, "steps paint past the keys, {painted:?} and {keys:?}");
             assert!(bounds.inflate(1e-9, 1e-9).contains_rect(painted), "{bounds:?} holds {painted:?}");
         }
+        // The miter limit changes evenly, and a corner is mitered from one limit on: here in the steps nearer
+        // to the first key with the join of that key, or in all the steps.
+        let limited = |x: f64, join: LineJoin, limit: f64| {
+            let mut n = diamond(x, join);
+            n.appearance.stroke_mut().expect("the diamond has a stroke").miter_limit = limit;
+            n
+        };
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(19), ..Default::default() };
+        let mitered = limited(0.0, LineJoin::Miter, 10.0);
+        let [bounds, painted, keys] = blend_boxes(&mitered, &limited(4.0, LineJoin::Round, 1.0), spec.clone());
+        assert!(painted.x1 > keys.x1 + 1.0, "mitered steps paint past the keys, {painted:?} and {keys:?}");
+        assert!(bounds.inflate(1e-9, 1e-9).contains_rect(painted), "{bounds:?} holds {painted:?}");
+        let [bounds, painted, keys] = blend_boxes(&limited(0.0, LineJoin::Miter, 1.0), &limited(4.0, LineJoin::Miter, 10.0), spec.clone());
+        assert!(painted.x0 < keys.x0 - 1.0, "steps miter the corners that a key bevels, {painted:?} and {keys:?}");
+        assert_boxes_match(bounds, painted, "two miter limits");
+        // Keys with the same miters need no room for the steps between their limits.
+        let [bounds, _, keys] = blend_boxes(&mitered, &limited(4.0, LineJoin::Miter, 4.0), spec);
+        assert_boxes_match(bounds, keys, "miters within both limits");
 
         // The frame at 45 degrees measures how far the joins paint past the corners of the squares.
         let stroked = |x: f64, join: LineJoin| {
@@ -21281,6 +21336,60 @@ mod tests {
             let painted = turned(step);
             assert!(bounds.inflate(1e-6, 1e-6).contains_rect(painted), "{bounds:?} holds {painted:?}");
         }
+    }
+
+    /// The steps nearer to a key have its caps and arrowheads, and show their stroke when the key does.
+    #[test]
+    fn a_blends_box_holds_the_strokes_with_the_nearer_keys_ends_and_visibility() {
+        let line = |x: f64, width: f64, change: &dyn Fn(&mut StrokeLayer)| {
+            let mut n = segment((x, 0.0), (x + 10.0, 0.0));
+            let stroke = n.appearance.stroke_mut().expect("the line has a stroke");
+            stroke.width = width;
+            change(stroke);
+            n
+        };
+        let upright = |x: f64, head: Option<Arrowhead>| {
+            let mut n = segment((x, 0.0), (x, 40.0));
+            let stroke = n.appearance.stroke_mut().expect("the line has a stroke");
+            (stroke.width, stroke.end_arrow) = (6.0, head);
+            n
+        };
+        let square = |s: &mut StrokeLayer| s.cap = LineCap::Square;
+        let pattern = |s: &mut StrokeLayer| {
+            s.cap = LineCap::Square;
+            s.paint = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        };
+        let rows = [
+            ("caps", line(0.0, 20.0, &square), line(4.0, 20.0, &|_| {})),
+            ("arrowheads", upright(0.0, Some(Arrowhead::Triangle)), upright(4.0, None)),
+            ("a hidden stroke", line(0.0, 20.0, &square), line(4.0, 20.0, &|s| s.visible = false)),
+            ("a pattern against no paint", line(0.0, 20.0, &pattern), line(4.0, 20.0, &|s| s.paint = Paint::None)),
+        ];
+        for (what, a, b) in rows {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(19), ..Default::default() };
+            let [bounds, painted, keys] = blend_boxes(&a, &b, spec);
+            assert!(painted.x1 > keys.x1 + 1.0, "{what}: steps paint past the keys, {painted:?} and {keys:?}");
+            assert!(bounds.inflate(1e-9, 1e-9).contains_rect(painted), "{what}: {bounds:?} holds {painted:?}");
+        }
+    }
+
+    /// The steps of a blend are counted once for its box, and not again for each pair of keys.
+    #[test]
+    fn a_blends_box_measures_twice_the_keys_with_about_twice_the_boxes() {
+        use crate::art_bounds::VISUAL_BOXES;
+
+        let measured = |pairs: u32| {
+            let children = (0..pairs)
+                .flat_map(|i| [(0.0, 8.0), (40.0, 64.0)].map(|(x, width)| Arc::new(round_square(f64::from(i) * 80.0 + x, width))))
+                .collect();
+            let spec = BlendSpec { color_shift: -50.0, ..Default::default() };
+            let blend = Node::new(NodeId(1), NodeKind::Blend { children, spec: Box::new(spec) });
+            let before = VISUAL_BOXES.with(std::cell::Cell::get);
+            assert!(blend.visual_bounds().is_some());
+            VISUAL_BOXES.with(std::cell::Cell::get) - before
+        };
+        let (short, long) = (measured(8), measured(16));
+        assert!(long < 3 * short, "16 keys measured {short} boxes and 32 keys measured {long}");
     }
 
     /// Halfway between instances of two symbols, a step shows the symbol of the nearer instance with its
