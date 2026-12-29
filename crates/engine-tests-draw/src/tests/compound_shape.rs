@@ -755,3 +755,77 @@ fn lines_that_add_no_area_are_reported() {
         }
     }
 }
+
+/// The document's art within 40 pt of its artboard, on white.
+fn drawn(s: &Session) -> vectorcraft_render::Rendered {
+    let area = craft_geom::Rect::new(-40.0, -40.0, 400.0, 300.0);
+    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, area, 1.0, true)
+}
+
+/// Outline Stroke and Expand make the stroke of a compound shape a filled outline, and the shape draws
+/// the same afterwards: in every shape mode, with the stroke on each side, joined, dashed or under an
+/// effect, and with another compound shape in it. The strokes its members keep paint nothing before
+/// or after, and don't make it larger.
+#[test]
+fn outlining_the_stroke_of_a_compound_shape_keeps_its_size() {
+    let offset = json!({"effect": "path.offsetPath", "params": {"offset": 8}});
+    let cases = [
+        ("add", json!({"join": "round"}), None, false),
+        ("subtract", json!({}), None, false),
+        ("intersect", json!({"join": "bevel"}), None, false),
+        ("exclude", json!({"align": "inside"}), None, false),
+        ("subtract", json!({"align": "outside"}), None, false),
+        ("subtract", json!({"dash": [12, 6], "alignDashes": true}), None, false),
+        ("subtract", json!({}), Some(offset), false),
+        ("add", json!({}), Some(json!({"effect": "pathfinder.outline"})), false),
+        ("subtract", json!({}), None, true),
+    ];
+    for (mode, stroke, effect, nested) in cases {
+        for command in ["object.path.outlineStroke", "object.expand"] {
+            let what = format!("{mode} {stroke} {effect:?}, nested {nested}, {command}");
+            let (mut s, _, _) = two_squares();
+            run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+            run(&mut s, "stroke.set", json!({"weight": 10}));
+            let shape = make(&mut s, mode);
+            if nested {
+                let other = square(&mut s, 120.0, "#00ff00");
+                run(&mut s, "select.set", json!({"ids": [shape.0, other.0]}));
+                make(&mut s, "add");
+            }
+            // The shape's own stroke, not its members'.
+            run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+            run(&mut s, "stroke.set", json!({"weight": 10}));
+            run(&mut s, "stroke.set", stroke.clone());
+            if let Some(effect) = effect.clone() {
+                run(&mut s, "effect.apply", effect);
+            }
+            assert_eq!(run(&mut s, "object.expand.info", json!({}))["stroke"], true, "{what}");
+            let before = drawn(&s);
+            run(&mut s, command, json!({}));
+            let after = drawn(&s);
+            let off = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+            assert!(off < 40, "{what}: {off} values differ");
+            let out = selected(&s);
+            assert_eq!(out.len(), 1, "{what}");
+            let mut strokes = 0;
+            node(&s, out[0]).walk(&mut |n| {
+                strokes += n.appearance.items.iter().filter(|i| i.is_stroke() && i.visible() && !i.paint().is_none()).count();
+            });
+            assert_eq!(strokes, 0, "{what}: a stroke is left");
+        }
+    }
+}
+
+/// A compound shape without a stroke has nothing to outline, whatever its members keep.
+#[test]
+fn a_compound_shape_without_a_stroke_keeps_its_members() {
+    let (mut s, back, front) = two_squares();
+    run(&mut s, "paint.setStroke", json!({"ids": [back.0], "color": "#0000ff"}));
+    run(&mut s, "paint.setStroke", json!({"ids": [front.0], "none": true}));
+    run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+    let id = NodeId(run(&mut s, "object.compoundShape.make", json!({"mode": "add"}))["id"].as_u64().unwrap());
+    let shape = node(&s, id);
+    assert!(s.execute("object.path.outlineStroke", &json!({})).is_err());
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["stroke"], false);
+    assert_eq!(node(&s, id), shape);
+}

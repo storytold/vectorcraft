@@ -323,13 +323,15 @@ impl Expandable {
             };
             e.stroke |= match &c.kind {
                 NodeKind::Text(t) => (own_stroke && whole.is_some()) || t.runs.iter().any(|r| r.style.has_stroke()),
-                _ => shape && own_stroke,
+                // A compound path or shape strokes its area, and none of its members' strokes paint.
+                _ => own_stroke && (c.is_compound_shape() || (shape && !members.contains(&c.id))),
             };
             if inside || members.contains(&c.id) {
                 return;
             }
-            // Expand Appearance makes a path with the shape's own fills of a compound shape with effects.
-            if c.is_compound_shape() && c.appearance.effects.iter().any(|e| e.visible) {
+            // Expand Appearance makes a path with the shape's own fills of a compound shape with effects, and
+            // Stroke of one with a stroke.
+            if c.is_compound_shape() && (own_stroke || c.appearance.effects.iter().any(|e| e.visible)) {
                 e.gradient = e.gradient || (own_gradient && compound_gradient_expands(d, c));
                 e.fill |= own_pattern;
             }
