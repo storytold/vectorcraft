@@ -81,15 +81,23 @@ pub struct TiffPhotoshopLayers {
     pub image_resources: Option<Vec<u8>>,
 }
 
+/// A decoded TIFF image ([`decode_tiff_with_photoshop_layers`]).
+pub struct DecodedTiff {
+    /// The pixels and the ICC profile, as [`decode_image`] gives them.
+    pub image: DecodedImage,
+    /// The Photoshop layer data of the same directory.
+    pub photoshop: Option<TiffPhotoshopLayers>,
+    /// Whether the file ends before some of the image's strips or tiles, which are left empty.
+    pub cut_short: bool,
+}
+
 /// The TIFF pixels and optional Photoshop layer data from the same selected directory.
-pub fn decode_tiff_with_photoshop_layers(
-    bytes: &[u8],
-    allowance: u64,
-) -> Result<(DecodedImage, Option<TiffPhotoshopLayers>), craft_image_codecs::CodecError> {
+pub fn decode_tiff_with_photoshop_layers(bytes: &[u8], allowance: u64) -> Result<DecodedTiff, craft_image_codecs::CodecError> {
     let mut image = decode_source(craft_image_codecs::Format::Tiff, bytes, allowance)?;
     let photoshop =
         image.meta.photoshop_layers.take().map(|layers| TiffPhotoshopLayers { layers, image_resources: image.meta.photoshop_resources.take() });
-    Ok((decoded_image(image)?, photoshop))
+    let cut_short = image.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. }));
+    Ok(DecodedTiff { image: decoded_image(image)?, photoshop, cut_short })
 }
 
 fn decode_source(

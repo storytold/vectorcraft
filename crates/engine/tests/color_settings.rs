@@ -2345,6 +2345,76 @@ fn a_paste_into_a_cmyk_document_separates_after_the_profile_step() {
     assert_ne!(moved, kept, "the converted color separates differently from the copied numbers");
 }
 
+/// A spot ink with its tints mixed from an RGB color keeps that color when a paste converts its CMYK
+/// color from another profile.
+#[test]
+fn a_paste_that_converts_a_cmyk_ink_keeps_the_rgb_color_of_its_tints() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (ink, rgb) = (Color::cmyk(0.2, 0.9, 0.4, 0.1), Color::rgb(0.9, 0.1, 0.5));
+    let mut s = session();
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    exec(&mut s, "swatch.new", json!({"name": "Ink", "color": ink, "spot": true}));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).set_tint_source("Ink", rgb);
+    let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [art.0], "swatch": "Ink", "tint": 50}));
+    exec(&mut s, "paint.setStroke", json!({"ids": [art.0], "swatch": "Ink"}));
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::DEVICE_CMYK}));
+    select(&mut s, &[art]);
+    exec(&mut s, "edit.copy", json!({}));
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    let r = exec(&mut s, "edit.paste", json!({"profileMismatch": "convert"}));
+    let d = &s.doc().unwrap().doc;
+    let pasted = &d.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap().appearance;
+    let converted = d.swatch("Ink").unwrap().paint.color().unwrap();
+    assert!(converted != ink && matches!(converted, Color::Cmyk { .. }), "{converted:?}");
+    assert_eq!(pasted.stroke().unwrap().paint.color(), Some(converted));
+    assert_eq!(pasted.fill_paint().color(), Some(rgb.tinted(0.5)));
+    assert_eq!(d.tint_paint("Ink", 0.3).and_then(|p| p.color()), Some(rgb.tinted(0.3)), "a new tint");
+}
+
+/// An RGB profile mismatch converts a spot ink's tint source before making its tints.
+#[test]
+fn a_paste_into_cmyk_converts_the_rgb_source_of_a_spot_inks_tints() {
+    use vectorcraft_color::Paint;
+
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (ink, rgb) = (Color::cmyk(0.2, 0.9, 0.4, 0.1), Color::rgb(0.7, 0.2, 0.5));
+    let mut s = session();
+    let new_doc = json!({"width": 100, "height": 100, "colorMode": "cmyk"});
+    exec(&mut s, "file.new", new_doc.clone());
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+    exec(&mut s, "swatch.new", json!({"name": "Ink", "color": ink, "spot": true}));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).set_tint_source("Ink", rgb);
+    let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [art.0], "swatch": "Ink", "tint": 50}));
+    exec(
+        &mut s,
+        "paint.setStroke",
+        json!({"ids": [art.0], "gradient": {"kind": "linear", "stops": [
+            {"offset": 0, "swatch": "Ink", "tint": 50}, {"offset": 1, "swatch": "Ink"}
+        ]}}),
+    );
+    select(&mut s, &[art]);
+    exec(&mut s, "edit.copy", json!({}));
+    exec(&mut s, "file.new", new_doc);
+    let r = exec(&mut s, "edit.paste", json!({"profileMismatch": {"rgb": "convert"}}));
+    assert_eq!(r["profileMismatch"][0]["model"], "rgb");
+    assert_eq!(r["profileMismatch"][0]["choice"], "convert");
+
+    let source = cms::for_document(Some(cms::WIDE_GAMUT_RGB), None);
+    let rgb_converted = source.convert_into(&cms::working(), &rgb, cms::working_settings().intent);
+    assert_ne!(rgb_converted, rgb);
+    let d = &s.doc().unwrap().doc;
+    let pasted = &d.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap().appearance;
+    assert_eq!(pasted.fill_paint().color(), Some(rgb_converted.tinted(0.5)));
+    assert_eq!(d.tint_paint("Ink", 0.3).and_then(|p| p.color()), Some(rgb_converted.tinted(0.3)));
+    let Paint::Gradient(g) = &pasted.stroke().unwrap().paint else { panic!("a gradient stroke") };
+    let stop = &g.gradient.stops[0];
+    assert_eq!((stop.color, stop.tint_source()), (rgb_converted.tinted(0.5), Some(rgb_converted)));
+}
+
 /// A drag between documents is a paste for Profile Mismatches: clipboard.profileMismatch with
 /// `sourceDocument` and `ids` lists what the drop brings, edit.dropSelection takes `profileMismatch`
 /// and reports what it did, and a wrong choice drops nothing.

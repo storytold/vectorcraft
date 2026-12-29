@@ -32,7 +32,7 @@ use vectorcraft_engine::cmd::fileio::{self, FileBytes, OpenFile, PsdLayerComp, P
 
 use super::host::open_held;
 use super::import_opens::Held;
-use super::import_pdf::{DialogFile, PlaceSource, next_token, other_place_params, place_source, with_file};
+use super::import_pdf::{PlaceSource, next_token, other_place_params, place_source, with_file};
 use crate::placing::{ReadOrigin, on_disk_to_ask};
 use crate::{VectorcraftApp, io};
 
@@ -52,7 +52,7 @@ struct Source {
 /// What the dialog's OK does with its file.
 enum Target {
     /// Opens the bytes of the file.
-    Open(Arc<DialogFile>),
+    Open(Arc<Vec<u8>>),
     /// Opens the file that was left on disk.
     OpenOnDisk(Arc<OpenFile>),
     /// Places the file, which was this when it was read or opened, with these `file.place` params.
@@ -179,7 +179,7 @@ fn offer_read(
     let Some(question) = question(FileSource::Borrowed(file.bytes())) else { return false };
     let target = match place {
         Some(params) => Target::Place(params.clone(), Held::Bytes(file.to_shared()), origin),
-        None => Target::Open(DialogFile::new(file.to_shared(), origin)),
+        None => Target::Open(file.to_shared()),
     };
     ask(app, name, path, question, target)
 }
@@ -197,15 +197,15 @@ fn ask(app: &mut VectorcraftApp, name: &str, path: Option<String>, question: Que
     fields.set("hasSlices", FieldValue::Bool(has_slices));
     fields.set("layerComp", FieldValue::Text(String::new()));
     let summary = format!("{} × {} px · {} {}", info.width, info.height, crate::i18n::colon(tl!("Layers")), info.layers);
-    let (placing, drawing, token) = match &mut target {
+    let (placing, drawing) = match &mut target {
         Target::Place(params, ..) => {
             let drawing = crate::place::import_options_drawing(app, params);
             *params = other_place_params(params, &["layers", "hiddenLayers", "layerComp", "importSlices"]);
-            (true, drawing, next_token())
+            (true, drawing)
         }
-        Target::Open(file) => (false, None, file.token),
-        Target::OpenOnDisk(_) => (false, None, next_token()),
+        Target::Open(_) | Target::OpenOnDisk(_) => (false, None),
     };
+    let token = next_token();
     let source = Source { name: name.to_string(), path, target, has_slices };
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| build(fields, placing, &summary, &comps, comps_error, token)).held_ok();
@@ -326,7 +326,7 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
             crate::place::run_from_dialog(app, &p, source.path.as_deref(), file.clone(), origin)
         }
         Target::OpenOnDisk(file) => io::open_document_on_disk(app, &source.name, file, &open_params()).map(|_| ()),
-        Target::Open(file) => io::open_document(app, &source.name, &file.bytes, source.path.clone(), &open_params()).map(|_| ()),
+        Target::Open(bytes) => io::open_document(app, &source.name, bytes, source.path.clone(), &open_params()).map(|_| ()),
     }
 }
 

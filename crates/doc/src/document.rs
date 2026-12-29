@@ -63,6 +63,7 @@ impl Document {
             layers: _,
             swatches,
             swatch_groups,
+            tint_sources,
             graphic_styles,
             materials,
             char_styles,
@@ -157,6 +158,7 @@ impl Document {
             && *artboards == other.artboards
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
+            && *tint_sources == other.tint_sources
             && *graphic_styles == other.graphic_styles
             && *materials == other.materials
             && *char_styles == other.char_styles
@@ -361,6 +363,7 @@ impl Document {
             layers: vec![],
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
+            tint_sources: Default::default(),
             graphic_styles: default_graphic_styles(mode).into(),
             materials: Vec::new().into(),
             char_styles: Default::default(),
@@ -1302,13 +1305,9 @@ impl Document {
                 .sum()
         }
 
-        fn repeater_anchors(grid: &crate::repeater::RepeaterGrid) -> usize {
-            grid.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()).map_or(0, |(path, _)| path.anchor_count())
-        }
-
         let mut objects = self.saved_guides.len() + self.materials.len();
         let mut points = self.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>()
-            + self.repeater_styles.values().map(repeater_anchors).sum::<usize>();
+            + self.repeater_styles.values().map(|grid| grid.boundary_outline_anchors()).sum::<usize>();
         let mut count = |node: &Node| {
             let extras = node.extras();
             objects += 1
@@ -1343,7 +1342,7 @@ impl Document {
                     _ => 0,
                 },
                 NodeKind::Repeat(repeat) => match &repeat.kind {
-                    RepeatKind::Repeater(grid) => repeater_anchors(grid),
+                    RepeatKind::Repeater(grid) => grid.boundary_outline_anchors(),
                     _ => 0,
                 },
                 _ => 0,

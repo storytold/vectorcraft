@@ -354,6 +354,51 @@ fn flattening_art_of_a_clipping_layer_for_pdfx_keeps_the_art_under_its_hidden_pa
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A PDF/X-1a file holds an opaque image as it is, with a smaller image of the see-through panel over
+/// a part of it. Beside the panel it has the colors of a file whose whole image is drawn again, as
+/// under a panel over most of it.
+#[test]
+fn a_flat_pdf_file_keeps_the_image_under_a_see_through_panel() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for mode in ["rgb", "cmyk"] {
+        let file = |height: f64, downsample: &str| {
+            let (mut s, _) = cropped(mode, 400.0, Art::Image { see_through: false });
+            run(&mut s, "shape.rectangle", json!({"x": 60, "y": 55, "width": 60, "height": height}));
+            run(&mut s, "paint.setFill", json!({"color": "#ffffff"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            run(&mut s, "transparency.set", json!({"opacity": 50}));
+            let color = json!({"downsample": downsample, "ppi": 72, "abovePpi": 2400, "compression": "zip"});
+            let settings = json!({"standard": "pdfX1a", "compression": {"color": color}});
+            let flat = read_back(&mut s, &settings);
+            let mut images = vec![];
+            flat.walk(|n| {
+                if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                    images.push((im.width, im.height, n.geometric_bounds().unwrap()));
+                }
+            });
+            assert_eq!(lost(&drawn(&s.doc().unwrap().doc), &drawn(&flat)), 0, "{mode}, {height} pt");
+            (images, drawn(&flat))
+        };
+
+        let (images, kept) = file(20.0, "none");
+        let (redrawn_images, redrawn) = file(45.0, "none");
+        // The placed image has 72 ppi and stays below the downsampling threshold.
+        let (with_downsampling, _) = file(20.0, "average");
+
+        let [(width, height, _), (.., panel)] = images.as_slice() else { panic!("{mode}: {images:?}") };
+        assert_eq!((*width, *height), (240, 160), "{mode}: the pixels of the image");
+        assert!(panel.width() < 62.0 && panel.height() < 22.0, "{mode}: only the panel is drawn again: {panel:?}");
+        assert_eq!(with_downsampling, images, "{mode}: average downsampling");
+        assert_eq!(redrawn_images.len(), 1, "{mode}: {redrawn_images:?}");
+        // Beside both panels and in both.
+        let shown = [(54, 60), (125, 75), (90, 106), (80, 65)].map(|(x, y)| (kept.pixel(x, y), redrawn.pixel(x, y)));
+        for (a, b) in shown {
+            let difference = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(difference <= 3, "{mode}: {shown:?}");
+        }
+    }
+}
+
 /// Documents in which no clip group hides art export the same bytes as they did when the
 /// flattener rasterized hidden art too.
 #[test]

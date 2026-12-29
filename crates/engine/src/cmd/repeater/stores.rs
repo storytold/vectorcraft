@@ -9,8 +9,8 @@ use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, str_param};
 use super::sources::{read, target};
 use super::{
-    FIRST_CHOICE, boundary_distortion, first_choice, fit_hex_cell, last, layouts_valid, replacing, sample_backdrop, validate_containing,
-    validate_template_sources,
+    FIRST_CHOICE, boundary_distortion, first_choice, fit_hex_cell, last, layouts_valid, replacing, sample_backdrop, saved_region,
+    validate_containing, validate_template_sources,
 };
 
 const COPY: &str = "object.repeater.geometry.copy";
@@ -106,11 +106,12 @@ fn current(s: &Session, id: NodeId, command: &str) -> Result<RepeaterGrid> {
 }
 
 /// `geometry` as Copy Repeater Geometry copies it: without the turn of the Repeater's guide art,
-/// its backdrop sample and its boundary's distortion, which come from its own art.
+/// its backdrop sample and its boundary's distortion and region, which come from its own art.
 pub(super) fn copied(mut geometry: RepeaterGrid) -> RepeaterGrid {
     geometry.guide_art_angle = 0.0;
     geometry.backdrop.sample = None;
     geometry.boundary_distortion = None;
+    geometry.boundary_region = None;
     geometry
 }
 
@@ -210,6 +211,7 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, params:
     fit_hex_cell(&spec, &mut geometry, doc, command)?;
     // A boundary without live effects keeps the distortion the target stored, as a refresh does.
     geometry.boundary_distortion = spec.boundary().and_then(|boundary| boundary_distortion(boundary)).or_else(|| target.boundary_distortion.clone());
+    geometry.boundary_region = target.boundary_region.clone().or_else(|| saved_region(doc, spec.boundary(), target));
     geometry.backdrop.sample = match spec.boundary().filter(|_| geometry.needs_backdrop()) {
         Some(boundary) => sample_backdrop(doc, boundary)?.map(std::sync::Arc::new),
         None => None,

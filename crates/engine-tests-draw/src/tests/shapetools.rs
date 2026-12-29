@@ -895,6 +895,9 @@ fn action_studio_links_a_batch_by_the_objects_its_steps_run_on() {
         ("the selection is saved, then cleared", true, true, |_, _| {
             [json!({"command": "select.save", "params": {"name": "Stroke"}}), json!({"command": "select.none", "params": {}})]
         }),
+        ("a pick of art that is gone is skipped, then the stroke moves", true, true, |_, _| {
+            [json!({"command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true}), moved()]
+        }),
     ];
     for (what, on_stroke, linked, steps) in cases {
         let (mut s, seed) = seeded(true);
@@ -907,6 +910,35 @@ fn action_studio_links_a_batch_by_the_objects_its_steps_run_on() {
         assert_eq!(live.nodes.len(), 2, "{what}");
         let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
         assert_eq!(link, linked.then(|| live.nodes[0].id()), "{what}");
+    }
+}
+
+/// A batch that recalls a saved selection and then runs a step on it links to the stroke when that selection holds the
+/// stroke as the step runs.
+#[test]
+fn action_studio_links_a_batch_by_the_saved_selection_it_recalls() {
+    for (saves_stroke, saves_seed_again, linked) in [(true, false, true), (false, false, false), (true, true, false)] {
+        let (mut s, seed) = seeded(true);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 100.0);
+        let stroke = newest(&s);
+        s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [if saves_stroke { stroke.0 } else { seed.0 }]})).unwrap();
+        s.execute("select.save", &json!({"name": "Kept"})).unwrap();
+        s.execute("select.set", &json!({"ids": [stroke.0]})).unwrap();
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        let mut steps = if saves_seed_again {
+            vec![json!({"command": "select.set", "params": {"ids": [seed.0]}}), json!({"command": "select.save", "params": {"name": "Kept"}})]
+        } else {
+            vec![json!({"command": "select.none", "params": {}})]
+        };
+        steps.push(json!({"command": "select.recall", "params": {"name": "Kept"}}));
+        steps.push(json!({"command": "object.move", "params": {"dx": 40, "dy": 60}}));
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        let live = &s.doc().unwrap().action_studio;
+        assert_eq!(live.nodes.len(), 2, "{steps:?}");
+        let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+        assert_eq!(link, linked.then(|| live.nodes[0].id()), "stroke saved: {saves_stroke}, {steps:?}");
     }
 }
 

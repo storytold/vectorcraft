@@ -1443,6 +1443,54 @@ fn unreadable_placed_document_is_copied_unchanged_with_warning() {
     assert!(report.contains("copied unchanged") && report.contains("its own links were not collected"), "{report}");
 }
 
+/// A linked document that opens without settings that can't be used is written again without them when
+/// its links are relinked, and the package warns. A copy that is not relinked keeps its bytes.
+#[test]
+fn a_relinked_document_that_lost_settings_warns() {
+    let dir = Folder::new("package-lost-settings");
+    let mut parent = poster_with_placed_document(&dir);
+    let part = dir.file("art/part.vectorcraft");
+    let mut doc = vectorcraft_format::load(&std::fs::read(&part).unwrap()).unwrap();
+    let image = doc.layers[0].children().unwrap()[0].id;
+    // Two corners swapped, so the sides cross.
+    let crossed = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)].map(craft_geom::Point::from);
+    doc.node_mut(image).unwrap().extras_mut().image_quad = Some(Box::new(crossed));
+    let bytes = vectorcraft_format::save(&doc, false);
+    let note = vectorcraft_doc::lost::Lost { distortions: 1, ..Default::default() }.notes().concat();
+    assert_eq!(vectorcraft_format::load_file(&bytes).unwrap().depth_notes, [note.as_str()]);
+    write(&part, &bytes);
+
+    for (relink, folder) in [(true, "relinked"), (false, "copied")] {
+        let result = run(&mut parent, "file.package", json!({ "folder": dir.file(folder), "relink": relink }));
+        let warned = result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(&note));
+        assert_eq!(warned, relink, "{result}");
+        let packaged = std::fs::read(dir.0.join(folder).join("poster Folder/Links/part.vectorcraft")).unwrap();
+        assert_eq!(packaged == bytes, !relink);
+    }
+}
+
+/// A document opened without settings that can't be used isn't saved over its file, which still has
+/// them, unless the save says so.
+#[test]
+fn a_document_that_lost_settings_is_not_saved_over_its_file() {
+    let dir = Folder::new("save-lost-settings");
+    let mut s = session();
+    let shape = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    let mut file: Value = serde_json::from_slice(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    file["document"]["layers"][0]["kind"]["children"][0]["mockup"] = json!({});
+    let (path, bytes) = (dir.file("lost.vectorcraft"), serde_json::to_vec(&file).unwrap());
+    write(&path, &bytes);
+
+    let mut opened = Session::new();
+    run(&mut opened, "document.open", json!({ "path": path }));
+    run(&mut opened, "paint.setFill", json!({"color": "#cc3300", "ids": [shape]}));
+    let e = opened.execute("document.save", &json!({ "path": path })).unwrap_err().to_string();
+    assert!(e.contains("Mockup") && e.contains("acknowledgeLoss"), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    run(&mut opened, "document.save", json!({"path": path, "acknowledgeLoss": true}));
+    assert_ne!(std::fs::read(&path).unwrap(), bytes);
+}
+
 #[test]
 fn circular_placed_links_copy_each_document_once_and_warn() {
     let dir = Folder::new("package-placed-cycle");

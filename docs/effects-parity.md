@@ -18,7 +18,7 @@ Part of [target-app-parity.md](target-app-parity.md); open work is in [gaps.md](
 
 ## Current implementation (2026-12-21)
 
-The catalogue counts above describe named menu entries. By depth, in the scored pass of 2026-12-27, live vector effects are at 93.4% (2–5 h left) and the raster effects at 70% (4–10 h left). The look of 42 of the 57 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720). Ink Outlines, Crosshatch, Sumi-e, Plastic Wrap, Colored Pencil, Rough Pastels and Underpainting need another pass ([target-app-parity.md](target-app-parity.md#feature-areas)). The following changes are present on the main branch.
+The catalogue counts above describe named menu entries. By depth, in the scored pass of 2026-12-28, live vector effects are at 99.9% (2–5 h left) and the raster effects at 85% (4–10 h left). The look of 42 of the 57 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720), and a second pass followed (#15783, #15790, #15798, #15888, and the open pull requests #15792 and #15795). Colored Pencil, Charcoal and Radial Blur need another pass ([target-app-parity.md](target-app-parity.md#feature-areas)). The following changes are present on the main branch.
 
 - **Effect Gallery and Appearance.** The Gallery uses separate preview, filter-folder and settings columns (#10980). The Effect menu and Gallery respect an Appearance-targeted layer (#11673, #12068). Editing a matching effect on multiple selected objects leaves other effects in place (#12601), and inline Warp and Rasterize editors apply their changes (#10982).
 - **Raster effects and output.** Preserve Spot Colors keeps spot inks in raster effect images (#11734). A transparent bitmap Rasterize retains black and clear pixels (#12206), including through Flatten Transparency (#12854). Large Rasterize images can export in bands on their own pixel grid within the band planner limits, including up to 64 million pixels and 32,768 pixels wide (#12619). When those limits or the available band work are exceeded, export uses the surrounding drawing resolution and reports a warning. In a legacy `.ai` symbol instance, bands past the pixels that symbol expansions may render leave the instance without its art's effects, with a warning. Use Preview Bounds measures the painted extent of shadows, glows, blurs, raster effects and group effects (#12452, #12835).
@@ -44,9 +44,11 @@ The catalogue counts above describe named menu entries. By depth, in the scored 
 | SVG Filters | Apply SVG Filter… and the filter list | 1/1 | The submenu lists 14 default filters and then the document's own; the public page names no default set, so the set, names and values are VectorCraft's own, and a default is copied into the document when it is applied or edited. A filter that is the object's last effect is written to SVG as a `<filter>` element; otherwise SVG export draws the object as an image. A filter on a turned, skewed or unevenly scaled object in an imported SVG is kept and runs in that object's user space, and SVG export writes it back under the same transform. A blur or drop shadow that blurs more in one direction than another in the document (two different standard deviations, or one in a skewed or unevenly scaled user space) is kept as this effect rather than opened as an even Gaussian Blur or Drop Shadow |
 | Warp | Arc, Arc Lower, Arc Upper, Arch, Bulge, Shell Lower, Shell Upper, Flag, Wave, Fish, Rise, Fisheye, Inflate, Squeeze, Twist | 15/15 | each style bends the bounds as one Bézier patch (`version` 1), so Arc's edges are cubic curves close to concentric arcs; warps saved without a version keep the earlier map, where Arc is a circular arc in the object's own proportions (#1578); `strokeBounds` measures a path with its strokes, for Twist too, and `.ai` import sets it where the stored look was made that way |
 
-Document Raster Effects Settings exists. When the 64 million pixel cap on an effect image lowers
-its resolution, PDF export warns once per object with the requested and the lowest achieved ppi
-(`crates/engine/src/tests/pdfraster.rs`).
+Document Raster Effects Settings exists. When the 64 million pixel cap on an effect image, or the
+32,768 pixel limit on each of its sides, lowers its resolution, PDF export warns once per object with
+that limit and the requested and the achieved ppi of the image reduced the most. The requested ppi is
+the document's, or that of a finer Rasterize effect
+(`crates/engine-tests-files/src/tests/pdfraster.rs`).
 
 ## Photoshop effects
 
