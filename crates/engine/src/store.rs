@@ -1977,9 +1977,15 @@ impl Session {
 
     /// [`Session::store_disabled_plugins`] in `turn`; `false` when it isn't held.
     pub(crate) fn store_disabled_plugins_in(&self, turn: &StoreTurn) -> bool {
-        let Some(dir) = self.plugin_dir.as_deref() else { return false };
+        self.write_disabled_plugins_in(turn).is_some_and(|merged| merged.complete())
+    }
+
+    /// Save the disabled plug-ins in `turn` → the list written, also when it had no room for some
+    /// changes ([`safe_mode::Merged::complete`]); `None` when the file wasn't written.
+    pub(crate) fn write_disabled_plugins_in(&self, turn: &StoreTurn) -> Option<safe_mode::Merged> {
+        let dir = self.plugin_dir.as_deref()?;
         if !turn.held() {
-            return false;
+            return None;
         }
         let path = dir.join(DISABLED_FILE);
         let theirs = match read_capped(&path, safe_mode::MAX_DISABLED_FILE_BYTES) {
@@ -1987,21 +1993,21 @@ impl Session {
                 Some(items) => items,
                 None => {
                     log::warn!("can't save {}: it holds another format or version of the list", path.display());
-                    return false;
+                    return None;
                 }
             },
             Err(_) if !path.exists() => Vec::new(),
             Err(e) => {
                 log::warn!("can't save {}: {e}", path.display());
-                return false;
+                return None;
             }
         };
         let merged = safe_mode::merge_saved(Some(theirs));
-        let written = put(dir, DISABLED_FILE, &merged.bytes);
-        if written {
-            safe_mode::saved_written(&merged);
+        if !put(dir, DISABLED_FILE, &merged.bytes) {
+            return None;
         }
-        written && merged.complete()
+        safe_mode::saved_written(&merged);
+        Some(merged)
     }
 
     /// Whether `plugin` installs without asking the user: it lists no permissions, or this very
@@ -3099,7 +3105,7 @@ fn put_grants(dir: &Path, entries: Vec<serde_json::Value>, signed: bool) -> Resu
     // (three past the kept one, [`raise_generation`]) and a MAC of its length, so the file in place
     // keeps its grants when nothing can be written.
     let kept = grant_keys::current_generation(&folder).inspect_err(not_updating)?;
-    let expected = kept.checked_add(3).unwrap_or(u64::MAX);
+    let expected = kept.saturating_add(3);
     let mut file =
         SignedGrants { version: GRANTS_VERSION, generation: Some(expected), grants: entries, mac: Some("0".repeat(2 * grant_keys::KEY_LEN)) };
     if grants_bytes(serde_json::to_value(&file).ok()).is_none() {

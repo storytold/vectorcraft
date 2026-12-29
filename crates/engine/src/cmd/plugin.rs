@@ -3164,13 +3164,13 @@ fn set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
     // Without a plug-in folder (a session confined to automation roots), or when the list there
     // can't take the change, the change stays in this process and goes with the next change that saves.
     // A list that already had the choice is saved again too, since an earlier save may have failed.
-    // The saved list holds the changes of other windows: a plug-in turned off that it doesn't have
-    // (it is full, or another window turned the plug-in on) isn't saved.
-    let listed = || {
-        let disabled = safe_mode::disabled();
-        items.iter().all(|item| disabled.iter().any(|i| i.same(item)))
-    };
-    let saved = turn.as_ref().is_some_and(|turn| s.store_disabled_plugins_in(turn)) && (enabled || listed());
+    // The saved list includes other windows' changes. A request is saved when the write succeeds
+    // and the written list has no matching entries for an enable or matches every item for a disable.
+    let saved = turn.as_ref().and_then(|turn| s.write_disabled_plugins_in(turn)).is_some_and(|merged| {
+        let disabled = safe_mode::parse_disabled_file(&merged.bytes);
+        let listed = |item: &&safe_mode::Item| disabled.iter().any(|i| i.same(item));
+        if enabled { !items.iter().any(listed) } else { items.iter().all(listed) }
+    });
     Ok(json!({"changed": changed, "saved": saved, "disabled": safe_mode::disabled().iter().map(shown_item).collect::<Vec<_>>()}))
 }
 
