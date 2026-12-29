@@ -3367,6 +3367,21 @@ fn a_data_set_with_blank_rows_in_a_graph_value_matches_the_graph_that_shows_it()
     assert!(!matches(&mut s, "A"));
 }
 
+/// A data set whose graph value has more series than a graph keeps matches the art once it is shown.
+#[test]
+fn a_data_set_with_more_series_than_a_graph_keeps_matches_the_graph_that_shows_it() {
+    let mut s = session();
+    let p = json!({"type": "column", "x": 10, "y": 10, "width": 200, "height": 100, "csv": ",North\nQ1,9"});
+    let chart = s.execute("graph.create", &p).unwrap()["id"].as_u64().unwrap();
+    s.execute("variable.define", &json!({"name": "Chart", "kind": "graph"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Chart", "ids": [chart]})).unwrap();
+    let wide = format!("{}\nQ1{}", ",S".repeat(257), ",1".repeat(257));
+    s.execute("dataset.new", &json!({"name": "A", "values": {"Chart": wide}})).unwrap();
+    assert!(!matches(&mut s, "A"));
+    s.execute("dataset.select", &json!({"name": "A"})).unwrap();
+    assert!(matches(&mut s, "A"));
+}
+
 /// The library is the XML of the public grammar: a document type declaration with the namespace
 /// entities, `variableSets` › `variableSet` › `variables` with a variable per variable, its `trait`
 /// and `category` those of its kind, and `sampleDataSets` with a `sampleDataSet` per data set,

@@ -1034,6 +1034,31 @@ fn a_tile_with_a_graph_is_reused_when_its_design_is_the_same_here() {
     }
 }
 
+/// A tile sized to its art that came in before is found again after the document made its design anew, which
+/// drew the tile's graph again and fitted the tile to it.
+#[test]
+fn a_tile_fitted_to_its_redrawn_graph_is_reused() {
+    let mut source = chart_tile_document();
+    let mut tile = source.patterns[0].clone();
+    tile.size_tile_to_art = true;
+    tile.fit_tile_to_art(&source);
+    source.patterns[0] = tile;
+    for route in ["paste", "library"] {
+        let mut s = session();
+        bring_chart_tile(&mut s, &source, route);
+        run(&mut s, "graph.design", json!({"delete": "Bar"}));
+        // The rectangle at the back takes the size of a column, and the ellipse is 40 times as wide.
+        let r = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10}))["id"].clone();
+        let e = run(&mut s, "shape.ellipse", json!({"x": -95, "y": 100, "width": 400, "height": 10}))["id"].clone();
+        run(&mut s, "select.set", json!({"ids": [r, e]}));
+        run(&mut s, "graph.design", json!({"new": "Bar"}));
+        let own = doc(&s).patterns[0].clone();
+        assert!(own.tile.width() > source.patterns[0].tile.width() * 2.0, "{route}: {:?}", own.tile);
+        bring_chart_tile(&mut s, &source, route);
+        assert_eq!(doc(&s).patterns, [own], "{route}");
+    }
+}
+
 /// A paste within one document paints with its tile, also after the design of the tile's graph changed.
 #[test]
 fn a_paste_within_one_document_reuses_a_tile_with_a_graph() {

@@ -6600,13 +6600,18 @@ fn chart_tile() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
     save_design(&mut s, "Coin");
-    let id = graph(&mut s, "column");
+    make_chart_tile(&mut s);
+    s
+}
+
+/// The pattern "Chart tile" of [`chart_tile`], made with the design "Coin" that the document has.
+fn make_chart_tile(s: &mut Session) {
+    let id = graph(s, "column");
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
     s.execute("object.pattern.make", &json!({"ids": [id.0], "name": "Chart tile", "edit": false})).unwrap();
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute("edit.clear", &json!({})).unwrap();
-    s
 }
 
 /// The graph in the tile of pattern "Chart tile".
@@ -6655,6 +6660,76 @@ fn deleting_and_adding_a_design_redraws_the_graphs_of_pattern_tiles() {
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(tile_graph(&s), coins, "undoing Delete Design");
+}
+
+/// With Size Tile to Art on, a tile fits its graph when that is drawn again without a design that reaches
+/// past the columns. Otherwise the tile stays as it is.
+#[test]
+fn a_tile_sized_to_its_art_fits_a_graph_that_loses_its_design() {
+    for sized in [true, false] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        // The rectangle at the back takes the size of a column, and the ellipse is 40 times as wide.
+        let r = s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        let e = s.execute("shape.ellipse", &json!({"x": 405, "y": 600, "width": 400, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [r, e]})).unwrap();
+        s.execute("graph.design", &json!({"new": "Coin"})).unwrap();
+        make_chart_tile(&mut s);
+        s.execute("pattern.options", &json!({"name": "Chart tile", "sizeTileToArt": sized})).unwrap();
+        let tile = |s: &Session| s.doc().unwrap().doc.pattern("Chart tile").unwrap().tile;
+        let wide = tile(&s);
+        s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+        let now = tile(&s);
+        if sized {
+            assert!(now.width() < wide.width() / 2.0, "{now:?} from {wide:?}");
+            let d = &s.doc().unwrap().doc;
+            let mut fitted = d.pattern("Chart tile").unwrap().clone();
+            fitted.fit_tile_to_art(d);
+            assert_eq!(now, fitted.tile);
+        } else {
+            assert_eq!(now, wide);
+        }
+    }
+}
+
+/// A pasted pattern whose design comes with it keeps its tile as it was copied: the tile's graph is drawn
+/// with that design already.
+#[test]
+fn a_pasted_tile_that_brings_its_design_is_not_drawn_again() {
+    let first_column = |s: &Session| series(&tile_graph(s), 0).children().unwrap()[0].name.as_deref().map(str::to_string);
+    let mut s = chart_tile();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let tile = std::sync::Arc::make_mut(&mut d.pattern_mut("Chart tile").unwrap().art[0]);
+    let columns = tile.children_mut().unwrap().iter_mut().find(|c| c.extras().series_index == Some(0)).unwrap();
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(columns).children_mut().unwrap()[0]).name = Some("Saved column".into());
+    let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [r], "pattern": "Chart tile"})).unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.graph_designs.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Coin"]);
+    assert_eq!(first_column(&s).as_deref(), Some("Saved column"));
+    // A redraw makes the columns again.
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    assert_ne!(first_column(&s).as_deref(), Some("Saved column"));
+}
+
+/// While a pattern is edited, the graph in the tile that canceling brings back is drawn again when its
+/// design is deleted, and when a design of that name is added.
+#[test]
+fn canceling_pattern_editing_brings_back_a_tile_drawn_with_the_designs_there_are() {
+    let mut s = chart_tile();
+    let drawn_with_design = |s: &Session| matches!(series(&tile_graph(s), 0).children().unwrap()[0].kind, NodeKind::Group { .. });
+    assert!(drawn_with_design(&s));
+    s.execute("object.pattern.edit", &json!({"name": "Chart tile"})).unwrap();
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    s.execute("object.pattern.cancel", &json!({})).unwrap();
+    assert!(!drawn_with_design(&s), "deleted");
+    s.execute("object.pattern.edit", &json!({"name": "Chart tile"})).unwrap();
+    save_design(&mut s, "Coin");
+    s.execute("object.pattern.cancel", &json!({})).unwrap();
+    assert!(drawn_with_design(&s), "added");
 }
 
 /// While a pattern is edited, a renamed design is renamed in the tile that canceling brings back.

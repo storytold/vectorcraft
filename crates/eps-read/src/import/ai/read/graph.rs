@@ -1896,6 +1896,29 @@ mod tests {
         }
     }
 
+    /// Inks near the default color go into what the records leave without paint: nothing beside a stroke that they give,
+    /// no fill beside a fill of the bands, and no stroke for a thin line beside bands.
+    #[test]
+    fn inks_near_the_default_color_are_kept_where_the_records_give_no_paint() {
+        let [fill, line, red] = [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [1.0, 0.0, 0.0]].map(|[r, g, b]| Paint::solid(Color::rgb(r, g, b)));
+        let none = SeriesPaint::default;
+        let both = SeriesPaint { fill: Some(fill.clone()), stroke: Some(line.clone()), ..none() };
+        let stroked = SeriesPaint { stroke: Some(red.clone()), ..none() };
+        let filled = SeriesPaint { fill: Some(red.clone()), ..none() };
+        let band_filled = SeriesPaint { band_fill: Some(red.clone()), ..none() };
+        for (what, records, bands, want) in [
+            ("no paint", none(), false, both),
+            ("no paint, beside bands", none(), true, SeriesPaint { fill: Some(fill.clone()), ..none() }),
+            ("a stroke", stroked.clone(), false, stroked),
+            ("a fill", filled.clone(), false, SeriesPaint { stroke: Some(line.clone()), ..filled }),
+            ("a fill of the bands", band_filled.clone(), true, band_filled),
+        ] {
+            let mut slot = records;
+            NearDefault { fill: Some(fill.clone()), line: Some(line.clone()) }.keep(&mut slot, bands);
+            assert_eq!(slot, want, "{what}");
+        }
+    }
+
     /// A series group that is hidden, see-through or in another blending mode is not drawn again so.
     #[test]
     fn a_series_group_drawn_otherwise_has_no_series_paint() {
