@@ -594,6 +594,47 @@ fn the_colors_stand_beside_each_other_where_there_is_room() {
 }
 
 #[test]
+fn clear_removes_only_the_cleared_sides_color_param() {
+    let mut a = app();
+    let st = a.session.doc().unwrap();
+    let ink = ColorPick::swatch(st.uid, &st.doc, "Ink", None).unwrap();
+    let other = ColorPick::color(vectorcraft_color::Color::rgb(0.0, 1.0, 0.0));
+    find_replace_art::set_color(&mut a, 1, false, ink);
+    find_replace_art::set_color(&mut a, 1, true, other);
+    let mut panel = window(a);
+    assert!(params(&panel).get("anyColor").is_some());
+    assert!(params(&panel).get("replaceColor").is_some());
+
+    panel.click("Clear Find Color");
+    assert_eq!(texts(&panel).0, "");
+    assert_eq!(texts(&panel).1, "#00ff00");
+    assert!(params(&panel).get("anyColor").is_none(), "clearing Find omits its color param");
+    assert!(params(&panel).get("replaceColor").is_some(), "Replace color stays");
+
+    panel.click("Clear Replace Color");
+    assert_eq!(texts(&panel), (String::new(), String::new()));
+    assert!(params(&panel).get("replaceColor").is_none(), "clearing Replace omits its color param");
+    assert!(params(&panel).get("colorTarget").is_none(), "clearing Replace omits colorTarget");
+}
+
+#[test]
+fn chip_exposes_empty_none_and_linked_swatch_values() {
+    let empty = window(app());
+    assert_eq!(empty.value("Pick Find Color").as_deref(), Some("Empty"));
+    assert_eq!(empty.value("Pick Replace Color").as_deref(), Some("Empty"));
+
+    let mut a = app();
+    let st = a.session.doc().unwrap();
+    let ink = ColorPick::swatch(st.uid, &st.doc, "Ink", None).unwrap();
+    find_replace_art::set_color(&mut a, 1, false, ColorPick::none());
+    find_replace_art::set_color(&mut a, 1, true, ink);
+    let panel = window(a);
+    assert_eq!(panel.value("Pick Find Color").as_deref(), Some("None"));
+    assert_eq!(panel.description("Pick Find Color").as_deref(), Some("none"));
+    assert_eq!(panel.description("Pick Replace Color").as_deref(), Some("Ink"));
+}
+
+#[test]
 fn a_pick_stays_detached_when_a_swatch_name_is_reused_offscreen() {
     let mut app = app();
     let st = app.session.doc().unwrap();
