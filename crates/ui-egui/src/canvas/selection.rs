@@ -350,11 +350,10 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
 /// The spine of each selected blend, or of the blend a selected key object belongs to, with the blend's id.
 fn blend_spines(st: &DocState) -> Vec<(NodeId, PathData)> {
     let is_blend = |id: &NodeId| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }));
-    let mut seen: Vec<NodeId> = vec![];
+    let mut seen: HashSet<NodeId> = HashSet::new();
     let mut spines = vec![];
     for id in &st.selection.objects {
-        let Some(blend) = [Some(*id), st.doc.parent_of(*id)].into_iter().flatten().find(is_blend).filter(|b| !seen.contains(b)) else { continue };
-        seen.push(blend);
+        let Some(blend) = [Some(*id), st.doc.parent_of(*id)].into_iter().flatten().find(is_blend).filter(|b| seen.insert(*b)) else { continue };
         let Some(NodeKind::Blend { children, spec }) = st.doc.node(blend).map(|n| &n.kind) else { continue };
         if let Some((path, _)) = vectorcraft_doc::live::blend_spine(children, spec) {
             spines.push((blend, path));

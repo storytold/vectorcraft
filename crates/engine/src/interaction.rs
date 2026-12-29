@@ -198,6 +198,17 @@ impl Interaction {
         rollbacks.saturating_sub(self.resumed_rollbacks)
     }
 
+    /// Sends the coordinates of the tool's preview as the canvas's (`drawn`) when the baseline that replaced the one it
+    /// was made for draws an object it edits away from where it is stored. The tool gives the points the user sees, and
+    /// leaves `drawn` out while both places are the same.
+    pub(crate) fn keep_preview_on_canvas(&mut self) {
+        if self.tool_preview
+            && let Some((cmd, params)) = &mut self.preview
+        {
+            crate::cmd::oncanvas::mark_drawn(cmd, params, &self.doc, &self.selection);
+        }
+    }
+
     /// Whether the preview on show is of character settings for new type.
     pub(crate) fn previews_new_type(&self) -> bool {
         self.preview.as_ref().is_some_and(|(id, _)| id == crate::cmd::newtype::ID)

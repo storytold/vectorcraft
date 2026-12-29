@@ -648,6 +648,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("appTitleBar", "User Interface", "", "VectorCraft Title Bar on Every Desktop", bool),
     p!("uiScaling", "User Interface", "UI Scaling", "Scale", num(0.75, 2.0, "×")),
     p!("scaleCursorWithUi", "User Interface", "UI Scaling", "Scale Cursor Proportional to UI", bool),
+    p!(at "Isolation mode bar", "isolationDimOpacity", "User Interface", "Options", "Dim Others in Isolation Mode", num(0.0, 100.0, "%")),
     // `auto` or a language code the shell registers (`zh-hant`); the shell shows it as a dropdown.
     p!("interfaceLanguage", "User Interface", "Language", "Language", text),
     p!(

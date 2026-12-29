@@ -183,17 +183,27 @@ impl Writer<'_> {
         Some(if unknown { 0.0 } else { opacity })
     }
 
+    /// Whether `i`, at `at`, is a stroke that draws the art of its brush. That art leaves out the paint of
+    /// the stroke, but not its opacity.
+    fn draws_brush_art(&self, i: &AppearanceItem, at: DrawnPlace) -> bool {
+        let AppearanceItem::Stroke(s) = i else { return false };
+        !at.in_brush && self.brushes.stroke(self.doc, s).is_some_and(|b| b.has_art())
+    }
+
+    /// Whether the fill or stroke `i`, at `at`, draws anything: not at an opacity written as 0, nor with
+    /// a gradient that is clear all over, unless it draws brush art or its effects paint without it.
+    pub(super) fn item_draws(&self, i: &AppearanceItem, at: DrawnPlace) -> bool {
+        item_paints(i)
+            && written_opacity(i.opacity()) > 0.0
+            && (!clear_gradient(i.paint()) || self.draws_brush_art(i, at) || vectorcraft_effects::item_paints_without_input(i))
+    }
+
     /// Is `n` itself, a mask on it, or one of its fills, strokes or characters that paint, not opaque?
     /// The art in `n` and in its patterns and brushes, and the pixels of an image, are left out.
     fn translucent(&self, n: &Node, at: DrawnPlace) -> bool {
         let faint_style = |st: &CharStyle| faint(&st.fill, 1.0) || (st.has_stroke() && faint(&st.stroke, st.stroke_layer().opacity));
-        // Brush art leaves out the paint of its stroke, but not its opacity.
-        let own_art = |i: &AppearanceItem| {
-            let AppearanceItem::Stroke(s) = i else { return false };
-            !at.in_brush && self.brushes.stroke(self.doc, s).is_some_and(|b| b.has_art())
-        };
         let faint_item = |i: &AppearanceItem| {
-            let paint = if own_art(i) { &Paint::None } else { i.paint() };
+            let paint = if self.draws_brush_art(i, at) { &Paint::None } else { i.paint() };
             item_paints(i) && faint(paint, i.opacity())
         };
         written_opacity(n.opacity) < 1.0
