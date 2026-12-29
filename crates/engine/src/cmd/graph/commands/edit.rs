@@ -7,7 +7,7 @@ use vectorcraft_graph::{MAX_TICK_MARKS, calculated_axes, defaults_in_mode, draw_
 
 use super::data::apply_data;
 use super::series::{picked_series, reselect_series};
-use crate::cmd::{bad, f64_req, named_id, number_or, switch_or, text_param};
+use crate::cmd::{at_least, bad, f64_req, named_id, number_or, switch_or, text_param};
 use crate::{EngineError, NodeId, Result, Session};
 
 /// A count parameter: a whole number, also as the float a dialog sends back (3.0), at most `max`.
@@ -44,7 +44,13 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
         .transpose()?
         .unwrap_or_default();
     let (x, y) = (f64_req(p, "x", C)?, f64_req(p, "y", C)?);
-    let (w, h) = (number_or(p, "width", 200.0, C)?.abs().max(1.0), number_or(p, "height", 150.0, C)?.abs().max(1.0));
+    // A saved step's negative side is a length, as when the step was recorded.
+    let replaying = s.replaying();
+    let side = |key: &str, default: f64| -> Result<f64> {
+        let v = number_or(p, key, default, C)?;
+        at_least(if replaying { v.abs() } else { v }, key, 1.0, C)
+    };
+    let (w, h) = (side("width", 200.0)?, side("height", 150.0)?);
     let mut spec = GraphSpec { kind, rect: Rect::new(x, y, x + w, y + h), ..GraphSpec::default() };
     if !apply_data(&mut spec, p, C)? {
         // Starter data so the new graph shows something (edit it with Object → Graph → Data…).

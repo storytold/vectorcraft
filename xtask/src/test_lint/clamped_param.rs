@@ -2,14 +2,13 @@
 //!
 //! `number_or(p, "sides", 6.0, C)?.clamp(3.0, 1000.0)` draws a triangle for `{"sides": 2}`, and the
 //! command answers that all went well. `number_in` and `in_range` give an error that names the param and
-//! its range.
+//! its range, and `number_at_least` and `at_least` one that names its least value.
 //!
-//! In the code of the engine's commands that ships, the rule reports a `clamp` on a number that comes
-//! from a reader of [`READERS`] or from `get`, called with the params (`p` or `params`) and a literal
-//! key. It follows the methods of [`KEEPS_VALUE`], a `?`, arithmetic inside parentheses
-//! (`(number_or(…)? / 100.0).clamp(0.0, 1.0)`), and a closure that clamps its own parameter
-//! (`.map(|v| v.clamp(1.0, 500.0))`). It does not follow a value into a local or another function, and
-//! it does not report a limit on one side, such as `max(0.0)`.
+//! In the code of the engine's commands that ships, the rule reports a method of [`LIMITS`] on a number
+//! that comes from a reader of [`READERS`] or from `get`, called with the params (`p` or `params`) and a
+//! literal key. It follows the methods of [`KEEPS_VALUE`], a `?`, arithmetic inside parentheses
+//! (`(number_or(…)? / 100.0).clamp(0.0, 1.0)`), and a closure that limits its own parameter
+//! (`.map(|v| v.max(0.0))`). It does not follow a value into a local or another function.
 
 use super::flow::{Span, arguments, receiver, unborrowed};
 use super::loops::shipped;
@@ -23,12 +22,16 @@ const COMMANDS: [&str; 2] = ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs
 /// The functions that give the number of a key, called with the params and the key first.
 const READERS: [&str; 8] = ["count_or", "f64_or", "f64_req", "given", "length_given", "number_given", "number_or", "whole_or"];
 
+/// The methods that move a number into a range, or to one end of it.
+const LIMITS: [&str; 3] = ["clamp", "max", "min"];
+
 /// The methods that give the number they are called on, or one made from it.
-const KEEPS_VALUE: [&str; 23] = [
+const KEEPS_VALUE: [&str; 26] = [
     "abs",
     "and_then",
     "as_f64",
     "as_i64",
+    "as_number",
     "as_u64",
     "ceil",
     "cloned",
@@ -43,6 +46,8 @@ const KEEPS_VALUE: [&str; 23] = [
     "ok_or",
     "ok_or_else",
     "round",
+    "to_degrees",
+    "to_radians",
     "transpose",
     "trunc",
     "unwrap_or",
@@ -52,7 +57,7 @@ const KEEPS_VALUE: [&str; 23] = [
 
 /// Finds command params that are moved into their range.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    if !COMMANDS.iter().any(|start| file.path.starts_with(start)) || !contains(&file.m, b"clamp") {
+    if !COMMANDS.iter().any(|start| file.path.starts_with(start)) || !LIMITS.iter().any(|limit| contains(&file.m, limit.as_bytes())) {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
@@ -90,7 +95,7 @@ fn read(m: &[u8], at: usize, name: &str, method: bool) -> Option<(Span, Span)> {
     literal.then_some(((from, close + 1), (start, end)))
 }
 
-/// The end of the call that clamps the number of the expression.
+/// The end of the call that limits the number of the expression.
 fn clamped(m: &[u8], (mut start, mut end): Span) -> Option<usize> {
     loop {
         let at = skip_ws(m, end);
@@ -102,7 +107,7 @@ fn clamped(m: &[u8], (mut start, mut end): Span) -> Option<usize> {
                 let open = skip_turbofish(m, skip_ws(m, to));
                 let close = matching(m, open).filter(|_| m[open] == b'(')?;
                 let method = std::str::from_utf8(&m[name..to]).ok()?;
-                if method == "clamp" {
+                if LIMITS.contains(&method) {
                     return Some(close);
                 }
                 if !KEEPS_VALUE.contains(&method) {
@@ -140,8 +145,9 @@ fn after_keyword(m: &[u8], open: usize) -> bool {
     matches!(&before[from..], b"return" | b"in" | b"if" | b"match" | b"else")
 }
 
-/// The end of the call with which a closure clamps its own parameter: `|v| v.clamp(1.0, 500.0)`. A
-/// clamped number that is only compared (`|v| v == v.clamp(0.0, 1.0)`) does not count.
+/// The end of the call with which a closure limits its own parameter: `|v| v.clamp(1.0, 500.0)`. A
+/// limited number that is only compared (`|v| v == v.clamp(0.0, 1.0)`) does not count, nor does one that
+/// another method makes from the parameter (`|list| list.len().min(9)`).
 fn clamped_in_closure(m: &[u8], argument: Span) -> Option<usize> {
     let (from, to) = unborrowed(m, argument);
     let bar = if m[from..to].starts_with(b"move ") { skip_ws(m, from + "move ".len()) } else { from };
@@ -156,11 +162,35 @@ fn clamped_in_closure(m: &[u8], argument: Span) -> Option<usize> {
     if name.is_empty() || !name.iter().all(|&c| is_ident(c)) {
         return None;
     }
-    let clamps = calls_at(m, end + 1, to).into_iter().filter(|(_, called, method)| *method && called == "clamp");
-    clamps.map(|(at, ..)| at).find_map(|at| {
+    let limits = calls_at(m, end + 1, to).into_iter().filter(|(_, called, method)| *method && LIMITS.contains(&called.as_str()));
+    limits.into_iter().find_map(|(at, called, _)| {
         let (from, to) = receiver(m, at);
-        let close = matching(m, skip_ws(m, at + "clamp".len()))?;
-        (words(m, name, from, to).into_iter().any(|at| !is_field(at)) && !compared(m, (from, close + 1))).then_some(close)
+        let close = matching(m, skip_ws(m, at + called.len()))?;
+        let own =
+            words(m, name, from, to).into_iter().any(|at| !is_field(at) && !makes_another(m, at + name.len(), to) && !computed_from(m, from, at));
+        (own && !compared(m, (from, close + 1))).then_some(close)
+    })
+}
+
+/// Whether the parameter that ends at `end` gets a method that gives another value, such as `len`.
+fn makes_another(m: &[u8], end: usize, to: usize) -> bool {
+    let dot = skip_ws(m, end);
+    m.get(dot) == Some(&b'.')
+        && calls_at(m, dot, to).iter().any(|(at, called, method)| {
+            let called = called.as_str();
+            *method && *at == skip_ws(m, dot + 1) && !KEEPS_VALUE.contains(&called) && !LIMITS.contains(&called)
+        })
+}
+
+/// Whether the parameter at `at` is an argument of a call after `from` that computes another value from
+/// it, such as `area(points)`. A conversion (`f64::from(v)`) gives the same number.
+fn computed_from(m: &[u8], from: usize, at: usize) -> bool {
+    let opens = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open >= from);
+    opens.filter(|&open| m[open] == b'(' && !after_keyword(m, open)).any(|open| {
+        let before = m[..open].trim_ascii_end();
+        let start = before.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
+        let called = std::str::from_utf8(&before[start..]).unwrap_or_default();
+        !called.is_empty() && called != "from" && !KEEPS_VALUE.contains(&called) && !LIMITS.contains(&called)
     })
 }
 
@@ -211,6 +241,7 @@ mod tests {
             "    let miter = number_given(p, \"miterLimit\", C)?.unwrap_or(4.0).clamp(1.0, 500.0);",
             "    let weight = p.get(\"weight\").and_then(Value::as_f64).map(|w| w.clamp(0.0, 1000.0));",
             "    let k = p.get(\"k\").and_then(Value::as_f64).map(|v: f64| v.clamp(0.0, 1.0));",
+            "    let angle = number_given(p, \"angle\", C)?.map(|v| v.to_degrees().clamp(-180.0, 180.0));",
             "    let k = number_given(p, \"k\", C)?.map(|mut v| { v += 1.0; v.clamp(0.0, 1.0) });",
             "    let k = number_given(p, \"k\", C)?.map(|v| (defaults.v + v).clamp(0.0, 1.0));",
             "    let rows = p.get(\"rows\").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));",
@@ -219,6 +250,14 @@ mod tests {
             "    let expand = params\n        .get(\"expand\")\n        .and_then(Value::as_f64)\n        .unwrap_or(3.0)\n        .clamp(0.0, 1000.0);",
             "    apply(Some(number_or(p, \"spacing\", 0.0, C)?.clamp(-1000.0, 1000.0)));",
             "    let tol = erase.then(|| f64_or(p, \"tolerance\", 2.0).clamp(0.0, 1000.0));",
+            "    let r = number_or(p, \"radius\", 40.0, C)?.max(0.0);",
+            "    let rays = count_or(p, \"rays\", 15, cmd)?.min(50);",
+            "    let w = number_or(p, \"width\", 200.0, C)?.abs().max(1.0);",
+            "    let seed = Rng(whole_or(p, \"seed\", 7, C)?.max(1));",
+            "    let gap = p.get(\"gap\").and_then(Value::as_f64).map(|v| v.round().max(0.0));",
+            "    let k = number_given(p, \"k\", C)?.map(|v| (v / bounds.width()).clamp(0.0, 1.0));",
+            "    let k = p.get(\"k\").map(|v| v.as_number().and_then(Number::as_f64).unwrap_or(0.0).clamp(0.0, 1.0));",
+            "    let k = number_given(p, \"k\", C)?.map(|v| f64::from(v).max(0.0));",
         ] {
             assert_eq!(in_command(body), 1, "{body}");
         }
@@ -229,7 +268,13 @@ mod tests {
         for body in [
             "    let sides = number_in(p, \"sides\", 6.0, (3.0, 1000.0), C)?;",
             "    let t = number_in(p, \"t\", 0.5, (0.0, 1.0), C)?.clamp(0.05, 0.95);",
-            "    let r = number_or(p, \"radius\", 40.0, C)?.max(0.0);",
+            "    let r = number_at_least(p, \"radius\", 40.0, 0.0, C)?;",
+            "    let r = number_at_least(p, \"radius\", 40.0, 0.0, C)?.min(half);",
+            "    let n = p.get(\"ids\").and_then(Value::as_array).map(|list| list.len().min(9));",
+            "    let area = p.get(\"points\").map(|points| polygon_area(points).min(MAX_AREA));",
+            "    let last = p.get(\"ids\").and_then(Value::as_array).and_then(|list| list.iter().filter_map(Value::as_u64).max());",
+            "    let any = p.get(\"k\").and_then(Value::as_f64).filter(|k| k.max(0.0) == *k);",
+            "    let w = width.max(number_or(p, \"width\", 200.0, C)?);",
             "    let g = |k: &str| f64_or(p, k, 0.0).clamp(-100.0, 100.0);",
             "    let x = number_or(p, \"x\", 0.0, C)?;\n    let y = width.clamp(0.0, 1.0);",
             "    let n = p.get(\"ids\").and_then(Value::as_array).map(|a| a.len().min(size.clamp(1, 9)));",

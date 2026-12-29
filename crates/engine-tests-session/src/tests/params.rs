@@ -1585,6 +1585,95 @@ fn a_number_outside_its_range_is_refused() {
     }
 }
 
+/// A number past the one limit of its param, or outside the range of a flare, Transform Each or type
+/// setting, is refused with an error that names the param, and changes nothing. The limit is accepted.
+#[test]
+fn a_number_past_its_limit_is_refused() {
+    let (mut s, id) = square();
+    let text = s.execute("text.create", &json!({"x": 20, "y": 200, "text": "abc"})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let flare = |key: &str, count: u32| json!({"cx": 50, "cy": 50, key: count});
+    let rectangle = |radius: i32| json!({"x": 0, "y": 0, "width": 40, "height": 40, "radius": radius});
+    let reshape = |tol: i32| json!({"id": id, "x": 0, "y": 0, "dx": 5, "dy": 5, "tol": tol});
+    let calls = [
+        ("shape.flare", flare("rays", 51), "`rays` must be from 0 to 50, not 51"),
+        ("shape.flare", json!({"cx": 50, "cy": 50, "rays": 1e20}), "`rays` must be from 0 to 50, not 100000000000000000000"),
+        ("shape.flare", flare("rings", 51), "`rings` must be from 0 to 50, not 51"),
+        ("shape.rectangle", rectangle(-5), "`radius` must be 0 or more, not -5"),
+        ("path.reshape", reshape(-1), "`tol` must be 0 or more, not -1"),
+        ("object.mesh.create", json!({"ids": [id], "tolerance": -1}), "`tolerance` must be 0 or more, not -1"),
+        ("object.mesh.addLine", json!({"id": id,"x": 50, "y": 50, "tolerance": -1}), "`tolerance` must be 0 or more, not -1"),
+        ("object.createTrimMarks", json!({"offset": -1}), "`offset` must be 0 or more, not -1"),
+        ("object.createTrimMarks", json!({"length": 0}), "`length` must be 0.1 or more, not 0"),
+        ("object.createTrimMarks", json!({"style": "japanese", "bleed": -1}), "`bleed` must be 0 or more, not -1"),
+        ("object.createTrimMarks", json!({"weight": 0}), "`weight` must be 0.01 or more, not 0"),
+        ("object.transformEach", json!({"rotate": 90, "reference": 9}), "`reference` must be from 0 to 8, not 9"),
+        ("object.transformEach", json!({"rotate": 90, "reference": 1e20}), "`reference` must be from 0 to 8, not 100000000000000000000"),
+        ("object.transformEach", json!({"moveH": 50, "random": true, "seed": 0}), "`seed` must be 1 or more, not 0"),
+        ("graph.create", json!({"x": 0, "y": 0, "width": 0.5}), "`width` must be 1 or more, not 0.5"),
+        ("graph.create", json!({"x": 0, "y": 0, "height": -100}), "`height` must be 1 or more, not -100"),
+        ("text.setStyle", json!({"ids": [text], "leading": 0}), "`leading` must be from 0.1 to 5000, not 0"),
+        ("text.setStyle", json!({"ids": [text], "strokeWidth": 1001}), "`strokeWidth` must be from 0 to 1000, not 1001"),
+        ("text.setRangeStyle", json!({"id": text, "start": 0, "end": 2, "leading": 5001}), "`leading` must be from 0.1 to 5000, not 5001"),
+        ("text.setRangeStyle", json!({"id": text, "start": 0, "end": 2, "strokeWidth": -1}), "`strokeWidth` must be from 0 to 1000, not -1"),
+        ("text.newTypeStyle", json!({"leading": 5001}), "`leading` must be from 0.1 to 5000, not 5001"),
+    ];
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    for (cmd, p, want) in calls {
+        let r = s.execute(cmd, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{cmd} {p}: {r:?}");
+        assert!(state(&s) == before, "{cmd} {p} changed the document");
+    }
+    for (cmd, p) in [
+        ("path.reshape", reshape(0)),
+        ("object.transformEach", json!({"moveH": 50, "random": true, "seed": 1, "reference": 8})),
+        ("object.createTrimMarks", json!({"offset": 0, "length": 0.1, "weight": 0.01})),
+        ("text.setStyle", json!({"ids": [text], "leading": 5000, "strokeWidth": 1000})),
+        ("shape.rectangle", rectangle(0)),
+        ("shape.flare", flare("rays", 50)),
+        ("graph.create", json!({"x": 0, "y": 0, "width": 1, "height": 1})),
+    ] {
+        let r = s.execute(cmd, &p);
+        assert!(r.is_ok(), "{cmd} {p}: {r:?}");
+    }
+}
+
+/// A flare whose stored settings hold more rays than `shape.flare` takes can still be edited, while an
+/// edit cannot give it more than 50.
+#[test]
+fn a_flare_stored_with_too_many_rays_stays_editable() {
+    let (mut s, _) = square();
+    let made = s.execute("shape.flare", &json!({"cx": 50, "cy": 50, "rays": 50})).unwrap();
+    let id = crate::NodeId(made["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().extras_mut().flare.as_deref_mut().unwrap().params["rays"] = json!(60);
+    let r = s.execute("shape.editFlare", &json!({"ids": [id.0], "rays": 51}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`rays` must be from 0 to 50, not 51"), "{r:?}");
+    s.execute("shape.editFlare", &json!({"ids": [id.0], "rings": 3})).unwrap();
+    let spec = crate::flare_settings(&s.doc().unwrap().doc, id).unwrap();
+    assert_eq!((spec.params["rays"].as_f64(), spec.params["rings"].as_f64()), (Some(50.0), Some(3.0)));
+}
+
+/// Transform Again repeats a Transform Each that a saved step ran with a reference point and a seed
+/// that a new command refuses.
+#[test]
+fn transform_again_repeats_a_saved_transform_each_past_its_limits() {
+    let after = |play: fn(&mut Session)| {
+        let (mut s, id) = square();
+        play(&mut s);
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        anchors(&s, id)
+    };
+    let saved = after(|s| {
+        s.replay("object.transformEach", &json!({"rotate": 30, "random": true, "reference": 9, "seed": 0})).unwrap();
+    });
+    let live = after(|s| {
+        s.execute("object.transformEach", &json!({"rotate": 30, "random": true, "reference": 8, "seed": 1})).unwrap();
+    });
+    assert_eq!(saved, live);
+}
+
 #[test]
 fn resetting_an_envelope_with_warp_refuses_distortion_outside_its_range() {
     let (mut s, id) = square();
@@ -1680,6 +1769,13 @@ fn a_saved_step_with_a_number_outside_its_range_still_plays() {
     let grid = |rows: u32| json!({"x": 0, "y": 0, "width": 10, "height": 10, "rows": rows, "columns": 0});
     after("shape.rectangularGrid", grid(1000), grid(999));
     after("edit.colors.adjustBalance", json!({"r": 200}), json!({"r": 100}));
+    let flare = |rays: u32| json!({"cx": 50, "cy": 50, "rays": rays});
+    after("shape.flare", flare(60), flare(50));
+    let rectangle = |radius: i32| json!({"x": 0, "y": 0, "width": 40, "height": 40, "radius": radius});
+    after("shape.rectangle", rectangle(-5), rectangle(0));
+    after("object.transformEach", json!({"rotate": 30, "reference": 9}), json!({"rotate": 30, "reference": 8}));
+    let graph = |width: f64, height: f64| json!({"x": 10, "y": 10, "width": width, "height": height});
+    after("graph.create", graph(-200.0, 0.5), graph(200.0, 1.0));
 }
 
 /// Local readers share the live-null contract, including mixed requests that could otherwise edit.

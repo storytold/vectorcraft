@@ -817,7 +817,7 @@ impl Rule {
                 "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
             }
             Rule::ClampedParam => {
-                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`: they give an error for a number outside the range. When the params text says that the nearest end counts, say so in an allow comment"
+                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`; with only a least value, use `number_at_least(p, key, default, lo, C)?` or `at_least(n, key, lo, C)?`. They give an error for a number outside the range. When the params text says that the nearest end counts, say so in an allow comment"
             }
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"

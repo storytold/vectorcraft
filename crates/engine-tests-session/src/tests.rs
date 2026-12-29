@@ -4653,7 +4653,7 @@ fn object_mosaic_refuses_columns_and_rows_that_are_not_whole_numbers() {
 }
 
 /// A new width or height, or a spacing, given as text or as another value that is not a number is an error naming the
-/// key, and no mosaic is made.
+/// key, and no mosaic is made. So is a spacing below 0.
 #[test]
 fn object_mosaic_refuses_a_size_or_spacing_given_as_text() {
     let mut s = session();
@@ -4667,6 +4667,8 @@ fn object_mosaic_refuses_a_size_or_spacing_given_as_text() {
         (json!({"spacingX": "4"}), "`spacingX` must be a number, not \"4\""),
         (json!({"spacingY": [4]}), "`spacingY` must be a number, not [4]"),
         (json!({"spacingX": null}), "`spacingX` must be a number, not null"),
+        (json!({"spacingX": -4}), "`spacingX` must be 0 or more, not -4"),
+        (json!({"spacingY": -0.5}), "`spacingY` must be 0 or more, not -0.5"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");

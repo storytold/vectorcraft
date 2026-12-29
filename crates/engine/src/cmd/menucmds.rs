@@ -21,8 +21,8 @@ use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
 use super::newdoc::{side_error, side_in_range};
 use super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, pieces_keep};
 use super::{
-    CommandSpec, EngineError, MaskPixels, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
-    has_selected_member, has_selection, number_or, switch_or,
+    CommandSpec, EngineError, MaskPixels, Result, Session, at_least, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command,
+    has_doc, has_selected_member, has_selection, in_range, number_at_least, number_or, switch_or,
 };
 
 /// Session-level (not saved) state owned by the menu commands.
@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n (1 or more), reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
             has_selection,
             transform_each
         ),
@@ -142,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Object Mosaic…",
             ["Object"],
             None,
-            "{columns=10, rows=10 (whole numbers, kept within 1..1000), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows, warning? (the mosaic does not have the image's text wrap options, because wrapping text around it would take too much work), warningDetails? (the same warning in a list)}",
+            "{columns=10, rows=10 (whole numbers, kept within 1..1000), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles, 0 or more), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows, warning? (the mosaic does not have the image's text wrap options, because wrapping text around it would take too much work), warningDetails? (the same warning in a list)}",
             has_image,
             object_mosaic
         ),
@@ -169,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Trim Marks",
             ["Object"],
             None,
-            "{style?: \"roman\"|\"japanese\" (default: the japaneseCropMarks preference; japanese: double lines at the trim and bleed edges plus centre marks), allArtboards?: bool (default: true when nothing is selected), offset?: pt (9, roman), length?: pt (18), bleed?: pt (8.5, japanese), weight?: pt (0.3)} trim marks stroked in [Registration] (printing on every plate) around the selection, or around every artboard, one group each, as one undo step → {id: the first group, ids}",
+            "{style?: \"roman\"|\"japanese\" (default: the japaneseCropMarks preference; japanese: double lines at the trim and bleed edges plus centre marks), allArtboards?: bool (default: true when nothing is selected), offset?: pt (0 or more; 9, roman), length?: pt (0.1 or more; 18), bleed?: pt (0 or more; 8.5, japanese), weight?: pt (0.01 or more; 0.3)} trim marks stroked in [Registration] (printing on every plate) around the selection, or around every artboard, one group each, as one undo step → {id: the first group, ids}",
             has_doc,
             trim_marks
         ),
@@ -648,7 +648,8 @@ pub(crate) fn transform_each_again(s: &mut Session, p: &Value) -> Result<Value> 
 }
 
 /// The params of a Transform Each as Transform Again repeats it: a given `repeaterExtent` as whether it applied, and
-/// without it each Repeater follows its own choice again.
+/// without it each Repeater follows its own choice again. A `reference` or `seed` outside its range, which only a
+/// saved step has, is the one the step was run with.
 pub(crate) fn repeated_each_params(p: &Value) -> Value {
     let mut params = p.clone();
     if let Some(params) = params.as_object_mut() {
@@ -657,7 +658,36 @@ pub(crate) fn repeated_each_params(p: &Value) -> Value {
     if let Some(on) = super::object::repeater_extent_option(p) {
         params["repeaterExtent"] = json!(on);
     }
+    let number = |key: &str| p.get(key).and_then(Value::as_f64);
+    if number("reference").is_some_and(|n| n > LAST_REFERENCE) {
+        params["reference"] = json!(LAST_REFERENCE);
+    }
+    if number("seed") == Some(0.0) {
+        params["seed"] = json!(1);
+    }
     params
+}
+
+/// The last point of the 9-point grid that Transform Each's `reference` counts from 0.
+const LAST_REFERENCE: f64 = 8.0;
+
+/// Transform Each's `reference`, an index into the 9-point grid (4, the center, when left out).
+fn each_reference(p: &Value) -> Result<usize> {
+    const C: &str = "object.transformEach";
+    let reference = number_or(p, "reference", 4.0, C)?;
+    if reference < 0.0 || reference.fract() != 0.0 {
+        return Err(bad(C, "`reference` must be a whole number"));
+    }
+    in_range(reference, "reference", (0.0, LAST_REFERENCE), C).map(|n| n as usize)
+}
+
+/// Transform Each's `seed`, which [`Rng`] needs to be 1 or more.
+fn each_seed(p: &Value) -> Result<u64> {
+    const C: &str = "object.transformEach";
+    match whole_or(p, "seed", 0x9E37_79B9_7F4A_7C15, C)? {
+        0 => at_least(0.0, "seed", 1.0, C).map(|n| n as u64),
+        seed => Ok(seed),
+    }
 }
 
 /// [`transform_each`] under an undo label. Outside an interaction it records what Transform Again
@@ -683,7 +713,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let rx = switch_or(p, "reflectX", false, "object.transformEach")?;
     let ry = switch_or(p, "reflectY", false, "object.transformEach")?;
     let random = switch_or(p, "random", false, "object.transformEach")?;
-    let refi = whole_or(p, "reference", 4, "object.transformEach")?.min(8) as usize;
+    let refi = each_reference(p)?;
     let copy = switch_or(p, "copy", false, "object.transformEach")?;
     let switches = ["strokes", "corners", "objects", "patterns", "symbolArtStrokes", "repeaterExtent", "repeaterExtentDefault"];
     check_switches(p, &switches, "object.transformEach")?;
@@ -691,7 +721,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     if sh == Some(0.0) || sv == Some(0.0) {
         return Err(bad("object.transformEach", "scale must be non-zero"));
     }
-    let mut rng = Rng(whole_or(p, "seed", 0x9E37_79B9_7F4A_7C15, "object.transformEach")?.max(1));
+    let mut rng = Rng(each_seed(p)?);
     let relative_scale = relative && (sh != Some(100.0) || sv != Some(100.0));
     let mut sc = if !relative || relative_scale { super::object::scaling(s, p) } else { Default::default() };
     sc.patterns = super::object::transform_patterns(s, p, &roots)?;
@@ -1439,7 +1469,7 @@ fn mosaic_plan(s: &Session, p: &Value) -> Result<MosaicPlan> {
         None => ((xf * Point::new(1.0, 0.0) - xf * Point::ZERO).hypot(), (xf * Point::new(0.0, 1.0) - xf * Point::ZERO).hypot()),
     };
     let (ppx, ppy) = (ppx.max(1e-9), ppy.max(1e-9));
-    let (sx, sy) = (f64_or(p, "spacingX", 0.0).max(0.0), f64_or(p, "spacingY", 0.0).max(0.0));
+    let (sx, sy) = (number_at_least(p, "spacingX", 0.0, 0.0, C)?, number_at_least(p, "spacingY", 0.0, 0.0, C)?);
     // Use Ratio: square tiles as drawn, spacing taken off, from the count on the kept side,
     // measured along the image's axes.
     match use_ratio {
@@ -2109,19 +2139,16 @@ impl Session {
 
 fn trim_marks(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.createTrimMarks";
-    check_numbers(p, &["offset", "length", "bleed", "weight"], C)?;
+    let d = TrimMarks::default();
+    let offset = number_at_least(p, "offset", d.offset, 0.0, C)?;
+    let length = number_at_least(p, "length", d.length, 0.1, C)?;
+    let bleed = number_at_least(p, "bleed", d.bleed, 0.0, C)?;
+    let weight = number_at_least(p, "weight", d.weight, 0.01, C)?;
     let style = match p.get("style") {
         None | Some(Value::Null) => s.crop_mark_style(),
         Some(v) => v.as_str().and_then(MarkStyle::parse).ok_or_else(|| bad(C, "`style` must be roman or japanese"))?,
     };
-    let d = TrimMarks::default();
-    let marks = TrimMarks {
-        style,
-        offset: f64_or(p, "offset", d.offset).max(0.0),
-        length: f64_or(p, "length", d.length).max(0.1),
-        bleed: f64_or(p, "bleed", d.bleed).max(0.0),
-        weight: f64_or(p, "weight", d.weight).max(0.01),
-    };
+    let marks = TrimMarks { style, offset, length, bleed, weight };
     let st = s.doc()?;
     let rects: Vec<Rect> = if switch_or(p, "allArtboards", st.selection.is_empty(), C)? {
         st.doc.artboards.iter().map(|a| a.rect).collect()

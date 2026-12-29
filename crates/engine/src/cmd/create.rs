@@ -116,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (instead of onLayer: a shown, unlocked layer or group, and the shape goes on top of its contents, whatever the drawing mode; refused: the groups text.create's parent refuses), memberOf?: id (instead of onLayer and parent: a shown, unlocked compound path, compound shape or group, and the shape becomes a path on top of its contents in the same step, with the paint and pixel alignment node.move gives one there; a group on a locked artboard is taken and a compound path on one refused, as node.move does; refused: the other groups parent refuses), radius?: pt, rotation?: deg clockwise about the centre (0: upright), align?: bool = true (false ignores Align New Objects to Pixel Grid), reversed?: bool = false (true: a plain path that runs the other way, as path.reverse makes it), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (instead of onLayer: a shown, unlocked layer or group, and the shape goes on top of its contents, whatever the drawing mode; refused: the groups text.create's parent refuses), memberOf?: id (instead of onLayer and parent: a shown, unlocked compound path, compound shape or group, and the shape becomes a path on top of its contents in the same step, with the paint and pixel alignment node.move gives one there; a group on a locked artboard is taken and a compound path on one refused, as node.move does; refused: the other groups parent refuses), radius?: pt (0 or more), rotation?: deg clockwise about the centre (0: upright), align?: bool = true (false ignores Align New Objects to Pixel Grid), reversed?: bool = false (true: a plain path that runs the other way, as path.reverse makes it), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rectangle
         ),
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flare",
             [],
             None,
-            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise; the bounding box turns with them only at the negative of prefs constrainAngle), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15 (0..50), longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise; the bounding box turns with them only at the negative of prefs constrainAngle), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10 (0..50), largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             super::flare::flare
         ),
@@ -603,9 +603,8 @@ fn rect_transform(r: Rect, p: &Value, cmd: &str) -> Result<Affine> {
 }
 
 fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
-    check_numbers(p, &["radius"], "shape.rectangle")?;
+    let radius = super::number_at_least(p, "radius", 0.0, 0.0, "shape.rectangle")?;
     let r = rect_of(p, "shape.rectangle")?;
-    let radius = f64_or(p, "radius", 0.0).max(0.0);
     let live = LiveShape::Rectangle {
         w: r.width(),
         h: r.height(),

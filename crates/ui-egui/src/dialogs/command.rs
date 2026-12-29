@@ -1088,6 +1088,9 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
         (crate::addons::pathtools::CENTERLINE, "tolerance") => Some(0.01..=10.0),
         (crate::addons::pathtools::CENTERLINE, "minimumBranchLength") => Some(0.0..=1_000_000.0),
         ("object.textWrap.options", "offset") => Some(vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE),
+        // The largest is the size of an infinite canvas. The command refuses a graph that reaches past
+        // the edge of the document's own canvas.
+        ("graph.create", "width" | "height") => Some(1.0..=2.0 * vectorcraft_doc::MAX_COORD_INFINITE),
         // The bounding shapes take an offset of 0 or more, and the command refuses one that takes
         // the shape past the edge of the document's canvas (an infinite one is the largest).
         (crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE, "offset") => {
@@ -1554,6 +1557,19 @@ mod tests {
         }
         for sent in [5000.0, -5000.0] {
             assert!(s.execute("object.textWrap.options", &json!({ "offset": sent })).is_err(), "{sent}");
+        }
+    }
+
+    /// The least number the size fields of a new graph keep is the least the command takes.
+    #[test]
+    fn graph_size_is_within_the_commands_range() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        for key in ["width", "height"] {
+            assert!(lengths("graph.create").contains(&key));
+            let least = *length_range("graph.create", key).expect("a range").start();
+            assert!(s.execute("graph.create", &json!({"x": 10, "y": 10, key: least / 2.0})).is_err(), "{key}");
+            s.execute("graph.create", &json!({"x": 10, "y": 10, key: least})).unwrap();
         }
     }
 

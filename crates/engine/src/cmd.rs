@@ -604,7 +604,9 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 // ---------- param helpers ----------
 
 pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
-pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, in_range, number_in, number_or, switch_or, text_or_null, text_param};
+pub(crate) use vectorcraft_engine_base::params::{
+    at_least, f64_req, finite_numbers, in_range, number_at_least, number_in, number_or, switch_or, text_or_null, text_param,
+};
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,

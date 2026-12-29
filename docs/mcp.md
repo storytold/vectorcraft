@@ -5633,11 +5633,18 @@ These commands refuse a number outside the range that their params text gives wi
 `miterLimit` in `object.path.offsetPath` and `addon.contour.set`; `cornerAngle` in `object.path.simplify`; `tolerance` in
 `shapeBuilder.merge` and `livePaint.strokeEdge`; the channels and `tint` in `edit.colors.adjustBalance`; `percentage` in
 `edit.colors.overprintBlack`; `radius` and `scale` in `symbol.spray`; `radius` and `intensity` in `symbol.adjust`;
-`spacing` in `type.pathOptions` and `artboard.rearrange`; and `thumbnailSize` in `document.pdfInfo`. For a numeric count
-(`sides`, `points`, `segments`, grid-repeat `rows` and `cols`, or grid dividers) that is fractional or negative, the message
-is like `` `sides` must be a whole number of at least 0, not 2.5 ``. During playback, a number outside the range uses
-the nearest end if it passes the other checks. Fractional or negative counts for shapes and grid dividers are still refused.
-Only grid-repeat counts are cut to a whole number before applying the range during playback.
+`spacing` in `type.pathOptions` and `artboard.rearrange`; `thumbnailSize` in `document.pdfInfo`; `rays` and `rings` in
+`shape.flare` and `shape.editFlare`; `reference` in `object.transformEach`; and `leading` and `strokeWidth` in
+`text.setStyle` and `text.setRangeStyle` (`leading` in `text.newTypeStyle` too). For a param that has only a least value the
+message is like `` `radius` must be 0 or more, not -5 ``: `radius` in `shape.rectangle`; `tolerance` in
+`object.mesh.create` and `object.mesh.addLine`; `tol` in `path.reshape`; `seed` in `object.transformEach` (1 or more);
+`offset`, `length`, `bleed` and `weight` in `object.createTrimMarks`; `spacingX` and `spacingY` in
+`object.createObjectMosaic`; and `width` and `height` in `graph.create` (1 or more). For a numeric count
+(`sides`, `points`, `segments`, `rays`, `rings`, grid-repeat `rows` and `cols`, or grid dividers) that is fractional or
+negative, the message is like `` `sides` must be a whole number of at least 0, not 2.5 ``. During playback, a number
+outside the range uses the nearest end if it passes the other checks. Fractional or negative counts for shapes, flares and
+grid dividers are still refused. A negative `width` or `height` in a saved `graph.create` step is read without its sign. Only
+grid-repeat counts are cut to a whole number before applying the range during playback.
 
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
 were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for `columnWidth` and `clusterWidth`;
@@ -5656,8 +5663,8 @@ records. `graph.setType` with options that leave the graph as it is records no u
 the data; any other value is refused with `` `axisMin` must be a number or null, not "10" ``. `graph.setData` and
 `graph.create` refuse a `csv` that is not a string, `series` or `categories` that are not lists, and `rows` that are not
 lists of numbers and nulls; `graph.setData` also refuses a `transpose` or `switchXY` that is not true or false, and
-`graph.create` a `type` that is not a string or a `width` or `height` that is not a number. A null is read as a key
-left out. `graph.setData`, `graph.setType`, `graph.column` and `graph.marker` given the `id` of a graph need no
+`graph.create` a `type` that is not a string or a `width` or `height` that is not a number of at least 1. A null is read
+as a key left out. `graph.setData`, `graph.setType`, `graph.column` and `graph.marker` given the `id` of a graph need no
 selection.
 
 What a graph draws in its default colors (series, axis lines, tick marks, rings, labels, the outlines of Filled Lines

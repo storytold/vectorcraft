@@ -1972,7 +1972,10 @@ fn apply(app: &mut VectorcraftApp, change: &CharacterChange) {
         C::Style(s) => style(app, json!({"style": s})),
         C::Size(v) => style(app, json!({"size": number(*v)})),
         C::Leading(Leading::Auto) => style(app, json!({"leading": "auto"})),
-        C::Leading(Leading::Fixed(v)) => style(app, json!({"leading": number(*v)})),
+        C::Leading(Leading::Fixed(v)) => {
+            let range = vectorcraft_doc::text::LEADING;
+            style(app, json!({"leading": number(*v).clamp(*range.start(), *range.end())}));
+        }
         C::Tracking(v) => style(app, json!({"tracking": number(*v)})),
         C::Kerning(Kerning::Metrics) => set_kerning(app, json!("auto")),
         C::Kerning(Kerning::Optical) => set_kerning(app, json!("optical")),
