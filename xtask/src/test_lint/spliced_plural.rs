@@ -38,7 +38,8 @@ const PAIRS: &[(&str, &str)] = &[
     ("that", "those"),
 ];
 
-/// How many locals and functions a value is followed through.
+/// How many steps a value is followed. A call takes one, and a local that is an argument or the value of
+/// another local takes two.
 const STEPS: usize = 4;
 
 /// An `if` or `match` that gives the singular or the plural of a text.
@@ -328,7 +329,9 @@ mod tests {
             r#"let pages = if n == 1 { "page" } else { "pages" }; format!("{n} {pages} left out")"#,
             r#"let pages = if n == 1 { "page" } else { "pages" }; format!("{n} {:>9} left out", pages)"#,
             r#"let s = |n: usize| if n == 1 { "" } else { "s" }; format!("{n} page{} left out", s(n))"#,
-            r#"let mut out = String::new(); write!(out, "{n} page{} left out", if n == 1 { "" } else { "s" }).unwrap(); out"#,
+            r#"format_args!("{n} page{} left out", if n == 1 { "" } else { "s" }).to_string()"#,
+            r#"let mut out = String::new(); writeln!(out, "{n} page{} left out", if n == 1 { "" } else { "s" }).unwrap(); out"#,
+            r#"let mut out = String::new(); write!(out,"{n} page{} left out", if n == 1 { "" } else { "s" }).unwrap(); out"#,
         ] {
             assert_eq!(lines(body), [2], "{body}");
         }
