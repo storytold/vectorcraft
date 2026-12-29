@@ -7433,7 +7433,12 @@ mod tests {
             let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 40.0, 40.0));
             let mut n = Node::path(NodeId(id), shape, Default::default());
             let black = Paint::solid(vectorcraft_color::Color::BLACK);
-            n.appearance = if stroked { Appearance::basic(Paint::None, black, 1.0) } else { Appearance::basic(black, Paint::None, 0.0) }.into();
+            // A path read from a file has a fill or a stroke only when the file paints one.
+            if stroked {
+                n.appearance.set_stroke(black);
+            } else {
+                n.appearance.set_fill(black);
+            }
             if let NodeKind::Path { clipping, .. } = &mut n.kind {
                 *clipping = true;
             }
