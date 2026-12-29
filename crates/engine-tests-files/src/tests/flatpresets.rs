@@ -114,6 +114,43 @@ fn presets_round_trip_through_export_and_import() {
     assert!(s.execute("flattener.presets.import", &json!({ "data": wild })).is_err(), "out-of-range values are rejected");
 }
 
+#[test]
+fn preset_imports_reject_a_non_boolean_replace_without_changing_preferences() {
+    for (commands, mut settings) in [
+        ("flattener.presets", json!({})),
+        ("print.presets", json!({})),
+        ("pdf.preset", json!({})),
+        ("document.exportPresets", json!({"settings": {"formats": [{"format": "png", "scale": 2}], "prefix": "a-"}})),
+    ] {
+        let mut s = Session::new();
+        settings["name"] = json!("Preset");
+        run(&mut s, &format!("{commands}.save"), settings);
+        let exported = run(&mut s, &format!("{commands}.export"), json!({}));
+        let data = exported["data"].as_str().unwrap();
+        let before = serde_json::to_value(&s.prefs).unwrap();
+
+        let import = format!("{commands}.import");
+        let err = s.execute(&import, &json!({"data": data, "replace": "true"})).unwrap_err();
+        assert!(err.to_string().contains("`replace`"), "{import}: {err}");
+        assert_eq!(serde_json::to_value(&s.prefs).unwrap(), before, "{import} changed saved preferences");
+    }
+}
+
+#[test]
+fn replacing_a_flattener_preset_updates_only_the_first_case_insensitive_match() {
+    let mut s = Session::new();
+    s.prefs.flattener_presets = vec![
+        FlattenerPreset { name: "Twin".into(), options: FlattenOptions { balance: 10.0, ..Default::default() } },
+        FlattenerPreset { name: "twin".into(), options: FlattenOptions { balance: 20.0, ..Default::default() } },
+    ];
+    let mut expected = s.prefs.flattener_presets.clone();
+    expected[0].options.balance = 30.0;
+
+    let data = json!({"format": "vcflattener", "presets": [{"name": "TWIN", "options": expected[0].options}]}).to_string();
+    run(&mut s, "flattener.presets.import", json!({"data": data, "replace": true}));
+    assert_eq!(s.prefs.flattener_presets, expected);
+}
+
 /// A name repeated in the file, in any case, is numbered past the names in use, or replaced each
 /// time it comes.
 #[test]

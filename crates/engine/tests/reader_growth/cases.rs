@@ -192,7 +192,7 @@ const SHAPES: (usize, usize) = (500, 128_000);
 const LONG: (usize, usize) = (50, 51_200);
 /// The points of one line, which are quick to read. An EMF record of more than 2,000,000 is left out.
 const POINTS: (usize, usize) = (480, 1_966_080);
-/// Paragraphs or runs of a `.doc` file, whose reader takes 100,000 from a file of up to 4 MiB.
+/// Paragraphs or runs of a `.doc` file. The reader takes 100,000 per 4 MiB chunk, and each test file fits in one chunk.
 const WORD_PARTS: (usize, usize) = (375, 96_000);
 /// Rows of a picture. The formats number at most 65,535.
 const ROWS: (usize, usize) = (60, 61_440);

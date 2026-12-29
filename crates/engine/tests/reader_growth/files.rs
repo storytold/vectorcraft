@@ -341,10 +341,12 @@ fn legacy_ai(layers: &str) -> Vec<u8> {
     ai::editing_data(200.0, 200.0, layers).into_bytes()
 }
 
+/// Builds a legacy `.ai` file with `n` paths in one layer.
 pub fn legacy_ai_paths(n: usize) -> Vec<u8> {
     legacy_ai(&ai::layer("Art", &list(n, editing_rect)))
 }
 
+/// Builds a legacy `.ai` file with `n` layers of one path each.
 pub fn legacy_ai_layers(n: usize) -> Vec<u8> {
     legacy_ai(&list(n, |i| ai::layer(&format!("Layer {i}"), &editing_rect(i))))
 }

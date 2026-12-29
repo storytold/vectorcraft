@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::{
-    Deserialize, FlattenOptions, FlattenerPreset, PRESET_FORMAT, Result, Serialize, Session, Value, bad, bool_or, json, str_param, unique_name_from,
+    Deserialize, FlattenOptions, FlattenerPreset, PRESET_FORMAT, Result, Serialize, Session, Value, bad, json, str_param, switch_or, unique_name_from,
 };
 
 /// What `flattener.presets.export` writes and `flattener.presets.import` reads.
@@ -153,7 +153,7 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     for q in &file.presets {
         FlattenOptions::from_params(&json!({ "options": q.options })).map_err(|m| bad(C, format!("`{}`: {m}", q.name)))?;
     }
-    let replace = bool_or(p, "replace", false);
+    let replace = switch_or(p, "replace", false, C)?;
     // Where each saved preset is, by its name, and the number that the next of a repeated name gets.
     let mut places: HashMap<String, usize> = HashMap::new();
     for (i, q) in s.prefs.flattener_presets.iter().enumerate() {

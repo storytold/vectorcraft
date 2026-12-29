@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_pdf::{APP, ActiveProfiles, PdfPreset, builtin_preset, builtin_presets};
 
 use super::fileio::pdf::{find_preset, resolve};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, str_param, switch_or};
 use crate::store::preset_file;
 
 /// The `format` of a PDF presets file, also its extension.
@@ -232,7 +232,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     if file.presets.len() > super::MAX_IMPORTED_PRESETS {
         return Err(bad(C, format!("a PDF presets file with over {} presets", super::MAX_IMPORTED_PRESETS)));
     }
-    let replace = bool_or(p, "replace", false);
+    let replace = switch_or(p, "replace", false, C)?;
     let mut imported = vec![];
     let mut next = std::collections::HashMap::new();
     // Compared one preset at a time: a file can name a preset twice and leave it as it was.

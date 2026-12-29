@@ -29,6 +29,7 @@ fn numbered(i: usize) -> String {
     format!("Preset {i}")
 }
 
+/// Builds a file with `n` flattener presets with different names.
 pub fn flattener(n: usize) -> Vec<u8> {
     repeated("flattener.presets", json!({}), n, numbered)
 }
@@ -38,23 +39,28 @@ pub fn flattener_of_one_name(n: usize) -> Vec<u8> {
     repeated("flattener.presets", json!({}), n, |_| "Preset".into())
 }
 
+/// Builds a file with `n` print presets with different names.
 pub fn print(n: usize) -> Vec<u8> {
     repeated("print.presets", json!({}), n, numbered)
 }
 
+/// Builds a file with `n` PDF presets with different names.
 pub fn pdf(n: usize) -> Vec<u8> {
     repeated("pdf.preset", json!({}), n, numbered)
 }
 
+/// Builds a file with `n` perspective presets with different names.
 pub fn perspective(n: usize) -> Vec<u8> {
     repeated("perspective.presets", json!({}), n, numbered)
 }
 
+/// Builds a file with `n` screen export presets with different names.
 pub fn screen_export(n: usize) -> Vec<u8> {
     let settings = json!({"settings": {"formats": [{"format": "png", "scale": 2}], "prefix": "a-"}});
     repeated("document.exportPresets", settings, n, numbered)
 }
 
+/// Builds a file with `n` image trace presets with different names.
 pub fn trace(n: usize) -> Vec<u8> {
     repeated("imageTrace.presets", json!({}), n, numbered)
 }

@@ -56,8 +56,9 @@ pub fn tga_rows(n: usize) -> Vec<u8> {
     picture(256, n, Format::Tga)
 }
 
-/// The pixels in a row of [`tga_wide_rows`], and in each of its runs of one color.
+/// The number of pixels in each row of [`tga_wide_rows`].
 pub const WIDE: usize = 8192;
+/// The number of pixels in each run of one color in [`tga_wide_rows`].
 pub const RUN: usize = 128;
 
 /// A run-length encoded picture [`WIDE`] pixels wide, whose samples take 96 times the bytes of its
