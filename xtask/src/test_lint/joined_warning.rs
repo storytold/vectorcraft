@@ -195,16 +195,16 @@ fn returned(m: &[u8], body_end: usize, at: usize) -> bool {
     let mut from = at;
     let mut end = find(m, b"(", at).and_then(after);
     while let Some(next) = end.filter(|&next| next < body_end) {
-        if b";,}".contains(&m[next]) && is_word(m, expression_start(m, from), b"return") {
+        let last = matches!(m[next], b')' | b'}');
+        let Some(open) = enclosing_open(m, from).filter(|&open| last || m[open] == b'{') else { return false };
+        if !passes_text(m, open) {
+            return false;
+        }
+        if m[open] == b'{' && b";,}".contains(&m[next]) && is_word(m, expression_start(m, from), b"return") {
             return true;
         }
         let arm = m[from] == b'{' && m[..from].trim_ascii_end().ends_with(b"=>");
-        let last = matches!(m[next], b')' | b'}');
         if !(last || arm || m[next] == b',') {
-            return false;
-        }
-        let Some(open) = enclosing_open(m, from).filter(|&open| last || m[open] == b'{') else { return false };
-        if !passes_text(m, open) {
             return false;
         }
         (from, end) = (open, after(open).and_then(|end| after_else(m, end)));
@@ -321,6 +321,7 @@ mod tests {
     fn a_function_that_returns_joined_warnings_is_reported() {
         for body in [
             "(!parts.is_empty()).then(|| parts.join(\"; \"))",
+            "(!parts.is_empty()).then_some(parts.join(\"; \"))",
             "if parts.is_empty() {\n    return None;\n}\nSome(parts.join(\"; \"))",
             "if parts.is_empty() { None } else { Some(parts.join(\". \")) }",
             "if parts.len() > 0 { Some(parts.join(\"; \")) } else if a { other() } else { None }",
@@ -332,6 +333,7 @@ mod tests {
         ] {
             assert_eq!(in_function("Option<String>", body), 1, "{body}");
         }
+        assert_eq!(in_function("Option<String>\nwhere\n    u8: Copy,", "Some(parts.join(\"; \"))"), 1);
     }
 
     #[test]
@@ -341,6 +343,7 @@ mod tests {
             "let text = match a {\n    true => parts.join(\"; \"),\n    false => other(),\n};\nshown(text)",
             "log(parts.join(\"; \"));\nNone",
             "lookup(&parts.join(\"; \"))",
+            "return lookup(parts.join(\"; \"), a);",
             "Some(format!(\"objects left: {}\", parts.join(\"; \")))",
             "parts.join(\"; \").lines().next().map(str::to_string)",
             "let shown = |parts: &[String]| parts.join(\"; \");\nother(shown)",
