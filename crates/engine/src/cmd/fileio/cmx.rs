@@ -40,6 +40,7 @@ const DASH_OFFSETS: &str = "dash offsets are left out: dashes start at the start
 const ALIGNED_DASHES: &str = "dashes aligned to corners and path ends are written as plain dashes";
 const MITER_LIMITS: &str = "miter limits are left out: mitered corners open again with a miter limit of 10";
 const OPENS_IN_PART: &str = "the file has more pages, layers, objects or points than VectorCraft can open here, or art too far from its first page, so parts of it are left out when it is opened again";
+const PAGES_RESIZED: &str = "the file has a page with a side shorter than 1 pt or longer than 163,830 pt, which VectorCraft opens again with that side 1 pt or 163,830 pt long";
 
 /// Encode `doc` as CMX: one file with a page for the chosen artboard (default the first), or with
 /// `use_artboards` a page for each chosen artboard (default all), in the order they are chosen.
@@ -130,9 +131,10 @@ fn encode_checked(
     // hold less, which `opens_whole` checks.
     let written = craft_cdr::write_cmx(&drawing, Limits::default()).map_err(|e| bad(C, e.to_string()))?;
     // This frees the drawing's art before `opens_whole`, which may read the file.
-    let pages_whole = super::cdr::cmx_pages_open_whole(drawing);
+    let opened = super::cdr::cmx_pages_opened(drawing);
     for (set, w) in [
-        (!(pages_whole && opens_whole(&written.bytes)), OPENS_IN_PART),
+        (!(opened.whole && opens_whole(&written.bytes)), OPENS_IN_PART),
+        (opened.resized, PAGES_RESIZED),
         (written.nonzero_fills, NONZERO),
         (written.split_paths, SPLIT),
         (written.cut_subpaths, CUT),
@@ -355,6 +357,28 @@ mod tests {
             let [(_, bytes)] = enc.files.as_slice() else { panic!("{} files", enc.files.len()) };
             assert_eq!(craft_cdr::read_cmx(bytes, Limits::default()).unwrap().pages.len(), pages);
             assert_eq!(cdr::import_cmx(bytes).unwrap().0.artboards.len() < pages, named, "{pages} pages");
+        }
+    }
+
+    /// The export of an artboard with a side that opens at another length has a warning, the file keeps the
+    /// side, and the import of the file changes it with a warning.
+    #[test]
+    fn page_sides_that_open_changed_are_named() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 0, "width": 40, "height": 30})).unwrap();
+        for (side, opens, changed) in [(0.5, 1.0, true), (300.0, 300.0, false), (200_000.0, 163_830.0, true)] {
+            let mut doc = Document::clone(&s.doc().unwrap().doc);
+            let rect = &mut doc.artboards[0].rect;
+            rect.y1 = rect.y0 + side;
+            let enc = encode(&doc, format("cmx").unwrap(), &json!({}), None).unwrap();
+            assert_eq!(enc.warnings.iter().any(|w| w == PAGES_RESIZED), changed, "{side} pt: {:?}", enc.warnings);
+            let [(_, bytes)] = enc.files.as_slice() else { panic!("{} files", enc.files.len()) };
+            let pages = craft_cdr::read_cmx(bytes, Limits::default()).unwrap().pages;
+            assert!(pages[0].size.is_some_and(|(_, h)| (h - side).abs() < 1e-3), "{:?}", pages[0].size);
+            let (opened, warnings) = cdr::import_cmx(bytes).unwrap();
+            assert!((opened.artboards[0].rect.height() - opens).abs() < 1e-3, "{side} pt: {:?}", opened.artboards[0].rect);
+            assert_eq!(warnings.len(), usize::from(changed), "{side} pt: {warnings:?}");
         }
     }
 
