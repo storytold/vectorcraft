@@ -206,9 +206,9 @@ pub(crate) const ROW_KEYS: [&str; 7] = ["format", "scale", "ppi", "width", "heig
 /// The writable formats a format row can't name.
 const UNWRITTEN_FORMATS: [&str; 2] = ["template", "txt"];
 
-/// Can a format row name `f`? DWG only in a build that has the DWG converter.
+/// Can a format row name `f`? Only a format this build writes ([`super::writes`]).
 pub(crate) fn writes(f: &Format) -> bool {
-    f.write && !UNWRITTEN_FORMATS.contains(&f.id) && (f.id != "dwg" || vectorcraft_cad::dwg::DECODES)
+    super::writes(f) && !UNWRITTEN_FORMATS.contains(&f.id)
 }
 
 /// Does key `key` belong to a row of `formats` alone, so that the settings of format `format` can't set

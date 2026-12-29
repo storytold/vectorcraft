@@ -188,6 +188,25 @@ fn always_export_group_as_block_reference_writes_an_insert_and_stays_through_a_p
     assert_eq!(fields(&app).bool("groupBlocks"), Some(true));
 }
 
+/// Asked for DWG by name, Export As and DXF Options open in a build that writes it, and answer the
+/// reason in one that can't, where Export As doesn't list it.
+#[test]
+fn the_export_dialogs_open_on_dwg_only_in_a_build_that_writes_it() {
+    use vectorcraft_engine::cmd::fileio;
+    let refusal = fileio::unwritten_in_this_build(fileio::format("dwg").unwrap());
+    assert_eq!(refusal.is_none(), vectorcraft_engine::dwg::DECODES);
+    for id in ["file.exportAs", "ui.dxfOptionsDialog"] {
+        let (mut app, _) = app(1);
+        assert_eq!(app.run(id, json!({"format": "dwg"})).err().map(|e| e.to_string()), refusal, "{id}");
+        let shown = kind(&app).map(|_| show(&fields(&app), "format"));
+        assert_eq!(shown, refusal.is_none().then(|| "dwg".into()), "{id} opens on DWG, or not at all");
+    }
+    // The Format menu takes DWG only where it lists it.
+    let (mut app, _) = app(1);
+    app.run("file.exportAs", json!({"format": "dxf"})).unwrap();
+    assert_eq!(try_set(&mut app, "format", json!("dwg")).is_ok(), refusal.is_none());
+}
+
 /// DWG Options leave Binary DXF out, and exporting a DWG keeps the choice made for DXF.
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]

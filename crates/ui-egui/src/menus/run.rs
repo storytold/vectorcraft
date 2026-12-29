@@ -1378,6 +1378,7 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         crate::dialogs::save_pdf::SAVE_SUMMARY => crate::dialogs::save_pdf::save_summary(app, p),
 
         "file.exportAs" if p.get("format").is_some_and(|v| !v.is_string()) => Err("`format` must be a string".into()),
+        "file.exportAs" if unwritten_format(p).is_some() => Err(unwritten_format(p)?),
         "file.exportAs" if s("path").is_none() => {
             if p.get("useArtboards").is_some_and(|v| !v.is_boolean()) {
                 return Some(Err("`useArtboards` must be true or false".into()));
@@ -1394,6 +1395,13 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
     Some(r)
 }
 
+/// Why the export dialogs refuse the `format` of `p`: other builds write it and this one can't
+/// (DWG in web and FreeBSD aarch64 builds). `None` for any other format, and without one.
+fn unwritten_format(p: &Value) -> Option<String> {
+    use vectorcraft_engine::cmd::fileio;
+    p.get("format").and_then(Value::as_str).and_then(fileio::format).and_then(fileio::unwritten_in_this_build)
+}
+
 /// UI commands, part 11.
 fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
@@ -1408,6 +1416,7 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "document.exportForOffice" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::office_export::open(app),
         "document.exportForOffice" => io::save_command_output(app, id, "png", p.clone(), |_, path| Ok(json!({ "path": path }))),
         "ui.dxfOptionsDialog" if app.session.active().is_none() => Err("no document".into()),
+        "ui.dxfOptionsDialog" if unwritten_format(p).is_some() => Err(unwritten_format(p)?),
         "ui.dxfOptionsDialog" => {
             crate::dialogs::dxf_options::open(app, p);
             Ok(Value::Null)
