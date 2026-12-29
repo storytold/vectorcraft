@@ -936,7 +936,11 @@ impl CanvasTool for SessionTool<'_> {
             return crate::cursors::tip_cursor(c, ring, cx, &space.view);
         }
         // PLAN: assumed the engine's own precise step is dropped (canvas-w25); the canvas's Caps Lock/preference state arrives as `cx.precise()`.
-        tool_cursor(if cx.precise() { c.precise() } else { c })
+        let own = if cx.precise() { c.precise() } else { c };
+        // A tool with a pointer of its own keeps it inside the circle of its brush, one cursor as well.
+        let circle =
+            if crate::cursors::takes_circle(c) && pointer_shows_tip(&app, &self.ctx) { app.session.tool_pointer_circle(self.view) } else { None };
+        circle.map_or_else(|| tool_cursor(own), |circle| crate::cursors::circled_cursor(own, circle, &space.view))
     }
 
     fn takes_every_move(&self) -> bool {
@@ -1687,23 +1691,25 @@ pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super
     }
 }
 
-/// Whether the pointer shows the tool's brush tip. Where it does not, [`tip_on_canvas`] does and the tool's cursor leaves
-/// the tip out: a finger on the screen, and a shell with no painted cursors (Wayland with no cursor theme), which keeps
-/// the system's.
+/// Whether the pointer shows the tool's brush tip or the circle of its brush. Where it does not, [`tip_on_canvas`] does
+/// and the tool's cursor leaves it out: a finger on the screen, and a shell with no painted cursors (Wayland with no
+/// cursor theme), which keeps the system's.
 fn pointer_shows_tip(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     let pen = app.services.pen.as_ref().is_some_and(|pen| pen.current().is_some());
     craft::ui::runtime::env::Env::of_root(ctx).view().shell().caps.contains(Caps::SYSTEM_CURSOR)
         && !crate::touch::without_cursor(ctx.input(|i| i.any_touches()), pen)
 }
 
-/// The tool's brush tip as canvas feedback about the pointer `at`, for a pointer that does not show it
-/// ([`pointer_shows_tip`]).
+/// The tool's brush tip, or the circle of its brush, as canvas feedback about the pointer `at`, for a pointer that does
+/// not show it ([`pointer_shows_tip`]).
 fn tip_on_canvas(app: &mut VectorcraftApp, view: ViewInfo, at: Point) -> Vec<vectorcraft_tools::Overlay> {
     let precise = app.precise_cursors();
-    if !app.canvas.hover_cursor.is_some_and(|(.., c)| crate::cursors::takes_tip(c, precise)) {
-        return vec![];
+    match app.canvas.hover_cursor {
+        Some((.., c)) if crate::cursors::takes_tip(c, precise) => app.session.tool_pointer_ring(view).map(|ring| ring.overlays(at)),
+        Some((.., c)) if crate::cursors::takes_circle(c) => app.session.tool_pointer_circle(view).map(|circle| circle.overlays(at)),
+        _ => None,
     }
-    app.session.tool_pointer_ring(view).map_or_else(Vec::new, |ring| ring.overlays(at))
+    .unwrap_or_default()
 }
 
 /// Whether the canvas has a tool gesture in progress. Only the current window's body is live: panes and the other
