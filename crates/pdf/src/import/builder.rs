@@ -246,6 +246,17 @@ impl<'p> Builder<'p> {
         id
     }
 
+    /// The id of a group made of finished art, which counts against the import's objects. `None`: no
+    /// objects or no memory are left.
+    pub(super) fn group_id(&mut self) -> Option<NodeId> {
+        let left = self.objects_left.checked_sub(1)?;
+        if self.out_of_memory_for(1) {
+            return None;
+        }
+        self.objects_left = left;
+        Some(self.id())
+    }
+
     /// Checks the memory for the objects past those of one chunk: the ones made, or the ones counted against
     /// the import's objects where those are more, as the uses of a mask that share its art are copies of it in
     /// the document ([`Self::fresh_mask`]). Whether the memory ran out, so that some of the art is missing.
@@ -3006,6 +3017,8 @@ impl<'p> Builder<'p> {
                 if let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) {
                     facts.knockout_object = first.text.object.filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object)));
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
+                    let mut strokes = glyphs.iter().filter(|g| g.stroke.is_some()).peekable();
+                    facts.strokes_own_fills = strokes.peek().is_some() && strokes.all(|g| g.text.fill_stroke);
                 }
                 let round_stroke =
                     if opacity >= 0.999 && crate::import_lines::round_stroke(&t, &facts).is_some() && round_strokes_clear_of_later_fills(&glyphs) {
@@ -3170,13 +3183,13 @@ impl<'p> Builder<'p> {
         strokes: LineStrokes,
         (round_stroke, replaced): (Option<Rect>, Option<Rect>),
     ) {
-        let (knockout_object, fill_stroke) = (facts.knockout_object, facts.fill_stroke);
+        let LineFacts { knockout_object, fill_stroke, strokes_own_fills, .. } = facts;
         let line = self.id();
         if let Some(bounds) = round_stroke {
             self.pages.round_strokes.insert(line, bounds);
         }
         let over = strokes.finish(&t, &facts).into_iter().map(|(t, opacity, told)| {
-            let facts = LineFacts { knockout_object, fill_stroke, as_drawn: None, over: Some(line), ..told };
+            let facts = LineFacts { knockout_object, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
             (t, opacity, facts)
         });
         for (t, opacity, facts) in std::iter::once((t, opacity, facts)).chain(over) {

@@ -878,17 +878,16 @@ fn actual_text_vertical_column_keeps_replacement_once() {
     let report = import_with_report(&custom_pdf(content, font, "", &extra), &ImportOptions::default()).unwrap();
     let columns: Vec<_> = texts(&report).iter().map(|text| (text.plain_text(), text.vertical)).collect();
     assert_eq!(columns, [("one ".to_string(), true), ("two".to_string(), true)]);
-    // A see-through stroke over an opaque fill is the column's own, at its opacity.
+    // A see-through stroke that replaces an opaque fill is a column of its own over the filled one.
     let content = "/G gs 1 0 0 rg 0 0 1 RG 2 Tr /Span << /ActualText (AB) >> BDC <00010002> Tj EMC";
     let bytes = custom_pdf(content, font, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>", &extra);
     let mut columns = vec![];
     import_with_report(&bytes, &ImportOptions::default()).unwrap().document.walk(|n| {
         if let NodeKind::Text(text) = &n.kind {
-            let strokes: Vec<f32> = n.appearance.items.iter().map(|item| item.opacity()).collect();
-            columns.push((text.plain_text(), text.vertical, n.opacity, text.first_style().has_stroke(), strokes));
+            columns.push((text.plain_text(), text.vertical, n.opacity, text.first_style().has_stroke()));
         }
     });
-    assert_eq!(columns, [("AB".to_string(), true, 1.0, false, vec![128.0 / 255.0])]);
+    assert_eq!(columns, [("AB".to_string(), true, 1.0, false), ("AB".to_string(), true, 128.0 / 255.0, true)]);
     // One over a glyph of the column alone is a column of that glyph's text, where the column draws the
     // glyph: how far down that is depends on the advances of the font that stands in for the file's.
     let drawn_at = |text: &TextObject, character: char| {

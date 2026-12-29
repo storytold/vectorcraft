@@ -111,6 +111,11 @@ pub(super) const SPAN_OUTLINES_OVER_LETTERS: &str = "some text with replacement 
 pub(crate) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
      they show the letters below them, which they replace in the file";
 
+/// Warning: the import's objects and memory left no room for the knockout group of filled type and a see-through stroke
+/// that replaces the fill in the file ([`crate::import_lines`]).
+pub(crate) const TYPE_STROKES_SHOW_FILLS: &str = "the file draws more objects than can be imported: \
+     some see-through strokes of type show the fill below them, which they replace in the file";
+
 /// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
 /// fills are over the fills of all of them, and strokes show through each other between type objects only
 /// ([`super::builder`]).
@@ -1135,7 +1140,22 @@ fn read_pages(
         };
         if let Some(art) = layer.children_mut() {
             keep_file_fonts(art, &b.lines, &kept, &b.images);
-            crate::import_lines::rebuild(art, &b.lines, &b.pages, &b.outlined_lines);
+            let lines = std::mem::take(&mut b.lines);
+            let pages = std::mem::take(&mut b.pages);
+            let outlined_lines = std::mem::take(&mut b.outlined_lines);
+            let mut full = false;
+            let mut ids = || {
+                let id = b.group_id();
+                full |= id.is_none();
+                id
+            };
+            crate::import_lines::rebuild(art, &lines, &pages, &outlined_lines, &mut ids);
+            b.lines = lines;
+            b.pages = pages;
+            b.outlined_lines = outlined_lines;
+            if full {
+                b.warn(TYPE_STROKES_SHOW_FILLS);
+            }
         }
         doc.layers.push(Arc::new(layer));
     }
