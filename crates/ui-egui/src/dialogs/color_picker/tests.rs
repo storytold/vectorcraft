@@ -49,6 +49,30 @@ fn sampler_above_the_field_previews_and_cancel_restores_the_original() {
 }
 
 #[test]
+fn screen_sample_replaces_a_picked_swatch() {
+    let (mut app, ctx) = app();
+    let ink = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    app.run("swatch.new", json!({"name": "Own", "color": color_json(&ink)})).unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Own");
+    assert_eq!(paint_of(&app, false), Paint::solid(ink));
+
+    let owner = super::owner(id(&app));
+    assert_eq!(screen_color::hold(&mut app, &ctx, owner, ScreenPickGesture::Clicked), None);
+    assert!(app.screen_pick.busy());
+    let green = Srgba { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    for _ in 0..2 {
+        app.screen_pick.tick_with(&ctx, screen_color::target(&ctx), &|| Box::new(StillCapture::color(green)));
+    }
+    let sampled = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    frame(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), sampled, "the preview");
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), sampled, "OK");
+}
+
+#[test]
 fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
     for stroke in [false, true] {
         let (mut app, ctx) = app();
@@ -297,6 +321,29 @@ fn freeform_gradient_picker_edits_selected_point() {
     let sel = app.session.selected_freeform_point().unwrap();
     assert_eq!(pts.points[sel].color.to_hex(), "#abcdef");
     assert_eq!(undo_len(&app), before + 1);
+}
+
+#[test]
+fn freeform_gradient_picker_keeps_cmyk_swatch_values() {
+    let (mut app, ctx) = app();
+    let ink = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    app.run("swatch.new", json!({"name": "Own", "color": color_json(&ink)})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+    app.run("paint.freeform.addPoint", json!({"at": [35, 35], "color": "#123456"})).unwrap();
+    let selected = app.session.selected_freeform_point().unwrap();
+    let colors = |app: &VectorcraftApp| {
+        let Paint::Gradient(g) = paint_of(app, false) else { panic!("expected freeform gradient") };
+        crate::panels::gradient::shown_points(&g).points.iter().map(|point| point.color).collect::<Vec<_>>()
+    };
+    let mut expected = colors(&app);
+    expected[selected] = ink;
+
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Own");
+    assert_eq!(colors(&app), expected, "the preview");
+    ok(&mut app, &ctx);
+    assert_eq!(colors(&app), expected, "OK");
 }
 
 #[test]

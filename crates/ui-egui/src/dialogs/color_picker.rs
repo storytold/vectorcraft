@@ -597,7 +597,9 @@ pub(super) enum SwatchPreview {
     Picker,
     /// A picker whose OK takes a swatch in its own values.
     Native,
+    /// Recolor takes Lab and untinted global or spot swatches in their own values. Other swatches use the RGB color shown.
     Recolor,
+    /// Previews the displayed color as CMYK export writes it, converting 8-bit sRGB to 8-bit CMYK with the export profile and intent.
     Raster,
     /// A dimension's paint: `None` for Dimension Tool Options, whose rows and picker follow the active document.
     Dimension(Option<super::dimension::PickedInk>),
