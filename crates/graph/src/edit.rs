@@ -21,12 +21,13 @@ fn placed_by(children: &[Arc<Node>], a: Affine) -> Cow<'_, [Arc<Node>]> {
     if a == Affine::IDENTITY {
         return Cow::Borrowed(children);
     }
+    let mut masks = vectorcraft_doc::TransformedMasks::default();
     Cow::Owned(
         children
             .iter()
             .map(|c| {
                 let mut c = (**c).clone();
-                c.transform(a, false);
+                c.transform_with(a, false, &mut masks);
                 Arc::new(c)
             })
             .collect(),

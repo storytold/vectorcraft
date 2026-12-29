@@ -966,6 +966,7 @@ fn transform_selected_in_frame(
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = craft_geom::Vec2::new(c[4], c[5]);
     let mut snapped = false;
+    let mut masks = vectorcraft_doc::TransformedMasks::default();
     for id in &ids {
         match sel.anchors.get(id) {
             Some(set)
@@ -997,9 +998,9 @@ fn transform_selected_in_frame(
             None => {
                 let frame = motion.frames.get(id).copied().unwrap_or(Affine::IDENTITY);
                 if let Some(n) = doc.node_mut(*id) {
-                    snapped |= super::object::transform_node_in_frame(n, xf, motion.canvas, frame, sc, true);
+                    snapped |= super::object::transform_node_in_frame(n, xf, motion.canvas, frame, sc, true, &mut masks);
                 }
-                snapped |= super::object::keep_compound_aligned_drawn(doc, *id, sc, frame);
+                snapped |= super::object::keep_compound_aligned_drawn(doc, *id, sc, frame, &mut masks);
             }
         }
     }

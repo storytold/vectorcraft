@@ -809,16 +809,17 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
     // Clipped art that is off the canvas already does not stop a move, so it can come back.
     let outside = d.objects_beyond_canvas(&moved);
     s.edit("Move Slice", |d, _| {
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for id in &moved {
             match d.slice_mut(*id) {
                 Some(sl) if slice_rect_ok(sl.rect + v) => sl.rect = sl.rect + v,
                 Some(_) => return Err(bad(C, "the slice would leave the canvas")),
                 None => {
                     if let Some(n) = d.node_mut(*id) {
-                        n.transform(craft_geom::Affine::translate(v), vectorcraft_doc::Scaling::default());
-                        super::object::keep_pixel_aligned(n, vectorcraft_doc::Scaling::default());
+                        n.transform_with(craft_geom::Affine::translate(v), vectorcraft_doc::Scaling::default(), &mut masks);
+                        super::object::keep_pixel_aligned_with(n, vectorcraft_doc::Scaling::default(), &mut masks);
                     }
-                    super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
+                    super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default(), &mut masks);
                 }
             }
         }

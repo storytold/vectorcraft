@@ -196,10 +196,11 @@ impl<'a> Writer<'a> {
         let mut bounds: Option<Rect> = None;
         // As [`Self::doc`] holds them: the payload keeps no links of the variants of a symbol.
         let clip = self.clip.with_template_names();
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for n in &clip.nodes {
             let mut n = n.clone();
             if origin != Point::ZERO {
-                n.transform(to_page, false);
+                n.transform_with(to_page, false, &mut masks);
             }
             if let Some(b) = n.geometric_bounds() {
                 bounds = Some(bounds.map_or(b, |a| a.union(b)));

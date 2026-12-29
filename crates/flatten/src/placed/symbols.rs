@@ -15,14 +15,14 @@ use craft_geom::{Affine, Rect};
 use vectorcraft_doc::pattern::{MaskScope, place_unlinked_masks, transform_pattern_paints};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ChangedMasks, Document, InstancePieces, NineSliceMap, Node, NodeId, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes,
-    SymbolNineSlice, name_template_sources_in_with, name_template_sources_with,
+    SymbolNineSlice, TransformedMasks, name_template_sources_in_with, name_template_sources_with,
 };
 use vectorcraft_engine_art::{each_mut_with, is_tiled, overrides_tiles, place_override_tiles};
 use vectorcraft_engine_base::{Result, bad};
 use vectorcraft_render::effects::scale_effect;
 
 use crate::names::SymbolOptions;
-use crate::placed::adopt::{each_mut, used_symbols};
+use crate::placed::adopt::used_symbols;
 
 mod weight;
 pub use weight::copied_bytes;
@@ -67,7 +67,7 @@ pub struct Fitted {
     /// the art ([`Self::adopt`]). None when every copy shows the symbols the art itself shows.
     carriers: Vec<Node>,
     /// For each placement, the carrier of the symbol that each instance in the art shows, in the
-    /// order [`each_mut`] visits them. `None` keeps the instance as it is.
+    /// order [`vectorcraft_engine_art::each_mut`] visits them. `None` keeps the instance as it is.
     shown: Vec<Vec<Option<usize>>>,
     /// The symbols of the carriers in the document they joined.
     names: Vec<String>,
@@ -149,11 +149,12 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
     }
     let originals: Vec<String> = copies.iter().map(|c| src.symbols[c.index].name.clone()).collect();
     let names = free_names(&originals, src.symbols.iter().map(|s| s.name.clone()).collect());
+    let (mut masks, mut pointed) = (PlacedMasks::default(), ShownCopies::new(&names));
     for (copy, new) in copies.iter().zip(&names) {
         let mut def = src.symbols[copy.index].clone();
         let art = Arc::make_mut(&mut def.art);
-        copy.placement.place(art);
-        show_copies(std::slice::from_mut(art), &copy.shows, &names);
+        copy.placement.place(art, &mut masks);
+        pointed.show_all(std::slice::from_mut(art), &copy.shows);
         let mut options = SymbolOptions::of(src, &def.name);
         if copy.size != (1.0, 1.0) {
             let side = 2.0 * SYMBOL_HALF;
@@ -165,7 +166,7 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
         src.symbols.push(def);
         options.give(src, new);
     }
-    show_copies(nodes, &shown[0], &names);
+    pointed.show_all(nodes, &shown[0]);
     if shown.iter().any(|s| *s != shown[0]) {
         // The carrier of each copy, and of each symbol that stays as it is.
         let mut carriers: BTreeMap<(Option<usize>, Option<usize>), usize> = BTreeMap::new();
@@ -272,18 +273,14 @@ fn rename_instances(n: &mut Node, names: &BTreeMap<String, String>, masks: &mut 
     });
 }
 
-/// Point each symbol instance in `nodes`, in the order [`each_mut`] visits them, at the copy
+/// Point each symbol instance in `nodes`, in the order [`vectorcraft_engine_art::each_mut`] visits them, at the copy
 /// `shown` gives it, `names` naming the copies. Objects that share an opacity mask go on sharing it
 /// when its instances show the same copies for them.
 fn show_copies(nodes: &mut [Node], shown: &[Option<usize>], names: &[String]) {
-    let mut copies = ShownCopies { names, counts: HashMap::new(), masks: HashMap::new() };
-    let mut left = shown;
-    for n in nodes {
-        copies.show(n, &mut left);
-    }
+    ShownCopies::new(names).show_all(nodes, shown);
 }
 
-/// One pass of [`show_copies`].
+/// [`show_copies`] for several arts, which go on sharing their opacity masks.
 struct ShownCopies<'a> {
     names: &'a [String],
     /// The number of instances in the art of each opacity mask read, by the art's address.
@@ -301,6 +298,18 @@ struct MaskCopy {
 }
 
 impl<'a> ShownCopies<'a> {
+    fn new(names: &'a [String]) -> Self {
+        Self { names, counts: HashMap::new(), masks: HashMap::new() }
+    }
+
+    /// Point the instances in `nodes`, one art, at the copies `shown` gives them.
+    fn show_all(&mut self, nodes: &mut [Node], shown: &'a [Option<usize>]) {
+        let mut left = shown;
+        for n in nodes {
+            self.show(n, &mut left);
+        }
+    }
+
     /// Point the instances in `n` at the first copies of `left`, and take those off it.
     fn show(&mut self, n: &mut Node, left: &mut &'a [Option<usize>]) {
         let given = *left;
@@ -388,7 +397,7 @@ struct Shows<'a> {
     in_file: bool,
     /// The appearances in it with effects, which a placement that scales can change.
     effects: Vec<&'a Appearance>,
-    /// Each instance, in the order [`each_mut`] visits them.
+    /// Each instance, in the order [`vectorcraft_engine_art::each_mut`] visits them.
     instances: Vec<Shown>,
     /// The number of objects in the art, opacity masks and ruler guides included.
     nodes: usize,
@@ -832,10 +841,14 @@ impl Placement {
     }
 
     /// Place what symbol art `art` draws in the file's coordinates. Its other geometry stays: the
-    /// instances place it, the unlinked masks of a graph's design copies included.
-    fn place(&self, art: &mut Node) {
-        place_unlinked_masks(art, self.m, Scaling::default(), MaskScope::default());
-        each_mut(art, &mut |n| {
+    /// instances place it, the unlinked masks of a graph's design copies included. `masks` is for
+    /// all the symbols placed.
+    fn place(&self, art: &mut Node, masks: &mut PlacedMasks) {
+        if masks.by != self.m {
+            (masks.by, masks.drawn) = (self.m, ChangedMasks::default());
+        }
+        place_unlinked_masks(art, self.m, Scaling::default(), &mut masks.moved);
+        each_mut_with(art, &mut masks.drawn, &mut |n| {
             transform_pattern_paints(n, self.m);
             place_override_tiles(n, self.m);
             let Some(k) = self.k else { return };
@@ -849,6 +862,17 @@ impl Placement {
             }
         });
     }
+}
+
+/// The opacity masks that [`Placement::place`] has placed, which the objects that shared them go on
+/// sharing, those of other symbols with the same placement included.
+#[derive(Default)]
+struct PlacedMasks {
+    /// The unlinked masks moved.
+    moved: TransformedMasks,
+    /// The masks whose tiles and effects take the placement `by`.
+    drawn: ChangedMasks,
+    by: Affine,
 }
 
 /// Whether object `n` of a symbol's art, `scope` being the scope of its mask, draws pattern tiles or
@@ -1042,6 +1066,29 @@ mod tests {
         let mask = &inner.extras().mask.as_ref().unwrap().art;
         assert_eq!(mask.geometric_bounds(), Some(Rect::new(30.0, 40.0, 50.0, 60.0)));
         assert_eq!(fill_xf(mask), m);
+    }
+
+    /// Objects of a symbol, and of two symbols, that share an unlinked opacity mask share the placed one.
+    #[test]
+    fn placed_symbols_go_on_sharing_an_opacity_mask() {
+        let mut d = Document::new(100.0, 100.0);
+        let tile = square(&mut d, Paint::solid(Color::BLACK));
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let mask = OpacityMask { linked: false, ..OpacityMask::new(square(&mut d, pattern_paint("Tile")), true) };
+        for name in ["A", "B"] {
+            let members = [0; 2].map(|_| Arc::new(square(&mut d, Paint::None).with_mask(Some(Box::new(mask.clone()))))).to_vec();
+            let group = Node::group(d.alloc_id(), members);
+            symbol(&mut d, name, group);
+        }
+        let mut nodes = vec![instance(&mut d, "A"), instance(&mut d, "B")];
+
+        let m = Affine::new([2.0, 0.0, 0.0, 2.0, 30.0, 40.0]);
+        fit(&mut d, &mut nodes, m);
+
+        let [a, b] = ["A", "B"].map(|name| [0, 1].map(|i| mask_art(&art(&d, name).children().unwrap()[i])));
+        assert_eq!([a[1], b[0], b[1]].map(|art| Arc::ptr_eq(a[0], art)), [true; 3]);
+        assert_eq!(a[0].geometric_bounds(), Some(Rect::new(30.0, 40.0, 50.0, 60.0)));
+        assert_eq!(fill_xf(a[0]), m);
     }
 
     /// The instances of a symbol place the unlinked mask of a graph's copy of a design with the copy,

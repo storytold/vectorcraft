@@ -183,7 +183,7 @@ pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
     BentType, ChangedMasks, ClipPaintBounds, Clipped, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node,
-    NodeExtras, NodeId, NodeKind, OpacityMask, ShapeSource, WovenPart, clipping_path_in, split_clipping_path,
+    NodeExtras, NodeId, NodeKind, OpacityMask, ShapeSource, SnappedArt, TransformedMasks, WovenPart, clipping_path_in, split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use node::{RepeaterExtent, Scaling};

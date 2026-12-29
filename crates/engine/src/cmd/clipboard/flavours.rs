@@ -772,8 +772,9 @@ impl Session {
         };
         if let Some(b) = clip.bounds() {
             let xf = Affine::translate(center - b.center());
+            let mut masks = vectorcraft_doc::TransformedMasks::default();
             for n in &mut clip.nodes {
-                vectorcraft_doc::pattern::place_art(n, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
+                vectorcraft_doc::pattern::place_art_with(n, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() }, &mut masks);
             }
         }
         let count = clip.nodes.len();

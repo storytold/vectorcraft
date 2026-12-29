@@ -41,8 +41,8 @@ pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_b
 pub(crate) use kind::{TaggedKind, deserialize_tagged_kind};
 pub use live_shape::{LiveShape, RepeaterExtent, Scaling, ellipse_arc_with_anchors};
 pub use opacity::{ChangedMasks, Knockout, MaskId, OpacityMask, whiten};
-pub use ops::{Clipped, clipping_path_in, flattens, keeps_gradient_fit, split_clipping_path};
-pub(crate) use ops::{held_guides, map_held, strip_held};
+pub use ops::{Clipped, SnappedArt, TransformedMasks, clipping_path_in, flattens, keeps_gradient_fit, split_clipping_path};
+pub(crate) use ops::{MaskChange, held_guides, map_held, strip_held};
 use wire::NodeWire;
 pub(crate) use wire::counted_list;
 pub(crate) use wire::with_separate_node_budget;

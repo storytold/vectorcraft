@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, placed_within};
-use vectorcraft_doc::{AnchorRef, RepeaterExtent, SymbolBoxes};
+use vectorcraft_doc::{AnchorRef, RepeaterExtent, SymbolBoxes, TransformedMasks};
 
 use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
@@ -617,15 +617,16 @@ fn snapped_art(
 
 /// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
 fn transform_and_snap<'a>(d: &mut Document, at: impl Iterator<Item = &'a [usize]> + Clone, xf: Affine, sc: Scaling, areas: bool) {
+    let mut masks = TransformedMasks::default();
     for q in at.clone() {
         if let Some(n) = d.node_mut_at(q)
             && !(areas && resize_type_area(n, xf, sc.patterns.then_some(xf)))
         {
-            transform_node(n, xf, sc, true);
+            transform_node(n, xf, sc, true, &mut masks);
         }
     }
     for q in at {
-        keep_compound_aligned_at(d, q, sc);
+        keep_compound_aligned_at(d, q, sc, &mut masks);
     }
 }
 

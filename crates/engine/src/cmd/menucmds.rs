@@ -12,7 +12,7 @@ use vectorcraft_doc::hit::{drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::text::wrap_outline_units;
-use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RepeaterExtent, Scaling};
+use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RepeaterExtent, Scaling, TransformedMasks};
 pub(crate) use vectorcraft_flatten::art::{MAX_PIXELS, isolated_doc, unique_key};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
@@ -743,6 +743,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         let drawn: HashMap<NodeId, Affine> =
             if tiles_only { drawn_transforms(d, targets.iter().copied()).into_iter().collect() } else { HashMap::new() };
         let mut moves = vec![];
+        let mut masks = TransformedMasks::default();
         for ((id, b), own) in targets.iter().zip(boxes).zip(own) {
             let Some(b) = b else { continue };
             let own = own.unwrap_or(b);
@@ -790,7 +791,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             let stretch = super::object::can_resize_repeater_extent(m);
             let sc = if stretch { sc } else { sc.with_repeaters_whole() };
             if let Some(n) = d.node_mut(*id) {
-                super::object::transform_node(n, m, sc, objects);
+                super::object::transform_node(n, m, sc, objects, &mut masks);
                 if objects && stretch {
                     extent_targets.push(*id);
                 }
@@ -799,7 +800,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 }
             }
             if objects {
-                super::object::keep_compound_aligned(d, *id, sc);
+                super::object::keep_compound_aligned(d, *id, sc, &mut masks);
             }
         }
         if let Some(before) = before_extent {
@@ -2430,12 +2431,13 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_with_mesh_transforms("Rearrange Artboards", |d, _, record| {
         let on_area_before = super::object::on_drawing_area(d, &ids);
         let check_boards = !d.canvas.is_infinite();
+        let mut masks = TransformedMasks::default();
         for (id, dl) in &art {
             if let Some(n) = d.node_mut(*id) {
                 let xf = Affine::translate(*dl);
-                n.transform(xf, sc);
+                n.transform_with(xf, sc, &mut masks);
                 record(*id, xf, sc);
-                super::object::keep_pixel_aligned(n, sc);
+                super::object::keep_pixel_aligned_with(n, sc, &mut masks);
             }
         }
         super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;

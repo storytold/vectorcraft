@@ -91,7 +91,7 @@ pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
 pub fn placed(mut node: Node, m: Affine) -> Node {
     let scaling = Scaling { strokes: true, effects: Some(vectorcraft_effects::scale_effect), symbol_art_strokes: true, ..Default::default() };
     vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
-    each_mut(&mut node, &mut |n| {
+    each_mut_with(&mut node, &mut ChangedMasks::default(), &mut |n| {
         vectorcraft_doc::pattern::transform_pattern_paints(n, m);
         place_override_tiles(n, m);
     });

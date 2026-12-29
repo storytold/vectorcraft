@@ -113,7 +113,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, Shape, Vec2};
 use serde::Serialize;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, Shared, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, Shared, StrokeLayer, TransformedMasks};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::wand::{fill_of, stroke_of};
@@ -1558,6 +1558,7 @@ pub(crate) fn propagate(
         };
     let model = model.clone();
     let back = model_xf.inverse();
+    let mut masks = TransformedMasks::default();
     for (id, xf) in &ge.members {
         if *id == model_id || mesh_effect.has_direct_placement(before, *id) || !editable(d, *id) {
             continue;
@@ -1583,7 +1584,7 @@ pub(crate) fn propagate(
             *slot = n;
             result.edited.push(*id);
         }
-        super::object::keep_compound_aligned(d, *id, Scaling::default());
+        super::object::keep_compound_aligned(d, *id, Scaling::default(), &mut masks);
     }
     keep_series_changes(before, d, &result.edited);
     if matches!(mesh_effect, MeshEffect::Expand(_)) && !result.edited.is_empty() {

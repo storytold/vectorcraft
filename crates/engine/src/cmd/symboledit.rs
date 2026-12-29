@@ -17,7 +17,9 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TypeFragment};
+use vectorcraft_doc::{
+    Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TransformedMasks, TypeFragment,
+};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
 use super::{EngineError, Result, Session, bad, number_or, object_param, ok};
@@ -909,11 +911,12 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
     }
     let inv = se.xf.inverse();
+    let mut masks = TransformedMasks::default();
     let parts: Vec<Arc<Node>> = art
         .iter()
         .map(|n| {
             let mut n = (**n).clone();
-            n.transform(inv, false);
+            n.transform_with(inv, false, &mut masks);
             Arc::new(n)
         })
         .collect();
@@ -943,7 +946,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         let snapped: Vec<Arc<Node>> = if group { stored.children().map(|c| c.to_vec()).unwrap_or_default() } else { vec![stored.clone()] };
         let mut snapped = snapped.into_iter().map(|n| {
             let mut n = (*n).clone();
-            n.transform(se.xf, false);
+            n.transform_with(se.xf, false, &mut masks);
             Arc::new(n)
         });
         if let Some(ch) = d.node_mut(se.layer).and_then(Node::children_mut) {

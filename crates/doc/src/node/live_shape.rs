@@ -686,6 +686,38 @@ impl Scaling {
         Self { repeater_extent: RepeaterExtent::Whole, repeater_choice: None, ..self }
     }
 
+    /// Whether `other` scales the same as this, whatever the pattern frame and the stroke scale of
+    /// each. Effects are compared by the address of the function that scales them.
+    pub(super) fn same_choices(&self, other: &Self) -> bool {
+        let parts = |s: &Self| {
+            let Self {
+                strokes,
+                effects,
+                keep_type_strokes,
+                symbol_art_strokes,
+                keep_corners,
+                patterns,
+                pattern_frame: _,
+                keep_fit_when_flat,
+                repeater_extent,
+                repeater_choice,
+                stroke_scale: _,
+                keep_box_angle,
+                start_corner_axes,
+            } = *s;
+            let switches =
+                [strokes, keep_type_strokes, symbol_art_strokes, keep_corners, patterns, keep_fit_when_flat, keep_box_angle, start_corner_axes];
+            (effects, (switches, repeater_extent, repeater_choice))
+        };
+        let ((effects, rest), (other_effects, other_rest)) = (parts(self), parts(other));
+        let same_effects = match (effects, other_effects) {
+            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_effects && rest == other_rest
+    }
+
     /// Map a stored geometry transform to the canvas for its pattern tiles.
     pub(crate) fn pattern_motion(&self, a: Affine) -> Affine {
         self.pattern_frame.map_or(a, |frame| frame * a * frame.inverse())
