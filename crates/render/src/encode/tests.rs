@@ -1832,6 +1832,35 @@ fn a_size_with_open_clips_keeps_the_copies_that_the_holder_paints() {
     }
 }
 
+/// The fill of a group around a clip group paints the shape of its path, shown or hidden, so the size holds
+/// the copies of that path.
+#[test]
+fn a_size_with_open_clips_keeps_the_shape_that_a_group_around_it_paints() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    for visible in [true, false] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 15, "copies": 2}),
+            visible: true,
+        });
+        clip.set_clipping_path(true);
+        clip.visible = visible;
+        let member = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(12.0, 0.0, 20.0, 10.0)), Appearance::default());
+        let mut clipped = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+        clipped.set_clips(true);
+        let within = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+        let mut around = Node::group(d.alloc_id(), vec![Arc::new(within)]);
+        around.appearance = black.clone().into();
+        d.insert(Some(d.layers[0].id), 0, around).unwrap();
+        for drawn in [&d, &with_clips_opened(&d, &d.layers, &|_| false, 100)] {
+            let bounds = shown_art_bounds(drawn).unwrap();
+            assert!((bounds.x0 - 0.0).abs() < 1e-6 && (bounds.x1 - 40.0).abs() < 1e-6, "visible: {visible}, {bounds:?}");
+        }
+    }
+}
+
 #[test]
 fn a_picked_unpainted_clip_is_measured_by_its_region() {
     let mut d = Document::new(200.0, 200.0);

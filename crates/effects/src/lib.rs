@@ -104,9 +104,9 @@ pub use bake::{
     settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
 };
 pub use bake::{
-    bake_art_for_export_within, clip_copies, clip_copies_pass_limit, clip_region, clip_without_copies, clips_without_copies, drawn_clip,
-    layers_with_open_clips, layers_without_clip_copies, measured_layers_without_clip_copies, measured_without_clip_copies, open_copied_clips,
-    sized_clip_copies_pass_limit,
+    HiddenClips, bake_art_for_export_within, clip_copies, clip_copies_pass_limit, clip_or_holder_paints, clip_region, clip_without_copies,
+    clips_by_copies, clips_without_copies, drawn_clip, layers_with_open_clips, layers_without_clip_copies, measured_layers_without_clip_copies,
+    measured_without_clip_copies, open_copied_clips, sized_clip_copies_pass_limit,
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{

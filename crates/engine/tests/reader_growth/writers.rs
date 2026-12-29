@@ -532,6 +532,68 @@ fn copied_clipping_paths_past_the_limit_open_for_page_and_crop_sizes() {
     }
 }
 
+/// A size is approximate only when the art shows a clipping path that was opened: not when an opacity mask
+/// holds the copies past the limit and only a symbol that nothing uses has such a path.
+#[test]
+fn clips_in_unused_symbols_do_not_make_a_size_approximate() {
+    use vectorcraft_render::encode::{opened_for_size, opened_sizes};
+
+    let _one = measuring();
+    set_up();
+    let clipped = |d: &mut Document| {
+        let members = vec![square(d, 2), square(d, 0)];
+        let mut n = group(d, members);
+        n.set_clips(true);
+        n
+    };
+    let mut d = holding(|d| {
+        let mask = vectorcraft_doc::OpacityMask::new(clipped(d), false);
+        let mut masked = square(d, 0);
+        masked.extras_mut().mask = Some(Box::new(mask));
+        masked
+    });
+    let art = Arc::new(clipped(&mut d));
+    d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art });
+    let opened = |d: &Document| {
+        let before = opened_sizes();
+        let past = with_max_generated(2, || opened_for_size(d, &d.layers, &|_| false)).is_some();
+        (past, opened_sizes() - before)
+    };
+    assert_eq!(opened(&d), (true, 0));
+
+    let shown = node(&mut d, NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 1, shown).unwrap();
+    assert_eq!(opened(&d), (true, 1));
+}
+
+/// The layer records of a PSD draw the art of the layers again. A document whose clipping path copies fit
+/// still lists the missing font of type that shows only in such a copy.
+#[test]
+fn a_psd_lists_the_missing_fonts_that_clipping_path_copies_show() {
+    let _one = measuring();
+    set_up();
+    let family = "No Such Family";
+    let d = holding(|d| {
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), Appearance::default());
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 100, "copies": 1}), visible: true });
+        let style = vectorcraft_doc::CharStyle { font_family: family.into(), ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(110.0, 40.0), "Type", style);
+        let text = node(d, NodeKind::Text(Box::new(text)));
+        let mut clipped = group(d, vec![clip, text]);
+        clipped.set_clips(true);
+        clipped
+    });
+    let listed = || -> Vec<String> {
+        let warnings = fileio::encode_with_warnings(&d, "psd", &json!({})).unwrap().1;
+        warnings.into_iter().filter(|w| w.contains(family)).collect()
+    };
+    let within = listed();
+    assert_eq!(within.len(), 1, "{within:?}");
+    // The path and its copy are two objects, and twice as many with those of the layer records.
+    assert_eq!(with_max_generated(3, listed), within);
+}
+
 #[test]
 fn fit_to_art_opens_copying_clips_for_all_requested_artboards() {
     let _one = measuring();
