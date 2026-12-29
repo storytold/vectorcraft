@@ -186,8 +186,12 @@ pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -
     // absolute against the working folder when the path is relative. It is
     // offered when a search may start there, as far as the rules tell without listing a folder.
     let beside = st.path.as_deref().or(st.links_from.as_deref());
-    let dir = beside.and_then(|p| Path::new(p).parent()).map(|d| d.join("Fonts")).filter(|d| d.is_dir())?;
+    let dir = Path::new(beside?).parent()?.join("Fonts");
     let dir = super::fileio::absolute_path(&dir.to_string_lossy());
+    // A confined caller is offered only a folder it may read.
+    if crate::file_access::check_read(&dir).is_err() || !Path::new(&dir).is_dir() {
+        return None;
+    }
     let system;
     let rules = match rules {
         Some(rules) => rules,
@@ -196,8 +200,7 @@ pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -
             &system
         }
     };
-    // A confined caller is offered only a folder it may read.
-    (std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()) && crate::file_access::check_read(&dir).is_ok()).then_some(dir)
+    std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()).then_some(dir)
 }
 
 fn missing(s: &mut Session, _: &Value) -> Result<Value> {
@@ -403,9 +406,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     files.dedup();
     let dir = vectorcraft_text::app_font_dir()
         .ok_or_else(|| EngineError::Other("VectorCraft's Fonts folder isn't set here: the desktop app and vectorcraft-cli set it".into()))?;
-    let found: Vec<PathBuf> =
+    let found: std::collections::HashSet<PathBuf> =
         s.font_search.as_ref().map(|f| f.search.progress().hits.into_iter().map(|(path, _)| path).collect()).unwrap_or_default();
-    if let Some(f) = files.iter().find(|f| !found.contains(f)) {
+    if let Some(f) = files.iter().find(|f| !found.contains(*f)) {
         return Err(bad(C, format!("`{}` is not a font file the last text.findFontFiles search found", f.display())));
     }
     for f in &files {
@@ -512,7 +515,7 @@ fn copy_one(from: &Path, dir: &Path, total: &mut u64) -> std::result::Result<sup
         return Err(TOO_MUCH.into());
     }
     let create = |to: &Path| create_copy(&font.file, to, fork.as_deref());
-    match super::fileio::copy_new(from, dir, create, |to, m| same_file(&font.file, to, m.len(), len, fork.as_deref())) {
+    match super::fileio::copy_new(from, dir, |_| true, create, |to, m| same_file(&font.file, to, m.len(), len, fork.as_deref())) {
         Ok(Some(Placed::Copied(to))) => {
             *total += len;
             Ok(Placed::Copied(to))

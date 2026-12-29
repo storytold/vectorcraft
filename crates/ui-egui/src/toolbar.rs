@@ -1015,6 +1015,9 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         corner_tool::ID => options_focus::show(app, corner_tool::ID, crate::addons::pathtools::ID),
         shared_edge::ID => options_focus::show(app, shared_edge::ID, crate::addons::pathtools::ID),
         parametric_shape::ID => options_focus::show(app, parametric_shape::ID, crate::addons::pathtools::shape::ID),
+        vectorcraft_tools::addons::parallel_offset::ID => {
+            options_focus::show(app, vectorcraft_tools::addons::parallel_offset::ID, crate::addons::pathtools::parallel_offset::ID)
+        }
         smart_pen::ID => options_focus::show(app, smart_pen::ID, crate::addons::pen::ID),
         // A plug-in's tool: the parameters its manifest declares.
         _ if plugin_options(tool) => crate::dialogs::plugin::open_tool(app, tool),
@@ -1437,14 +1440,14 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let state = BoxState::new([Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], pivot);
     let mut groups = TransformGroups::NONE;
     (groups.reference, groups.position, groups.size) = (true, true, true);
-    let out = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked))
+    let fields = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked))
         .rulers(rulers)
         .size_unit(SizeUnit::length(rulers.x, rulers.y))
         .length_decimals(crate::canvas::rulers::length_decimals)
         .reference_look(ReferencePointLook::Squares)
         .groups(groups)
-        .bar()
-        .show(ui);
+        .bar();
+    let out = crate::panels::transform::with_length_steps(app, fields).show(ui);
     if let Some(on) = out.linked {
         edits.push(("linked", json!(on)));
     }

@@ -95,6 +95,57 @@ fn a_source_keeps_its_metrics_and_information_at_1000_units_per_em() -> Result<(
 }
 
 #[test]
+fn a_source_keeps_its_localized_names() -> Result<(), String> {
+    let encoded = |id: u16, platform: u16, encoding: u16, language: u32, text: &str| {
+        format!(
+            "<dict><key>nameID</key><integer>{id}</integer><key>platformID</key><integer>{platform}</integer>\
+             <key>encodingID</key><integer>{encoding}</integer><key>languageID</key><integer>{language}</integer>\
+             <key>string</key><string>{text}</string></dict>"
+        )
+    };
+    let record = |id, platform, language, text| encoded(id, platform, 1, language, text);
+    let records = [
+        encoded(1, 3, 10, 0x411, "𠮷書体"),
+        record(1, 3, 0x411, "吉書体"),
+        encoded(1, 3, 2, 0x412, "Another encoding"),
+        record(1, 3, 0x1_0412, "Out of range"),
+        "<dict><key>nameID</key><string>1</string></dict><string>Not a record</string>".to_owned(),
+        record(1, 3, 0x40c, "Affiche"),
+        encoded(1, 3, 10, 0x40c, " "),
+        record(1, 3, 0x804, "海报"),
+        record(2, 3, 0x407, "Fett"),
+        record(1, 3, 0x409, "English"),
+        record(1, 1, 1, "Macintosh"),
+        record(5, 3, 0x40c, "Version 1"),
+        record(14, 3, 0x40c, "not a link"),
+        record(1, 3, 0x7fff, "Unknown language"),
+    ];
+    let info = format!("<dict><key>openTypeNameRecords</key><array>{}</array></dict>", records.concat());
+    let source = read(&font(&[("A", "0041", BOX)], &[("fontinfo.plist", info.as_str())]))?;
+    let doc = import(&source, "A", &[])?;
+    let expected = [
+        ("de-DE", LocalizedField::Style, "Fett"),
+        ("fr-FR", LocalizedField::Family, "Affiche"),
+        ("ja-JP", LocalizedField::Family, "𠮷書体"),
+        ("zh-CN", LocalizedField::Family, "海报"),
+    ];
+    let expected = expected.map(|(language, field, text)| LocalizedName { language: language.into(), field, text: text.into() });
+    assert_eq!(saved(&doc)?.1.metadata.localized_names, expected);
+
+    let exported = from_archive(&export_saved(&doc, "ufoz")?).ok_or("The export was not recognized.")??;
+    assert_eq!(metadata(&exported.font.font_info).localized_names, expected, "the drawing exports the names that it read");
+
+    // All 16 descriptions fit only because the short encoding 10 record counts instead of the first one.
+    let long = "A".repeat(2048);
+    let mut records: Vec<_> = (0x401..=0x412).filter(|&id| !matches!(id, 0x409 | 0x40a)).map(|id| record(10, 3, id, &long)).collect();
+    records.push(encoded(10, 3, 10, 0x401, "Short description"));
+    let info = format!("<dict><key>openTypeNameRecords</key><array>{}</array></dict>", records.concat());
+    let source = read(&font(&[("A", "0041", BOX)], &[("fontinfo.plist", &info)]))?;
+    assert_eq!(metadata(&source.font_info).localized_names.len(), 16);
+    Ok(())
+}
+
+#[test]
 fn selection_bit_seven_prefers_typographic_vertical_metrics() -> Result<(), String> {
     for (bit, expected) in [(6, (Some(900), Some(-250), 10)), (7, (Some(850), Some(-150), 25))] {
         let info = format!(
@@ -361,6 +412,27 @@ fn glyphs_without_a_character_get_artboards_with_their_names_and_advances() -> R
         let error = import(&source, "", &[name.into()]).err().ok_or("The name was accepted")?;
         assert!(error.starts_with(message), "{error}");
     }
+    Ok(())
+}
+
+/// A drawing goes back to a UFO source with its glyphs that have no character, also when only case tells their names apart.
+#[test]
+fn glyphs_without_a_character_are_exported_to_a_source() -> Result<(), String> {
+    let overhang = BOX.replace("'250'", "'340'");
+    let glyphs = [("A", "0041", BOX), ("A.alt", "", BOX), ("a.alt", "", overhang.as_str())];
+    let doc = import(&read(&font(&glyphs, &[]))?, "A", &["a.alt".into(), "A.alt".into()])?;
+    let exported = from_archive(&export_saved(&doc, "ufoz")?).ok_or("The export was not recognized.")??.font;
+    assert_eq!(unencoded(&exported), ["A.alt", "a.alt"]);
+    let named = |name: &str| {
+        let glyph = exported.glyphs.get(name).ok_or("Missing glyph")?;
+        let mut path = BezPath::new();
+        append_outline(&exported, glyph, Affine::IDENTITY, &mut path)?;
+        Ok::<_, String>((path.bounding_box().round(), glyph.width))
+    };
+    assert_eq!(named("A.alt")?, (Rect::new(50., 0., 250., 350.), 300.));
+    assert_eq!(named("a.alt")?, (Rect::new(50., 0., 340., 350.), 300.));
+    let refused = export_saved(&doc, "svg").err().ok_or("An SVG font has no place for these glyphs")?;
+    assert!(refused.contains("named glyphs"), "{refused}");
     Ok(())
 }
 

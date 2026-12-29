@@ -10,7 +10,9 @@
 //! importers whose manifests set `place` ([`named_for_place`], [`for_place`]).
 //!
 //! The importer is given the file's bytes, at most [`import::MAX_INPUT_BYTES`] of them: a file
-//! named by `path` that only an importer can read is read no further than that. Its objects become
+//! named by `path` that only an importer can read is read no further than that. An importer whose
+//! manifest sets `readsParts` reads the ranges it needs of a file that `document.open` or `file.place`
+//! leaves on disk, of any size ([`takes_parts`], [`place_in_parts`]). Its objects become
 //! a new document whose artboard is their bounds (or, to place, the art of one group), and nothing
 //! opens or is placed when the importer fails, declines, is cancelled or returns objects that don't
 //! pass the checks a filter's output does.
@@ -26,9 +28,11 @@ use vectorcraft_doc::{CharStyle, Document, ImageObject, LAYER_COLORS, LayerColor
 use vectorcraft_plugins::import::{ImportObject, Mode};
 use vectorcraft_plugins::{Manifest, Plugin, export, import, objects};
 
-use super::super::{Result, bad, str_param};
+use super::super::place::PlacedFile;
+use super::super::{Result, bad, bool_or, str_param};
 use super::load::{Loaded, Source, detect, file_name};
-use super::{Format, err, extension, file_stem, format};
+use super::reader::Source as FileSource;
+use super::{Format, OpenFile, err, extension, file_stem, format};
 use crate::EngineError;
 
 const C: &str = "document.open";
@@ -67,6 +71,45 @@ pub(super) fn pick(name: &str, bytes: &[u8], p: &Value) -> Result<Option<Arc<Plu
         return Ok(None);
     }
     Ok(import::for_extension(&extension(name)).into_iter().next())
+}
+
+/// Whether `document.open`'s params `p` may open the file `name` with an importer that reads its file in
+/// parts (its manifest's `readsParts`), going by the name alone.
+pub(super) fn may_take_parts(name: &str, p: &Value) -> bool {
+    // Linked pages are read by the built-in reader, whatever importer is named.
+    if p.get("linkPages").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let plugin = match named(p, C) {
+        Ok(Some(id)) => import::named(id).ok(),
+        Ok(None) => import::for_extension(&extension(name)).into_iter().next(),
+        Err(_) => None,
+    };
+    plugin.is_some_and(|plugin| plugin.manifest().reads_parts)
+}
+
+/// Whether the file `name` of `len` bytes, which starts with `head`, opens with `document.open`'s
+/// params `p` through an importer that reads its file in parts, so the file can stay on disk. Without
+/// `importer`, a file doesn't when its bytes past `head` may show a built-in format ([`undecided`]).
+pub(super) fn takes_parts(name: &str, head: &[u8], len: u64, p: &Value) -> bool {
+    may_take_parts(name, p)
+        && (matches!(named(p, C), Ok(Some(_))) || !undecided(name, head, len))
+        && pick(name, head, p).is_ok_and(|plugin| plugin.is_some_and(|plugin| plugin.manifest().reads_parts))
+}
+
+/// Whether the bytes past the first ones, `head`, of the file `name` of `len` bytes may show a built-in
+/// format. One of at most [`import::MAX_INPUT_BYTES`] is read whole to look for it, as for an importer
+/// that is handed the whole file. A larger file may be a ZIP archive with its directory at the end,
+/// a FreeHand drawing with a late header, a legacy CDR drawing starting with `WL` with records
+/// that end past the first 64 KiB, or an HP-GL plot after a printer prolog of that length.
+fn undecided(name: &str, head: &[u8], len: u64) -> bool {
+    let freehand = || head.starts_with(&[0x1C]) || detect(name, head).is_some_and(|f| f.id == "freehand");
+    len > head.len() as u64
+        && (len <= import::MAX_INPUT_BYTES as u64
+            || head.starts_with(b"PK\x03\x04")
+            || head.starts_with(b"WL")
+            || vectorcraft_cad::hpgl::ends_in_prolog(head)
+            || freehand())
 }
 
 /// An extension alone is a weak FreeHand match. Decide before decoding so a damaged
@@ -136,7 +179,7 @@ fn failed(mode: Mode, name: &str, e: impl std::fmt::Display) -> EngineError {
 }
 
 /// How much of a file [`detect`] is given: more than its content checks read.
-const SNIFF_BYTES: usize = 64 << 10;
+pub(crate) const SNIFF_BYTES: usize = 64 << 10;
 
 /// Refuses `document.open`'s `dataBase64` in `p` before it is decoded when it holds a file past
 /// [`import::MAX_INPUT_BYTES`] that only an importer reads, by the rule of `read_path`.
@@ -186,6 +229,9 @@ fn read_path_for(path: &str, p: &Value, mode: Mode, cmd: &str) -> Result<Vec<u8>
     if explicit {
         return read_for_importer(path, mode);
     }
+    if mode == Mode::Place {
+        crate::cmd::place::document::check_placed_file(path, cmd)?;
+    }
     if !importer_reads(&extension(path), mode) {
         return super::access::read_file_with(path, true, Some(mode));
     }
@@ -219,6 +265,85 @@ fn read_for_importer(path: &str, mode: Mode) -> Result<Vec<u8>> {
 #[cfg(target_arch = "wasm32")]
 fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
     super::read_file(path)
+}
+
+/// The file that `path` of `file.place`'s params `p` names, left on disk for its reader to take parts of it.
+///
+/// A file of more than [`MAX_HELD_DRAWING`] bytes is left there when File › Open leaves it there
+/// ([`page_opens_in_parts`]), whatever its format, or when the importer that places it sets
+/// `readsParts` ([`for_place_in_parts`]). A VectorCraft document placed as an editable copy (`link` false)
+/// is left there at any size.
+///
+/// `None` for any other file, which [`place_bytes`] reads. That includes a linked document
+/// ([`crate::cmd::place::placed_as_link`], which `link_pdf` is for): it holds its whole file.
+pub(crate) fn place_in_parts(p: &Value, cmd: &str, link_pdf: bool) -> Result<Option<OpenFile>> {
+    use crate::cmd::place::placed_as_link;
+    let Some(path) = str_param(p, "path") else { return Ok(None) };
+    let copy = !bool_or(p, "link", true);
+    // Only a large file is left on disk whatever `link` says.
+    if !copy && super::file_stamp(path).is_none_or(|(size, _)| size <= MAX_HELD_DRAWING) {
+        return Ok(None);
+    }
+    let by_importer = named(p, cmd)?.is_some();
+    // Placing the file reports what is wrong with the importer.
+    if by_importer && !named_for_place(path, p, cmd).is_ok_and(|plugin| plugin.is_some_and(|plugin| plugin.manifest().reads_parts)) {
+        return Ok(None);
+    }
+    let Some(file) = super::access::open_document_file(path)? else { return Ok(None) };
+    let (head, large) = (file.head(), file.len() > MAX_HELD_DRAWING);
+    // `file.place` holds all of a linked document, so one without the room for it isn't queued or described.
+    if !by_importer && placed_as_link(path, head, p, cmd, true) {
+        crate::cmd::place::document::check_size(&file_name(path), file.len(), cmd)?;
+    }
+    let on_disk = if by_importer {
+        large
+    } else if large {
+        !placed_as_link(path, head, p, cmd, link_pdf) && (for_place_in_parts(path, head, file.len()).is_some() || page_opens_in_parts(path, &file)?)
+    } else {
+        copy && copies_in_parts(path, head)
+    };
+    Ok(on_disk.then_some(file))
+}
+
+/// Whether File › Open of one page of `file`, named `name`, or of the whole file when it has no pages to
+/// choose from, leaves it on disk ([`super::opens_in_parts`]). A file that only bytes past the first ones
+/// tell ([`super::load::past_head`]) is left there too, unless an importer places files of its extension.
+fn page_opens_in_parts(name: &str, file: &OpenFile) -> Result<bool> {
+    let head = file.head();
+    if super::opens_in_parts(name, head, &Value::Null) || super::opens_in_parts(name, head, &serde_json::json!({"page": 1})) {
+        return Ok(true);
+    }
+    // An importer that places files of this extension has a size limit of its own.
+    let other = importer_reads(&extension(name), Mode::Place) || crate::cmd::place::opens_as_text(name, head);
+    Ok(!other && super::load::past_head(name, file)?.is_some())
+}
+
+/// Whether the file `name`, which starts with `head`, is a VectorCraft document whose reader takes parts of
+/// it. The name alone doesn't tell one from a zipped `.cdr` drawing, whose directory is at its end.
+fn copies_in_parts(name: &str, head: &[u8]) -> bool {
+    use crate::cmd::place::{document::is_native, opens_as_text};
+    super::load::read_in_parts(name, head).is_some() && is_native(name, head) && !opens_as_text(name, head)
+}
+
+/// The importer that places the file `name` of `len` bytes, which starts with `head`, when none is named, when
+/// it reads its file in parts (its manifest's `readsParts`) and `head` shows that no built-in format reads
+/// the file ([`undecided`]).
+pub(crate) fn for_place_in_parts(name: &str, head: &[u8], len: u64) -> Option<Arc<Plugin>> {
+    if undecided(name, head, len) || built_in(detect(name, head), head) || crate::cmd::place::opens_as_text(name, head) {
+        return None;
+    }
+    for_place(name).filter(|plugin| plugin.manifest().reads_parts)
+}
+
+/// The most bytes of a file that Place, and the import options that Open and Place ask for, hold in memory
+/// (64 MiB) when its reader takes parts of it: a larger one stays on disk. A larger text file stays there too
+/// until the options that Open asks for are confirmed. Open also holds no more than this of a drawing or a
+/// Word file read in parts, to decode it again when its inks became RGB.
+pub const MAX_HELD_DRAWING: u64 = if cfg!(test) { 64 << 10 } else { 64 << 20 };
+
+/// Whether `format` is the id of a DXF or DWG drawing's format.
+pub(crate) fn is_drawing(format: &str) -> bool {
+    format == "dxf" || super::reads_as_dwg(format)
 }
 
 /// The bytes of the file `path` of `file.place`'s params `p` names, as [`place_source`] reads them for
@@ -276,17 +401,20 @@ pub(crate) struct PlaceSource<'a> {
 /// the importer returned and its warnings.
 type Read = (&'static Format, Document, Vec<NodeId>, Vec<import::OutArtboard>, Vec<String>);
 
-/// The file `name` holding `bytes` read by importer `plugin` for `mode` with command `cmd`'s params
+/// The file `name` (`file`) read by importer `plugin` for `mode` with command `cmd`'s params
 /// `p` (`params`: the importer's own parameters) → the importer's format, a new document holding its
 /// objects (on its first layer, or in the layers the importer returned), their ids, the artboards
 /// the importer returned, and its warnings.
-fn read(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin, p: &Value, cmd: &str, mode: Mode) -> Result<Read> {
+fn read(name: &str, file: FileSource<'_>, path: Option<&str>, plugin: &Plugin, p: &Value, cmd: &str, mode: Mode) -> Result<Read> {
     let m = plugin.manifest();
     let format = format(&export::format_id(&m.id)).filter(|f| f.read).ok_or_else(|| err(vectorcraft_plugins::Error::NotFound(m.id.clone())))?;
     let (ext, stem) = (extension(name), file_stem(name));
     let source = import::Source { extension: &ext, name: &stem };
     let params = p.get("params").cloned().unwrap_or(Value::Null);
-    let imported = import::run_as(plugin, bytes, &params, source, mode).map_err(|e| match e {
+    let imported = import::run_file(plugin, file, &params, source, mode);
+    // What the importer made of a file that changed meanwhile may mix two versions of it.
+    file.finish()?;
+    let imported = imported.map_err(|e| match e {
         vectorcraft_plugins::Error::Cancelled => EngineError::Cancelled,
         vectorcraft_plugins::Error::Params(why) => bad(cmd, why),
         e => failed(mode, name, e),
@@ -307,12 +435,12 @@ fn read(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin, p: &Value
     Ok((format, doc, ids, artboards, warnings))
 }
 
-/// The file `name` holding `bytes` read by importer `plugin` to place it, with `file.place`'s params
+/// The file `src` read by importer `plugin` to place it, with `file.place`'s params
 /// `p` (errors of command `cmd`) → the importer's format, the document holding its objects in its
 /// layers, and its warnings; artboards the importer returned are left out. Importer `plugin`'s
 /// manifest must set `place`.
-pub(crate) fn read_for_place(src: &PlaceSource<'_>, plugin: &Plugin, p: &Value, cmd: &str) -> Result<(&'static Format, Document, Vec<String>)> {
-    let (format, mut doc, _, _, mut warnings) = read(src.name, &src.bytes, src.path, plugin, p, cmd, Mode::Place)?;
+pub(in crate::cmd) fn read_for_place(src: PlacedFile<'_>, plugin: &Plugin, p: &Value, cmd: &str) -> Result<(&'static Format, Document, Vec<String>)> {
+    let (format, mut doc, _, _, mut warnings) = read(src.name, src.file, src.path, plugin, p, cmd, Mode::Place)?;
     let base = crate::cmd::links::LinkBase::file(src.path);
     let links = crate::cmd::links::resolve(&mut doc, base, false, false);
     vectorcraft_doc::cancel::check()?;
@@ -323,15 +451,16 @@ pub(crate) fn read_for_place(src: &PlaceSource<'_>, plugin: &Plugin, p: &Value, 
     Ok((format, doc, warnings))
 }
 
-/// The file `name` holding `bytes` read by importer `plugin` with `document.open`'s params `p`
+/// The file `name` (`file`) read by importer `plugin` with `document.open`'s params `p`
 /// (`params`: the importer's own parameters) into a new document, its artboard the bounds of what
 /// the importer returned.
-pub(super) fn load(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin, p: &Value) -> Result<Loaded> {
-    let (format, mut doc, ids, artboards, warnings) = read(name, bytes, path, plugin, p, C, Mode::Import)?;
+pub(super) fn load(name: &str, file: FileSource<'_>, path: Option<&str>, plugin: &Plugin, p: &Value) -> Result<Loaded> {
+    let (format, mut doc, ids, artboards, warnings) = read(name, file, path, plugin, p, C, Mode::Import)?;
     if artboards.is_empty() {
         if let (Some(bounds), Some(board)) = (doc.bounds_of(&ids, true), doc.artboards.first_mut()) {
             board.rect = artboard_rect(bounds);
         }
+        doc.recenter_canvas();
     } else {
         set_artboards(&mut doc, artboards);
     }
@@ -456,7 +585,7 @@ fn type_node(doc: &mut Document, t: import::OutType) -> Node {
     }
     let mut text = TextObject::point(Point::ZERO, &t.text, style);
     if let Some(rect) = t.frame {
-        text.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(rect) };
+        text.set_new_frame(craft_geom::shapes::rectangle(rect));
     } else if let Some(on_path) = t.on_path {
         text.kind = vectorcraft_doc::TextKind::OnPath { path: on_path.path, start: on_path.start, end: on_path.end };
     }
@@ -511,6 +640,7 @@ fn set_artboards(doc: &mut Document, boards: Vec<import::OutArtboard>) {
     let Some(template) = doc.artboards.first().cloned() else { return };
     doc.artboards =
         boards.into_iter().zip(1u32..).map(|(b, id)| vectorcraft_doc::Artboard { id, name: b.name, rect: b.rect, ..template.clone() }).collect();
+    doc.recenter_canvas();
 }
 
 /// The artboard of art with bounds `r`: `r` within ±[`MAX_COORD`], at least 1 pt wide and high

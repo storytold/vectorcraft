@@ -1,12 +1,13 @@
 use super::cache::RegionCache;
 use super::lookup::{
-    connected_edges, connected_edges_through, edges, face_at, faces, flood_faces, is_live_paint, leaf_shapes, live_paint_at_where, lp_stroke_paint,
-    node_outline, same_lp_paint, visible_edge_near_where, visible_edges_along, visible_face_at,
+    connected_edges, connected_edges_through, edges, face_at, faces, flood_faces, is_live_paint, live_paint_at_where, lp_stroke_paint, same_lp_paint,
+    visible_edge_near_where, visible_edges_along, visible_face_at,
 };
 use super::map::{BuilderMap, HIGHLIGHT_RED, whole_roots};
 use super::{
-    Action, Arc, BezPath, CLICK_TOL_PX, Cursor, Document, EDGE_NAME, FACE_NAME, FillRule, Mods, Node, NodeId, Overlay, Point, PointerEvent,
-    PointerKind, Rect, Tool, ToolContext, ToolKey, Value, color_swatches, json, json_ids, path_contains, pick_swatch, plain, swatch_chips,
+    Action, Arc, BezPath, CLICK_TOL_PX, Cursor, Document, EDGE_NAME, FACE_NAME, FillRule, Mods, Node, NodeId, Overlay, PathData, Point, PointerEvent,
+    PointerKind, Rect, Tool, ToolContext, ToolKey, Value, color_swatches, json, json_ids, path_contains, pick_swatch, plain, shown_paths,
+    swatch_chips,
 };
 use craft_pathops as po;
 use vectorcraft_color::Paint;
@@ -154,7 +155,8 @@ fn lp_overlays(h: &LpHover, cache: &RegionCache, color: [u8; 3], width: f32, edg
         LpHover::Part(bp) => vec![Overlay::Path { path: bp.clone(), color, width, dashed: false }],
         LpHover::Edge(bp) => vec![Overlay::Path { path: bp.clone(), color, width: edge_width, dashed: false }],
         LpHover::Region(i) => {
-            cache.map.regions.get(*i).map(|(_, bp, _)| vec![Overlay::Path { path: bp.clone(), color, width, dashed: false }]).unwrap_or_default()
+            let region = cache.built.map.regions.get(*i);
+            region.map(|(_, bp, _)| vec![Overlay::Path { path: bp.clone(), color, width, dashed: false }]).unwrap_or_default()
         }
     }
 }
@@ -302,9 +304,10 @@ fn crossed_faces(faces: &[Arc<Node>], chunks: &[Vec<Point>]) -> Vec<(NodeId, Pai
     }
     let map = BuilderMap { regions, ..Default::default() };
     let mut crossed: Vec<(NodeId, Paint)> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for chunk in chunks {
         for f in map.hits_along(chunk, None).regions.iter().filter_map(|i| hit.get(*i)) {
-            if !crossed.iter().any(|(id, _)| *id == f.id) {
+            if seen.insert(f.id) {
                 crossed.push((f.id, f.appearance.fill_paint()));
             }
         }
@@ -320,8 +323,9 @@ struct LpMade {
     /// point inside each face with its fill, given to the made face that holds the point.
     kept: Vec<(Point, Paint)>,
     /// The paths the faces are made from, back to front: Merge's group's source paths first, then
-    /// the other objects', a Live Paint group giving its source paths.
-    sources: Vec<Node>,
+    /// the other objects', a Live Paint group giving its source paths. Each has the outline and the
+    /// fill rule that the clipping masks among the sources leave it ([`shown_paths`]).
+    sources: Vec<(Node, PathData, FillRule)>,
 }
 
 /// What the Live Paint group the selected `roots` make is made from ([`LpMade`]).
@@ -333,11 +337,11 @@ fn made_leaves(doc: &Document, roots: &[NodeId]) -> LpMade {
     for i in target.into_iter().chain((0..nodes.len()).filter(|i| Some(*i) != target)) {
         let Some(n) = nodes.get(i) else { continue };
         if !is_live_paint(n) {
-            leaf_shapes(n, &mut sources);
+            shown_paths(n, &mut sources);
             continue;
         }
         for s in super::lookup::sources(n).and_then(|g| g.children()).into_iter().flatten() {
-            leaf_shapes(s, &mut sources);
+            shown_paths(s, &mut sources);
         }
         if Some(i) == target {
             let draws = |f: &&Arc<Node>| f.visible && f.opacity > 0.0 && (f.appearance.has_drawn_fill() || f.appearance.has_drawn_stroke());
@@ -350,18 +354,16 @@ fn made_leaves(doc: &Document, roots: &[NodeId]) -> LpMade {
             kept.extend(faces(n).into_iter().filter(draws).filter_map(|f| Some((po::interior_point(f.path_data()?)?, kept_fill(f)))));
         }
     }
-    LpMade { kept, sources: sources.into_iter().cloned().collect() }
+    LpMade { kept, sources: sources.into_iter().map(|s| (s.leaf.clone(), s.path, s.rule)).collect() }
 }
 
 /// The fill a face made at `p` from the source paths of `made` gets: the topmost fill that draws
 /// of the front-most source path whose closed subpaths hold `p` and that has such a fill, else
 /// none. Open subpaths bound no face.
 fn made_face_fill(made: &LpMade, p: Point) -> Paint {
-    let holds = |l: &Node| {
-        node_outline(l).is_some_and(|(path, rule)| {
-            let closed = craft_geom::PathData::new(path.subpaths.into_iter().filter(|sp| sp.closed && sp.anchors.len() >= 2).collect());
-            !closed.is_empty() && path_contains(&closed, rule, p)
-        })
+    let holds = |path: &PathData, rule: FillRule| {
+        let closed = PathData::new(path.subpaths.iter().filter(|sp| sp.closed && sp.anchors.len() >= 2).cloned().collect());
+        !closed.is_empty() && path_contains(&closed, rule, p)
     };
     // As Make: the front-most covering source with a fill that draws (shown, with paint and an
     // opacity above 0, on a source with an opacity above 0) gives the face its topmost such fill,
@@ -369,8 +371,8 @@ fn made_face_fill(made: &LpMade, p: Point) -> Paint {
     made.sources
         .iter()
         .rev()
-        .filter(|l| l.opacity > 0.0 && l.appearance.has_drawn_fill() && holds(l))
-        .find_map(|l| {
+        .filter(|(l, path, rule)| l.opacity > 0.0 && l.appearance.has_drawn_fill() && holds(path, *rule))
+        .find_map(|(l, ..)| {
             let mut n = l.clone();
             n.pin_gradients();
             n.appearance.items.iter().rev().find_map(|i| match i {
@@ -684,8 +686,9 @@ impl LivePaintBucketTool {
     fn paints_at(&self, cx: &ToolContext, p: Point, shift: bool) -> Cursor {
         let (wants_face, face, edge) = self.parts_at(cx, p, shift);
         let edge = edge.is_some();
-        let region =
-            || !lp_sel_all_live(cx) && self.cache.key.as_ref() == Some(&RegionCache::key_for(cx, true)) && self.cache.map.region_at(p).is_some();
+        let region = || {
+            !lp_sel_all_live(cx) && self.cache.key.as_ref() == Some(&RegionCache::key_for(cx, true)) && self.cache.built.map.region_at(p).is_some()
+        };
         let face = wants_face && !edge && (face.is_some() || region());
         if edge {
             Cursor::LivePaintBucketEdge

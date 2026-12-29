@@ -27,20 +27,28 @@
 //! The pictures share the limits and the copies of files of the inline ones ([`super::pictures`]). The
 //! shapes with anchors are read once, and what is in a group each time its anchor is. No more than
 //! [`MAX_DRAWING_RECORDS`] records are read in all, with each full set of 256 property entries per
-//! group member shape counting as one more record. Shapes inside more than [`MAX_GROUPS`] groups are left out.
+//! group member shape counting as one more record. That holds for each chunk of the file, and a drawing that
+//! has more records than one chunk may have needs free memory for the others to be read. Shapes inside more
+//! than [`MAX_GROUPS`] groups are left out.
 
 use std::collections::HashMap;
+
+use vectorcraft_doc::source::need_memory;
 
 use super::super::docx::pictures::Space;
 use super::boxes::{CP, PLCS, SPA, entries};
 use super::pictures::{Blip, FBSE, Inline, Record, SP_CONTAINER, Shape, Size, embedded, extent, next_record};
-use super::{Fib, u32_at};
+use super::{Fib, limits, u32_at};
 
 /// The FibRgFcLcb97 pair of the OfficeArtContent.
 const DGG_INFO: usize = 50;
-/// The shared record budget for the drawings, their BLIP store, and their shapes. Each full set of
+/// The shared record budget, for each chunk of the file, for the drawings, their BLIP store, and their shapes. Each full set of
 /// 256 property entries in a group member shape counts as one more record each time it is read.
 const MAX_DRAWING_RECORDS: usize = 65_536;
+/// The bytes of the header that each record starts with (\[MS-ODRAW\] §2.2.1).
+const RECORD_HEADER: usize = 8;
+/// About the most memory that is kept for a record: an entry of the BLIP store, or a shape with its anchor.
+const RECORD_MEMORY: u64 = 512;
 /// The most groups around a shape that is read.
 const MAX_GROUPS: usize = 32;
 
@@ -82,13 +90,22 @@ pub(super) struct Floating<'a> {
     pub(super) unread: bool,
 }
 
+/// How many records of the OfficeArtContent `content` are read in all. When it can have more than one chunk
+/// may, there must be free memory for what is kept of them, or no more than one chunk's are read.
+fn budget(content: &[u8]) -> usize {
+    let most = limits::count(MAX_DRAWING_RECORDS);
+    let held = (content.len() / RECORD_HEADER).min(most);
+    let fits = held <= MAX_DRAWING_RECORDS || need_memory((held as u64).saturating_mul(RECORD_MEMORY)).is_ok();
+    if fits { most } else { MAX_DRAWING_RECORDS }
+}
+
 impl<'a> Floating<'a> {
     /// The floating shapes of the WordDocument stream `wd`, whose tables are in the stream `table`.
     /// `places` are the anchors of the main text, and of the headers and footers, by character position:
     /// their places in the text, or None for one that is not placed. What is damaged has no shapes.
     pub(super) fn read(places: [&[(u32, Option<usize>)]; 2], wd: &'a [u8], table: &'a [u8], fib: &Fib, cmd: &str) -> Self {
         let part = |index| fib.part(table, index, cmd).ok().flatten();
-        let mut floating = Self { wd, left: MAX_DRAWING_RECORDS, ..Self::default() };
+        let mut floating = Self { wd, ..Self::default() };
         for ((drawing, places), (index, _)) in (0u8..).zip(places).zip(PLCS) {
             if !places.is_empty()
                 && let Some(plc) = part(index)
@@ -100,6 +117,7 @@ impl<'a> Floating<'a> {
             let content = fib.part(table, DGG_INFO, cmd);
             floating.drawn = !matches!(content, Ok(None));
             if let Ok(Some(content)) = content {
+                floating.left = budget(content);
                 floating.read_content(content);
             }
         }
@@ -177,6 +195,14 @@ impl<'a> Floating<'a> {
             return vec![];
         }
         self.group(members, sides.of_group(size, held.shape.units), pictures)
+    }
+
+    /// Whether the box's visible shape was left out when its anchor was read as a text box.
+    pub(super) fn omits_box_shape(&self, at: usize, shape: u32) -> bool {
+        let Some((id, size)) = self.anchors.get(&at).filter(|(id, _)| id.1 == shape) else { return false };
+        self.shapes
+            .get(id)
+            .is_some_and(|held| held.members.is_none() && !held.shape.hidden && held.shape.shows(held.shape.sides(Space::DRAWING), *size).is_none())
     }
 
     /// The numbers among `pictures` of the pictures in the group whose shapes and groups are the records
@@ -275,6 +301,25 @@ mod tests {
         let mut floating = Floating { anchors, left: MAX_DRAWING_RECORDS, ..Floating::default() };
         floating.read_content(content);
         floating
+    }
+
+    /// A drawing in a file of two chunks has the records of two, when there is the memory for them.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn more_records_than_one_chunk_has_need_free_memory() {
+        use vectorcraft_doc::source::with_free;
+
+        use crate::text::MAX_TEXT;
+
+        let records = |n: usize| record(0, 0xF011, &[]).repeat(n);
+        let [short, long] = [records(MAX_DRAWING_RECORDS), records(MAX_DRAWING_RECORDS + 1)];
+        let read = |content: &[u8], bytes: usize, free: u64| {
+            with_free(Some(free), None, || limits::reading(bytes as u64, || Ok(budget(content)))).map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&short, MAX_TEXT + 1, 0), Ok(2 * MAX_DRAWING_RECORDS), "one chunk's records ask for none");
+        assert_eq!(read(&long, MAX_TEXT + 1, 0), Ok(MAX_DRAWING_RECORDS), "the document still opens");
+        assert_eq!(read(&long, MAX_TEXT + 1, 1 << 40), Ok(2 * MAX_DRAWING_RECORDS));
+        assert_eq!(read(&long, MAX_TEXT, 1 << 40), Ok(MAX_DRAWING_RECORDS));
     }
 
     /// No more than [`MAX_DRAWING_RECORDS`] records of a drawing are read, and the shapes after those

@@ -103,14 +103,17 @@ fn cropped_by(mode: &str, width: f64, art: Art, layer: bool) -> (Session, u64) {
     };
     let [x, y, w, h] = CROP;
     let clip = run(&mut s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h}))["id"].clone();
-    if let Some(layer) = layer {
+    let container = if let Some(layer) = layer {
         run(&mut s, "layer.clippingMask.toggle", json!({"id": layer}));
         run(&mut s, "select.set", json!({"ids": [art]}));
-        return (s, layer);
-    }
-    run(&mut s, "select.set", json!({"ids": [art, clip]}));
-    let group = run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap();
-    (s, group)
+        layer
+    } else {
+        run(&mut s, "select.set", json!({"ids": [art, clip]}));
+        run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap()
+    };
+    let group = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(container)).unwrap();
+    assert_eq!(group.clipping_path().map(|path| path.id.0), Some(clip.as_u64().unwrap()), "the crop rectangle became the clipping path");
+    (s, container)
 }
 
 /// The width and height of what each of `doc`'s images shows: its frame inside the clipping
@@ -196,12 +199,13 @@ fn flattening_cropped_art_for_pdfx_keeps_the_art_under_its_hidden_part() {
             run(s, "transparency.set", json!({"opacity": 80}));
             let doc = s.doc_mut().unwrap();
             let mut d = (*doc.doc).clone();
-            let clip = d.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[0].id;
+            let clip = d.node(vectorcraft_doc::NodeId(group)).unwrap().clipping_path().unwrap().id;
             let mut ring = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 50.0, 130.0, 110.0));
             ring.subpaths.extend(craft_geom::shapes::rectangle(craft_geom::Rect::new(70.0, 65.0, 110.0, 95.0)).subpaths);
-            if let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &mut d.node_mut(clip).unwrap().kind {
-                (*path, *rule) = (ring, craft_geom::FillRule::EvenOdd);
-            }
+            let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &mut d.node_mut(clip).unwrap().kind else {
+                panic!("the crop rectangle should be a path");
+            };
+            (*path, *rule) = (ring, craft_geom::FillRule::EvenOdd);
             doc.doc = d.into();
         }),
     ];
@@ -231,8 +235,13 @@ fn flattening_cropped_art_for_pdfx_keeps_the_art_under_its_hidden_part_with_each
     }
     // A cropped rectangle with a solid fill, rasterized whole.
     let (mut s, group) = cropped("cmyk", 400.0, Art::Gradient);
-    let art = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[1].id.0;
+    let clip = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap();
+    let mask = clip.clipping_path().unwrap().id;
+    let art = clip.children().unwrap().iter().find(|c| c.id != mask).unwrap().id.0;
     run(&mut s, "paint.setFill", json!({"ids": [art], "color": "#c04020"}));
+    let group_node = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap();
+    let clipped_art = group_node.children().unwrap().iter().find(|c| c.id != mask).unwrap();
+    assert!(matches!(clipped_art.appearance.fill_paint(), vectorcraft_color::Paint::Solid { .. }), "the clipped art has a solid fill");
     run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 80}));
     check_flat_files(&mut s, &json!({"flattener": {"balance": 0}}), "solid fill, balance 0", &mut wrong);
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -246,7 +255,9 @@ fn flattening_a_cropped_linear_gradient_for_pdfx_keeps_it_a_gradient() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     for mode in ["cmyk", "rgb"] {
         let (mut s, group) = cropped(mode, 400.0, Art::Gradient);
-        let art = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[1].id.0;
+        let group_children = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap();
+        let (_, mut clipped) = vectorcraft_doc::split_clipping_path(group_children).unwrap();
+        let art = clipped.next().unwrap().id.0;
         let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
         run(&mut s, "paint.setFill", json!({"ids": [art], "gradient": {"kind": "linear", "stops": stops}}));
         run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 80}));
@@ -341,6 +352,83 @@ fn flattening_art_of_a_clipping_layer_for_pdfx_keeps_the_art_under_its_hidden_pa
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A PDF/X-1a file holds an opaque image as it is, with a smaller image of the see-through panel over
+/// a part of it. Beside the panel it has the colors of a file whose whole image is drawn again, as
+/// under a panel over most of it.
+#[test]
+fn a_flat_pdf_file_keeps_the_image_under_a_see_through_panel() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for mode in ["rgb", "cmyk"] {
+        let file = |height: f64, downsample: &str| {
+            let (mut s, _) = cropped(mode, 400.0, Art::Image { see_through: false });
+            run(&mut s, "shape.rectangle", json!({"x": 60, "y": 55, "width": 60, "height": height}));
+            run(&mut s, "paint.setFill", json!({"color": "#ffffff"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            run(&mut s, "transparency.set", json!({"opacity": 50}));
+            let color = json!({"downsample": downsample, "ppi": 72, "abovePpi": 2400, "compression": "zip"});
+            let settings = json!({"standard": "pdfX1a", "compression": {"color": color}});
+            let flat = read_back(&mut s, &settings);
+            let mut images = vec![];
+            flat.walk(|n| {
+                if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                    images.push((im.width, im.height, n.geometric_bounds().unwrap()));
+                }
+            });
+            assert_eq!(lost(&drawn(&s.doc().unwrap().doc), &drawn(&flat)), 0, "{mode}, {height} pt");
+            (images, drawn(&flat))
+        };
+
+        let (images, kept) = file(20.0, "none");
+        let (redrawn_images, redrawn) = file(45.0, "none");
+        // The placed image has 72 ppi and stays below the downsampling threshold.
+        let (with_downsampling, _) = file(20.0, "average");
+
+        let [(width, height, _), (.., panel)] = images.as_slice() else { panic!("{mode}: {images:?}") };
+        assert_eq!((*width, *height), (240, 160), "{mode}: the pixels of the image");
+        assert!(panel.width() < 62.0 && panel.height() < 22.0, "{mode}: only the panel is drawn again: {panel:?}");
+        assert_eq!(with_downsampling, images, "{mode}: average downsampling");
+        assert_eq!(redrawn_images.len(), 1, "{mode}: {redrawn_images:?}");
+        // Beside both panels and in both.
+        let shown = [(54, 60), (125, 75), (90, 106), (80, 65)].map(|(x, y)| (kept.pixel(x, y), redrawn.pixel(x, y)));
+        for (a, b) in shown {
+            let difference = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(difference <= 3, "{mode}: {shown:?}");
+        }
+    }
+}
+
+/// A PDF 1.3 file that keeps CMYK numbers in another CMYK profile converts an image that carries the
+/// document's CMYK profile, but not the image of the see-through panel over it. So that image is
+/// drawn again as a whole, and one without a profile, or in a file in the document's profile, stays.
+#[test]
+fn a_flat_pdf_file_draws_an_image_again_that_it_would_convert_alone() {
+    use vectorcraft_color::cms;
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (own, other) = (cms::active_settings().cmyk, cms::FOGRA52_CMYK.to_string());
+    let icc = cms::active().cmyk_icc_bytes().unwrap();
+    for (tagged, destination, count) in [(true, &other, 1), (false, &other, 2), (true, &own, 2)] {
+        let (mut s, _) = cropped("cmyk", 400.0, Art::Image { see_through: false });
+        let inks = vectorcraft_doc::cmyk::Inks::new(240, 160, [200, 30, 0, 10].repeat(240 * 160)).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&inks, tagged.then_some(&*icc)).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let keys: Vec<_> = doc.images.keys().cloned().collect();
+        let [key] = keys.as_slice() else { panic!("{keys:?}") };
+        doc.images.insert(key.clone(), blob);
+        run(&mut s, "shape.rectangle", json!({"x": 60, "y": 55, "width": 60, "height": 20}));
+        run(&mut s, "paint.setFill", json!({"color": "#ffffff"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let color = json!({"downsample": "none", "compression": "zip"});
+        let output = json!({"conversion": "preserveNumbers", "destination": destination});
+
+        let flat = read_back(&mut s, &json!({"compatibility": "1.3", "compression": {"color": color}, "output": output}));
+
+        let mut images = 0;
+        flat.walk(|n| images += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Image(_))));
+        assert_eq!(images, count, "with a profile: {tagged}, {destination}");
+    }
 }
 
 /// Documents in which no clip group hides art export the same bytes as they did when the
@@ -469,7 +557,7 @@ fn flattening_for_pdfx_keeps_the_art_of_a_clipping_layer_over_its_clipping_path_
     let mut wrong = vec![];
     for mode in ["cmyk", "rgb"] {
         let (mut s, layer) = clipping_layer_over_a_rectangle(mode);
-        let clip = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(layer)).unwrap().children().unwrap()[0].id.0;
+        let clip = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(layer)).unwrap().clipping_path().unwrap().id.0;
         run(&mut s, "paint.setFill", json!({"ids": [clip], "color": "#ffdd00"}));
         let reference = drawn(&read_back(&mut s, &json!({})));
         for flat in FLAT_FILES {

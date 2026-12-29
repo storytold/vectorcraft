@@ -58,8 +58,8 @@ use egui::{Color32, Rect, Stroke, pos2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_ui_dialogs::drawing_options::{check_param, choice_param};
 
-use super::dxf_options::{check_param, choice_param};
 use super::form;
 use super::host::open_held;
 use crate::{VectorcraftApp, io};
@@ -461,11 +461,11 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
             .shown(acceleration.is_some()),
         optional("bladeOffset", tl!("Blade Offset (mm):"), (0.0, 2.0), 0.9, 2).shown(language.blade_offset && !pen),
         optional("toolDepth", tl!("Blade Depth:"), depth.unwrap_or((1.0, 10.0)), depth.map_or(1.0, |r| r.0), 0).shown(depth.is_some()),
-        Param::new("passes", tl!("Passes:"), ParamKind::int(Some(1), Some(10), 1)),
+        Param::new("passes", tl!("Passes:"), ParamKind::int(Some(1), Some(10), 1)).beside_next(),
         number("overcut", tl!("Overcut (mm):"), 0.0, (0.0, 2.0), 2),
         Param::section(tl!("Layout")),
         choice_param("origin", tl!("Place By:"), [("corner", "Top-Left Corner"), ("center", "Center")]),
-        number("positionX", tl!("X (mm):"), 0.0, (-100_000.0, 100_000.0), 2),
+        number("positionX", tl!("X (mm):"), 0.0, (-100_000.0, 100_000.0), 2).beside_next(),
         number("positionY", tl!("Y (mm):"), 0.0, (-100_000.0, 100_000.0), 2).tooltip(if language.id == "hpgl" {
             tl!("Y places the cut down from the media's top edge. HP-GL writes Y up from the media's bottom edge when Media Length is set, else from the cut's bottom edge, so without Media Length Y does not move the cut in the file.")
         } else if language.id.starts_with("camm") {

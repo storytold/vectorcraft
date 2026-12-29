@@ -503,7 +503,7 @@ fn paths_and_objects_that_are_part_of_live_art_or_a_clipping_path_stay_where_the
     let clip = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
     assert!(err(&mut s, json!({"path": mask.0, "ids": [left.0]})).contains("a clipping path can't take objects"));
     assert!(err(&mut s, json!({"path": path.0, "ids": [mask.0]})).contains("a clipping path can't be attached to a path"));
-    assert_eq!(s.doc().unwrap().doc.node(clip).unwrap().children().unwrap().first().map(|c| c.id), Some(mask));
+    assert_eq!(s.doc().unwrap().doc.node(clip).unwrap().clipping_path().map(|c| c.id), Some(mask));
     // The art the clipping path clips, and a compound path's member as an object, still attach.
     let g = attach(&mut s, path, &[left, middle, member, art], json!({}));
     let rec = s.doc().unwrap().doc.node(g).unwrap().extras().objects_on_path.as_deref().cloned().unwrap();
@@ -568,6 +568,25 @@ fn space_sets_the_distance_between_the_objects_in_one_undo_step() {
     s.execute("object.objectsOnPath.options", &json!({"spacing": "auto", "start": 0})).unwrap();
     assert_eq!(space(&s, g), (None, 0.0));
     assert_eq!(center(&s, right).x - center(&s, left).x, 300.0, "Auto spreads them to the end again");
+}
+
+#[test]
+fn options_with_an_unusable_pivot_or_rotate_change_nothing() {
+    let mut s = session();
+    let ([left, middle, right], path) = squares_and_line(&mut s);
+    attach(&mut s, path, &[left, middle, right], json!({}));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (bad, field) in [
+        (json!({"pivot": 9, "spacing": 10}), "`pivot`"),
+        (json!({"pivot": "top", "spacing": 10}), "`pivot`"),
+        (json!({"rotate": "x", "spacing": 10}), "`rotate`"),
+    ] {
+        let error = s.execute("object.objectsOnPath.options", &bad).unwrap_err().to_string();
+        assert!(error.contains(field), "{bad}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{bad}");
+    }
 }
 
 #[test]

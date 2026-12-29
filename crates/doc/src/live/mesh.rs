@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
-use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
+use super::envelope::{CornerAxes, EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
     Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, NodeKind, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2,
@@ -220,12 +220,26 @@ impl Coons {
         Self::top_object(path, corners).map(|(patch, _)| patch)
     }
 
-    /// The anchors the corners of [`Self::from_top_object`] lie on, as a saved file would give
+    /// [`Self::from_top_object`] as it is in the axes `frame` (a linear map to the document), where
+    /// corners are found too ([`super::CornerAxes::frame`]). `None`: in the page's axes.
+    pub fn from_top_object_in(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<Self> {
+        let Some(frame) = frame else { return Self::from_top_object(path, corners) };
+        let mut c = Self::from_top_object(&path.transformed(frame.inverse()), corners)?;
+        for p in [&mut c.top, &mut c.right, &mut c.bottom, &mut c.left].into_iter().flatten() {
+            *p = frame * *p;
+        }
+        Some(c)
+    }
+
+    /// The anchors the corners of [`Self::from_top_object_in`] lie on, as a saved file would give
     /// them: `corners` when they fit the outline, else those found from it. The patch is the same
     /// with them. `None` when a corner lies between two anchors, two corners share one, the found
     /// corners don't run in the patch's direction, or the outline has too few points to have corners.
-    pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>) -> Option<[u32; 4]> {
-        Self::top_object(path, corners)?.1
+    pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<[u32; 4]> {
+        match frame {
+            Some(frame) => Self::top_object(&path.transformed(frame.inverse()), corners)?.1,
+            None => Self::top_object(path, corners)?.1,
+        }
     }
 
     /// [`Self::from_top_object`] and the anchors its corners lie on ([`Self::top_object_corners`]).
@@ -1400,6 +1414,20 @@ impl GradientMesh {
             .to_point()
     }
 
+    /// How much patch (r, c) spreads its local (u, v) out there, as an area with a sign (the
+    /// determinant of the derivative of [`Self::eval`]). The sign changes where the patch turns over.
+    pub(crate) fn turn_at(&self, (r, c): (usize, usize), u: f64, v: f64) -> f64 {
+        use craft_geom::kurbo::ParamCurveDeriv;
+        let (rows, cols) = ([self.edge_u(r, c), self.edge_u(r + 1, c)], [self.edge_v(r, c), self.edge_v(r, c + 1)]);
+        // The derivative at `t` along the edges `with`, `s` of the way from the first to the second.
+        // The edges `across` join their starts and their ends.
+        let along = |with: [CubicBez; 2], across: [CubicBez; 2], t: f64, s: f64| {
+            let [near, far] = with.map(|edge| edge.deriv().eval(t).to_vec2() - (edge.p3 - edge.p0));
+            (1.0 - s) * near + s * far + (across[1].eval(s) - across[0].eval(s))
+        };
+        along(rows, cols, u, v).cross(along(cols, rows, v, u))
+    }
+
     /// Returns the bilinear color and opacity of patch (r, c) at local (u, v).
     /// The swatch mix uses only corners with positive weight. It requires a swatch link, and each
     /// contributing corner must either share that swatch and color model or be unlinked paper
@@ -2249,7 +2277,7 @@ pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine) -
             let (rows, cols) = (*rows as usize, *cols as usize);
             Box::new(move |u: f64, v: f64| grid_eval(rows, cols, points, u, v))
         }
-        EnvelopeKind::TopObject { path, corners } => match Coons::from_top_object(path, *corners) {
+        EnvelopeKind::TopObject { path, corners, axes } => match Coons::from_top_object_in(path, *corners, axes.and_then(CornerAxes::frame)) {
             Some(co) => Box::new(move |u: f64, v: f64| co.eval(u, v)),
             None => Box::new(flat),
         },

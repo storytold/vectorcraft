@@ -515,6 +515,31 @@ impl ArtBrush {
             _ => (self.width, self.width),
         }
     }
+
+    /// The base width (%) without pen samples, before applying any active width profile.
+    pub fn unrecorded_width(&self, stroke: &StrokeLayer) -> f64 {
+        if warp::active_profile(stroke).is_some() {
+            return self.width;
+        }
+        let (light, heavy) = self.width_range();
+        (light + heavy) / 2.0
+    }
+
+    /// Does the pen recording of `stroke` change the drawn width? A stroke without one is drawn half
+    /// way between the two widths, and one that follows its width profile doesn't read the recording.
+    pub fn moved_by_recording(&self, stroke: &StrokeLayer) -> bool {
+        let (light, heavy) = self.width_range();
+        let Some(mode) = self.width_mode.filter(|_| warp::active_profile(stroke).is_none()) else { return false };
+        // A round nib as wide as the art moves with the same samples.
+        let nib = Calligraphic {
+            angle: 0.0,
+            roundness: 100.0,
+            size: (light + heavy) / 2.0,
+            variation: [0.0, 0.0, (heavy - light).abs() / 2.0],
+            modes: Some([Variation::Fixed, Variation::Fixed, mode]),
+        };
+        nib.moved_by_recording(stroke)
+    }
 }
 
 impl Default for ArtBrush {
@@ -863,12 +888,13 @@ impl Brush {
             c.get("method").and_then(serde_json::Value::as_str) == Some("hueShift") && c.get("key").is_none_or(serde_json::Value::is_null)
         });
         if keyless {
-            // Read the art with the colorization field left out.
+            // Read the art with the colorization field left out. The read below counts what the art loses.
             let mut plain = v.clone();
             if let Some(o) = plain.as_object_mut() {
                 o.remove("colorization");
             }
-            let b = Brush::from_value(plain)?;
+            let (b, _) = vectorcraft_doc::lost::counting(|| Brush::from_value(plain));
+            let b = b?;
             let key = art_colors(b.art()).first().copied().unwrap_or(vectorcraft_color::Color::BLACK);
             if let Some(c) = v.get_mut("colorization").and_then(serde_json::Value::as_object_mut) {
                 c.insert("key".into(), serde_json::to_value(key)?);
@@ -2015,7 +2041,8 @@ pub fn contour_pieces(
 
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
 /// 0, and never draw a brushed stroke (so they never recurse): their own strokes carry no brush,
-/// and what they draw by name that would draw one is left out ([`leave_out_brushed`]).
+/// and what they draw by name that would draw one is left out ([`leave_out_brushed`]). The clipping
+/// path of each clip in them is on top, marked, as in a document.
 /// Stroke-level opacity/blend are the caller's job (`StrokeLayer::opacity`). The stroke's own
 /// brush settings ([`StrokeLayer::brush_options`]) replace the brush's values
 /// ([`Brush::with_stroke_options`]); settings that do not read draw the brush as it is.
@@ -2302,6 +2329,10 @@ fn stroke_pieces_at(
     match room {
         warp::Room::Objects { known, .. } => leave_out_brushed(doc, &mut out, known),
         warp::Room::All | warp::Room::Size(_) | warp::Room::SizeWithLines(_) => leave_out_brushed(doc, &mut out, &mut Known::new()),
+    }
+    // As art in a document: each clip's clipping path on top, marked, wherever the brush keeps it.
+    for n in out.iter_mut().filter(|n| n.children().is_some() || n.extras().mask.is_some()) {
+        n.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     }
     let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
     if let Some(plate) = plate.filter(|plate| overprints && plate.has_source_symbols()) {

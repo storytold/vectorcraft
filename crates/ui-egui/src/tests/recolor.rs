@@ -1687,13 +1687,11 @@ fn a_swatch_picked_for_a_row_links_the_art_to_it_without_a_library() {
         // A process swatch gives the row its color alone.
         let swatch = linked.then(|| json!({"name": "Ink", "library": "document"}));
         assert_eq!(field(&r, "rows")[row].get("swatch").cloned(), swatch, "{kind}: the row keeps a global or spot swatch");
-        if linked {
-            assert_eq!(
-                vectorcraft_engine::cmd::color_value(&field(&r, "rows")[row]["to"]).map(|c| ColorKey::of(&c)),
-                Some(ColorKey::of(&Color::cmyk(0.0, 1.0, 0.0, 0.0))),
-                "{kind}: the row's new color is the swatch's, in its own model"
-            );
-        }
+        assert_eq!(
+            vectorcraft_engine::cmd::color_value(&field(&r, "rows")[row]["to"]).map(|c| ColorKey::of(&c)),
+            Some(ColorKey::of(&Color::cmyk(0.0, 1.0, 0.0, 0.0))),
+            "{kind}: the row's new color is the swatch's, in its own model"
+        );
         r.confirm().unwrap();
         let app = r.app();
 

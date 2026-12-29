@@ -344,11 +344,8 @@ fn set_nested_picks(app: &mut VectorcraftApp, ids: Vec<u64>) {
 /// the layer tree picked in the panel.
 fn selected_links(app: &VectorcraftApp) -> Vec<u64> {
     let mut ids = selected_images(app);
-    for id in nested_picks(app) {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
+    let mut listed: HashSet<u64> = ids.iter().copied().collect();
+    ids.extend(nested_picks(app).into_iter().filter(|id| listed.insert(*id)));
     ids
 }
 
@@ -734,18 +731,28 @@ pub(crate) fn unembed_several(app: &mut VectorcraftApp, ids: Vec<u64>) -> Result
 }
 
 /// The UI commands `links.editOriginal` (open the linked file in its app) and `links.reveal`
-/// (show it in its folder) for image `id` (default: the selected linked image) → `{path}`.
+/// (show it in its folder) take a non-negative integer image `id`. A missing or null `id` uses
+/// the selected linked image. Both return `{path}` where the file was found, which can differ
+/// from the path the document stores.
 pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Result<Value, String> {
-    let id = p.get("id").and_then(Value::as_u64).or_else(|| {
-        let list = app.session.execute("links.list", &json!({})).ok()?;
-        let sel = selected_images(app);
-        ids(&selected_rows(&list, &sel), |r| r["linked"] == true).first().copied()
-    });
+    let id = match p.get("id") {
+        None | Some(Value::Null) => app.session.execute("links.list", &json!({})).ok().and_then(|list| {
+            let sel = selected_images(app);
+            ids(&selected_rows(&list, &sel), |r| r["linked"] == true).first().copied()
+        }),
+        Some(value) => Some(value.as_u64().ok_or_else(|| format!("`id` is {value}, expected a non-negative integer object id"))?),
+    };
     let info = app.session.execute("links.info", &json!({ "id": id })).map_err(|e| e.to_string())?;
-    let path = info["path"].as_str().ok_or("select a linked image: an embedded one has no file")?.to_string();
-    if info["status"] == "missing" {
-        return Err(format!("{path} can't be found: relink it first"));
+    if info["status"] == "embedded" {
+        return Err("select a linked image: an embedded one has no file".into());
     }
+    // A file that is there and can't be read is missing too.
+    let found = info["id"].as_u64().filter(|_| info["status"] != "missing").and_then(|id| app.session.linked_file(id));
+    let Some(path) = found else {
+        // Link Info leaves out a path that the caller may not be shown.
+        let name = info["path"].as_str().or_else(|| info["fileName"].as_str()).unwrap_or_default();
+        return Err(format!("{name} can't be found: relink it first"));
+    };
     // A placed document's file opens here, in a new tab: saving it updates this document.
     if !reveal && info["document"] == true {
         let opened = app.run("document.open", json!({ "path": path }))?;
@@ -754,11 +761,11 @@ pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Re
         return Ok(json!({ "path": path }));
     }
     if reveal {
-        crate::io::reveal_path(app, &path)?;
+        crate::io::reveal_path(app, "links.reveal", &path)?;
     } else {
         app.refuse_automation("links.editOriginal")?;
         openable_original(&path)?;
-        crate::io::open_original(app, &path)?;
+        crate::io::open_original(app, "links.editOriginal", &path)?;
     }
     Ok(json!({ "path": path }))
 }
@@ -855,7 +862,7 @@ fn file_tip(r: &Value) -> String {
         "missing" => crate::i18n::fmt(tl!("Missing: {path}"), &[("path", path)]),
         "modified" => crate::i18n::fmt(tl!("Modified since it was read: {path}"), &[("path", path)]),
         "embedded" => tl!("Embedded").into(),
-        _ => path.to_string(),
+        _ => format!("{} {path}", crate::i18n::colon(tl!("Linked"))),
     };
     let tip = if r["dcsTransparency"] == true {
         format!("{tip}\n{}", tl!("Transparent, or overlaps transparent objects: check its separations"))
@@ -1110,7 +1117,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     }
                 });
                 if let Some(page) = r["page"].as_u64() {
-                    row = row.trailing(page.to_string());
+                    row = row.trailing_named(page.to_string(), format!("{} {page}", crate::i18n::colon(tl!("Page"))));
                 }
                 if r["dcsTransparency"] == true {
                     row = row.trailing_icon(IconId::new("warning"), tip.clone());
@@ -1351,7 +1358,7 @@ fn link_info(ui: &mut Ui, app: &VectorcraftApp, info: Option<(u64, &Value)>, uni
         if let Some(l) = i["location"].as_str() {
             // Show in Folder for the image shown here: off while its file is missing and without a
             // file manager (the web).
-            let can_reveal = i["path"].is_string() && i["status"] != "missing" && app.services.reveal.is_some();
+            let can_reveal = i["path"].is_string() && i["status"] != "missing" && crate::io::can_reveal(app);
             // Keep the translated caption from taking the compound row's path width.
             Field::new(tl!("Location")).layout(FieldLayout::Above).value(l.to_string()).show(ui, |ui, _| {
                 Row::new().fill_width().show(ui, |ui, _| {

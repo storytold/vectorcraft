@@ -84,7 +84,7 @@ impl<'a> RepeatExpansion<'a> {
     pub fn new(placed: &'a mut HashSet<NodeId>) -> Self {
         Self {
             placed,
-            copies_left: vectorcraft_doc::live::MAX_GENERATED,
+            copies_left: vectorcraft_doc::live::max_generated(),
             symbols_left: crate::symbols::MAX_EXPAND_NODES as u64,
             linked_sampled_symbols: Vec::new(),
             painting: false,
@@ -240,9 +240,9 @@ impl<'a> RepeatExpansion<'a> {
         // `art` need not be in `d`, so what is around its members is known only here.
         let _marks = vectorcraft_render::effects::holds_pathfinder(art).then(vectorcraft_doc::intertwine::MarkRaised::enter);
         // The art that a clip group clips is in no clipping path, as in `settle_object_pieces`.
-        let clips = art.clips();
+        let clip_at = art.clipping_path_index();
         for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
-            let clipping = if clips { index == 0 } else { clipping };
+            let clipping = clip_at.map_or(clipping, |at| at == index);
             self.expand_settled(d, Arc::make_mut(child), (clipping, builds && !clipping), label)?;
         }
         Ok(())
@@ -308,12 +308,12 @@ impl<'a> RepeatExpansion<'a> {
             *art = self.copies(d, art, &mut HashMap::new())?;
             self.keep_look(d, art);
         }
-        // Every child but the first has the same place.
-        let scope = self.scope;
-        let first = (clip.child(art, 0), scope.child(art, 0));
-        let rest = (clip.child(art, 1), scope.child(art, 1));
+        // Every child but a clipping path has the same place.
+        let (scope, clip_at) = (self.scope, art.clipping_path_index());
+        let path = (clip.member(art, true), scope.member(art, true));
+        let rest = (clip.member(art, false), scope.member(art, false));
         for (i, child) in art.children_mut().into_iter().flatten().enumerate() {
-            let (clip, scope) = if i == 0 { first } else { rest };
+            let (clip, scope) = if clip_at == Some(i) { path } else { rest };
             self.scope = scope;
             self.finish_copies(d, Arc::make_mut(child), (nested, check_paint), placed_depth + 1, final_ids, clip)?;
         }

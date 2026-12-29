@@ -10,4 +10,5 @@ pub(crate) use vectorcraft_ui_egui::panels::layers::*;
 mod tests;
 mod tests_columns;
 mod tests_drop;
+mod tests_opacity;
 mod tests_reveal;

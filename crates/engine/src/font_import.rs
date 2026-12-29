@@ -652,6 +652,7 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
     }
     settings["features"] = json!(features);
     doc.unknown.insert(KEY.into(), settings);
+    doc.recenter_canvas();
     Ok(doc)
 }
 
@@ -806,7 +807,7 @@ fn read_input(command: &str, fields: &Map<String, Value>) -> crate::Result<Vec<u
 mod tests {
     use super::face::Outline;
     use super::*;
-    use crate::font_export::{GlyphMetrics, Letters, collect, export};
+    use crate::font_export::{GlyphMetrics, Letters, LocalizedField, LocalizedName, collect, export};
     use skrifa::{
         FontRef, GlyphId, MetadataProvider,
         instance::{LocationRef, Size},
@@ -998,6 +999,45 @@ mod tests {
         assert!(font.picture(0, &FontGlyph::Character('A')).is_some());
         assert!(font.picture(0, &FontGlyph::Character(' ')).is_none());
         assert!(font.picture(0, &FontGlyph::Named("A".into())).is_none());
+        Ok(())
+    }
+
+    /// A German name comes before the US English one in a font file, and an Esperanto one needs a table with language tags.
+    #[test]
+    fn an_import_takes_the_us_english_family_of_a_font_with_localized_names() -> Result<(), String> {
+        for language in ["de-DE", "eo"] {
+            let mut letters = Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]);
+            let mut features = Features::default();
+            let name = LocalizedName { language: language.into(), field: LocalizedField::Family, text: "Afiso".into() };
+            assert!(features.metadata.set_localized_name(name)?);
+            features.apply(&mut letters)?;
+            for format in ["ttf", "otf", "woff", "woff2"] {
+                let font = export(&letters, "Poster", "", format)?;
+                assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Poster", "{format} {language}");
+                let decoded = face::decoded(&font)?;
+                let decoded = FontRef::new(decoded.as_deref().unwrap_or(&font)).map_err(|error| error.to_string())?;
+                let localized = decoded.localized_strings(skrifa::string::StringId::FAMILY_NAME).find(|name| name.language() == Some(language));
+                assert_eq!(localized.map(|name| name.to_string()).as_deref(), Some("Afiso"), "{format} {language}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Half of a surrogate pair stands in the US English family name, so the readable German one is taken.
+    #[test]
+    fn an_import_passes_over_a_damaged_family_name() -> Result<(), String> {
+        let mut letters = Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]);
+        let mut features = Features::default();
+        let name = LocalizedName { language: "de-DE".into(), field: LocalizedField::Family, text: "Plakat".into() };
+        assert!(features.metadata.set_localized_name(name)?);
+        features.apply(&mut letters)?;
+        let mut font = export(&letters, "Poster", "", "ttf")?;
+        assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Poster");
+        let family: Vec<u8> = "Poster".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        while let Some(at) = font.windows(family.len()).position(|bytes| bytes == family) {
+            font[at..at + 2].copy_from_slice(&[0xd8, 0]);
+        }
+        assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Plakat");
         Ok(())
     }
 
@@ -1503,6 +1543,20 @@ mod tests {
         let path = BezPath::from_svg(svg_path).map_err(|error| error.to_string())?;
         assert!((path.bounding_box().x0 + 72.0).abs() < 0.01);
         assert!((path.control_box().x0 + 96.0).abs() < 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn import_recenters_drawing_area_on_glyph_artboards() -> std::result::Result<(), String> {
+        let path = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 Z").map_err(|error| error.to_string())?;
+        let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let letters: [char; 26] = std::array::from_fn(|i| char::from(b'A' + i as u8));
+        let source = Letters::from(letters.map(|ch| (ch, (path.clone(), 600))));
+        let bytes = export(&source, "Recenter Proof", "", "otf")?;
+        let doc = import(&bytes, chars)?;
+        assert_eq!(doc.artboards.len(), chars.len());
+        assert_eq!(doc.canvas_center, Some(doc.artboards_center()));
+        assert!(doc.artboards.iter().all(|b| doc.artboard_fits_drawing_area(b.rect)));
         Ok(())
     }
 }

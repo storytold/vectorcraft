@@ -104,10 +104,11 @@ pub fn specs() -> Vec<CommandSpec> {
 /// object in one.
 pub(crate) fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in ids {
         let group = d.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| d.node(*a).is_some_and(is_objects_on_path));
         if let Some(g) = group
-            && !out.contains(&g)
+            && seen.insert(g)
         {
             out.push(g);
         }
@@ -147,18 +148,15 @@ fn group_around(d: &Document, id: NodeId) -> Option<NodeId> {
 
 // ---------- Attach ----------
 
-/// `pivot` and `rotate` from `p`, each checked.
-fn pivot_rotate(p: &Value, cmd: &str, pivot: u8, rotate: f64) -> Result<(u8, f64)> {
+/// `pivot` and `rotate` from `p`, each checked, and `None` for one that is not given.
+fn pivot_rotate(p: &Value, cmd: &str) -> Result<(Option<u8>, Option<f64>)> {
     check_numbers(p, &["pivot", "rotate"], cmd)?;
-    let pivot = match p.get("pivot").filter(|v| !v.is_null()) {
-        None => pivot,
-        Some(v) => v.as_u64().filter(|n| *n <= 8).map(|n| n as u8).ok_or_else(|| bad(cmd, "`pivot` must be a whole number from 0 to 8"))?,
-    };
-    let rotate = match p.get("rotate").and_then(Value::as_f64) {
-        None => rotate,
-        Some(r) if r.is_finite() => r,
-        Some(_) => return Err(bad(cmd, "`rotate` must be a finite number")),
-    };
+    let whole = |v: &Value| v.as_u64().filter(|n| *n <= 8).map(|n| n as u8).ok_or_else(|| bad(cmd, "`pivot` must be a whole number from 0 to 8"));
+    let pivot = p.get("pivot").filter(|v| !v.is_null()).map(whole).transpose()?;
+    let rotate = p.get("rotate").and_then(Value::as_f64);
+    if rotate.is_some_and(|r| !r.is_finite()) {
+        return Err(bad(cmd, "`rotate` must be a finite number"));
+    }
     Ok((pivot, rotate))
 }
 
@@ -241,7 +239,8 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     let saved = s.tool_options_of(TOOL);
     let tool_pivot = saved.get("pivot").and_then(Value::as_u64).filter(|n| *n <= 8).map_or(CENTER, |n| n as u8);
     let tool_rotate = saved.get("rotate").and_then(Value::as_f64).filter(|r| r.is_finite()).map_or(0.0, |r| r.clamp(-360.0, 360.0));
-    let (pivot, rotate) = pivot_rotate(p, C, tool_pivot, tool_rotate)?;
+    let (pivot, rotate) = pivot_rotate(p, C)?;
+    let (pivot, rotate) = (pivot.unwrap_or(tool_pivot), rotate.unwrap_or(tool_rotate));
     let roots = match p.get("ids") {
         Some(_) => editable_roots(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?, C)?,
         None => selected_roots(s)?,
@@ -296,36 +295,38 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------- Options ----------
 
 /// `spacing` and `start` from `p`, each checked: `spacing` takes points (0 or more) or `"auto"`
-/// (`None`), and `start` points along the path.
-fn spacing_start(p: &Value, cmd: &str, spacing: Option<f64>, start: f64) -> Result<(Option<f64>, f64)> {
+/// (`Some(None)`), and `start` points along the path. `None` for one that is not given.
+fn spacing_start(p: &Value, cmd: &str) -> Result<(Option<Option<f64>>, Option<f64>)> {
     let spacing = match p.get("spacing").filter(|v| !v.is_null()) {
-        None => spacing,
-        Some(Value::String(a)) if a == "auto" => None,
-        Some(v) => Some(
-            v.as_f64()
-                .filter(|g| g.is_finite() && *g >= 0.0)
-                .ok_or_else(|| bad(cmd, "`spacing` must be a number of points, 0 or more, or \"auto\""))?,
-        ),
+        None => None,
+        Some(Value::String(a)) if a == "auto" => Some(None),
+        Some(v) => {
+            let points = v.as_f64().filter(|g| g.is_finite() && *g >= 0.0);
+            Some(Some(points.ok_or_else(|| bad(cmd, "`spacing` must be a number of points, 0 or more, or \"auto\""))?))
+        }
     };
-    let start = match p.get("start").filter(|v| !v.is_null()) {
-        None => start,
-        Some(v) => v.as_f64().filter(|s| s.is_finite()).ok_or_else(|| bad(cmd, "`start` must be a finite number"))?,
-    };
+    let finite = |v: &Value| v.as_f64().filter(|s| s.is_finite()).ok_or_else(|| bad(cmd, "`start` must be a finite number"));
+    let start = p.get("start").filter(|v| !v.is_null()).map(finite).transpose()?;
     Ok((spacing, start))
 }
 
 fn options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.objectsOnPath.options";
     let groups = target_groups(s, p, C)?;
-    pivot_rotate(p, C, CENTER, 0.0)?;
-    spacing_start(p, C, None, 0.0)?;
+    // Read before the edit, which ends typing in progress.
+    let (pivot, rotate) = pivot_rotate(p, C)?;
+    let (spacing, start) = spacing_start(p, C)?;
     s.edit("Objects on Path Options", |d, _| {
         for g in &groups {
             let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
             let Some(rec) = n.extras().objects_on_path.as_deref().cloned() else { continue };
-            let (pivot, rotate) = pivot_rotate(p, C, rec.pivot, rec.rotate)?;
-            let (spacing, start) = spacing_start(p, C, rec.spacing, rec.start)?;
-            n.extras_mut().objects_on_path = Some(Box::new(ObjectsOnPath { pivot, rotate, spacing, start, ..rec }));
+            n.extras_mut().objects_on_path = Some(Box::new(ObjectsOnPath {
+                pivot: pivot.unwrap_or(rec.pivot),
+                rotate: rotate.unwrap_or(rec.rotate),
+                spacing: spacing.unwrap_or(rec.spacing),
+                start: start.unwrap_or(rec.start),
+                ..rec
+            }));
         }
         Ok(())
     })?;

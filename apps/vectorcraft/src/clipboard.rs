@@ -20,7 +20,11 @@
 //!   never ended by another's.
 //!   A paste into a text field reads its text the same way, and a copy from one goes through the
 //!   eframe fork ([`publish_editor_clipboard`]).
+//! - macOS and Linux: a paste the user gives captures the clipboard's offer too, and fails when
+//!   another copy with other text replaced it before its work was done ([`offer_capture`]).
 
+#[cfg(unix)]
+use std::cell::Cell;
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -31,6 +35,8 @@ use craft::platform::clipboard::{
 };
 use vectorcraft_engine::cmd::clipboard::{BITMAP, COPIES, FILE_HEAD, Flavour, PNG, TEXT, file_flavour};
 use vectorcraft_ui_egui::sysclip::{CLIPBOARD_LIMITS, FORMATS_ONLY};
+#[cfg(unix)]
+use vectorcraft_ui_egui::sysclip::{CaptureOffer, OfferState};
 #[cfg(windows)]
 use vectorcraft_ui_egui::sysclip::{ClipboardReadError, DeferredClipboardRead};
 
@@ -44,6 +50,42 @@ pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -
     Box::new(Clipboard::new(SystemClipboard::new().decoder(decode_png).with_wayland_display(window)))
 }
 
+#[cfg(unix)]
+thread_local! {
+    /// Whether the last deferred read on this thread took a copied file ([`OfferState::File`]).
+    static TOOK_FILE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Captures the clipboard's offer as a paste is given (`Services::clipboard_offer`). On Linux,
+/// tracks offers on `window`'s Wayland connection when it has one. A paste given before the first
+/// offer is seen captures nothing.
+#[cfg(unix)]
+pub(crate) fn offer_capture(window: Option<std::sync::Arc<winit::window::Window>>) -> CaptureOffer {
+    let mut tracker = SystemClipboard::new().with_wayland_display(window);
+    tracker.track_offers();
+    Box::new(move || {
+        let offer = tracker.capture_offer()?;
+        Some(Box::new(move || {
+            if TOOK_FILE.replace(false) {
+                return OfferState::File;
+            }
+            let mut system = SystemClipboard::new();
+            let replaced = matches!(system.read_files_from(&offer, MAX_URIS), Err(ClipboardError::Changed));
+            offer_state(replaced, &mut system)
+        }))
+    })
+}
+
+/// What became of an offer that was `replaced` or not, with the text now on `system`. An app can take
+/// its copy off the clipboard once it is read: a clipboard that holds nothing has no other copy.
+#[cfg(unix)]
+fn offer_state(replaced: bool, system: &mut impl ClipboardBackend) -> OfferState {
+    if !replaced || system.formats().is_empty() {
+        return OfferState::Kept;
+    }
+    OfferState::Replaced(system.read(&[TEXT], CLIPBOARD_LIMITS.text_bytes).ok().flatten().map(|text| text.data))
+}
+
 /// The macOS general pasteboard's change count (`Services::clipboard_changes`).
 #[cfg(target_os = "macos")]
 pub(crate) use mac::change_count;
@@ -54,9 +96,9 @@ pub(crate) use win::{
 #[cfg(windows)]
 pub use win::{check_clipboard, prepare_paste};
 
-/// The pixels of a PNG Copy offers, from which the system clipboard makes the platform's bitmap
-/// formats.
-fn decode_png(png: &[u8]) -> Option<ClipboardImage> {
+/// The pixels of a PNG Copy or a drag into another app offers, from which the platform's bitmap formats
+/// are made.
+pub(crate) fn decode_png(png: &[u8]) -> Option<ClipboardImage> {
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.to_rgba8();
     Some(ClipboardImage { width: img.width(), height: img.height(), rgba: img.into_raw() })
 }
@@ -139,12 +181,22 @@ impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
         });
         if paths.is_empty() {
             let rest = after_files(rest, file_error.clone())?;
-            return Ok(rest.map(|work| Box::new(move || after_files(work(), file_error)) as TryLaterRead));
+            return Ok(rest.map(|work| -> TryLaterRead {
+                Box::new(move || {
+                    #[cfg(unix)]
+                    TOOK_FILE.set(false);
+                    after_files(work(), file_error)
+                })
+            }));
         }
         let mimes: Vec<String> = mimes.iter().map(|&m| m.to_owned()).collect();
         Ok(Some(Box::new(move || {
+            #[cfg(unix)]
+            TOOK_FILE.set(false);
             let mimes: Vec<&str> = mimes.iter().map(String::as_str).collect();
             if let Some(f) = copied_file(paths, &mimes) {
+                #[cfg(unix)]
+                TOOK_FILE.set(true);
                 return bounded(f, limit).map(Some);
             }
             after_files(rest.and_then(|work| work.map_or(Ok(None), |work| work())), file_error)
@@ -1129,6 +1181,9 @@ mod tests {
                 None => Ok(self.files.clone()),
             }
         }
+        fn formats(&mut self) -> Vec<String> {
+            self.flavors.iter().map(|f| f.mime.to_string()).collect()
+        }
         fn has(&mut self, mimes: &[&str]) -> bool {
             mimes
                 .iter()
@@ -1256,6 +1311,48 @@ mod tests {
         assert_eq!((read.flavor.mime.as_ref(), read.text.as_deref()), (PNG, Some(&b"https://example.com/a.png"[..])));
         assert_eq!(cb.system.asked_with_text, [vec![PNG.to_owned(), BITMAP.to_owned()]]);
         assert_eq!(cb.system.file_reads, 0, "the copied files are not listed");
+    }
+
+    /// A replaced offer comes with the text of the copy that replaced it, or none beside a copy
+    /// without text. A clipboard that was emptied holds no other copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_offer_gives_the_text_copied_since() {
+        let holding = |flavors| Fake { flavors, ..Fake::default() };
+        let text = || Flavor::new(TEXT, b"New".to_vec());
+        assert_eq!(offer_state(false, &mut holding(vec![text()])), OfferState::Kept);
+        assert_eq!(offer_state(true, &mut holding(vec![text()])), OfferState::Replaced(Some(b"New".to_vec())));
+        assert_eq!(offer_state(true, &mut holding(vec![Flavor::new(PNG, png(2, 2))])), OfferState::Replaced(None));
+        assert_eq!(offer_state(true, &mut holding(vec![])), OfferState::Kept);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deferred_read_records_whether_it_took_a_copied_file() {
+        let d = dir("took-file");
+        let (notes, art) = (d.path().join("notes.txt"), d.path().join("art.svg"));
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+        std::fs::write(&notes, "not art").unwrap();
+        std::fs::write(&art, svg).unwrap();
+        let mut cb = fake_clipboard(Fake { files: Some(vec![art]), flavors: vec![Flavor::new(TEXT, b"words".to_vec())], ..Fake::default() });
+
+        let read = cb.try_read_later(&PASTE_ORDER, u64::MAX).unwrap().unwrap();
+        assert_eq!(read().unwrap().map(|f| f.mime.to_string()).as_deref(), Some(SVG));
+        assert!(TOOK_FILE.replace(false));
+
+        let read = cb.try_read_later(&PASTE_ORDER, 1).unwrap().unwrap();
+        assert!(matches!(read(), Err(ClipboardError::TooLarge { limit: 1 })));
+        assert!(TOOK_FILE.get());
+
+        for files in [Some(vec![notes]), None] {
+            cb.system.files = files;
+            for previous in [false, true] {
+                let read = cb.try_read_later(&PASTE_ORDER, u64::MAX).unwrap().unwrap();
+                TOOK_FILE.set(previous);
+                assert_eq!(read().unwrap().map(|f| f.mime.to_string()).as_deref(), Some(TEXT));
+                assert!(!TOOK_FILE.get());
+            }
+        }
     }
 
     #[test]

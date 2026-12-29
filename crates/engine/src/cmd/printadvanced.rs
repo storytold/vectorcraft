@@ -525,8 +525,9 @@ impl<'a> CharacterOutlines<'a> {
             }
             _ => {
                 // Symbol and inline roots draw as placed. Ordinary children obey visibility.
-                let skip_clip = node.clips() && clipping_text(node).is_none();
-                for child in node.children().into_iter().flatten().skip(usize::from(skip_clip)).filter(|child| paints(child)) {
+                let skipped = node.clipping_path_index().filter(|_| clipping_text(node).is_none());
+                let members = node.children().into_iter().flatten().enumerate().filter(|(i, child)| skipped != Some(*i) && paints(child));
+                for (_, child) in members {
                     if self.reaches_characters(child, depth - 1, inline_depth, scan)? {
                         return Ok(true);
                     }
@@ -646,9 +647,9 @@ impl<'a> CharacterOutlines<'a> {
 
     fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, in_envelope: bool) -> Result<()> {
         let in_envelope = in_envelope || matches!(node.kind, NodeKind::Envelope { .. });
-        let skip = usize::from(node.clips());
+        let clip = node.clipping_path_index();
         let _shapes = effects::TypeOnOnePath::in_members_of(node);
-        for child in node.children_mut().into_iter().flatten().skip(skip) {
+        for (_, child) in node.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)) {
             self.replace(child, placed, depth, in_envelope)?;
         }
         Ok(())
@@ -825,14 +826,18 @@ impl<'a> CharacterOutlines<'a> {
     ) -> Result<T> {
         let failure = RefCell::new(None);
         let reserve = |nodes| failure.borrow().is_none() && self.charge(nodes).is_ok();
+        let held = effects::inline_graphics_held();
         let outline = |node: &Node, levels, slice_levels, clipping| {
             // Symbol instances are placed before the warp, as ordinary evaluation places them.
             let instance = matches!(node.kind, NodeKind::SymbolInstance { .. });
             if !(instance || matches!(node.kind, NodeKind::Text(_))) || (instance && clipping) || failure.borrow().is_some() {
                 return None;
             }
+            // Count inline graphics entered since this outliner was created.
+            let inline_depth = inline_depth.saturating_add(effects::inline_graphics_held().saturating_sub(held));
             let depth = OutlineDepth { in_envelope: true, in_live: false, ..depth.descend(levels, slice_levels) };
-            // An envelope bends the outlines as the canvas does, with a fill and stroke on one path.
+            // An envelope or a geometry effect reshapes the outlines as the canvas does, with a fill and
+            // stroke on one path.
             let _shapes = effects::TypeOnOnePath::enter();
             // Transfer the enclosing effects after warping. Outlining records which filled
             // pieces came from character strokes so they still take the instance's stroke effects.
@@ -876,11 +881,11 @@ impl<'a> CharacterOutlines<'a> {
             *node = Arc::new(separated);
             return Ok(());
         }
-        let skip = usize::from(node.clips());
+        let clip = node.clipping_path_index();
         if node.children().is_some()
             && let Some(children) = Arc::make_mut(node).children_mut()
         {
-            for child in children.iter_mut().skip(skip) {
+            for (_, child) in children.iter_mut().enumerate().filter(|(i, _)| clip != Some(*i)) {
                 outline(child)?;
             }
         }
@@ -938,8 +943,8 @@ impl<'a> CharacterOutlines<'a> {
 
 /// A clipping text's glyph region and painted artwork must be processed separately.
 fn clipping_text(node: &Node) -> Option<&Node> {
-    let first = node.children()?.first()?;
-    (node.clips() && first.visible && first.clips_as_type()).then_some(first)
+    let clip = node.clipping_path()?;
+    (clip.visible && clip.clips_as_type()).then_some(clip)
 }
 
 /// Leave guides out of `nodes`: guide paths (the renderer draws them; they never print) and ruler

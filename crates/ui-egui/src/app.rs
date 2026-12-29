@@ -52,7 +52,7 @@ mod prefs;
 mod tests;
 pub(crate) mod view;
 
-pub(crate) use control::DialogWork;
+pub(crate) use control::{DialogWork, TypedText};
 pub use fonts::MAX_RECENT_FONTS;
 
 /// VectorCraft as the framework's services know it: the settings id, the name and the version.
@@ -201,7 +201,9 @@ impl VectorcraftApp {
                 hover_outline: Default::default(),
                 grab: None,
                 kept_copy: false,
+                moves_patterns: false,
                 carry_target: None,
+                drag_out: Default::default(),
                 type_places: Default::default(),
                 carry_cursor: None,
                 last_drag: None,
@@ -288,6 +290,8 @@ impl VectorcraftApp {
             context: 0,
             ui_ctx: None,
             #[cfg(not(target_arch = "wasm32"))]
+            home_previews: None,
+            #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
             frame_rate: Default::default(),
             hover_doc: None,
@@ -318,7 +322,6 @@ impl VectorcraftApp {
             plugin_runs: Default::default(),
             placing: Default::default(),
             trace_runs: Default::default(),
-            ai_enlarge: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
@@ -326,10 +329,6 @@ impl VectorcraftApp {
             retype_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            artcraft_account: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            artcraft_generate: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
             font_library: Default::default(),
@@ -453,6 +452,12 @@ impl VectorcraftApp {
             // A link put in the file's place after its path was checked is checked where it leads.
             let checked = |file: crate::OpenedFile| file_access::check_read_opened(file.real.as_deref()).map(|()| file);
             s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p)).and_then(checked)));
+        }
+        if let Some(open) = s.open_source.take() {
+            s.open_source = Some(Box::new(move |p: &str| {
+                file_access::check_read(p).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+                open(p)
+            }));
         }
         if let Some(read_head) = s.read_head.take() {
             s.read_head = Some(Box::new(move |p: &str, max: usize| file_access::check_read(p).and_then(|()| read_head(p, max))));
@@ -661,13 +666,9 @@ impl VectorcraftApp {
         // The output collects every pass of the last frame, so each fired command runs once here
         // whatever number of passes fired it.
         if let Some(ctx) = self.ui_ctx.clone() {
-            #[cfg(not(target_arch = "wasm32"))]
-            crate::artcraft_account::relays(self, true);
             for fired in &out.fired {
                 shortcuts::run_fired(self, &ctx, fired);
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            crate::artcraft_account::relays(self, false);
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
@@ -688,22 +689,23 @@ impl VectorcraftApp {
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
         // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
+        let canvas = self.canvas_of(None);
+        let is_large = !canvas.is_infinite() && self.session.active().is_some_and(|d| d.doc.is_large_canvas());
         let mut root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
         root.values.set(theme::active_look(&self.session.prefs, self.ui_ctx.as_ref()));
-        // The current window's document sets the zoom range: an infinite canvas zooms further.
-        let canvas = self.canvas_of(None);
-        if canvas.is_infinite() {
-            root.values.set(view::zoom_scheme(self.print_ppi(), native_ppp, canvas));
+        // The current window's document sets the zoom range: an infinite or Large Canvas zooms further.
+        if canvas.is_infinite() || is_large {
+            root.values.set(view::zoom_scheme(self.print_ppi(), native_ppp, canvas, is_large));
         }
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
 
     /// What the window's close button (or the system quitting the app) does, from `embed::logic`:
-    /// it waits for a running script to be asked and for a file dialog's sheet, and asks about a picture
-    /// being made with ArtCraft. While files are being written in the background the window stays, and
-    /// Quit goes on in a later frame ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge
-    /// being computed and asks about unsaved documents. With nothing to ask, the window closes and no
-    /// recovery copies are left behind. After Quit Without Waiting it closes at once and the copies stay.
+    /// it waits for a running script to be asked and for a file dialog's sheet. While files are being
+    /// written in the background the window stays, and Quit goes on in a later frame
+    /// ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge being computed and asks
+    /// about unsaved documents. With nothing to ask, the window closes and no recovery copies are
+    /// left behind. After Quit Without Waiting it closes at once and the copies stay.
     pub fn close_decision(&mut self) -> CloseDecision {
         if self.close_waits.quit_now() {
             return CloseDecision::Close;
@@ -718,13 +720,6 @@ impl VectorcraftApp {
         if self.file_sheet_open() {
             self.status(file_asks::busy());
             return CloseDecision::Hold;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let by = crate::closed_docs::By::now(self);
-            if crate::artcraft_generate::asks_to_quit(self, by) {
-                return CloseDecision::Hold;
-            }
         }
         if unsaved::quit_waits(self) {
             return CloseDecision::Hold;
@@ -814,7 +809,7 @@ impl VectorcraftApp {
         // them, even if the worker below finishes them during this same tick.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clipboard.pending-at-tick"), self.clipboard_publishing.is_pending()));
         screen_color::tick(self, ctx);
-        crate::ai_enlarge::tick(self);
+        crate::color_fields::begin_frame(self, ctx);
         let script_was_running = self.session.script_running();
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
@@ -929,9 +924,6 @@ impl VectorcraftApp {
         crate::language_packs::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::fonts::tick(self);
-        crate::artcraft_account::tick(self, ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::artcraft_generate::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -962,6 +954,8 @@ impl VectorcraftApp {
         panels::asset_export::drop_deleted_presets(self);
         // Interface state loaded or merged from another window this frame brings its workspace's units.
         crate::workspaces::sync_units(self);
+        // Last, so the messages of this frame count as the start's while its work goes on.
+        crate::start_notices::poll(self);
     }
 
     /// A document that opened, closed or became active since Home was chosen replaces it.
@@ -978,6 +972,8 @@ impl VectorcraftApp {
         self.clear_stale_home();
         application_frame::float_documents(self, ui);
         if application_frame::see_through(self) && !menus::home_showing(self) {
+            #[cfg(not(target_arch = "wasm32"))]
+            canvas::pause_home_previews(self, ui);
             application_frame::empty_middle(self, ui);
             return;
         }
@@ -1014,6 +1010,10 @@ impl VectorcraftApp {
         // Tiled panes and a floating document do not draw through `canvas::show`.
         canvas::end_released_trace_hold(self, ui.ctx());
         let tiled = canvas::tiled_area(self, ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        if tiled || floats {
+            canvas::pause_home_previews(self, ui);
+        }
         let part = crate::doc_windows::docked_part(self);
         if tiled {
             crate::caught::over_part(self, ui, &part, |app, ui| app.canvas_bars(ui, floats));
@@ -1235,6 +1235,7 @@ impl VectorcraftApp {
         panels::properties::drop_unshown_tool_draft(self);
         panels::properties::close_hidden_popovers(self);
         panels::path_length::drop_unshown_draft(self);
+        chrome::drop_unshown_dim(self, &ctx);
         self.drop_formats_after_egui_copy(&ctx);
         // A command run by a menu, panel or dialog in this pass may have queued its text copy
         // after the input. Publish it now: an idle web host may have no further frame to run it in.
@@ -1297,6 +1298,11 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 /// Motion follows the system's reduced motion setting. With Contrast: System the look of an icon button that is on is
 /// Standard's here: [`VectorcraftApp::frame_input`], which has the window's context, sets the one the system asks for.
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
+    root_env_for(prefs, native_ppp, print, false)
+}
+
+/// [`root_env`] with the active document's Large Canvas mode (`large`).
+pub(crate) fn root_env_for(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>, large: bool) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
     let contrast = theme::contrast_choice(prefs);
@@ -1315,10 +1321,14 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(DrawingCursorLook::Monochrome);
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
+    // The hand of the Hand tool, of Space and of a middle-button drag is the app's own drawing.
+    root.values.set(crate::cursors::hand_pointers());
     // A brush tip too large for a cursor image, or partly under a panel, keeps its center mark in the ring's own frame.
     root.values.set(BrushTipMarks::WithRing);
     root.sizes = theme::app_sizes_for(prefs.compact_tabs);
-    root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
+    let brightness = theme::Brightness::parse(&prefs.ui_brightness).unwrap_or_default();
+    root.set_added_icons(&crate::plugin_icons::installed(brightness));
+    root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard, large));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
     // Number fields as production drew them: the value and its unit one run at the start ("720 pt"), percentages
     // whole and lengths to a thousandth of a point (357.114 pt).

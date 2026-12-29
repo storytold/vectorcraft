@@ -1294,6 +1294,50 @@ fn expanded_fills_and_strokes_leave_the_slice_on_their_group() {
     assert_eq!(holders, [NodeId(50)]);
 }
 
+/// A placement limit takes the copies that a fill's Transform effect makes of a path, and the brush art
+/// of a stroke, when Expand Appearance makes objects of them: with room for one object less, there is
+/// no art.
+#[test]
+fn expanded_fills_and_strokes_take_their_objects_from_a_placement_limit() {
+    let mut copied = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    copied.appearance.items.retain(|i| i.is_fill());
+    let mut brushed = copied.clone();
+    copied.appearance.fill_mut().unwrap().effects = vec![fx("distort.transform", json!({"moveH": 30, "copies": 9}))];
+    let stroke = StrokeLayer { brush: Some("brush".into()), ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+    brushed.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+
+    let mut d = doc_with(brushed.clone());
+    let mut called = false;
+    let mut brush = |_: &mut Document, _: &PathData, _: FillRule, _: &StrokeLayer| {
+        called = true;
+        None
+    };
+    let mut left = 0;
+    let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        assert!(expand_leaf(&mut d, &brushed, &mut brush).is_none());
+        ((), 0)
+    });
+    assert!(made.is_none());
+    assert!(!called);
+
+    let square = brushed.clone();
+    // A compound path of ten squares, and a brush that paints a group of two.
+    for (n, objects) in [(copied, 11), (brushed, 3)] {
+        for (room, fits) in [(objects, true), (objects - 1, false)] {
+            let mut d = doc_with(n.clone());
+            let mut left = room;
+            let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                let mut brush = |_: &mut Document, _: &PathData, _: FillRule, _: &StrokeLayer| {
+                    Some(Node::group(NodeId(60), vec![Arc::new(square.clone()), Arc::new(square.clone())]))
+                };
+                (expand_leaf(&mut d, &n, &mut brush), 0)
+            });
+            let art = made.and_then(|(art, _)| art);
+            assert_eq!(art.map(|art| art.count()), fits.then_some(objects), "room for {room}");
+        }
+    }
+}
+
 #[test]
 fn type_with_its_own_transform_effect_copies_stays_type() {
     if skip_without_craft_fonts() {
@@ -1612,6 +1656,41 @@ fn stacked_transform_offsets_check_reach_without_making_copies() {
     assert_eq!(COPIES_MADE.get(), 0);
 }
 
+/// A limit on copies stops a Transform effect before the path has more subpaths than the limit has
+/// objects. Copies that are only placed stop there too.
+#[test]
+fn a_limit_on_copies_stops_an_effect_before_it_makes_them() {
+    use crate::distort::{COPIES_MADE, transform};
+    use vectorcraft_doc::live::with_placement_work_limiting_copies;
+
+    let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let square = shapes::rectangle(bounds);
+    for (copies, fits) in [(3, true), (4, false)] {
+        let params = json!({"moveH": 20, "copies": copies});
+        COPIES_MADE.set(0);
+        let made = with_placement_work_limiting_copies(&mut 4, || (transform(&square, bounds, &params, 0).subpaths.len(), 0));
+        assert_eq!((made, COPIES_MADE.get()), (fits.then_some((4, 0)), 3), "{copies} copies");
+        let placed = with_placement_work_limiting_copies(&mut 4, || (transform_offsets(std::slice::from_ref(&params), &square).is_some(), 0));
+        assert_eq!(placed, fits.then_some((true, 0)), "{copies} copies placed");
+    }
+}
+
+/// The size with copies counts the points and the object of a square once for each time that its effects
+/// and those of its group draw it.
+#[test]
+fn a_size_with_copies_multiplies_what_the_effects_draw() {
+    let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let copying = |copies: usize| fx("distort.transform", json!({"moveH": 20, "copies": copies}));
+    square.appearance.items = vec![AppearanceItem::Fill(FillLayer { effects: vec![copying(2)], ..FillLayer::new(Paint::solid(Color::BLACK)) })];
+    assert_eq!(copied_size(&square), 3 * 5);
+    let mut group = Node::group(NodeId(2), vec![Arc::new(square)]);
+    assert_eq!(copied_size(&group), 1 + 15);
+    group.appearance.effects = vec![copying(9), copying(1)];
+    assert_eq!(copied_size(&group), 20 * 16);
+    group.appearance.effects[0].visible = false;
+    assert_eq!(copied_size(&group), 2 * 16);
+}
+
 /// A 10 pt square painted with a red to blue gradient and a Transform effect with 2 copies.
 fn gradient_copies(id: u64) -> Node {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
@@ -1781,7 +1860,7 @@ fn an_instances_shape_art_and_bent_art_hold_no_pathfinder_effect() {
 
     let d = doc_with_united_instance(vec![]);
     let hook = |n: &Node| crate::outline_object(Some(&d), n);
-    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None };
+    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None, axes: None };
     let content = [Arc::new(d.node(NodeId(900)).unwrap().clone())];
     let bent = vectorcraft_doc::live::envelope_expand(&content, &kind, 50.0, Some(&hook));
     let mut paths = 0;
@@ -2066,15 +2145,40 @@ fn exports_bake_the_masks_and_tiles_of_the_hidden_members_of_a_blend() {
 fn art_baked_within_an_allowance_shares_it() {
     let mut d = Document::new(400.0, 400.0);
     d.raise_next_id(10_000);
-    let mut left = vectorcraft_doc::live::MAX_GENERATED;
+    let mut left = ArtAllowance::new(vectorcraft_doc::live::MAX_GENERATED);
     assert!(bake_art_within(&mut d, &distorted_repeater(900), &mut left).is_some());
-    let cost = vectorcraft_doc::live::MAX_GENERATED - left;
+    let cost = vectorcraft_doc::live::MAX_GENERATED - left.repeaters;
     assert!(cost > 0);
-    let mut left = cost;
+    let mut left = ArtAllowance::new(cost);
     assert!(bake_art_within(&mut d, &distorted_repeater(900), &mut left).is_some());
-    assert_eq!(left, 0);
+    assert_eq!(left.repeaters, 0);
     assert!(bake_art_within(&mut d, &distorted_repeater(910), &mut left).is_none(), "no room for the second");
     assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), None, "the allowance ends with the call");
+
+    // So do the copies that effects make outside Repeaters.
+    let before = made::LIMIT.replace(80);
+    let mut left = ArtAllowance::new(0);
+    let fit = [920, 930].map(|id| bake_art_within(&mut d, &copied_square(id, 50), &mut left).is_some());
+    made::LIMIT.set(before);
+    assert_eq!(fit, [true, false], "the copies of one square fit");
+    assert_eq!(made::Counts::now(), made::Counts::default(), "the counts end with the call");
+}
+
+/// Until it is dropped, art is baked as in an export that places the instances of symbol "S", up to 1,000
+/// objects, and writes all layers.
+fn place_symbol_s() -> Restore {
+    let placing = Placing {
+        symbols: HashSet::from(["S".to_string()]),
+        repeaters: vec![],
+        symbol_ids: HashSet::new(),
+        clip_slices: true,
+        most_nodes: 1_000,
+        layers: ALL.into(),
+        masks: Default::default(),
+        live_masks: Default::default(),
+        in_tiles: Default::default(),
+    };
+    Restore(PLACING.with(|p| p.replace(Some(Rc::new(placing)))), 0, 0, 1, false, false, false, DRAWN_HEIGHTS.take())
 }
 
 /// A mask baked where there is no room for a symbol's art in it is baked again for an object that
@@ -2095,18 +2199,7 @@ fn a_mask_with_an_instance_left_out_is_not_kept() {
     let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap();
     assert!(mask_moved(&out, 700) && mask_moved(&out, 701));
     let most = d.symbols[0].art.count_with_masks() as u64;
-    let placing = Placing {
-        symbols: HashSet::from(["S".to_string()]),
-        repeaters: vec![],
-        symbol_ids: HashSet::new(),
-        clip_slices: true,
-        most_nodes: 1_000,
-        layers: ALL.into(),
-        masks: Default::default(),
-        live_masks: Default::default(),
-        in_tiles: Default::default(),
-    };
-    let _restore = Restore(PLACING.with(|p| p.replace(Some(Rc::new(placing)))), 0, 0, 1, false, false, false, DRAWN_HEIGHTS.take());
+    let _restore = place_symbol_s();
     let art = d.node(NodeId(700)).unwrap().extras().mask.as_ref().unwrap().art.clone();
     PLACED_NODES.with(|c| c.set(1_001 - most));
     assert!(baked_mask_art(&mut d, &art).is_none(), "no room");
@@ -4856,6 +4949,34 @@ fn a_group_with_crop_marks_has_its_marks_beside_it_before_raster_effects() {
     assert!(marks.children().is_some_and(|lines| !lines.is_empty()));
 }
 
+/// Groups evaluated before raster effects share the plain-object allowance, including groups with Crop
+/// Marks. The export warns of one that does not fit: the later bake has room of its own, but only the
+/// images of the members.
+#[test]
+fn groups_evaluated_before_raster_effects_share_the_object_allowance() {
+    for marks in [false, true] {
+        let mut group = Node::group(NodeId(900), vec![Arc::new(moved_square(901))]);
+        group.appearance.effects.push(fx("distort.transform", json!({"moveH": 30, "copies": 4})));
+        if marks {
+            group.appearance.effects.push(fx("cropMarks", json!({})));
+        }
+        let d = doc_with(group.clone());
+        let art = drawn_container_before_raster(&d, &group).unwrap();
+        let cost = art.count_with_masks() - group.count_with_masks();
+        assert!(cost > 0, "the group adds objects");
+        assert_eq!(made::Counts::now(), made::Counts::default(), "a standalone evaluation leaves no counts");
+
+        let second = Node { id: NodeId(910), ..group.clone() };
+        let before = made::LIMIT.replace(2 * cost - 1);
+        let lost = (art_left_out(), group_effects_left_out());
+        let fits = evaluating_before_raster(|| [&group, &second].map(|n| drawn_container_before_raster(&d, n).is_some()));
+        made::LIMIT.set(before);
+        assert_eq!(fits, [true, false], "only one group fits with Crop Marks set to {marks}");
+        assert_eq!((art_left_out(), group_effects_left_out()), (lost.0 + 1, lost.1), "the group that did not fit is counted");
+        assert_eq!(made::Counts::now(), made::Counts::default());
+    }
+}
+
 /// A group, layer or compound shape whose distorted Repeater does not fit still has its own fill
 /// written, as art under its members, and the Repeater stays live.
 #[test]
@@ -5928,11 +6049,11 @@ fn discarded_image_bytes_leave_the_recoloring_cache() {
     let photo = d.node(NodeId(820)).unwrap().clone();
     crate::adjust::sharing_recolored_images(|| {
         let images = copies::ImageAdditions::start(&d);
-        let copy = copies::adjusted(&mut d, &photo).unwrap();
+        let copy = copies::adjusted(&mut d, &photo, None).unwrap();
         let NodeKind::Image(im) = &copy.kind else { panic!("recolored image") };
         let bytes = Arc::downgrade(&d.images[im.key.as_str()].bytes);
         let copy = with_effects(copy, &[("adjust.hueSaturation", json!({"hue": 120}))]);
-        assert!(copies::adjusted(&mut d, &copy).is_some());
+        assert!(copies::adjusted(&mut d, &copy, None).is_some());
         images.discard(&mut d);
         assert!(bytes.upgrade().is_none());
     });
@@ -7530,6 +7651,20 @@ fn fresh_ids_report_the_new_ids_of_drawn_pieces_in_masks() {
     assert_eq!(renamed, changed, "each new ID is reported once");
 }
 
+/// A clipping path on top keeps its id over the art below it that was made of its paint, which has
+/// the same id.
+#[test]
+fn fresh_ids_keep_the_id_of_a_clipping_path_on_top() {
+    let paint = Node::path(NodeId(711), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut mask = paint.clone();
+    mask.set_clipping_path(true);
+    let mut document = doc_with(paint.clone());
+    let mut clip = Node::new(NodeId(712), NodeKind::Group { children: vec![Arc::new(paint), Arc::new(mask)], clip: true });
+    fresh_ids(&mut document, &mut clip, &mut HashSet::new());
+    assert_eq!((clip.clipping_path_index(), clip.clipping_path().unwrap().id), (Some(1), NodeId(711)));
+    assert_ne!(clip.children().unwrap()[0].id, NodeId(711));
+}
+
 /// An effect copy keeps the geometry exclusion of separated paint inside a plain group under the holder.
 #[test]
 fn fresh_ids_keep_grouped_clipping_paint_excluded() {
@@ -7560,4 +7695,890 @@ fn fresh_ids_keep_grouped_clipping_paint_excluded() {
     assert!(bounds.excludes_node(copied_group));
     assert!(!bounds.excludes_node(copied_clip));
     assert!(!bounds.excludes(paint.id));
+}
+
+/// A 10 pt square with a black fill whose Transform effect makes `copies` copies: once it is baked, a
+/// group of a compound path with that many members and one.
+fn copied_square(id: u64, copies: usize) -> Node {
+    copied_square_by(id, copies, 1.0)
+}
+
+/// [`copied_square`] with each copy `step` pt to the right of the one before.
+fn copied_square_by(id: u64, copies: usize, step: f64) -> Node {
+    let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let effects = vec![fx("distort.transform", json!({"moveH": step, "copies": copies}))];
+    n.appearance.items = vec![AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(Paint::solid(Color::BLACK)) })];
+    n
+}
+
+/// How many objects a bake that gave `out` made of those of `d`, art it dropped included: each has an id.
+fn objects_made(d: &Document, out: &Document) -> usize {
+    (out.peek_next_id() - d.peek_next_id()) as usize
+}
+
+/// The copies that effects make in the copies of a distorted Repeater or in the steps of a blend count
+/// while they are made: one that does not fit stops at what is left, and stays live.
+#[test]
+fn copies_made_by_effects_in_live_objects_stop_at_the_allowance() {
+    const ROOM: usize = 1_000;
+    const COPIES: usize = 200;
+    let mut repeater = distorted_repeater(900);
+    let NodeKind::Repeat(spec) = &mut repeater.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(copied_square(901, COPIES));
+    let steps = |id: u64, a: Node, b: Node| {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(5), ..Default::default() };
+        Node::new(NodeId(id), NodeKind::Blend { children: vec![Arc::new(a), Arc::new(b)], spec: Box::new(spec) })
+    };
+    let inner = |id: u64| steps(id, copied_square(id + 1, COPIES), copied_square(id + 2, COPIES));
+    let mut plain = repeater.clone();
+    let NodeKind::Repeat(spec) = &mut plain.kind else { panic!("a Repeater") };
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.distorted, grid.boundary_distortion) = (false, None);
+    // A writer that finds a distorted Repeater live warns of it. Another live object is counted as left
+    // out, and a blend and the two in it as blends that lost their steps.
+    for (what, n, counted) in
+        [("a distorted Repeater", repeater, (0, 0)), ("a Repeater", plain, (1, 0)), ("a blend of blends", steps(900, inner(910), inner(920)), (0, 3))]
+    {
+        let d = doc_with(n);
+        let live = |out: &Document| matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_) | NodeKind::Blend { .. });
+        let before = (art_left_out(), blend_steps_left_out());
+        let whole = bake(&d, None).unwrap();
+        assert!(!live(&whole), "{what}: there is room for all of it");
+        assert!(objects_made(&d, &whole) > 5 * ROOM, "{what}: {}", objects_made(&d, &whole));
+        assert_eq!((art_left_out(), blend_steps_left_out()), before, "{what}: nothing is left out");
+        crate::distort::COPIES_MADE.set(0);
+        let short = with_repeater_allowance(ROOM, || bake(&d, None)).unwrap();
+        let copies = crate::distort::COPIES_MADE.get();
+        assert!(live(&short), "{what} stays live");
+        assert_eq!((art_left_out() - before.0, blend_steps_left_out() - before.1), counted, "{what}");
+        // Each of the three blends can use the allowance once, as a refused one gives it back. What the
+        // object holds is then baked once, outside the allowance: at most four squares.
+        assert!(copies < 5 * ROOM, "{what}: the effects stop too, after {copies} copies");
+        assert!(objects_made(&d, &short) < 5 * ROOM, "{what}: {}", objects_made(&d, &short));
+    }
+}
+
+/// A blend or Repeater that does not fit keeps its baked contents only while the copies in them, in all
+/// the steps and cells that a writer draws, fit in the limit. Past it the effects stay live, with a
+/// warning.
+#[test]
+fn copies_in_the_steps_of_a_live_object_stop_at_the_limit() {
+    let blend = |id: u64, a: Node, b: Node| {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(5), ..Default::default() };
+        Node::new(NodeId(id), NodeKind::Blend { children: vec![Arc::new(a), Arc::new(b)], spec: Box::new(spec) })
+    };
+    let mut repeater = distorted_repeater(900);
+    let NodeKind::Repeat(spec) = &mut repeater.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(copied_square(901, 50));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.distorted, grid.boundary_distortion) = (false, None);
+    assert!(spec.instances(None) > 1);
+    // The Repeater is counted for its own art that did not fit as well.
+    for (what, n, refused) in [("a blend", blend(900, copied_square(901, 50), copied_square(902, 50)), 0), ("a Repeater", repeater, 1)] {
+        let d = doc_with(n);
+        let baked = |limit: usize| {
+            let before = (made::LIMIT.replace(limit), art_left_out());
+            let out = with_repeater_allowance(0, || bake(&d, None)).unwrap_or_else(|| d.clone());
+            made::LIMIT.set(before.0);
+            (out.node(NodeId(900)).unwrap().clone(), art_left_out() - before.1)
+        };
+        let (whole, lost) = baked(usize::MAX);
+        assert!(whole.children().unwrap()[0].count() > 50, "{what}: its copies are baked");
+        assert_eq!(lost, refused, "{what}");
+        let drawn = drawn_objects(&d, &whole);
+        assert!(drawn > whole.count() + 50, "{what}: the steps and cells count");
+        assert_eq!(baked(drawn).1, refused, "{what}: all of it fits");
+        let (short, lost) = baked(drawn - 1);
+        assert_eq!((&short, lost), (d.node(NodeId(900)).unwrap(), refused + 1), "{what}: one object does not fit");
+    }
+}
+
+/// The masks of the objects in a Repeat are drawn in each cell, and count there toward the limit. Its own
+/// mask is drawn once. The steps of a blend have only the masks in a key that they copy. An export that
+/// leaves masks out does not count them.
+#[test]
+fn masks_in_the_steps_of_a_live_object_stop_at_the_limit() {
+    const STEPS: usize = 5;
+    // A mask is a group of two squares.
+    const MASK: usize = 3;
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let masked = |id, disabled| masked_square(id, Node::group(NodeId(990), vec![Arc::new(square(991)), Arc::new(square(992))]), disabled);
+    let blend_to = |a: Node, b: Node| {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(STEPS as u32), ..Default::default() };
+        Node::new(NodeId(900), NodeKind::Blend { children: vec![Arc::new(a), Arc::new(b)], spec: Box::new(spec) })
+    };
+    let blend = |a: Node| blend_to(a, Node::group(NodeId(910), vec![Arc::new(square(911))]));
+    let repeater = |source: Node| {
+        let mut n = distorted_repeater(900);
+        let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
+        spec.source[0] = Arc::new(source);
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        (grid.distorted, grid.boundary_distortion) = (false, None);
+        n
+    };
+    let plain = repeater(square(901));
+    let NodeKind::Repeat(spec) = &plain.kind else { panic!("a Repeater") };
+    let cells = spec.instances(None);
+    assert!(cells > 1);
+    let d = doc_with(square(1));
+    let more = |masked: Node, plain: Node| drawn_objects(&d, &masked) - drawn_objects(&d, &plain);
+    let _restore = place_symbol_s();
+    let write_masks = |masks| PLACING.with(|p| p.borrow().as_ref().unwrap().layers.set(WrittenLayers { masks, ..ALL }));
+    write_masks(false);
+    assert_eq!(more(repeater(masked(901, false)), repeater(square(901))), 0, "an export that leaves masks out");
+    write_masks(true);
+    assert_eq!(more(repeater(masked(901, false)), repeater(square(901))), cells * MASK, "a mask in each cell");
+    assert_eq!(more(repeater(masked(901, true)), repeater(square(901))), 0, "a disabled mask draws nothing");
+    let hidden = Node { visible: false, ..masked(901, false) };
+    let bare = Node { visible: false, ..square(901) };
+    assert_eq!(more(repeater(hidden), repeater(bare.clone())), 0, "the mask of an object that is not written");
+    for masks in [false, true] {
+        write_masks(masks);
+        let written = cells * drawn_objects(&d, &square(901));
+        assert_eq!(more(repeater(square(901)), repeater(bare.clone())), written, "an object that is not written, masks {masks}");
+    }
+    let mut whole = repeater(square(901));
+    whole.extras_mut().mask = masked(1, false).extras().mask.clone();
+    assert_eq!(more(whole, repeater(square(901))), MASK, "the mask of the Repeater itself");
+    let mut bounded = repeater(square(901));
+    let NodeKind::Repeat(spec) = &mut bounded.kind else { panic!("a Repeater") };
+    let boundary = spec.source.last_mut().unwrap();
+    Arc::make_mut(boundary).extras_mut().mask = masked(1, false).extras().mask.clone();
+    assert_eq!(more(bounded, repeater(square(901))), 0, "the mask of the boundary is not drawn");
+    let group = |member| Node::group(NodeId(920), vec![Arc::new(member)]);
+    assert_eq!(more(blend(masked(901, false)), blend(square(901))), MASK, "the mask of a key");
+    // How many objects of masks each key and step of the blend from `a` holds, as the blend makes them.
+    let in_masks = |a: Node| -> Vec<usize> {
+        let NodeKind::Blend { children, spec } = blend(a).kind else { panic!("a blend") };
+        vectorcraft_doc::blend::blend_expand(&children, &spec).iter().map(|n| n.count_with_masks() - n.count()).collect()
+    };
+    assert_eq!(in_masks(group(masked(901, false))), [MASK, 0, 0, 0, 0, 0, 0], "steps between groups that pair have no masks");
+    assert_eq!(more(blend(group(masked(901, false))), blend(group(square(901)))), MASK, "a mask in a group that pairs");
+    let copied = in_masks(repeater(masked(901, false)));
+    assert_eq!((copied.len(), copied[1], copied[STEPS]), (STEPS + 2, MASK, 0), "the steps near a Repeater are copies of it");
+    let in_steps = more(blend(repeater(masked(901, false))), blend(repeater(square(901))));
+    assert_eq!(in_steps, (1 + STEPS) * cells * MASK, "each step counts as the larger key");
+    // The masked Repeater is the first member of one key and the second of the other.
+    let two = |first, second| Node::group(NodeId(930), [first, second].map(|disabled| Arc::new(repeater(masked(901, disabled)))).to_vec());
+    let crossed = more(blend_to(two(false, true), two(true, false)), blend_to(two(true, true), two(true, true)));
+    assert_eq!(crossed, (2 + STEPS) * cells * MASK, "a step copies the members of one key");
+    // Each cell of the first key holds more than one of the second, with its mask.
+    let large = || repeater(Node::group(NodeId(940), (941..946).map(|id| Arc::new(square(id))).collect()));
+    let beside_large = more(blend_to(large(), repeater(masked(901, false))), blend_to(large(), repeater(square(901))));
+    assert_eq!(beside_large, cells * MASK, "the steps count as the larger key, which has no masks");
+
+    // The copies that an effect makes in the mask count too.
+    let d = doc_with(repeater(masked_square(901, copied_square(950, 50), false)));
+    let baked = |limit: usize| {
+        let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+        let out = with_repeater_allowance(0, || bake(&d, Some((true, u64::MAX, ALL)))).unwrap_or_else(|| d.clone());
+        made::LIMIT.set(before);
+        (out.node(NodeId(900)).unwrap().clone(), art_left_out() - lost)
+    };
+    let (whole, lost) = baked(usize::MAX);
+    assert!(matches!(whole.kind, NodeKind::Repeat(_)), "the Repeater does not fit");
+    let mask = &whole.children().unwrap()[0].extras().mask.as_ref().unwrap().art;
+    assert!(mask.count() > 50, "the copies in its mask are baked");
+    let drawn = drawn_objects(&d, &whole);
+    assert_eq!(baked(drawn), (whole.clone(), lost), "all of it fits");
+    assert_eq!(baked(drawn - 1), (d.node(NodeId(900)).unwrap().clone(), lost + 1), "one object does not fit");
+}
+
+/// A bake that goes back to an earlier state goes back before the refusal too, so art that fits is made.
+#[test]
+fn a_bake_tried_again_in_an_instance_starts_before_the_refusal() {
+    made::Counts::default().put_back();
+    let before = made::LIMIT.replace(10);
+    let (tries, refused) = made::in_instance(|| {
+        let spent = Spent::now();
+        let first = made::take(|| 11);
+        spent.put_back();
+        (first, made::Counts::now(), made::take(|| 10))
+    });
+    made::LIMIT.set(before);
+    made::Counts::default().put_back();
+    assert_eq!((tries, refused), ((false, made::Counts::default(), true), false));
+}
+
+/// A mask that objects in the art of an instance share counts for each of them, though it is baked once:
+/// a use that does not fit is refused, and art that was refused is not kept for the next object.
+#[test]
+fn a_shared_mask_in_an_instance_counts_for_each_object() {
+    // What baking adds to a square: the compound path, and its members.
+    const EACH: usize = 1 + 50 + 1;
+    let mut d = doc_with(copied_square(700, 50));
+    let art = Arc::new(copied_square(800, 50));
+    let budget = RepeaterBudget::enter();
+    for (limit, fits) in [(2 * EACH, true), (2 * EACH - 1, false)] {
+        let restore = place_symbol_s();
+        made::Counts::default().put_back();
+        let before = made::LIMIT.replace(limit);
+        let ((first, second), refused) = made::in_instance(|| (baked_mask_art(&mut d, &art), baked_mask_art(&mut d, &art)));
+        made::LIMIT.set(before);
+        let first = first.expect("the first use fits");
+        assert_eq!(refused, !fits, "with a limit of {limit}");
+        if fits {
+            assert!(second.is_some_and(|second| Arc::ptr_eq(&first, &second)), "both objects have the same art");
+            assert_eq!(made::Counts::now(), made::Counts { instances: (2 * EACH, 0), ..Default::default() });
+        }
+        drop(restore);
+    }
+
+    // A hidden object in the mask counts as written art in a layer that writes it, and as omitted art in
+    // one that does not.
+    let restore = place_symbol_s();
+    made::Counts::default().put_back();
+    let holding = Arc::new(Node::group(NodeId(810), vec![Arc::new(Node { visible: false, ..copied_square(811, 50) })]));
+    for (hidden_objects, counts) in [(true, (EACH, 0)), (false, (EACH, EACH))] {
+        PLACING.with(|p| p.borrow().as_ref().unwrap().layers.set(WrittenLayers { hidden_objects, ..ALL }));
+        let (_, refused) = made::in_instance(|| baked_mask_art(&mut d, &holding));
+        assert_eq!((refused, made::Counts::now().instances), (false, counts), "hidden objects written: {hidden_objects}");
+    }
+    drop(restore);
+
+    // Past the limit nothing is made. The next object with the mask is refused as well.
+    let restore = place_symbol_s();
+    made::Counts { instances: (11, 0), ..Default::default() }.put_back();
+    let before = made::LIMIT.replace(10);
+    let refused = [(); 2].map(|()| made::in_instance(|| baked_mask_art(&mut d, &art)).1);
+    made::LIMIT.set(before);
+    drop(restore);
+    drop(budget);
+    assert_eq!(refused, [true, true]);
+}
+
+/// Plain objects share the baked art of their opacity mask, and each use pays for the copies in it.
+#[test]
+fn a_shared_mask_outside_instances_counts_for_each_object() {
+    const EACH: usize = 1 + 50 + 1;
+    let first = masked_square(700, copied_square(800, 50), false);
+    let second = Node { id: NodeId(701), ..first.clone() };
+    let original = first.extras().mask.as_ref().unwrap().art.clone();
+    let mut d = doc_with(first.clone());
+    for (limit, fits) in [(2 * EACH, true), (EACH, false)] {
+        let _budget = RepeaterBudget::enter();
+        let _restore = place_symbol_s();
+        let before = made::LIMIT.replace(limit);
+        let lost = art_left_out();
+        let baked = bake_node(&mut d, &first).expect("the first mask fits");
+        let art = &baked.extras().mask.as_ref().unwrap().art;
+        let other = bake_node(&mut d, &second);
+        made::LIMIT.set(before);
+
+        assert!(!Arc::ptr_eq(art, &original), "the first mask is baked");
+        assert_eq!(other.is_some(), fits, "with a limit of {limit}");
+        if let Some(other) = other {
+            assert!(Arc::ptr_eq(art, &other.extras().mask.as_ref().unwrap().art), "both masks have the same baked art");
+            assert_eq!(made::Counts::now().objects, (2 * EACH, 0));
+        }
+        assert_eq!(art_left_out() - lost, u64::from(!fits));
+    }
+}
+
+/// The copies that effects make in the art of nested symbols count while they are made, for all the
+/// instances of an export together. An instance whose art does not fit stays as it is and is counted for
+/// the warning.
+#[test]
+fn copies_made_by_effects_in_nested_symbols_stop_at_the_limit() {
+    const COPIES: usize = 50;
+    // What baking adds to a square: the compound path, and its members.
+    const EACH: usize = 1 + COPIES + 1;
+    let four = |first: u64, symbol: &str| {
+        let uses = (0..4).map(|i| Arc::new(instance(first + i, symbol, Affine::translate((0.0, 20.0 * i as f64))))).collect();
+        Node::group(NodeId(first + 9), uses)
+    };
+    let mut d = doc_with(four(900, "Outer"));
+    add_symbol(&mut d, "Inner", copied_square(800, COPIES));
+    add_symbol(&mut d, "Outer", four(810, "Inner"));
+    let baked = |limit: usize| {
+        let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+        let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap();
+        made::LIMIT.set(before);
+        let mut left = 0;
+        out.layers[0].walk(&mut |n| left += u64::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        assert_eq!(art_left_out() - lost, left, "each instance left as it is counts, with a limit of {limit}");
+        (left, objects_made(&d, &out))
+    };
+    let (left, all) = baked(16 * EACH);
+    assert_eq!(left, 0, "all sixteen squares fit");
+    assert_eq!(baked(16 * EACH - 1).0, 1, "one square does not");
+    crate::distort::COPIES_MADE.set(0);
+    let (left, short) = baked(3 * EACH);
+    let copies = crate::distort::COPIES_MADE.get();
+    assert_eq!(left, 13, "three squares fit");
+    assert!(copies < 8 * COPIES, "no copies are made after the first square that does not fit: {copies}");
+    assert!(short + 13 * EACH <= all, "the copies left out are not made: {short} of {all}");
+}
+
+/// The export of `d` with the limit on what effects make lowered to `limit`, how many objects it left as
+/// they were, and how many copies the effects made for it.
+fn baked_within(d: &Document, limit: usize) -> (Document, u64, usize) {
+    let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+    crate::distort::COPIES_MADE.set(0);
+    let out = bake(d, Some((true, u64::MAX, ALL))).unwrap_or_else(|| d.clone());
+    made::LIMIT.set(before);
+    (out, art_left_out() - lost, crate::distort::COPIES_MADE.get())
+}
+
+/// The copies that effects make of objects outside symbols count while they are made, those that the
+/// effect of a group makes of an object with copies included. The outermost object whose copies do not fit
+/// stays as it is, and is counted for the warning.
+#[test]
+fn copies_of_copies_outside_symbols_stop_at_the_limit() {
+    const COPIES: usize = 50;
+    let mut group = Node::group(NodeId(900), vec![Arc::new(copied_square(901, COPIES))]);
+    group.appearance.effects.push(fx("distort.transform", json!({"moveH": 100, "copies": 3})));
+    let d = doc_with(group);
+    let (whole, lost, _) = baked_within(&d, 1_000);
+    assert!(whole.node(NodeId(900)).unwrap().count() > 4 * COPIES, "all four squares have their copies");
+    assert_eq!(lost, 0);
+    let (short, lost, copies) = baked_within(&d, 2 * COPIES);
+    assert_eq!(short.node(NodeId(900)), d.node(NodeId(900)), "the group stays as it is");
+    assert_eq!(lost, 1);
+    assert!(copies < 4 * COPIES, "no copies are made after the first square that does not fit: {copies}");
+}
+
+/// The objects outside symbols share the limit, each member of a group without effects on its own. Those
+/// that the export omits have their own.
+#[test]
+fn objects_outside_symbols_share_the_limit_on_copies() {
+    const COPIES: usize = 50;
+    // What baking adds to a square: the compound path, and its members.
+    const EACH: usize = 1 + COPIES + 1;
+    let d = doc_with(Node::group(NodeId(910), (900..903).map(|id| Arc::new(copied_square(id, COPIES))).collect()));
+    for (limit, fit) in [(3 * EACH, 3), (3 * EACH - 1, 2), (EACH, 1)] {
+        let (out, lost, copies) = baked_within(&d, limit);
+        let live: Vec<bool> = (900..903).map(|id| out.node(NodeId(id)) == d.node(NodeId(id))).collect();
+        assert_eq!(live, [fit < 1, fit < 2, fit < 3], "with a limit of {limit}");
+        assert_eq!(lost, 3 - fit, "with a limit of {limit}");
+        if fit == 1 {
+            assert!(copies < 3 * COPIES, "the last square makes none: {copies}");
+        }
+    }
+
+    // Effects that make no copies are applied after the limit too.
+    let mut d = doc_with(copied_square(900, COPIES));
+    let layer = d.layers[0].id;
+    let mut moved = Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 30})));
+    d.insert(Some(layer), 1, moved).unwrap();
+    let (out, lost, _) = baked_within(&d, 10);
+    assert_eq!(out.node(NodeId(900)), d.node(NodeId(900)), "the copies do not fit");
+    assert_ne!(out.node(NodeId(901)), d.node(NodeId(901)), "the second square is moved");
+    assert_eq!(lost, 1);
+}
+
+/// The clipping path of an object whose copies do not fit clips without the effect that makes them, as
+/// the object is drawn, so that a writer does not make them for the region. That is so for a clip group,
+/// for one in an opacity mask that two objects share, and in the art of an instance that does not fit.
+/// The effects of the clipped art stay.
+#[test]
+fn clipping_paths_lose_the_copies_that_do_not_fit() {
+    const COPIES: usize = 50;
+    let square = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let clipped = |id: u64| {
+        let mut n = Node::group(NodeId(id), vec![Arc::new(copied_square(id + 1, COPIES)), Arc::new(copied_square(id + 2, COPIES))]);
+        n.set_clips(true);
+        n
+    };
+    let mut d = doc_with(clipped(900));
+    let layer = d.layers[0].id;
+    let mask = Arc::new(clipped(910));
+    for (i, id) in [920, 921].into_iter().enumerate() {
+        let mut n = masked_square(id, Node::clone(&mask), false);
+        n.appearance = copied_square(id, COPIES).appearance;
+        n.extras_mut().mask.as_mut().unwrap().art = mask.clone();
+        d.insert(Some(layer), 1 + i, n).unwrap();
+    }
+    add_symbol(&mut d, "S", clipped(930));
+    let mut copied = instance(940, "S", craft_geom::Affine::IDENTITY);
+    copied.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": COPIES})));
+    d.insert(Some(layer), 3, copied).unwrap();
+    let region = |clip: &Node| crate::clip_outline(clip.clipping_path().unwrap()).unwrap().0.bounding_box();
+
+    let (whole, lost, _) = baked_within(&d, 10_000);
+    assert_eq!(lost, 0);
+    assert!(region(whole.node(NodeId(900)).unwrap()).width() > square.width() + 1.0, "the copies clip when they fit");
+
+    let (short, lost, _) = baked_within(&d, 10);
+    assert_eq!(lost, 4);
+    let mask_of = |id| short.node(NodeId(id)).unwrap().extras().mask.as_ref().unwrap().art.clone();
+    let (first, second) = (mask_of(920), mask_of(921));
+    assert!(Arc::ptr_eq(&first, &second), "the objects still share the mask");
+    for clip in [short.node(NodeId(900)).unwrap(), &first, &short.symbols[0].art] {
+        assert!(near_rect(region(clip), square), "{:?}", region(clip));
+        assert!(makes_copies(&clip.children().unwrap()[1]), "the clipped art keeps its effect");
+    }
+
+    // The writer that takes this document bakes the art of its symbols and masks later.
+    let before = made::LIMIT.replace(10);
+    let baked = bake_document(&d);
+    made::LIMIT.set(before);
+    let baked = baked.expect("the limit changes the clip group");
+    assert!(near_rect(region(baked.node(NodeId(900)).unwrap()), square));
+    assert_eq!(baked.symbols[0].art, d.symbols[0].art);
+    assert_eq!(baked.node(NodeId(920)).unwrap().extras().mask.as_ref().unwrap().art, mask);
+}
+
+#[test]
+fn pattern_tile_clips_without_copies_that_do_not_fit() {
+    let area = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut d = doc_with(Node::path(NodeId(900), shapes::rectangle(area), Appearance::basic(paint, Paint::None, 0.0)));
+    let art = Node::path(NodeId(913), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 10.0)), Appearance::default_art());
+    let tile = Node::new(NodeId(911), NodeKind::Group { children: vec![Arc::new(copied_square(912, 50)), Arc::new(art)], clip: true });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+    let region = |d: &Document| {
+        let clip = d.patterns[0].art[0].clipping_path().unwrap();
+        crate::clip_outline(clip).unwrap().0.bounding_box()
+    };
+    let (full, lost, _) = baked_within(&d, 1_000);
+    assert_eq!(lost, 0);
+    assert!(region(&full).width() > area.width());
+    let (short, lost, _) = baked_within(&d, 10);
+    assert!(lost > 0);
+    assert!(near_rect(region(&short), area));
+}
+
+#[test]
+fn inline_symbol_keeps_its_size_when_its_clip_shrinks() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+    let path = |id, rect| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::default_art()));
+    let mut oval = Node::path(NodeId(913), shapes::ellipse(Rect::new(0.0, 0.0, 30.0, 30.0)), Appearance::default_art());
+    oval.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": 50})));
+    let top = path(914, Rect::new(0.0, 24.0, 40.0, 30.0));
+    let mut clip = Node::group(NodeId(912), vec![Arc::new(oval), top]);
+    clip.extras_mut().clip_intersect = true;
+    let covered = path(915, Rect::new(0.0, 0.0, 80.0, 30.0));
+    let art = Node::new(NodeId(911), NodeKind::Group { children: vec![Arc::new(clip), covered], clip: true });
+
+    let mut d = doc_with(copied_square(900, 50));
+    add_symbol(&mut d, "S", art);
+    let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
+    text.runs.push(TextRun::inline(InlineArt::new("S"), CharStyle::default()));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, Node::new(NodeId(920), NodeKind::Text(Box::new(text.clone())))).unwrap();
+
+    let inline = |d: &Document, text: &TextObject| d.inline_resolved(text).runs[1].inline.as_ref().unwrap().bounds.unwrap();
+    let before = inline(&d, &text);
+    let (short, lost, _) = baked_within(&d, 10);
+    assert!(lost > 0);
+    assert!(short.symbol_art_bounds("S").unwrap().width() < before.width());
+    let NodeKind::Text(written) = &short.node(NodeId(920)).unwrap().kind else { panic!("expected inline type") };
+    assert_eq!(inline(&short, written), before);
+}
+
+/// A symbol instance's copies use the instance allowance even inside a plain object's scope. The
+/// original opacity mask of a top-level instance uses the plain-object allowance.
+#[test]
+fn a_copying_instance_uses_its_own_allowance() {
+    let mut n = offset_instance(900, "S");
+    n.appearance.effects.push(fx("distort.transform", json!({"moveH": 30, "copies": 2})));
+    let mut d = doc_with(n.clone());
+    add_symbol(&mut d, "S", moved_square(800));
+    let mask = masked_square(901, copied_square(810, 2), false).extras().mask.clone();
+    for around in [false, true] {
+        for used in [0, 81] {
+            let _budget = RepeaterBudget::enter();
+            let _restore = place_symbol_s();
+            let before = made::LIMIT.replace(80);
+            made::Counts { objects: (used, 0), ..Default::default() }.put_back();
+            n.extras_mut().mask = if used == 0 { mask.clone() } else { None };
+            let mut bake = || bake_node(&mut d, &n);
+            let (out, refused) = if around { made::in_object(bake) } else { (bake(), false) };
+            made::LIMIT.set(before);
+
+            assert!(!refused, "the instance fits with {used} plain objects already made");
+            let out = out.expect("the symbol instance is baked");
+            assert!(!matches!(out.kind, NodeKind::SymbolInstance { .. }));
+            let counts = made::Counts::now();
+            assert!(counts.instances.0 > 0, "the instance's Transform adds objects");
+            let mask_copies = if used == 0 {
+                let source = &mask.as_ref().unwrap().art;
+                let baked = &out.extras().mask.as_ref().unwrap().art;
+                assert!(baked.count() > source.count(), "the opacity mask is baked");
+                baked.count() - source.count()
+            } else {
+                0
+            };
+            assert_eq!(counts.objects, (used + mask_copies, 0), "only the mask adds plain objects");
+        }
+    }
+}
+
+/// A hidden object that the export omits takes nothing from the limit on the objects that it writes, also
+/// in the opacity mask of one of them, and gives no warning.
+#[test]
+fn omitted_objects_outside_symbols_leave_room_for_written_ones() {
+    let hidden = Node { visible: false, ..copied_square(901, 50) };
+    let mut beside = doc_with(hidden.clone());
+    let layer = beside.layers[0].id;
+    beside.insert(Some(layer), 1, copied_square(902, 2)).unwrap();
+    let (out, lost, _) = baked_within(&beside, 20);
+    assert_eq!(out.node(NodeId(901)), beside.node(NodeId(901)), "the hidden square does not fit");
+    assert_ne!(out.node(NodeId(902)), beside.node(NodeId(902)), "the shown one does");
+    assert_eq!(lost, 0);
+
+    let art = Node::group(NodeId(900), vec![Arc::new(hidden), Arc::new(copied_square(902, 2))]);
+    let masked = doc_with(masked_square(890, art, false));
+    let (out, lost, _) = baked_within(&masked, 20);
+    assert_ne!(out.node(NodeId(890)), masked.node(NodeId(890)), "what the mask shows fits");
+    assert_eq!(lost, 0);
+}
+
+/// In a bake that places no symbols, the copies of a hidden object leave room for those of a shown one.
+#[test]
+fn hidden_copies_leave_room_in_a_bake_without_symbols() {
+    let mut d = doc_with(Node { visible: false, ..copied_square(900, 50) });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, copied_square(901, 50)).unwrap();
+    let before = made::LIMIT.replace(80);
+    let out = bake_document_without_masks(&d);
+    made::LIMIT.set(before);
+    let out = out.expect("something is baked");
+    assert_ne!(out.node(NodeId(901)), d.node(NodeId(901)), "the shown square has its copies");
+}
+
+/// An object whose members make copies stops when their subpaths exhaust the work limit.
+#[test]
+fn an_object_with_copies_stops_while_it_is_made() {
+    let group = Node::group(NodeId(900), vec![Arc::new(copied_square(901, 50))]);
+    let before = made::LIMIT.replace(10);
+    let mut steps = 0;
+    let ((art, spent), refused) = made::in_object(|| {
+        let art = made::made(&group, || {
+            steps = (0..100).take_while(|_| vectorcraft_doc::live::reserve_copy_work(10)).count();
+            Some(group.clone())
+        });
+        (art, made::spent_by_objects())
+    });
+    made::LIMIT.set(before);
+    made::Counts::default().put_back();
+    assert_eq!((steps, art, spent, refused), (4, None, true, true));
+}
+
+/// A result that fits can reserve subpaths and placed objects in both evaluation passes.
+#[test]
+fn an_object_with_copies_can_fit_after_two_evaluations() {
+    use vectorcraft_doc::live::{reserve_copy_work, reserve_placement_work};
+
+    let group = Node::group(NodeId(900), vec![Arc::new(copied_square(901, 10))]);
+    let mut result = group.clone();
+    result.children_mut().unwrap().extend((902..912).map(|id| Arc::new(Node::group(NodeId(id), vec![]))));
+    let before = made::LIMIT.replace(10);
+    let (art, refused) = made::in_object(|| {
+        made::made(&group, || {
+            for _ in 0..2 {
+                if !reserve_copy_work(10) || !reserve_placement_work(|| 10) {
+                    return None;
+                }
+            }
+            Some(result.clone())
+        })
+    });
+    made::LIMIT.set(before);
+    made::Counts::default().put_back();
+    assert_eq!((art, refused), (Some(result), false));
+}
+
+/// Subpaths use the caller's remaining placement allowance, even when that allowance refuses the bake.
+#[test]
+fn an_object_with_copies_charges_the_callers_placement_budget() {
+    use vectorcraft_doc::live::{reserve_copy_work, reserve_placement_work, with_placement_work};
+
+    let group = Node::group(NodeId(900), vec![Arc::new(copied_square(901, 10))]);
+    let before = made::LIMIT.replace(10);
+    for (capacity, attempts, fits, caller_fits, remaining) in [(18, 1, true, true, 8), (18, 3, false, false, 1), (100, 6, false, true, 62)] {
+        made::Counts::default().put_back();
+        let mut left = capacity;
+        let mut outcome = None;
+        let outer = with_placement_work(&mut left, || {
+            assert!(reserve_placement_work(|| 3));
+            let (art, refused) = made::in_object(|| made::made(&group, || (0..attempts).all(|_| reserve_copy_work(7)).then(|| group.clone())));
+            outcome = Some((art.is_some(), refused));
+            ((), 0)
+        });
+        assert_eq!(outcome, Some((fits, !fits)));
+        assert_eq!((outer.is_some(), left), (caller_fits, remaining));
+    }
+    made::LIMIT.set(before);
+    made::Counts::default().put_back();
+}
+
+/// A copying descendant causes the whole object to be refused before evaluation when the allowance is spent.
+#[test]
+fn an_object_with_copying_descendants_skips_evaluation_after_the_limit() {
+    let group = Node::group(NodeId(900), vec![Arc::new(copied_square(901, 10))]);
+    let before = made::LIMIT.replace(10);
+    made::Counts { objects: (11, 0), ..Default::default() }.put_back();
+    let mut evaluated = false;
+    let (art, refused) = made::in_object(|| {
+        made::made(&group, || {
+            evaluated = true;
+            Some(group.clone())
+        })
+    });
+    made::LIMIT.set(before);
+    made::Counts::default().put_back();
+    assert_eq!((evaluated, art, refused), (false, None, true));
+}
+
+/// The check before a group is evaluated leaves out the copies of a symbol instance in it, which have an
+/// allowance of their own. The work limit covers them.
+#[test]
+fn copies_of_an_instance_do_not_block_the_group_around_it() {
+    let mut inside = instance(901, "S", Affine::IDENTITY);
+    inside.appearance.effects.push(fx("distort.transform", json!({"moveH": 30, "copies": 2})));
+    let group = Node::group(NodeId(900), vec![Arc::new(inside)]);
+    assert_eq!([true, false].map(|drawn_only| subtree_makes_copies(&group, drawn_only)), [false, true]);
+}
+
+/// The copies in a clipping path stop at the work limit while the path is made.
+#[test]
+fn a_clipping_path_stops_while_its_copies_are_made() {
+    const MEMBERS: usize = 20;
+    let member = |id| {
+        let mut path = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        path.appearance.effects.push(fx("distort.transform", json!({"moveH": 20, "copies": 10})));
+        Arc::new(path)
+    };
+    let clip = Node::group(NodeId(900), (901..901 + MEMBERS as u64).map(member).collect());
+    let mut d = doc_with(clip.clone());
+    let before = made::LIMIT.replace(10);
+    crate::distort::COPIES_MADE.set(0);
+    let (art, refused) = made::in_object(|| with_clipping_path(true, || bake_clip(&mut d, &clip)));
+    made::LIMIT.set(before);
+    made::Counts::default().put_back();
+    assert_eq!((art.is_none(), refused), (true, true));
+    assert!(crate::distort::COPIES_MADE.get() < 10 * MEMBERS, "the last members make no copies");
+}
+
+/// An omitted copying descendant does not prevent a group or a clip from evaluating its own move
+/// after the written object allowance is spent.
+#[test]
+fn a_hidden_copying_descendant_does_not_block_a_move_after_the_limit() {
+    let shown = Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let hidden = Node { visible: false, ..copied_square(902, 2) };
+    let group = with_effects(Node::group(NodeId(900), vec![Arc::new(shown), Arc::new(hidden)]), &[("distort.transform", json!({"moveH": 30}))]);
+    let mut d = doc_with(group.clone());
+    let _budget = RepeaterBudget::enter();
+    let _restore = place_symbol_s();
+    let before = made::LIMIT.replace(10);
+    let spent = made::Counts { objects: (11, 0), ..Default::default() };
+    spent.put_back();
+    let art = bake_node(&mut d, &group);
+    spent.put_back();
+    let (clip, refused) = made::in_object(|| with_clipping_path(true, || bake_clip(&mut d, &group)));
+    made::LIMIT.set(before);
+
+    assert!(art.is_some(), "the group's move is baked");
+    assert!(clip.is_some() && !refused, "the clipping path's move is baked");
+}
+
+/// A clipping path with a copying descendant makes no copies after the allowance is spent.
+#[test]
+fn a_clipping_path_with_copying_descendants_stops_before_making_copies() {
+    let mut path = Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    path.appearance.effects.push(fx("distort.transform", json!({"moveH": 20, "copies": 2})));
+    let clip = Node::group(NodeId(900), vec![Arc::new(path)]);
+    let mut d = doc_with(clip.clone());
+    let before = made::LIMIT.replace(10);
+    for (used, fits) in [(0, true), (11, false)] {
+        made::Counts { objects: (used, 0), ..Default::default() }.put_back();
+        crate::distort::COPIES_MADE.set(0);
+        let (art, refused) = made::in_object(|| with_clipping_path(true, || bake_clip(&mut d, &clip)));
+        assert_eq!((art.is_some(), refused, crate::distort::COPIES_MADE.get() > 0), (fits, !fits, fits));
+    }
+    made::LIMIT.set(before);
+    made::Counts::default().put_back();
+}
+
+/// The clipping path of a clip group outside symbols clips without its copies when they do not fit.
+#[test]
+fn copies_of_a_clipping_path_outside_symbols_stop_at_the_limit() {
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut clip = Node { appearance: Appearance::default().into(), ..square(901) };
+    clip.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": 50})));
+    let d = doc_with(Node::new(NodeId(900), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(902))], clip: true }));
+    for (limit, width, left) in [(1_000, 60.0, 0), (10, 10.0, 1)] {
+        let (out, lost, _) = baked_within(&d, limit);
+        let clip = out.node(NodeId(900)).unwrap().clipping_path().unwrap();
+        let region = crate::clip_outline(clip).unwrap().0.bounding_box();
+        assert!((region.width() - width).abs() < 1e-6, "with a limit of {limit}: {region:?}");
+        assert_eq!((makes_copies(clip), lost), (false, left), "with a limit of {limit}");
+    }
+}
+
+/// Art that is used again counts again in both limits, and takes nothing when one of them has no room.
+#[test]
+fn art_used_again_counts_in_both_limits() {
+    let now = made::Counts { instances: (1, 0), objects: (3, 4) };
+    let before = made::LIMIT.replace(5);
+    let taken = [(2, 2), (2, 1), (3, 0)].map(|objects| {
+        now.put_back();
+        let taken = made::Counts { instances: (4, 0), objects }.take_again();
+        (taken, made::Counts::now())
+    });
+    made::LIMIT.set(before);
+    made::Counts::default().put_back();
+    let after = made::Counts { instances: (5, 0), objects: (5, 5) };
+    assert_eq!(taken, [(false, now), (true, after), (false, now)]);
+}
+
+/// The copies in the art of a symbol instance that its own geometry effect reshapes count toward the
+/// same limit, for an instance in the art of another one too.
+#[test]
+fn copies_in_an_instance_with_its_own_effect_stop_at_the_limit() {
+    for nested in [false, true] {
+        let mut d = doc_with(if nested { instance(900, "Outer", Affine::IDENTITY) } else { offset_instance(900, "Inner") });
+        // Copies that overlap become one path when they are offset, and add nothing to the art.
+        add_symbol(&mut d, "Inner", copied_square_by(800, 50, 20.0));
+        add_symbol(&mut d, "Outer", Node::group(NodeId(819), vec![Arc::new(offset_instance(810, "Inner"))]));
+        for (limit, left) in [(1_000, 0), (10, 1)] {
+            let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+            let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap_or_else(|| d.clone());
+            made::LIMIT.set(before);
+            let mut instances = 0;
+            out.layers[0].walk(&mut |n| instances += u64::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+            assert_eq!((instances, art_left_out() - lost), (left, left), "nested {nested}, with a limit of {limit}");
+        }
+    }
+
+    let copying = |id| {
+        let mut n = offset_instance(id, "Inner");
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": 12})));
+        n
+    };
+    let mut d = doc_with(copying(900));
+    add_symbol(&mut d, "Inner", Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    check_instances_stop_making_copies(&mut d, copying);
+}
+
+/// The copies that a Transform effect makes of a clipping path, which are subpaths of one path, and crop
+/// marks count toward the limit too in the art of a symbol instance.
+#[test]
+fn clipping_path_copies_and_crop_marks_in_a_symbol_stop_at_the_limit() {
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut clip = Node { appearance: Appearance::default().into(), ..square(801) };
+    clip.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": 50})));
+    let clipped = Node::new(NodeId(800), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(802))], clip: true });
+    let mut marked = square(800);
+    marked.appearance.effects.push(fx("cropMarks", json!({})));
+    for (what, art, small) in [("a clipping path", clipped, 10), ("crop marks", marked, 1)] {
+        let mut d = doc_with(instance(900, "Art", Affine::IDENTITY));
+        add_symbol(&mut d, "Art", art);
+        for (limit, left) in [(1_000, 0), (small, 1)] {
+            let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+            let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap_or_else(|| d.clone());
+            made::LIMIT.set(before);
+            assert_eq!((is_instance(&out, 900), art_left_out() - lost), (left == 1, left), "{what}, with a limit of {limit}");
+        }
+    }
+}
+
+/// An instance with a color adjustment is a group of its recolored art, whose effects count toward the
+/// limit too: when they do not fit, the group is written without them.
+#[test]
+fn copies_in_a_recolored_instance_stop_at_the_limit() {
+    let recolored = |id| {
+        let mut n = instance(id, "Inner", Affine::IDENTITY);
+        n.appearance.effects = vec![fx("adjust.brightnessContrast", json!({"brightness": 40}))];
+        n
+    };
+    let mut d = doc_with(recolored(900));
+    add_symbol(&mut d, "Inner", copied_square(800, 50));
+    for (limit, left) in [(1_000, 0), (10, 1)] {
+        let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+        let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap();
+        made::LIMIT.set(before);
+        assert_eq!(art_left_out() - lost, left, "with a limit of {limit}");
+        let n = out.node(NodeId(900)).unwrap();
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "it is recolored with a limit of {limit}");
+        assert_eq!(n.count() > 50, left == 0, "{} objects with a limit of {limit}", n.count());
+    }
+
+    let copying = |id| {
+        let mut n = recolored(id);
+        n.appearance.effects.insert(0, fx("distort.transform", json!({"moveH": 1, "copies": 12})));
+        n
+    };
+    let mut d = doc_with(copying(900));
+    let square = Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let original_objects = crate::group::objects_with_copies(&square);
+    add_symbol(&mut d, "Inner", square);
+
+    let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap();
+    let n = out.node(NodeId(900)).unwrap();
+    assert!(matches!(n.kind, NodeKind::Group { .. }));
+    assert!(crate::group::objects_with_copies(n) > original_objects + 10, "the instance's own Transform makes copies");
+    check_instances_stop_making_copies(&mut d, copying);
+}
+
+/// Only the first instance that exceeds the allowance makes copies.
+fn check_instances_stop_making_copies(d: &mut Document, new_instance: impl Fn(u64) -> Node) {
+    let copies = |d: &Document, instances: u64| {
+        let (before, lost) = (made::LIMIT.replace(10), art_left_out());
+        crate::distort::COPIES_MADE.set(0);
+        let out = bake(d, Some((true, u64::MAX, ALL))).unwrap_or_else(|| d.clone());
+        made::LIMIT.set(before);
+        assert_eq!(art_left_out() - lost, instances);
+        for id in 900..900 + instances {
+            assert!(matches!(out.node(NodeId(id)).unwrap().kind, NodeKind::SymbolInstance { .. }), "instance {id} stays as it is");
+        }
+        crate::distort::COPIES_MADE.get()
+    };
+    let first = copies(d, 1);
+    assert!(first > 0, "the first instance makes copies before it is refused");
+
+    let layer = d.layers[0].id;
+    for (index, id) in (901..904).enumerate() {
+        d.insert(Some(layer), index + 1, new_instance(id)).unwrap();
+    }
+    assert_eq!(copies(d, 4), first, "the later instances make no copies");
+}
+
+/// A bake with its own allowance resets the counts of added objects and restores them when it finishes.
+#[test]
+fn a_bake_with_its_own_allowance_counts_added_objects_apart() {
+    let around = made::Counts { instances: (5, 6), objects: (1, 2) };
+    around.put_back();
+    let inside = with_repeater_allowance(1, || {
+        let count = made::Counts::now();
+        made::Counts { instances: (7, 8), objects: (3, 4) }.put_back();
+        count
+    });
+    let restored = made::Counts::now();
+    made::Counts::default().put_back();
+    assert_eq!((inside, restored), (made::Counts::default(), around));
+}
+
+/// Hidden instances that the export omits have their own allowance for copies.
+#[test]
+fn copies_in_omitted_instances_leave_room_for_visible_instances() {
+    let copying = |id, visible, copies| {
+        let mut n = offset_instance(id, "Square");
+        n.visible = visible;
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": copies})));
+        n
+    };
+    let mut d = doc_with(copying(900, false, 50));
+    add_symbol(&mut d, "Square", Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, copying(901, false, 50)).unwrap();
+    d.insert(Some(layer), 2, copying(902, true, 2)).unwrap();
+
+    let before = made::LIMIT.replace(20);
+    let layers = WrittenLayers { hidden_objects: false, ..ALL };
+    let out = bake(&d, Some((true, u64::MAX, layers)));
+    made::LIMIT.set(before);
+    let out = out.unwrap();
+
+    for id in [900, 901] {
+        let n = out.node(NodeId(id)).unwrap();
+        assert!(matches!(n.kind, NodeKind::SymbolInstance { .. }), "hidden instance {id} exceeds the allowance");
+    }
+    let visible = out.node(NodeId(902)).unwrap();
+    assert!(matches!(visible.kind, NodeKind::Group { .. }), "the visible instance fits");
 }

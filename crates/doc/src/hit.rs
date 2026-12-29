@@ -19,7 +19,7 @@ use crate::{
 };
 
 mod drawn;
-pub use drawn::{HeldKeys, drawn_document, drawn_object, drawn_transforms, outermost, placed_within};
+pub use drawn::{HeldKeys, drawn_as_stored, drawn_document, drawn_object, drawn_transforms, outermost, placed_within};
 use drawn::{lineage, places_keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1152,7 +1152,7 @@ fn evaluate_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Dra
 /// on clipping, and so does a layer while nothing is registered that evaluates its art
 /// ([`set_drawn_art`]).
 fn combines_mask(n: &Node) -> bool {
-    n.is_layer() && n.clips() && DRAWN_ART.get().is_some() && crate::open_fills::joins_members(n)
+    n.is_layer() && n.clips() && DRAWN_ART.get().is_some() && crate::open_fills::replaces_members(n)
 }
 
 /// Leaves out of `art`, the art object `n` draws, the pieces without paint that a Pathfinder effect
@@ -1463,6 +1463,11 @@ thread_local! {
 /// Topmost editable object under `p`.
 pub fn hit_test(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
     hit_test_skipping(doc, p, opt, &|_| false, true)
+}
+
+/// [`hit_test`] passing over the nodes `skip` names, and their contents.
+pub fn hit_test_passing(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {
+    hit_test_skipping(doc, p, opt, skip, true)
 }
 
 /// Topmost editable object under `p`, and whether the hit came only from the optional

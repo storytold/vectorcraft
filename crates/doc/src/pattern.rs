@@ -203,17 +203,31 @@ pub fn tile_period(tt: TileType, w: f64, h: f64) -> (f64, f64) {
     }
 }
 
-/// The pixels a unit of pattern space has in the image the canvas draws a tiling of `period` as,
-/// where a unit is `s` pixels long on the canvas: a power of two, or less where the period would
-/// pass [`MAX_TILE_PX`].
-pub fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
-    // A power of two that comes out a little larger from the transforms it is measured through is
-    // not rounded up to the next one.
-    let s = (s * (1.0 - 1e-6)).clamp(1e-3, 1e3);
-    let p2 = 2f64.powf(s.log2().ceil());
-    let cap = MAX_TILE_PX / period.0.max(period.1).max(1e-6);
-    // Above 0 for a period too long for a finite one.
-    p2.min(cap).max(f64::MIN_POSITIVE)
+/// Returns the raster pixels per pattern unit along x and y. `placed` maps pattern space to canvas
+/// pixels. The shared base rounds the placement's geometric mean scale up to a power of two and caps
+/// it at [`MAX_TILE_PX`] over the longer period. Each axis can increase its scale to its own rounded
+/// canvas scale, capped by its own period.
+/// An axis's own canvas scale is the distance between the sides of a placed unit square across that
+/// axis. This is the axis's unit length on the canvas if the placement leaves the axes perpendicular.
+/// Before rounding, a scale that is NaN or below `1e-3` counts as `1e-3`. A scale above `1000` counts
+/// as `1000`.
+pub fn raster_scale(placed: Affine, period: (f64, f64)) -> (f64, f64) {
+    let [a, b, c, d, _, _] = placed.as_coeffs();
+    let area = placed.determinant().abs();
+    let rounded = |s: f64| {
+        // Treat NaN as zero. Allow for roundoff just above a power of two.
+        let s = (s.max(0.0) * (1.0 - 1e-6)).clamp(1e-3, 1e3);
+        2f64.powf(s.log2().ceil())
+    };
+    let cap = |len: f64| MAX_TILE_PX / len.max(1e-6);
+    let base = rounded(area.sqrt()).min(cap(period.0.max(period.1)));
+    let along = |side: f64, len: f64| {
+        // Area divided by the other axis's unit length gives the spacing between parallel sides.
+        let own = rounded(area / side).min(cap(len));
+        // Keep the scale positive even when the period is infinite.
+        base.max(own).max(f64::MIN_POSITIVE)
+    };
+    (along(c.hypot(d), period.0), along(a.hypot(b), period.1))
 }
 
 /// Pattern Options → Overlap.
@@ -353,24 +367,25 @@ impl PatternDef {
         tile_period(self.tile_type, self.width(), self.height())
     }
     /// The width and height, in whole pixels, of the image the canvas draws the tiling's period as at
-    /// `scale` pixels a unit ([`raster_scale`]).
-    pub fn raster_size(&self, scale: f64) -> (u16, u16) {
+    /// `scale` pixels a unit along x and y ([`raster_scale`]).
+    pub fn raster_size(&self, scale: (f64, f64)) -> (u16, u16) {
         let (w, h) = self.period();
-        let along = |len: f64| (len * scale).ceil().clamp(1.0, MAX_TILE_PX) as u16;
-        (along(w), along(h))
+        let along = |len: f64, scale: f64| (len * scale).ceil().clamp(1.0, MAX_TILE_PX) as u16;
+        (along(w, scale.0), along(h, scale.1))
     }
-    /// How large the canvas draws the tiles' image at two pixels a point ([`Self::raster_size`]), as
-    /// a share of the tiles' size there, where a unit of pattern space is `scale` points long on the
-    /// page: more than 1 where the scale or the image's size is rounded up, and less where a period
-    /// would pass [`MAX_TILE_PX`]. 1 for a `scale` of 0.
-    pub fn drawn_share(&self, scale: f64) -> f64 {
+    /// Maps the page to the space the canvas draws the tiles' image in at two pixels a point
+    /// ([`Self::raster_size`]), for tiles that `placed` maps to the page. The map measures lengths and
+    /// leaves out the placement's translation. A length is longer there where the scale or the
+    /// image's size is rounded up, and shorter where a period would pass [`MAX_TILE_PX`]. `around` is
+    /// this map for the surrounding tiles and is the identity outside of tiles. Returns `around` if
+    /// the placement has no inverse or a period is too long to represent as a finite number.
+    pub fn drawn_space(&self, placed: Affine, around: Affine) -> Affine {
         let (w, h) = self.period();
-        let px = PAGE_PX * scale;
-        let (cols, rows) = self.raster_size(raster_scale(px, (w, h)));
-        // The geometric mean of the two scales, whose product can be too small for a number.
-        let (x, y) = (f64::from(cols) / w, f64::from(rows) / h);
-        let share = x * (y / x).sqrt() / px;
-        if share.is_finite() && share > 0.0 { share } else { 1.0 }
+        let placed = placed.with_translation(Vec2::ZERO);
+        let (cols, rows) = self.raster_size(raster_scale(Affine::scale(PAGE_PX) * around * placed, (w, h)));
+        let (x, y) = (f64::from(cols) / w / PAGE_PX, f64::from(rows) / h / PAGE_PX);
+        let space = Affine::scale_non_uniform(x, y) * placed.inverse();
+        if x > 0.0 && y > 0.0 && space.is_finite() { space } else { around }
     }
     /// The swatch bounds (Show Swatch Bounds): the period of the tiling from the tile's origin.
     pub fn swatch_bounds(&self) -> Rect {
@@ -1386,6 +1401,15 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
     }
 }
 
+/// The pattern placement `xf` moved by `m`: `m * xf`. A placement that flattens its tile to a line or
+/// a point paints nothing, and still does once moved: where rounding would make a thin sliver of it,
+/// which paints, it becomes a point at its origin.
+pub fn moved_placement(m: Affine, xf: Affine) -> Affine {
+    let moved = m * xf;
+    let sliver = xf.is_finite() && xf.determinant() == 0.0 && moved.is_finite() && moved.determinant() != 0.0;
+    if sliver { Affine::scale(0.0).then_translate(moved.translation()) } else { moved }
+}
+
 /// Apply `m`, a transform of the space `n` is stored in, to the pattern placement of every pattern
 /// paint of the characters of type `n`, which stay where they are. A placement is in the type's own
 /// space, so it takes `m` through the type's transform; type flattened to a line or a point has no
@@ -1404,7 +1428,7 @@ pub fn transform_character_patterns(n: &mut Node, m: Affine) {
         let sources = [style.fill_plate_source.as_deref_mut(), style.stroke_plate_source.as_deref_mut()].into_iter().flatten();
         for p in [&mut style.fill, &mut style.stroke].into_iter().chain(sources) {
             if let Paint::Pattern { xf, .. } = p {
-                *xf = in_type * *xf;
+                *xf = moved_placement(in_type, *xf);
             }
         }
     }
@@ -1415,7 +1439,7 @@ pub fn transform_character_patterns(n: &mut Node, m: Affine) {
 pub fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
     let transform = |p: &mut Paint| {
         if let Paint::Pattern { xf, .. } = p {
-            *xf = m * *xf;
+            *xf = moved_placement(m, *xf);
         }
     };
     for it in items {
@@ -1625,6 +1649,20 @@ impl RepeatKind {
 pub struct RepeatSpec {
     pub kind: RepeatKind,
     pub source: Vec<Arc<Node>>,
+}
+
+/// Repeater boundary `boundary` as the path `path` filled by `rule`. A path or compound path keeps all its
+/// attributes. Type, an image or other art keeps those that every object has, its opacity mask and its
+/// attributes note, and loses the ones that belong to its kind, such as an image's distortion.
+fn as_area(boundary: &Node, path: craft_geom::PathData, rule: FillRule) -> Node {
+    let mut area = boundary.clone();
+    area.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+    if !matches!(boundary.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        let extras = boundary.extras();
+        let (mask, attrs) = (extras.mask.clone(), extras.attrs.clone());
+        *area.extras_mut() = crate::node::NodeExtras { mask, attrs, ..Default::default() };
+    }
+    area
 }
 
 /// Most instances a Repeat makes in all, those of the Repeats nested in its source included: as
@@ -2693,6 +2731,12 @@ fn resets_envelope_frame(content: &[Arc<Node>], transform: Affine) -> bool {
 /// `interrupted` when a nested layout or the shared measurement allowance stopped early; the
 /// bounds returned at the document's own axes are then the nested layouts' estimates.
 fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>, interrupted: &Cell<bool>) -> Option<Rect> {
+    // A placed Grid can replace a symbol instance by a group while keeping its layout square.
+    if blank_type.is_none()
+        && let Some(b) = n.extras().layout_box
+    {
+        return Some(m.transform_rect_bbox(b));
+    }
     match &n.kind {
         // The Warp measures moving art into its axes before evaluating live layouts. In
         // particular a Grid Repeat still lays out along those axes after its source is rotated.
@@ -2786,9 +2830,6 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
         _ => {
             if let Some(blank) = blank_type {
                 return crate::live::envelope_content_geometry(n, m, blank);
-            }
-            if let Some(b) = n.extras().layout_box {
-                return Some(m.transform_rect_bbox(b));
             }
             if m == Affine::IDENTITY {
                 return n.geometric_bounds();
@@ -2971,14 +3012,46 @@ impl RepeatSpec {
         if matches!(self.kind, RepeatKind::Repeater(_)) { self.source.last() } else { None }
     }
 
+    /// The region the engine saved for the boundary ([`RepeaterGrid::boundary_region`]), for a boundary that is
+    /// not a path, compound path or image, whose shape is read from the object.
+    fn saved_region<'a>(&self, grid: &'a RepeaterGrid) -> Option<&'a (craft_geom::PathData, FillRule)> {
+        let own = matches!(self.boundary()?.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_));
+        grid.boundary_region.as_deref().filter(|_| !own)
+    }
+
+    /// The boundary's shape before its live shape effects: its path or paths, an image's frame, or the saved
+    /// region. `None` for another object without one.
+    fn boundary_shape(&self, grid: &RepeaterGrid) -> Option<(craft_geom::PathData, FillRule)> {
+        if let Some(region) = self.saved_region(grid) {
+            return Some(region.clone());
+        }
+        let boundary = self.boundary()?;
+        if let Some(frame) = boundary.image_frame() {
+            return Some((craft_geom::PathData::from_bezpath(&frame), FillRule::NonZero));
+        }
+        crate::blend::node_path(boundary).map(|(path, rule, _)| (path, rule))
+    }
+
+    /// The boundary of a Repeater as a path or compound path, before its live shape effects: type as its letters
+    /// and an image as its frame, with the boundary's id, name, opacity and mask. `None` for the other kinds
+    /// and for a boundary without a shape.
+    pub fn boundary_area(&self) -> Option<Node> {
+        let RepeatKind::Repeater(grid) = &self.kind else { return None };
+        let boundary = self.boundary()?;
+        if matches!(boundary.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            return Some((**boundary).clone());
+        }
+        let (path, rule) = self.boundary_shape(grid)?;
+        Some(as_area(boundary, path, rule))
+    }
+
     fn layout_outline(&self, grid: &RepeaterGrid) -> Option<(craft_geom::PathData, FillRule)> {
         if !grid.distorted
             && let Some(distortion) = &grid.boundary_distortion
         {
             return distortion.outline.clone();
         }
-        let (path, rule, _) = crate::blend::node_path(self.boundary()?)?;
-        Some((path, rule))
+        self.boundary_shape(grid)
     }
 
     fn clipping_bounds(&self, grid: &RepeaterGrid) -> Option<Rect> {
@@ -2986,6 +3059,9 @@ impl RepeatSpec {
             && let Some(distortion) = &grid.boundary_distortion
         {
             return distortion.outline.as_ref()?.0.bounds();
+        }
+        if let Some((region, _)) = self.saved_region(grid) {
+            return region.bounds();
         }
         self.boundary()?.geometric_bounds()
     }
@@ -3001,6 +3077,11 @@ impl RepeatSpec {
             let mut outline = distortion.outline.as_ref()?.0.clone();
             outline.transform(to_frame);
             return outline.bounds();
+        }
+        if let Some((region, _)) = self.saved_region(grid) {
+            let mut region = region.clone();
+            region.transform(to_frame);
+            return region.bounds();
         }
         self.boundary()?.bounds_in_frame(symbols, to_frame, false)
     }
@@ -3154,7 +3235,7 @@ impl RepeatSpec {
 
     /// A Repeater's grid frame: grid coordinates, with the center cell at the origin, to the
     /// document ([`crate::repeater::grid_frame`]). None for the other kinds, and for a boundary
-    /// that is not a path or compound path or has no area.
+    /// without a shape ([`Self::boundary_area`]) or whose shape has no area.
     pub fn repeater_frame(&self) -> Option<Affine> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         let (path, rule) = self.layout_outline(grid)?;
@@ -3375,8 +3456,10 @@ impl RepeatSpec {
             RepeatKind::Repeater(grid) => {
                 #[cfg(test)]
                 tests::SOURCE_LAYOUTS.with(|n| n.set(n.get() + 1));
-                let Some(boundary) = self.boundary().filter(|n| grid.valid() && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }))
-                else {
+                let has_shape = |n: &&Arc<Node>| {
+                    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_)) || self.saved_region(grid).is_some()
+                };
+                let Some(boundary) = self.boundary().filter(|_| grid.valid()).filter(has_shape) else {
                     return Some(RepeatPlacements::default());
                 };
                 if let Some(sources) = template {
@@ -3674,13 +3757,16 @@ impl RepeatSpec {
             let clipping = match (&self.kind, self.boundary()) {
                 (RepeatKind::Repeater(g), Some(b)) if g.clipped => {
                     let mask = b.extras().mask.as_ref().map_or(0, |m| crate::live::placement_size(&m.art));
-                    // The reshaped outline of the boundary replaces its paths.
+                    // The reshaped outline of the boundary, or its saved region, replaces its paths.
                     let reshaped = if g.distorted { None } else { g.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()) };
+                    let reshaped = reshaped.or_else(|| self.saved_region(g));
                     let mut anchors = crate::intertwine::area_anchors(b);
                     if crate::live::placement_counts_anchors() {
                         let mut add = |count: usize| anchors = anchors.saturating_add(count);
                         match (reshaped, &b.kind) {
                             (Some((path, _)), _) => add(path.anchor_count()),
+                            // An image clips by the corners of its frame.
+                            (None, NodeKind::Image(_)) => add(4),
                             // The one path of a compound boundary has no uncut outlines of its members.
                             (None, NodeKind::Compound { .. }) => b.walk(&mut |c| add(c.path_data().map_or(0, |path| path.anchor_count()))),
                             // A path keeps its live shape with the uncut outline.
@@ -3749,13 +3835,15 @@ impl RepeatSpec {
                     // the layout reads, so no member paint or effect changes the clipped region.
                     (NodeKind::Compound { .. }, None) => crate::blend::node_path(b).map(|(path, rule, _)| (path, rule)),
                     // A path keeps its live shape, so the expanded clip stays editable.
-                    _ => None,
+                    (NodeKind::Path { .. }, None) => None,
+                    // Type clips as its letters and an image as its frame, the region the layout fills.
+                    _ => self.boundary_shape(g),
                 };
                 // The clip keeps the boundary's name and other attributes.
-                let mut clip = (**b).clone();
-                if let Some((path, rule)) = clip_path {
-                    clip.kind = NodeKind::Path { path, rule, live: None, clipping: true, guide: false };
-                }
+                let mut clip = match clip_path {
+                    Some((path, rule)) => as_area(b, path, rule),
+                    None => (**b).clone(),
+                };
                 if !keep_source_ids {
                     zero_ids(&mut clip);
                 }
@@ -4814,6 +4902,23 @@ mod tests {
         }
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "First"));
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "Second"));
+    }
+
+    /// A placement that flattens its tile to a line stays flat when it is moved, and one that is not
+    /// flat takes the move as it is, however thin it is.
+    #[test]
+    fn a_moved_flat_placement_stays_flat() {
+        let line = Affine::new([1.0, 3.0, 3.0, 9.0, 5.0, 6.0]);
+        let tenth = Affine::scale(0.1);
+        // GUARDS: the products round apart, and the line became a sliver that paints.
+        assert_ne!((tenth * line).determinant(), 0.0);
+        let moved = moved_placement(tenth, line);
+        assert_eq!(moved.determinant(), 0.0);
+        assert_eq!(moved.translation(), (tenth * line).translation());
+        let thin = Affine::new([1.0, 1.0, 1.0, 1.0 + f64::EPSILON, 5.0, 6.0]);
+        assert_eq!(moved_placement(tenth, thin), tenth * thin);
+        let infinite = Affine::scale(f64::INFINITY);
+        assert!(!moved_placement(infinite, line).is_finite());
     }
 
     /// The tiles on characters take a transform of the document through the type's own transform;
@@ -7074,15 +7179,48 @@ mod tests {
         }
     }
 
+    /// The pixels a unit of pattern space has along x and y in the image of `def`'s tiles at two
+    /// pixels a point, for tiles `placed` on the page inside the tiles drawn in the space `around`.
+    fn drawn_pixels(def: &PatternDef, placed: Affine, around: Affine) -> [f64; 2] {
+        let [a, b, c, d, _, _] = (Affine::scale(PAGE_PX) * def.drawn_space(placed, around) * placed).as_coeffs();
+        assert!(b.abs() < 1e-9 && c.abs() < 1e-9, "the image's axes are the tile's: {b}, {c}");
+        [a, d]
+    }
+
+    fn assert_drawn(got: [f64; 2], want: [f64; 2], case: &str) {
+        assert!(got.iter().zip(want).all(|(got, want)| (got / want - 1.0).abs() < 1e-6), "{case}: {got:?}, not {want:?}");
+    }
+
+    /// An axis whose period would pass the longest side is drawn smaller, and the other one is not.
     #[test]
     fn tiles_are_drawn_smaller_where_their_period_passes_the_longest_side() {
         let mut def = PatternDef::new("tile", vec![]);
         def.tile = Rect::new(0.0, 0.0, 512.0, 100.0);
-        assert_eq!([1.0, 2.0, 8.0].map(|scale| def.drawn_share(scale)), [1.0, 1.0, 0.25]);
+        for (scale, want) in [(1.0, [2.0, 2.0]), (2.0, [4.0, 4.0]), (8.0, [4.0, 16.0])] {
+            assert_drawn(drawn_pixels(&def, Affine::scale(scale), Affine::IDENTITY), want, &format!("scale {scale}"));
+        }
         // A period of four columns.
         def.tile_type = TileType::BrickByColumn { offset: 0.25 };
-        assert_eq!([0.5, 1.0].map(|scale| def.drawn_share(scale)), [1.0, 0.5]);
-        assert_eq!([0.0, f64::INFINITY, f64::NAN].map(|scale| def.drawn_share(scale)), [1.0; 3]);
+        for (scale, want) in [(0.5, [1.0, 1.0]), (1.0, [1.0, 2.0])] {
+            assert_drawn(drawn_pixels(&def, Affine::scale(scale), Affine::IDENTITY), want, &format!("four columns at scale {scale}"));
+        }
+        // Tiles placed without an inverse keep the space around them.
+        for scale in [0.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(def.drawn_space(Affine::scale(scale), Affine::scale(3.0)), Affine::scale(3.0), "scale {scale}");
+        }
+    }
+
+    /// Tiles inside others are drawn at the scale of the image of the tiles around them, along each
+    /// axis: 12 pixels a unit are rounded up to 16, and 1.25 times as many to 32.
+    #[test]
+    fn tiles_inside_stretched_tiles_are_drawn_at_the_scale_of_the_image_around_them() {
+        let mut def = PatternDef::new("tile", vec![]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let (outer, inner) = (Affine::scale_non_uniform(6.0, 1.0), Affine::scale_non_uniform(1.25, 1.0));
+        assert_drawn(drawn_pixels(&def, outer, Affine::IDENTITY), [16.0, 8.0], "the outer tiles");
+        let around = def.drawn_space(outer, Affine::IDENTITY);
+        assert_drawn(drawn_pixels(&def, outer * inner, around), [32.0, 16.0], "the inner tiles");
+        assert_drawn(drawn_pixels(&def, outer * inner, Affine::IDENTITY), [16.0, 8.0], "the same tiles inside no others");
     }
 
     /// Three pixels a unit are drawn as four, up to the longest side, and a scale of a power of two
@@ -7092,16 +7230,15 @@ mod tests {
         let mut def = PatternDef::new("tile", vec![]);
         def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
         for (scale, pixels) in [(1.5, 4.0), (3.0, 8.0), (4.5, 10.24), (2.0 * (1.0 + 1e-8), 4.0)] {
-            let drawn = PAGE_PX * scale * def.drawn_share(scale);
-            assert!((drawn - pixels).abs() < 1e-6, "{scale}: {drawn}, not {pixels}");
+            assert_drawn(drawn_pixels(&def, Affine::scale(scale), Affine::IDENTITY), [pixels, pixels], &format!("scale {scale}"));
         }
         // A period of 80.5 by 80 pixels is drawn 81 by 80 pixels large.
         def.tile = Rect::new(0.0, 0.0, 40.25, 40.0);
-        assert_eq!(def.raster_size(2.0), (81, 80));
-        assert!((def.drawn_share(1.0) - (81.0f64 / 80.5).sqrt()).abs() < 1e-9, "{}", def.drawn_share(1.0));
+        assert_eq!(def.raster_size((2.0, 2.0)), (81, 80));
+        assert_drawn(drawn_pixels(&def, Affine::IDENTITY, Affine::IDENTITY), [81.0 / 40.25, 2.0], "a size rounded up");
     }
 
-    /// A period of millions of units still gets an image of at most the longest side, and a share of
+    /// A period of millions of units still gets an image of at most the longest side, and the space of
     /// the size it has there.
     #[test]
     fn the_longest_periods_are_drawn_at_the_longest_side() {
@@ -7109,27 +7246,56 @@ mod tests {
         for side in [2_048_001.0, 1e9, 1e200] {
             def.tile = Rect::new(0.0, 0.0, side, side);
             let longest = MAX_TILE_PX as u16;
-            assert_eq!(def.raster_size(raster_scale(PAGE_PX, def.period())), (longest, longest), "{side}");
-            let want = MAX_TILE_PX / side / PAGE_PX;
-            assert!((def.drawn_share(1.0) / want - 1.0).abs() < 1e-9, "{side}: {}, not {want}", def.drawn_share(1.0));
+            assert_eq!(def.raster_size(raster_scale(Affine::scale(PAGE_PX), def.period())), (longest, longest), "{side}");
+            assert_drawn(drawn_pixels(&def, Affine::IDENTITY, Affine::IDENTITY), [MAX_TILE_PX / side; 2], &format!("side {side}"));
         }
         // The width of a brick tiling's period can pass the largest number.
         def.tile = Rect::new(0.0, 0.0, 1e308, 10.0);
         def.tile_type = TileType::BrickByColumn { offset: 0.25 };
-        let (cols, rows) = def.raster_size(raster_scale(PAGE_PX, def.period()));
-        assert!(cols > 0 && rows > 0, "{cols} by {rows}");
+        let (cols, rows) = def.raster_size(raster_scale(Affine::scale(PAGE_PX), def.period()));
+        assert_eq!((cols, rows), (MAX_TILE_PX as u16, 20));
+        let around = Affine::scale(2.0);
+        assert_eq!(def.drawn_space(Affine::IDENTITY, around), around);
     }
 
     #[test]
     fn raster_scale_is_power_of_two_and_capped() {
-        assert_eq!(raster_scale(1.0, (10.0, 10.0)), 1.0);
-        assert_eq!(raster_scale(1.5, (10.0, 10.0)), 2.0);
-        assert_eq!(raster_scale(3.0, (10.0, 10.0)), 4.0);
+        let even = |s: f64| raster_scale(Affine::scale(s), (10.0, 10.0));
+        assert_eq!(even(1.0), (1.0, 1.0));
+        assert_eq!(even(1.5), (2.0, 2.0));
+        assert_eq!(even(3.0), (4.0, 4.0));
         // Turning art by a degree a few times leaves its scale a rounding error above 2.
-        assert_eq!(raster_scale(2.0 + 4.0 * f64::EPSILON, (10.0, 10.0)), 2.0);
+        assert_eq!(even(2.0 + 4.0 * f64::EPSILON), (2.0, 2.0));
         // A change within 2× keeps the raster.
-        assert_eq!(raster_scale(2.1, (10.0, 10.0)), raster_scale(3.9, (10.0, 10.0)));
-        assert!(raster_scale(64.0, (1000.0, 10.0)) * 1000.0 <= MAX_TILE_PX);
+        assert_eq!(even(2.1), even(3.9));
+        // Only the axis with the long period is capped.
+        assert_eq!(raster_scale(Affine::scale(64.0), (1000.0, 10.0)), (MAX_TILE_PX / 1000.0, 64.0));
+    }
+
+    #[test]
+    fn raster_scale_limits_a_subpixel_axis_when_the_longer_period_caps_the_base() {
+        let placed = Affine::scale_non_uniform(0.25, 64.0);
+        assert_eq!(raster_scale(placed, (1.0, 2048.0)), (1.0, 1.0));
+    }
+
+    /// The longer axis of a stretched tile has the pixels its length on the canvas asks for, however
+    /// the tile is turned, and the other one those of the mean scale. A placement that is not a number,
+    /// or shows nothing, still gives a scale.
+    #[test]
+    fn raster_scale_follows_the_stretch_of_the_longer_axis() {
+        let scale = |placed: Affine| raster_scale(placed, (10.0, 10.0));
+        let stretched = Affine::scale_non_uniform(16.0, 1.0 / 16.0);
+        assert_eq!(scale(stretched), (16.0, 1.0));
+        assert_eq!(scale(craft_geom::rotate_deg(30.0) * stretched), (16.0, 1.0));
+        assert_eq!(scale(Affine::scale_non_uniform(-0.5, 8.0)), (2.0, 8.0));
+        // A slant makes a unit along y longer and leaves its rows as far apart as they were. Squeezed
+        // along a line between its axes, a tile has two long sides close together.
+        assert_eq!(scale(Affine::new([1.0, 0.0, 8.0, 1.0, 0.0, 0.0])), (1.0, 1.0));
+        assert_eq!(scale(Affine::scale_non_uniform(0.002, 7500.0) * craft_geom::rotate_deg(37.0)), (4.0, 4.0));
+        for placed in [Affine::scale(0.0), Affine::scale_non_uniform(0.0, 1.0), Affine::scale(f64::NAN), Affine::scale(f64::INFINITY)] {
+            let (x, y) = scale(placed);
+            assert!(x.is_finite() && x > 0.0 && y.is_finite() && y > 0.0, "{placed:?}: {x}, {y}");
+        }
     }
 
     #[test]
@@ -7506,7 +7672,7 @@ mod tests {
             };
             art_size(&Node::new(NodeId(3), kind))
         };
-        assert_eq!(envelope(EnvelopeKind::TopObject { path: line(7), corners: None }), 1 + 7 + plain);
+        assert_eq!(envelope(EnvelopeKind::TopObject { path: line(7), corners: None, axes: None }), 1 + 7 + plain);
         assert_eq!(envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![Point::ZERO; 4], handles: vec![] }), 1 + 4 + plain);
     }
 
@@ -7907,6 +8073,26 @@ mod tests {
             shape.appearance = look(own).into();
             let found = PatternDef::new("p", vec![Arc::new(shape.clone())]).stand_in_paint(false, &|_| false).unwrap();
             assert_eq!(&found.paint, want);
+        }
+    }
+
+    /// A clip group is searched inside its clipping path wherever that lies: art outside the clipping
+    /// path gives no color, and the clipping path is not taken for art.
+    #[test]
+    fn the_stand_in_paint_of_a_clip_group_is_inside_its_clipping_path_wherever_it_lies() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let filled = |id: u64, at: f64, fill: &Paint| {
+            let r = Rect::new(at, at, at + 10.0, at + 10.0);
+            Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(fill.clone(), Paint::None, 0.0))
+        };
+        let (outside, inside) = (filled(1, 50.0, &red), filled(2, 0.0, &blue));
+        let mut mask = filled(3, 0.0, &Paint::None);
+        mask.set_clipping_path(true);
+        for order in [[&mask, &outside, &inside], [&outside, &mask, &inside], [&outside, &inside, &mask]] {
+            let children = order.map(|n| Arc::new(n.clone())).to_vec();
+            let group = Node::new(NodeId(4), NodeKind::Group { children, clip: true });
+            let found = PatternDef::new("p", vec![Arc::new(group)]).stand_in_paint(false, &|_| false).unwrap();
+            assert_eq!(found.paint, blue, "{:?}", order.map(|n| n.id));
         }
     }
 

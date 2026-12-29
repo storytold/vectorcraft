@@ -193,6 +193,10 @@ fn a_plugin_another_test_installs_waits_for_the_counted_window() {
 #[test]
 fn each_change_of_what_the_rail_shows_runs_it() {
     let mut h = settled();
+    // The Properties panel shows the option rows of the active tool, and rows shown for the first time take a second pass
+    // of the frame to be laid out. With the panel closed, each frame has the one pass whose runs count here.
+    run(&mut h, "window.panel.close", json!({"panel": "properties"}));
+    h.frames(12);
     let mut wrong = Vec::new();
     for change in CHANGES {
         let before = picture(&h, "tools");

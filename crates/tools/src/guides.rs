@@ -76,7 +76,7 @@ pub(crate) mod ticks;
 mod touch;
 
 pub(crate) use bitangent::TangentLine;
-pub(crate) use moved::{Landing, MovedArt, Search};
+pub(crate) use moved::{Landing, MovedArt, Search, selected_anchors};
 #[cfg(test)]
 pub(crate) use snap::DRAWING_GATHERS;
 pub use snap::{

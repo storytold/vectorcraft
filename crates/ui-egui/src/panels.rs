@@ -21,6 +21,7 @@ pub mod concept_vector;
 pub mod css_properties;
 pub mod discover;
 pub mod doc_info;
+pub mod find_replace_art;
 pub mod flattener_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fonts;
@@ -38,6 +39,7 @@ pub mod links;
 pub mod magic_wand;
 pub(crate) use vectorcraft_ui_dialogs::panels::memo;
 pub(crate) mod menu_options;
+pub mod mockup;
 pub mod navigator;
 pub mod opentype;
 pub(crate) mod option_rows;
@@ -76,7 +78,7 @@ pub(crate) use vectorcraft_ui_dialogs::panels::{c32, color_key, label_or_name, p
 
 use craft::behavior::{CancelReason, EditEvent, GestureId, IconId, Mixed, Selection};
 use craft::color_ui::GrayModel;
-use craft::color_ui::ui::{ChannelRule, HarmonyCommand};
+use craft::color_ui::ui::{ChannelRule, DropperButton, HarmonyCommand};
 use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, Well};
 use craft::keymap::CommandRef;
 use craft::theme::Srgba;
@@ -739,9 +741,6 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Fonts panel. The web build has no font store, so it has no such panel.
 pub(crate) const FONTS_ID: &str = "fonts";
 
-/// The ArtCraft Library panel. The web build keeps no ArtCraft sign-in, so it has no such panel.
-pub(crate) const ARTCRAFT_LIBRARY_ID: &str = "artcraftLibrary";
-
 /// Number of selected objects.
 pub(crate) fn selection_len(app: &VectorcraftApp) -> usize {
     app.session.active().map(|d| d.selection.len()).unwrap_or(0)
@@ -789,13 +788,12 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "glyphs" => glyphs::show(app, ui),
         #[cfg(not(target_arch = "wasm32"))]
         FONTS_ID => fonts::show(app, ui),
-        #[cfg(not(target_arch = "wasm32"))]
-        ARTCRAFT_LIBRARY_ID => crate::artcraft_account::show_library(app, ui),
         "navigator" => navigator::show(app, ui),
         "brushes" => brushes::show(app, ui),
         "symbols" => symbols::show(app, ui),
         "patternOptions" => pattern_options::show(app, ui),
         repeater::ID => repeater::show(app, ui),
+        mockup::ID => mockup::show(app, ui),
         "imageTrace" => image_trace::show(app, ui),
         "openType" => opentype::show(app, ui),
         "docInfo" => doc_info::show(app, ui),
@@ -803,6 +801,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "paraStyles" => text_styles::show(app, ui, text_styles::Kind::Para),
         "magicWand" => magic_wand::show(app, ui),
         "tabs" => tabs::show(app, ui),
+        find_replace_art::ID => find_replace_art::show(app, ui),
         flattener_preview::ID => flattener_preview::show(app, ui),
         "attributes" => attributes::show(app, ui),
         svg_interactivity::ID => svg_interactivity::show(app, ui),
@@ -811,7 +810,6 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "colorThemes" => color_themes::show(app, ui),
         color_wheel::ID => color_wheel::show(app, ui),
         concept_vector::ID => concept_vector::show(app, ui),
-        crate::artcraft_generate::ID => crate::artcraft_generate::show(app, ui),
         links::ID => links::show(app, ui),
         preflight::ID => preflight::show(app, ui),
         asset_export::ID => asset_export::show(app, ui),
@@ -827,6 +825,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         crate::addons::packaging::preview::ID => crate::addons::packaging::preview::show(app, ui),
         crate::addons::pathtools::ID => crate::addons::pathtools::show(app, ui),
         crate::addons::pathtools::shape::ID => crate::addons::pathtools::shape::show(app, ui),
+        crate::addons::pathtools::parallel_offset::ID => crate::addons::pathtools::parallel_offset::show(app, ui),
         crate::addons::pen::ID => crate::addons::pen::show(app, ui),
         crate::addons::units::ID => crate::addons::units::show(app, ui),
         id if library_panel::parse(id).is_some() => library_panel::show(app, ui, id),
@@ -907,6 +906,8 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("character", character),
     menu!("paragraph", paragraph),
     menu!("glyphs", glyphs, run: |app, id, p| id.starts_with("ui.glyphs.").then(|| glyphs::run(app, id, p).map(|()| Value::Null))),
+    #[cfg(not(target_arch = "wasm32"))]
+    menu!(FONTS_ID, fonts),
     menu!("navigator", navigator, run: runs_none),
     menu!("brushes", brushes),
     menu!("symbols", symbols),
@@ -1779,11 +1780,13 @@ fn paint_chip_with_host(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, pai
 /// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer is a dock column wide and keeps its own
 /// Hide Options and Show Recent Colors ([`color::Place`]). It edits the gradient stop selected in the Gradient view,
 /// and a double-click on a stop there opens its color. Swatches keeps its own view, and the Gradient pop-up always
-/// shows its options and presets ([`popup_view`]).
+/// shows its options and presets ([`popup_view`]). The eyedropper of Swatches and the mixer ([`paint_dropper`]) closes
+/// the popover.
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
     let mixer = view == ChipView::Mixer;
     let mut picked = None;
+    let mut sampled = None;
     Row::new().show(ui, |ui, _| {
         let views = [
             ("swatch-book", tl!("Swatches"), ChipView::Swatches),
@@ -1795,6 +1798,7 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
                 picked = Some(v);
             }
         }
+        sampled = paint_dropper(app, ui, view);
         match view {
             ChipView::Mixer => popup_view::menu_button(ui, color::popup_menu_rows),
             ChipView::Swatches => popup_view::menu_button(ui, swatches::popup_menu_rows),
@@ -1824,6 +1828,59 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         app.ui.paint_popover_size = (if mixer { popup_view } else { sized_for }, size);
+    }
+    // After the body, which commits a field left by the click on the eyedropper.
+    if let Some(target) = sampled {
+        app.ui.paint_popover = None;
+        sample_into(app, &target);
+    }
+}
+
+/// The eyedropper of a Fill/Stroke chip popover. A click gives what the next click on the art recolors
+/// ([`sample_into`]): in Swatches the active fill or stroke, as a click on a swatch there does, and in the mixer what its
+/// sliders edit, which can be a gradient stop or a freeform point. The Gradient view shows none here: its stop row has
+/// its own.
+fn paint_dropper(app: &VectorcraftApp, ui: &mut Ui, view: ChipView) -> Option<color::Target> {
+    let target = match view {
+        ChipView::Swatches => color::Target::Paint(None, None),
+        ChipView::Mixer => color::target_now(app),
+        ChipView::Gradient => return None,
+    };
+    let tip = match &target {
+        color::Target::Stop { .. } => tl!("Eyedropper: click the art to sample the stop's colour"),
+        color::Target::Point { .. } => tl!("Eyedropper: click the art to sample the point's colour"),
+        color::Target::Paint(..) => paint_dropper_tip(app.session.fill_active),
+    };
+    dropper_button(app, ui, tip).then_some(target)
+}
+
+/// The tooltip of an eyedropper that samples into a fill (`fill`) or a stroke.
+fn paint_dropper_tip(fill: bool) -> &'static str {
+    if fill { tl!("Eyedropper: click the art to sample the fill's color") } else { tl!("Eyedropper: click the art to sample the stroke's color") }
+}
+
+/// An eyedropper button with the tooltip `tip`, dimmed while nothing can be painted; whether it was clicked.
+fn dropper_button(app: &VectorcraftApp, ui: &mut Ui, tip: &str) -> bool {
+    let dropper = DropperButton::new(tip.to_owned(), Bind::given(false));
+    let out = if paint_controls_enabled(app) {
+        dropper.show(ui)
+    } else {
+        craft::ui::runtime::env::with_env(ui, |env| env.enabled = Some(false), |ui| dropper.show(ui))
+    };
+    out.request.is_some()
+}
+
+/// Arms the Eyedropper for one pick into `target`. A stop or point the mixer shows without one selected is selected
+/// first, for the pick to recolor it. When it can't be selected, as a stop of a picked part of a symbol instance's art
+/// can't, the status line says why and no pick is armed.
+fn sample_into(app: &mut VectorcraftApp, target: &color::Target) {
+    match target {
+        color::Target::Stop { index, .. } => gradient::sample_stop(app, *index),
+        color::Target::Point { index, .. } => {
+            let select = (app.session.selected_freeform_point() != Some(*index)).then(|| ("paint.freeform.selectPoint", json!({ "index": index })));
+            gradient::arm_eyedropper(app, "freeformPoint", select);
+        }
+        color::Target::Paint(..) => gradient::arm_eyedropper(app, "paint", None),
     }
 }
 
@@ -1978,6 +2035,9 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
         }
         let commit = if phase == Live::Released { app.session.commit_interaction().map_err(|e| e.to_string()) } else { Ok(()) };
         if let Err(e) = &commit {
+            if e.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+                crate::dialogs::confirm::tell(app, e, "");
+            }
             app.ui.status.clone_from(e);
         }
         app.sync_views();

@@ -130,9 +130,10 @@ pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     let content = content.to_vec();
     let path = s.doc()?.doc.node(top).and_then(outline_of).filter(|p| p.bounds().is_some()).ok_or_else(|| bad(C, "the top object must be a path"))?;
     let defaults = envelope_defaults(s);
+    let kind = EnvelopeKind::top_object(path);
     let id = s.edit("Make Envelope", |d, sel| {
         d.keep_template_sources(&roots, |d| {
-            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
+            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, kind, defaults))?;
             d.remove(top)?;
             Ok(id)
         })
@@ -199,6 +200,9 @@ fn envelope_options_json(mut v: Value, o: &EnvelopeOptions, fidelity: f64) -> Va
     if o.bounds_margin != [0.0; 4] {
         v["boundsMargin"] = json!(o.bounds_margin);
     }
+    if o.keep_stroke_weight {
+        v["keepStrokeWeight"] = json!(true);
+    }
     v
 }
 
@@ -208,13 +212,19 @@ fn options_param(p: &Value, cmd: &str, cur: EnvelopeOptions) -> Result<EnvelopeO
         Some(v) => PreserveShape::parse(v).ok_or_else(|| bad(cmd, "preserveShape must be clippingMask|transparency"))?,
         None => cur.preserve_shape,
     };
+    let distort_appearance = switch_or(p, "distortAppearance", cur.distort_appearance, cmd)?;
+    // It says how Distort Appearance bends, and goes with it.
+    if switch_or(p, "keepStrokeWeight", false, cmd)? && !distort_appearance {
+        return Err(bad(cmd, "keepStrokeWeight needs distortAppearance"));
+    }
     Ok(EnvelopeOptions {
         anti_alias: switch_or(p, "antiAlias", cur.anti_alias, cmd)?,
         preserve_shape,
-        distort_appearance: switch_or(p, "distortAppearance", cur.distort_appearance, cmd)?,
+        distort_appearance,
         distort_linear_gradients: switch_or(p, "distortLinearGradients", cur.distort_linear_gradients, cmd)?,
         distort_pattern_fills: switch_or(p, "distortPatternFills", cur.distort_pattern_fills, cmd)?,
         bounds_margin: cur.bounds_margin,
+        keep_stroke_weight: distort_appearance && switch_or(p, "keepStrokeWeight", cur.keep_stroke_weight, cmd)?,
     })
 }
 

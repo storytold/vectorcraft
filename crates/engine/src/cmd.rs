@@ -40,6 +40,9 @@ pub mod documentfonts;
 mod draw2;
 mod edit;
 pub(crate) mod effectcmd;
+/// Expand Appearance's error when no object expands because a geometry effect could not be applied in full, for integration tests.
+#[doc(hidden)]
+pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;
@@ -71,9 +74,11 @@ pub mod library;
 pub mod linkfiles;
 pub mod links;
 mod live;
+pub mod paired_pdf;
 pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
+pub mod mockup;
 pub mod mojikumi_sets;
 pub(crate) mod newart;
 pub mod newdoc;
@@ -95,7 +100,7 @@ pub mod params;
 pub mod patch;
 mod path;
 pub use path::can_join_selection;
-pub(crate) use path::forget_lost_points;
+pub(crate) use path::{check_handle_move, forget_lost_points};
 pub(crate) mod pathops;
 pub(crate) mod patterncmds;
 pub mod patternlib;
@@ -155,6 +160,7 @@ pub(crate) mod typepath;
 mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
+pub mod find_replace_art;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -409,6 +415,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(path::specs());
         v.extend(select::specs());
         v.extend(globaledit::specs());
+        v.extend(find_replace_art::specs());
         v.extend(wand::specs());
         v.extend(paint::specs());
         // Split out of `paint` (M3.8); kept next to it so lists in registry order (the command
@@ -476,6 +483,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(repeater::specs());
         v.extend(intertwine::specs());
         v.extend(objects_on_path::specs());
+        v.extend(mockup::specs());
         v.extend(fitted_text::specs());
         v.extend(prefscmds::specs());
         v.extend(distortcmds::specs());
@@ -531,6 +539,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(scripts::specs());
         v.extend(cut::specs());
         v.extend(cutjob::specs());
+        v.extend(paired_pdf::specs());
         v.extend(halftone::specs());
         v.extend(perspgrid::specs());
         v.extend(shortcutset::specs());
@@ -596,8 +605,9 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 
 // ---------- param helpers ----------
 
-pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
-pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_param};
+/// Reads the params of a recorded step as playing it does, with a null as an omitted value.
+pub use vectorcraft_engine_base::params::reading_saved_step;
+pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_or_null, text_param};
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
@@ -904,14 +914,20 @@ pub(crate) fn paint_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     leaf_targets(s, &targets(s, p)?)
 }
 
-/// [`unique_name`] for names given one after another (an import): `next` keeps, per base (in
-/// any case), the number after the last one tried, so a run of one name doesn't count up from 2
-/// again for each copy. Names only become taken meanwhile, so the result is the same.
-pub(crate) fn unique_name_from(base: &str, next: &mut std::collections::HashMap<String, usize>, taken: impl Fn(&str) -> bool) -> String {
+/// [`unique_name`] for names given one after another (an import): `next` keeps, per base, the number
+/// after the last one tried, so a run of one name doesn't count up from 2 again for each copy. `fold`
+/// gives the same text for names that `taken` doesn't tell apart: those are counted together. Names
+/// only become taken meanwhile, so the result is the same.
+pub(crate) fn unique_name_from(
+    base: &str,
+    next: &mut std::collections::HashMap<String, usize>,
+    fold: impl Fn(&str) -> String,
+    taken: impl Fn(&str) -> bool,
+) -> String {
     if !taken(base) {
         return base.to_string();
     }
-    let i = next.entry(base.to_lowercase()).or_insert(2);
+    let i = next.entry(fold(base)).or_insert(2);
     loop {
         let n = format!("{base} {i}");
         *i += 1;
@@ -936,21 +952,25 @@ pub(crate) use addons::{
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
 pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
+#[cfg(test)]
+pub(crate) use docinfo::path_metrics_measured;
 /// Document Info's category titles, the Objects category's count labels, and how its image rows
-/// write a resolution and a number of bytes.
-pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
+/// write a resolution and a number of bytes. [`PathMetrics`] is what [`Session::selection_path_metrics`] gives.
+pub use docinfo::{CATEGORIES, OBJECT_LABELS, PathMetrics, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
 pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
+/// How far `object.nudge` moves with its params.
+pub use object::nudge_distance;
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
-pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks, snaps_after_edit};
+pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_clips, refresh_pixel_aligned, snaps_after_edit};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
-pub use object::{reflect_axis, scale_factors, shear_tangent};
+pub use object::{reflect_axis, scale_factors, shear_matrix, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
 pub(crate) use paint::{colorized_images, paint_from, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
@@ -1012,6 +1032,10 @@ pub use patterncmds::selected_repeats;
 /// refuses. Only the command itself checks that the result stays within the canvas range.
 pub use repeater::can_make_repeater;
 
+/// The reason Make Repeater gives when no object can be the boundary, and the Create Mode it takes from the
+/// preferences.
+pub use repeater::{REPEATER_BOUNDARY_KINDS, repeater_create_mode};
+
 /// Which settings the next Make Repeater starts from, for a frontend that keeps [`can_make_repeater`]'s result.
 pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 
@@ -1019,7 +1043,11 @@ pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
 /// The Pathfinder Options a new Pathfinder effect takes (`effect.apply`).
-pub use effectcmd::{pathfinder_effect_options, validate_effect_params};
+pub use effectcmd::pathfinder_effect_options;
+
+/// What the steps of an action editor need for an effect: the defaults of a new step, and the check of
+/// an effect's `params`.
+pub use effectcmd::{set_new_effect_step_defaults, validate_effect_params};
 
 /// The Attributes panel's state ([`Session::attributes_info`]) and how many recent URLs it keeps.
 pub use attributes::RECENT_URLS;
@@ -1044,10 +1072,8 @@ pub use buildcmds::{TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYT
 /// An Image Trace made off the UI thread, and what it traced (#3098).
 pub use buildcmds::{TraceRun, Traced, image_trace_target};
 
-/// AI Enlarge in Image Trace: what the app enlarges a small image with, and what came of it.
-pub use buildcmds::{
-    ENLARGE_FAILED, ENLARGE_MAX_SIDE, ENLARGE_REFUSED, EnlargeFault, EnlargeOutcome, NotEnlarged, TraceEnlarger, TraceImage, trace_not_enlarged,
-};
+/// The Image Trace setting that saved settings can hold and that has no effect.
+pub use buildcmds::REMOVED_TRACE_SETTING;
 
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};
@@ -1105,8 +1131,9 @@ pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
 pub use variablecmds::utf16_order_without_mark;
 
 /// How the Graph Data window's Import Data and Import Data Sets' `%` columns read a graph data
-/// file: its size limit, its text, its cells and the data `graph.setData` takes from them.
-pub use graph::{MAX_GRAPH_DATA_FILE, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text};
+/// file: its size limit, its text, its cells (those of a pasted block too) and the data
+/// `graph.setData` takes from them.
+pub use graph::{MAX_GRAPH_DATA_FILE, graph_block_from_text, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text};
 
 /// The kind of variable that drives an object's content (`variable.setBinding`).
 pub(crate) use variablecmds::content_kind;

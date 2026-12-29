@@ -520,6 +520,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     repeater_choice: None,
     stroke_scale: None,
     keep_box_angle: false,
+    start_corner_axes: false,
 };
 
 #[test]
@@ -1206,6 +1207,25 @@ fn objects_are_read_within_the_node_budget() {
     // A budget left by a read that failed doesn't carry over to the next one.
     assert!(with_node_budget(1, read).is_err());
     assert!(with_node_budget(3, read).is_ok());
+}
+
+/// A document read in chunks may hold the objects of one for each of them. Those past the first
+/// chunk's need free memory, and the error names what ran out.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn objects_past_the_first_chunk_need_free_memory() {
+    use crate::source::{Chunks, SPARE_MEMORY, SourceError, with_free};
+    let group = Node::group(NodeId(1), (2..=6).map(|id| Arc::new(Node::group(NodeId(id), vec![]))).collect());
+    let json = serde_json::to_string(&group).unwrap();
+    let read = |max, chunks, free| {
+        with_free(Some(free), None, || with_node_budget_in_chunks(max, Chunks::of(chunks, 1), || serde_json::from_str::<Node>(&json)))
+    };
+    assert_eq!(read(6, 1, 0).unwrap(), group, "one chunk's objects need no look at the memory");
+    assert_eq!(read(2, 3, SPARE_MEMORY + (1 << 20)).unwrap(), group);
+    let why = read(2, 2, SPARE_MEMORY + (1 << 20)).unwrap_err().to_string();
+    assert!(why.contains("more than 4 objects"), "{why}");
+    let why = read(2, 3, SPARE_MEMORY).unwrap_err().to_string();
+    assert!(why.contains(&SourceError::Memory.to_string()), "{why}");
 }
 
 /// An Intertwine member's areas of tier 2 and up are written and read back, and each one counts
@@ -2173,9 +2193,12 @@ fn a_marked_clipping_path_takes_the_text_wrap() {
         *clip = true;
     }
     assert_eq!(group.found_text_wrap(), Some(own));
+    let order = |group: &Node| group.members_with_text_wrap().iter().map(|n| n.id.0).collect::<Vec<_>>();
+    assert_eq!(order(&group), [10, 11], "the stacking order, without options to give");
     group.extras_mut().wrap = Some(wrap);
     let found: Vec<_> = group.members_with_text_wrap().iter().flat_map(|n| text_wraps(n)).collect();
     assert_eq!(found, [(11, wrap)]);
+    assert_eq!(order(&group), [10, 11], "the stacking order");
 }
 
 /// A clipping path that clips to where its members overlap has the text wrap options of the clip group
@@ -2396,16 +2419,23 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
         assert!(t.runs.iter().all(|r| r.style.stroke.is_none()), "the fills paint no stroke");
         t.runs.iter().map(|r| r.style.stroke_width).collect::<Vec<_>>()
     };
-    let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
-    assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes);
-    text.appearance.effects.push(outline());
-    let fill = text.clip_paint().fill.unwrap();
-    assert!(fill.extras().hidden_text_strokes);
-    assert_eq!(weights(&fill), [4.0, 0.0], "only the first run has a stroke");
-    assert_eq!(fill.clip_paint().fill.unwrap(), fill, "the fills of the fills");
-    let NodeKind::Text(t) = &mut text.kind else { panic!("expected text") };
-    t.xf = Affine::scale_non_uniform(1.0, 2.0);
-    assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "type placed unevenly");
+    let plain = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
+    assert!(!plain.clip_paint().fill.unwrap().extras().hidden_text_strokes);
+    let warp = |measured: bool| crate::Effect { id: "warp.arc".into(), params: serde_json::json!({"strokeBounds": measured}), visible: true };
+    let mut unmeasured = plain.clone();
+    unmeasured.appearance.effects.push(warp(false));
+    assert!(!unmeasured.clip_paint().fill.unwrap().extras().hidden_text_strokes, "a Warp without stroke bounds");
+    for (what, effect) in [("Outline Stroke", outline()), ("a Warp with stroke bounds", warp(true))] {
+        let mut text = plain.clone();
+        text.appearance.effects.push(effect);
+        let fill = text.clip_paint().fill.unwrap();
+        assert!(fill.extras().hidden_text_strokes, "{what}");
+        assert_eq!(weights(&fill), [4.0, 0.0], "{what}: only the first run has a stroke");
+        assert_eq!(fill.clip_paint().fill.unwrap(), fill, "{what}: the fills of the fills");
+        let NodeKind::Text(t) = &mut text.kind else { panic!("expected text") };
+        t.xf = Affine::scale_non_uniform(1.0, 2.0);
+        assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "{what}: type placed unevenly");
+    }
 }
 
 #[test]
@@ -2481,6 +2511,15 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     assert_eq!(n.separate_type_path().unwrap().appearance.effects, kept);
     assert_eq!(characters(&n), std::slice::from_ref(&add));
     assert_eq!(n.clip_paint().background.unwrap().appearance.effects, kept);
+
+    // After the paint, Subtract leaves the letters as they are, and no group carries it.
+    let mut subtract = effect("pathfinder.subtract", true);
+    subtract.params = serde_json::json!({"afterPaint": true});
+    n.appearance.effects = vec![subtract.clone()];
+    assert!(!n.combines_letters());
+    assert!(n.appearance.effects_on_art().is_empty());
+    n.appearance.effects = vec![subtract, add.clone()];
+    assert!(n.combines_letters());
 
     n.appearance.effects = vec![add.clone()];
     assert!(n.separate_type_path().unwrap().appearance.effects.is_empty());

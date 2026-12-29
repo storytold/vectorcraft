@@ -277,7 +277,7 @@ impl Panel {
     }
 
     /// The names the latest frame shows.
-    fn names(&self) -> Vec<String> {
+    pub fn names(&self) -> Vec<String> {
         let tree = self.fixture.tree();
         tree.keys().into_iter().filter_map(|key| tree.name_of(key)).map(str::to_owned).collect()
     }
@@ -343,6 +343,15 @@ impl Panel {
     pub fn click(&mut self, name: &str) {
         let target = self.find_aimed(name);
         self.fixture.click(&target);
+        self.after();
+    }
+
+    /// Clicks the control named `name` with input the control channel injects, as an agent's click is.
+    pub fn click_injected(&mut self, name: &str) {
+        let at = self.find_aimed(name).center();
+        let window = craft::ui::runtime::windows::WindowHost::of(self.fixture.ctx());
+        window.inject_click(egui::ViewportId::ROOT, at, craft::behavior::PointerButton::Primary, 1, Default::default(), false);
+        self.fixture.run_injected();
         self.after();
     }
 
@@ -854,6 +863,14 @@ impl Panel {
         self.look(name).rect
     }
 
+    /// Where each control named `name` is, where several share the name.
+    pub fn rects(&self, name: &str) -> Vec<Rect> {
+        let tree = self.fixture.tree();
+        let found: Vec<Rect> = tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some(name)).filter_map(|key| tree.bounds_of(key)).collect();
+        assert!(!found.is_empty(), "no {name:?} in {:?}", self.names());
+        found
+    }
+
     /// One frame with no input at `pixels_per_point`; the shapes it painted, nested shapes flattened, and its texture
     /// uploads, whole or in part.
     pub fn paint_at(&mut self, pixels_per_point: f32) -> (Vec<egui::Shape>, Vec<(egui::TextureId, egui::epaint::ImageDelta)>) {
@@ -1157,6 +1174,16 @@ impl Shown {
         let found: Vec<Rect> = self.nodes.iter().filter(|(label, _)| label == shown).map(|(_, r)| *r).collect();
         assert!(!found.is_empty(), "the panel shows no {shown:?}");
         found
+    }
+
+    /// The nodes named by each caption of `captions` (catalog strings asked for, such as `Spread:`), each with its rect:
+    /// a field and its control, whose name is the caption's translation without the colon.
+    pub fn captioned(&self, captions: &[&str]) -> Vec<(String, Rect)> {
+        let of = |caption: &&str| {
+            let name = self.shown(caption).trim_end_matches([':', '：', ' ', '\u{a0}', '\u{202f}']).to_owned();
+            self.rects(&name).into_iter().map(move |r| (name.clone(), r))
+        };
+        captions.iter().flat_map(of).collect()
     }
 
     /// The nodes of `nodes` that reach past either side of the body or that a full row left less than half a point

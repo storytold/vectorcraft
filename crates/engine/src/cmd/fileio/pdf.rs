@@ -417,22 +417,21 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
             if !n.visible || *template || !(*printable || non_printing) || n.opacity <= 0.0 || n.extras().mask.is_some() {
                 continue;
             }
-            // A clipping layer's first child clips the others, and its fills and strokes are an
+            // A clipping layer's clipping path clips the others, and its fills and strokes are an
             // object of their own.
-            let (inner, members) = if *clipping {
-                let Some(own) = clip_region(children, &symbols) else { continue };
+            let (inner, members): (_, Vec<&Arc<Node>>) = if *clipping {
+                let Some((path, clipped)) = vectorcraft_doc::split_clipping_path(children) else { continue };
+                let Some(own) = clip_region(path, &symbols) else { continue };
                 let inner = clip.map_or(own, |c| c.intersect(own));
-                if let Some(first) = children.first()
-                    && let Drawn::Bounds(b) = clip_paint_drawn(first, inner, &symbols)
-                {
+                if let Drawn::Bounds(b) = clip_paint_drawn(path, inner, &symbols) {
                     let b = clip.map_or(b, |c| c.intersect(b));
                     check(b);
                 }
-                (Some(inner), children.get(1..).unwrap_or_default())
+                (Some(inner), clipped.collect())
             } else {
-                (clip, &children[..])
+                (clip, children.iter().collect())
             };
-            stack.extend(members.iter().map(|c| (&**c, inner)));
+            stack.extend(members.into_iter().map(|c| (&**c, inner)));
             continue;
         }
         let Drawn::Bounds(b) = drawn_bounds(n, &symbols) else { continue };
@@ -509,10 +508,12 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
             None => return Drawn::Unknown,
         },
         NodeKind::Group { clip: true, children } => {
-            let Some(region) = clip_region(children, symbols) else { return Drawn::Nothing };
-            let Some(art) = members(children.get(1..).unwrap_or_default()) else { return Drawn::Unknown };
+            let Some((path, clipped)) = vectorcraft_doc::split_clipping_path(children) else { return Drawn::Nothing };
+            let Some(region) = clip_region(path, symbols) else { return Drawn::Nothing };
+            let clipped: Vec<Arc<Node>> = clipped.cloned().collect();
+            let Some(art) = members(&clipped) else { return Drawn::Unknown };
             let art = art.map(|a| region.intersect(a)).filter(|b| b.area() > 0.0);
-            match children.first().map_or(Drawn::Nothing, |first| clip_paint_drawn(first, region, symbols)) {
+            match clip_paint_drawn(path, region, symbols) {
                 Drawn::Unknown => return Drawn::Unknown,
                 Drawn::Bounds(b) => craft_geom::union_opt(art, Some(b)),
                 Drawn::Nothing => art,
@@ -527,10 +528,10 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
     measured.map_or(Drawn::Nothing, Drawn::Bounds)
 }
 
-/// The region the clipping path of a clip group or clipping layer with `children` clips to: the box
-/// of its shapes ([`Node::clip_box`]), without its strokes.
-fn clip_region(children: &[Arc<Node>], symbols: &vectorcraft_doc::SymbolBoxes) -> Option<craft_geom::Rect> {
-    children.first()?.clip_box(Some(symbols))
+/// The region clipping path `clip` clips to: the box of its shapes ([`Node::clip_box`]), without its
+/// strokes.
+fn clip_region(clip: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<craft_geom::Rect> {
+    clip.clip_box(Some(symbols))
 }
 
 /// What clipping path `clip` paints itself ([`Node::clip_paint`]): its fills inside `region`, the
@@ -613,7 +614,12 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>
     let _reads = full.use_prepared_placed_reads();
     let carries_copy = std::cell::Cell::new(false);
     // The editing data leaves out an Export for Screens folder outside the read roots.
-    let native = || Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false));
+    let native = |notes: &mut Vec<Note>| {
+        let doc = super::access::with_readable_settings_folder(doc);
+        let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
+        let saved = vectorcraft_format::save_with(&doc, &options);
+        Ok(super::encode::editing_attachment(saved, |warning| notes.push(Note::loss(warning))))
+    };
     let private = |art: &Document| {
         let art = art.without_edit_modes();
         if !has_pasteboard_art(&art) {
@@ -674,7 +680,8 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
         let bounds = if hidden && !container {
             node.geometric_bounds_with(&symbols)
         } else if !hidden && measure_drawn && !plain_layer {
-            vectorcraft_render::drawn_bounds_with(&symbols, node).or_else(|| node.geometric_bounds_with(&symbols))
+            vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with)
+                .or_else(|| node.geometric_bounds_with(&symbols))
         } else {
             None
         };
@@ -736,7 +743,7 @@ pub(super) fn encode_carrying(
     native: impl FnOnce() -> Result<Vec<u8>>,
     private: impl FnOnce() -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
-    encode_carrying_at(cmd, doc, p, None, false, native, |_| private())
+    encode_carrying_at(cmd, doc, p, None, false, |_| native().map(Some), |_| private())
 }
 
 /// The editing copy for compatible editors in the form of `version`, with any losses reported by
@@ -753,6 +760,7 @@ pub(super) fn editor_data(
         created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
         version,
         embed_profiles,
+        effect_pixels: true,
     };
     let spaces = crate::cmd::colormgmt::doc_cms(doc);
     cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))
@@ -766,7 +774,7 @@ fn encode_carrying_at(
     p: &Value,
     modified: Option<i64>,
     bleed_check: bool,
-    native: impl FnOnce() -> Result<Vec<u8>>,
+    native: impl FnOnce(&mut Vec<Note>) -> Result<Option<Vec<u8>>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
     // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
@@ -812,10 +820,14 @@ fn encode_carrying_at(
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
-            opts.native = Some(native()?.into());
-            if let Some((data, lost)) = private(doc)? {
-                opts.private_data = Some(data);
-                notes.extend(lost.into_iter().map(Note::loss));
+            if let Some(bytes) = native(&mut notes)? {
+                opts.native = Some(bytes.into());
+                if let Some((data, lost)) = private(doc)? {
+                    opts.private_data = Some(data);
+                    notes.extend(lost.into_iter().map(Note::loss));
+                }
+            } else {
+                opts.settings.preserve_editing = false;
             }
         } else {
             opts.settings.preserve_editing = false;
@@ -986,6 +998,10 @@ fn flatten_for(
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
     o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);
     o.process_mixes = o.process_images;
+    (o.keeps_images, o.separates_images) = (true, vectorcraft_pdf::separates_images_as_shown(doc, set));
+    o.converts_profiled_images = vectorcraft_pdf::converts_profiled_images(doc, set);
+    let color = &set.compression.color;
+    o.downsamples_images = (color.downsample != vectorcraft_pdf::Downsample::None).then_some((color.ppi, color.above_ppi));
     // Without soft masks a rasterized area can't be a rectangle with see-through pixels around
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;
@@ -1006,7 +1022,13 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
     let art = pdf_art(doc, &opts.settings);
     let doc = &*art;
     let mut r = vectorcraft_render::Renderer::new();
-    let render_opts = RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let render_opts = RenderOptions {
+        background: Some([255; 4]),
+        skip_templates: true,
+        rasterize_bands: true,
+        made_art: Some(vectorcraft_render::PICTURE_ART),
+        ..Default::default()
+    };
     let doc = &*doc.without_template_sublayers();
     areas
         .into_iter()

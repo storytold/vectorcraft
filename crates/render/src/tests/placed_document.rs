@@ -68,6 +68,27 @@ fn brushed_page(file: &[u8]) -> (Document, Node, Rect) {
     (d, art, frame)
 }
 
+thread_local! {
+    /// The art of the tile of [`in_tile`], the same in every file read on this thread, so that a tile
+    /// kept for one file serves the next.
+    static TILE_ART: std::cell::OnceCell<Arc<Node>> = const { std::cell::OnceCell::new() };
+}
+
+/// `page`, or, with `tiled` set, a page filled with a pattern of `d` whose tile is the first such
+/// `page` on this thread.
+fn in_tile(d: &mut Document, page: Node, tiled: bool) -> Node {
+    if !tiled {
+        return page;
+    }
+    let tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let art = TILE_ART.with(|art| art.get_or_init(|| Arc::new(page)).clone());
+    let mut def = vectorcraft_doc::pattern::PatternDef::new("Page", vec![art]);
+    def.tile = tile;
+    d.patterns.push(def);
+    let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Page"), Paint::None, 0.0);
+    Node::path(NodeId(2), shapes::rectangle(tile), look)
+}
+
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
@@ -93,6 +114,8 @@ fn brushed_page(file: &[u8]) -> (Document, Node, Rect) {
 /// starting with `later-ink` reads as [`spot_page`] with the ink "Later Ink".
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
 /// A file starting with `red-inks` also shows [`RED_INKS`] over its left half.
+/// A file starting with `contour` has a contour gradient in place of the blue, which `contour-tile`
+/// draws in the tile of a pattern ([`in_tile`]).
 /// A file starting with `brushed-wide` or `brushed-thin` reads as a white artboard with a black
 /// [`nib_line`] across its middle, along its bottom edge when the bytes end with `edge`, drawn with
 /// the file's own [`nib`] of 8 or 2 points. A `-symbol` suffix puts the line in a symbol of the file.
@@ -159,6 +182,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         let contour = Some(ContourGradient { distance: 10.0, ..Default::default() });
         let paint = GradientPaint { contour, ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
         page.appearance = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0).into();
+        page = in_tile(&mut d, page, bytes.starts_with(b"contour-tile"));
     }
     for quality in ["low", "high"] {
         if bytes.starts_with(format!("extrude-{quality}").as_bytes()) {
@@ -500,6 +524,32 @@ fn a_placed_documents_bitmap_counts_its_contour_drawn_at_a_lower_resolution() {
     let mut r = Renderer::new();
     r.render(&doc_with("contour-whole", b"contour"), 100, 100, Affine::IDENTITY, &opts);
     assert_eq!(r.stats.contour_reduced, 0, "a gradient at the bitmap's resolution");
+}
+
+/// The bitmap of a placed document whose pattern tile holds a contour gradient drawn at a lower
+/// resolution counts it as often as the art drawn exactly does, whether or not the tile was kept
+/// from before.
+#[test]
+fn a_placed_documents_bitmap_counts_the_contour_in_a_pattern_tile_as_exact_art_does() {
+    let _serial = serial();
+    let keys = ["contour-tile-first", "contour-tile-again"];
+    let counted = |key: &str, progressive_placed: bool| {
+        let mut r = Renderer::new();
+        r.render(&doc_with(key, b"contour-tile"), 100, 100, Affine::IDENTITY, &RenderOptions { progressive_placed, ..Default::default() });
+        (r.stats.contour_reduced, r.stats.contour_fallbacks)
+    };
+    // The first bitmap is made before anything else on this thread draws the tile.
+    let (bitmaps, exact) = with_contour_work_limit(1 << 10, || {
+        let bitmaps = keys.map(|key| {
+            placed_document::make_here_for(key);
+            let drawn = crate::pattern::tiles_drawn();
+            (counted(key, true), crate::pattern::tiles_drawn() > drawn)
+        });
+        (bitmaps, counted(keys[0], false))
+    });
+    assert!(exact.0 > 0, "sampling the gradient takes too much work");
+    assert_eq!(bitmaps, [(exact, true), (exact, false)], "the bitmap that draws the tile, and one that uses the kept tile");
+    assert_eq!(keys.map(placed_document::scheduled), [1, 1], "each frame shows a bitmap");
 }
 
 /// A draft of a placed document known to change in drafts, whose file is no longer kept read,
@@ -2429,6 +2479,40 @@ fn separations_preview_proofs_the_pattern_fills_of_placed_art_made_by_an_effect(
     }
 }
 
+/// A Warp on a placed document separates the geometry it draws in the same inks as the original.
+#[test]
+fn separations_preview_proofs_the_inks_in_warped_placed_art() {
+    let _serial = serial();
+    let mut file = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    file.layers.clear();
+    let path = |id, rect, color| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::basic(Paint::solid(color), Paint::None, 0.0)));
+    let art = vec![
+        path(1, Rect::new(0.0, 0.0, 18.0, 20.0), Color::cmyk(1.0, 0.0, 0.0, 0.0)),
+        path(2, Rect::new(22.0, 0.0, 40.0, 20.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)),
+    ];
+    let process = cmyk_host("warped-process-inks", (file, Node::group(NodeId(0), art), Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let spot = cmyk_host("warped-spot-ink", spot_page("Brand Ink"));
+    for (original, plates) in [(&process, &["Cyan", "Magenta", "Black"][..]), (&spot, &["Brand Ink", "Black"][..])] {
+        let mut d = original.clone();
+        d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+            id: "warp.arc".into(),
+            params: serde_json::json!({"bend": 10}),
+            visible: true,
+        });
+        let (mut warped, mut plain) = (Renderer::new(), Renderer::new());
+        for &plate in plates {
+            let _reads = original.use_prepared_placed_reads();
+            let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+            let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+            let expected = plain.render(original, 100, 100, Affine::IDENTITY, &opts);
+            let drawn = warped.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            for x in [30, 70] {
+                assert_eq!(drawn.pixel(x, 30), expected.pixel(x, 30), "sample {x} on the {plate} plate");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_pathfinder_groups_bounds_contain_the_placed_box_before_its_file_is_read() {
     let _serial = serial();
@@ -3585,6 +3669,29 @@ fn a_bitmap_smooths_its_images_when_the_frame_does() {
     assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
     assert_eq!(greys(false), 0, "not smoothed again: the smoothed bitmap is not shown");
     assert_eq!(placed_document::scheduled("checker-1"), 2, "one for each");
+}
+
+/// A placed file's bitmap shows pure CMYK black as the frame does (Appearance of Black › On
+/// Screen): as RGB black with rich black, else through the CMYK profile. Frames with and without
+/// rich black ask for bitmaps of their own.
+#[test]
+fn a_bitmap_shows_pure_black_as_the_frame_does() {
+    let _serial = serial();
+    let d = doc_with("rich-black-1", b"black-plate");
+    let black = |rich_black: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, rich_black, ..Default::default() };
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        settle();
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30)
+    };
+    let accurate = Color::cmyk(0.0, 0.0, 0.0, 1.0).to_rgba8(1.0);
+    assert!(accurate[0] > 10, "the profile's black is a dark gray: {accurate:?}");
+    for (rich_black, want) in [(true, [0, 0, 0, 255]), (false, accurate), (true, [0, 0, 0, 255])] {
+        let got = black(rich_black);
+        let off = got.iter().zip(want).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(off <= Some(1), "rich black {rich_black}: {got:?} for {want:?}");
+    }
+    assert_eq!(placed_document::scheduled("rich-black-1"), 2, "one for each");
 }
 
 /// On screen, a placed document whose file uses a plug-in shows a bitmap made again once that

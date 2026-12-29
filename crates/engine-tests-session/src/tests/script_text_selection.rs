@@ -409,6 +409,7 @@ fn selecting_the_text_frame_as_an_object_ends_the_text_selection() {
         art.as_str(),
         target.as_str(),
         "vc.run('edit.findNext', {find: 'three'});",
+        "vc.run('art.find', {objectType: 'text', mode: 'replace'});",
         "vc.run('addon.select.byArtboards', {artboards: [0]});",
     ] {
         s.select_tool("selection", ViewInfo::default()).unwrap();
@@ -428,6 +429,7 @@ fn selecting_the_text_frame_as_an_object_ends_the_text_selection() {
         (front.as_str(), vec![json!("two")]),
         ("vc.run('select.savedList', {});", vec![json!("two")]),
         ("vc.run('document.find', {text: 'two'});", vec![json!("two")]),
+        ("vc.run('art.find', {objectType: 'text'});", vec![json!("two")]),
         ("vc.run('edit.findNext', {find: 'four'});", vec![json!("two")]),
         (batch(list).as_str(), vec![json!("two")]),
         (action(list).as_str(), vec![json!("two")]),

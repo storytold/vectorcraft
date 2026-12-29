@@ -417,6 +417,94 @@ fn missing_characters_are_listed_with_protection_on_or_off() {
     assert!(shown.bounds.is_none());
 }
 
+/// A font with é and no combining accent draws a decomposed é, so protection leaves the accent in it
+/// and the comparison does not list the accent as missing.
+#[test]
+fn a_decomposed_accent_is_not_missing_from_a_font_with_the_composed_letter() {
+    const MARKS: &str = "Compare Fonts Marks 28577";
+    const COMPOSED: &str = "Compare Fonts Composed 28577";
+    const PLAIN: &str = "Compare Fonts Plain 28577";
+    add_font(MARKS, &['e', '\u{301}']);
+    add_font(COMPOSED, &['e', 'é']);
+    add_font(PLAIN, &['e']);
+    let style = |family: &str| CharStyle { font_family: family.into(), ..Default::default() };
+    let set = |family: &str| TextObject::point(Point::ZERO, "e\u{301}", style(family));
+    // Each font the text was in, the font it changes to, and the bytes that keep the old font.
+    for (old, new, expected) in [(MARKS, COMPOSED, vec![]), (MARKS, PLAIN, vec![(0, 3)]), (COMPOSED, PLAIN, vec![(0, 3)]), (PLAIN, COMPOSED, vec![])]
+    {
+        let (before, mut after) = (set(old), set(new));
+        assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), expected, "{old} to {new}");
+    }
+    let mark_in = |t: &mut TextObject, family: &str| vectorcraft_text::edit::style_range(&mut t.runs, 1, 3, |st| st.font_family = family.into());
+    // A letter and an accent in two fonts join in the new one.
+    let (mut before, mut after) = (set(PLAIN), set(COMPOSED));
+    mark_in(&mut before, MARKS);
+    assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), []);
+    // An accent changed on its own to a font without it joins its letter again.
+    let (before, mut after) = (set(COMPOSED), set(COMPOSED));
+    mark_in(&mut after, PLAIN);
+    assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), [(1, 3)]);
+    assert_eq!(after.runs, before.runs);
+    let db = FontDb::global();
+    for (family, expected) in [(COMPOSED, vec![]), (PLAIN, vec!['\u{301}'])] {
+        let mut missing = vec![];
+        add_missing_in_text(db, &set(family), &mut missing, &mut HashSet::new());
+        assert_eq!(missing, expected, "{family}");
+    }
+}
+
+/// The first of two marks changed on its own keeps the old font when that font draws the letter with
+/// both of them, though it lacks the letter with the first mark alone.
+#[test]
+fn a_mark_changed_before_another_joins_the_letter_that_has_both() {
+    const BOTH: &str = "Compare Fonts Two Marks Both";
+    const FIRST: &str = "Compare Fonts Two Marks First";
+    const PLAIN: &str = "Compare Fonts Two Marks Plain";
+    // The mark below comes first: ẹ, then ệ.
+    add_font(BOTH, &['e', 'ẹ', 'ệ']);
+    add_font(FIRST, &['e', 'ê']);
+    add_font(PLAIN, &['e']);
+    for (old, expected) in [(BOTH, vec![(1, 3)]), (FIRST, vec![])] {
+        let style = CharStyle { font_family: old.into(), ..Default::default() };
+        let before = TextObject::point(Point::ZERO, "e\u{302}\u{323}", style);
+        let mut after = before.clone();
+        vectorcraft_text::edit::style_range(&mut after.runs, 1, 3, |st| st.font_family = PLAIN.into());
+        let changed = after.runs.clone();
+        assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), expected, "{old}");
+        assert_eq!(after.runs, if expected.is_empty() { changed } else { before.runs }, "{old}");
+    }
+}
+
+#[test]
+fn keeping_a_font_that_draws_a_composed_letter_reports_a_change() {
+    const OLD: &str = "Keep Font Accent Old";
+    const NEW: &str = "Keep Font Accent New";
+    add_font(OLD, &['e', '\u{301}', 'x']);
+    add_font(NEW, &['é']);
+    let mut s = session();
+    let id = new_id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "e\u{301}x", "font": OLD})).unwrap());
+    s.prefs.missing_glyph_protection = true;
+    let r = s.execute("text.keepFont", &json!({"id": id, "font": NEW})).unwrap();
+    assert_eq!(r["fontChanged"], true);
+    assert_eq!(faces(&s, id), [face(NEW, "Regular"), face(OLD, "Regular")]);
+}
+
+/// A letter and its accent in two fonts become one run in the font kept, which draws them composed.
+#[test]
+fn keeping_a_font_joins_a_letter_and_an_accent_from_two_fonts() {
+    const MARKS: &str = "Join Accent Marks";
+    const COMPOSED: &str = "Join Accent Composed";
+    add_font(MARKS, &['e', '\u{301}']);
+    add_font(COMPOSED, &['e', 'é']);
+    let mut s = session();
+    let id = new_id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "e\u{301}", "font": COMPOSED})).unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 1, "end": 3, "font": MARKS})).unwrap();
+    assert_eq!(faces(&s, id), [face(COMPOSED, "Regular"), face(MARKS, "Regular")]);
+    s.prefs.missing_glyph_protection = true;
+    s.execute("text.keepFont", &json!({"id": id, "font": COMPOSED})).unwrap();
+    assert_eq!(faces(&s, id), [face(COMPOSED, "Regular")]);
+}
+
 #[test]
 fn missing_glyph_protection_checks_a_change_of_version_alone() {
     use vectorcraft_text::test_fonts::{TWIN_FAMILY, TWIN_VERSIONS, steady_fonts, twin_font};
@@ -428,14 +516,20 @@ fn missing_glyph_protection_checks_a_change_of_version_alone() {
     let _steady = steady_fonts(db);
     let [old, new] = TWIN_VERSIONS.map(|version| db.face_version(TWIN_FAMILY, "Regular", Some(version)).unwrap());
     assert_eq!([old.version.as_str(), new.version.as_str()], TWIN_VERSIONS);
-    let ch = old.mapped_chars().iter().map(|&(ch, _)| ch).find(|&ch| !ch.is_whitespace() && !ch.is_control() && !new.covers(ch)).unwrap();
-    let style = CharStyle { font_family: TWIN_FAMILY.into(), font_version: Some(TWIN_VERSIONS[0].into()), ..Default::default() };
-    let before = TextObject::point(craft_geom::Point::ZERO, &ch.to_string(), style);
-    let mut after = before.clone();
-    after.runs[0].style.font_version = Some(TWIN_VERSIONS[1].into());
+    let letter = old.mapped_chars().iter().map(|&(ch, _)| ch).find(|&ch| ch.is_alphabetic() && !new.covers(ch)).unwrap();
+    // The new version lacks the soft hyphen too, but a character that shows nothing needs no glyph.
+    let hidden = '\u{AD}';
+    assert_eq!([old.covers(hidden), new.covers(hidden)], [true, false]);
+    for (ch, kept) in [(letter, vec![(0, letter.len_utf8())]), (hidden, vec![])] {
+        let style = CharStyle { font_family: TWIN_FAMILY.into(), font_version: Some(TWIN_VERSIONS[0].into()), ..Default::default() };
+        let before = TextObject::point(craft_geom::Point::ZERO, &ch.to_string(), style);
+        let mut after = before.clone();
+        after.runs[0].style.font_version = Some(TWIN_VERSIONS[1].into());
+        let changed = after.runs.clone();
 
-    assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), [(0, ch.len_utf8())]);
-    assert_eq!(after.runs, before.runs);
+        assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), kept, "{ch:?}");
+        assert_eq!(after.runs, if kept.is_empty() { changed } else { before.runs }, "{ch:?}");
+    }
 }
 
 /// The copy the canvas shows is what keeping its font makes: point type, area type through its

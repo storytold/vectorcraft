@@ -4,8 +4,8 @@
 //!
 //! Fields: `ids` (the rows edited; none for a new layer), `mode` (`edit`, `new` or `newSublayer`),
 //! `layer` (the rows are layers), `name`, `color` (a preset's name such as "Light Blue", or
-//! `#rrggbb`), `template`, `locked`, `visible`, `printable`, `preview`, `dimImages` and
-//! `dimPercent`. OK runs `layer.setProps`, `layer.new` or `layer.newSublayer`. For several rows
+//! `#rrggbb`), `template`, `locked`, `visible`, `printable`, `preview`, `dimImages`,
+//! `dimPercent` and `dimAllArt`. OK runs `layer.setProps`, `layer.new` or `layer.newSublayer`. For several rows
 //! the dialog shows the first row's settings, and OK sends only the ones set in the dialog.
 //! Existing rows keep their stored names unless Name is edited; unchanged approval adds no Undo step.
 
@@ -39,7 +39,7 @@ pub const KEY: &str = "ui.layerOptions";
 const FALLBACK_COLOR: &str = "Light Blue";
 
 /// The fields a dialog sets, as `ui.dialog.set` names them.
-const FIELDS: [&str; 9] = ["name", "color", "template", "visible", "preview", "locked", "printable", "dimImages", "dimPercent"];
+const FIELDS: [&str; 10] = ["name", "color", "template", "visible", "preview", "locked", "printable", "dimImages", "dimPercent", "dimAllArt"];
 
 /// The first row's Template, Lock, Dim Images and percentage as the dialog opened, for several rows.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +64,7 @@ pub struct LayerOptionsValue {
     printable: bool,
     dim_images: bool,
     dim_percent: f64,
+    dim_all_art: bool,
     /// The rows are layers (not objects).
     layer: bool,
     /// More than one row is edited.
@@ -91,6 +92,7 @@ impl Default for LayerOptionsValue {
             printable: true,
             dim_images: false,
             dim_percent: 50.0,
+            dim_all_art: false,
             layer: false,
             many: false,
             mode: "edit",
@@ -148,6 +150,7 @@ impl LayerOptionsValue {
             "locked" => self.locked,
             "printable" => self.printable,
             "dimImages" => self.dim_images,
+            "dimAllArt" => self.dim_all_art,
             _ => false,
         }
     }
@@ -162,13 +165,14 @@ impl LayerOptionsValue {
             "locked" => self.locked = on,
             "printable" => self.printable = on,
             "dimImages" => self.dim_images = on,
+            "dimAllArt" => self.dim_all_art = on,
             _ => return,
         }
         self.mark(key);
     }
 
-    /// Turns Template on or off. A template is locked and dims its images, and turning Template off
-    /// unlocks it and turns Dim Images off; a Dim Images that was set in the dialog keeps its value.
+    /// Turns Template on or off. A template is locked and dims all its art, and turning Template
+    /// off unlocks it and turns Dim Images off; a Dim Images that was set in the dialog keeps its value.
     /// For several rows, OK sends Lock and Dim Images only when they are set in the dialog. `layer.setProps` then locks each row that
     /// becomes a template and dims it to 50%, unless a percentage is set in the dialog, so the dialog shows 50%; it unlocks
     /// each row that stops being a template and stops dimming it.
@@ -241,13 +245,14 @@ impl LayerOptionsValue {
 /// `xml_id`: Preferences › Units › Identify Objects By › XML ID.
 fn fields_of(n: &Node, xml_id: bool) -> LayerOptionsValue {
     let mut v = LayerOptionsValue { name: n.identify_label(xml_id), visible: n.visible, locked: n.locked, layer: n.is_layer(), ..Default::default() };
-    if let NodeKind::Layer { color, template, printable, preview, dim_images, .. } = &n.kind {
+    if let NodeKind::Layer { color, template, printable, preview, dim_images, dim_all_art, .. } = &n.kind {
         (v.color, v.custom) = chosen_of(*color);
         v.template = *template;
         v.printable = *printable;
         v.preview = *preview;
         v.dim_images = dim_images.is_some();
         v.dim_percent = dim_images.unwrap_or(50) as f64;
+        v.dim_all_art = *dim_all_art;
     }
     v
 }
@@ -382,6 +387,7 @@ fn body(ui: &mut egui::Ui, v: &mut LayerOptionsValue, requested: &RefCell<Option
                         }
                         v.dim_set_before_typing = None;
                     }
+                    flag_row(ui, v, "dimAllArt", tl!("Dim All Art"));
                 });
             }
         });
@@ -409,6 +415,9 @@ pub(crate) fn params(v: &LayerOptionsValue) -> (&'static str, Value) {
         p.insert("printable".into(), json!(v.printable));
         p.insert("preview".into(), json!(v.preview));
         p.insert("dimImages".into(), if v.dim_images { json!(v.dim_percent.clamp(0.0, 100.0)) } else { json!(false) });
+        if v.dim_all_art || v.is_set("dimAllArt") {
+            p.insert("dimAllArt".into(), json!(v.dim_all_art));
+        }
     }
     if v.many {
         // A percentage set in the dialog is sent whenever Dim Images is on, also when Dim Images
@@ -606,8 +615,8 @@ impl StackDialog for LayerOptionsDialog {
     }
 }
 
-/// Runs the OK Layer Options filed: the command, once the isolation check passes. A refusal keeps the dialog open; any
-/// other command error goes to the status line and closes it.
+/// Runs the OK Layer Options filed: the command, once the isolation check passes. An invalid XML ID refusal keeps
+/// the dialog open for correction; any other command error goes to the status line and closes it.
 pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     // The closed dialog's answer was run when OK was filed.
@@ -636,9 +645,18 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             if (cmd != "layer.setProps" || p != opening_params || !value.set.is_empty() || !targets_exist)
                 && let Err(e) = app.run(cmd, p)
             {
+                let invalid_xml_id = vectorcraft_engine::EngineError::BadParams {
+                    cmd: cmd.into(),
+                    msg: "Identify Objects By is XML ID: the name must be a valid XML ID (start with a letter, underscore or colon; no spaces)"
+                        .into(),
+                }
+                .to_string();
+                let refusal = (e == invalid_xml_id).then(|| Label::from(crate::i18n::msg(&e)));
                 app.status(e);
+                refusal.map_or(Ok(()), Err)
+            } else {
+                Ok(())
             }
-            Ok(())
         }
     };
     dialogs.with(|host| {

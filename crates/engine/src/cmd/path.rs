@@ -7,14 +7,14 @@ use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, 
 use craft_pathops::addons::pathtools::COINCIDENCE;
 use craft_pathops::addons::{ReshapeMode, reshape_segment};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{drawn_transform, drawn_transforms};
+use vectorcraft_doc::hit::{drawn_as_stored, drawn_transform, drawn_transforms};
 use vectorcraft_doc::{AnchorRef, AreaFit, Document, Node, NodeId, NodeKind, RepeaterExtent, Scaling, SegmentRef, Selection, TextKind, TextObject};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::create::anchor_from_json;
 use super::draw2::usize_opt;
 use super::object::{PlacedAnchors, placed_anchors};
-use super::oncanvas::{holding, on_canvas, stored_move, stored_offset, stored_transform};
+use super::oncanvas::{holding, on_canvas, stored_move, stored_offset, stored_point, stored_transform};
 use super::pathops::{Beside, is_blend_key};
 use super::{
     CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_anchors, has_doc, has_selected_path,
@@ -65,16 +65,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handle",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); proportional keeps the handle on its line, at the point nearest (x, y), and scales the other handle along its own line by the same factor, without changing the anchor's kind (past the anchor both retract; a retracted other handle stays so; a handle with no length is refused); independent and symmetric cannot both be true, link cannot go with either, and proportional cannot go with any of the three; all default false; at moves the anchor and both handles before placing the chosen handle",
+            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor), with?: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...] (additional path handles to move in the same undo step. When both sides of an anchor are requested, both handles go to (x, y) and the anchor becomes a corner. When only one side is requested and both handles originally matched the primary pair, the anchor takes the primary pair and kind. A locked or hidden path is refused)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); proportional keeps the handle on its line, at the point nearest (x, y), and scales the other handle along its own line by the same factor, without changing the anchor's kind (past the anchor both retract; a retracted other handle stays so; a handle with no length is refused); independent and symmetric cannot both be true, link cannot go with either, and proportional cannot go with any of the three; all default false; at moves the anchor and both handles before placing the chosen handle",
             has_doc,
-            |s, p| on_canvas(s, p, "path.setHandle", set_handle)
+            set_handles
         ),
         cmd!(
             "path.moveHandles",
             "Move Direction Handles",
             [],
             None,
-            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool, drawn?: bool (false; true: as in path.moveAnchors)} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; a move by 0, 0 changes only the anchors it makes corners, so a live shape with no such anchor stays live and one with such an anchor becomes a plain path, and with none it changes nothing and records no undo step; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
+            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool, drawn?: bool (false; true: as in path.moveAnchors), shared?: bool (false; true, as the Shared Points tool sends: listed anchors at one place whose two handles were at the same places too stay alike, also when one is smooth and another a corner)} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; a move by 0, 0 changes only the anchors it makes corners, so a live shape with no such anchor stays live and one with such an anchor becomes a plain path, and with none it changes nothing and records no undo step; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
             has_doc,
             move_handles
         ),
@@ -110,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join",
             ["Object", "Path"],
             Some("Cmd+J"),
-            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (which subpaths to join), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for two paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the first path), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours)} join two or more open paths/subpaths into one (the first keeps its id, selected), or close a single open path; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids, direct-selected anchors lying on one another along a path merge into one anchor instead",
+            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (needs ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the first path), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
             has_selected_path,
             join
         ),
@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Average & Join…",
             ["Object", "Path"],
             Some("Cmd+Alt+Shift+J"),
-            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: the two direct-selected anchors when they are open path ends, else the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it); the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them → the joined path stays selected",
+            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: without ids, two direct-selected anchors, which must be open path ends; with ids, or with no anchor direct-selected, the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless ids is left out and the ends are direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them → the joined path stays selected",
             has_selected_path,
             average_join
         ),
@@ -137,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Anchor Points",
             [],
             None,
-            "{to: \"corner\"|\"smooth\"} convert the direct-selected anchors (all anchors of fully selected paths, every point of a selected blend's spine; a spine from Replace Spine changes only its handles, its points and the keys' spread along it staying as they are) as one undo step: corner retracts both handles, smooth pulls handles in line with the neighbours (smooth anchors keep theirs)",
+            "{to: \"corner\"|\"smooth\"} convert the direct-selected anchors (all anchors of fully selected paths, every point of a selected blend's spine; a spine from Replace Spine changes only its handles, its points and the keys' spread along it staying as they are) as one undo step: corner retracts both handles, smooth pulls handles in line with the neighbours, or with the anchor's curves where both neighbours are at one point (across them where the path turns straight back); a smooth anchor with both handles keeps them, and an anchor with no direction there, such as a single point, stays as it is",
             has_selection,
             convert_anchors
         ),
@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected), with?: [{id, subpath?, segment, reversed?: bool}] (segments of paths that get an anchor at t too, at 1 - t when reversed, each once; their new anchors are direct-selected too with selectAnchor or when the path isn't selected, and otherwise each path keeps its own selection)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
+            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected), with?: [{id, subpath?, segment, reversed?: bool, t?: 0..1}] (segments of paths that get an anchor at t too, at 1 - t when reversed, or at a t of their own, which cannot go with reversed, each once; their new anchors are direct-selected too with selectAnchor or when the path isn't selected, and otherwise each path keeps its own selection)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
             has_doc,
             insert_anchor
         ),
@@ -492,13 +492,19 @@ fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, Join
         }
         let anchors: BTreeSet<AnchorRef> = match super::given(w, "anchors") {
             None if super::given(w, "segments").is_some() => BTreeSet::new(),
-            anchors => super::select::checked_refs(anchors, cmd)?.into_iter().collect(),
+            _ => listed_anchors(w, path, i, cmd)?,
         };
-        if anchors.iter().any(|&(si, ai)| path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len())) {
-            return Err(bad(cmd, format!("with[{i}]: no such anchor")));
-        }
         Ok(Joining { anchors, segments })
     })
+}
+
+/// The `anchors` of entry `i` of a `with` list, each one of `path`'s.
+pub(super) fn listed_anchors(w: &Value, path: &PathData, i: usize, cmd: &str) -> Result<BTreeSet<AnchorRef>> {
+    let anchors: BTreeSet<AnchorRef> = super::select::checked_refs(super::given(w, "anchors"), cmd)?.into_iter().collect();
+    if anchors.iter().any(|&(si, ai)| path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len())) {
+        return Err(bad(cmd, format!("with[{i}]: no such anchor")));
+    }
+    Ok(anchors)
 }
 
 /// Move the selection by `(dx, dy)`: its direct-selected anchors with their handles, the objects
@@ -599,6 +605,8 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     let frames: HashMap<_, _> = if drawn { drawn_transforms(&s.doc()?.doc, whole.iter().copied()).into_iter().collect() } else { HashMap::new() };
     let apply = |doc: &mut Document, live: &mut Selection| -> Result<()> {
         live.clone_from(&selection);
+        let bent_tops: BTreeSet<NodeId> = bends.iter().map(|&(id, _, _, _)| compound_or_self(doc, id)).collect();
+        let bent_on_area = super::object::on_drawing_area(doc, &bent_tops.into_iter().collect::<Vec<_>>());
         for (by, part) in &moves {
             let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
             transform_selected_in_frame(doc, part, live, &plain, motion, sc, interpolate)?;
@@ -617,6 +625,7 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         for &guide in &guides {
             doc.edit_ruler_guide(guide, |g| *g = g.moved(by_guides));
         }
+        super::object::ensure_stayed_on_drawing_area(doc, &bent_on_area)?;
         super::live::move_points(doc, &points, |id| point_moves.get(&id).copied().unwrap_or(d), C)
     };
     // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
@@ -862,6 +871,11 @@ fn transform_selected_in_frame(
 ) -> Result<bool> {
     let xf = motion.stored;
     let ids = super::edit::outermost(doc, sel.objects.clone());
+    let da = doc.drawing_area();
+    let on_area_before: BTreeSet<NodeId> = {
+        let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+        ids.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| !Document::node_falls_off_rect(n, da, symbols.as_ref()))).collect()
+    };
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = craft_geom::Vec2::new(c[4], c[5]);
@@ -906,6 +920,16 @@ fn transform_selected_in_frame(
     if is_translation && (delta.x != 0.0 || delta.y != 0.0) {
         for &i in &sel.guides {
             doc.edit_ruler_guide(i, |g| *g = g.moved(delta));
+        }
+    }
+    if !on_area_before.is_empty() && !doc.canvas.is_infinite() {
+        let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+        for id in &on_area_before {
+            if let Some(n) = doc.node(*id)
+                && Document::node_falls_off_rect(n, da, symbols.as_ref())
+            {
+                return Err(crate::EngineError::Other(crate::interaction::OFF_DRAWING_AREA_ERR.into()));
+            }
         }
     }
     Ok(snapped)
@@ -1114,76 +1138,399 @@ fn scale_handle_pair(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usiz
     ok()
 }
 
-fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
-    let id = object_param(p, "id", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing id"))?;
-    let si = usize_opt(p, "subpath", "path.setHandle")?.unwrap_or(0);
-    let ai = index_opt(p, "anchor", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing anchor"))?;
-    let pos = Point::new(f64_req(p, "x", "path.setHandle")?, f64_req(p, "y", "path.setHandle")?);
-    if is_proportional(p, pos, "path.setHandle")? {
-        let out = super::object::choice(p, "path.setHandle", "which", &["in", "out"])? != Some("in");
-        return scale_handle_pair(s, p, id, si, ai, out, pos);
+/// Move a handle and the handles listed in `with` in one undo step.
+fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "path.setHandle";
+    let out = if p["with"].as_array().is_some_and(|list| !list.is_empty()) {
+        super::object::choice(p, C, "which", &["in", "out"])? != Some("in")
+    } else {
+        true
+    };
+    let listed = listed_with(s, p, C, |w, path, i| {
+        let ai = index_opt(w, "anchor", C)?.ok_or_else(|| bad(C, format!("with[{i}]: missing anchor")))?;
+        let si = usize_opt(w, "subpath", C)?.unwrap_or(0);
+        let out = match str_param(w, "which") {
+            Some("in") => false,
+            Some("out") => true,
+            _ => return Err(bad(C, format!("with[{i}]: `which` must be \"in\" or \"out\""))),
+        };
+        if path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len()) {
+            return Err(bad(C, format!("with[{i}]: no such anchor")));
+        }
+        Ok((si, ai, out))
+    })?;
+    if listed.is_empty() {
+        return on_canvas(s, p, C, |s, p| set_handle(s, p, false));
     }
-    let out = str_param(p, "which") != Some("in");
-    if switch_or(p, "link", false, "path.setHandle")? {
-        return link_handle(s, p, id, si, ai, out, pos);
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
+    let moved = (id, usize_opt(p, "subpath", C)?.unwrap_or(0), index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?);
+    let drawn = switch_or(p, "drawn", false, C)?;
+    // Group both sides of an anchor into one placement.
+    let joined: BTreeSet<_> = listed.into_iter().map(|(id, (si, ai, side))| ((id, si, ai), side)).collect();
+    let primary = HandleTarget { at: moved, out, both: joined.contains(&(moved, !out)) };
+    let joined: Vec<_> = joined
+        .iter()
+        .filter(|&&(at, side)| at != moved && !(side && joined.contains(&(at, false))))
+        .map(|&(at, side)| HandleTarget { at, out: side, both: !side && joined.contains(&(at, true)) })
+        .collect();
+    let separate = ["link", "proportional"].into_iter().any(|key| p.get(key).is_some_and(|v| !matches!(v, Value::Bool(false))))
+        || p.get("at").is_some_and(|v| !v.is_null());
+    super::paint::edits_as_one(s, |s| {
+        let before = canvas_anchor(s, moved, drawn)?;
+        let mut alike = vec![];
+        for &HandleTarget { at, out: side, both } in &joined {
+            if !both
+                && let Some((a, b)) = before.zip(canvas_anchor(s, at, drawn)?)
+                && both_handles_alike(&a, &b, side != out)
+            {
+                alike.push((at, side != out));
+            }
+        }
+        if !separate {
+            return set_handles_together(s, p, primary, &joined, &alike, before, drawn);
+        }
+        let mut q =
+            Value::Object(p.as_object().into_iter().flatten().filter(|(key, _)| *key != "with").map(|(k, v)| (k.clone(), v.clone())).collect());
+        on_canvas(s, &q, C, |s, p| set_handle(s, p, primary.both))?;
+        for &HandleTarget { at: (id, si, ai), out: side, both } in &joined {
+            q["id"] = json!(id.0);
+            q["subpath"] = json!(si);
+            q["anchor"] = json!(ai);
+            q["which"] = json!(if side { "out" } else { "in" });
+            on_canvas(s, &q, C, |s, p| set_handle(s, p, both))?;
+        }
+        let after = canvas_anchor(s, moved, drawn)?;
+        if let Some(after) = after.filter(|_| after != before) {
+            let copies: Vec<_> = alike.into_iter().map(|(at, crossed)| (at, crossed, after)).collect();
+            copy_handles(s, &copies, drawn)?;
+        }
+        ok()
+    })
+}
+
+#[derive(Clone, Copy)]
+struct HandleTarget {
+    at: AnchorAt,
+    out: bool,
+    both: bool,
+}
+
+/// Place the handles in one edit and keep matching pairs in sync.
+fn set_handles_together(
+    s: &mut Session,
+    p: &Value,
+    primary: HandleTarget,
+    joined: &[HandleTarget],
+    alike: &[(AnchorAt, bool)],
+    before: Option<Anchor>,
+    drawn: bool,
+) -> Result<Value> {
+    const C: &str = "path.setHandle";
+    let pos = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    let (independent, symmetric) = handle_modes(p)?;
+    let doc = &s.doc()?.doc;
+    let mut handles = std::iter::once(primary).chain(joined.iter().copied());
+    let transforms: BTreeMap<_, _> =
+        if drawn { drawn_transforms(doc, handles.clone().map(|handle| handle.at.0)).into_iter().collect() } else { BTreeMap::new() };
+    let transform = |id| transforms.get(&id).copied().unwrap_or(Affine::IDENTITY);
+    let change = |doc: &Document, HandleTarget { at: (id, si, ai), out, both }| -> Result<Option<Anchor>> {
+        let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
+        let path = n.anchor_path().ok_or_else(|| EngineError::Other(format!("object {id} is not a path")))?;
+        let sp = path.subpaths.get(si).ok_or_else(no_such_anchor)?;
+        let mut a = *sp.anchors.get(ai).ok_or_else(no_such_anchor)?;
+        let pos = stored_point(n, transform(id), pos);
+        if !pos.is_finite() {
+            return Err(bad(C, if pos.x.is_finite() { "missing number `y`" } else { "missing number `x`" }));
+        }
+        let shape = HandleShape { pos, out, both, independent, symmetric: symmetric && sp.has_segment(ai, !out), at: None };
+        if shape.unchanged(&a) {
+            return Ok(None);
+        }
+        shape.apply(&mut a);
+        Ok(Some(a))
+    };
+    // Keep live shapes and undo history intact when every handle is already in place.
+    let mut first = None;
+    for handle in handles.by_ref() {
+        if let Some(a) = change(doc, handle)? {
+            first = Some((handle.at, a));
+            break;
+        }
     }
+    let Some((first, a)) = first else { return ok() };
+    let edit = |s: &mut Session| {
+        s.edit_with_unselected_geometry(
+            "Reshape",
+            |d, _| {
+                write_handle_anchor(d, first, a)?;
+                let mut changed = vec![first.0];
+                for handle in handles {
+                    if let Some(a) = change(d, handle)? {
+                        write_handle_anchor(d, handle.at, a)?;
+                        changed.push(handle.at.0);
+                    }
+                }
+                let main = primary.at;
+                if let Some(after) = anchor_in(d, main).map(|a| placed_by(transform(main.0), a)).filter(|a| Some(*a) != before) {
+                    let copies: Vec<_> = alike.iter().filter_map(|&(at, crossed)| handle_copy(d, at, crossed, after, transform(at.0))).collect();
+                    for (at, a) in copies {
+                        write_handle_anchor(d, at, a)?;
+                        changed.push(at.0);
+                    }
+                }
+                Ok(changed)
+            },
+            Vec::clone,
+        )
+    };
+    if drawn {
+        holding(s, transforms.keys().copied(), edit)?;
+    } else {
+        edit(s)?;
+    }
+    ok()
+}
+
+/// Move the listed handles. With `shared`, keep matching handle pairs in sync.
+fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "path.moveHandles";
+    let still = f64_req(p, "dx", C)? == 0.0 && f64_req(p, "dy", C)? == 0.0;
+    if !switch_or(p, "shared", false, C)? || still {
+        return move_each_handle(s, p);
+    }
+    let drawn = switch_or(p, "drawn", false, C)?;
+    super::paint::edits_as_one(s, |s| {
+        let alike = alike_anchors(s, p, drawn)?;
+        move_each_handle(s, p)?;
+        let mut copies = vec![];
+        for (at, crossed, of) in alike {
+            if let Some(from) = canvas_anchor(s, of, drawn)? {
+                copies.push((at, crossed, from));
+            }
+        }
+        copy_handles(s, &copies, drawn)?;
+        ok()
+    })
+}
+
+/// An anchor by its object, subpath and index.
+type AnchorAt = (NodeId, usize, usize);
+
+/// Match anchors with one listed handle by both handle positions and record their relative direction.
+fn alike_anchors(s: &Session, p: &Value, drawn: bool) -> Result<Vec<(AnchorAt, bool, AnchorAt)>> {
+    let mut sides: BTreeMap<AnchorAt, (bool, bool)> = BTreeMap::new();
+    for h in p.get("handles").and_then(Value::as_array).into_iter().flatten() {
+        let index = |key: &str| h.get(key).and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok());
+        let Some((id, ai)) = h.get("id").and_then(Value::as_u64).zip(index("anchor")) else { continue };
+        let side = sides.entry((NodeId(id), index("subpath").unwrap_or(0), ai)).or_default();
+        if str_param(h, "which") == Some("in") { side.0 = true } else { side.1 = true }
+    }
+    let mut listed = vec![];
+    for (at, side) in sides.into_iter().filter(|(_, side)| side.0 != side.1) {
+        if let Some(a) = canvas_anchor(s, at, drawn)? {
+            listed.push((at, side.1, a));
+        }
+    }
+    // Sorted by place, so that each is compared with the ones near it only.
+    listed.sort_by(|a, b| a.2.p.x.total_cmp(&b.2.p.x));
+    let mut firsts: Vec<(AnchorAt, bool, Anchor)> = vec![];
+    let mut found = vec![];
+    for (at, out, a) in listed {
+        let near = firsts.iter().rev().take_while(|(.., first)| a.p.x - first.p.x <= COINCIDENCE);
+        let first = near.filter(|(_, side, first)| both_handles_alike(first, &a, *side != out)).last();
+        match first {
+            Some(&(of, side, _)) => found.push((at, side != out, of)),
+            None => firsts.push((at, out, a)),
+        }
+    }
+    Ok(found)
+}
+
+/// Anchor `ai` of subpath `si` of `id`, with `drawn` where the canvas shows it.
+fn canvas_anchor(s: &Session, (id, si, ai): (NodeId, usize, usize), drawn: bool) -> Result<Option<Anchor>> {
+    let a = anchor_of(s, id, si, ai)?;
+    let m = if drawn { drawn_transform(&s.doc()?.doc, id) } else { Affine::IDENTITY };
+    Ok(a.map(|a| placed_by(m, a)))
+}
+
+/// The anchor `a` with its point and its handles where `m` puts them.
+fn placed_by(m: Affine, mut a: Anchor) -> Anchor {
+    (a.p, a.h_in, a.h_out) = (m * a.p, m * a.h_in, m * a.h_out);
+    a
+}
+
+/// Whether `b` is where `a` is and both handles of `b` end where those of `a` do, or with `crossed` where the
+/// other ones do, within the shared points' tolerance. A handle can be on its anchor in both.
+fn both_handles_alike(a: &Anchor, b: &Anchor, crossed: bool) -> bool {
+    let (h_in, h_out) = if crossed { (b.h_out, b.h_in) } else { (b.h_in, b.h_out) };
+    let near = |a: Point, b: Point| a.distance(b) <= COINCIDENCE;
+    near(a.p, b.p) && near(a.h_in, h_in) && near(a.h_out, h_out)
+}
+
+/// Copy the kind and handle ends of a coincident anchor where they differ.
+fn handle_copy(d: &Document, at: AnchorAt, crossed: bool, from: Anchor, m: Affine) -> Option<(AnchorAt, Anchor)> {
+    let mut a = anchor_in(d, at)?;
+    let (h_in, h_out) = if crossed { (from.h_out, from.h_in) } else { (from.h_in, from.h_out) };
+    if a.kind == from.kind && (m * a.h_in).distance(h_in) <= COINCIDENCE && (m * a.h_out).distance(h_out) <= COINCIDENCE {
+        return None;
+    }
+    let back = m.inverse();
+    (a.kind, a.h_in, a.h_out) = (from.kind, back * h_in, back * h_out);
+    Some((at, a))
+}
+
+fn no_such_anchor() -> EngineError {
+    EngineError::Other("no such anchor".into())
+}
+
+fn write_handle_anchor(d: &mut Document, (id, si, ai): AnchorAt, a: Anchor) -> Result<()> {
+    super::draw2::with_anchor_path(d, id, |path| {
+        *path.anchor_mut(si, ai).ok_or_else(no_such_anchor)? = a;
+        Ok(())
+    })
+}
+
+/// Keep both handles of the listed coincident anchors alike.
+fn copy_handles(s: &mut Session, copies: &[(AnchorAt, bool, Anchor)], drawn: bool) -> Result<()> {
+    let doc = &s.doc()?.doc;
+    let changed: Vec<_> = copies
+        .iter()
+        .filter_map(|&(at, crossed, from)| {
+            let m = if drawn { drawn_transform(doc, at.0) } else { Affine::IDENTITY };
+            handle_copy(doc, at, crossed, from, m)
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let ids: BTreeSet<NodeId> = changed.iter().map(|((id, ..), _)| *id).collect();
+    holding(s, ids.iter().copied(), |s| {
+        s.edit_with_unselected_geometry(
+            "Reshape",
+            |d, _| {
+                for (at, a) in changed {
+                    write_handle_anchor(d, at, a)?;
+                }
+                Ok(())
+            },
+            |()| ids.iter().copied(),
+        )
+    })
+}
+
+fn handle_modes(p: &Value) -> Result<(bool, bool)> {
     let independent = switch_or(p, "independent", false, "path.setHandle")?;
     let symmetric = switch_or(p, "symmetric", false, "path.setHandle")?;
     if symmetric && independent {
         return Err(bad("path.setHandle", "`independent` and `symmetric` cannot both be true"));
     }
-    // The other handle is mirrored only where a segment leaves the anchor on its side: at an open
-    // end the handle moves as it would without `symmetric`.
+    Ok((independent, symmetric))
+}
+
+struct HandleShape {
+    pos: Point,
+    out: bool,
+    both: bool,
+    independent: bool,
+    symmetric: bool,
+    at: Option<Point>,
+}
+
+impl HandleShape {
+    /// Skip handles already in place so a smooth opposite handle keeps its exact coordinates.
+    fn unchanged(&self, a: &Anchor) -> bool {
+        let Self { pos, out, both, independent, symmetric, at } = *self;
+        if at.is_some_and(|to| to != a.p) {
+            return false;
+        }
+        if both {
+            return a.h_in == pos && a.h_out == pos && a.kind == AnchorKind::Corner;
+        }
+        (if out { a.h_out } else { a.h_in }) == pos
+            && (!independent || a.kind == AnchorKind::Corner)
+            && (!symmetric || (if out { a.h_in } else { a.h_out }) == a.p - (pos - a.p))
+    }
+
+    fn apply(&self, a: &mut Anchor) {
+        let Self { pos, out, both, independent, symmetric, at } = *self;
+        if both {
+            a.p = at.unwrap_or(a.p);
+            (a.h_in, a.h_out, a.kind) = (pos, pos, AnchorKind::Corner);
+            return;
+        }
+        let old_point = a.p;
+        let old_handle = if out { a.h_out } else { a.h_in };
+        if let Some(to) = at {
+            place_anchor(a, to);
+        }
+        let handle = if out { a.h_out } else { a.h_in };
+        let kind_changes = independent && a.kind != AnchorKind::Corner;
+        // Ordinary decimal moves can round `at - old_point` differently from the handle's
+        // translation. Within that calculation's roundoff, place the selected point exactly
+        // without realigning the other stored Smooth handle. Real edits still use set_handle.
+        let translation_roundoff = at.is_some_and(|to| {
+            let matches = |actual: f64, requested: f64, owner: f64, old: f64, new: f64| {
+                let scale = owner.abs().max(old.abs()).max(new.abs()).max(requested.abs()).max(1.0);
+                (actual - requested).abs() <= 4.0 * f64::EPSILON * scale
+            };
+            to != old_point && matches(handle.x, pos.x, old_point.x, old_handle.x, to.x) && matches(handle.y, pos.y, old_point.y, old_handle.y, to.y)
+        });
+        if !kind_changes && (handle == pos || translation_roundoff) {
+            if out {
+                a.h_out = pos;
+            } else {
+                a.h_in = pos;
+            }
+        } else {
+            a.set_handle(out, pos, independent);
+        }
+        if symmetric {
+            let opposite = a.p - (pos - a.p);
+            if out { a.h_in = opposite } else { a.h_out = opposite }
+        }
+    }
+}
+
+fn set_handle(s: &mut Session, p: &Value, both: bool) -> Result<Value> {
+    const C: &str = "path.setHandle";
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
+    let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
+    let ai = index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?;
+    let pos = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    if is_proportional(p, pos, C)? {
+        let out = super::object::choice(p, C, "which", &["in", "out"])? != Some("in");
+        if !both {
+            return scale_handle_pair(s, p, id, si, ai, out, pos);
+        }
+    }
+    let out = str_param(p, "which") != Some("in");
+    if switch_or(p, "link", false, C)? {
+        if switch_or(p, "independent", false, C)? {
+            return Err(bad(C, "`link` and `independent` cannot both be true"));
+        }
+        if switch_or(p, "symmetric", false, C)? {
+            return Err(bad(C, "`link` and `symmetric` cannot both be true"));
+        }
+        if !(pos.x.abs() < 1e9 && pos.y.abs() < 1e9) {
+            return Err(bad(C, "x and y must be finite"));
+        }
+        if !both {
+            return link_handle(s, p, id, si, ai, out, pos);
+        }
+    }
+    let (independent, symmetric) = handle_modes(p)?;
+    // Mirror the opposite handle only if a segment leaves on its side.
     let symmetric = symmetric && has_segment(s, id, si, ai, !out)?;
-    let at = anchor_at_param(p, "path.setHandle")?;
-    // A handle already there, on an anchor already of the kind it would get, changes nothing and
-    // records no undo step. The handle is compared directly: `set_handle` would recompute the
-    // other handle of a smooth anchor, which need not give back the same value.
-    if let Some(a) = anchor_of(s, id, si, ai)?
-        && at.is_none_or(|to| to == a.p)
-        && (if out { a.h_out } else { a.h_in }) == pos
-        && !(independent && a.kind != AnchorKind::Corner)
-        && (!symmetric || (if out { a.h_in } else { a.h_out }) == a.p - (pos - a.p))
-    {
+    let at = anchor_at_param(p, C)?;
+    let shape = HandleShape { pos, out, both, independent, symmetric, at };
+    if anchor_of(s, id, si, ai)?.is_some_and(|a| shape.unchanged(&a)) {
         return ok();
     }
     s.edit_with_unselected_geometry(
         "Reshape",
         |d, _| {
             super::draw2::with_anchor_path(d, id, |path| {
-                let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-                let old_point = a.p;
-                let old_handle = if out { a.h_out } else { a.h_in };
-                if let Some(to) = at {
-                    place_anchor(a, to);
-                }
-                let handle = if out { a.h_out } else { a.h_in };
-                let kind_changes = independent && a.kind != AnchorKind::Corner;
-                // Ordinary decimal moves can round `at - old_point` differently from the handle's
-                // translation. Within that calculation's roundoff, place the selected point exactly
-                // without realigning the other stored Smooth handle. Real edits still use set_handle.
-                let translation_roundoff = at.is_some_and(|to| {
-                    let matches = |actual: f64, requested: f64, owner: f64, old: f64, new: f64| {
-                        let scale = owner.abs().max(old.abs()).max(new.abs()).max(requested.abs()).max(1.0);
-                        (actual - requested).abs() <= 4.0 * f64::EPSILON * scale
-                    };
-                    to != old_point
-                        && matches(handle.x, pos.x, old_point.x, old_handle.x, to.x)
-                        && matches(handle.y, pos.y, old_point.y, old_handle.y, to.y)
-                });
-                if !kind_changes && (handle == pos || translation_roundoff) {
-                    if out {
-                        a.h_out = pos;
-                    } else {
-                        a.h_in = pos;
-                    }
-                } else {
-                    a.set_handle(out, pos, independent);
-                }
-                if symmetric {
-                    let opposite = a.p - (pos - a.p);
-                    if out { a.h_in = opposite } else { a.h_out = opposite }
-                }
+                shape.apply(path.anchor_mut(si, ai).ok_or_else(no_such_anchor)?);
                 Ok(())
             })
         },
@@ -1192,51 +1539,13 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-/// `path.moveHandles`: the listed direction handles move by `(dx, dy)` together, as one undo step.
-/// Each anchor with one listed handle places it as `path.setHandle` does; an anchor with both
+/// `path.moveHandles` without `shared`: the listed direction handles move by `(dx, dy)` together, as one
+/// undo step. Each anchor with one listed handle places it as `path.setHandle` does; an anchor with both
 /// listed moves both and becomes a corner. A move by nothing, with no anchor to make a corner,
 /// records no undo step.
-fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "path.moveHandles";
-    let list = match p.get("handles") {
-        None | Some(Value::Null) => return Err(bad(C, "missing handles")),
-        Some(v) => v.as_array().ok_or_else(|| bad(C, "`handles` must be an array"))?,
-    };
-    if list.is_empty() {
-        return Err(bad(C, "`handles` is empty"));
-    }
-    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
-    if !(d.x.abs() < 1e9 && d.y.abs() < 1e9) {
-        return Err(bad(C, "dx and dy must be finite"));
-    }
-    let independent = switch_or(p, "independent", false, C)?;
-    let drawn = switch_or(p, "drawn", false, C)?;
-    if s.script_running() {
-        return Err(EngineError::Busy);
-    }
-    // Each anchor with the sides of it listed: (incoming, outgoing).
-    let mut anchors: BTreeMap<(NodeId, usize, usize), (bool, bool)> = BTreeMap::new();
+fn move_each_handle(s: &mut Session, p: &Value) -> Result<Value> {
+    let HandleMove { d, independent, drawn, mut anchors } = handle_move(s, p)?;
     let doc = &s.doc()?.doc;
-    for (i, h) in list.iter().enumerate() {
-        if !h.is_object() {
-            return Err(bad(C, format!("handles[{i}] must be an object")));
-        }
-        let id = object_param(h, "id", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing id")))?;
-        let si = usize_opt(h, "subpath", C)?.unwrap_or(0);
-        let ai = index_opt(h, "anchor", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing anchor")))?;
-        let out = match str_param(h, "which") {
-            Some("out") => true,
-            Some("in") => false,
-            _ => return Err(bad(C, format!("handles[{i}]: `which` must be \"in\" or \"out\""))),
-        };
-        let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
-        let NodeKind::Path { path, .. } = &n.kind else { return Err(bad(C, format!("handles[{i}]: object {id} is not a path"))) };
-        if path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).is_none() {
-            return Err(bad(C, format!("handles[{i}]: object {id} has no anchor {ai} in subpath {si}")));
-        }
-        let e = anchors.entry((id, si, ai)).or_default();
-        if out { e.1 = true } else { e.0 = true }
-    }
     // A move by nothing changes only the kind of anchors that become corners: those with both
     // handles listed, or every listed one with `independent`.
     // The other anchors are left out, so a live shape that only they lie on is not expanded.
@@ -1287,6 +1596,67 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// The params of `path.moveHandles`, read.
+struct HandleMove {
+    /// How far the handles move.
+    d: Vec2,
+    independent: bool,
+    drawn: bool,
+    /// Each anchor with the sides of it listed: (incoming, outgoing).
+    anchors: BTreeMap<AnchorAt, (bool, bool)>,
+}
+
+/// The errors `path.moveHandles` gives for the params `p`, without moving a handle: for a preview whose
+/// handles are all on locked or hidden paths.
+pub(crate) fn check_handle_move(s: &Session, p: &Value) -> Result<()> {
+    switch_or(p, "shared", false, "path.moveHandles")?;
+    handle_move(s, p).map(|_| ())
+}
+
+/// Reads the params of `path.moveHandles`.
+fn handle_move(s: &Session, p: &Value) -> Result<HandleMove> {
+    const C: &str = "path.moveHandles";
+    let list = match p.get("handles") {
+        None | Some(Value::Null) => return Err(bad(C, "missing handles")),
+        Some(v) => v.as_array().ok_or_else(|| bad(C, "`handles` must be an array"))?,
+    };
+    if list.is_empty() {
+        return Err(bad(C, "`handles` is empty"));
+    }
+    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    if !(d.x.abs() < 1e9 && d.y.abs() < 1e9) {
+        return Err(bad(C, "dx and dy must be finite"));
+    }
+    let independent = switch_or(p, "independent", false, C)?;
+    let drawn = switch_or(p, "drawn", false, C)?;
+    if s.script_running() {
+        return Err(EngineError::Busy);
+    }
+    let mut anchors: BTreeMap<AnchorAt, (bool, bool)> = BTreeMap::new();
+    let doc = &s.doc()?.doc;
+    for (i, h) in list.iter().enumerate() {
+        if !h.is_object() {
+            return Err(bad(C, format!("handles[{i}] must be an object")));
+        }
+        let id = object_param(h, "id", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing id")))?;
+        let si = usize_opt(h, "subpath", C)?.unwrap_or(0);
+        let ai = index_opt(h, "anchor", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing anchor")))?;
+        let out = match str_param(h, "which") {
+            Some("out") => true,
+            Some("in") => false,
+            _ => return Err(bad(C, format!("handles[{i}]: `which` must be \"in\" or \"out\""))),
+        };
+        let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
+        let NodeKind::Path { path, .. } = &n.kind else { return Err(bad(C, format!("handles[{i}]: object {id} is not a path"))) };
+        if path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).is_none() {
+            return Err(bad(C, format!("handles[{i}]: object {id} has no anchor {ai} in subpath {si}")));
+        }
+        let e = anchors.entry((id, si, ai)).or_default();
+        if out { e.1 = true } else { e.0 = true }
+    }
+    Ok(HandleMove { d, independent, drawn, anchors })
+}
+
 /// `path.setHandle` with `link` (the Anchor Point tool's Alt-drag on a handle): the handle goes to
 /// (x, y) and the anchor becomes smooth, its other handle turned in line at its own length. A
 /// retracted other handle is pulled out to the moved handle's length when a segment leaves the
@@ -1294,15 +1664,6 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
 /// before shaping. An unchanged anchor records no undo step.
 fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out: bool, pos: Point) -> Result<Value> {
     const C: &str = "path.setHandle";
-    if switch_or(p, "independent", false, C)? {
-        return Err(bad(C, "`link` and `independent` cannot both be true"));
-    }
-    if switch_or(p, "symmetric", false, C)? {
-        return Err(bad(C, "`link` and `symmetric` cannot both be true"));
-    }
-    if !(pos.x.abs() < 1e9 && pos.y.abs() < 1e9) {
-        return Err(bad(C, "x and y must be finite"));
-    }
     let at = anchor_at_param(p, C)?;
     if s.script_running() {
         return Err(EngineError::Busy);
@@ -1459,8 +1820,11 @@ fn anchor_of(s: &Session, id: NodeId, si: usize, ai: usize) -> Result<Option<Anc
     if s.script_running() {
         return Err(EngineError::Busy);
     }
-    let d = &s.doc()?.doc;
-    Ok(d.node(id).and_then(Node::anchor_path).and_then(|path| path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).copied()))
+    Ok(anchor_in(&s.doc()?.doc, (id, si, ai)))
+}
+
+fn anchor_in(d: &Document, (id, si, ai): AnchorAt) -> Option<Anchor> {
+    d.node(id)?.anchor_path()?.subpaths.get(si)?.anchors.get(ai).copied()
 }
 
 /// Whether anchor `ai` of subpath `si` of path `id` (or of type on a path's path) has a segment on
@@ -1659,9 +2023,19 @@ pub fn can_join_selection(s: &Session) -> std::result::Result<(), String> {
         _ => {}
     }
     let paths = selected_paths(s).map_err(|error| error.to_string())?;
-    let has_open_path =
-        paths.iter().filter_map(|id| st.doc.node(*id).and_then(Node::path_data)).any(|path| path.subpaths.iter().any(joinable_subpath));
-    if has_open_path { Ok(()) } else { Err("select paths to join".into()) }
+    let subpaths = paths.iter().filter_map(|id| st.doc.node(*id).and_then(Node::path_data)).flat_map(|path| &path.subpaths);
+    match subpaths.filter(|sp| joinable_subpath(sp)).take(MAX_JOINED_SUBPATHS + 1).count() {
+        0 => Err("select paths to join".into()),
+        1..=MAX_JOINED_SUBPATHS => Ok(()),
+        _ => Err(too_many_to_join()),
+    }
+}
+
+/// Caps the number of open subpaths in the quadratic nearest-end search.
+const MAX_JOINED_SUBPATHS: usize = 20_000;
+
+fn too_many_to_join() -> String {
+    format!("can join at most {MAX_JOINED_SUBPATHS} open subpaths at once")
 }
 
 fn joinable_subpath(sp: &SubPath) -> bool {
@@ -1815,19 +2189,84 @@ fn end_points(sp: &SubPath) -> Option<(Point, Point)> {
 
 /// Orientations (reverse first, reverse second) that bring the nearest ends together.
 fn nearest_ends(sp_a: &SubPath, sp_b: &SubPath) -> Option<(bool, bool)> {
-    let (fa, la) = end_points(sp_a)?;
-    let (fb, lb) = end_points(sp_b)?;
-    let cands = [(la.distance(fb), false, false), (la.distance(lb), false, true), (fa.distance(fb), true, false), (fa.distance(lb), true, true)];
-    cands.into_iter().min_by(|p, q| p.0.total_cmp(&q.0)).map(|(_, rx, ry)| (rx, ry))
+    Some(nearest_orientation(end_points(sp_a)?, end_points(sp_b)?).1)
 }
 
-/// Corner or smooth on an anchor a join leaves behind.
-fn join_point(sp: &mut SubPath, ai: usize, smooth: bool) {
-    if smooth {
-        sp.smooth_anchor(ai);
-    } else if let Some(a) = sp.anchors.get_mut(ai) {
-        a.retract();
+/// The distance between the nearest ends of two subpaths, given as (first, last) points, and the
+/// orientations (reverse first, reverse second) that bring those ends together.
+fn nearest_orientation((fa, la): (Point, Point), (fb, lb): (Point, Point)) -> (f64, (bool, bool)) {
+    let mut best = (la.distance(fb), (false, false));
+    for (distance, reverse) in [(la.distance(lb), (false, true)), (fa.distance(fb), (true, false)), (fa.distance(lb), (true, true))] {
+        if distance < best.0 {
+            best = (distance, reverse);
+        }
     }
+    best
+}
+
+/// Corner or smooth on an anchor a join leaves behind ([`converted_point`]).
+fn join_point(sp: &mut SubPath, ai: usize, smooth: bool) {
+    if let Some(to) = converted_point(sp, ai, smooth)
+        && let Some(a) = sp.anchors.get_mut(ai)
+    {
+        *a = to;
+    }
+}
+
+/// Anchor `ai` of `sp` as a corner without handles or, with `smooth`, as a smooth point between its
+/// neighbors ([`point_between`]). `None` when there is no such anchor.
+fn converted_point(sp: &SubPath, ai: usize, smooth: bool) -> Option<Anchor> {
+    Some(point_between(*sp.anchors.get(ai)?, &sp.anchors, ai, neighbors(sp, ai), smooth))
+}
+
+/// The indices of the anchors before and after anchor `ai` of `sp`, across the seam when it is closed.
+fn neighbors(sp: &SubPath, ai: usize) -> (Option<usize>, Option<usize>) {
+    let last = sp.anchors.len().saturating_sub(1);
+    let prev = if ai > 0 { Some(ai - 1) } else { sp.closed.then_some(last) };
+    let next = if ai < last { Some(ai + 1) } else { sp.closed.then_some(0) };
+    (prev, next)
+}
+
+/// Anchor `a` made smooth along its two curves, for neighbors `prev` and `next` that lie on one
+/// another (less than 0.000001 pt apart) and so give no direction between them. The handles run
+/// along the mean of the directions in which the two curves arrive and leave, and across them where
+/// the path turns straight back. Each handle is a third of the way to its neighbor long. When that
+/// neighbor lies on the anchor, the handle keeps its length, or a retracted one is a third of the way
+/// to the neighbor's handle long. A smooth anchor with both handles comes back as it is. `None` when
+/// the neighbors are apart and when no curve has a direction.
+fn smooth_along_curves(a: Anchor, prev: Option<Anchor>, next: Option<Anchor>) -> Option<Anchor> {
+    const TOUCHING: f64 = 1e-6;
+    let at = |n: Option<Anchor>| n.map_or(a.p, |n| n.p);
+    if at(prev).distance(at(next)) >= TOUCHING {
+        return None;
+    }
+    if a.kind == AnchorKind::Smooth && a.has_in() && a.has_out() {
+        return Some(a);
+    }
+    // From the anchor to the first of a curve's other points that is off it.
+    let toward = |points: [Point; 3]| points.into_iter().find(|q| q.distance(a.p) >= TOUCHING).map(|q| q - a.p);
+    let back = prev.and_then(|n| toward([a.h_in, n.h_out, n.p]));
+    let ahead = next.and_then(|n| toward([a.h_out, n.h_in, n.p]));
+    let arrive = back.and_then(super::smooth::unit).map(|back| -back);
+    let leave = ahead.and_then(super::smooth::unit);
+    let along = match (arrive, leave) {
+        (Some(arrive), Some(leave)) => super::smooth::unit(arrive + leave).unwrap_or(Vec2::new(-leave.y, leave.x)),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => return None,
+    };
+    let length = |n: Option<Anchor>, handle: Point, side: Option<Vec2>| {
+        let apart = n.map_or(0.0, |n| n.p.distance(a.p));
+        let own = handle.distance(a.p);
+        if apart >= TOUCHING {
+            apart / 3.0
+        } else if n.is_some() && own >= TOUCHING {
+            own
+        } else {
+            side.map_or(0.0, |side| side.hypot() / 3.0)
+        }
+    };
+    let (h_in, h_out) = (a.p - along * length(prev, a.h_in, back), a.p + along * length(next, a.h_out, ahead));
+    Some(Anchor { p: a.p, h_in, h_out, kind: AnchorKind::Smooth })
 }
 
 fn coincident_join_anchors(a: &Anchor, b: &Anchor) -> bool {
@@ -1857,9 +2296,14 @@ fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind:
             first.h_in = last.h_in;
         }
         sp.anchors.pop();
-        if let Some(smooth) = join_kind {
-            join_point(sp, 0, smooth);
-        }
+    }
+    // The merged anchors with the handles they had: an anchor made smooth here must not turn the
+    // curves its neighbors follow. Other joins read no curves, so they keep no copy.
+    let mut given = if join_kind == Some(true) { sp.anchors.clone() } else { Anchors::default() };
+    if sp.anchors.len() < before
+        && let Some(smooth) = join_kind
+    {
+        join_point(sp, 0, smooth);
     }
     // Back to front, so the indices `picked` knows stay true for the anchors still to visit. A
     // merged anchor is only marked here; the marked anchors are removed in one pass at the end.
@@ -1879,6 +2323,11 @@ fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind:
             if let Some(a) = anchors.get_mut(i - 1) {
                 a.h_out = b.h_out;
             }
+            if let Some(out) = given.get(i).map(|b| b.h_out)
+                && let Some(a) = given.get_mut(i - 1)
+            {
+                a.h_out = out;
+            }
             if let Some(slot) = gone.get_mut(i) {
                 *slot = true;
             }
@@ -1889,7 +2338,9 @@ fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind:
                 // The neighbors the anchor has on the path as it now stands, as `join_point` sees them.
                 let prev = if i > 1 { Some(i - 2) } else { closed.then_some(last) };
                 let after = next.or(closed.then_some(0));
-                join_point_between(anchors, i - 1, prev, after, smooth);
+                if let Some(a) = anchors.get_mut(i - 1) {
+                    *a = point_between(*a, &given, i - 1, (prev, after), smooth);
+                }
             }
         } else {
             next = Some(i);
@@ -1912,21 +2363,123 @@ fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind:
     before - sp.anchors.len()
 }
 
-/// [`join_point`] on anchor `ai` of `anchors` with its neighbors given by index.
-fn join_point_between(anchors: &mut Anchors, ai: usize, prev: Option<usize>, next: Option<usize>, smooth: bool) {
-    let at = |j: Option<usize>| j.and_then(|j| anchors.get(j)).map(|a| a.p);
+/// [`converted_point`] for anchor `a`, number `ai` of its path, with its two neighbors given by
+/// their index in `anchors`, the path's anchors before any of them was converted. A smooth point's
+/// handles are in line with its neighbors, or with the curves `anchors` has there when the neighbors
+/// lie on one another ([`smooth_along_curves`]). A smooth point with both
+/// handles, a path's only anchor and an anchor where the path has no direction come back as they are.
+fn point_between(mut a: Anchor, anchors: &Anchors, ai: usize, (prev, next): (Option<usize>, Option<usize>), smooth: bool) -> Anchor {
+    if !smooth {
+        a.retract();
+        return a;
+    }
+    // The only anchor of a closed path is not its own neighbor: the path has no segment.
+    let at = |j: Option<usize>| j.filter(|&j| j != ai).and_then(|j| anchors.get(j)).copied();
     let (prev, next) = (at(prev), at(next));
-    if let Some(a) = anchors.get_mut(ai) {
-        if smooth {
-            a.smooth_between(prev, next);
-        } else {
-            a.retract();
+    if let Some(along) = anchors.get(ai).and_then(|given| smooth_along_curves(*given, prev, next)) {
+        return along;
+    }
+    a.smooth_between(prev.map(|n| n.p), next.map(|n| n.p));
+    a
+}
+
+/// How joining paths affects the anchor where they meet.
+#[derive(Clone, Copy)]
+pub(super) enum JoinKind {
+    /// Keeps the anchor kind.
+    Keep,
+    /// Makes the anchor smooth for `true` or a corner for `false` and adjusts its handles.
+    Adjust(bool),
+    /// Sets the anchor kind from its handles without moving them.
+    FromHandles,
+}
+
+impl JoinKind {
+    /// Sets the kind from the merged handles without moving them when requested.
+    fn classify(self, anchor: &mut Anchor) {
+        if matches!(self, Self::FromHandles) {
+            *anchor = Anchor::with_handles(anchor.p, anchor.h_in, anchor.h_out);
+        }
+    }
+
+    /// The kind for joins that leave the handles alone until all of them are made, and the
+    /// adjustment for [`finish_joins`] to make then.
+    fn adjusted_later(self) -> (Self, Option<bool>) {
+        match self {
+            Self::Adjust(smooth) => (Self::Keep, Some(smooth)),
+            kind => (kind, None),
         }
     }
 }
 
+/// The anchors where subpaths were joined into one, for adjusting them after the last join: a
+/// smooth anchor can follow its curves, which adjusting another one first would turn.
+#[derive(Default)]
+struct JoinPoints {
+    /// How many anchors the subpath has.
+    len: usize,
+    /// The places of the joined anchors in it.
+    at: Vec<usize>,
+}
+
+impl JoinPoints {
+    /// The subpath `at`, a path and its subpath's number, before any join.
+    fn new(d: &Document, at: (NodeId, usize)) -> Self {
+        Self { len: Self::count(d, at), at: vec![] }
+    }
+
+    /// How many anchors subpath `si` of path `id` has.
+    fn count(d: &Document, (id, si): (NodeId, usize)) -> usize {
+        d.node(id).and_then(Node::path_data).and_then(|path| path.subpaths.get(si)).map_or(0, |sp| sp.anchors.len())
+    }
+
+    /// Follow the subpath reversed.
+    fn turn(&mut self) {
+        let last = self.len.saturating_sub(1);
+        for at in &mut self.at {
+            *at = last.saturating_sub(*at);
+        }
+    }
+
+    /// `other` was joined to the end of this subpath, both oriented by `reverse` as [`join_two`]
+    /// takes it, which made a subpath of `len` anchors.
+    fn join(&mut self, mut other: Self, reverse: (bool, bool), len: usize) {
+        if reverse.0 {
+            self.turn();
+        }
+        if reverse.1 {
+            other.turn();
+        }
+        let shift = len.saturating_sub(other.len);
+        self.at.push(self.len.saturating_sub(1));
+        self.at.extend(other.at.into_iter().map(|at| at + shift));
+        self.len = len;
+    }
+}
+
+/// Close subpath `si` of path `id`, made by joins with `kind`, when its own ends lie on one another,
+/// then make its joined anchors `points` smooth (`Some(true)`) or corners. Each is worked out from
+/// the path as the joins left it, so their order does not matter.
+fn finish_joins(d: &mut Document, (id, si): (NodeId, usize), mut points: JoinPoints, (kind, smooth): (JoinKind, Option<bool>)) -> Result<()> {
+    close_where_ends_meet(d, id, si, kind)?;
+    let Some(smooth) = smooth else { return Ok(()) };
+    let Some(sp) = path_mut(d, id)?.subpaths.get_mut(si) else { return Ok(()) };
+    if sp.closed {
+        points.at.push(0);
+    }
+    let before = sp.clone();
+    for ai in points.at {
+        if let Some(to) = converted_point(&before, ai, smooth)
+            && let Some(a) = sp.anchors.get_mut(ai)
+        {
+            *a = to;
+        }
+    }
+    Ok(())
+}
+
 /// Close subpath `si` of path `id`, merging coincident endpoints if present.
-fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: Option<bool>) -> Result<()> {
+fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: JoinKind) -> Result<()> {
     let path = path_mut(d, id)?;
     let sp = path.subpaths.get_mut(si).filter(|s| !s.closed).ok_or_else(|| EngineError::Other("path is already closed".into()))?;
     if sp.anchors.len() > 2
@@ -1935,8 +2488,9 @@ fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: Opt
         && let Some(first) = sp.anchors.first_mut()
     {
         first.h_in = last.h_in;
+        join_kind.classify(first);
         sp.closed = true;
-        if let Some(smooth) = join_kind {
+        if let JoinKind::Adjust(smooth) = join_kind {
             join_point(sp, 0, smooth);
         }
     }
@@ -1944,8 +2498,19 @@ fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: Opt
     Ok(())
 }
 
+/// Close subpath `si` of path `id`, which a join left open, when its two ends lie on one another
+/// with another anchor between them. An open path whose ends are apart stays open.
+fn close_where_ends_meet(d: &mut Document, id: NodeId, si: usize, join_kind: JoinKind) -> Result<()> {
+    let meets = d.node(id).and_then(Node::path_data).and_then(|p| p.subpaths.get(si)).is_some_and(|sp| {
+        !sp.closed
+            && sp.anchors.len() > 2
+            && sp.anchors.first().zip(sp.anchors.last()).is_some_and(|(first, last)| coincident_join_anchors(first, last))
+    });
+    if meets { close_subpath_in_node(d, id, si, join_kind) } else { Ok(()) }
+}
+
 /// Join subpaths `sa` and `sb` in the same path node `id`.
-fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: Option<bool>) -> Result<()> {
+fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: JoinKind) -> Result<()> {
     if sa == sb {
         return close_subpath_in_node(d, id, sa, join_kind);
     }
@@ -1968,10 +2533,11 @@ fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize),
         let first = y.anchors.remove(0);
         if let Some(l) = x.anchors.last_mut() {
             l.h_out = first.h_out;
+            join_kind.classify(l);
         }
     }
     x.anchors.extend(y.anchors);
-    if let Some(smooth) = join_kind {
+    if let JoinKind::Adjust(smooth) = join_kind {
         join_point(&mut x, junction, smooth);
     }
     if sa > sb {
@@ -1992,22 +2558,18 @@ fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize),
 pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.join";
     let drawing = switch_or(p, "drawing", false, C)?;
-    let join_kind = match p.get("to").and_then(Value::as_str) {
+    let adjust_kind = match p.get("to").map(Value::as_str) {
         None => None,
-        Some("smooth") => Some(true),
-        Some("corner") => Some(false),
+        Some(Some("smooth")) => Some(true),
+        Some(Some("corner")) => Some(false),
         Some(_) => return Err(bad(C, "`to` must be \"corner\" or \"smooth\"")),
     };
+    let join_kind = adjust_kind.map_or(JoinKind::Keep, JoinKind::Adjust);
     let subpaths = match p.get("subpaths") {
         None => None,
         Some(v) => match v.as_array().and_then(|a| {
-            if a.len() == 2
-                && let (Some(sa), Some(sb)) = (a[0].as_u64(), a[1].as_u64())
-            {
-                Some((sa as usize, sb as usize))
-            } else {
-                None
-            }
+            let [sa, sb] = a.as_slice() else { return None };
+            Some((usize::try_from(sa.as_u64()?).ok()?, usize::try_from(sb.as_u64()?).ok()?))
         }) {
             Some(pair) => Some(pair),
             None => return Err(bad(C, "`subpaths` must be two integer indices")),
@@ -2027,6 +2589,9 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
     if drawing && (subpaths.is_none() || ids.as_ref().is_none_or(|ids| ids.len() != 2)) {
         return Err(bad(C, "`drawing` needs two `ids` and `subpaths`"));
     }
+    if subpaths.is_some() && ids.is_none() {
+        return Err(bad(C, "`subpaths` needs `ids`"));
+    }
     if let Some(ids) = ids {
         if ends.is_some() && ids.len() > 2 {
             return Err(bad(C, "`ends` applies to joining exactly two paths"));
@@ -2034,21 +2599,24 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
         if ids.len() == 2 && ids[0] == ids[1] {
             let id = ids[0];
             let (sa, sb) = subpaths.ok_or_else(|| bad(C, "subpaths required when joining the same path"))?;
+            if ends.is_some() && sa == sb {
+                return Err(bad(C, "`ends` applies to joining exactly two paths"));
+            }
             let st = s.doc()?;
             let p = st.doc.node(id).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(id))?;
-            let spa = p.subpaths.get(sa).ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
-            let spb = p.subpaths.get(sb).ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
+            let spa = named_open_subpath(p, id, sa)?;
+            let spb = named_open_subpath(p, id, sb)?;
             let (rx, ry) = match ends {
                 Some(e) => e,
                 None => nearest_ends(spa, spb).unwrap_or((false, false)),
             };
             let fit = drawing.then(|| s.swatch_fit(id));
             join_edit(s, &[id], |d, sel| {
-                join_subpaths_in_node(d, id, (sa, sb), (rx, ry), join_kind)?;
+                let joined = join_ends(d, (id, sa), (id, sb), (rx, ry), join_kind, ends.is_some())?;
                 if let Some(fit) = fit {
                     fit.refit(d);
                 }
-                sel.set([compound_or_self(d, id)]);
+                sel.set([joined]);
                 Ok(())
             })?;
             return ok();
@@ -2060,19 +2628,19 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
             let st = s.doc()?;
             let pa = st.doc.node(a).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(a))?;
             let pb = st.doc.node(b).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(b))?.transformed(into_frame(&st.doc, a, b));
-            let spa = pa.subpaths.get(sa).ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
-            let spb = pb.subpaths.get(sb).ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
+            let spa = named_open_subpath(pa, a, sa)?;
+            let spb = named_open_subpath(&pb, b, sb)?;
             let (rx, ry) = match ends {
                 Some(e) => e,
                 None => nearest_ends(spa, spb).unwrap_or((false, false)),
             };
             let fit = drawing.then(|| s.swatch_fit(a));
             join_edit(s, &[a, b], |d, sel| {
-                join_two(d, a, b, (sa, sb), (rx, ry), join_kind)?;
+                let joined = join_ends(d, (a, sa), (b, sb), (rx, ry), join_kind, ends.is_some())?;
                 if let Some(fit) = fit {
                     fit.refit(d);
                 }
-                sel.set([compound_or_self(d, a)]);
+                sel.set([joined]);
                 Ok(())
             })?;
             return ok();
@@ -2096,77 +2664,14 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => return Err(bad(C, format!("{} isn't a path", id.0))),
             }
         }
-        match resolved.as_slice() {
-            [one] => {
-                let id = *one;
-                let si = match subpaths {
-                    Some((si, _)) => si,
-                    None => {
-                        let pd = s.doc()?.doc.node(id).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(id))?;
-                        pd.subpaths
-                            .iter()
-                            .position(|sp| !sp.closed && !sp.anchors.is_empty())
-                            .ok_or_else(|| EngineError::Other("path is already closed".into()))?
-                    }
-                };
-                join_edit(s, &[id], |d, sel| {
-                    close_subpath_in_node(d, id, si, join_kind)?;
-                    sel.set([compound_or_self(d, id)]);
-                    Ok(())
-                })?;
-            }
-            [a, b, ..] => {
-                if resolved.iter().collect::<BTreeSet<_>>().len() != resolved.len() {
-                    return Err(bad(C, "join two different paths"));
-                }
-                let (a, b) = (*a, *b);
-                if ends.is_some() && resolved.len() > 2 {
-                    return Err(bad(C, "`ends` applies to joining exactly two paths"));
-                }
-                if let Some((rx, ry)) = ends {
-                    let st = s.doc()?;
-                    let pa = st.doc.node(a).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(a))?;
-                    let pb = st.doc.node(b).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(b))?;
-                    let sa = match subpaths {
-                        Some((s, _)) => s,
-                        None => pa.subpaths.iter().position(|s| !s.closed).ok_or_else(|| EngineError::Other("join needs open paths".into()))?,
-                    };
-                    let sb = match subpaths {
-                        Some((_, s)) => s,
-                        None => pb.subpaths.iter().position(|s| !s.closed).ok_or_else(|| EngineError::Other("join needs open paths".into()))?,
-                    };
-                    join_edit(s, &[a, b], |d, sel| {
-                        join_two(d, a, b, (sa, sb), (rx, ry), join_kind)?;
-                        sel.set([compound_or_self(d, a)]);
-                        Ok(())
-                    })?;
-                    return ok();
-                }
-                let st = s.doc()?;
-                let mut open_subs = Vec::with_capacity(resolved.len());
-                for &id in &resolved {
-                    let pd = st.doc.node(id).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(id))?;
-                    let si = pd
-                        .subpaths
-                        .iter()
-                        .position(|sp| !sp.closed && !sp.anchors.is_empty())
-                        .ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
-                    open_subs.push((id, si));
-                }
-                join_edit(s, &resolved, |d, sel| {
-                    let top = join_nearest(d, open_subs, join_kind)?;
-                    sel.set([top]);
-                    Ok(())
-                })?;
-            }
-            [] => return Err(EngineError::Other("select paths to join".into())),
-        }
-        return ok();
+        let open_subs = subpaths_to_join(&st.doc, &resolved, subpaths)?;
+        return join_open_subpaths(s, open_subs, ends, join_kind);
     }
 
     // Direct-selected anchors lying on one another along a path (two corners brought together by
-    // Average) become one anchor; the paths themselves are joined only when there are none.
-    {
+    // Average) become one anchor; the paths themselves are joined only when there are none or when
+    // `ends` names the ends to join.
+    if ends.is_none() {
         let st = s.doc()?;
         let mut merged = vec![];
         for (id, picked) in &st.selection.anchors {
@@ -2182,7 +2687,7 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
                 .subpaths
                 .iter_mut()
                 .zip(&masks)
-                .map(|(sp, mask)| merge_coincident(sp, |ai| mask.get(ai).copied().unwrap_or(false), join_kind))
+                .map(|(sp, mask)| merge_coincident(sp, |ai| mask.get(ai).copied().unwrap_or(false), adjust_kind))
                 .sum();
             if n > 0 {
                 merged.push((*id, path));
@@ -2255,8 +2760,10 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         };
+        // With all four ends picked, no two of them are named.
+        let named = direct_ends.iter().any(|(_, _, end)| *end != "both");
         join_edit(s, &[ida, idb], |d, sel| {
-            sel.set([join_pair(d, (ida, sa), (idb, sb), (rx, ry), join_kind)?]);
+            sel.set([join_ends(d, (ida, sa), (idb, sb), (rx, ry), join_kind, named)?]);
             Ok(())
         })?;
         return ok();
@@ -2266,27 +2773,75 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(EngineError::Other("select paths to join".into()));
     }
-    let mut open_subs: Vec<(NodeId, usize)> = vec![];
-    {
-        let st = s.doc()?;
-        for &id in &ids {
-            if let Some(pd) = st.doc.node(id).and_then(|n| n.path_data()) {
-                for (si, sp) in pd.subpaths.iter().enumerate() {
-                    if joinable_subpath(sp) {
-                        open_subs.push((id, si));
-                    }
-                }
-            }
-        }
-    }
+    let doc = &s.doc()?.doc;
+    let open_subs: Vec<(NodeId, usize)> = ids.iter().flat_map(|&id| open_subpaths(doc, id)).collect();
     if open_subs.is_empty() {
         if ids.len() == 1 {
             return Err(EngineError::Other("path is already closed".into()));
         }
         return Err(EngineError::Other("select paths to join".into()));
     }
-    if ends.is_some() && open_subs.len() > 2 {
-        return Err(bad(C, "`ends` applies to joining exactly two paths"));
+    join_open_subpaths(s, open_subs, ends, join_kind)
+}
+
+/// Every subpath of path `id` that Join can join, as `(node, subpath)` pairs.
+fn open_subpaths(doc: &Document, id: NodeId) -> Vec<(NodeId, usize)> {
+    let subpaths = doc.node(id).and_then(Node::path_data).map(|pd| pd.subpaths.as_slice());
+    subpaths.unwrap_or_default().iter().enumerate().filter(|(_, sp)| joinable_subpath(sp)).map(|(si, _)| (id, si)).collect()
+}
+
+/// The open, nonempty subpath named by index on a path.
+fn named_open_subpath(path: &PathData, id: NodeId, si: usize) -> Result<&SubPath> {
+    path.subpaths
+        .get(si)
+        .filter(|sp| joinable_subpath(sp))
+        .ok_or_else(|| EngineError::Other(format!("subpath {si} is not an open subpath of path {}", id.0)))
+}
+
+/// The subpaths that `path.join {ids}` joins, `paths` being the paths the ids stand for: the two
+/// that `subpaths` names (of one path, or one of each of two; the same one twice is that one alone),
+/// else every open subpath. A path without an open subpath, and a named one that is not open, are errors.
+fn subpaths_to_join(doc: &Document, paths: &[NodeId], subpaths: Option<(usize, usize)>) -> Result<Vec<(NodeId, usize)>> {
+    const C: &str = "path.join";
+    if paths.is_empty() {
+        return Err(EngineError::Other("select paths to join".into()));
+    }
+    if paths.iter().collect::<BTreeSet<_>>().len() != paths.len() {
+        return Err(bad(C, "join two different paths"));
+    }
+    let Some((sa, sb)) = subpaths else {
+        let mut open_subs = vec![];
+        for &id in paths {
+            let open = open_subpaths(doc, id);
+            if open.is_empty() {
+                let message = if paths.len() == 1 { "path is already closed" } else { "join needs open paths" };
+                return Err(EngineError::Other(message.into()));
+            }
+            open_subs.extend(open);
+        }
+        return Ok(open_subs);
+    };
+    let named = match *paths {
+        [id] if sa == sb => vec![(id, sa)],
+        [id] => vec![(id, sa), (id, sb)],
+        [a, b] => vec![(a, sa), (b, sb)],
+        _ => return Err(bad(C, "`subpaths` applies to joining exactly two paths")),
+    };
+    for &(id, si) in &named {
+        let path = doc.node(id).and_then(Node::path_data).ok_or(EngineError::NoNode(id))?;
+        named_open_subpath(path, id, si)?;
+    }
+    Ok(named)
+}
+
+/// Join the open subpaths `open_subs` as one undo step: close a single one, join two at the `ends`
+/// asked for (as [`join_two`] takes them), else the nearest ends first until one is left.
+fn join_open_subpaths(s: &mut Session, open_subs: Vec<(NodeId, usize)>, ends: Option<(bool, bool)>, join_kind: JoinKind) -> Result<Value> {
+    if open_subs.len() > MAX_JOINED_SUBPATHS {
+        return Err(bad("path.join", too_many_to_join()));
+    }
+    if ends.is_some() && open_subs.len() != 2 {
+        return Err(bad("path.join", "`ends` applies to joining exactly two paths"));
     }
     if open_subs.len() == 1 {
         let (id, si) = open_subs[0];
@@ -2297,9 +2852,7 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
         return ok();
     }
-    if let Some((rx, ry)) = ends
-        && open_subs.len() == 2
-    {
+    if let Some((rx, ry)) = ends {
         let (a, b) = (open_subs[0], open_subs[1]);
         join_edit(s, &[a.0, b.0], |d, sel| {
             sel.set([join_pair(d, a, b, (rx, ry), join_kind)?]);
@@ -2317,57 +2870,110 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-/// Join open subpaths, always the two whose ends lie nearest each other, until one is left.
-/// `open_subs` lists `(node, subpath)` pairs. Returns the node holding the result (or its compound).
-fn join_nearest(d: &mut Document, mut open_subs: Vec<(NodeId, usize)>, join_kind: Option<bool>) -> Result<NodeId> {
+/// Join open subpaths, always the two whose ends lie nearest each other, until one is left, and
+/// close that one when its own ends lie on one another. `open_subs` lists `(node, subpath)` pairs.
+/// Returns the node holding the result (or its compound).
+fn join_nearest(d: &mut Document, mut open_subs: Vec<(NodeId, usize)>, join_kind: JoinKind) -> Result<NodeId> {
     let err = || EngineError::Other("join needs open paths".into());
-    while open_subs.len() > 1 {
-        let mut ends_info = Vec::with_capacity(open_subs.len());
-        for &(id, si) in &open_subs {
-            let p = d.node(id).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(id))?;
-            let sp = p.subpaths.get(si).ok_or_else(err)?;
-            ends_info.push(end_points(sp).ok_or_else(err)?);
-        }
-        let mut best: Option<(usize, usize, bool, bool, f64)> = None;
-        for (i, &(fa, la)) in ends_info.iter().enumerate() {
-            for (j, &(fb, lb)) in ends_info.iter().enumerate().skip(i + 1) {
-                let cands =
-                    [(la.distance(fb), false, false), (la.distance(lb), false, true), (fa.distance(fb), true, false), (fa.distance(lb), true, true)];
-                for (dist, rx, ry) in cands {
-                    if best.as_ref().is_none_or(|b| dist < b.4) {
-                        best = Some((i, j, rx, ry, dist));
-                    }
-                }
-            }
-        }
-        let Some((i, j, rx, ry, _)) = best else { return Err(err()) };
-        let ((ida, sa), (idb, sb)) = (open_subs[i], open_subs[j]);
+    let ends_of = |d: &Document, (id, si): (NodeId, usize)| {
+        let path = d.node(id).and_then(Node::path_data).ok_or(EngineError::NoNode(id))?;
+        path.subpaths.get(si).and_then(end_points).ok_or_else(err)
+    };
+    let ends = open_subs.iter().map(|&at| ends_of(d, at)).collect::<Result<Vec<_>>>()?;
+    let mut nearest = NearestEnds::new(ends);
+    let (kind, adjust) = join_kind.adjusted_later();
+    let mut points: Vec<JoinPoints> = open_subs.iter().map(|&at| JoinPoints::new(d, at)).collect();
+    for _ in 1..open_subs.len() {
+        let (i, pair) = nearest.pair().ok_or_else(err)?;
+        let ((ida, sa), (idb, sb)) = (open_subs[i], open_subs[pair.other]);
         if ida == idb {
-            join_subpaths_in_node(d, ida, (sa, sb), (rx, ry), join_kind)?;
-            // Subpath `sb` is gone and `sa` took the merged result; later subpaths shift down.
-            open_subs.remove(j);
-            if sa > sb {
-                open_subs[i].1 -= 1;
-            }
-            for (k, item) in open_subs.iter_mut().enumerate() {
-                if k != i && item.0 == ida && item.1 > sb {
-                    item.1 -= 1;
-                }
-            }
+            join_subpaths_in_node(d, ida, (sa, sb), pair.reverse, kind)?;
         } else {
             // `join_two` removes `b` only when `sb` was its last subpath; otherwise `b` keeps its
-            // other subpaths, which stay in `open_subs` with their indexes shifted down.
-            join_two(d, ida, idb, (sa, sb), (rx, ry), join_kind)?;
-            open_subs.remove(j);
-            for item in &mut open_subs {
-                if item.0 == idb && item.1 > sb {
-                    item.1 -= 1;
+            // other subpaths.
+            join_two(d, ida, idb, (sa, sb), pair.reverse, kind)?;
+        }
+        // Subpath `sb` is gone and `sa` took the merged result; later subpaths shift down.
+        for item in &mut open_subs {
+            if item.0 == idb && item.1 > sb {
+                item.1 -= 1;
+            }
+        }
+        nearest.merge(i, pair.other, ends_of(d, open_subs[i])?);
+        let other = std::mem::take(&mut points[pair.other]);
+        points[i].join(other, pair.reverse, JoinPoints::count(d, open_subs[i]));
+    }
+    // The earlier of two subpaths takes the merged result, so the first one is left.
+    let (first, si) = open_subs.first().copied().ok_or_else(err)?;
+    finish_joins(d, (first, si), points.into_iter().next().unwrap_or_default(), (kind, adjust))?;
+    Ok(compound_or_self(d, first))
+}
+
+/// The subpath nearest to another one, by the distance between an end of each.
+#[derive(Clone, Copy)]
+struct NearestPair {
+    /// The place of the other subpath in the list.
+    other: usize,
+    /// How to orient the two, as [`join_two`] takes it.
+    reverse: (bool, bool),
+    distance: f64,
+}
+
+/// The ends of the open subpaths [`join_nearest`] joins, and for each the nearest one after it. A
+/// merge searches again only for the merged subpath and for those whose nearest one it moved farther
+/// away, so joining `n` subpaths compares about `n` squared pairs.
+struct NearestEnds {
+    /// First and last point of each subpath, `None` once it is merged into an earlier one.
+    ends: Vec<Option<(Point, Point)>>,
+    /// The nearest later subpath of each, the first of several at the same distance.
+    nearest: Vec<Option<NearestPair>>,
+}
+
+impl NearestEnds {
+    fn new(ends: Vec<(Point, Point)>) -> Self {
+        let ends: Vec<_> = ends.into_iter().map(Some).collect();
+        let nearest = (0..ends.len()).map(|i| nearest_later(&ends, i)).collect();
+        Self { ends, nearest }
+    }
+
+    /// The nearest two subpaths, the first two of several at the same distance.
+    fn pair(&self) -> Option<(usize, NearestPair)> {
+        let pairs = self.nearest.iter().enumerate().filter_map(|(i, pair)| Some((i, (*pair)?)));
+        pairs.min_by(|(_, a), (_, b)| a.distance.total_cmp(&b.distance))
+    }
+
+    /// Subpath `j` was merged into the earlier subpath `i`, which now has the ends `merged`.
+    fn merge(&mut self, i: usize, j: usize, merged: (Point, Point)) {
+        self.ends[i] = Some(merged);
+        self.ends[j] = None;
+        self.nearest[j] = None;
+        for k in 0..j {
+            let Some(pair) = self.nearest[k] else { continue };
+            // No other subpath is nearer to `k` than `pair` is, so a merged one that is as near needs no search.
+            if k < i
+                && let Some(from) = self.ends[k]
+            {
+                let (distance, reverse) = nearest_orientation(from, merged);
+                if distance < pair.distance || (distance <= pair.distance && i <= pair.other) {
+                    self.nearest[k] = Some(NearestPair { other: i, reverse, distance });
+                    continue;
                 }
+            }
+            if k == i || pair.other == i || pair.other == j {
+                self.nearest[k] = nearest_later(&self.ends, k);
             }
         }
     }
-    let first = open_subs.first().map(|(id, _)| *id).ok_or_else(err)?;
-    Ok(compound_or_self(d, first))
+}
+
+/// The subpath after `i` whose ends lie nearest those of `i`.
+fn nearest_later(ends: &[Option<(Point, Point)>], i: usize) -> Option<NearestPair> {
+    let from = (*ends.get(i)?)?;
+    let later = ends.iter().enumerate().skip(i + 1).filter_map(|(other, to)| {
+        let (distance, reverse) = nearest_orientation(from, (*to)?);
+        Some(NearestPair { other, reverse, distance })
+    });
+    later.min_by(|a, b| a.distance.total_cmp(&b.distance))
 }
 
 /// From where path `b` is stored to where path `a` would store it for the canvas to show it at the
@@ -2412,7 +3018,7 @@ pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn
 }
 
 /// Join path `b` into path `a` along the specified subpaths and orientations.
-fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: Option<bool>) -> Result<()> {
+fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: JoinKind) -> Result<()> {
     let pb = d.node(b).and_then(|n| n.path_data()).cloned().ok_or(EngineError::NoNode(b))?;
     let pa = path_mut(d, a)?;
     let mut x = pa.subpaths.get(sa).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
@@ -2433,10 +3039,11 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
         let first = y.anchors.remove(0);
         if let Some(l) = x.anchors.last_mut() {
             l.h_out = first.h_out;
+            join_kind.classify(l);
         }
     }
     x.anchors.extend(y.anchors);
-    if let Some(smooth) = join_kind {
+    if let JoinKind::Adjust(smooth) = join_kind {
         join_point(&mut x, junction, smooth);
     }
     if let Some(sub) = pa.subpaths.get_mut(sa) {
@@ -2466,7 +3073,7 @@ pub(super) fn join_pair(
     (a, sa): (NodeId, usize),
     (b, sb): (NodeId, usize),
     r: (bool, bool),
-    join_kind: Option<bool>,
+    join_kind: JoinKind,
 ) -> Result<NodeId> {
     if a == b {
         join_subpaths_in_node(d, a, (sa, sb), r, join_kind)?;
@@ -2476,10 +3083,35 @@ pub(super) fn join_pair(
     Ok(compound_or_self(d, a))
 }
 
+/// [`join_pair`], which also closes the joined path when its other two ends lie on one another,
+/// unless the ends to join were `named`: then only those are joined.
+fn join_ends(
+    d: &mut Document,
+    (a, sa): (NodeId, usize),
+    (b, sb): (NodeId, usize),
+    r: (bool, bool),
+    join_kind: JoinKind,
+    named: bool,
+) -> Result<NodeId> {
+    // Named ends, or one subpath's own two, leave a single joined anchor.
+    if named || (a, sa) == (b, sb) {
+        return join_pair(d, (a, sa), (b, sb), r, join_kind);
+    }
+    let (kind, adjust) = join_kind.adjusted_later();
+    let (mut points, other) = (JoinPoints::new(d, (a, sa)), JoinPoints::new(d, (b, sb)));
+    let joined = join_pair(d, (a, sa), (b, sb), r, kind)?;
+    // In one path, the subpath `sb` is gone, and a later `sa` moved down by one.
+    let si = if a == b && sa > sb { sa - 1 } else { sa };
+    points.join(other, r, JoinPoints::count(d, (a, si)));
+    finish_joins(d, (a, si), points, (kind, adjust))?;
+    Ok(joined)
+}
+
 /// An end of an open subpath of an editable path (not a guide) at `at`: the path, the subpath and
 /// whether the end is the subpath's first anchor. In isolation mode (`scope`), only a path inside
-/// the isolated node counts. Among several, one in or inside the selection `selected` comes first,
-/// then the last in paint order.
+/// the isolated node counts. A path that a blend draws elsewhere or turned is passed over, also where
+/// its end is drawn at `at`: what is added to it would be drawn turned too. Among several, one in or
+/// inside the selection `selected` comes first, then the last in paint order.
 pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeId], at: Point) -> Option<(NodeId, usize, bool)> {
     let editable = d.editable();
     let mut found: Option<((NodeId, usize, bool), bool)> = None;
@@ -2502,7 +3134,7 @@ pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeI
             } else {
                 continue;
             };
-            if found.is_none_or(|(_, was)| chosen || !was) {
+            if found.is_none_or(|(_, was)| chosen || !was) && drawn_as_stored(d, n.id) {
                 found = Some(((n.id, si, end), chosen));
             }
         }
@@ -2510,10 +3142,22 @@ pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeI
     found.map(|(end, _)| end)
 }
 
+/// Whether `end`, given as [`open_end_at`] gives one, is an end that it could find at `at`: of an open
+/// subpath of an editable path that is not a guide, is drawn where it is stored and, in isolation mode
+/// (`scope`), is inside the isolated node.
+pub(super) fn is_open_end_at(d: &Document, scope: Option<NodeId>, (id, si, at_first): (NodeId, usize, bool), at: Point) -> bool {
+    let Some(NodeKind::Path { path, guide: false, .. }) = d.node(id).map(|n| &n.kind) else { return false };
+    let ends = path.subpaths.get(si).filter(|sp| !sp.closed).and_then(end_points);
+    ends.is_some_and(|(first, last)| if at_first { first } else { last }.distance(at) < 1e-6)
+        && d.is_editable(id)
+        && scope.is_none_or(|s| d.ancestry(id).unwrap_or_default().contains(&s))
+        && drawn_as_stored(d, id)
+}
+
 /// `sp`, an open subpath whose end (its first anchor when `at_first`) lies on an end of `arc`
 /// (its first anchor when `arc_at_start`), with `arc` added there: one subpath running the way
 /// `sp` runs. The anchor where they meet is `sp`'s, with its handle on the arc's side taken from
-/// the arc.
+/// the arc; it is smooth when its two handles then lie on one line, and a corner otherwise.
 fn splice(sp: &SubPath, at_first: bool, arc: &SubPath, arc_at_start: bool) -> SubPath {
     let mut arc = arc.clone();
     if arc_at_start == at_first {
@@ -2523,7 +3167,7 @@ fn splice(sp: &SubPath, at_first: bool, arc: &SubPath, arc_at_start: bool) -> Su
     if at_first {
         let meet = arc.anchors.pop();
         if let (Some(meet), Some(first)) = (meet, out.anchors.first_mut()) {
-            first.h_in = meet.h_in;
+            *first = Anchor::with_handles(first.p, meet.h_in, first.h_out);
         }
         arc.anchors.extend(out.anchors);
         out.anchors = arc.anchors;
@@ -2531,7 +3175,7 @@ fn splice(sp: &SubPath, at_first: bool, arc: &SubPath, arc_at_start: bool) -> Su
         if !arc.anchors.is_empty() {
             let meet = arc.anchors.remove(0);
             if let Some(last) = out.anchors.last_mut() {
-                last.h_out = meet.h_out;
+                *last = Anchor::with_handles(last.p, last.h_in, meet.h_out);
             }
         }
         out.anchors.extend(arc.anchors);
@@ -2539,11 +3183,9 @@ fn splice(sp: &SubPath, at_first: bool, arc: &SubPath, arc_at_start: bool) -> Su
     out
 }
 
-/// The arc `arc` joined to the open path ends `start` (at its first anchor) and `end` (at its
-/// last), as [`open_end_at`] gives them, at least one of them. The arc joins the path at `start`
-/// first, keeping that path's direction and look, and then, when `end` is an end of another open
-/// subpath, that subpath joins it as Join joins two paths; when `end` is the other end of the same
-/// subpath, the subpath closes. Returns what to select: the joined path, or its compound path.
+/// Joins an arc to one or both open path ends. It joins at `start` first when given, keeping that
+/// path's direction and appearance. Joining the other end of the same subpath closes it. Each
+/// merged anchor takes its kind from its handles. Returns the joined path or its compound path.
 pub(super) fn join_arc(d: &mut Document, arc: &SubPath, start: Option<(NodeId, usize, bool)>, end: Option<(NodeId, usize, bool)>) -> Result<NodeId> {
     let err = || EngineError::Other("join needs open paths".into());
     let ((id, si, at_first), arc_at_start, rest) = match (start, end) {
@@ -2556,7 +3198,7 @@ pub(super) fn join_arc(d: &mut Document, arc: &SubPath, start: Option<(NodeId, u
     *sp = splice(sp, at_first, arc, arc_at_start);
     match rest {
         // The arc's far end is the first anchor of the joined subpath when it was added before it.
-        Some((other, osi, other_first)) => join_pair(d, (id, si), (other, osi), (at_first, !other_first), None),
+        Some((other, osi, other_first)) => join_pair(d, (id, si), (other, osi), (at_first, !other_first), JoinKind::FromHandles),
         None => Ok(compound_or_self(d, id)),
     }
 }
@@ -2647,7 +3289,7 @@ fn average_join(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(C, "`to` must be \"corner\" or \"smooth\"")),
     };
     let ends = average_join_ends(s, p, C)?;
-    let [a, b] = ends.ok_or_else(|| bad(C, "select two open path ends, or two open paths, to average and join"))?;
+    let ([a, b], named) = ends.ok_or_else(|| bad(C, "select two open path ends, or two open paths, to average and join"))?;
     // The first end must come last in its subpath, the second first (as `ends` takes them in Join).
     let r = (a.2 == 0, b.2 != 0);
     join_step(s, "Average & Join", &[a.0, b.0], |d, sel| {
@@ -2659,23 +3301,24 @@ fn average_join(s: &mut Session, p: &Value) -> Result<Value> {
                 anchor.translate(mid - anchor.p);
             }
         }
-        sel.set([join_pair(d, (a.0, a.1), (b.0, b.1), r, Some(smooth))?]);
+        sel.set([join_ends(d, (a.0, a.1), (b.0, b.1), r, JoinKind::Adjust(smooth), named)?]);
         Ok(())
     })?;
     ok()
 }
 
-/// The two ends Average & Join brings together: the two direct-selected anchors when they are
-/// open path ends; else, of the paths in `ids` or the selected ones, the nearest ends of their two
-/// open subpaths, or both ends of their one. `None` when there are no such two ends, or when they
+/// The two ends Average & Join brings together, and whether they were direct-selected: the two
+/// direct-selected anchors when they are open path ends; else, of the paths in `ids` or the
+/// selected ones, the nearest ends of their two open subpaths, or both ends of their one. `None` when there are no such two ends, or when they
 /// are the two ends of a line, which the midpoint would collapse.
-fn average_join_ends(s: &Session, p: &Value, c: &str) -> Result<Option<[End; 2]>> {
+fn average_join_ends(s: &Session, p: &Value, c: &str) -> Result<Option<([End; 2], bool)>> {
     let st = s.doc()?;
     let doc = &st.doc;
     let subpath = |id: NodeId, si: usize| doc.node(id)?.path_data()?.subpaths.get(si).filter(|sp| !sp.closed && !sp.anchors.is_empty());
     let last = |sp: &SubPath| sp.anchors.len().saturating_sub(1);
     let ids = ids_param(p, "ids", c)?;
-    let ends = if ids.is_none() && !st.selection.anchors.is_empty() {
+    let named = ids.is_none() && !st.selection.anchors.is_empty();
+    let ends = if named {
         let picked: Vec<End> = st.selection.anchors.iter().flat_map(|(&id, set)| set.iter().map(move |&(si, ai)| (id, si, ai))).collect();
         match picked.as_slice() {
             &[a, b] if [a, b].iter().all(|&(id, si, ai)| subpath(id, si).is_some_and(|sp| ai == 0 || ai == last(sp))) => [a, b],
@@ -2719,7 +3362,7 @@ fn average_join_ends(s: &Session, p: &Value, c: &str) -> Result<Option<[End; 2]>
     // A subpath's two ends: it needs an anchor between them to close around.
     let [a, b] = ends;
     let line = (a.0, a.1) == (b.0, b.1) && subpath(a.0, a.1).is_none_or(|sp| sp.anchors.len() <= 2);
-    Ok((!line).then_some(ends))
+    Ok((!line).then_some((ends, named)))
 }
 
 fn convert_anchors(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2750,21 +3393,22 @@ fn convert_points(s: &mut Session, targets: &AnchorTargets, blends: &[NodeId], s
     s.edit("Convert Anchor Points", |d, _| {
         for (id, v) in targets {
             let path = path_mut(d, *id)?;
+            // Every point is worked out from the path as it was, so the order does not matter. The
+            // copy shares its anchors with the document's undo state.
+            let before = path.clone();
             for &(si, ai) in v {
-                let Some(sp) = path.subpaths.get_mut(si) else { continue };
-                if smooth {
-                    sp.smooth_anchor(ai);
-                } else if let Some(a) = sp.anchors.get_mut(ai) {
-                    a.retract();
+                if let Some(to) = before.subpaths.get(si).and_then(|sp| converted_point(sp, ai, smooth))
+                    && let Some(a) = path.subpaths.get_mut(si).and_then(|sp| sp.anchors.get_mut(ai))
+                {
+                    *a = to;
                 }
             }
         }
         let convert = |sp: &mut SubPath| {
-            for ai in 0..sp.anchors.len() {
-                if smooth {
-                    sp.smooth_anchor(ai);
-                } else if let Some(a) = sp.anchors.get_mut(ai) {
-                    a.retract();
+            let before = sp.clone();
+            for (ai, a) in sp.anchors.iter_mut().enumerate() {
+                if let Some(to) = converted_point(&before, ai, smooth) {
+                    *a = to;
                 }
             }
         };
@@ -3565,19 +4209,36 @@ fn straighten_listed<'a>(d: &mut Document, split: (NodeId, usize, usize), segmen
     }
 }
 
-/// `path.insertAnchor`: adds an anchor at `t` on a segment, and one at the same place on each segment
-/// `with` lists, as one undo step.
+/// `path.insertAnchor`: adds an anchor at `t` on a segment, and one on each segment `with` lists, at
+/// the same place or at a `t` of its own, as one undo step.
 fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.insertAnchor";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let seg = index_opt(p, "segment", C)?.ok_or_else(|| bad(C, "missing segment"))?;
-    let t = number_or(p, "t", 0.5, C)?.clamp(0.0, 1.0);
+    let t = number_or(p, "t", 0.5, C)?;
+    if p["with"].as_array().is_some_and(|list| !list.is_empty()) && !(0.0..=1.0).contains(&t) {
+        return Err(bad(C, "`t` must be a number from 0 to 1"));
+    }
+    let t = t.clamp(0.0, 1.0);
     let select_anchor = switch_or(p, "selectAnchor", false, C)?;
+    let listed = listed_with(s, p, C, |w, _, i| {
+        let segment = usize_opt(w, "segment", C)?.ok_or_else(|| bad(C, format!("with[{i}]: missing segment")))?;
+        let reversed = switch_or(w, "reversed", false, C)?;
+        let own = match super::given(w, "t") {
+            None if reversed => 1.0 - t,
+            None => t,
+            Some(_) if reversed => return Err(bad(C, format!("with[{i}]: `t` and `reversed` cannot go together"))),
+            Some(v) => {
+                v.as_f64().filter(|t| (0.0..=1.0).contains(t)).ok_or_else(|| bad(C, format!("with[{i}]: `t` must be a number from 0 to 1")))?
+            }
+        };
+        Ok((usize_opt(w, "subpath", C)?.unwrap_or(0), segment, own))
+    })?;
     // Each segment once, with where on it the anchor goes.
     let mut at = BTreeMap::from([((id, si, seg), t)]);
-    for (id, si, seg, reversed) in super::draw2::listed_segments(s, p, C)? {
-        at.entry((id, si, seg)).or_insert(if reversed { 1.0 - t } else { t });
+    for (id, (si, seg, t)) in listed {
+        at.entry((id, si, seg)).or_insert(t);
     }
     let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
         let mut expanded = false;
@@ -3772,9 +4433,16 @@ mod tests {
         {
             sp.anchors[0].h_in = last.h_in;
             sp.anchors.pop();
+        }
+        // The path with the handles its anchors had, which the curves are read from.
+        let mut given = sp.clone();
+        let adjust = |sp: &mut SubPath, given: &SubPath, ai: usize| {
             if let Some(smooth) = join_kind {
-                join_point(sp, 0, smooth);
+                sp.anchors[ai] = point_between(sp.anchors[ai], &given.anchors, ai, neighbors(given, ai), smooth);
             }
+        };
+        if sp.anchors.len() < before {
+            adjust(sp, &given, 0);
         }
         for i in (1..sp.anchors.len()).rev() {
             if picked(i - 1)
@@ -3784,9 +4452,9 @@ mod tests {
             {
                 sp.anchors[i - 1].h_out = b.h_out;
                 sp.anchors.remove(i);
-                if let Some(smooth) = join_kind {
-                    join_point(sp, i - 1, smooth);
-                }
+                given.anchors[i - 1].h_out = given.anchors[i].h_out;
+                given.anchors.remove(i);
+                adjust(sp, &given, i - 1);
             }
         }
         before - sp.anchors.len()
@@ -3857,6 +4525,68 @@ mod tests {
         let a = sp.anchors[0];
         assert_eq!((a.h_in, a.h_out, a.kind), (Point::new(-2.0, 0.0), Point::new(10.0 / 3.0, 0.0), AnchorKind::Smooth));
         assert_eq!(sp.anchors.len(), 2);
+    }
+
+    /// Anchors merged within one closed path leave a ring of two anchors, and the smooth one follows
+    /// the curves it got from the merged pair.
+    #[test]
+    fn a_smooth_merge_that_leaves_two_anchors_follows_the_curves() {
+        let at = Point::new(90.0, 0.0);
+        let arrives = Anchor { h_in: Point::new(90.0, -50.0), ..Anchor::corner(at) };
+        let leaves = Anchor { h_out: Point::new(90.0, 50.0), ..Anchor::corner(at) };
+        let mut sp = SubPath::new(vec![Anchor::corner(Point::ZERO), arrives, leaves], true);
+        assert_eq!(merge_coincident(&mut sp, |i| i > 0, Some(true)), 1);
+        let smooth = Anchor { p: at, h_in: Point::new(90.0, -30.0), h_out: Point::new(90.0, 30.0), kind: AnchorKind::Smooth };
+        assert_eq!(sp.anchors.to_vec(), [Anchor::corner(Point::ZERO), smooth]);
+    }
+
+    /// Two merged pairs of one closed path leave a curve and a line between two anchors. Each anchor
+    /// follows the two as they were, not as the other anchor's new handles would turn them.
+    #[test]
+    fn two_smooth_merges_on_one_path_follow_the_curves_as_they_were() {
+        let (o, far) = (Point::ZERO, Point::new(90.0, 0.0));
+        let leaves = Anchor { h_out: Point::new(0.0, 90.0), ..Anchor::corner(o) };
+        let mut sp = SubPath::new(vec![Anchor::corner(o), leaves, Anchor::corner(far), Anchor::corner(far)], true);
+        let ring = SubPath::new(vec![leaves, Anchor::corner(far)], true);
+        assert_eq!(merge_coincident(&mut sp, |_| true, Some(true)), 2);
+        let alone = [converted_point(&ring, 0, true).unwrap(), converted_point(&ring, 1, true).unwrap()];
+        assert_eq!(sp.anchors.to_vec(), alone);
+        assert_eq!(alone.map(|a| a.kind), [AnchorKind::Smooth; 2]);
+    }
+
+    /// A run across the seam of a closed path becomes one anchor that follows the curves the whole
+    /// run had: joining its last two anchors first does not turn them.
+    #[test]
+    fn a_smooth_merge_across_the_seam_follows_the_curves_of_the_whole_run() {
+        let (o, far) = (Point::ZERO, Point::new(90.0, 0.0));
+        let leaves = Anchor { h_out: Point::new(0.0, 60.0), ..Anchor::corner(o) };
+        let arrives = Anchor { h_in: Point::new(0.0, -60.0), ..Anchor::corner(o) };
+        let mut sp = SubPath::new(vec![Anchor::corner(o), leaves, Anchor::corner(far), arrives], true);
+        assert_eq!(merge_coincident(&mut sp, |i| i != 2, Some(true)), 2);
+        let smooth = Anchor { p: o, h_in: Point::new(0.0, -30.0), h_out: Point::new(0.0, 30.0), kind: AnchorKind::Smooth };
+        assert_eq!(sp.anchors.to_vec(), [smooth, Anchor::corner(far)]);
+    }
+
+    /// Both neighbors of an anchor without handles lie on it: their handles give the direction, and
+    /// each new handle is a third of the way to the one on its side.
+    #[test]
+    fn a_smooth_anchor_on_its_neighbors_gets_handles_from_theirs() {
+        let o = Point::ZERO;
+        let other = Anchor { h_in: Point::new(0.0, 30.0), h_out: Point::new(0.0, -60.0), ..Anchor::corner(o) };
+        let sp = SubPath::new(vec![Anchor::corner(o), other], true);
+        let smooth = Anchor { p: o, h_in: Point::new(0.0, -20.0), h_out: Point::new(0.0, 10.0), kind: AnchorKind::Smooth };
+        assert_eq!(converted_point(&sp, 0, true), Some(smooth));
+    }
+
+    /// An open path's end whose neighbor lies on it has one curve: that one gives the direction and
+    /// its handle keeps its length, and the side without a curve has no handle.
+    #[test]
+    fn a_smooth_end_on_its_neighbor_follows_its_only_curve() {
+        let o = Point::ZERO;
+        let end = Anchor { h_in: Point::new(-9.0, 0.0), h_out: Point::new(0.0, 30.0), ..Anchor::corner(o) };
+        let mut sp = SubPath::new(vec![end, Anchor::corner(o)], false);
+        join_point(&mut sp, 0, true);
+        assert_eq!(sp.anchors[0], Anchor { p: o, h_in: o, h_out: Point::new(0.0, 30.0), kind: AnchorKind::Smooth });
     }
 
     /// One long run of selected anchors on one another, open or closed, becomes one anchor.

@@ -128,12 +128,14 @@ mod export;
 mod glyph;
 mod import;
 mod path_data;
+mod read;
 pub mod source;
 
 const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
 pub use css::{CssOptions, CssRule, CssSheet, CssUnits, WITHOUT_PICTURE, css_rules, css_rules_with};
 pub use path_data::parse_svg_path;
+pub use read::{ReadError, read_text};
 
 use serde::{Deserialize, Serialize};
 
@@ -365,8 +367,10 @@ pub struct ExportOptions {
     /// outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning, and bidirectional type, or type in a font only the document carries, that uses
-    /// it is written as outlines. `None` embeds them all. Callers set it, so it is not deserialized.
+    /// with a warning, and bidirectional type that uses it is written as outlines. `None` embeds them
+    /// all. A font only the document carries is not one of them: it has just some of its font's glyphs,
+    /// so its type is written as outlines where the license forbids subsetting. Callers set it, so it
+    /// is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object
@@ -530,7 +534,7 @@ pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) 
     export_full_observing_image_sources(doc, opts, native, None)
 }
 
-pub use export::{ImageSource, ImageSourceObserver};
+pub use export::{ImageSource, ImageSourceObserver, SHARED_IMAGE_SIZE};
 
 /// A callback receiving an emitted image's key and original pixel blob.
 pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
@@ -664,15 +668,15 @@ pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::Ato
         return craft_svg::svgz::decode(bytes).map_err(|_| not_utf8());
     }
     let most = usize::try_from(MAX_SVGZ.saturating_sub(unpacked.load(Ordering::Relaxed))).unwrap_or(usize::MAX);
-    match craft_svg::svgz::inflate(bytes, most) {
+    // Without a check for a cancel: callers leave out a file that gives no text, as they do a damaged one.
+    match read::unpacked(vectorcraft_doc::source::Source::Borrowed(bytes), most, || Ok(())) {
         Ok(raw) => {
             unpacked.fetch_add(raw.len() as u64, Ordering::Relaxed);
-            craft_svg::svgz::decode(&raw).map(|t| std::borrow::Cow::Owned(t.into_owned())).map_err(|_| not_utf8())
+            read::owned_text(raw).map(std::borrow::Cow::Owned)
         }
-        Err(craft_svg::svgz::Error::TooLarge(_)) => Err(SvgError::TooBig(format!("the SVGZ file unpacks to more than {} MB", most >> 20))),
-        Err(craft_svg::svgz::Error::Corrupt(e)) => Err(SvgError::Parse(format!("not a valid SVGZ file: {e}"))),
-        Err(craft_svg::svgz::Error::Encoding) => Err(not_utf8()),
-        Err(e) => Err(SvgError::Parse(e.to_string())),
+        Err(ReadError::Svg(e)) => Err(e),
+        // There isn't the memory for it: bytes in memory give no other error.
+        Err(ReadError::Source(e)) => Err(SvgError::Parse(e.to_string())),
     }
 }
 
@@ -880,6 +884,11 @@ fn push_num_scaled(out: &mut String, v: f64, decimals: u8) -> bool {
         out.extend(fraction.iter().skip(zeros).rev().map(|&d| char::from(d)));
     }
     true
+}
+
+/// Increase stop precision until distinct neighboring positions round apart or reach the limit.
+fn stop_decimals<I: Iterator<Item = f64>>(positions: impl Fn() -> I, least: u8, limit: u8) -> u8 {
+    (least..limit).find(|&d| !positions().zip(positions().skip(1)).any(|(a, b)| a != b && fmt_num(a, d) == fmt_num(b, d))).unwrap_or(least.max(limit))
 }
 
 /// Format a number with at most `decimals` places, trimming trailing zeros.

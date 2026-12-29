@@ -15,12 +15,15 @@
 //! <https://help.adobe.com/archive/en_US/illustrator/cs4/illustrator_cs4_help.pdf#page=352>,
 //! <https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=348>.
 
+use craft::behavior::ColumnWidth;
 use craft::theme::Srgba;
 use craft::ui::buttons::ToggleButton;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
-use craft::ui::display::{Picture, PictureSize, Text};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::display::{Picture, PictureSize};
+use craft::ui::form::Field;
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::Revision;
@@ -43,14 +46,21 @@ pub(super) const ZOOMS: [u64; 7] = [25, 50, 75, 100, 200, 400, 800];
 /// The size the sample is set at with Zoom at 100%, in points.
 const SIZE: f64 = 36.0;
 
-/// How tall the sample is rendered, in points. `Picture` fits the image into its token-sized rect at this aspect.
+/// How tall the sample is, in the points its text is set in. `Picture` shows it in a rect of this aspect.
 const HEIGHT: f32 = 150.0;
 
 /// How far the sample text starts from the left edge, in points.
 const INSET: f64 = 12.0;
 
-/// How wide the sample is rendered, in points.
+/// How wide the sample is, in the points its text is set in.
 const WIDTH: f32 = 720.0;
+
+/// The columns of the sample's area: the picture, and the marks with Zoom, each as wide as its content.
+const BESIDE: &[ColumnWidth] = &[ColumnWidth::Content, ColumnWidth::Content];
+
+/// The column of the sample's area in a room narrower than the picture: the marks and Zoom go under the picture, which
+/// takes the width of the room.
+const UNDER: &[ColumnWidth] = &[ColumnWidth::fill(1.0)];
 
 /// The key the sample's picture is stored under; its revision says when the image changed.
 const PICTURE_KEY: u64 = 0;
@@ -294,30 +304,34 @@ thread_local! {
 }
 
 /// Show Sample's area under the table: the sample of `f` with the marks `fields` show, then a swatch
-/// and a toggle for each mark and Zoom beside it. Zoom writes live proposals into `fields`, restores
-/// its opening percentage on cancellation and preserves a later automation edit.
+/// and a toggle for each mark and Zoom beside it, or under it in a narrow window. The sample shrinks to
+/// a room narrower than itself. Zoom writes live proposals into `fields`, restores its opening
+/// percentage on cancellation and preserves a later automation edit.
 pub fn show(ui: &mut Ui, fields: &mut Map<String, Value>, f: &CompositeFont) {
     let zoom_now = zoom(fields);
     let marks: Vec<Mark> = Mark::ALL.into_iter().filter(|m| on(fields, m.field())).collect();
-    let ppp = ui.ctx().pixels_per_point();
     let env = Env::of(ui);
     let ink = StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.text.normal).egui();
     // The image changes with everything it is drawn from; the picture keeps its texture while the revision holds.
     let revision = Revision::of(&(
         serde_json::to_string(f).unwrap_or_default(),
         zoom_now,
-        ppp.to_bits(),
         ink.to_array(),
         FontDb::global().generation(),
         marks.iter().map(|m| m.field()).collect::<Vec<_>>(),
     ));
-    let render = || image(f, zoom_now, &marks, ppp, ink);
+    // Drawn at the pixels the picture is shown at, so a line one pixel high keeps its row.
+    let render = |across: usize| image(f, zoom_now, &marks, across as f32 / WIDTH, ink);
     let entries: Vec<Entry<u64>> = ZOOMS.iter().map(|z| Entry::new(*z, format!("{z}%"))).collect();
-    Row::new().show(ui, |ui, _| {
-        Picture::new(tl!("Sample"), PICTURE_KEY, render)
+    // A dialog as wide as the sample offers it its own width, less a rounding.
+    let own_width = env.tokens.size.thumb.sample.lg * WIDTH / HEIGHT;
+    let fits = own_width <= ui.available_width() + 0.5;
+    let (columns, extent) = if fits { (BESIDE, PictureSize::Sample(ThumbSize::Large)) } else { (UNDER, PictureSize::Fill) };
+    Grid::new(columns).cells(CellAlign::Top).show(ui, |ui, _| {
+        Picture::sized(tl!("Sample"), PICTURE_KEY, render)
             .revision(revision)
             .aspect(ThumbAspect::new(WIDTH as u16, HEIGHT as u16))
-            .extent(PictureSize::Sample(ThumbSize::Large))
+            .extent(extent)
             .show(ui);
         Stack::new().show(ui, |ui, _| {
             for m in Mark::ALL {
@@ -329,8 +343,7 @@ pub fn show(ui: &mut Ui, fields: &mut Map<String, Value>, f: &CompositeFont) {
                     }
                 });
             }
-            Row::new().id_salt("zoom").show(ui, |ui, _| {
-                Text::new(tl!("Zoom")).show(ui);
+            Field::new(tl!("Zoom")).id_salt("zoom").show(ui, |ui, _| {
                 let mut chosen_zoom = zoom_now;
                 Select::new(tl!("Zoom"), Bind::bound(&mut chosen_zoom), &entries).show(ui);
                 if chosen_zoom != zoom_now {
@@ -404,14 +417,8 @@ pub(super) fn draw(f: &CompositeFont, size: f64, baseline: f64, px: (u16, u16), 
 pub mod testing {
     use super::{BezPath, Color32, CompositeFont, Heights, Mark};
 
-    /// `HEIGHT` of this module.
-    pub const HEIGHT: f32 = super::HEIGHT;
-
     /// `TEXT` of this module.
     pub const TEXT: &str = super::TEXT;
-
-    /// `WIDTH` of this module.
-    pub const WIDTH: f32 = super::WIDTH;
 
     /// `draw` of this module.
     pub fn draw(f: &CompositeFont, size: f64, baseline: f64, px: (u16, u16), ppp: f32, ink: Color32) -> vectorcraft_render::Rendered<Vec<u32>> {

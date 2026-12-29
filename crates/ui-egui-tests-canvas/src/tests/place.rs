@@ -635,7 +635,7 @@ fn the_control_bars_mask_clips_the_image_and_selects_the_clipping_path() {
     let group = &st.doc.layers[0].children().unwrap()[0];
     assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }));
     let ids: Vec<u64> = group.children().unwrap().iter().map(|c| c.id.0).collect();
-    assert_eq!((ids[1], st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()), (img, vec![ids[0]]));
+    assert_eq!((ids[0], st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()), (img, vec![ids[1]]));
 }
 
 #[test]
@@ -849,6 +849,30 @@ fn the_control_bar_shows_crop_image_s_options_with_apply_and_cancel() {
     let bar = control_frame(&mut app, &ctx, vec![]);
     for s in ["PPI", "X", "Y", "W", "H", "Apply", "Cancel"] {
         assert!(has(&bar, s), "Crop Image: {s} missing from {:?}", bar.iter().map(|(t, _)| t).collect::<Vec<_>>());
+    }
+}
+
+/// Crop Image's W field steps by a whole centimeter, and by 0.1 cm with Smaller Steps for X, Y, W and H in Large Units on.
+#[test]
+fn the_crop_box_steps_by_the_units_own_step_with_the_preference_on() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let dir = Folder::new("ui-place-crop-steps");
+    // 200 points, 7.06 cm, wide.
+    let path = dir.file("crop.png", &png(200, 200, 72.0));
+    for (on, step) in [(false, 1.0), (true, 0.1)] {
+        let mut app = app();
+        app.run("document.setUnits", json!({"units": "Centimeters"})).unwrap();
+        app.run("prefs.set", json!({"key": "transformUnitSteps", "value": on})).unwrap();
+        app.run("file.place", json!({"path": path, "link": false})).unwrap();
+        app.run("ui.cropImage", json!({})).unwrap();
+        let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+        bar.room(vec2(1600.0, 200.0));
+        bar.type_into("Width", "3");
+        bar.click_role("Width", Role::SPIN_BUTTON);
+        bar.key(Key::ArrowUp, Modifiers::NONE);
+        let width = bar.numeric_role("Width", Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+        assert!((width - 3.0 - step).abs() < 1e-6, "preference {on}: {width}");
     }
 }
 
@@ -1371,6 +1395,8 @@ fn the_import_options_a_place_cursor_asks_for_place_within_its_roots() {
 
 #[test]
 fn a_file_placed_while_idle_follows_its_changes() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     // Every frame renders on this thread, however long it takes: a frame finished by the render
     // worker during the idle frames asks for a repaint.
@@ -1407,6 +1433,8 @@ fn a_file_placed_while_idle_follows_its_changes() {
 /// 100 ms, and the next look, on schedule, reads a changed file again.
 #[test]
 fn a_look_whose_worker_stopped_does_not_stop_later_looks() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     // Every frame renders on this thread: a frame finished by the render worker asks for a repaint.
     app.canvas.worker_started = true;

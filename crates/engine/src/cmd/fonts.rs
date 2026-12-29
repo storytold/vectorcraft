@@ -10,7 +10,7 @@ use craft_geom::{FillRule, PathData, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    AppearanceItem, CharStyle, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun, VariantLookup,
+    AppearanceItem, CharStyle, Digits, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun, VariantLookup,
 };
 use vectorcraft_text::TextLayout;
 
@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks. A letter and its marks in one run are left out when the font draws them with composed letters",
             has_doc,
             fonts
         ),
@@ -1230,7 +1230,7 @@ impl<'a> Printed<'a> {
                 .iter()
                 .enumerate()
                 .filter(|(_, n)| n.opacity > 0.0)
-                .filter_map(|(i, n)| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).map(|b| (i, b)))
+                .filter_map(|(i, n)| self.painted_bounds(n).map(|b| (i, b)))
                 .filter(|(_, b)| b.area() > 0.0)
                 .collect(),
         );
@@ -1250,7 +1250,7 @@ impl<'a> Printed<'a> {
     fn knockout_shape(&mut self, n: &Node, lower: &KnockoutBounds, order: usize, areas: Option<&PrintAreas<'_>>) {
         let mut shape = n.clone().with_mask(None);
         shape.opacity = 1.0;
-        let Some(bounds) = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), &shape).filter(|b| b.area() > 0.0) else { return };
+        let Some(bounds) = self.painted_bounds(&shape).filter(|b| b.area() > 0.0) else { return };
         let clipped = PrintAreas::Clip(bounds, areas);
         let overlap = PrintAreas::Knockout(lower, order, &clipped);
         if clipped.meets(bounds) && overlap.meets(bounds) {
@@ -1299,9 +1299,7 @@ impl<'a> Printed<'a> {
             _ => None,
         };
         let open = !moved && container_clip == Some(false);
-        let bounds = (!open && (areas.is_some() || container_clip == Some(true)))
-            .then(|| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n))
-            .flatten();
+        let bounds = (!open && (areas.is_some() || container_clip == Some(true))).then(|| self.painted_bounds(n)).flatten();
         if let Some(a) = areas
             && !open
             && !bounds.is_some_and(|b| a.meets(b))
@@ -1761,7 +1759,7 @@ impl<'a> Printed<'a> {
     /// clipped Repeater clips to its boundary.
     fn region_templates(&mut self, n: &Node) {
         let art: &[Arc<Node>] = match &n.kind {
-            NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().map_or(&[], std::slice::from_ref),
             NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => &[],
             NodeKind::Repeat(r) => r.repeated(),
             _ => n.children().map(Vec::as_slice).unwrap_or_default(),
@@ -1890,7 +1888,7 @@ impl<'a> Printed<'a> {
     /// The clip of the opacity mask of `n`, moved by `shift`, when it clips: the box its art paints.
     fn mask_clip(&self, n: &Node, shift: Vec2) -> Option<Clip> {
         let m = n.extras().mask.as_deref().filter(|m| !m.disabled && m.clip)?;
-        let b = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), &m.art);
+        let b = self.painted_bounds(&m.art);
         Some(Clip::new(ClipShape::Rect(b), shift))
     }
 
@@ -1965,7 +1963,7 @@ impl<'a> Printed<'a> {
             None => {
                 // What type paints holds its glyphs: no outlines are built for type that paints
                 // wholly inside or outside each page.
-                let bounds = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).or_else(|| n.geometric_bounds().filter(|_| in_cut));
+                let bounds = self.painted_bounds(n).or_else(|| n.geometric_bounds().filter(|_| in_cut));
                 if !bounds.is_some_and(|b| self.crosses_a_page(b + self.shift)) {
                     return false;
                 }
@@ -2092,9 +2090,15 @@ impl<'a> Printed<'a> {
         vectorcraft_render::effects::preview::clip_region_box(n.clipping_path()?)
     }
 
+    /// Where `n` paints, its effects applied as far as the output applies them
+    /// ([`vectorcraft_render::bounds_within_limit`]).
+    fn painted_bounds(&self, n: &Node) -> Option<Rect> {
+        vectorcraft_render::bounds_within_limit(&self.boxes.unmeasured(), n, vectorcraft_render::painted_bounds_with)
+    }
+
     /// Whether what `n` paints, its effects applied, meets one of `areas`.
     fn meets(&self, n: &Node, areas: &PrintAreas<'_>) -> bool {
-        vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).is_some_and(|b| areas.meets(b))
+        self.painted_bounds(n).is_some_and(|b| areas.meets(b))
     }
 }
 
@@ -2200,10 +2204,9 @@ fn holds(n: &Node, id: NodeId) -> bool {
 }
 
 /// Whether `n` draws the area its members make instead of its members: a compound shape, or a
-/// group or layer with a visible Pathfinder effect other than Trap.
+/// group or layer with a Pathfinder effect that replaces them.
 fn cuts_members(n: &Node) -> bool {
-    use vectorcraft_render::effects as fx;
-    n.is_compound_shape() || (fx::has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && fx::takes_pathfinder_options(&e.id)))
+    vectorcraft_render::effects::cuts_members(n)
 }
 
 /// The area `n` draws instead of its members ([`cuts_members`]), moved by `shift`, as a clip of
@@ -2704,11 +2707,11 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     let masked: Vec<(NodeId, bool)> = masked.into_iter().map(|id| (id, true)).collect();
     texts.extend(mask_texts(d, &masked).into_iter().map(|(_, t, _)| t));
     texts.extend(resource_texts(d, resources.as_ref()).into_iter().map(|(_, t, _)| t));
-    // Each font's runs, objects, the text of its runs, and the characters they are drawn in (in the
-    // numeral system, All Caps and Small Caps) by the font that draws them: the font itself, or a
-    // composite font's parts.
+    // Each font's runs, objects, the text of its runs, and the grapheme clusters they are drawn in
+    // (in the numeral system, All Caps and Small Caps) by the font that draws them: the font itself,
+    // or a composite font's parts. A cluster across runs has a part in each, marked as not whole.
     let font_of = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone());
-    type Drawn = BTreeMap<(UsedFont, Option<u32>), BTreeSet<char>>;
+    type Drawn = BTreeMap<(UsedFont, Option<u32>), BTreeSet<(String, bool)>>;
     let mut found: BTreeMap<UsedFont, (usize, usize, Vec<&str>, Drawn)> = BTreeMap::new();
     for t in texts {
         let mut seen = BTreeSet::new();
@@ -2726,24 +2729,22 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
         let (split_runs, from) = split.as_ref().map_or((&t.runs, None), |(split, from)| (&split.runs, Some(from)));
         let file_faces = db.file_faces(t);
         let clusters = vectorcraft_text::drawn_clusters(split_runs);
-        let mut capitals = clusters.into_iter().flat_map(|(len, capitals)| std::iter::repeat_n(capitals, len));
+        // The cluster each character is in, with its length and whether it is drawn as capitals.
+        let mut places = clusters.into_iter().enumerate().flat_map(|(n, (len, capitals))| std::iter::repeat_n((n, len, capitals), len));
         for (i, r) in split_runs.iter().enumerate() {
             let source = from.map_or(i, |from| from.get(i).copied().unwrap_or(i));
             let Some(named) = t.runs.get(source) else { continue };
             let file = file_faces.get(source).and_then(Option::as_ref).map(|face| face.id());
             let drawn = found.entry(font_of(&named.style)).or_default().3.entry((font_of(&r.style), file)).or_default();
-            for (c, capital) in r.text.chars().zip(capitals.by_ref()) {
-                // An inline graphic is drawn without a glyph.
-                if r.inline.is_some() || c.is_whitespace() {
-                    continue;
-                }
-                for c in vectorcraft_text::drawn_chars(c.encode_utf8(&mut [0; 4]), r.style.digits) {
-                    if capital {
-                        drawn.extend(c.to_uppercase());
-                    } else {
-                        drawn.insert(c);
-                    }
-                }
+            let chars: Vec<_> = r.text.chars().zip(places.by_ref()).collect();
+            // An inline graphic is drawn without a glyph.
+            if r.inline.is_some() {
+                continue;
+            }
+            for cluster in chars.chunk_by(|(_, a), (_, b)| a.0 == b.0) {
+                let Some(&(_, (_, len, capitals))) = cluster.first() else { continue };
+                let typed: String = cluster.iter().map(|(c, _)| *c).collect();
+                drawn.insert((vectorcraft_text::cased_text(&typed, r.style.digits, capitals), cluster.len() == len));
             }
         }
     }
@@ -2756,10 +2757,14 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
         .map(|(font, (runs, objects, texts, drawn))| {
             let lacking: BTreeSet<char> = drawn
                 .into_iter()
-                .flat_map(|((font, file), chars)| {
+                .flat_map(|((font, file), clusters)| {
                     let face = file.and_then(|id| db.face_by_id(id)).or_else(|| face_of(&font).map(|(face, _)| face));
-                    chars.into_iter().filter(move |c| !face.as_ref().is_some_and(|f| f.covers(*c)))
+                    clusters.into_iter().flat_map(move |(cluster, whole)| match &face {
+                        Some(face) => face.undrawn_in_cluster(&cluster, whole),
+                        None => vectorcraft_text::drawn_chars(&cluster, Digits::Default).collect(),
+                    })
                 })
+                .filter(|c| !c.is_whitespace())
                 .collect();
             let mut resolved = face_of(&font);
             let (family, style, version) = font;
@@ -3157,9 +3162,10 @@ fn glyph_categories(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A count of the changes of the fonts every open document may draw in (Refresh Font List) and of
-/// the Language packs its type may hyphenate with, in every session of the process. A document whose
-/// [`vectorcraft_doc::Document::type_measured`] is another value has type laid out in other fonts or
-/// with other packs ([`Session::poll_fonts`]). It starts at 1, so 0 stays "not measured yet".
+/// the Language packs and hyphenation exceptions its type may hyphenate with, in every session of the
+/// process. A document whose [`vectorcraft_doc::Document::type_measured`] is another value has type laid
+/// out in other fonts or with other packs or exceptions ([`Session::poll_fonts`]). It starts at 1, so 0
+/// stays "not measured yet".
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// [`GENERATION`] now, one more once the first scan of the installed fonts ends that type was laid
@@ -3168,8 +3174,8 @@ pub(crate) fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire).wrapping_add(vectorcraft_text::FontDb::global().late_scans())
 }
 
-/// The fonts every document may draw in changed: every open document's type is measured again
-/// ([`Session::poll_fonts`]).
+/// The fonts every document may draw in or the hyphenation exceptions changed: every open document's type
+/// is measured again ([`Session::poll_fonts`]).
 pub(crate) fn fonts_changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
@@ -3382,9 +3388,12 @@ mod tests {
             Arc::new(Node::path(doc.alloc_id(), square, Default::default()))
         };
         let (mask, on_page) = (square(0.0), square(720.0));
-        let nested = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![mask, clipped], clip: true }));
+        let mut mask_on_top = square(0.0);
+        Arc::make_mut(&mut mask_on_top).set_clipping_path(true);
+        let nested = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![mask, clipped.clone()], clip: true }));
+        let below = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![clipped, mask_on_top], clip: true }));
         let mut repeat = |source: Vec<Arc<Node>>| Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(source, 5.0, 5.0)));
-        let (all, only_template) = (repeat(vec![drawn, region.clone(), nested, mark]), repeat(vec![region]));
+        let (all, only_template) = (repeat(vec![drawn, region.clone(), nested, below, mark]), repeat(vec![region]));
         let (set, inner) = (doc.alloc_id(), doc.alloc_id());
         let clip_group = |clip: Node| Arc::new(Node::new(set, NodeKind::Group { children: vec![Arc::new(clip)], clip: true }));
         let families = |art: Arc<Node>, areas: Option<&PrintAreas<'_>>| -> Vec<String> {

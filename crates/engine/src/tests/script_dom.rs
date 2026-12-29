@@ -25,6 +25,31 @@ fn control_bounds_count_the_anchors_they_visit() {
     assert!(e.contains("passed more data"), "{e}");
 }
 
+/// Finding the clipping path of a wide clip group counts toward the data a run passes, so reading
+/// its `controlBounds` again and again ends the run where reading its `visibleBounds` does not.
+#[test]
+fn control_bounds_charge_mask_searches() {
+    let (mut s, art, mask) = doc();
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Wide clip", |d, _| {
+        for _ in 0..2000 {
+            let n = d.reid(&d.node(art).unwrap().clone());
+            d.insert(Some(group), 0, n)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let read = |s: &mut Session, what: &str| run(s, &format!("var g = app.activeDocument.groupItems[0]; for(var n=0;n<100;n++) g.{what};"));
+    let visible = read(&mut s, "visibleBounds");
+    let control = read(&mut s, "controlBounds");
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    visible.unwrap();
+    let e = control.unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
 /// The getters measure type in a document in the back as the setters do, so assigning an item's
 /// own width, height, left, top or position back to it changes nothing and makes no undo step,
 /// and for an object without type the document is not switched to.

@@ -35,7 +35,7 @@ pub use attributes::{
 pub(crate) use changed::COUNTERPART_LOOKUPS;
 pub use changed::changed_nodes;
 pub use clip::{ClipHooks, ClipPaint, Intersector, Uniter};
-pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, ImageMarks, NodeExtras, ShapeSource};
+pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, ImageMarks, NodeExtras, ShapeSource, WovenPart};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};
 pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_budget};
 pub(crate) use kind::{TaggedKind, deserialize_tagged_kind};
@@ -46,7 +46,7 @@ pub(crate) use ops::{held_guides, map_held, strip_held};
 use wire::NodeWire;
 pub(crate) use wire::counted_list;
 pub(crate) use wire::with_separate_node_budget;
-pub use wire::{MAX_READ_NODES, with_node_budget};
+pub use wire::{MAX_READ_NODES, with_node_budget, with_node_budget_in_chunks};
 
 fn yes() -> bool {
     true

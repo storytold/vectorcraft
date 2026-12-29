@@ -14,6 +14,7 @@ use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
 
 use super::super::links::LinkBase;
 use super::super::{EngineError, Result, bad};
+use super::reader::{Native, Read, Reading, Source};
 use super::{Encoded, Format, FormatOption, Note};
 
 /// The options `document.save` and the native encoder read.
@@ -159,6 +160,19 @@ pub(super) struct Extras {
     pdf: bool,
 }
 
+/// Reads a native file: its JSON, then each image and profile after it into a buffer of its own.
+pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
+    let (mut doc, info, mut warnings) = super::load::decode_native(file)?;
+    super::wait_for_native_type_fonts(&doc);
+    warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
+    let native = Native {
+        pdf_compatible: info.pdf_compatible,
+        has_preview: info.has_preview,
+        old: info.is_old() || super::extension(reading.name) == vectorcraft_format::LEGACY_EXTENSION,
+    };
+    Ok(Read { native: Some(native), ..Read::of(doc, warnings) })
+}
+
 /// The options in `p` for saving `doc`, checked, with the profiles to embed (the preview and PDF
 /// are left to [`encode`]).
 pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(SaveOptions, Extras)> {
@@ -262,9 +276,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     let native = match full {
         Cow::Owned(full) if so.include_linked && so.version >= vectorcraft_format::PLACED_SINCE => {
             // Include available bytes without replacing missing, relinkable placed objects.
-            let mut original = doc.clone();
-            original.images = full.images;
-            Cow::Owned(original)
+            Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full))
         }
         other => other,
     };
@@ -364,9 +376,7 @@ pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkB
             (Cow::Owned(full), warnings) => {
                 // Include available files, retaining placed objects even when their files
                 // are missing. Only drawn output substitutes unlinked preview images.
-                let mut original = doc.clone();
-                original.images = full.images;
-                (Cow::Owned(original), warnings)
+                (Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full)), warnings)
             }
         }
     } else {

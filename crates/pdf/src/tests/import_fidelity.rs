@@ -8,6 +8,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Rect, shapes};
 use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
 
@@ -1373,11 +1374,16 @@ fn a_text_object_and_a_type3_glyph_under_a_soft_mask_are_masked_once() {
 /// The letter A of a type 3 font whose glyph draws `art`, with the graphics state `state`: a gray soft mask
 /// (`/Soft`), one that is an opacity of 0.5 (`/Alpha`) or a blend mode (`/Multiply`).
 fn type3_glyph(state: &str, art: &str) -> Document {
+    type3_procedure(state, &format!("1000 0 d0 {art}"))
+}
+
+/// [`type3_glyph`] with the whole glyph procedure.
+fn type3_procedure(state: &str, procedure: &str) -> Document {
     let g = first_extra(1);
     let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>";
     let gray = stream(form, HALF_MASK);
     let half = stream(&format!("{form} /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>"), "/Half gs 0 0 100 100 re f");
-    let glyph = stream("", &format!("1000 0 d0 {art}"));
+    let glyph = stream("", procedure);
     let font = format!(
         "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
          /Resources << /ExtGState << /Half << /ca 0.5 /CA 0.5 >> >> >> /CharProcs << /A {} 0 R >> \
@@ -1392,6 +1398,19 @@ fn type3_glyph(state: &str, art: &str) -> Document {
     );
     let bytes = one_page(&format!("{state} gs BT /T3 40 Tf 20 20 Td (A) Tj ET"), &resources, &[&gray, &half, &glyph, &font]);
     open_with(&bytes, |o| o.text_as = TextAs::Outlines).document
+}
+
+/// What an uncolored type 3 glyph fills after a path that it fills and strokes keeps the blend mode of the text.
+#[test]
+fn an_uncolored_type3_glyph_keeps_the_blend_mode_after_a_fill_and_stroke() {
+    // Cyan type multiplied with the yellow of the page is green.
+    let page = "1 1 0 rg 0 0 100 100 re f 0 1 1 rg /Multiply";
+    let glyph = "1000 0 0 0 1000 1000 d1 80 w 100 100 300 400 re B 600 100 300 400 re f";
+    let drawn = vectorcraft_testkit::raster::render_artboard(&type3_procedure(page, glyph));
+    for x in [30, 50] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, x, 68, [0, 255, 0], 4);
+    }
+    vectorcraft_testkit::raster::assert_rgb(&drawn, 40, 68, [255, 255, 0], 4);
 }
 
 /// A fill and a stroke of one path stay one object with one opacity or blend mode in a type 3 glyph, which
@@ -3401,7 +3420,8 @@ fn a_composite_font_is_noted_by_its_cid_font_name() {
         let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
         let mut fonts = crate::import_scan::FontNames::new();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
+        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream(), Chunks::default())
+            .unwrap();
         fonts.into_values().map(|f| f.name).collect::<Vec<_>>()
     };
     let type0 = |base: &str, enc: &str, descendant: &str| {
@@ -3429,7 +3449,15 @@ fn a_form_drawn_many_times_reads_its_font_resources_once() {
     let pdf = craft::pdf::syntax::Pdf::new(pdf_with(&[page], &[&form], None)).unwrap();
     let mut fonts = crate::import_scan::FontNames::new();
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-    let walk = crate::import_scan::walk_page(&pdf.pages()[0], &mut ocgs, false, false, &mut fonts, pdf.decode_limits().max_decoded_stream());
+    let walk = crate::import_scan::walk_page(
+        &pdf.pages()[0],
+        &mut ocgs,
+        false,
+        false,
+        &mut fonts,
+        pdf.decode_limits().max_decoded_stream(),
+        Chunks::default(),
+    );
     assert_eq!(walk.font_dicts.len(), 1);
     assert_eq!(walk.fonts.len(), 1);
 }
@@ -3504,7 +3532,8 @@ fn a_type3_font_on_every_page_has_its_glyph_procedures_read_once() {
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
     crate::import_scan::TEST_CHARPROC_DECODES.with(|d| d.set(0));
     for page in pdf.pages().iter() {
-        let scan = crate::import_scan::scan_page(page, &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
+        let scan =
+            crate::import_scan::scan_page(page, &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream(), Chunks::default()).unwrap();
         let mapped: std::collections::HashSet<(u128, bool)> = scan.type3_cache_map.values().copied().collect();
         let noted: std::collections::HashSet<(u128, bool)> = fonts.keys().map(|k| (*k, false)).collect();
         assert_eq!(scan.type3_cache_map.len(), 2 * 257);
@@ -3529,7 +3558,8 @@ fn fonts_are_noted_past_font_resources_the_reader_cannot_parse() {
         let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
         let mut fonts = crate::import_scan::FontNames::new();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
+        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream(), Chunks::default())
+            .unwrap();
         let noted: Vec<_> = fonts.into_values().map(|f| (f.name, f.embedded)).collect();
         assert_eq!(noted, [("Helvetica".to_string(), false)], "{junk}");
     }

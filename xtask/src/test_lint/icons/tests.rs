@@ -127,6 +127,10 @@ const ROWS: [OptionRow; 1] = [OptionRow { id: EDGES, shown: |p| p.edges }];
     ),
     (APP_ICONS, "const CLASSIC: &[(&str, &[u8])] = &[];\n"),
     (
+        CURSORS,
+        "pub static CURSOR_ICONS: AppIcons = AppIcons::new(\n    \"cursors\",\n    None,\n    &[(\"cursor-hand\", include_bytes!(\"cursor-hand.svg\"))],\n);\n",
+    ),
+    (
         EFFECTS,
         r#"fn effect_catalog() -> Vec<EffectInfo> {
     let mut v = vec![g(BLUR, "Blur", BLUR_MENU, "{}", json!({})), r("svg.filter", "SVG Filter", FILTERS, "{}", json!({}))];
@@ -276,6 +280,14 @@ fn an_icon_that_nothing_draws_is_found() {
     assert_eq!(hits(BAR, "(\"Edit\")).icon(IconId::new(\"search\"))", "(\"Edit\")).icon(IconId::new(\"serch\"))"), [expected]);
     let expected = format!("{QUICK_ACTIONS}:3: no icon is called `serch`: neither the app nor the framework draws it");
     assert_eq!(hits(QUICK_ACTIONS, "\"search\"", "\"serch\""), [expected]);
+}
+
+#[test]
+fn a_registered_cursor_is_an_icon() {
+    let (from, named) = ("(\"Edit\")).icon(IconId::new(\"search\"))", "(\"Edit\")).icon(IconId::new(\"cursor-hand\"))");
+    assert_eq!(hits(BAR, from, named), Vec::<String>::new());
+    let missing = [format!("{BAR}:2: no icon is called `cursor-fist`: neither the app nor the framework draws it")];
+    assert_eq!(hits(BAR, from, &named.replace("hand", "fist")), missing);
 }
 
 #[test]

@@ -146,6 +146,52 @@ fn text_clips_by_its_glyph_outlines() {
 }
 
 #[test]
+fn a_clip_groups_own_fill_stays_under_the_strokes_of_its_clipping_type_in_perspective() {
+    // A symbol of a clip group with a yellow fill of its own, clipped by type with a blue stroke,
+    // alone or in a group that paints as the type does: drawn flat and through a projection that
+    // moves nothing, the stroke covers the fill on both sides of the glyph edges.
+    let (blue, yellow) = (Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 1.0, 0.0));
+    for grouped in [false, true] {
+        let drawn = [false, true].map(|perspective| {
+            let mut d = Document::new(100.0, 100.0);
+            let style = CharStyle { size: 90.0, fill: Paint::None, stroke: Paint::solid(blue), stroke_width: 6.0, ..CharStyle::default() };
+            let t = vectorcraft_doc::TextObject::point(Point::new(5.0, 80.0), "O", style);
+            let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            if grouped {
+                clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+                clip.extras_mut().clip_pieces = true;
+            }
+            let block = path(&mut d, rect(Rect::new(0.0, 0.0, 100.0, 100.0)), FillRule::NonZero);
+            let mut art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), block], clip: true });
+            art.appearance = Appearance::basic(Paint::solid(yellow), Paint::None, 0.0).into();
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clip".into(), art: Arc::new(art) });
+            let mut placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clip".into(), xf: Affine::IDENTITY });
+            if perspective {
+                let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);
+                plane.projection = Some(craft_geom::Homography::from_affine(Affine::IDENTITY).to_array());
+                placed.extras_mut().perspective = Some(Box::new(plane));
+            }
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, placed).unwrap();
+            Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default())
+        });
+        let [flat, projected] = &drawn;
+        let (mut strokes, mut fills) = (0, 0);
+        for (x, y) in (0..100).flat_map(|y| (0..100).map(move |x| (x, y))) {
+            let (want, got) = (flat.pixel(x, y), projected.pixel(x, y));
+            if want == [0, 0, 255, 255] {
+                strokes += 1;
+                assert!(got[0] < 40 && got[2] > 215, "the stroke at {x},{y} is {got:?}, grouped {grouped}");
+            } else if want == [255, 255, 0, 255] {
+                fills += 1;
+                assert!(got[0] > 215 && got[2] < 40, "the fill at {x},{y} is {got:?}, grouped {grouped}");
+            }
+        }
+        assert!(strokes > 0 && fills > 0, "{strokes} stroke and {fills} fill pixels, grouped {grouped}");
+    }
+}
+
+#[test]
 fn nothing_to_clip_by_hides_the_art() {
     let mut d = Document::new(100.0, 100.0);
     let empty = Arc::new(Node::group(d.alloc_id(), vec![]));
@@ -1966,6 +2012,22 @@ fn a_clipping_layers_pathfinder_result_is_measured_by_the_clip_and_the_art_it_dr
     }
 }
 
+/// Subtract and Minus Back that apply after the paint leave the members of a clipping layer as they are,
+/// so the layer still clips them. Without `afterPaint` the result draws past the clipping path.
+#[test]
+fn a_clipping_layer_still_clips_under_a_pathfinder_effect_that_leaves_its_members() {
+    for id in ["pathfinder.subtract", "pathfinder.minusBack"] {
+        let mut d = clipping_layer_with(id);
+        Arc::make_mut(&mut d.layers[0]).appearance.effects[0].params = serde_json::json!({"afterPaint": true});
+        let image = Renderer::new().render(&d, 600, 100, Affine::IDENTITY, &RenderOptions::default());
+        assert_eq!(drawn_columns(&image), Some((0.0, 50.0)), "{id}: only the part inside the clipping path draws");
+        let far = Renderer::new().art_bounds_on(&d, Rect::new(450.0, 0.0, 650.0, 100.0));
+        assert_eq!(far, None, "{id}: the clipped rectangle has no art bounds");
+    }
+    let image = Renderer::new().render(&clipping_layer_with("pathfinder.divide"), 600, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!(drawn_columns(&image).map(|(_, end)| end), Some(600.0), "Divide replaces the members, which then draw unclipped");
+}
+
 #[test]
 fn artboard_bounds_test_a_pathfinder_layers_clip_and_result_contours_separately() {
     for (id, ..) in crate::effects::PATHFINDER_EFFECTS {
@@ -2328,8 +2390,8 @@ fn artboard_bounds_fit_a_feathered_piece_from_its_shadow() {
     assert_eq!(renderer.art_bounds_on(&d, board), on, "cached bounds keep the piece whole");
 }
 
-/// A shadow at 0% opacity adds nothing to the bounds of a piece, and a blur of the layer does not
-/// spread its shadow, which ends at x 250.
+/// A shadow at 0% opacity adds nothing to the bounds of a piece, and a blur listed after a shadow
+/// spreads the shadow, which ends at x 250 without it, as far as it spreads the piece.
 #[test]
 fn artboard_bounds_end_where_a_layers_shadow_paints() {
     let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
@@ -2350,10 +2412,10 @@ fn artboard_bounds_end_where_a_layers_shadow_paints() {
     assert!(shadow.is_none(), "an artboard where only a clear shadow falls has no art: {shadow:?}");
     let [near, shadow] = on_boards(100, 20);
     assert!(near.is_some_and(|b| b.x0 < -29.0), "the blur spreads the pieces: {near:?}");
-    assert!(shadow.is_some_and(|b| b.x1 > 249.0 && b.x1 < 251.0), "the blur leaves the shadow's edge: {shadow:?}");
+    assert!(shadow.is_some_and(|b| b.x1 > 279.0 && b.x1 < 281.0), "the blur spreads the shadow 30 pt too: {shadow:?}");
 }
 
-/// Feather clips the blur listed before it to a piece's outline, and Rasterize with Create Clipping
+/// Feather fades what the blur listed before it paints past a piece, and Rasterize with Create Clipping
 /// Mask clips the shadow listed before it. The effects listed after them still reach past the piece.
 #[test]
 fn artboard_bounds_follow_clips_in_a_layers_raster_effect_stack() {
@@ -2363,7 +2425,7 @@ fn artboard_bounds_follow_clips_in_a_layers_raster_effect_stack() {
     let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 150, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
     let mask = effect("rasterize", serde_json::json!({"background": "transparent", "clippingMask": true}));
     for (case, stack, xs, reaches) in [
-        ("blur then Feather", [blur.clone(), feather.clone()], 104..124, false),
+        ("blur then Feather", [blur.clone(), feather.clone()], 104..124, true),
         ("Feather then blur", [feather, blur], 104..124, true),
         ("shadow then Rasterize", [shadow.clone(), mask.clone()], 200..250, false),
         ("Rasterize then shadow", [mask, shadow], 200..250, true),
@@ -2598,14 +2660,16 @@ fn artboard_bounds_hold_the_crystals_of_each_pathfinder_piece() {
 }
 
 /// Each copy that a Transform makes of a layer carries the effects listed before it: an Outer Glow
-/// paints past each piece of the copy, and Feather cuts the blur before it to the piece.
+/// paints past each piece of the copy, and so does a blur, which a Feather after it leaves there. A
+/// Feather alone stays within the piece.
 #[test]
 fn artboard_bounds_follow_the_glow_and_feather_that_each_copy_carries() {
     let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
     let glow = effect("stylize.outerGlow", serde_json::json!({"mode": "normal", "opacity": 100, "blur": 20}));
     let blur = effect("blur.gaussian", serde_json::json!({"radius": 20}));
     let feather = effect("stylize.feather", serde_json::json!({"radius": 5}));
-    for (case, carried, reaches) in [("Outer Glow", vec![glow], true), ("blur then Feather", vec![blur, feather], false)] {
+    let cases = [("Outer Glow", vec![glow], true), ("blur then Feather", vec![blur, feather.clone()], true), ("Feather", vec![feather], false)];
+    for (case, carried, reaches) in cases {
         let mut d = clipping_layer_with("pathfinder.divide");
         let layer = Arc::make_mut(&mut d.layers[0]);
         layer.set_clips(false);

@@ -29,6 +29,7 @@ pub(super) struct Navigation {
     print: Option<f64>,
     shown_zoom: Option<f64>,
     canvas: CanvasKind,
+    is_large: bool,
     has_view: bool,
     turned: usize,
     degrees: f64,
@@ -51,6 +52,7 @@ impl Navigation {
             print,
             shown_zoom: view.map(|v| crate::state::zoom_display_percent(v.zoom, print)),
             canvas: app.canvas_of(None),
+            is_large: st.is_some_and(|d| !d.doc.canvas.is_infinite() && d.doc.is_large_canvas()),
             has_view: view.is_some(),
             turned: ROTATE_VIEW_ANGLES.iter().position(|(_, a)| (rotation - a).abs() < 1e-9).unwrap_or(usize::MAX),
             // Adding 0.0 turns the -0 of a small negative angle into 0.
@@ -74,6 +76,7 @@ impl Navigation {
             print: self.print,
             shown_zoom: self.shown_zoom,
             canvas: self.canvas,
+            is_large: self.is_large,
             has_view: self.has_view,
             print_size: self.print_size,
             framed,
@@ -173,16 +176,13 @@ pub(super) fn artboard_names_version(app: &VectorcraftApp, ctx: &egui::Context) 
 /// Sample at the status slot's turn. Clock repaint scheduling and crash-log acknowledgement
 /// happen in the body, so those passes must run it.
 pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
-    if app.ui.status_bar_show == StatusBarShow::DateTime || app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
+    let busy = busy_labels(app);
+    let message = bar_message(app, &busy);
+    if app.ui.status_bar_show == StatusBarShow::DateTime || message.as_ref().is_some_and(|message| message.crash_notice) {
         return None;
     }
     let held = crate::canvas::held_mods(ctx);
     let lang = crate::i18n::current();
-    let busy = busy_labels(app);
-    let message = message_shows(&app.ui, &busy).then(|| {
-        let notes = status_notes(&app.ui);
-        (status_message(app), (!notes.is_empty()).then(|| listed_notes(&app.ui, notes, MAX_LISTED_NOTES)))
-    });
     let artboards = artboard_names_version(app, ctx);
     Some(crate::dock::inputs::generation(
         ctx,
@@ -261,7 +261,7 @@ fn constrain_angle_button(angle: f64, ui: &mut Ui) -> bool {
 
 /// Shows the status bar: zoom, rotation, Constrain Angle while it is not 0, artboard navigator, the info field with its
 /// Show menu, the readouts, Stop, the background-work progress and last the message, so a narrow bar elides the message
-/// before anything else. While work runs, the message shows only when it was set since.
+/// before anything else. While work runs, the start's notices and any new message show after the progress.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A replay audit's run of the body checks a replay: it is not a run of the pass.
     #[cfg(test)]
@@ -368,21 +368,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             let prog = StatusProgress::new(text, None).show(ui);
             body_end = body_end.union(prog.response.rect);
         }
-        if message_shows(&app.ui, &busy) {
-            let mut message = StatusMessage::new(status_message(app));
-            let notes = status_notes(&app.ui);
-            if !notes.is_empty() {
-                message = message.tooltip(listed_notes(&app.ui, notes, MAX_LISTED_NOTES));
-            }
-            if let Some(resp) = message.show(ui) {
-                body_end = body_end.union(resp.rect);
-            }
-            // The desktop app marks the crash log entries reported once this notice was drawn.
-            if app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
-                let notice = crate::troubleshooting::earlier_session_error_drawn();
-                ui.ctx().data_mut(|data| data.insert_temp(notice, true));
-            }
-        }
+        body_end = body_end.union(show_bar_message(app, &busy, ui));
         if !ui.is_sizing_pass() {
             let min_x = body_start.x.min(body_end.left());
             let max_x = body_start.x.max(body_end.right());
@@ -398,7 +384,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 
     if hide {
-        super::hide_bar(app, "window.statusBar", tl!("Status Bar hidden. You can show it again via Window › Status Bar."));
+        super::hide_bar(app, "window.statusBar", tl!("Status Bar hidden. You can show it again from the Window menu."));
     }
     if stop {
         app.session.script_interrupt().set();
@@ -435,6 +421,8 @@ struct ZoomControls<'a> {
     /// The active document's canvas, whose zoom range the Zoom Presets menu lists stops within.
     #[memo_props(hash = "a canvas kind: standard or infinite")]
     canvas: CanvasKind,
+    /// Whether the active standard document is in Large Canvas mode.
+    is_large: bool,
     /// Whether the active document has a view to zoom.
     has_view: bool,
     /// Display Print Size at 100% Zoom is on, which the menu's last row checks.
@@ -469,7 +457,7 @@ fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
             p.picked.send(NavigationPick::InvalidZoom(invalid.message(&Env::of(ui))));
         }
     }
-    let presets = zoom_presets(p.shown_zoom, p.print, p.canvas);
+    let presets = zoom_presets(p.shown_zoom, p.print, p.canvas, p.is_large);
     let open_presets = IconButton::new(IconId::new("chevron_down")).label(tl!("Zoom Presets")).enabled(p.has_view).show(ui);
     // Print Size is a switch beside the zooms, so its row shows a check mark, not the radio mark of a value menu's entry.
     Menu::new(tl!("Zoom Presets")).values().opened_by(open_presets.response(), Trigger::Press).show(ui, |ui, _| {
@@ -749,6 +737,49 @@ fn message_shows(ui: &crate::state::UiState, busy: &[&str]) -> bool {
     busy.is_empty() || (new && !job_line)
 }
 
+/// What the status bar draws as its message ([`bar_message`]).
+#[derive(PartialEq)]
+struct BarMessage {
+    text: String,
+    /// What the hover lists instead of the whole text ([`status_hover`]).
+    hover: Option<String>,
+    /// Whether the crash log notice comes first and no progress shares the bar. Progress can leave the message little
+    /// room, so the notice counts as drawn once the work has ended.
+    crash_notice: bool,
+}
+
+/// The text and hover that follow the progress, or just the start's notices when progress hides the status text.
+fn bar_message(app: &VectorcraftApp, busy: &[&str]) -> Option<BarMessage> {
+    use crate::troubleshooting::EARLIER_SESSION_ERROR;
+
+    if message_shows(&app.ui, busy) {
+        let notices = crate::start_notices::before_message(&app.ui);
+        return Some(BarMessage {
+            text: status_message(app),
+            hover: status_hover(app),
+            crash_notice: busy.is_empty() && app.ui.status_starts_with(notices, EARLIER_SESSION_ERROR),
+        });
+    }
+    let notices = crate::start_notices::beside_progress(&app.ui);
+    (!notices.is_empty()).then(|| BarMessage { text: crate::i18n::msg_list(notices), hover: None, crash_notice: false })
+}
+
+/// Draws the message ([`bar_message`]), when there is one, and returns the space it takes.
+fn show_bar_message(app: &VectorcraftApp, busy: &[&str], ui: &mut Ui) -> egui::Rect {
+    let Some(message) = bar_message(app, busy) else { return egui::Rect::NOTHING };
+    let mut widget = StatusMessage::new(message.text);
+    if let Some(hover) = message.hover {
+        widget = widget.tooltip(hover);
+    }
+    let Some(response) = widget.show(ui) else { return egui::Rect::NOTHING };
+    // The desktop app marks the crash log entries reported once this notice is drawn.
+    if message.crash_notice && !ui.is_sizing_pass() {
+        let notice = crate::troubleshooting::earlier_session_error_drawn();
+        ui.ctx().data_mut(|data| data.insert_temp(notice, true));
+    }
+    response.rect
+}
+
 /// An entry of the Zoom Presets menu beside the status bar's zoom field.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ZoomPreset {
@@ -761,15 +792,15 @@ pub(super) enum ZoomPreset {
 }
 
 /// The Zoom Presets menu: the zoom stops from the highest, the one at the `shown` percent checked, then Fit on Screen
-/// and Fit All. A stop whose zoom falls outside the zoom range of the view's `canvas` ([`CanvasKind::zoom_range`]) at
+/// and Fit All. A stop whose zoom falls outside the zoom range of the view's `canvas` ([`CanvasKind::zoom_range_for`]) at
 /// the `print` setting is left out, since `view.setZoom` would set the nearest end of the range instead.
-fn zoom_presets(shown: Option<f64>, print: Option<f64>, canvas: CanvasKind) -> Vec<Entry<ZoomPreset>> {
-    let (min, max) = canvas.zoom_range();
+fn zoom_presets(shown: Option<f64>, print: Option<f64>, canvas: CanvasKind, large: bool) -> Vec<Entry<ZoomPreset>> {
+    let (min, max) = canvas.zoom_range_for(large);
     let reachable = |pct: &f64| {
         let zoom = crate::state::zoom_from_display_percent(*pct, print);
         zoom >= min * (1.0 - 1e-9) && zoom <= max * (1.0 + 1e-9)
     };
-    let stops = crate::state::zoom_stop_percents(canvas);
+    let stops = crate::state::zoom_stop_percents_for(canvas, large);
     let mut entries: Vec<Entry<ZoomPreset>> = stops
         .rev()
         .filter(reachable)
@@ -802,12 +833,23 @@ pub enum StatusBarShow {
     Undos,
     /// The profile the active document's colors use.
     ColorProfile,
+    /// How many objects are selected.
+    SelectedObjects,
+    /// The selected paths' total length and area.
+    SelectionPathMetrics,
 }
 
 impl StatusBarShow {
     /// Every choice, in the Show menu's order.
-    pub const ALL: [StatusBarShow; 5] =
-        [StatusBarShow::ArtboardName, StatusBarShow::CurrentTool, StatusBarShow::DateTime, StatusBarShow::Undos, StatusBarShow::ColorProfile];
+    pub const ALL: [StatusBarShow; 7] = [
+        StatusBarShow::ArtboardName,
+        StatusBarShow::CurrentTool,
+        StatusBarShow::DateTime,
+        StatusBarShow::Undos,
+        StatusBarShow::ColorProfile,
+        StatusBarShow::SelectedObjects,
+        StatusBarShow::SelectionPathMetrics,
+    ];
 
     /// The `show` param of `view.statusBarShow`.
     pub fn param(self) -> &'static str {
@@ -817,6 +859,8 @@ impl StatusBarShow {
             StatusBarShow::DateTime => "dateTime",
             StatusBarShow::Undos => "undos",
             StatusBarShow::ColorProfile => "colorProfile",
+            StatusBarShow::SelectedObjects => "selectedObjects",
+            StatusBarShow::SelectionPathMetrics => "selectionPathMetrics",
         }
     }
 
@@ -833,6 +877,8 @@ impl StatusBarShow {
             StatusBarShow::DateTime => tl!("Date and Time"),
             StatusBarShow::Undos => tl!("Number of Undos"),
             StatusBarShow::ColorProfile => tl!("Document Color Profile"),
+            StatusBarShow::SelectedObjects => tl!("Selected Objects"),
+            StatusBarShow::SelectionPathMetrics => tl!("Selection Path Length and Area"),
         }
     }
 }
@@ -887,7 +933,39 @@ pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) ->
             (text.unwrap_or_default(), None)
         }
         StatusBarShow::ColorProfile => (st.map(|d| color_profile_name(&d.doc)).unwrap_or_default(), None),
+        StatusBarShow::SelectedObjects => (st.map(|d| crate::panels::properties::object_count(d.selection.len())).unwrap_or_default(), None),
+        StatusBarShow::SelectionPathMetrics => {
+            (app.session.selection_path_metrics().map(|metrics| path_metrics_text(app, metrics)).unwrap_or_default(), None)
+        }
     }
+}
+
+/// The selected paths' total length and area in the document's units. The area is a dash when the paths enclose none, and
+/// says when some or all of it could not be measured.
+fn path_metrics_text(app: &VectorcraftApp, metrics: vectorcraft_engine::cmd::PathMetrics) -> String {
+    if metrics.paths == 0 {
+        return tl!("No selected paths").to_owned();
+    }
+    let (unit, format) = (app.session.general_unit(), readout_format(app));
+    let length = local_number(&format, &unit.format(metrics.length));
+    let measured = (metrics.area > 0.0).then(|| local_number(&format, &unit.format_area(metrics.area)));
+    let area = match (measured, metrics.unmeasured) {
+        (Some(area), 0) => area,
+        (Some(area), _) => crate::i18n::fmt(tl!("{area} (incomplete)"), &[("area", &area)]),
+        (None, 0) => "\u{2013}".to_owned(),
+        (None, _) => tl!("not measured").to_owned(),
+    };
+    let (length_label, area_label) = (crate::i18n::colon(tl!("Path Length")), crate::i18n::colon(tl!("Path Area")));
+    format!("{length_label} {length}  {area_label} {area}")
+}
+
+/// A number with its unit (`12.5 mm²`), as the units write it, with the number in `format`'s digits and separators and the
+/// same decimals.
+fn local_number(format: &craft::i18n::Format, shown: &str) -> String {
+    let Some((number, unit)) = shown.split_once(' ') else { return shown.to_owned() };
+    let Ok(value) = number.parse::<f64>() else { return shown.to_owned() };
+    let decimals = number.split_once('.').map_or(0, |(_, digits)| digits.len());
+    format!("{} {unit}", format.number_ungrouped(value, decimals))
 }
 
 /// The profile `doc`'s colors use for its color mode, as the context it draws through has it
@@ -927,8 +1005,19 @@ fn date_time_now(dates: &DateFormat) -> (String, u64) {
 /// The status message in the interface language. While it is the error of the last script run
 /// and that error's message is text the script supplied, or a plug-in run's notice
 /// ([`crate::state::UiState::status_kept`]), that text is shown as it is and only the words around
-/// it are translated.
+/// it are translated. The start's notices ([`crate::start_notices::before_message`]) go before it,
+/// each translated by itself.
 pub(crate) fn status_message(app: &VectorcraftApp) -> String {
+    let notices = crate::start_notices::before_message(&app.ui);
+    match (notices.is_empty(), app.ui.status.is_empty()) {
+        (true, _) => own_message(app),
+        (false, true) => crate::i18n::msg_list(notices),
+        (false, false) => format!("{}; {}", crate::i18n::msg_list(notices), own_message(app)),
+    }
+}
+
+/// [`status_message`] without the start's notices before it.
+fn own_message(app: &VectorcraftApp) -> String {
     let status = app.ui.status.as_str();
     if let Some(shown) = reveal_status(&app.ui, status) {
         return shown;
@@ -1004,6 +1093,31 @@ const MAX_LISTED_NOTES: usize = 30;
 fn status_notes(ui: &crate::state::UiState) -> &[String] {
     let notes = ui.status_notes.as_ref().filter(|(status, notes)| *status == ui.status && notes.len() > 1);
     notes.map(|(_, notes)| notes.as_slice()).unwrap_or_default()
+}
+
+/// What the status message's hover lists when it has several notes ([`status_notes`]), else none: the hover then shows
+/// the whole message. The list takes the place of that line, so the start's notices and a message that is not one of
+/// its notes come first. The notices take at most half of the lines.
+pub(crate) fn status_hover(app: &VectorcraftApp) -> Option<String> {
+    let notes = status_notes(&app.ui);
+    if notes.is_empty() {
+        return None;
+    }
+    let notices = crate::start_notices::before_message(&app.ui);
+    if notices.is_empty() {
+        return Some(listed_notes(&app.ui, notes, MAX_LISTED_NOTES));
+    }
+    let lang = crate::i18n::current();
+    let shown = notices.len().min(MAX_LISTED_NOTES / 2);
+    let mut lines: Vec<String> = notices.iter().take(shown).map(|notice| format!("• {}", crate::i18n::message(lang, notice))).collect();
+    if notices.len() > shown {
+        lines.push(format!("… (+{})", notices.len() - shown));
+    }
+    if !notes.contains(&app.ui.status) {
+        lines.push(format!("• {}", own_message(app)));
+    }
+    lines.push(listed_notes(&app.ui, notes, MAX_LISTED_NOTES - shown));
+    Some(lines.join("\n"))
 }
 
 /// `notes` in the interface language, one to a line, with a count of any omitted notes.
@@ -1128,6 +1242,103 @@ mod tests {
         crate::troubleshooting::earlier_session_error(&mut panel.app());
         panel.frame();
         assert_eq!(drawn(&panel), Some(true));
+        // A notice before the message of a file the start opened also counts.
+        crate::start_notices::keep(&mut panel.app());
+        panel.app().status("Something else");
+        crate::start_notices::files_asked(&mut panel.app());
+        crate::start_notices::poll(&mut panel.app());
+        assert_eq!(status_message(&panel.app()), format!("{}; Something else", crate::troubleshooting::EARLIER_SESSION_ERROR));
+        panel.frame();
+        assert_eq!(drawn(&panel), Some(true));
+        crate::troubleshooting::earlier_session_error(&mut panel.app());
+        panel.app().status_first("Another notice");
+        panel.frame();
+        assert_eq!(drawn(&panel), None);
+    }
+
+    /// Draws each set of notices once beside progress, including when a script leaves the status text alone.
+    #[test]
+    fn the_start_notices_are_drawn_after_progress() {
+        use crate::troubleshooting::{EARLIER_SESSION_ERROR, earlier_session_error_drawn};
+
+        crate::opening::tests::with_threads(|| {
+            for (opens_file, first, last) in [
+                (true, "Startup notice", EARLIER_SESSION_ERROR),
+                (true, EARLIER_SESSION_ERROR, "Startup notice"),
+                (false, EARLIER_SESSION_ERROR, "Startup notice"),
+            ] {
+                let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+                let bytes = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+                app.services.read = Some(Box::new(move |_: &str| Ok(bytes.clone())));
+                app.status(last);
+                app.status_first(first);
+                let notices = crate::i18n::msg_list(&app.status_parts());
+                crate::start_notices::keep(&mut app);
+                let mut panel = Panel::new(app, shell_status_bar);
+                panel.room(egui::vec2(1600.0, 300.0));
+                panel.frame();
+                let drawn = |panel: &Panel| panel.ctx().data_mut(|d| d.remove_temp::<bool>(earlier_session_error_drawn()));
+                let expected_drawn = (first == EARLIER_SESSION_ERROR).then_some(true);
+                assert_eq!(drawn(&panel), expected_drawn);
+                assert!(same_status(&panel.app().ui));
+
+                let progress = if opens_file {
+                    crate::io::open_reporting(&mut panel.app(), "/art/first.vectorcraft").unwrap();
+                    "Opening first.vectorcraft…"
+                } else {
+                    panel.app().session.script_frames = true;
+                    panel.app().run("script.run", json!({"source": "1", "name": "startup.js"})).unwrap();
+                    assert!(same_status(&panel.app().ui));
+                    "Running a script…"
+                };
+                crate::start_notices::files_asked(&mut panel.app());
+                panel.frame();
+
+                let work = panel.painted(progress);
+                let shown = panel.painted(&notices);
+                assert_eq!(work.len(), 1, "{:?}", panel.texts());
+                assert_eq!(shown.len(), 1, "{:?}", panel.texts());
+                assert!(work[0].right() <= shown[0].left());
+                assert_eq!(drawn(&panel), None, "beside progress the crash log notice waits");
+
+                panel.app().ui.start_notices = None;
+                panel.frame();
+                assert_eq!(panel.painted(progress).len(), 1);
+                assert!(panel.painted(&notices).is_empty());
+                assert_eq!(drawn(&panel), None);
+            }
+        });
+    }
+
+    /// A command's message that follows the crash log notice while a script runs has the progress beside it, so the
+    /// notice counts as drawn once the script has ended.
+    #[test]
+    fn the_crash_log_notice_before_a_message_waits_for_the_script() {
+        use crate::troubleshooting::{EARLIER_SESSION_ERROR, earlier_session_error, earlier_session_error_drawn};
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        earlier_session_error(&mut app);
+        crate::start_notices::keep(&mut app);
+        note_status_before_work(&mut app);
+        app.session.script_frames = true;
+        app.run("script.run", json!({"source": "1", "name": "startup.js"})).unwrap();
+        app.status("A command's message");
+        crate::start_notices::files_asked(&mut app);
+        let crash_notice = |app: &VectorcraftApp, busy: &[&str]| {
+            let message = bar_message(app, busy).expect("a message");
+            assert_eq!(message.text, format!("{EARLIER_SESSION_ERROR}; A command's message"));
+            message.crash_notice
+        };
+        let busy = busy_labels(&app);
+        assert_eq!(busy.len(), 1, "{busy:?}");
+        assert!(!crash_notice(&app, &busy), "beside the script's progress");
+        assert!(crash_notice(&app, &[]), "after the script");
+
+        let mut panel = Panel::new(app, shell_status_bar);
+        panel.room(egui::vec2(1600.0, 300.0));
+        panel.frame();
+        assert_eq!(panel.painted("Running a script…").len(), 1, "{:?}", panel.texts());
+        assert_eq!(panel.ctx().data_mut(|d| d.remove_temp::<bool>(earlier_session_error_drawn())), None);
     }
 
     thread_local! {
@@ -1226,6 +1437,107 @@ mod tests {
         panel.frame();
         panel.frame();
         panel
+    }
+
+    /// Selects the objects with these ids.
+    fn select(panel: &Panel, ids: &[&serde_json::Value]) {
+        panel.app().run("select.set", json!({ "ids": ids })).unwrap();
+    }
+
+    /// The id of the object that `command` makes.
+    fn made(panel: &Panel, command: &str, params: serde_json::Value) -> serde_json::Value {
+        panel.app().run(command, params).unwrap()["id"].clone()
+    }
+
+    /// Draws a frame and checks that the status bar painted `want`.
+    #[track_caller]
+    fn assert_painted(panel: &mut Panel, want: &str) {
+        panel.frame();
+        let texts = panel.texts();
+        assert!(texts.iter().any(|(text, _)| text == want), "{want:?} was not painted: {texts:?}");
+    }
+
+    /// Selected Objects counts a group as one object and updates after selection commands and Undo.
+    #[test]
+    fn selected_objects_counts_the_selection() {
+        let mut panel = settled_status_bar();
+        let a = made(&panel, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 10}));
+        let b = made(&panel, "shape.rectangle", json!({"x": 70, "y": 10, "width": 30, "height": 20}));
+        select(&panel, &[&a, &b]);
+        panel.frame();
+        assert!(!panel.texts().iter().any(|(text, _)| text == "2 Objects"), "the default readout names the tool");
+
+        panel.app().run("view.statusBarShow", json!({"show": "selectedObjects"})).unwrap();
+        assert_painted(&mut panel, "2 Objects");
+        select(&panel, &[&a]);
+        assert_painted(&mut panel, "1 Object");
+        panel.app().run("select.none", json!({})).unwrap();
+        assert_painted(&mut panel, "0 Objects");
+        select(&panel, &[&a, &b]);
+        panel.app().run("object.group", json!({})).unwrap();
+        assert_painted(&mut panel, "1 Object");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_painted(&mut panel, "2 Objects");
+
+        let guide = panel.app().run("guide.add", json!({"vertical": true, "pos": 50})).unwrap();
+        let picked = panel.app().run("guide.select", json!({"indexes": [guide["index"]]})).unwrap();
+        assert_eq!(picked["selected"], json!([guide["index"]]));
+        assert_painted(&mut panel, "0 Objects");
+    }
+
+    #[test]
+    fn selection_readouts_are_empty_without_a_document() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        for show in ["selectedObjects", "selectionPathMetrics"] {
+            app.run("view.statusBarShow", json!({"show": show})).unwrap();
+            assert_eq!(info_text(&app, &vectorcraft_tools::Mods::default()), (String::new(), None), "{show}");
+        }
+    }
+
+    /// The path readout gives the length and area of the selected paths, a dash for the area of open paths, and names a
+    /// selection without paths. An edit of the selected path and its Undo show at once.
+    #[test]
+    fn the_path_readout_follows_the_selection_and_its_edits() {
+        let mut panel = settled_status_bar();
+        let rect = made(&panel, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 10}));
+        let line = made(&panel, "shape.line", json!({"x1": 0, "y1": 0, "x2": 30.5, "y2": 0}));
+        let text = made(&panel, "text.create", json!({"x": 0, "y": 60, "text": "Label"}));
+        panel.app().run("view.statusBarShow", json!({"show": "selectionPathMetrics"})).unwrap();
+        for (ids, want) in [
+            (&[&rect][..], "Path Length: 60 pt  Path Area: 200 pt²"),
+            (&[&line][..], "Path Length: 30.5 pt  Path Area: –"),
+            (&[&rect, &line, &text][..], "Path Length: 90.5 pt  Path Area: 200 pt²"),
+            (&[&text][..], "No selected paths"),
+        ] {
+            select(&panel, ids);
+            assert_painted(&mut panel, want);
+        }
+        panel.app().run("select.none", json!({})).unwrap();
+        assert_painted(&mut panel, "No selected paths");
+
+        select(&panel, &[&rect]);
+        panel.app().run("object.scale", json!({"sx": 200, "sy": 200})).unwrap();
+        assert_painted(&mut panel, "Path Length: 120 pt  Path Area: 800 pt²");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_painted(&mut panel, "Path Length: 60 pt  Path Area: 200 pt²");
+
+        panel.frame();
+        let settled = bar_runs();
+        panel.frame();
+        panel.frame();
+        assert_eq!(bar_runs(), settled, "frames that change nothing replay the bar");
+    }
+
+    /// An area that could not be measured is not shown as a dash or as the whole area.
+    #[test]
+    fn the_path_readout_says_when_an_area_is_not_measured() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        test_readout_region(&mut app, "de-DE");
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let metrics = vectorcraft_engine::cmd::PathMetrics { paths: 2, length: 60.25, area: 200.5, unmeasured: 1 };
+        assert_eq!(path_metrics_text(&app, metrics), "Path Length: 60,25 pt  Path Area: 200,5 pt² (incomplete)");
+        let metrics = vectorcraft_engine::cmd::PathMetrics { area: 0.0, ..metrics };
+        assert_eq!(path_metrics_text(&app, metrics), "Path Length: 60,25 pt  Path Area: not measured");
     }
 
     /// Frames that change nothing the trailing readouts show replay the pointer readout, the timings and the snapping
@@ -1725,21 +2037,25 @@ mod tests {
 
     #[test]
     fn the_zoom_presets_list_the_stops_from_the_highest_and_check_the_shown_zoom() {
-        let presets = zoom_presets(Some(200.0), None, CanvasKind::Standard);
+        let presets = zoom_presets(Some(200.0), None, CanvasKind::Standard, false);
         let labels: Vec<String> = presets.iter().filter(|e| e.is_item()).map(|e| e.label().as_str().to_owned()).collect();
         assert_eq!(labels.first().map(String::as_str), Some("64000%"));
         assert_eq!(labels.iter().rev().take(3).rev().map(String::as_str).collect::<Vec<_>>(), ["3.13%", "Fit on Screen", "Fit All"]);
         let checked: Vec<_> = presets.iter().filter(|e| e.is_checked()).filter_map(|e| e.value().copied()).collect();
         assert_eq!(checked, [ZoomPreset::Percent(200.0)]);
-        assert!(zoom_presets(None, None, CanvasKind::Standard).iter().all(|e| !e.is_checked()), "without a view no stop is checked");
+        assert!(zoom_presets(None, None, CanvasKind::Standard, false).iter().all(|e| !e.is_checked()), "without a view no stop is checked");
+
+        let large_presets = zoom_presets(None, None, CanvasKind::Standard, true);
+        let large_labels: Vec<String> = large_presets.iter().filter(|e| e.is_item()).map(|e| e.label().as_str().to_owned()).collect();
+        assert_eq!(large_labels.iter().rev().take(3).rev().map(String::as_str).collect::<Vec<_>>(), ["0.313%", "Fit on Screen", "Fit All"]);
     }
 
     /// With Display Print Size on, 100% is more or less than one screen point per document point, so the stops at
     /// the ends of the list can fall outside the view's zoom range; the menu lists only the stops a pick sets exactly.
     #[test]
     fn the_zoom_presets_leave_out_stops_outside_the_zoom_range_at_print_size() {
-        let on = |print: Option<f64>, canvas: CanvasKind| -> Vec<f64> {
-            zoom_presets(None, print, canvas)
+        let on = |print: Option<f64>, canvas: CanvasKind, large: bool| -> Vec<f64> {
+            zoom_presets(None, print, canvas, large)
                 .iter()
                 .filter_map(|e| match e.value() {
                     Some(ZoomPreset::Percent(pct)) => Some(*pct),
@@ -1747,8 +2063,8 @@ mod tests {
                 })
                 .collect()
         };
-        let percents = |print: Option<f64>| on(print, CanvasKind::Standard);
-        let stops: Vec<f64> = crate::state::zoom_stop_percents(CanvasKind::Standard).collect();
+        let percents = |print: Option<f64>| on(print, CanvasKind::Standard, false);
+        let stops: Vec<f64> = crate::state::zoom_stop_percents_for(CanvasKind::Standard, false).collect();
         let n = stops.len();
         assert_eq!(percents(None).len(), n, "at 1:1 every stop is in range");
         let dense = crate::state::print_ppi(true, Some(96.0));
@@ -1758,16 +2074,16 @@ mod tests {
         assert_eq!(percents(sparse).first(), Some(&stops[n - 1]), "64000% at 40 PPI is in range");
         assert_eq!(percents(sparse).last(), Some(&stops[2]), "3.13% and 4.17% at 40 PPI are below the lowest zoom, 6.25% is not");
         // An infinite canvas lists its own stops, further both ways, and a standard canvas's stops are among them.
-        let infinite = on(None, CanvasKind::Infinite);
+        let infinite = on(None, CanvasKind::Infinite, false);
         assert_eq!(infinite.first(), Some(&10_000_000.0), "{infinite:?}");
         assert!(infinite.last().is_some_and(|p| (p - 0.0001).abs() < 1e-12), "{infinite:?}");
         // Close low stops are told apart: only the shown one is checked.
         let low_zoom = infinite[infinite.len() - 2];
-        let low = zoom_presets(Some(low_zoom), None, CanvasKind::Infinite);
+        let low = zoom_presets(Some(low_zoom), None, CanvasKind::Infinite, false);
         let checked: Vec<_> = low.iter().filter(|e| e.is_checked()).filter_map(|e| e.value().copied()).collect();
         assert_eq!(checked, [ZoomPreset::Percent(low_zoom)]);
         assert!(stops.iter().all(|s| infinite.contains(s)), "{infinite:?}");
-        assert!(on(sparse, CanvasKind::Infinite).contains(&stops[0]), "3.13% at 40 PPI is in an infinite canvas's range");
+        assert!(on(sparse, CanvasKind::Infinite, false).contains(&stops[0]), "3.13% at 40 PPI is in an infinite canvas's range");
         let (min, max) = CanvasKind::Standard.zoom_range();
         for print in [None, dense, sparse] {
             for pct in percents(print) {

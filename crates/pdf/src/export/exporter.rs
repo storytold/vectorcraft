@@ -77,7 +77,7 @@ impl<'a> Exporter<'a> {
             warp_size: None,
             tile_placement: craft_geom::Affine::IDENTITY,
             cell_space: craft_geom::Affine::IDENTITY,
-            drawn_share: 1.0,
+            drawn_space: craft_geom::Affine::IDENTITY,
             art_parts: vec![],
             art_clips: vec![],
             brushes: Default::default(),
@@ -128,6 +128,7 @@ impl<'a> Exporter<'a> {
             shown: None,
             page_unit: 1.0,
             page_height: 0.0,
+            open_symbols: Vec::new(),
             symbol_nodes: 0,
             symbol_limit: vectorcraft_doc::MAX_SYMBOL_NODES,
             mask_symbol_nodes: 0,
@@ -138,6 +139,7 @@ impl<'a> Exporter<'a> {
             tiles_overprint: false,
             overprint_blends: false,
             inkless_covers: false,
+            split_resources: false,
             gradients_in_group: false,
             gradients_cover: false,
             slice_inks: [false; 4],
@@ -322,8 +324,9 @@ pub(super) fn constant_mask(s: &mut Surface, page: Rect, alpha: f32) -> krilla::
 /// a luminosity mask then shows the same.
 pub(super) fn alpha_mask(s: &mut Surface, draw: impl FnOnce(&mut Surface)) -> krilla::mask::Mask {
     let transform = s.group_transform();
+    let split = s.splits_resources();
     let mut sb = s.stream_builder();
-    let mut ms = Surface::stream(sb.surface());
+    let mut ms = Surface::separate_stream(sb.surface(), split);
     ms.push_transform(&transform);
     draw(&mut ms);
     ms.pop();

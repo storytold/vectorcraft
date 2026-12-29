@@ -798,7 +798,8 @@ impl Exporter<'_> {
             Embedding::Subset => {
                 // A named instance of a variable font is embedded instanced (its own outlines and
                 // widths, not the default instance's).
-                match write::font(face.file_data(), face.face_index(), Some(face.variations())) {
+                let source = face.subset_source().ok_or(write::WriteError::InvalidFont);
+                match source.and_then(|(data, index)| write::font(&data, index, Some(face.variations()))) {
                     Ok(font) => Some((font, face.units_per_em())),
                     Err(error) => {
                         self.warn(format!("the font “{name}” can't be embedded ({error}): its text is exported as outlines"));
@@ -947,7 +948,7 @@ const BREAK_HYPHENS: &str = "-\u{2010}";
 /// where it breaks a line inside a word: a glyph that stands for no character of the text (length
 /// 0) and that its face's character map gives to '-' or, failing that, to U+2010. `None` for any
 /// other glyph, kashida tatweels included.
-fn break_hyphen(g: &vectorcraft_text::PositionedGlyph) -> Option<std::ops::Range<usize>> {
+pub(super) fn break_hyphen(g: &PositionedGlyph) -> Option<std::ops::Range<usize>> {
     if g.len != 0 || g.gid == 0 {
         return None;
     }

@@ -6,21 +6,94 @@ use vectorcraft_doc::{Node, NodeKind};
 include!("../../engine/src/tests/support/cmd/fileio/tests_cdr_readers.rs");
 include!("../../engine/src/tests/support/cmd/fileio/tests_cdr_import.rs");
 
-#[test]
-fn bitmap_limits_follow_the_larger_raster_allowance_for_long_files() {
-    use super::cdr::limits_for_len;
-    use vectorcraft_doc::{MAX_RASTER_ALLOC, with_max_raster_alloc};
+/// A drawing of version 11 with a rectangle.
+#[cfg(not(target_family = "wasm"))]
+fn rectangle_drawing() -> Vec<u8> {
+    let v = V(1100);
+    let rect = synth::object(v, 1, &[(30, v.rect(30.0, 10.0, 0.0))], None);
+    let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![rect])]);
+    synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), page])
+}
 
-    let defaults = craft_cdr::Limits::default();
-    let long = 2 << 20;
-    let large = 4u64 << 30;
-    assert_eq!(with_max_raster_alloc(MAX_RASTER_ALLOC, || limits_for_len(long)), defaults);
-    with_max_raster_alloc(large, || {
-        let raised = |bytes| craft_cdr::Limits { image_bytes: bytes, bitmap_bytes: bytes, tile_bytes: bytes, ..defaults };
-        let expected = usize::try_from(large).map_or(defaults, raised);
-        assert_eq!(limits_for_len(long), expected);
-        assert_eq!(limits_for_len(100), defaults);
-    });
+/// What the first bytes and the directory of a file say doesn't hold once the file has changed.
+#[test]
+fn a_file_that_changes_while_it_is_looked_at_is_not_told_apart() {
+    use vectorcraft_doc::source::{OpenFile, SourceError};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.zip");
+    let mut bytes = b"PK\x03\x04".to_vec();
+    bytes.resize(200 << 10, 0);
+    std::fs::write(&path, &bytes).unwrap();
+    let open = OpenFile::open(&path).unwrap();
+    assert!(matches!(super::cdr::is_cdr_file(&open), Ok(false)));
+    bytes.push(0);
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(super::cdr::is_cdr_file(&open), Err(SourceError::Changed)));
+}
+
+/// A `.cmx` file with a square.
+#[cfg(not(target_family = "wasm"))]
+fn square_exchange_file() -> Vec<u8> {
+    use craft_cdr::synth_cmx as cmx;
+    let page = [
+        cmx::begin_page(Some((2_540_000, 2_540_000))),
+        cmx::begin_layer("Art", None),
+        cmx::square(&cmx::attrs(Some(1), None, false), 0, 0, 127_000),
+        cmx::end_layer(),
+        cmx::end_page(),
+    ];
+    let mut parts = vec![cmx::cont(b'4', 1e-7), cmx::page(&page)];
+    parts.extend(cmx::tables());
+    cmx::riff(&parts)
+}
+
+/// A drawing of many chunks opens as one of one chunk does, from memory and from disk.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_drawing_of_many_chunks_opens_the_same() {
+    use vectorcraft_doc::source::{OpenFile, Source, with_free};
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes, whole, in_chunks) in [
+        ("a.cdr", rectangle_drawing(), super::cdr::import as fn(&[u8]) -> _, super::cdr::import_in_chunks as fn(Source<'_>, u64) -> _),
+        ("a.cmx", square_exchange_file(), super::cdr::import_cmx, super::cdr::import_cmx_in_chunks),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let expected = whole(&bytes).unwrap();
+        assert_eq!(paths(&expected.0).len(), 1, "{name}");
+        for source in [Source::Borrowed(&bytes), Source::File(&file)] {
+            let got = with_free(Some(1 << 40), None, || in_chunks(source, 64)).unwrap();
+            assert_eq!(got, expected, "{name}");
+        }
+    }
+}
+
+/// A file longer than the reader's limit for one read opens when it fits in the free memory. The error
+/// names the memory when it doesn't, and the size where the free memory isn't known.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_file_past_the_size_of_one_read_needs_the_free_memory_for_it() {
+    use vectorcraft_doc::source::{OpenFile, Source, SourceError, with_free};
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes, import) in [
+        ("a.cdr", rectangle_drawing(), super::cdr::import_from as fn(Source<'_>) -> _),
+        ("a.cmx", square_exchange_file(), super::cdr::import_cmx_from),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        // The bytes past the drawing are never written, so they take no time.
+        let long = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        long.set_len(craft_cdr::Limits::default().input as u64 + 1).unwrap();
+        drop(long);
+        let file = OpenFile::open(&path).unwrap();
+        let open = |free| with_free(free, None, || import(Source::File(&file)));
+        let (doc, _) = open(Some(4 << 30)).unwrap();
+        assert_eq!(paths(&doc).len(), 1, "{name}");
+        let refused = |free| open(free).unwrap_err().to_string();
+        assert!(refused(Some(1 << 29)).contains(&SourceError::Memory.to_string()), "{name}");
+        assert!(refused(None).contains("input size"), "{name}");
+    }
 }
 
 #[test]
@@ -393,7 +466,7 @@ fn contours_open_as_groups_and_blends_are_named_in_the_warnings() {
     assert_eq!(widths, [20.0, 30.0]);
     let (doc, warnings) = open(synth::linked_group(v, 7, None, None, vec![]));
     assert_eq!(paths(&doc).len(), 1);
-    assert!(warnings.iter().any(|w| w.contains("CDR blends, drop shadows")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("CDR drop shadows, extrusions")), "{warnings:?}");
 }
 
 /// A container whose clipped group holds only objects the reader leaves out (text here), or
@@ -417,7 +490,7 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
     let p = paths(&doc);
     let [frame] = p.as_slice() else { panic!("{p:?}") };
     assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. }), "{:?}", frame.kind);
-    assert!(warnings.iter().any(|w| w.contains("CDR blends, drop shadows")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("CDR drop shadows, extrusions")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
     // The inner container names the group already being read, so it is left out at the limit.
     let (_, warnings) = open(vec![rect(10.0, vec![synth::container(5)])]);
@@ -438,7 +511,7 @@ fn a_container_that_keeps_its_contents_is_not_named_empty_for_other_losses() {
     };
     let unread = || synth::object(v, 4, &[(30, v.rect(10.0, 10.0, 0.0))], None);
     let nested = (0..300).fold(rect(5.0, vec![]), |inner, _| list(b"grp ", vec![inner]));
-    let unread_line = "CDR blends, drop shadows";
+    let unread_line = "CDR drop shadows, extrusions";
     let cases = [
         ("unread beside", vec![], vec![unread()], unread_line),
         ("unread inside", vec![unread()], vec![], unread_line),
@@ -779,11 +852,12 @@ fn tiles_past_a_limit_are_left_out_and_shifted_ones_open_plain() {
     }
 }
 
-/// A vector pattern fill, which the reader gives without a warning, is left out with the warning
-/// that names fills.
+/// A vector pattern fill opens as a pattern swatch: the first tile starts at the bottom left corner
+/// of the shape and shows the part of the pattern's drawing upright, here a page with a red square in
+/// its upper right quarter.
 #[test]
-fn vector_pattern_fills_are_named_in_the_warnings() {
-    use craft_cdr::{model::Object, synth_cmx as cmx};
+fn a_vector_pattern_opens_as_a_swatch_of_its_drawing() {
+    use craft_cdr::synth_cmx as cmx;
     let v = V(1300);
     let mut instructions = vec![cmx::begin_page(Some((2_540_000, 2_540_000))), cmx::begin_layer("Art", None)];
     instructions.push(cmx::square(&cmx::attrs(Some(1), None, false), 0, 0, 127_000));
@@ -795,15 +869,26 @@ fn vector_pattern_fills_are_named_in_the_warnings() {
         vec![synth::mcfg(v, 612.0, 792.0), list(b"filt", vec![chunk(b"fild", fill)]), list(b"vect", vec![synth::vpat(9, &cmx::riff(&parts))])];
     let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![filled_square(1, None, vec![])])]);
     let bytes = synth::riff(1300, &[chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()), list(b"doc ", paints), page]);
-    let read = craft_cdr::read(&bytes, craft_cdr::Limits::default()).unwrap();
-    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
-    let [Object::Shape(s)] = read.pages[0].layers[0].objects.as_slice() else { panic!("{:?}", read.pages) };
-    assert!(s.vector_tiles.is_some(), "{s:?}");
     let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
     let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
-    assert!(square.appearance.items.is_empty(), "{:?}", square.appearance);
-    let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
-    assert!(w.starts_with(FILLS_LEFT_OUT), "{w}");
+    let [(name, xf)] = pattern_fills(&square).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+    let [def] = doc.patterns.as_slice() else { panic!("{:?}", doc.patterns) };
+    assert_eq!(def.name, name);
+    // The page's center, where the square's bottom left corner lies, is at (306, 396).
+    let first = xf.transform_rect_bbox(def.tile);
+    let want = craft_geom::Rect::new(306.0, 378.0, 342.0, 396.0);
+    assert!((first.origin() - want.origin()).hypot() < 1e-3 && (first.size() - want.size()).to_vec2().hypot() < 1e-3, "{first:?}");
+    let img = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(306.0, 356.0, 346.0, 396.0), 1.0, true);
+    let px = img.to_straight();
+    let red = |x: usize, y: usize| {
+        let at = (y * img.width as usize + x) * 4;
+        px[at] > 200 && px[at + 1] < 60 && px[at + 2] < 60 && px[at + 3] > 200
+    };
+    // The middle of each quarter of the first tile, then of the one above it.
+    for (y, right) in [(26, true), (35, false), (8, true), (17, false)] {
+        assert_eq!([red(9, y), red(27, y)], [false, right], "row {y}");
+    }
 }
 
 /// A record of version 1300 holding `body`, as the file nests them: the version, the length, then
@@ -879,6 +964,23 @@ fn fountain_fills_and_graded_transparency_open_without_a_warning() {
     }
 }
 
+/// The mask of a graded transparency takes four anchors and one object from what a saved document
+/// may hold, as its square does. When it does not fit, the square opens without it, with a warning.
+#[test]
+fn a_mask_past_what_a_saved_document_may_hold_is_left_out() {
+    use craft_cdr::Warning;
+    let red = synth::color(5, [0, 0, 255, 0]);
+    let [white, black] = white_and_black();
+    let fills = vec![fountain(2, white, black), V(1300).fill(3, &red)];
+    let bytes = tiled_drawing(fills, vec![], vec![filled_square(3, None, vec![graded_transparency(2)])]);
+    for (anchors, objects, masked) in [(8, 2, true), (7, 2, false), (8, 1, false)] {
+        let (doc, notes) = super::cdr::document_within(&bytes, anchors, objects);
+        let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{anchors} {objects}: {p:?}"));
+        assert_eq!(square.extras().mask.is_some(), masked, "{anchors} {objects}");
+        assert_eq!(notes, if masked { vec![] } else { vec![Warning::TooDeep, Warning::Lenses] }, "{anchors} {objects}");
+    }
+}
+
 /// The gray inks of the opaque and the clear end of a graded transparency.
 fn white_and_black() -> [[u8; 12]; 2] {
     [synth::color(9, [255, 0, 0, 0]), synth::color(9, [0; 4])]
@@ -894,15 +996,27 @@ fn black_outline(line_type: u16, width: f64) -> synth::Node {
 /// container shows whole, with the warning.
 #[test]
 fn a_graded_container_with_its_outline_behind_the_fill_shows_whole() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::Knockout;
+
     let [white, black] = white_and_black();
     let fills = vec![V(1300).fill(1, &synth::color(5, [0, 0, 255, 0])), fountain(2, white, black)];
     // Line type 0x12 puts the outline behind the fill.
     let tables = vec![synth::clpt(vec![(5, vec![filled_square(1, None, vec![])])]), black_outline(0x12, 4.0)];
-    let extra = vec![synth::container(5), (10, 2u32.to_le_bytes().to_vec()), graded_transparency(2)];
+    let (id, mut mask) = graded_transparency(2);
+    mask[8 + 77] = 9; // Multiply.
+    let extra = vec![synth::container(5), (10, 2u32.to_le_bytes().to_vec()), (id, mask)];
     let (doc, warnings) = super::cdr::import(&tiled_drawing(fills, tables, vec![filled_square(1, None, extra)])).unwrap();
+    let layer = doc.layers.iter().find_map(|l| l.children().filter(|kids| !kids.is_empty())).unwrap();
+    let [pair] = layer.as_slice() else { panic!("{layer:?}") };
+    let [_, group] = pair.children().unwrap().as_slice() else { panic!("{pair:?}") };
+    assert_eq!((pair.knockout, group.knockout), (Knockout::Neutral, Knockout::Neutral));
     let art = paths(&doc);
     let [outline, clip, inside] = art.as_slice() else { panic!("{art:?}") };
     assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{:?}", clip.kind);
+    for node in [outline, clip] {
+        assert_eq!((node.opacity, node.blend), (1.0, BlendMode::Normal));
+    }
     assert_eq!([outline, clip, inside].map(|n| n.extras().mask.is_some()), [false; 3]);
     let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
     assert_eq!(w, super::cdr::LENSES);
@@ -983,12 +1097,12 @@ fn text_of_version_16_opens_on_its_path_and_in_its_frame() {
             Tx16Text { paras, ..plain }
         };
         let along = Tx16Text { on_path: true, ..styled("along", true, None) };
-        let along = synth::named(synth::on_path(v, synth::text_object16(v, 4, &[], None, &along), 30.0, -6.0), 1);
+        let along = synth::numbered(synth::on_path(v, synth::text_object16(v, 4, &[], None, &along), 30.0, -6.0), 1);
         let framed = styled("framed", false, Some(1_500_000));
         let framed = synth::text_object16(v, 6, &[synth::frame_arg(v, 200.0, 100.0)], Some([2.0, 0.0, 0.0, 3.0, 0.0, 0.0]), &framed);
         let points = v.points(&[(0.0, 0.0, 0x00), (50.0, 0.0, 0x40), (50.0, 80.0, 0x40)]);
-        let curve = synth::named(synth::object(v, 3, &[(30, points)], Some([2.0, 0.0, 0.0, 2.0, 5.0, -5.0])), 2);
-        let doc = list(b"doc ", vec![synth::mcfg(v, 612.0, 792.0), synth::link_table(&[(0x40, 1, 2)])]);
+        let curve = synth::numbered(synth::object(v, 3, &[(30, points)], Some([2.0, 0.0, 0.0, 2.0, 5.0, -5.0])), 2);
+        let doc = list(b"doc ", vec![synth::mcfg(v, 612.0, 792.0), synth::link_table(&[[0x40, 1, 2]])]);
         let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![along, curve, framed])]);
         let (doc, warnings) = super::cdr::import(&synth::file_of(version, vec![doc, page])).unwrap();
         assert!(warnings.is_empty(), "{version}: {warnings:?}");
@@ -1021,26 +1135,71 @@ fn text_of_version_16_opens_on_its_path_and_in_its_frame() {
     }
 }
 
-/// A line with an arrowhead at its start, at its end or at both opens as a stroked line without
-/// them, and the warnings say so. A line whose outline names none gives no warning.
+/// A drawing of `version` with a 72 pt line whose outline of `width` names `ids` as its start and
+/// end arrowheads. Arrowhead 7 is a triangle six widths long that reaches three widths to the left
+/// of the way the line runs and two to the right, and its line stops five widths from its end.
+fn arrowed_line(version: u16, width: f64, ids: [u32; 2]) -> Vec<u8> {
+    let v = V(version);
+    let triangle = [(0.0, 0.0, 0x0C), (-6.0, 3.0, 0x44), (-6.0, -2.0, 0x44), (0.0, 0.0, 0x48)];
+    let pen = synth::Pen { line_type: 2, width, cap: 0, join: 0 };
+    let outline = v.arrowed(v.outline(1, pen, &synth::color(5, [0, 0, 255, 0]), &[]), 0, ids);
+    let head = chunk(b"arrw", synth::arrow(7, false, 5.0, &triangle, 1));
+    let styles = list(b"doc ", vec![list(b"arrt", vec![head]), list(b"otlt", vec![chunk(b"outl", outline)])]);
+    let points = v.points(&[(0.0, 0.0, 0x00), (72.0, 0.0, 0x40)]);
+    let line = synth::object(v, 3, &[(10, 1u32.to_le_bytes().to_vec()), (30, points)], None);
+    let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![line])]);
+    synth::file_of(version, vec![styles, page])
+}
+
+/// An arrowhead on a line thinner than the least weight arrowheads are drawn at opens with a
+/// warning that it is drawn larger.
 #[test]
-fn arrowheads_are_named_in_the_warnings() {
-    let triangle = [(0.0, 0.0, 0x0C), (-6.0, 3.0, 0x44), (-6.0, -3.0, 0x44), (0.0, 0.0, 0x48)];
+fn an_arrowhead_on_a_thin_line_opens_with_a_warning() {
+    let (doc, warnings) = super::cdr::import(&arrowed_line(1300, 0.2, [0, 7])).unwrap();
+    assert_eq!(warnings, [super::cdr::THIN_HEADS]);
+    let [line] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+    let stroke = line.appearance.stroke().unwrap();
+    assert_eq!((stroke.start_arrow.is_some(), stroke.end_arrow.is_some()), (false, true));
+}
+
+/// The arrowheads at the start and the end of a line are arrowheads of its stroke in the size the
+/// drawing gives, with their tips on the line's ends and their wider side on the same side of the
+/// line at both, and the line stops under them where the drawing says.
+#[test]
+fn arrowheads_open_on_the_ends_of_the_line() {
+    use vectorcraft_doc::arrow::stroke_pieces;
     for version in [600, 1300] {
-        let v = V(version);
         for ids in [[7, 0], [0, 7], [7, 7], [0, 0]] {
-            let pen = synth::Pen { line_type: 2, width: 2.0, cap: 0, join: 0 };
-            let outline = v.arrowed(v.outline(1, pen, &synth::color(5, [0, 0, 255, 0]), &[]), 0, ids);
-            let head = chunk(b"arrw", synth::arrow(7, false, 5.0, &triangle, 1));
-            let styles = list(b"doc ", vec![list(b"arrt", vec![head]), list(b"otlt", vec![chunk(b"outl", outline)])]);
-            let points = v.points(&[(0.0, 0.0, 0x00), (72.0, 0.0, 0x40)]);
-            let line = synth::object(v, 3, &[(10, 1u32.to_le_bytes().to_vec()), (30, points)], None);
-            let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![line])]);
-            let (doc, warnings) = super::cdr::import(&synth::file_of(version, vec![styles, page])).unwrap();
+            let (doc, warnings) = super::cdr::import(&arrowed_line(version, 2.0, ids)).unwrap();
+            assert!(warnings.is_empty(), "{version} {ids:?}: {warnings:?}");
             let [line] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{version} {ids:?}: {p:?}"));
             assert_eq!(line.appearance.items.len(), 1, "{version} {ids:?}: {:?}", line.appearance);
-            let expected: &[&str] = if ids == [0, 0] { &[] } else { &["CDR outline arrowheads were left out"] };
-            assert_eq!(warnings, expected, "{version} {ids:?}");
+            let stroke = line.appearance.stroke().unwrap();
+            let path = line.path_data().unwrap().to_bezpath();
+            let ends = path.control_box();
+            let pieces = stroke_pieces(&path, stroke);
+            // The outline is 2 pt wide, and y points down.
+            let head = |x0: f64| kurbo::Rect::new(x0, ends.y0 - 6.0, x0 + 12.0, ends.y0 + 4.0);
+            let mut expected = Vec::new();
+            let mut drawn = (ends.x0, ends.x1);
+            if ids[0] != 0 {
+                expected.push(head(ends.x0));
+                drawn.0 += 10.0;
+            }
+            if ids[1] != 0 {
+                expected.push(head(ends.x1 - 12.0));
+                drawn.1 -= 10.0;
+            }
+            assert_eq!(pieces.heads.len(), expected.len(), "{version} {ids:?}");
+            for (arrow, want) in pieces.heads.iter().zip(expected) {
+                let got = arrow.outline.control_box();
+                assert!(
+                    (got.origin() - want.origin()).hypot() < 1e-3 && (got.size() - want.size()).to_vec2().hypot() < 1e-3,
+                    "{version} {ids:?}: {got:?} {want:?}"
+                );
+            }
+            let line = pieces.line.control_box();
+            assert!((line.x0 - drawn.0).abs() < 1e-3 && (line.x1 - drawn.1).abs() < 1e-3, "{version} {ids:?}: {line:?}");
         }
     }
 }

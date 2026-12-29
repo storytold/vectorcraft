@@ -17,7 +17,7 @@ use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{SmartGuides, SmartLine};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
@@ -1256,7 +1256,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut stops = para.tabs.clone();
 
     let shown_align = if marker.is_some() { align } else { stops.get(stop).map_or(align, |s| s.align) };
-    let row = Row::new().fill_width().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
+    let row = Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
         let buttons = Row::new().show(ui, |ui, _| {
             ALIGNS.iter().fold(None, |hit, (a, glyph)| {
                 let name = align_name(*a, vertical);
@@ -1288,38 +1288,41 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         (None, Some(item)) => picked_position(item, &para, span),
         (None, None) => stops.get(stop).map(|s| s.position),
     };
-    let field = Field::new(label)
-        .show(ui, |ui, _| NumberField::length(label, Bind::given(position), lengths).range(0.0..=MAX_STOP).edit_target(position_target).show(ui))
-        .inner;
-    if let Some(out) = field {
-        apply_position(app, &out.edit.events);
-    }
+    // The three fields share one label column.
+    FieldGroup::new(tl!("Tab Stops")).show(ui, |ui, _| {
+        let field = Field::new(label)
+            .show(ui, |ui, _| NumberField::length(label, Bind::given(position), lengths).range(0.0..=MAX_STOP).edit_target(position_target).show(ui))
+            .inner;
+        if let Some(out) = field {
+            apply_position(app, &out.edit.events);
+        }
 
-    let on_stop = marker.is_none() && stop < stops.len();
-    let leader = stops.get(stop).filter(|_| marker.is_none()).map(|s| s.leader.clone()).unwrap_or_default();
-    let typed = Field::new(tl!("Leader:"))
-        .show(ui, |ui, _| {
-            TextField::new(tl!("Leader:"), Bind::given(leader.clone())).limit(8_usize).enabled(on_stop).edit_target((edited, stop)).show(ui)
-        })
-        .inner
-        .and_then(|out| out.events.committed().cloned());
-    if let (Some(leader), Some(s)) = (typed, stops.get_mut(stop)) {
-        s.leader = leader;
-        apply(app, &stops);
-    }
+        let on_stop = marker.is_none() && stop < stops.len();
+        let leader = stops.get(stop).filter(|_| marker.is_none()).map(|s| s.leader.clone()).unwrap_or_default();
+        let typed = Field::new(tl!("Leader:"))
+            .show(ui, |ui, _| {
+                TextField::new(tl!("Leader:"), Bind::given(leader.clone())).limit(8_usize).enabled(on_stop).edit_target((edited, stop)).show(ui)
+            })
+            .inner
+            .and_then(|out| out.events.committed().cloned());
+        if let (Some(leader), Some(s)) = (typed, stops.get_mut(stop)) {
+            s.leader = leader;
+            apply(app, &stops);
+        }
 
-    let decimal = marker.is_none() && stops.get(stop).is_some_and(|s| s.align == TabAlign::Decimal);
-    let on = stops.get(stop).map_or_else(|| ".".to_string(), |s| s.align_on.to_string());
-    let typed = Field::new(tl!("Align On:"))
-        .show(ui, |ui, _| {
-            TextField::new(tl!("Align On:"), Bind::given(on.clone())).limit(1_usize).enabled(decimal).edit_target((edited, stop)).show(ui)
-        })
-        .inner
-        .and_then(|out| out.events.committed().and_then(|text| text.chars().next()));
-    if let (Some(c), Some(s)) = (typed, stops.get_mut(stop)) {
-        s.align_on = c;
-        apply(app, &stops);
-    }
+        let decimal = marker.is_none() && stops.get(stop).is_some_and(|s| s.align == TabAlign::Decimal);
+        let on = stops.get(stop).map_or_else(|| ".".to_string(), |s| s.align_on.to_string());
+        let typed = Field::new(tl!("Align On:"))
+            .show(ui, |ui, _| {
+                TextField::new(tl!("Align On:"), Bind::given(on.clone())).limit(1_usize).enabled(decimal).edit_target((edited, stop)).show(ui)
+            })
+            .inner
+            .and_then(|out| out.events.committed().and_then(|text| text.chars().next()));
+        if let (Some(c), Some(s)) = (typed, stops.get_mut(stop)) {
+            s.align_on = c;
+            apply(app, &stops);
+        }
+    });
 
     let values = ruler_values(&para, &para.tabs);
     let indent_keys = || targets.iter().map(|p| (p.id, p.start));

@@ -39,7 +39,10 @@ pub struct MenuEntry {
 pub fn menu_entries(app: &VectorcraftApp) -> Vec<MenuEntry> {
     let mut out = vec![];
     let chord = command_shortcuts(app);
-    for (title, items) in menu_tree_named(app.session.prefs.font_names_in_english, &Listed::of(app)) {
+    for (title, mut items) in menu_tree_named(app.session.prefs.font_names_in_english, &Listed::of(app)) {
+        if title == "Edit" {
+            super::recorded::place(&mut items, super::recorded::rows(app));
+        }
         flatten(app, &chord, vec![title.to_string()], vec![crate::i18n::t(title).to_string()], &items, &mut out);
     }
     out
@@ -101,25 +104,30 @@ const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExp
 
 /// The menu path and label, in `lang`, of the View or Window menu item that a step running `id` with
 /// `p` stands for ([`plays_in_app`]); the command's own label for params that no item has, and `None`
-/// for any other command.
-pub fn app_step_label(lang: crate::i18n::Lang, id: &str, p: &Value) -> Option<String> {
+/// for any other command. `one_list` is whether the Window menu lists all panels in one list
+/// ([`Listed::panels_in_one_list`]).
+pub fn app_step_label(lang: crate::i18n::Lang, one_list: bool, id: &str, p: &Value) -> Option<String> {
+    type Items = std::collections::HashMap<String, Vec<InsertableItem>>;
     /// The items by command id. The saved workspaces and toolbars, which the user can rename, are
     /// not among them.
-    static ITEMS: std::sync::LazyLock<std::collections::HashMap<String, Vec<InsertableItem>>> = std::sync::LazyLock::new(|| {
-        let mut items = std::collections::HashMap::<String, Vec<InsertableItem>>::new();
-        for item in insertable_items(true, &Listed::default()) {
+    fn items_with(one_list: bool) -> Items {
+        let mut items = Items::new();
+        for item in insertable_items(true, &Listed { panels_in_one_list: one_list, ..Listed::default() }) {
             if plays_in_app(&item.command) {
                 items.entry(item.command.clone()).or_default().push(item);
             }
         }
         items
-    });
+    }
+    static GROUPED: std::sync::LazyLock<Items> = std::sync::LazyLock::new(|| items_with(false));
+    static ONE_LIST: std::sync::LazyLock<Items> = std::sync::LazyLock::new(|| items_with(true));
     if !plays_in_app(id) {
         return None;
     }
     // A step with no params plays with `{}`.
     let stands_for = |item: &&InsertableItem| item.params == *p || (p.is_null() && item.params.as_object().is_some_and(serde_json::Map::is_empty));
-    if let Some(item) = ITEMS.get(id).and_then(|items| items.iter().find(stands_for)) {
+    let items = if one_list { &ONE_LIST } else { &GROUPED };
+    if let Some(item) = items.get(id).and_then(|items| items.iter().find(stands_for)) {
         return Some(item.shown(lang));
     }
     let menu = match id {

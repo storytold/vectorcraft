@@ -11,8 +11,8 @@ use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, Effect, GraphDesign, InlineArt, Node, NodeKind, OpacityMask, PatternDef, PerspectiveAttachment, RepeatSpec,
-    Symbol, SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, GraphDesign, InlineArt, LayerColor, Node, NodeKind, OpacityMask, PatternDef,
+    PerspectiveAttachment, RepeatSpec, StrokeLayer, Symbol, SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
 };
 use vectorcraft_render::effects::{CROP_MARKS, EXTRUDE};
 use vectorcraft_render::{Rendered, Renderer};
@@ -218,6 +218,147 @@ fn stroked_type_in_a_scaled_symbol_stays_type() {
         assert_eq!(warnings, notes, "at {scale}");
         same_look("stroked", &page(&d), &page(&out)).unwrap();
     }
+}
+
+/// Type with a character stroke in a clipping path that paints as its type does stays type in a symbol
+/// shown at another size and in an envelope, as such type outside a clipping path does. It becomes
+/// outlines in a symbol shown at its own size, and where the clipping path paints nothing.
+#[test]
+fn stroked_type_that_paints_in_a_clipping_path_stays_type_where_its_stroke_would_change() {
+    for (what, scale, bends, paints, left) in
+        [("own size", 1.0, false, true, 0), ("scaled, no paint", 3.0, false, false, 0), ("scaled", 3.0, false, true, 1), ("bent", 1.0, true, true, 1)]
+    {
+        let mut d = Document::new(200.0, 200.0);
+        let word = stroked(label(&mut d, "Hi", (4.0, 40.0), Color::BLACK));
+        let mut clip = group(&mut d, vec![word]);
+        clip.extras_mut().clip_pieces = paints;
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        if bends {
+            art = bent(&mut d, art);
+        }
+        let d = with_word(d, art, Affine::translate((10.0, 10.0)) * Affine::scale(scale));
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, is_type), left, "{what}");
+        assert_eq!(warnings, if left == 0 { vec![] } else { vec![HELD] }, "{what}");
+        same_look(what, &page(&d), &page(&out)).unwrap();
+    }
+}
+
+/// Stroked type that clips a clip group within a painted clipping path, or is in a layer there, paints
+/// nothing, so it becomes outlines in a scaled symbol. Type in a plain group there, or in a clip group or
+/// layer with a stroke of its own that the clipping path paints, paints and stays type, as the stroked type
+/// beside it does. A stroke of no weight there does not paint beside type that has only a fill.
+#[test]
+fn stroked_type_that_only_clips_within_a_painted_clipping_path_becomes_outlines() {
+    for (what, own_stroke, beside_stroked, left) in [
+        ("clip group", None, true, [1, 0]),
+        ("layer", None, true, [1, 0]),
+        ("plain group", None, true, [1, 1]),
+        ("clip group", Some(1.0), true, [1, 1]),
+        ("layer", Some(1.0), true, [1, 1]),
+        ("clip group", Some(0.0), false, [0, 0]),
+        ("layer", Some(0.0), false, [0, 0]),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut painting = label(&mut d, "H", (4.0, 40.0), Color::BLACK);
+        if beside_stroked {
+            painting = stroked(painting);
+        }
+        let mut inner = stroked(label(&mut d, "I", (40.0, 40.0), Color::BLACK));
+        let (painting_id, inner_id) = (painting.id, inner.id);
+        let mut within = match what {
+            "clip group" => {
+                inner.set_clipping_path(true);
+                let window = square(&mut d, Rect::new(36.0, 0.0, 60.0, 60.0), Color::BLACK);
+                let mut within = group(&mut d, vec![inner, window]);
+                within.set_clips(true);
+                within
+            }
+            "layer" => {
+                let mut within = Node::layer(d.alloc_id(), "Within", LayerColor::Preset(0));
+                within.children_mut().unwrap().push(Arc::new(inner));
+                within
+            }
+            _ => group(&mut d, vec![inner]),
+        };
+        if let Some(width) = own_stroke {
+            let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+            within.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+        }
+        let mut clip = group(&mut d, vec![painting, within]);
+        clip.extras_mut().clip_pieces = true;
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        let d = with_word(d, art, Affine::translate((10.0, 10.0)) * Affine::scale(3.0));
+
+        let (out, warnings) = outlined(&d);
+        let stayed = [painting_id, inner_id].map(|id| count(&out, |n| is_type(n) && n.id == id));
+        assert_eq!(stayed, left, "{what}, own stroke: {own_stroke:?}");
+        assert_eq!(warnings, if left == [0, 0] { vec![] } else { vec![HELD] }, "{what}, own stroke: {own_stroke:?}");
+    }
+}
+
+/// In a stroked layer that a painted clipping path paints whole, stroked type that is the clipping path
+/// of a clip group paints and stays type. In a group that is that clipping path it gives only its shape,
+/// so it becomes outlines. The stroked type that paints beside the layer stays type.
+#[test]
+fn stroked_type_that_only_clips_in_a_layer_painted_whole_becomes_outlines() {
+    for (grouped, left) in [(false, 1), (true, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let painting = stroked(label(&mut d, "H", (4.0, 40.0), Color::BLACK));
+        let inner = stroked(label(&mut d, "I", (40.0, 40.0), Color::BLACK));
+        let ids = [painting.id, inner.id];
+        let mut region = if grouped { group(&mut d, vec![inner]) } else { inner };
+        region.set_clipping_path(true);
+        let window = square(&mut d, Rect::new(36.0, 0.0, 60.0, 60.0), Color::BLACK);
+        let mut nested = group(&mut d, vec![region, window]);
+        nested.set_clips(true);
+        let mut within = Node::layer(d.alloc_id(), "Within", LayerColor::Preset(0));
+        within.children_mut().unwrap().push(Arc::new(nested));
+        let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        within.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+        let mut clip = group(&mut d, vec![painting, within]);
+        clip.extras_mut().clip_pieces = true;
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        let d = with_word(d, art, Affine::translate((10.0, 10.0)) * Affine::scale(3.0));
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(ids.map(|id| count(&out, |n| is_type(n) && n.id == id)), [1, left], "in a group: {grouped}");
+        assert_eq!(warnings, [HELD], "in a group: {grouped}");
+    }
+}
+
+/// Clip groups nested in the clipping paths of others, each with a fill and a stroke, are searched once
+/// each: a search of both paints at every level would not end.
+#[test]
+fn nested_painted_clipping_paths_are_searched_once_each() {
+    use std::collections::HashSet;
+    const LEVELS: usize = 60;
+    let mut d = Document::new(200.0, 200.0);
+    let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+    let (block_id, absent) = (block.id, d.alloc_id());
+    let mut art = block;
+    for _ in 0..LEVELS {
+        let mut region = group(&mut d, vec![art]);
+        region.extras_mut().clip_pieces = true;
+        region.set_clipping_path(true);
+        art = group(&mut d, vec![region]);
+        art.set_clips(true);
+        art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
+    }
+    let mut searched = HashSet::new();
+    assert!(!super::outlines::paints_in(&art, absent, &mut searched));
+    assert_eq!(searched.len(), LEVELS);
+    assert!(super::outlines::paints_in(&art, block_id, &mut HashSet::new()));
 }
 
 /// A group with type of two colors, painted by `ap`, whose fill or stroke at `row` has `effect`.
@@ -826,6 +967,85 @@ fn clipping_type_that_paints_nothing_becomes_a_region_past_the_graphics_limit() 
         super::outlines::TypeOutliner::with_graphics(0, 0).document(&mut out);
         assert!(out.node(past_id).is_some_and(is_type), "painted: {painted}");
         assert_eq!(count(&out, is_type), 1 + usize::from(painted), "painted: {painted}");
+    }
+}
+
+/// Clipping type that paints as a group stays whole when no objects are left for the inline graphic of one
+/// frame, on a perspective plane and turned by a shape effect: its other frame stays type too, and no
+/// paint moves out of the clipping path. With objects left, both frames become outlines.
+#[test]
+fn a_painted_clipping_group_stays_whole_past_the_graphics_limit() {
+    for left in [0, vectorcraft_doc::MAX_SYMBOL_NODES] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let plain = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
+        let graphic = label(&mut d, "B", (20.0, 160.0), Color::BLACK);
+        let graphic = turned_on_a_plane(with_graphics(graphic, &["Dot"]));
+        let mut frames = group(&mut d, vec![plain, graphic]);
+        frames.extras_mut().clip_pieces = true;
+        let block = square(&mut d, Rect::new(10.0, 10.0, 190.0, 190.0), Color::BLACK);
+        let mut art = group(&mut d, vec![frames, block]);
+        art.set_clips(true);
+        add(&mut d, art);
+
+        let mut out = d.clone();
+        let mut outliner = super::outlines::TypeOutliner::with_graphics(left, left);
+        outliner.document(&mut out);
+        let warnings: Vec<String> = outliner.warnings().collect();
+        if left == 0 {
+            assert_eq!(out.layers, d.layers, "the clip group is the same");
+            assert_eq!(warnings, [HELD]);
+        } else {
+            assert_eq!(count(&out, is_type), 0, "{warnings:?}");
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+}
+
+/// A clipping group with one inline graphic in type that shows and one in hidden type, with objects left
+/// only for the first: the group stays type, and other type that shows still becomes outlines.
+#[test]
+fn hidden_clipping_type_past_the_graphics_limit_leaves_the_limit_to_type_that_shows() {
+    let clipping = |d: &mut Document, frames: Vec<Node>| {
+        let mut frames = group(d, frames);
+        frames.extras_mut().clip_pieces = true;
+        let block = square(d, Rect::new(10.0, 10.0, 190.0, 190.0), Color::BLACK);
+        let mut art = group(d, vec![frames, block]);
+        art.set_clips(true);
+        art
+    };
+    // The other type is on its own, or clips as a group too.
+    for clips in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let [shown, mut hidden, other] = [60.0, 110.0, 160.0].map(|y| {
+            let n = label(&mut d, "A", (20.0, y), Color::BLACK);
+            turned_on_a_plane(with_graphics(n, &["Dot"]))
+        });
+        hidden.visible = false;
+        let other_id = other.id;
+        let art = clipping(&mut d, vec![shown, hidden]);
+        let art_id = art.id;
+        add(&mut d, art);
+        let other = if clips { clipping(&mut d, vec![other]) } else { other };
+        add(&mut d, other);
+
+        // The least limit that is enough for the other type alone, and so for the frame that shows.
+        let mut alone = d.clone();
+        alone.remove(art_id).unwrap();
+        let enough = |shown: &u64| {
+            let mut out = alone.clone();
+            super::outlines::TypeOutliner::with_graphics(*shown, 0).document(&mut out);
+            count(&out, is_type) == 0
+        };
+        let needed = (1..100).find(enough).expect("100 objects are enough for one letter and one square");
+
+        let mut out = d.clone();
+        super::outlines::TypeOutliner::with_graphics(needed, 0).document(&mut out);
+        assert_eq!(out.node(art_id), d.node(art_id), "the clip group is the same, the other type clips: {clips}");
+        assert!(!out.node(other_id).is_some_and(is_type), "the other type becomes outlines, it clips: {clips}");
     }
 }
 

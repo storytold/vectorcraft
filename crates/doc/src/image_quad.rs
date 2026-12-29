@@ -174,7 +174,7 @@ fn parallelogram(im: &ImageObject, q: &[Point; 4]) -> Option<Affine> {
 }
 
 /// The homography taking the unit square's corners (0,0), (1,0), (1,1), (0,1) to `q`.
-fn square_to(q: &[Point; 4]) -> Homography {
+pub(crate) fn square_to(q: &[Point; 4]) -> Homography {
     let [p0, p1, p2, p3] = *q;
     let (sx, sy) = (p0.x - p1.x + p2.x - p3.x, p0.y - p1.y + p2.y - p3.y);
     let (dx1, dx2, dy1, dy2) = (p1.x - p2.x, p3.x - p2.x, p1.y - p2.y, p3.y - p2.y);
@@ -416,8 +416,9 @@ mod tests {
         assert!(distorted_art(&n).is_none());
         assert_eq!(n.image_corners(), Some(rect_corners(Rect::new(0.0, 0.0, 100.0, 100.0))));
         // Reading the file drops it, so a later transform can't make it a distortion.
-        let mut back: Node = serde_json::from_value(serde_json::to_value(&n).unwrap()).unwrap();
+        let (mut back, lost) = crate::lost::counting(|| serde_json::from_value::<Node>(serde_json::to_value(&n).unwrap()).unwrap());
         assert!(back.extras().image_quad.is_none());
+        assert_eq!(lost.distortions, 1);
         back.transform(Affine::scale_non_uniform(1e6, 1.0), false);
         assert!(!back.is_distorted_image());
     }
@@ -523,11 +524,22 @@ mod tests {
             v["image_quad"] = quad.clone();
             // File text, so the fields after the corners are read from the same stream.
             let text = serde_json::to_string(&v).unwrap();
-            let read: Node = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{quad}: {e}"));
+            let (read, lost) = crate::lost::counting(|| serde_json::from_str::<Node>(&text).unwrap_or_else(|e| panic!("{quad}: {e}")));
+            assert_eq!(lost.distortions, 1, "{quad}");
             assert!(read.extras().image_quad.is_none(), "{quad}");
             assert!(!read.is_distorted_image(), "{quad}");
             assert_eq!(read, plain, "{quad}");
             assert_eq!(read.geometric_bounds(), Some(Rect::new(0.0, 0.0, 100.0, 100.0)), "{quad}");
+        }
+        // A null is an image without a distortion, and corners on another object are no image's.
+        let mut v = serde_json::to_value(&n).unwrap();
+        v["image_quad"] = serde_json::Value::Null;
+        let mut group = serde_json::to_value(Node::group(NodeId(2), vec![])).unwrap();
+        group["image_quad"] = serde_json::json!("corners");
+        for v in [v, group] {
+            let (read, lost) = crate::lost::counting(|| serde_json::from_value::<Node>(v).unwrap());
+            assert!(read.extras().image_quad.is_none());
+            assert_eq!(lost, crate::lost::Lost::default(), "{:?}", read.id);
         }
         // A point with a repeated coordinate.
         let mut v = serde_json::to_value(&n).unwrap();

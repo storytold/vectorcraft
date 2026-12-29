@@ -392,7 +392,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     m.appearance.items.clone_from(&n.appearance.items);
     m.appearance.contents_index = n.appearance.contents_index;
     m.knockout = n.knockout;
-    crate::reshape::move_clip_appearance(n, &mut m, &mut inner);
+    crate::reshape::move_clip_appearance(n.extras().clip_wrapper, &mut m, &mut inner);
     m.children_mut()?.insert(background, std::sync::Arc::new(inner));
     Some(m)
 }
@@ -717,10 +717,13 @@ pub(crate) fn live_clip_shape(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>)
     Some(operand_group(n, shape, effects))
 }
 
-/// Is `e` a visible effect whose result depends on the strokes of the object it is on: Outline Stroke or
-/// a live-effect plug-in?
+/// Is `e` a visible effect whose result depends on the strokes of the object it is on: Outline Stroke, a
+/// Warp or Twist measured with them, or a live-effect plug-in?
 fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
-    e.visible && (e.id == "path.outlineStroke" || vectorcraft_plugins::effect::plugin_id(&e.id).is_some())
+    e.visible
+        && (e.id == "path.outlineStroke"
+            || crate::geometry::measures_strokes(&e.id, &e.params)
+            || vectorcraft_plugins::effect::plugin_id(&e.id).is_some())
 }
 
 /// Give path `shape` the fills and strokes that the geometry effects among `effects` leave it, with
@@ -987,7 +990,7 @@ fn keep_clipping_path(n: &mut Node) {
 fn expand_level(n: &Node, region: bool, reserve: &dyn Fn(usize) -> bool) -> Option<Node> {
     use vectorcraft_doc::live::{Hooks, expanded_group_hooks, is_live};
 
-    let expands = is_live(n) || (n.is_distorted_image() && n.appearance.items.is_empty() && n.appearance.effects.is_empty());
+    let expands = is_live(n) || crate::reshape::is_plain_distorted_image(n);
     let hooks =
         Hooks { outline: Some(&crate::reshape::outline_text), clipping: region, without_masks: region, reserve: Some(reserve), ..Default::default() };
     expands.then(|| expanded_group_hooks(n, hooks))

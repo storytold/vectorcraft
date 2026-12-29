@@ -131,8 +131,10 @@ pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
 /// `p`, the params of command `id` and those of a `command.batch`'s steps, without their [`REPLAY_ONLY`] values or batch step flags for files already written,
 /// and those of an `action.batch`'s New Swatch steps without their library.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
+/// References to art ([`crate::action_art::PICKED_ART`]) go with the ids they stand for.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
+        let referring = p.get(crate::action_art::PICKED_ART).is_some().then(|| p.clone());
         if let Value::Object(m) = p {
             if id == "document.editSvgSource" && m.contains_key("recorded") {
                 m.retain(|key, _| key == "recorded");
@@ -148,6 +150,9 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
             {
                 *editing = Value::Bool(true);
             }
+        }
+        if let Some(recorded) = referring {
+            crate::action_art::drop_removed_references(p, &recorded);
         }
     };
     strip(id, p);
@@ -175,8 +180,8 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
 }
 
 /// Queries that apply the edit the active tool is computing before they run, as edits do
-/// ([`Session::finish_tool_edit`]): a batch runs edits, Find Objects with `select`, Select All
-/// Instances and Lock Guides change the selection, and the proof views, preferences and added fonts
+/// ([`Session::finish_tool_edit`]): a batch runs edits, Find Objects and Find Art when
+/// they select ([`only_finds`] is false), Select All Instances and Lock Guides change the selection, and the proof views, preferences and added fonts
 /// can give the documents new revisions (they draw again, and type lays out again).
 const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFont",
@@ -189,6 +194,7 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "command.batch",
     "actionStudio.play",
     "document.find",
+    "art.find",
     "symbol.selectInstances",
     "view.guides.lock",
     "view.proofSetup",
@@ -353,6 +359,25 @@ pub fn waits_for_fonts(id: &str) -> bool {
 /// dynamic symbol instance's art selected, they read the instance as queries do
 /// ([`crate::Session::execute`]).
 pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
+
+/// Queries that find objects and, with some params ([`find_selects`]), select what they find.
+const FINDS: &[&str] = &["document.find", "art.find"];
+
+/// Is `id` with `params` a find that leaves the selection as it is? It goes ahead as the
+/// queries that only read do, although [`waits_for_tool_edit`] and [`waits_for_plugin_loads`] name the command.
+pub fn only_finds(id: &str, params: &Value) -> bool {
+    FINDS.contains(&id) && !find_selects(id, params)
+}
+
+/// Does the query `id` select what it finds with `params`? It is then journaled, waits for the runs that hold the
+/// documents and is recorded as a step of an action, as a command that selects is.
+pub fn find_selects(id: &str, params: &Value) -> bool {
+    match id {
+        "document.find" => params.get("select").and_then(Value::as_bool) == Some(true),
+        "art.find" => params.get("mode").and_then(Value::as_str).is_some_and(|mode| mode != "preview"),
+        _ => false,
+    }
+}
 
 const JOURNALED_FILE_QUERIES: &[&str] =
     &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures", "document.exportFontCollection"];

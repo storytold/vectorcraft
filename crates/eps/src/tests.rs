@@ -133,6 +133,39 @@ fn editable_eps_matches_visible_or_print_only_pages_by_their_writer() {
     }
 }
 
+/// The page art of an EPS whose editing data has one more object goes on the layers its page draws: on one
+/// that doesn't print too in our own editable EPS, and not in another app's, where it comes in empty.
+#[test]
+fn page_art_goes_on_nonprinting_layers_only_where_the_page_draws_them() {
+    let blue = |doc: &mut Document, layer, bounds| {
+        let art = path(doc, shapes::rectangle(bounds), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        doc.insert(Some(layer), usize::MAX, art).unwrap();
+    };
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { printable, .. } = &mut notes.kind else { panic!("the notes must be a layer") };
+    *printable = false;
+    let notes = doc.insert(None, usize::MAX, notes).unwrap();
+    blue(&mut doc, notes, Rect::new(10.0, 110.0, 90.0, 190.0));
+    let mut edited = doc.clone();
+    let art = edited.layers[0].id;
+    blue(&mut edited, art, Rect::new(110.0, 110.0, 190.0, 190.0));
+    let mut printed = doc.clone();
+    printed.node_mut(notes).unwrap().visible = false;
+
+    let creator = concat!("%%Creator: VectorCraft ", env!("CARGO_PKG_VERSION"));
+    for (page, writer, on_notes) in [(&doc, creator, 1), (&printed, "%%Creator: Print-to-file fixture", 0)] {
+        let options = opts(page);
+        let (editing, _) = eps_editing_data(&edited, &AiEditingOptions::default(), options.region).unwrap();
+        let file = export(page, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+        let read = import_with(text(&file).replacen(creator, writer, 1).as_bytes(), true).unwrap();
+        assert!(read.warnings.iter().any(|w| w.starts_with("the file's layers weren't read")), "{writer}: {:?}", read.warnings);
+        let layers: Vec<_> = read.document.layers.iter().map(|l| (l.name.as_deref().unwrap(), l.children().unwrap().len())).collect();
+        assert_eq!(layers, [("Layer 1", 1), ("Notes", on_notes)], "{writer}: {:?}", read.warnings);
+        assert_eq!(read.warnings.iter().any(|w| w.ends_with("the layers its page doesn't draw come in empty")), on_notes == 0, "{writer}");
+    }
+}
+
 #[test]
 fn editable_eps_keeps_template_art_out_of_its_visible_page_comparison() {
     let mut doc = doc_with(|d| vec![red_rect(d)]);
@@ -253,6 +286,8 @@ fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
     let mut d = doc_with(|d| {
         let mut text = TextObject::point(Point::ZERO, "Editable area", CharStyle::default());
         text.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&points, true)) };
+        // New area type measures its lines so in a frame of another shape than a rectangle, as the file does.
+        text.cap_height_lines = true;
         vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
     });
     d.artboards[0].rect = board;
@@ -2231,8 +2266,8 @@ fn a_gradient_between_two_spot_inks_defined_in_rgb_opens_with_its_colors_between
 
 /// Level 2 writes a gradient between two spot inks in process colors, and Level 3 in a DeviceN
 /// space. All along it both show the inks printed over each other, as the document does, for inks
-/// defined in RGB. For inks defined in CMYK Level 2 does too, and Level 3 has the even mix of the
-/// inks' amounts.
+/// defined in RGB or Lab. For inks defined in CMYK Level 2 does too, and Level 3 has the even mix of
+/// the inks' amounts.
 #[test]
 fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
     let (navy, moss) = (Color::rgb(0.0, 0.0, 0.3), Color::rgb(0.0, 0.3, 0.0));
@@ -2272,6 +2307,28 @@ fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
                 }
             };
             holds(&read, &|t| channels(shown.sample(t).0));
+
+            // Two Lab inks multiply their light (X, Y and Z), and the file has the canvas's RGB colors.
+            // So it does where that light is past the range of b, and where a third ink, defined in
+            // RGB, has all three multiply their RGB colors.
+            let (coral, sage) = (Color::lab(55.0, 60.0, 40.0), Color::lab(70.0, -30.0, 25.0));
+            let (violet, azure) = (Color::lab(90.0, 100.0, -128.0), Color::lab(90.0, -20.0, -128.0));
+            for (inks, in_lab) in [
+                (vec![("Coral Ink", coral), ("Sage Ink", sage)], true),
+                (vec![("Violet Ink", violet), ("Deep Azure Ink", azure)], true),
+                (vec![("Coral Ink", coral), ("Sage Ink", sage), ("Navy Ink", navy)], false),
+            ] {
+                let last = (inks.len() - 1) as f32;
+                let stops = inks.iter().enumerate().map(|(i, (name, color))| spot_stop(i as f32 / last, name, *color, 1.0)).collect();
+                let mut d = spot_gradient_doc_of(Gradient::new(kind, stops));
+                d.swatches.extend(inks.iter().map(|(name, color)| spot_swatch(name, *color)));
+                let Some(Paint::Gradient(g)) = fill_paints(&d).pop() else { panic!("the document has the gradient") };
+                let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap();
+                // Halfway between the first two inks.
+                assert_eq!(matches!(shown.sample_keep_model(0.5 / last).0, Color::Lab { .. }), in_lab, "{shown:?}");
+                let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+                holds(&import(&out.bytes).unwrap().document, &|t| shown.sample(t).0.to_rgb().to_vec());
+            }
 
             let (read, d) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
             let even = |t: f32| -> Vec<f32> { channels(GOLD).iter().zip(channels(LEAF)).map(|(a, b)| a + (b - a) * t).collect() };
@@ -2325,6 +2382,117 @@ fn a_registration_gradient_stop_prints_on_every_plate() {
 }
 
 const REGISTRATION_WARNING: &str = "gradients with a Registration stop are written without it";
+const REGISTRATION_ALTERNATE_WARNING: &str = crate::scene::REGISTRATION_GRADIENT_ALTERNATE;
+
+/// Without plates, a gradient from Registration to a spot ink shows the colors of its stops: 50%
+/// Registration is 50% of each process ink, and halfway is the mix of it and Gold Ink. The tints on the
+/// plates of Gold Ink and Leaf Ink add nothing to it.
+#[test]
+fn a_registration_gradient_shows_the_mix_of_its_stops_without_plates() {
+    let d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), spot_stop(1.0, "Gold Ink", GOLD, 1.0)]);
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", out.warnings);
+    assert!(text(&out).contains("/Black (Gold Ink) cvn (Leaf Ink) cvn ]"), "{}", text(&out));
+    let read = import(&out.bytes).unwrap().document;
+    let colors = fill_colors(&read);
+    assert!(has_cmyk(&colors, [0.5; 4]) && has_cmyk(&colors, [0.0, 0.2, 0.8, 0.1]), "{colors:?}");
+    let color = color_at(&read, Point::new(100.0, 70.0));
+    let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK halfway, not {color:?}") };
+    for (amount, want) in [(c, 0.25), (m, 0.35), (y, 0.65), (k, 0.3)] {
+        assert!((amount - want).abs() < 2e-2, "{amount}, not {want}, in {color:?}");
+    }
+}
+
+/// CMYK and Gold Ink can leave out different inks on opposite sides of Registration. The band that ends
+/// at the Registration stop has a color within 1% of 50% of each process ink.
+#[test]
+fn a_registration_stop_between_cmyk_and_a_spot_keeps_its_color_without_plates() {
+    for cmyk in [Color::cmyk(0.8, 0.0, 0.0, 0.0), Color::cmyk(0.8, 0.8, 0.8, 0.8)] {
+        let process = GradientStop::new(0.0, cmyk);
+        let mut d = spot_gradient_doc(vec![process, registration_stop(0.5, 0.5), spot_stop(1.0, "Gold Ink", GOLD, 1.0)]);
+        d.swatches.retain(|s| s.name != "Leaf Ink");
+        let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+        assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", out.warnings);
+        let color = color_at(&import(&out.bytes).unwrap().document, Point::new(99.9, 70.0));
+        let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK beside Registration, not {color:?}") };
+        for amount in [c, m, y, k] {
+            assert!((amount - 0.5).abs() < 1e-2, "{amount} in {color:?}");
+        }
+    }
+}
+
+/// A pair of stops at the same written offset does not mix its inks across a stretch.
+#[test]
+fn a_hard_stop_beside_registration_keeps_its_color_without_plates() {
+    let rich = GradientStop::new(0.5, Color::cmyk(0.8, 0.8, 0.8, 0.8));
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), rich, spot_stop(0.5, "Gold Ink", GOLD, 1.0), registration_stop(1.0, 0.5)]);
+    d.swatches.retain(|s| s.name != "Leaf Ink");
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", out.warnings);
+    let colors = fill_colors(&import(&out.bytes).unwrap().document);
+    assert!(has_cmyk(&colors, [0.5; 4]), "{colors:?}");
+}
+
+/// Between two stops beside Registration that have every ink between them, the color is the mix of
+/// theirs: halfway from 80% of each process ink to Gold Ink, both at half.
+#[test]
+fn a_mix_with_every_ink_beside_registration_shows_all_of_its_inks() {
+    let rich = GradientStop::new(0.5, Color::cmyk(0.8, 0.8, 0.8, 0.8));
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), rich, spot_stop(1.0, "Gold Ink", GOLD, 1.0)]);
+    d.swatches.retain(|s| s.name != "Leaf Ink");
+    let o = EpsOptions { compatible_gradients: true, ..opts(&d) };
+    let out = export(&d, &o, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 1, "{:?}", out.warnings);
+    let page = crate::scene::Scene::new(&d, &o).in_rip(true).run();
+    assert_eq!(warned(&page.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", page.warnings);
+    let color = color_at(&import(&out.bytes).unwrap().document, Point::new(140.0, 70.0));
+    let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK, not {color:?}") };
+    for (amount, want) in [(c, 0.4), (m, 0.5), (y, 0.8), (k, 0.45)] {
+        assert!((amount - want).abs() < 2e-2, "{amount}, not {want}, in {color:?}");
+    }
+}
+
+/// Beside Registration, a stop with some of every ink keeps the color of all of its inks: 60% Gold Ink
+/// over 40% of each process ink.
+#[test]
+fn a_stop_with_every_ink_beside_registration_shows_all_of_its_inks() {
+    let gold = GradientStop { plates: Some([0.4; 4]), ..spot_stop(1.0, "Gold Ink", GOLD, 0.6) };
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), gold]);
+    d.swatches.retain(|s| s.name != "Leaf Ink");
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 1, "{:?}", out.warnings);
+    assert!(text(&out).contains("/Black (Gold Ink) cvn ]"), "{}", text(&out));
+    let colors = fill_colors(&import(&out.bytes).unwrap().document);
+    assert!(has_cmyk(&colors, [0.4, 0.52, 0.88, 0.46]), "{colors:?}");
+}
+
+/// A last stop with every ink triggers the preview warning even when it shares the previous offset.
+#[test]
+fn a_last_stop_with_every_ink_at_a_shared_offset_warns_without_plates() {
+    let gold = GradientStop { plates: Some([0.4; 4]), ..spot_stop(1.0, "Gold Ink", GOLD, 0.6) };
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), registration_stop(1.0, 0.5), gold]);
+    d.swatches.retain(|s| s.name != "Leaf Ink");
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 1, "{:?}", out.warnings);
+}
+
+/// A gradient from Registration to a swatch named for a process plate prints Registration on the plate
+/// of every spot ink, and the swatch's tint on the plate of its name. Without plates, 50% Registration
+/// is 50% of each process ink there too.
+#[test]
+fn a_registration_gradient_to_a_process_named_swatch_keeps_every_plate() {
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), spot_stop(1.0, "Cyan", LEAF, 0.5)]);
+    d.swatches.retain(|s| s.name != "Cyan");
+    d.swatches.push(spot_swatch("Cyan", LEAF));
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Gold Ink) cvn (Leaf Ink) cvn ]"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [0.5 0.5 0.5 0.5 0.5 0.5] /C1 [0.5 0 0 0 0 0]"), "{ps}");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    let colors = fill_colors(&import(&out.bytes).unwrap().document);
+    assert!(has_cmyk(&colors, [0.5; 4]), "{colors:?}");
+}
 
 /// Where Registration reaches the process plates alone, the export warns: a freeform gradient whose
 /// points come from the stops, a gradient that reflects and is mixed around the hue wheel, a

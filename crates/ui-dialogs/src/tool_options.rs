@@ -5,7 +5,7 @@ use craft::behavior::Anchor9;
 use craft::i18n::Word;
 use craft::ui::contract::{Bind, Politeness, Show as _, announce};
 use craft::ui::dialog::{FieldRefusal, dialog_id};
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param};
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamKind};
 use craft::ui::pickers::{ReferencePoint, ReferencePointLook};
 use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
 use serde_json::{Map, Value, json};
@@ -34,6 +34,56 @@ pub fn set_options(app: &mut VectorcraftApp, tool: &str, values: Map<String, Val
 pub fn set_changed_options(app: &mut VectorcraftApp, tool: &str, opened: &Map<String, Value>, mut values: Map<String, Value>) -> Result<(), String> {
     values.retain(|key, value| opened.get(key) != Some(value));
     if values.is_empty() { Ok(()) } else { set_options(app, tool, values) }
+}
+
+/// Saves values of a tool's option rows, by row key and in the rows' units.
+pub type SaveOptions = fn(&mut VectorcraftApp, &str, Map<String, Value>) -> Result<(), String>;
+
+/// The option rows of a tool: its options dialog shows them, and so does the Tool Options section of the Properties
+/// panel.
+pub struct ToolRows {
+    /// The rows, in the dialog's order.
+    pub params: Vec<Param>,
+    /// The saved values as the rows hold them.
+    pub fields: DialogFields,
+    /// Saves the values the user changed.
+    pub save: SaveOptions,
+    /// Whether a panel section keeps the plain headings, because captions under two of them read the same or need them.
+    /// A heading with a check box is a switch, and a panel section always shows it.
+    pub headings: bool,
+}
+
+impl ToolRows {
+    /// `params` with the values `fields`, which `save` saves. A panel section shows them without their headings.
+    pub fn new(params: Vec<Param>, fields: DialogFields, save: SaveOptions) -> Self {
+        ToolRows { params, fields, save, headings: false }
+    }
+
+    /// The rows with their headings in a panel section too.
+    pub fn with_headings(mut self) -> Self {
+        self.headings = true;
+        self
+    }
+
+    /// `params` over the saved options of `tool`, which `tool.setOption` sets.
+    pub fn of(app: &VectorcraftApp, tool: &str, params: Vec<Param>) -> Self {
+        let options = app.session().tool_options_of(tool);
+        let fields = options.as_object().map(|options| form::fields_of(&params, options)).unwrap_or_default();
+        Self::new(params, fields, set_options)
+    }
+
+    /// The rows as a panel section shows them: without the dialog's notes, with its headings only if the rows need them
+    /// ([`Self::with_headings`]), and with no room for the caption of a row that has none.
+    pub fn in_panel(mut self) -> Self {
+        let headings = self.headings;
+        self.params.retain(|row| match row.kind {
+            ParamKind::Section => headings,
+            ParamKind::ReadOnlyText { .. } => false,
+            _ => true,
+        });
+        self.params = self.params.into_iter().map(|row| if row.label.as_str().is_empty() { row.full_width() } else { row }).collect();
+        self
+    }
 }
 
 /// The key of the options dialog of the freehand tools (the Pencil, the Paintbrush, Smooth, the Blob Brush and the
@@ -87,6 +137,23 @@ pub fn sync(app: &VectorcraftApp) {
         {
             ctx.request_repaint();
         }
+    }
+}
+
+/// The field and the current value of the switch of `tool`'s options that is a preference, if it has one.
+pub fn kept_value(app: &VectorcraftApp, tool: &str) -> Option<(&'static str, bool)> {
+    KEPT.iter().find(|spec| spec.tool == tool).map(|spec| (spec.field, (spec.read)(&app.session().prefs)))
+}
+
+/// Saves the options of `tool` in `values`, and its switch that is a preference in that preference (`prefs.set`).
+pub fn set_options_and_kept(app: &mut VectorcraftApp, tool: &str, mut values: Map<String, Value>) -> Result<(), String> {
+    let kept = KEPT.iter().find(|spec| spec.tool == tool).and_then(|spec| Some((spec.pref, values.remove(spec.field)?)));
+    if !values.is_empty() {
+        set_options(app, tool, values)?;
+    }
+    match kept {
+        Some((pref, value)) => app.run("prefs.set", json!({"key": pref, "value": value})).map(|_| ()),
+        None => Ok(()),
     }
 }
 

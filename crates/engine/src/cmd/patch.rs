@@ -64,8 +64,19 @@ struct Ops {
 impl Ops {
     /// Whether `doc` has all of it already: it would change nothing.
     fn changes_nothing(&self, doc: &Document) -> bool {
-        let is_same =
-            |(node, keep): &(Node, bool)| doc.node(node.id).is_some_and(|old| if *keep { without_children(old) == *node } else { old == node });
+        let is_same = |(node, keep): &(Node, bool)| {
+            doc.node(node.id).is_some_and(|old| {
+                // JSON leaves out the mark of a clipping path that is not a plain path, and where a
+                // clipping path lies among the members of its clip.
+                let mut node = node.clone();
+                node.set_clipping_path(old.is_clipping_path());
+                let mut old = if *keep { without_children(old) } else { old.clone() };
+                doc.overrides_to_file_order(&mut old);
+                old.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+                // Nor does it have the layout that type keeps between edits.
+                without_layout(&old) == without_layout(&node)
+            })
+        };
         let is_in_order = |(parent, slots): &(Parent, Vec<Slot>)| {
             let parent = match parent {
                 Parent::Layers => None,
@@ -116,8 +127,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.replaying() {
         let st = s.doc()?;
         let stale = || bad(CMD, "The document changed. Read it again before patching.");
-        let identity = st.svg_source_draft_identity();
-        if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || p.get("identity").and_then(Value::as_str) != Some(identity.as_str()) {
+        if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || !st.has_draft_identity(CMD, p.get("identity").and_then(Value::as_str))? {
             return Err(stale());
         }
         let revision = p.get("revision").and_then(Value::as_u64).ok_or_else(|| bad(CMD, "revision must be the document's revision"))?;
@@ -167,7 +177,8 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     based(s, result)
 }
 
-/// `result` with the document's `uid`, `revision` and `identity`, the base of the next patch.
+/// Adds the document's `uid`, `revision` and `identity` to the result for the next patch.
+/// The identity is null without random numbers.
 fn based(s: &Session, mut result: Value) -> Result<Value> {
     let st = s.doc()?;
     result["uid"] = json!(st.uid);
@@ -290,20 +301,30 @@ fn slot(value: &Value, inserts: usize, what: &str) -> Result<Slot> {
 
 /// Applies `ops` to `doc`. Returns the new ids of the inserts.
 fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
-    let locked = (!ops.edit_locked).then(|| Locked::of(doc));
+    let locked = (!ops.edit_locked).then(|| Locked::of(doc, !ops.symbols.is_empty()));
     // Tags from the client get ids of their own, as a file's do:
     let sent = ops.inserts.iter_mut().map(|(_, _, node)| node).chain(ops.replaces.iter_mut().map(|(node, _)| node));
     let sent = sent.chain(ops.symbols.iter_mut().map(|(_, art)| art)).chain(ops.patterns.iter_mut().flat_map(|p| p.art.iter_mut().flatten()));
     for node in sent {
         doc.tidy_tags_of(node);
     }
+    // An override's path in the JSON counts from a symbol's art with each clipping path first. Each
+    // object is changed as it goes in, by the symbols as the patch leaves them.
+    let placed_in = |doc: &Document, node: &Node| {
+        let mut node = node.clone();
+        doc.overrides_from_file_order(&mut node, &ops.symbols);
+        node
+    };
     // Images, symbols and patterns first, so the objects can use the new ones. The symbols come before
     // the patterns: a tile sized to its art measures type that can show a symbol inline.
     for image in &ops.images {
         doc.images.entry(image.content_key()).or_insert_with(|| image.clone());
     }
+    // The instances the patch does not send go on naming the places they named in the JSON.
+    doc.overrides_follow_new_art(&ops.symbols);
     for (name, art) in &ops.symbols {
-        super::brushsym::set_symbol(doc, name, art).map_err(|e| bad(CMD, format!("symbols: {e}")))?;
+        let art = placed_in(doc, art);
+        super::brushsym::set_symbol(doc, name, &art).map_err(|e| bad(CMD, format!("symbols: {e}")))?;
     }
     // A symbol sent before one that its type shows inline was laid out without that symbol's size, and
     // so was a symbol of the document that shows a sent one. Art sent and a tile sized to the art need
@@ -311,6 +332,7 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     let measures = ops.patterns.iter().any(|p| p.art.is_some() || p.tile.is_none());
     let sized = (!ops.symbols.is_empty() && measures).then(|| super::inline::symbols_sized(doc));
     for PatternEntry { name, tile, art, options } in &ops.patterns {
+        let art: Option<Vec<Node>> = art.as_ref().map(|art| art.iter().map(|n| placed_in(doc, n)).collect());
         let set = super::patterncmds::set_pattern(doc, name, *tile, art.as_deref(), options, sized.as_ref());
         set.map_err(|e| bad(CMD, format!("patterns: {e}")))?;
     }
@@ -318,8 +340,14 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     // Before the inserts, so a container sent with its children keeps the new ones put in it. An
     // object sent with another file has a new link.
     let files = ops.replaces.iter().any(|(node, _)| super::links::holds_link(node)).then(|| super::links::shown_files(doc));
+    // The keys of the blends the patch writes that have explicit starts, as those starts number them:
+    // a blend sent without its keys has the ones it had.
+    let kept = ops.replaces.iter().filter(|(node, keep)| *keep && has_starts(node));
+    let mut numbered: Vec<_> = kept.filter_map(|(node, _)| Some((node.id, doc.children(Some(node.id))?.to_vec()))).collect();
+    let mut surfaces = changed_surfaces(doc, &ops.replaces);
     for (node, keep) in &ops.replaces {
-        replace(doc, node.clone(), *keep)?;
+        let node = placed_in(doc, node);
+        replace(doc, node, *keep)?;
     }
     // A replaced object keeps the ids of its opacity-mask art, which may be taken: those get new
     // ones, as a file's do. Inserts, symbols and patterns get new ids anyway.
@@ -337,11 +365,18 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
             continue;
         }
         let parent = resolve(*parent, &fresh)?;
-        let node = doc.reid_with_connectors(node);
+        let node = doc.reid_with_connectors(&placed_in(doc, node));
         fresh.push(Some(node.id));
         doc.insert(parent, index.unwrap_or(usize::MAX), node).map_err(|e| bad(CMD, format!("insert: {e}")))?;
     }
     let inserted: Vec<NodeId> = fresh.iter().flatten().copied().collect();
+    for node in inserted.iter().filter_map(|id| doc.node(*id)) {
+        node.walk(&mut |n| {
+            if n.extras().mockup.is_some() {
+                surfaces.push(n.id);
+            }
+        });
+    }
     // Text comes without its layout, which is a cache, so lay out what came:
     let mut written: Vec<NodeId> = ops.replaces.iter().map(|(node, _)| node.id).collect();
     written.extend(&inserted);
@@ -356,6 +391,7 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     for node in whole.filter_map(|id| doc.node(id)) {
         node.walk(&mut |n| {
             held.push(n.id);
+            numbered.extend(n.children().filter(|_| has_starts(n)).map(|keys| (n.id, keys.clone())));
             if n.children().is_some() {
                 lists.insert(Some(n.id));
             }
@@ -378,6 +414,10 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     for (parent, slots) in &orders {
         order(doc, *parent, slots)?;
     }
+    if let Some(locked) = &locked {
+        locked.keep_clipping_path_places(doc, &orders)?;
+    }
+    follow_orders(doc, &numbered);
     lists.extend(orders.iter().map(|(parent, _)| *parent));
     settle_lists(doc, lists)?;
     if !ops.threads.is_empty() {
@@ -392,10 +432,27 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     if doc.layers.is_empty() {
         return Err(bad(CMD, "a document keeps at least one layer"));
     }
+    // Before the check of the locked art, which a new surface moves too.
+    for id in surfaces {
+        super::mockup::lay(doc, id, CMD)?;
+    }
     if let Some(locked) = locked {
-        locked.check(doc)?;
+        locked.check(doc, orders.iter().filter_map(|(parent, _)| *parent))?;
     }
     Ok(fresh.iter().map(|id| id.map(|id| id.0)).collect())
+}
+
+/// The Mockups in `replaces` whose surface is not the one they have in `doc`.
+fn changed_surfaces(doc: &Document, replaces: &[(Node, bool)]) -> Vec<NodeId> {
+    let mut ids = vec![];
+    for (node, _) in replaces {
+        node.walk(&mut |n| {
+            if n.extras().mockup.is_some() && doc.node(n.id).is_some_and(|old| old.extras().mockup != n.extras().mockup) {
+                ids.push(n.id);
+            }
+        });
+    }
+    ids
 }
 
 /// The art locked before a patch: each locked layer, group or object, with what it holds,
@@ -404,13 +461,16 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
 struct Locked {
     /// The outermost locked objects, under their parents (`None`: the layer list).
     roots: Vec<(Option<NodeId>, Arc<Node>)>,
+    /// For a patch with symbols, `roots` with their overrides in file order ([`in_file_order`]).
+    listed: Option<Vec<Arc<Node>>>,
     /// The ids of the locked objects and all they hold.
     ids: HashSet<NodeId>,
     threads: HashSet<Vec<NodeId>>,
 }
 
 impl Locked {
-    fn of(doc: &Document) -> Self {
+    /// `symbols`: whether the patch sends art for symbols.
+    fn of(doc: &Document, symbols: bool) -> Self {
         fn collect(doc: &Document, parent: Option<NodeId>, roots: &mut Vec<(Option<NodeId>, Arc<Node>)>) {
             for child in doc.children(parent).into_iter().flatten() {
                 if child.locked {
@@ -429,7 +489,8 @@ impl Locked {
             });
         }
         let threads = Self::threads(doc, &ids);
-        Locked { roots, ids, threads }
+        let listed = symbols.then(|| in_file_order(doc, roots.iter().map(|(_, root)| root.clone()).collect()));
+        Locked { roots, listed, ids, threads }
     }
 
     /// The threads through any of `ids`, without the frames that are gone, which the document still
@@ -439,16 +500,74 @@ impl Locked {
         threads.map(|thread| thread.iter().copied().filter(|id| super::threads::is_frame(doc, *id)).collect()).collect()
     }
 
+    /// Puts the clipping path of each locked clip that was sent back, which the patch has on top, where
+    /// it lay among the same members. Not in the clips that `orders` lists: [`Self::check`] refuses
+    /// another order of theirs.
+    fn keep_clipping_path_places(&self, doc: &mut Document, orders: &[(Option<NodeId>, Vec<NodeId>)]) -> Result<()> {
+        let ordered: HashSet<NodeId> = orders.iter().filter_map(|(parent, _)| *parent).collect();
+        let places = |n: &Node| n.children().into_iter().flatten().map(|c| c.id).collect::<Vec<_>>();
+        let mut moved = vec![];
+        for (_, root) in &self.roots {
+            if doc.node(root.id).is_none_or(|now| std::ptr::eq(now, &**root)) {
+                continue;
+            }
+            root.walk(&mut |was| {
+                let Some(path) = was.clipping_path().filter(|_| !ordered.contains(&was.id)).map(|c| c.id) else { return };
+                let Some(now) = doc.node(was.id).filter(|now| now.clipping_path().is_some_and(|c| c.id == path)) else { return };
+                let (before, after) = (places(was), places(now));
+                if before != after && before.iter().filter(|id| **id != path).eq(after.iter().filter(|id| **id != path)) {
+                    moved.push((was.id, before));
+                }
+            });
+        }
+        for (clip, members) in moved {
+            order(doc, Some(clip), &members)?;
+        }
+        Ok(())
+    }
+
     /// Refuses a patch that changed locked art, moved it out of its layer or group, removed it, put
     /// anything in it or changed a thread that runs through it. Where it stacks among the objects
     /// around it is theirs too: moving an unlocked object over it is an edit of that object.
-    fn check(&self, doc: &Document) -> Result<()> {
-        for (parent, was) in &self.roots {
-            let kept = doc
-                .node(was.id)
-                .is_some_and(|now| doc.parent_of(was.id) == *parent && (std::ptr::eq(now, &**was) || unflagged(now) == unflagged(was)));
-            if !kept {
-                return Err(bad(CMD, format!("object {} is locked", was.id.0)));
+    /// `ordered`: the objects whose children the patch lists in `order`.
+    fn check(&self, doc: &Document, ordered: impl Iterator<Item = NodeId>) -> Result<()> {
+        // A clip sent back has its clipping path on top, wherever it was. An order that moves it is a
+        // change, which the comparison below does not see.
+        let ordered: HashSet<NodeId> = ordered.filter(|id| self.ids.contains(id)).collect();
+        let order_of = |n: &Node| n.children().map(|c| c.iter().map(|c| c.id).collect::<Vec<_>>());
+        let mut reordered = None;
+        for (_, root) in self.roots.iter().filter(|_| !ordered.is_empty()) {
+            root.walk(&mut |was| {
+                if ordered.contains(&was.id) && doc.node(was.id).and_then(order_of) != order_of(was) {
+                    reordered = Some(was.id);
+                }
+            });
+        }
+        if let Some(id) = reordered {
+            return Err(bad(CMD, format!("order: object {} is locked", id.0)));
+        }
+        let placed = |node: &Node| {
+            let mut node = unflagged(node);
+            node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+            node
+        };
+        let locked = |id: NodeId| bad(CMD, format!("object {} is locked", id.0));
+        // The locked objects that are not the same nodes as before: before and now.
+        let (mut before, mut now) = (vec![], vec![]);
+        for (k, (parent, was)) in self.roots.iter().enumerate() {
+            let there = doc.node(was.id).filter(|_| doc.parent_of(was.id) == *parent).ok_or_else(|| locked(was.id))?;
+            if !std::ptr::eq(there, &**was) {
+                before.push(self.listed.as_ref().and_then(|listed| listed.get(k)).unwrap_or(was));
+                now.push(Arc::new(there.clone()));
+            }
+        }
+        // An override goes on naming its object where the symbol's new art moved its clipping path.
+        if self.listed.is_some() {
+            now = in_file_order(doc, now);
+        }
+        for (was, now) in before.into_iter().zip(&now) {
+            if placed(now) != placed(was) {
+                return Err(locked(was.id));
             }
         }
         if Self::threads(doc, &self.ids) != self.threads {
@@ -458,11 +577,37 @@ impl Locked {
     }
 }
 
+/// `nodes`, art of `doc`, with the overrides of the dynamic symbol instances in them in file order
+/// ([`Document::overrides_to_file_order`]). The art of each symbol is read once for all of them.
+fn in_file_order(doc: &Document, nodes: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+    let mut all = Node::group(NodeId(0), nodes);
+    doc.overrides_to_file_order(&mut all);
+    all.children_mut().map(std::mem::take).unwrap_or_default()
+}
+
 /// `node` with its own and its contents' Lock and Show flags set aside.
 fn unflagged(node: &Node) -> Node {
     let mut node = Node { locked: false, visible: true, ..node.clone() };
     for child in node.children_mut().into_iter().flatten() {
         *child = Arc::new(unflagged(child));
+    }
+    node
+}
+
+/// `node` without the cached layout of the type in it, its opacity-mask art included.
+fn without_layout(node: &Node) -> Node {
+    let mut node = node.clone();
+    if let NodeKind::Text(text) = &mut node.kind {
+        text.cached_bounds = None;
+        text.cached_baselines.clear();
+        text.cached_ink = None;
+        text.cached_fit = None;
+    }
+    if let Some(mask) = node.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        mask.art = Arc::new(without_layout(&mask.art));
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        *child = Arc::new(without_layout(child));
     }
     node
 }
@@ -516,6 +661,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     let mut base = it.doc.clone();
     Arc::make_mut(&mut base).clear_checked_templates();
     Arc::make_mut(&mut base).reserve_ids(next);
+    Arc::make_mut(&mut base).clear_clipping_records();
     let ids = apply(Arc::make_mut(&mut base), ops)?;
     // Both settle as an edit does: what follows art follows the patch.
     let mut inline = st.inline_resolved.clone();
@@ -534,6 +680,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
         let settled = crate::session::settle(doc, &mut selection, &edit, st.global_edit.as_ref(), inline.as_ref(), &|_, _| Ok(()))?;
         inline = settled.inline;
         wrap_warning = wrap_warning.or(settled.wrap_warning);
+        Arc::make_mut(doc).clear_clipping_records();
         Ok(selection)
     };
     let base_selection = settle(&mut base, &it.doc, &it.selection)?;
@@ -561,6 +708,10 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // The same snapshot while it's unchanged: a canceled interaction is known by it.
     if *it.selection != base_selection {
         it.selection = Arc::new(base_selection);
+    }
+    // A preview on show was patched as it is. A queued one runs on the patched document.
+    if it.preview_queued {
+        it.keep_preview_on_canvas();
     }
     st.doc = preview;
     st.selection = selection;
@@ -849,11 +1000,53 @@ fn rect(v: &Value) -> Option<Rect> {
     ([x, y, x1, y1].iter().all(|n| n.is_finite()) && x1 > x && y1 > y).then(|| Rect::new(x, y, x1, y1))
 }
 
-/// An object from the client, its values kept within their ranges as a file's are.
+/// An object from the client, its values kept within their ranges as a file's are. Settings of a
+/// Mockup or a distortion of an image that can't be used are an error, and so are matched points of a
+/// blend that can't be read, where a file opens without them. The JSON holds each clip's clipping
+/// path first, as `document.node` gives it; it goes back on top, marked.
 fn parse_node(json: Value, key: &str) -> Result<Node> {
-    let mut node = Node::from_value(json).map_err(|e| bad(CMD, format!("{key}: {e}")))?;
+    let (node, lost) = vectorcraft_doc::lost::counting(|| Node::from_value(json));
+    let mut node = node.map_err(|e| bad(CMD, format!("{key}: {e}")))?;
+    let unusable = [
+        (lost.mockups, "the settings of a Mockup"),
+        (lost.distortions, "the distortion of an image"),
+        (lost.blends, "the matched points of a blend"),
+    ];
+    if let Some((_, what)) = unusable.iter().find(|(count, _)| *count > 0) {
+        return Err(bad(CMD, format!("{key}: {what} can't be used")));
+    }
     node.keep_values_in_range();
+    node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     Ok(node)
+}
+
+/// Whether `n` is a blend with an explicit start.
+fn has_starts(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Blend { spec, .. } if spec.starts.iter().any(Option::is_some))
+}
+
+/// The explicit starts of the blends in `numbered`, each with its keys as those starts number them,
+/// keep their members after the order lists moved those within a key.
+fn follow_orders(doc: &mut Document, numbered: &[(NodeId, Vec<Arc<Node>>)]) {
+    for (id, keys) in numbered {
+        let Some(NodeKind::Blend { children, spec }) = doc.node(*id).map(|n| &n.kind) else { continue };
+        let mut starts = spec.starts.clone();
+        for (start, (before, after)) in starts.iter_mut().zip(keys.iter().zip(children)) {
+            if let Some(s) = start
+                && before.id == after.id
+                && !Arc::ptr_eq(before, after)
+                && let Ok(moved) = u32::try_from(vectorcraft_doc::blend::reordered_start(before, after, *s as usize))
+            {
+                *s = moved;
+            }
+        }
+        if starts != spec.starts
+            && let Some(NodeKind::Blend { spec, .. }) = doc.node_mut(*id).map(|n| &mut n.kind)
+        {
+            spec.starts = starts;
+        }
+        doc.numbered_starts.push(*id);
+    }
 }
 
 /// Whether `node` or anything it holds has opacity-mask art.
@@ -903,9 +1096,12 @@ fn settle_lists(doc: &mut Document, parents: HashSet<Option<NodeId>>) -> Result<
         let in_compound = node.is_some_and(|node| matches!(node.kind, NodeKind::Compound { .. }));
         if let Some(NodeKind::Repeat(repeat)) = node.map(|node| &node.kind)
             && let Some(boundary) = repeat.boundary()
-            && !super::repeater::boundary_kind(boundary)
+            && !vectorcraft_doc::repeater::can_bound(boundary)
         {
-            return Err(bad(CMD, format!("object {}: a Repeater's last object is its boundary, a path or compound path", boundary.id)));
+            return Err(bad(
+                CMD,
+                format!("object {}: a Repeater's last object is its boundary, a path, compound path, text object or image", boundary.id),
+            ));
         }
         let children = doc.children(parent).map(Vec::as_slice).unwrap_or_default();
         for child in children {
@@ -963,8 +1159,37 @@ fn replace(doc: &mut Document, mut node: Node, keep: bool) -> Result<()> {
             None => return Err(bad(CMD, format!("replace: object {id} has children and its new kind can't hold them"))),
         }
     }
+    // JSON leaves out the mark of a clipping path that is not a plain path.
+    node.set_clipping_path(old.is_clipping_path());
+    // Each clip sent with another of its members as its clipping path clips by that one from now on.
+    let chosen = if keep { vec![] } else { chosen_clipping_paths(old, &node) };
     *old = node;
+    doc.clipping_replacements.extend(chosen);
     Ok(())
+}
+
+/// The clips in `node`, itself included, that have another clipping path than in `old`: that path
+/// before and now.
+fn chosen_clipping_paths(old: &Node, node: &Node) -> Vec<(NodeId, NodeId)> {
+    let mut before = HashMap::new();
+    old.walk(&mut |n| {
+        if let Some(path) = n.clipping_path() {
+            before.insert(n.id, path.id);
+        }
+    });
+    let mut chosen = vec![];
+    if before.is_empty() {
+        return chosen;
+    }
+    node.walk(&mut |n| {
+        if let Some(now) = n.clipping_path()
+            && let Some(was) = before.get(&n.id)
+            && *was != now.id
+        {
+            chosen.push((*was, now.id));
+        }
+    });
+    chosen
 }
 
 /// Keep each replacement blend's numbering when `no_spine` matches and its first stored subpath is the same, or the

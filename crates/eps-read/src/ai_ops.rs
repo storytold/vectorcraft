@@ -173,16 +173,37 @@ pub fn swatch_full_color(sw: &Swatch) -> Option<(Color, bool)> {
     Some((color, sw.spot))
 }
 
+/// The RGB color as written ([`as_written`]) that the tints of the CMYK spot swatch `name` are mixed
+/// from ([`Document::own_ink`]); `None` for any other swatch.
+pub fn rgb_ink(doc: &Document, name: &str) -> Option<Color> {
+    if doc.tint_sources.is_empty() || !matches!(full_color(doc, name)?, (Color::Cmyk { .. }, true)) {
+        return None;
+    }
+    doc.ink_color(name)?.tints.filter(|ink| matches!(ink, Color::Rgb { .. })).map(as_written)
+}
+
+/// Is `color`, a spot ink with an RGB color ([`rgb_ink`]) at `tint`, written with that RGB color: the
+/// full ink, or a tint of it that isn't in CMYK? The reader mixes a tint without the RGB color in CMYK.
+pub fn given_in_rgb(color: Color, tint: f32) -> bool {
+    tint >= 1.0 || !matches!(color, Color::Cmyk { .. })
+}
+
 /// `color` of an object of `doc`, linked to the swatch and tint `link`, in the document's color model
 /// ([`in_mode`]), as the reader reads it back from the editing data. In a CMYK document it reads a
-/// color linked to a global or spot swatch of an RGB color as a tint of that color's CMYK equivalent;
-/// a link to another such swatch keeps its color.
+/// color linked to a global or spot swatch of an RGB color as a tint of that color's CMYK equivalent,
+/// or a tint of a spot color, below 100%, as one of the RGB color. It reads an RGB tint of a CMYK spot
+/// swatch as a tint of the swatch's RGB color ([`rgb_ink`]), or of its CMYK color where it has none. A
+/// link to another such swatch keeps its color.
 pub fn linked_in_mode(doc: &Document, color: Color, link: Option<(&str, f32)>) -> Color {
     if doc.color_mode != ColorMode::Cmyk {
         return color;
     }
-    match link.and_then(|(name, tint)| Some((full_color(doc, name)?.0, tint))) {
-        Some((full @ Color::Rgb { .. }, tint)) => in_mode(full, doc.color_mode).tinted(tint),
+    match link.and_then(|(name, tint)| Some((full_color(doc, name)?, tint))) {
+        Some(((full @ Color::Rgb { .. }, true), tint)) if tint < 1.0 => as_written(full).tinted(tint),
+        Some(((full @ Color::Rgb { .. }, _), tint)) => in_mode(full, doc.color_mode).tinted(tint),
+        Some(((full @ Color::Cmyk { .. }, true), tint)) if tint < 1.0 && matches!(color, Color::Rgb { .. }) => {
+            link.and_then(|(name, _)| rgb_ink(doc, name)).unwrap_or(full).tinted(tint)
+        }
         Some(_) => color,
         None => in_mode(color, doc.color_mode),
     }
@@ -408,12 +429,72 @@ pub fn tile_flip(height: f64) -> Affine {
     Affine::translate((0.0, height)) * Affine::FLIP_Y
 }
 
-/// Does a pattern placed by `m` still place once `m` is written ([`matrix`]), as the
-/// reader takes it: are its numbers finite and can it be inverted?
-pub fn written_places(m: Affine) -> bool {
-    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
-    let det = written.determinant();
-    written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
+/// Can the pattern placement `xf` be inverted: are its numbers and its determinant finite, and is the
+/// determinant not too small?
+pub(crate) fn pattern_inverts(xf: Affine) -> bool {
+    let det = xf.determinant();
+    xf.is_finite() && det.is_finite() && det.abs() >= 1e-12
+}
+
+/// Does the pattern placement `xf` flatten the tile to a line or a point, so that the pattern paints
+/// nothing? Files have such a matrix (`[0 0 0 0 x y]`) for a pattern whose scale was never set, and
+/// the canvas draws nothing for it.
+pub(crate) fn pattern_paints_nothing(xf: Affine) -> bool {
+    xf.is_finite() && xf.determinant() == 0.0
+}
+
+/// `placed`, the pattern placement `xf` carried into another space, still flat when `xf` is. Rounding
+/// can turn a flat placement into a thin sliver that paints, as it is carried or as it is written:
+/// it then becomes a point at its origin. The `placed` of an `xf` that is not flat is unchanged,
+/// however thin: its pattern paints.
+pub fn keep_flat(xf: Affine, placed: Affine) -> Affine {
+    let stays = pattern_paints_nothing(placed) && pattern_paints_nothing(matrix_as_written(placed));
+    if !pattern_paints_nothing(xf) || !placed.is_finite() || stays {
+        return placed;
+    }
+    let [.., x, y] = placed.as_coeffs();
+    Affine::new([0.0, 0.0, 0.0, 0.0, x, y])
+}
+
+/// [`keep_flat`] for a placement read from a file, whose decimal numbers can be flat where the numbers
+/// read from them are not. A `placed` that can't be inverted, and whose determinant is only what
+/// rounding leaves of its two products, is flat too.
+pub(crate) fn keep_read_flat(xf: Affine, placed: Affine) -> Affine {
+    let [a, b, c, d, x, y] = placed.as_coeffs();
+    let products = (a * d).abs() + (b * c).abs();
+    let rounded = products.is_finite() && placed.determinant().abs() <= 8.0 * f64::EPSILON * products;
+    let flat = placed.is_finite() && !pattern_inverts(placed) && rounded;
+    keep_flat(if flat { Affine::new([0.0, 0.0, 0.0, 0.0, x, y]) } else { xf }, placed)
+}
+
+/// The matrix that writes a pattern placed by `xf`, in art drawn through `to_art`, from a tile
+/// `height` high with y up ([`tile_flip`]). A flat `xf` is written flat. `None` for a matrix that is
+/// not finite, and for an `xf` that paints and whose matrix can't be inverted once it is written.
+pub fn written_placement(xf: Affine, to_art: Affine, height: f64) -> Option<Affine> {
+    // Flattened before the flip, which would move a point's origin to the tile's other corner.
+    let m = keep_flat(xf, to_art * xf) * tile_flip(height);
+    let reads_back = if pattern_paints_nothing(xf) { written_places(m) } else { written_inverts(m) };
+    reads_back.then_some(m)
+}
+
+/// `m` with its numbers as they are written ([`matrix`]).
+fn matrix_as_written(m: Affine) -> Affine {
+    Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10))
+}
+
+/// Can `m`, which places a pattern swatch, still be inverted once it is written ([`matrix`])? Not
+/// where rounding widens or mirrors a nearly flat matrix: the written one has to cover from half to
+/// twice the area.
+pub fn written_inverts(m: Affine) -> bool {
+    let written = matrix_as_written(m);
+    pattern_inverts(written) && (0.5..=2.0).contains(&(written.determinant() / m.determinant()))
+}
+
+/// Does a fill or stroke whose pattern is placed by `m` read back as it is once `m` is written
+/// ([`matrix`]): can the written matrix be inverted, or do both paint nothing? A matrix that only
+/// its rounding flattens does not: its pattern paints.
+fn written_places(m: Affine) -> bool {
+    written_inverts(m) || (pattern_paints_nothing(m) && pattern_paints_nothing(matrix_as_written(m)))
 }
 
 /// A plain AI stroke, including the reader's dash-list limit. Other strokes use filled outlines.
@@ -444,6 +525,47 @@ pub fn line_style(s: &mut String, st: &StrokeLayer) {
 mod tests {
     use super::*;
     use vectorcraft_doc::Dash;
+
+    /// A placement that flattens its pattern is written and stays flat in another space, and one that
+    /// only the written digits flatten is not written. A swatch's has to be invertible.
+    #[test]
+    fn a_flat_pattern_placement_is_written_and_a_rounded_one_is_not() {
+        let (point, line) = (Affine::new([0.0, 0.0, 0.0, 0.0, 5.0, 6.0]), Affine::new([0.3, 0.7, 0.6, 1.4, 5.0, 6.0]));
+        // Turned by 0.1, the determinant of the long one is rounded past the least that inverts.
+        let long = Affine::new([100.0, 200.0, 300.0, 600.0, 5.0, 6.0]);
+        for flat in [point, line, long] {
+            for space in [Affine::IDENTITY, Affine::rotate(0.1), Affine::rotate(0.5), Affine::scale(1.0 / 3.0)] {
+                let placed = keep_flat(flat, space * flat);
+                assert!(pattern_paints_nothing(placed) && written_places(placed) && !written_inverts(placed), "{flat:?} in {space:?}: {placed:?}");
+            }
+        }
+        // One that paints isn't flattened, and one out of range stays out of range.
+        let thin = Affine::scale_non_uniform(1.0, 1e-13);
+        let anisotropic = Affine::scale_non_uniform(1e7, 1e-7);
+        let nearly_collinear = Affine::new([1e6, 1e6, 1e6, 1000000.000000001, 0.0, 0.0]);
+        for paints in [thin, anisotropic, nearly_collinear] {
+            assert_eq!(keep_flat(paints, paints), paints);
+            assert_eq!(keep_read_flat(paints, paints), paints);
+        }
+        assert!(!written_places(thin));
+        // One that is flat but for its last digit is flat when a file gives it, and paints otherwise.
+        let last_digit = Affine::new([1.0, 1.0, 1.0, 1.0 + f64::EPSILON, 5.0, 6.0]);
+        assert_eq!(keep_read_flat(last_digit, last_digit), point);
+        assert_eq!(keep_flat(last_digit, last_digit), last_digit);
+        for space in [Affine::IDENTITY, Affine::rotate(0.1), Affine::rotate(0.5), Affine::scale(1.0 / 3.0)] {
+            assert_eq!(written_placement(last_digit, space, 10.0), None, "{space:?}");
+            assert!(written_placement(line, space, 10.0).is_some_and(pattern_paints_nothing), "{space:?}");
+        }
+        // GUARDS: the written digits of this one can be inverted, so it was written, mirrored.
+        let widened = Affine::new([1.0, 3.0, 1.0 / 3.0, 1.0 - f64::EPSILON / 2.0, 5.0, 6.0]);
+        assert!(widened.determinant() < 0.0 && matrix_as_written(widened).determinant() > 1e-12);
+        assert_eq!(written_placement(widened, Affine::IDENTITY, 10.0), None);
+        // A small one keeps its shape, and is written though it only inverts once it is rounded.
+        let small = Affine::scale(9.9999e-7);
+        assert!(!pattern_inverts(small) && written_inverts(small));
+        assert!(!written_places(keep_flat(point, Affine::translate((f64::INFINITY, 0.0)) * point)));
+        assert!(written_places(Affine::scale(1e-5)) && written_inverts(Affine::scale(1e-5)));
+    }
 
     /// Objects that share a gradient whose stops mix inks take the ramp converted for the first,
     /// and the ramps kept for them have no more stops than the cache holds.
