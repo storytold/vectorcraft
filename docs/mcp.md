@@ -11511,7 +11511,7 @@ already walks Image Trace. Short agent entry points:
   link in `destinationFolder` is a file of its own there, a hard link to the source file and a link that leads nowhere
   included. A write into `destinationFolder`, or a folder inside it, that would replace a file or link there that the
   batch did not write fails instead, other than
-  the source file (for data sets, the document's own file), so a write these names do not foresee, such as an
+  the source file (for data sets, the document's own file) and, when that is a link, the file it leads to, so a write these names do not foresee, such as an
   artboard file named after an artboard a step renamed, keeps the file that was there. An SVG export or save with
   `images: link`, or a DXF or DWG export with images, does not write an image again when the file by its name is a
   plain file that is not read-only, that Batch can read under the file access in force, and that holds its bytes
