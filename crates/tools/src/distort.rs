@@ -90,27 +90,64 @@ fn projects_finitely(n: &Node, h: &Homography) -> bool {
 /// of its art behind the viewer. An envelope has the bounds of its own shape, also where it draws the
 /// art of an instance past that shape, and a clip group those of its clipping path.
 pub fn bounds_in_perspective(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
-    bounds_drawn(n, symbols, &|c| is_behind(c, symbols))
+    bounds_drawn(n, symbols, &|c| is_behind(c, symbols), &mut 0)
 }
 
+/// How many objects and anchors [`bounds_before_horizon`] copies to measure the copies of repeats one
+/// by one.
+const MEASURED_COPIES: usize = 20_000;
+
 /// [`bounds_in_perspective`] that also measures an instance as [`Node::geometric_bounds`] does when `h`
-/// maps part of its art beyond the horizon.
+/// maps part of its art beyond the horizon. Each copy that a repeat draws of an instance is measured by
+/// its own place, up to [`MEASURED_COPIES`]. In a repeat with more, all copies are measured as the
+/// stored instance is.
 fn bounds_before_horizon(n: &Node, symbols: &SymbolBoxes, h: &Homography) -> Option<Rect> {
     let is_past = |c: &Node| {
         matches!(c.kind, NodeKind::SymbolInstance { .. })
             && c.projected_corners(symbols).is_none_or(|corners| corners.into_iter().any(|p| h.apply(p).is_none()))
     };
-    bounds_drawn(n, symbols, &is_past)
+    let mut room = MEASURED_COPIES;
+    bounds_drawn(n, symbols, &is_past, &mut room)
 }
 
 /// [`bounds_in_perspective`] with the symbol instances that `left_out` holds for measured as
-/// [`Node::geometric_bounds`] measures them.
-fn bounds_drawn(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+/// [`Node::geometric_bounds`] measures them. `left_out` is asked for each copy of an instance in a
+/// repeat while `room` has enough objects and anchors left for the copies, and for the stored instance
+/// otherwise.
+fn bounds_drawn(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool, room: &mut usize) -> Option<Rect> {
+    if let Some(copies) = copies_to_measure(n, symbols.document(), room) {
+        return copies.iter().fold(None, |acc, c| craft_geom::union_opt(acc, bounds_drawn(c, symbols, left_out, room)));
+    }
     if let Some(members) = drawn_members(n) {
         let spine = blend_spine(n).and_then(|(path, _)| path.bounds());
-        return members.fold(spine, |acc, c| craft_geom::union_opt(acc, bounds_drawn(c, symbols, left_out)));
+        return members.fold(spine, |acc, c| craft_geom::union_opt(acc, bounds_drawn(c, symbols, left_out, room)));
     }
     if matches!(n.kind, NodeKind::Envelope { .. }) { n.geometric_bounds() } else { bounds_without_art(n, symbols, left_out) }
+}
+
+/// The copies that `n` draws when it is a repeat of symbol instances, with the objects and anchors in
+/// them taken from `room`. `None` for any other object and when `room` has fewer left.
+fn copies_to_measure(n: &Node, doc: &Document, room: &mut usize) -> Option<Vec<Node>> {
+    let NodeKind::Repeat(repeat) = &n.kind else { return None };
+    if *room == 0 {
+        return None;
+    }
+    let mut instances = false;
+    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+    let size = objects_and_anchors(n);
+    if !instances || size > *room {
+        return None;
+    }
+    let needed = repeat.transforms(Some(doc)).len().saturating_mul(size);
+    *room = room.checked_sub(needed)?;
+    Some(repeat.expand(Some(doc)))
+}
+
+/// How many objects and anchors `n` stores, with those of its members and opacity masks.
+fn objects_and_anchors(n: &Node) -> usize {
+    let mask = n.extras().mask.as_deref().map_or(0, |m| objects_and_anchors(&m.art));
+    let members: usize = n.children().into_iter().flatten().map(|c| objects_and_anchors(c)).sum();
+    1 + n.own_anchors() + mask + members
 }
 
 /// The members whose drawn art is what `n` draws, for a group or layer without a clipping path, a
@@ -473,6 +510,35 @@ mod tests {
         assert_eq!(bounds_in_perspective(&group, &symbols), Some(want));
         let nested = Node::group(vectorcraft_doc::NodeId(901), vec![Arc::new(group)]);
         assert_eq!(bounds_in_perspective(&nested, &symbols), Some(want));
+    }
+
+    /// Of the two copies in a mirror repeat, only the one whose art reaches past the horizon is measured
+    /// as the 20 pt square, whether it is the stored instance or the mirrored copy. Without room to
+    /// measure the copies, the stored instance decides for both.
+    #[test]
+    fn a_copy_past_the_horizon_leaves_the_measure_of_the_other_copy() {
+        // Points right of x = 220 are behind the viewer.
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0 / 220.0, 0.0, 1.0]]);
+        // The copies are mirrored across x = 150. The left one draws its art at 55 to 110 and the right
+        // one at 190 to 245, with its square at 190 to 210.
+        for (x, art, by_stored) in [(100.0, (-45.0, 10.0), (55.0, 245.0)), (200.0, (-10.0, 45.0), (90.0, 210.0))] {
+            let mut d = Document::new(400.0, 200.0);
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(art.0, -10.0, art.1, 10.0)), Appearance::default_art());
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
+            let instance = NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((x, 50.0)) };
+            let source = vec![Arc::new(Node::new(d.alloc_id(), instance))];
+            let kind = vectorcraft_doc::RepeatKind::Mirror { angle: 90.0, center: Point::new(150.0, 50.0) };
+            let n = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { source, kind }));
+            let symbols = d.symbol_boxes();
+            let close = |got: Option<Rect>, (x0, x1): (f64, f64)| {
+                let got = got.unwrap();
+                let far = got.origin().distance(Point::new(x0, 40.0)).max(Point::new(got.x1, got.y1).distance(Point::new(x1, 60.0)));
+                assert!(far < 1e-6, "stored at {x}: {got:?}, not {x0} to {x1}");
+            };
+            close(bounds_before_horizon(&n, &symbols, &h), (55.0, 210.0));
+            let is_past = |c: &Node| c.projected_corners(&symbols).is_some_and(|q| q.into_iter().any(|p| h.apply(p).is_none()));
+            close(bounds_drawn(&n, &symbols, &is_past, &mut 1), by_stored);
+        }
     }
 
     /// An unnamed instance of a symbol's variant that is measured without its art keeps the name of the
