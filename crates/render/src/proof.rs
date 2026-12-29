@@ -135,8 +135,9 @@ impl PlacedPlates {
 }
 
 fn placed_scan_is_current(reads: u64, complete: bool, sources: &PlacedSources) -> bool {
-    // A complete scan survives parsed-file eviction while its preview-only sources still have the same bytes available.
-    reads == reads_revision() || (complete && sources.unchanged())
+    // A complete scan survives parsed-file eviction while its preview-only sources still have the same bytes available,
+    // until a file placed in another cannot be read again.
+    sources.nested_unchanged() && (reads == reads_revision() || (complete && sources.unchanged()))
 }
 
 /// The plates of `doc` with those of the spot inks that only its placed `files` have, as printed

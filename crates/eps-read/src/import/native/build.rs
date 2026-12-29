@@ -2480,9 +2480,11 @@ fn take_unread_type(
 }
 
 /// The group of `art` that takes the place of `editing`: it has the id, name, visibility, lock, text
-/// wrap options and perspective plane of that object.
+/// wrap options and perspective plane of that object, and what [`Node::stand_in_for`] copies: its
+/// attributes (note, Show Center, URL and data among them), compound shape mode and slice options.
 fn stand_in(editing: &Node, art: Vec<Arc<Node>>) -> Node {
     let mut group = Node::group(editing.id, art);
+    group.stand_in_for(editing);
     group.name = editing.name.clone();
     group.visible = editing.visible;
     group.locked = editing.locked;
@@ -7883,6 +7885,34 @@ mod candidate_tests {
         let frame = Frame::alone(&page, rect);
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object's appearance is not identifiable in the page art");
+    }
+
+    /// The page's art that replaces an object, one that isn't read or one that the page draws in another
+    /// color, keeps the object's note, Show Center, URL and data.
+    #[test]
+    fn page_art_keeps_the_attributes_of_the_object_it_replaces() {
+        let (black, gray) = (vectorcraft_color::Color::BLACK, vectorcraft_color::Color::rgb(0.5, 0.5, 0.5));
+        let (mut doc, [id, ..]) = four_squares([gray, black, black, black]);
+        doc.node_mut(id).unwrap().edit_attrs(|a| {
+            a.note = "front door".into();
+            a.show_center = Some(true);
+            a.url = "https://example.com/door".into();
+            a.data.push(("part".into(), "A-12".into()));
+        });
+        let attrs = |d: &Document| d.node(id).unwrap().extras().attrs.clone();
+        let read = attrs(&doc);
+        assert!(read.is_some());
+        let page = black_page(&FOUR);
+        let frame = frame_of(&page, false);
+
+        let mut unread = doc.clone();
+        replace_unread(&mut unread, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        let mut view = PageView::new(&frame);
+        let (differing, _) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        for (what, replaced) in [("unread", &unread), ("differing", &differing)] {
+            assert!(matches!(replaced.node(id).unwrap().kind, NodeKind::Group { .. }), "{what}");
+            assert_eq!(attrs(replaced), read, "{what}");
+        }
     }
 
     /// A group that isn't read, with a wrap object above a square in it, isn't replaced where area type
