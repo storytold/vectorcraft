@@ -113,7 +113,7 @@ struct MeshInk {
     own: Color,
     /// The color as the reader reads it from `space`.
     full: Color,
-    /// The RGB color its tints below 100% are mixed from ([`ai_ops::rgb_ink`]).
+    /// The RGB color its tints below 100% are mixed from ([`ai_ops::rgb_ink`]), also one that is its own.
     rgb: Option<Color>,
     spot: bool,
 }
@@ -329,7 +329,12 @@ impl Writer<'_> {
             };
             let kind = if spot { "/Spot" } else { "/Process" };
             let _ = write!(space, "{model} {} {kind}]", ps::bytes(read_name.as_bytes()));
-            MeshInk { space, name: read_name, own, full, rgb: ai_ops::rgb_ink(self.doc, name), spot }
+            // An ink that the swatch itself has in RGB is written in CMYK too in a CMYK document.
+            let rgb = match own {
+                Color::Rgb { .. } if spot && self.doc.color_mode == ColorMode::Cmyk => Some(ai_ops::as_written(own)),
+                _ => ai_ops::rgb_ink(self.doc, name),
+            };
+            MeshInk { space, name: read_name, own, full, rgb, spot }
         });
         MeshSwatch { ink, keep: spot, global }
     }
@@ -355,12 +360,12 @@ impl Writer<'_> {
         for name in m.points.iter().filter_map(|p| p.swatch.as_deref()) {
             swatches.entry(name).or_insert_with(|| self.mesh_swatch(name));
         }
-        // The inks with an RGB color that a point has another tint of than the CMYK one.
+        // The inks with an RGB color that a point has another tint of than a CMYK one.
         let mut in_rgb: HashSet<&str> = HashSet::new();
         for p in m.points.iter().filter(|p| unit(p.tint) < 1.0) {
             if let Some(name) = p.swatch.as_deref()
                 && let Some(ink) = swatches.get(name).and_then(|s| s.ink.as_ref()).filter(|ink| ink.rgb.is_some())
-                && !shows_tint(p, ink.own.tinted(unit(p.tint)))
+                && (matches!(ink.own, Color::Rgb { .. }) || !shows_tint(p, ink.own.tinted(unit(p.tint))))
             {
                 in_rgb.insert(name);
             }
