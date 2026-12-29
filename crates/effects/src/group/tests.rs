@@ -156,6 +156,35 @@ fn trap_effect_adds_an_overprinting_strip_above_the_members() {
     assert_eq!(fill.paint.color(), Some(yellow));
 }
 
+/// The Trap effect knows a spot ink from a global process color by the document's swatch, and an
+/// overprinting member by its fill: no strip takes ink away on the plates.
+#[test]
+fn trap_effect_adds_no_ink_that_is_there_already() {
+    let yellow = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+    let (red, cyan) = (Color::cmyk(0.0, 1.0, 1.0, 0.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let linked = |mut n: Arc<Node>| {
+        Arc::make_mut(&mut n).appearance.set_fill(Paint::Solid { color: yellow, swatch: Some("Sun".into()), tint: 1.0 });
+        n
+    };
+    let overprinting = |mut n: Arc<Node>| {
+        *Arc::make_mut(&mut n).appearance.items[0].overprint_mut() = true;
+        n
+    };
+    let wide = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0)), Appearance::basic(Paint::solid(yellow), Paint::None, 0.0));
+    for (what, spot, members, strips) in [
+        ("a global color", false, vec![linked(sq(1, 0.0, yellow)), sq(2, 10.0, red)], 0),
+        ("a spot color", true, vec![linked(sq(1, 0.0, yellow)), sq(2, 10.0, red)], 1),
+        ("on cyan", false, vec![Arc::new(wide.clone()), sq(2, 10.0, cyan)], 1),
+        ("on overprinting cyan", false, vec![Arc::new(wide), overprinting(sq(2, 10.0, cyan))], 0),
+    ] {
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Sun".into(), paint: Paint::solid(yellow), global: true, spot });
+        let mut g = Node::group(NodeId(10), members);
+        g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params: serde_json::json!({"thickness": 1.0}), visible: true });
+        assert_eq!(pathfinder_children(Some(&d), &g, None).unwrap().len(), 2 + strips, "{what}");
+    }
+}
+
 /// A member filled with a gradient traps too: the strip is painted with the gradient as it is
 /// placed on the member.
 #[test]
@@ -174,6 +203,59 @@ fn trap_effect_spreads_a_gradient_from_its_member() {
     assert!(fill.overprint);
     let want = GradientPaint { geom: Some(paint.resolve(Rect::new(0.0, 0.0, 10.0, 10.0))), ..paint };
     assert_eq!(fill.paint, Paint::Gradient(Box::new(want)));
+}
+
+/// Beside a member that the art below shows through, for the opacity of its fill, of itself or of a group
+/// around it, or for an opacity mask or a blend mode, the strip has only the ink it adds: that member prints less than its
+/// color has.
+#[test]
+fn trap_effect_takes_no_ink_from_a_member_that_is_not_opaque() {
+    let (green, orange) = (Color::cmyk(0.5, 0.0, 1.0, 0.0), Color::cmyk(0.0, 1.0, 0.5, 0.2));
+    type Change = fn(&mut Node);
+    let around: Change = |n| *n = Node::group(NodeId(3), vec![Arc::new(n.clone())]);
+    let half: Change = |n| n.opacity = 0.5;
+    let masked: Change = |n| n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*sq(9, 10.0, Color::WHITE)).clone(), true)));
+    let feathered: Change = |n| n.appearance.effects.push(effect("stylize.feather", serde_json::json!({})));
+    let faded: Change = |n| n.appearance.fill_mut().unwrap().opacity = 0.5;
+    let multiplied: Change = |n| n.blend = BlendMode::Multiply;
+    let isolated: Change = |n| n.isolate = true;
+    // A fill of the group itself, on a path of its own for its effect.
+    let own: Change = |n| {
+        let fill = n.appearance.fill_paint();
+        n.appearance.set_fill(Paint::None);
+        *n = Node::group(NodeId(3), vec![Arc::new(n.clone())]);
+        n.appearance.set_fill(fill);
+        n.appearance.fill_mut().unwrap().effects.push(effect("path.offsetPath", serde_json::json!({"offset": 1})));
+    };
+    let whole = [0.2, 1.0, 0.5, 0.2];
+    let added = [0.2, 0.0, 0.0, 0.0];
+    for (what, changes, want) in [
+        ("opaque", vec![], whole),
+        ("in a group", vec![around], whole),
+        ("a fill at 50%", vec![faded], added),
+        ("an object at 50%", vec![half], added),
+        ("in a group at 50%", vec![around, half], added),
+        ("masked", vec![masked], added),
+        ("in a masked group", vec![around, masked], added),
+        ("feathered", vec![feathered], added),
+        ("in a feathered group", vec![around, feathered], added),
+        ("multiplied", vec![multiplied], added),
+        ("in an isolated group", vec![around, isolated], whole),
+        ("multiplied in an isolated group", vec![multiplied, around, isolated], added),
+        ("in a multiplied group in an isolated one", vec![around, multiplied, around, isolated], added),
+        ("the fill of a group", vec![own], whole),
+        ("the fill of a masked group", vec![own, masked], added),
+    ] {
+        let mut member = (*sq(2, 10.0, orange)).clone();
+        changes.into_iter().for_each(|change| change(&mut member));
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, green), Arc::new(member)]);
+        // The opacity of the group with the effect is that of its strips too.
+        g.opacity = 0.7;
+        g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params: serde_json::json!({"thickness": 1.0}), visible: true });
+        let out = pathfinder_children(None, &g, None).unwrap();
+        assert_eq!(out.len(), 3, "{what}");
+        assert_eq!(out[2].appearance.fill_paint().color().unwrap().to_cmyk(), want, "{what}");
+    }
 }
 
 /// Trap takes each member's top fill that paints: a hidden fill or one at 0% on top is skipped, and a member
@@ -3724,6 +3806,148 @@ fn a_compound_clip_under_an_instances_effect_keeps_its_subtracting_blend() {
     assert!(contains(170.0), "the gap before the middle step stays inside");
 }
 
+/// Image `id` of 10 by 10 pixels, with its corners at the corners of a quadrilateral from (100, 100) to
+/// (200, 200) that is no parallelogram.
+fn distorted_image(id: u64) -> Node {
+    let mut image = image_node(id);
+    let corners = [(100.0, 100.0), (200.0, 120.0), (180.0, 200.0), (110.0, 190.0)].map(|(x, y)| Point::new(x, y));
+    image.set_image_corners(corners).unwrap();
+    assert!(image.is_distorted_image());
+    image
+}
+
+/// Clip group 20, in which `clip` clips a black square.
+fn clipped_by(clip: Node) -> Node {
+    let under = Node::path(NodeId(5), shapes::rectangle(Rect::new(80.0, 80.0, 360.0, 360.0)), black());
+    Node::new(NodeId(20), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(under)], clip: true })
+}
+
+/// The clipping path of the outermost clip group in `art`.
+fn outer_clip(art: &Node) -> Node {
+    let mut clip = None;
+    art.walk(&mut |c| {
+        if clip.is_none() && c.clips() {
+            clip = c.clipping_path().map(|clip| Node::clone(clip));
+        }
+    });
+    clip.expect("a clip group")
+}
+
+/// The bounds and the area of the region that the outermost clip group in `art` clips to.
+fn outer_region(art: &Node) -> (Rect, f64) {
+    let (path, _) = crate::clip_outline(&outer_clip(art)).unwrap();
+    (craft_geom::Shape::bounding_box(&path), craft_geom::Shape::area(&path).abs())
+}
+
+/// A distorted image in the clipping path of a symbol's art gives the region that it gives in a group with
+/// the instance's effect: alone, beside a compound shape, and inside a nested clip group.
+#[test]
+fn a_distorted_image_that_clips_takes_an_instances_effect_as_in_a_group() {
+    let ring = || {
+        let mut front = Node::path(NodeId(2), shapes::rectangle(Rect::new(325.0, 125.0, 335.0, 175.0)), black());
+        front.extras_mut().shape_mode = ShapeMode::Subtract;
+        let back = Node::path(NodeId(1), shapes::rectangle(Rect::new(300.0, 100.0, 360.0, 200.0)), black());
+        compound_of(22, vec![Arc::new(back), Arc::new(front)])
+    };
+    let beside = Node::group(NodeId(23), vec![Arc::new(ring()), Arc::new(distorted_image(30))]);
+    let nested = Node::group(NodeId(24), vec![Arc::new(clipped_by(distorted_image(30)))]);
+    let doc = doc_with_symbols(vec![]);
+    let alone = clipped_by(distorted_image(30));
+    for (what, art) in [("alone", alone), ("beside a compound shape", clipped_by(beside)), ("nested", nested)] {
+        let (frame, _) = outer_region(&art);
+        for e in [offset_10(), effect("warp.arc", serde_json::json!({"bend": 40.0}))] {
+            let (bounds, area) = outer_region(&drawn_instance_of(&art, &with_effect(instance_of(6, "s"), e.clone())));
+            let (group_bounds, group_area) = outer_region(&drawn_group(&doc, vec![art.clone()], e.clone()));
+            assert!(near(bounds, group_bounds), "{what}, {}: {bounds:?}, not {group_bounds:?}", e.id);
+            assert!((area - group_area).abs() < 1e-3 * group_area, "{what}, {}: {area}, not {group_area}", e.id);
+            assert!(!near(bounds, frame), "{what}, {}: the effect reshapes the frame", e.id);
+        }
+    }
+}
+
+/// A distorted image that does not clip stays an image under an instance's Offset Path, and so does one that
+/// clips when the generation budget has no room for the art that draws it.
+#[test]
+fn other_distorted_images_stay_images_under_an_instances_effect() {
+    use vectorcraft_doc::live::with_generation_budget;
+
+    let instance = with_effect(instance_of(6, "s"), offset_10());
+    let member = Node::group(NodeId(20), vec![Arc::new(square_at_100()), Arc::new(distorted_image(30))]);
+    let mut images = 0;
+    drawn_instance_of(&member, &instance).walk(&mut |c| images += usize::from(c.is_distorted_image()));
+    assert_eq!(images, 1);
+
+    let refused = with_generation_budget(0, || drawn_instance_of(&clipped_by(distorted_image(30)), &instance));
+    assert!(outer_clip(&refused).is_distorted_image());
+}
+
+/// Under an instance's Offset Path, a distorted image that is a clipping path, or a member of one at any
+/// depth, keeps its URL, slice options and text wrap options once, on the art that takes its place. So
+/// does one in a group with an Offset Path of its own.
+#[test]
+fn a_distorted_image_that_clips_keeps_its_url_and_text_wrap_once() {
+    let url = "https://example.com/";
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+    let mut image = distorted_image(30);
+    image.edit_attrs(|a| a.url = url.into());
+    image.extras_mut().wrap = Some(wrap);
+    image.extras_mut().slice = Some(Box::new(SliceOptions { alt: "A mark".into(), ..Default::default() }));
+    let member = Node::group(NodeId(23), vec![Arc::new(image.clone())]);
+    let offset = with_effect(member.clone(), offset_10());
+    let nested = with_effect(Node::group(NodeId(24), vec![Arc::new(member.clone())]), offset_10());
+    let instance = with_effect(instance_of(6, "s"), offset_10());
+    let cases = [
+        ("a clipping path", 0, image),
+        ("a member of one", 1, member),
+        ("a member of a group with an effect", 1, offset),
+        ("a member of a group in a group with an effect", 2, nested),
+    ];
+    for (what, depth, clip) in cases {
+        let art = drawn_instance_of(&clipped_by(clip), &instance);
+        let mut images = 0;
+        let mut urls = vec![];
+        let mut wraps = vec![];
+        let mut slices = vec![];
+        art.walk(&mut |c| {
+            images += usize::from(c.is_distorted_image());
+            urls.extend(c.url().map(str::to_owned));
+            wraps.extend(c.extras().wrap);
+            slices.extend(c.extras().slice.as_ref().map(|slice| slice.alt.clone()));
+        });
+        assert_eq!(slices, ["A mark"], "{what}");
+        assert_eq!(images, 0, "{what}");
+        assert_eq!(urls, [url], "{what}");
+        assert_eq!(wraps, [wrap], "{what}");
+        let clip = outer_clip(&art);
+        let mut place = &clip;
+        for _ in 0..depth {
+            place = &place.children().unwrap()[0];
+        }
+        assert_eq!(place.url(), Some(url), "{what}");
+        assert_eq!(place.extras().wrap, Some(wrap), "{what}");
+    }
+}
+
+/// A group with an Offset Path of its own in a symbol stays whole when the generation budget refuses the
+/// distorted image that clips in it.
+#[test]
+fn a_groups_own_effect_in_a_symbol_keeps_a_refused_distorted_image() {
+    use vectorcraft_doc::live::{MAX_GENERATED, with_generation_budget};
+
+    let offset = with_effect(Node::group(NodeId(21), vec![Arc::new(clipped_by(distorted_image(30)))]), offset_10());
+    let symbol = Node::group(NodeId(22), vec![Arc::new(offset)]);
+    let instance = with_effect(instance_of(6, "s"), offset_10());
+    for (limit, kept) in [(0, 1), (MAX_GENERATED, 0)] {
+        let art = with_generation_budget(limit, || drawn_instance_of(&symbol, &instance));
+        let (mut images, mut effects) = (0, 0);
+        art.walk(&mut |c| {
+            images += usize::from(c.is_distorted_image());
+            effects += c.appearance.effects.len();
+        });
+        assert_eq!((images, effects), (kept, kept), "a limit of {limit} objects");
+    }
+}
+
 /// A blend inside a nested clip group takes the instance's Offset Path with either clipping shape.
 #[test]
 fn a_blend_inside_a_nested_clip_group_takes_an_instances_effect() {
@@ -3961,6 +4185,143 @@ fn the_live_objects_that_an_instances_effect_reaches_keep_to_the_generation_limi
         assert!(expanded(0).is_none());
         assert!(expanded(MAX_GENERATED).is_some());
     }
+}
+
+/// A blend in a group with a geometry effect stays live when the generation budget refuses it, and draws
+/// without that effect. The blend before it, which fits, takes the effect. As the operand of a Pathfinder
+/// effect, in a piece that a Transform effect copies, or when taking only shapes, a refused blend gives no art.
+#[test]
+fn a_refused_blend_in_a_group_with_an_effect_stays_live() {
+    use vectorcraft_doc::live::{MAX_GENERATED, generation_left, with_generation_budget};
+
+    let one = Node::group(NodeId(20), vec![Arc::new(squares_blend(30))]);
+    let pair = Node::group(NodeId(21), vec![Arc::new(squares_blend(30)), Arc::new(squares_blend(40))]);
+    let art = |group: &Node, effect: Effect, limit| {
+        with_generation_budget(limit, || {
+            let art = evaluate_container(None, &with_effect(group.clone(), effect)).unwrap();
+            (art, limit - generation_left().unwrap())
+        })
+    };
+    // How many live objects are left, and how many paths are as wide as the keys and as the offset ones.
+    let counts = |art: &Node| {
+        let wide = |width: f64| paths_and_rest(art).0.iter().filter(|p| (p.width() - width).abs() < 1e-6).count();
+        (live_objects(art), wide(40.0), wide(60.0))
+    };
+    let (whole, one_blend) = art(&one, offset_10(), MAX_GENERATED);
+    assert_eq!(counts(&whole), (0, 0, 3));
+    assert_eq!(counts(&art(&pair, offset_10(), 0).0), (2, 4, 0));
+    assert_eq!(counts(&art(&pair, offset_10(), one_blend).0), (1, 2, 3));
+    assert_eq!(counts(&art(&pair, offset_10(), MAX_GENERATED).0), (0, 0, 6));
+
+    let subtracting = effect("pathfinder.subtract", serde_json::json!({}));
+    assert_eq!(live_objects(&art(&with_effect(pair.clone(), subtracting), offset_10(), 0).0), 0);
+
+    {
+        let _paths = crate::reshape::PathShapes::enter();
+        assert_eq!(live_objects(&art(&pair, offset_10(), 0).0), 0);
+    }
+
+    // The copies carry a shadow listed before the Transform effect, so they are copies of one piece.
+    let shadowed = with_effect(with_effect(pair.clone(), offset_10()), effect("stylize.dropShadow", serde_json::json!({})));
+    let copying = || effect("distort.transform", serde_json::json!({"moveV": 100, "copies": 2}));
+    assert_eq!(live_objects(&art(&shadowed, copying(), 0).0), 0);
+    assert_eq!(live_objects(&art(&pair, copying(), 0).0), 0);
+    let around = |inner: Node| Node::group(NodeId(22), vec![Arc::new(inner)]);
+    assert_eq!(live_objects(&art(&around(with_effect(pair, copying())), offset_10(), 0).0), 0);
+
+    // The square beside a refused blend in an inner group takes the effects of both groups.
+    let beside = Node::group(NodeId(23), vec![Arc::new(square_at_100()), Arc::new(squares_blend(30))]);
+    let nested = art(&around(with_effect(beside, offset_10())), offset_10(), 0).0;
+    assert_eq!(counts(&nested), (1, 2, 0));
+    assert_eq!(paths_and_rest(&nested).0.iter().filter(|p| (p.width() - 140.0).abs() < 1e-6).count(), 1);
+
+    // An empty group in another group that has the id of the blend stays empty.
+    let same_id = Node::group(NodeId(24), vec![Arc::new(Node::group(NodeId(30), vec![]))]);
+    let beside = Node::group(NodeId(25), vec![Arc::new(same_id.clone()), Arc::new(squares_blend(30))]);
+    let kept = art(&beside, offset_10(), 0).0;
+    assert_eq!(kept.children().unwrap().as_slice(), [Arc::new(same_id), Arc::new(squares_blend(30))]);
+}
+
+/// An envelope or a repeat in a group with a geometry effect stays as it is when the generation budget
+/// refuses it, and the square beside it takes the effect. With room, neither stays live.
+#[test]
+fn a_refused_envelope_or_repeat_in_a_group_with_an_effect_stays_live() {
+    use vectorcraft_doc::live::{MAX_GENERATED, with_generation_budget};
+
+    let mut kinds = 0;
+    for (what, live) in live_kinds(300.0) {
+        if !matches!(live.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
+            continue;
+        }
+        kinds += 1;
+        let group = with_effect(Node::group(NodeId(20), vec![Arc::new(square_at_100()), Arc::new(live.clone())]), offset_10());
+        let art = |limit| with_generation_budget(limit, || evaluate_container(None, &group).unwrap());
+        let refused = art(0);
+        let [square, kept] = refused.children().unwrap().as_slice() else { panic!("{what}: a square and the live object") };
+        assert_eq!(kept.as_ref(), &live, "{what}");
+        assert!((square.geometric_bounds().unwrap().width() - 120.0).abs() < 1e-6, "{what}: the square is offset");
+        assert_eq!(live_objects(&art(MAX_GENERATED)), 0, "{what}");
+    }
+    assert_eq!(kinds, 2);
+}
+
+/// A blend that the generation budget refuses keeps the type and symbol instances it blends, also where
+/// the group around it clips to type with a fill or stroke.
+#[test]
+fn a_refused_blend_keeps_the_objects_it_blends() {
+    use vectorcraft_doc::live::{is_live, with_generation_budget};
+
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut blend = squares_blend(30);
+    let NodeKind::Blend { children, .. } = &mut blend.kind else { panic!("a blend") };
+    children[0] = Arc::new(effect_order_type(false));
+    children[1] = Arc::new(instance_of(31, "s"));
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let plain = Node::group(NodeId(20), vec![Arc::new(square_at_100()), Arc::new(blend.clone())]);
+    let mut clip = type_h();
+    clip.set_clipping_path(true);
+    let clipped = |clip| Node::new(NodeId(21), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(blend.clone())], clip: true });
+    let filled = clipped(clip.clone());
+    let NodeKind::Text(text) = &mut clip.kind else { panic!("clipping type") };
+    for run in &mut text.runs {
+        (run.style.stroke, run.style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
+    }
+    for (what, group) in [("a group", plain), ("a filled clip", filled), ("a stroked clip", clipped(clip))] {
+        let art = with_generation_budget(0, || evaluate_container(Some(&doc), &with_effect(group, offset_10())).unwrap());
+        let mut kept = vec![];
+        art.walk(&mut |c| {
+            if is_live(c) {
+                kept.push(c.clone());
+            }
+        });
+        assert_eq!(kept, std::slice::from_ref(&blend), "{what}");
+    }
+}
+
+/// A Transform effect that moves a group leaves a blend that the generation budget refuses, and the symbol
+/// instances it blends, where they are.
+#[test]
+fn a_group_transform_moves_the_square_but_keeps_a_refused_blend_in_place() {
+    use vectorcraft_doc::live::with_generation_budget;
+
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let mut blend = squares_blend(30);
+    let NodeKind::Blend { children, .. } = &mut blend.kind else { panic!("a blend") };
+    children[0] = Arc::new(instance_of(31, "s"));
+    let mut other = instance_of(32, "s");
+    other.transform(craft_geom::Affine::translate((200.0, 0.0)), vectorcraft_doc::Scaling::default());
+    children[1] = Arc::new(other);
+    let square = square_at_100();
+    let group = Node::group(NodeId(20), vec![Arc::new(square.clone()), Arc::new(blend.clone())]);
+    let group = with_effect(group, effect("distort.transform", serde_json::json!({"moveH": 50, "copies": 0})));
+
+    let art = with_generation_budget(0, || evaluate_container(Some(&doc), &group).unwrap());
+    let [moved, kept] = art.children().unwrap().as_slice() else { panic!("a square and a blend") };
+    assert_eq!(kept.as_ref(), &blend);
+    let dx = moved.geometric_bounds().unwrap().x0 - square.geometric_bounds().unwrap().x0;
+    assert!((dx - 50.0).abs() < 1e-6, "the square moves by 50 pt, got {dx}");
 }
 
 /// A blend refused inside a nested instance stays live in the outer instance's drawn art.
@@ -10977,6 +11338,111 @@ fn a_compound_shape_takes_part_as_one_shape_under_the_effect_of_a_group() {
     let drawn = evaluate_container(None, &moved).unwrap();
     let art = drawn.children().unwrap()[0].children().unwrap();
     assert_eq!(art.iter().filter(|c| c.appearance.items.iter().any(paints)).count(), 2, "the fill and the stroke");
+}
+
+/// A distorted image in a group with a Transform effect adds no shape to a Pathfinder operation or a
+/// compound shape: the group gives the shapes, and each result has the area, that it has without the
+/// image. The image covers the squares, so its outline would change every result.
+#[test]
+fn a_distorted_image_in_a_group_with_an_effect_adds_no_shape() {
+    let square = |id| sq(id, 5.0, Color::rgb(0.0, 0.0, 1.0));
+    let with = moved_group(vec![square(2), crate::tests::distorted_warp_test_image(3)], 0.0, 4.0);
+    let without = moved_group(vec![square(2)], 0.0, 4.0);
+    let boxes = |n: &Node| member_leaves(None, n, None).iter().map(|l| l.geometric_bounds().unwrap()).collect::<Vec<_>>();
+    assert_eq!(boxes(&with), boxes(&without));
+    assert_eq!(boxes(&with).len(), 1);
+
+    let back = sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0));
+    let areas = |front: &Node, op: &str| {
+        let group = with_effect(Node::group(NodeId(41), vec![back.clone(), Arc::new(front.clone())]), effect(op, serde_json::json!({})));
+        pathfinder_children(None, &group, None).unwrap().iter().map(|c| shape_area(c)).collect::<Vec<_>>()
+    };
+    let same = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01);
+    for op in ["pathfinder.add", "pathfinder.subtract"] {
+        let (got, want) = (areas(&with, op), areas(&without, op));
+        assert!(!want.is_empty() && same(&got, &want), "{op}: {got:?}, without the image {want:?}");
+    }
+
+    let compound = |front: &Node| {
+        let mut front = front.clone();
+        front.extras_mut().shape_mode = ShapeMode::Subtract;
+        let mut shape = Node::group(NodeId(10), vec![back.clone(), Arc::new(front)]);
+        shape.extras_mut().compound_shape = true;
+        let leaves = member_leaves(None, &Node::group(NodeId(11), vec![Arc::new(shape)]), None);
+        leaves.iter().map(shape_area).collect::<Vec<_>>()
+    };
+    let (got, want) = (compound(&with), compound(&without));
+    assert!(!want.is_empty() && same(&got, &want), "compound shape: {got:?}, without the image {want:?}");
+}
+
+/// An image that a Warp effect of its group bends adds no shape either, distorted or not, also with the
+/// hook that the app gives: the pieces it is cut into are not shapes. The square covers the image, so
+/// the effect bends it alike with and without the image.
+#[test]
+fn a_warped_image_in_a_group_adds_no_shape() {
+    let doc = Document::new(100.0, 100.0);
+    let app_hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(-10.0, -10.0, 60.0, 50.0)), look));
+    let arc = |members| with_effect(Node::group(NodeId(40), members), effect("warp.arc", serde_json::json!({"bend": 50})));
+    let plain = crate::tests::warp_test_image(3);
+    let without = arc(vec![square.clone()]);
+    for image in [plain.clone(), crate::tests::distorted_warp_test_image(3)] {
+        let with = arc(vec![square.clone(), image.clone()]);
+        for hook in [None, Some(&app_hook as OutlineHook)] {
+            let boxes = |n: &Node| member_leaves(Some(&doc), n, hook).iter().map(|l| l.geometric_bounds().unwrap()).collect::<Vec<_>>();
+            let what = format!("distorted: {}, hook: {}", image.is_distorted_image(), hook.is_some());
+            assert_eq!(boxes(&with), boxes(&without), "{what}");
+            assert_eq!(boxes(&with).len(), 1, "{what}");
+        }
+    }
+
+    // The pieces that the group draws show no shape, and are still part of the region in a clipping path.
+    let drawn = evaluate_container(Some(&doc), &arc(vec![plain])).unwrap();
+    let mut pieces = 0;
+    drawn.walk(&mut |c| pieces += usize::from(c.warp_piece_image().is_some()));
+    assert!(pieces > 0);
+    let shows = |region| in_region(region, || has_visible_geometry(Some(&doc), &drawn, None, &SymbolNodes::default(), false));
+    assert_eq!([false, true].map(shows), [false, true]);
+
+    // A square put into one of the pieces takes part, and so does a piece with a fill.
+    let mut edited = None;
+    drawn.walk(&mut |c| edited = edited.take().or_else(|| c.warp_piece_image().map(|_| c.clone())));
+    let mut edited = edited.unwrap();
+    assert!(member_leaves(Some(&doc), &edited, None).is_empty());
+
+    let mut hidden = edited.clone();
+    let mut extra = sq(4, 0.0, Color::BLACK);
+    Arc::make_mut(&mut extra).visible = false;
+    hidden.children_mut().unwrap().insert(1, extra);
+    assert!(member_leaves(Some(&doc), &hidden, None).is_empty());
+
+    let mut unpainted = edited.clone();
+    let none_fill = AppearanceItem::Fill(FillLayer::new(Paint::None));
+    unpainted.appearance.items.push(none_fill.clone());
+    let clip = unpainted.clipping_path_index().unwrap();
+    Arc::make_mut(&mut unpainted.children_mut().unwrap()[clip]).appearance.items.push(none_fill);
+    assert!(member_leaves(Some(&doc), &unpainted, None).is_empty());
+
+    let mut filled = edited.clone();
+    filled.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    assert_eq!(member_leaves(Some(&doc), &filled, None).len(), 1);
+    edited.children_mut().unwrap().push(sq(4, 0.0, Color::BLACK));
+    assert!(member_leaves(Some(&doc), &edited, None).iter().any(|l| l.id == NodeId(4)));
+}
+
+/// Expanded pieces of a warped image that a clipping path unites with a Pathfinder effect are still the
+/// region it clips to.
+#[test]
+fn a_clipping_path_that_unites_the_pieces_of_a_warped_image_keeps_its_region() {
+    let doc = Document::new(100.0, 100.0);
+    let warped = with_effect(Node::group(NodeId(40), vec![crate::tests::warp_test_image(3)]), effect("warp.arc", serde_json::json!({"bend": 50})));
+    let drawn = evaluate_container(Some(&doc), &warped).unwrap();
+    let clip = with_effect(Node::group(NodeId(41), vec![Arc::new(drawn)]), effect("pathfinder.add", serde_json::json!({})));
+    let (region, _) = crate::clip::clip_outline(&clip).unwrap();
+    // The image is 40 pt wide and high.
+    let shown = craft_geom::Shape::area(&region).abs();
+    assert!(shown > 800.0, "{shown}");
 }
 
 /// The one shape has the area that the shape modes of the members make. The compound shape's own Offset

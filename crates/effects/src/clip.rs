@@ -325,14 +325,14 @@ pub fn clip_paint_effects(n: &Node) -> Vec<Node> {
 
 /// Clipping path `clip`, a path, a compound path or type, without the raster effects that paint only
 /// inside the clip: those of its own fills, and those of a path or compound path itself when none of
-/// its strokes paint ([`Node::clip_paint`]). Its geometry effects stay, as they reshape the region it
+/// its strokes paint ([`Node::strokes_as_clip`]). Its geometry effects stay, as they reshape the region it
 /// clips to. Any other object is unchanged.
 pub fn without_clipped_raster(clip: &Node) -> std::borrow::Cow<'_, Node> {
     let raster = |e: &vectorcraft_doc::Effect| !crate::raster_effects(std::slice::from_ref(e)).is_empty();
     let leaf = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let paints_rows = leaf || matches!(clip.kind, NodeKind::Text(_));
     let fills = paints_rows && clip.appearance.items.iter().any(|i| i.is_fill() && i.effects().iter().any(raster));
-    let own = leaf && clip.appearance.effects.iter().any(raster) && clip.clip_paint().stroke.is_none();
+    let own = leaf && clip.appearance.effects.iter().any(raster) && !clip.strokes_as_clip();
     if !fills && !own {
         return std::borrow::Cow::Borrowed(clip);
     }
@@ -392,7 +392,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     m.appearance.items.clone_from(&n.appearance.items);
     m.appearance.contents_index = n.appearance.contents_index;
     m.knockout = n.knockout;
-    crate::reshape::move_clip_appearance(n, &mut m, &mut inner);
+    crate::reshape::move_clip_appearance(n.extras().clip_wrapper, &mut m, &mut inner);
     m.children_mut()?.insert(background, std::sync::Arc::new(inner));
     Some(m)
 }
@@ -990,7 +990,7 @@ fn keep_clipping_path(n: &mut Node) {
 fn expand_level(n: &Node, region: bool, reserve: &dyn Fn(usize) -> bool) -> Option<Node> {
     use vectorcraft_doc::live::{Hooks, expanded_group_hooks, is_live};
 
-    let expands = is_live(n) || (n.is_distorted_image() && n.appearance.items.is_empty() && n.appearance.effects.is_empty());
+    let expands = is_live(n) || crate::reshape::is_plain_distorted_image(n);
     let hooks =
         Hooks { outline: Some(&crate::reshape::outline_text), clipping: region, without_masks: region, reserve: Some(reserve), ..Default::default() };
     expands.then(|| expanded_group_hooks(n, hooks))
@@ -1172,6 +1172,16 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     // The paths of a compound path draw with the compound path's fills and strokes, and stay paths.
     let compound = matches!(n.kind, NodeKind::Compound { .. });
     let mut members = clip_members(n);
+    // The effects of a group or layer that reshape its members, below, take the members as drawn for
+    // them: an Outline Stroke effect takes the outside of letters and the strokes of paths. Effects
+    // that reshape the overlap of the members take it as one path, without the members' strokes.
+    let outlined = container.then(|| {
+        if crate::reshape::reshapes_overlap(n) {
+            crate::reshape::OutlinedMembers::suspend()
+        } else {
+            crate::reshape::OutlinedMembers::enter(&n.appearance.effects)
+        }
+    });
     while let Some((i, c)) = members.next() {
         if !take() {
             let takes = |c: &Node| clip_takes_geometry(c, items && !compound) || (reshaped && live_member_has(c, &live_source_has_effects));
@@ -1187,6 +1197,7 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
             return None;
         }
     }
+    drop(outlined);
     if items && let Some(p) = transform_art_pieces(m.as_ref().unwrap_or(n)) {
         return Some(p);
     }
@@ -1238,11 +1249,13 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     // clips by its members' overlap has its effects reshape that overlap, below, so copies an
     // effect makes of its members are not intersected with each other. The evaluation gives a
     // placed document as its art, so those among the members are given as their frames first, and
-    // type without the bars that it does not clip by.
+    // type without the bars that it does not clip by. What the clipping type of a clip group in it
+    // paints would become art beside that clip group, so it is left out.
     if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !cur.clips_by_overlap() {
         let letters = crate::without_bars(cur);
-        let framed = letters.with_placed_frames(Some(&crate::reshape::clipping_glyph_region));
-        if let Some(e) = crate::group::evaluate_container(None, framed.as_ref().unwrap_or(&letters)) {
+        let regions = crate::reshape::clipping_by_type_regions(&letters);
+        let framed = regions.with_placed_frames(Some(&crate::reshape::clipping_glyph_region));
+        if let Some(e) = crate::group::evaluate_container(None, framed.as_ref().unwrap_or(&regions)) {
             // The crop marks that its copies carry clip nothing.
             return Some(crate::without_carried_marks(&e).into_owned());
         }

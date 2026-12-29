@@ -48,20 +48,39 @@ pub struct ToolRows {
     pub fields: DialogFields,
     /// Saves the values the user changed.
     pub save: SaveOptions,
+    /// Whether a panel section keeps the plain headings, because captions under two of them read the same or need them.
+    /// A heading with a check box is a switch, and a panel section always shows it.
+    pub headings: bool,
 }
 
 impl ToolRows {
+    /// `params` with the values `fields`, which `save` saves. A panel section shows them without their headings.
+    pub fn new(params: Vec<Param>, fields: DialogFields, save: SaveOptions) -> Self {
+        ToolRows { params, fields, save, headings: false }
+    }
+
+    /// The rows with their headings in a panel section too.
+    pub fn with_headings(mut self) -> Self {
+        self.headings = true;
+        self
+    }
+
     /// `params` over the saved options of `tool`, which `tool.setOption` sets.
     pub fn of(app: &VectorcraftApp, tool: &str, params: Vec<Param>) -> Self {
         let options = app.session().tool_options_of(tool);
         let fields = options.as_object().map(|options| form::fields_of(&params, options)).unwrap_or_default();
-        ToolRows { params, fields, save: set_options }
+        Self::new(params, fields, set_options)
     }
 
-    /// The rows as a panel section shows them: without the dialog's headings and notes, and with no room for the caption
-    /// of a row that has none.
+    /// The rows as a panel section shows them: without the dialog's notes, with its headings only if the rows need them
+    /// ([`Self::with_headings`]), and with no room for the caption of a row that has none.
     pub fn in_panel(mut self) -> Self {
-        self.params.retain(|row| !matches!(row.kind, ParamKind::Section | ParamKind::ReadOnlyText { .. }));
+        let headings = self.headings;
+        self.params.retain(|row| match row.kind {
+            ParamKind::Section => headings,
+            ParamKind::ReadOnlyText { .. } => false,
+            _ => true,
+        });
         self.params = self.params.into_iter().map(|row| if row.label.as_str().is_empty() { row.full_width() } else { row }).collect();
         self
     }

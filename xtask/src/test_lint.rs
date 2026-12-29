@@ -280,6 +280,9 @@
 //! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
 //! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
 //!
+//! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
+//! so the command runs with its default and gives no error ([`ignored_type`]).
+//!
 //! `random-source` also reads code that ships: a key, a salt, a token or a hash made from the time or the
 //! process id, and a read of the system's random numbers whose error is dropped ([`random_source`]).
 //!
@@ -291,6 +294,12 @@
 //!   ([`lost_setting`]).
 //! - `dropped-notes`: a command that loads a native file without the notes about what the file lost
 //!   ([`dropped_notes`]).
+//!
+//! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
+//! the typing in progress ([`param_in_edit`]).
+//!
+//! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
+//! `label()` of its choices without `tl!` ([`english_label`]).
 //!
 //! One rule reads all the code at every run, and fails on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
@@ -354,6 +363,7 @@ mod dropped_parse;
 mod dropped_refusal;
 mod effect_params;
 mod empty_maximum;
+mod english_label;
 mod exact_rounding;
 mod export_date;
 mod fill_presence;
@@ -367,6 +377,7 @@ mod hand_caption;
 mod held_wait;
 pub mod icons;
 mod idle_frame;
+mod ignored_type;
 mod inexact_turn;
 mod last_by_name;
 mod link_time;
@@ -381,6 +392,7 @@ mod os_paths;
 mod paired_search;
 mod panel_dialog;
 mod parallel;
+mod param_in_edit;
 mod path_slash;
 mod path_word;
 mod plugin_time;
@@ -543,10 +555,13 @@ pub enum Rule {
     CopiedFile,
     ThreadSpawn,
     DroppedRefusal,
+    IgnoredType,
     RandomSource,
     PathSlash,
     LostSetting,
+    ParamInEdit,
     DroppedNotes,
+    EnglishLabel,
     IdleFrame,
 }
 
@@ -634,10 +649,13 @@ impl Rule {
         Rule::CopiedFile,
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
+        Rule::IgnoredType,
         Rule::RandomSource,
         Rule::PathSlash,
         Rule::LostSetting,
+        Rule::ParamInEdit,
         Rule::DroppedNotes,
+        Rule::EnglishLabel,
         Rule::IdleFrame,
     ];
 
@@ -725,10 +743,13 @@ impl Rule {
             Rule::CopiedFile => "copied-file",
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
+            Rule::IgnoredType => "ignored-type",
             Rule::RandomSource => "random-source",
             Rule::PathSlash => "path-slash",
             Rule::LostSetting => "lost-setting",
+            Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::EnglishLabel => "english-label",
             Rule::IdleFrame => "idle-frame",
         }
     }
@@ -932,11 +953,17 @@ impl Rule {
             Rule::ThreadSpawn => {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
             }
+            Rule::IgnoredType => {
+                "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine, or `opt_text` and `opt_bool` in the interface: they give an error for a value of another type. If the value was checked before, say where in an allow comment"
+            }
             Rule::DroppedRefusal => {
                 "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
             }
             Rule::RandomSource => {
                 "take the value from `getrandom::fill` or `getrandom::u64`, and give the caller the error when the system has no random numbers"
+            }
+            Rule::ParamInEdit => {
+                "read and check the param before the edit, and use the value inside it: the edit ends typing in progress first, so a param refused inside it leaves the typing as an undo step of its own"
             }
             Rule::PathSlash => "replace the `\\` only where `cfg!(windows)`: on other systems it is a character of a file's name",
             Rule::LostSetting => {
@@ -944,6 +971,9 @@ impl Rule {
             }
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
+            }
+            Rule::EnglishLabel => {
+                "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
             }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
         }
@@ -1046,7 +1076,8 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting` and `dropped-notes`, which read the code that ships too.
+/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes` and
+/// `english-label`, which read the code that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1061,7 +1092,9 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::RandomSource
             | Rule::PathSlash
             | Rule::LostSetting
+            | Rule::ParamInEdit
             | Rule::DroppedNotes
+            | Rule::EnglishLabel
             | Rule::IdleFrame
     )
 }
@@ -3748,10 +3781,13 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
+    hits.extend(ignored_type::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
     hits.extend(path_slash::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(param_in_edit::hits(&file, inherited_cfgs));
+    hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

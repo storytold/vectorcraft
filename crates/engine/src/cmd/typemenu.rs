@@ -156,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste without Formatting",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{center?, dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the default character style (one run) and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
+            "{center?, artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the default character style (one run) and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
             has_clipboard,
             paste_plain
         ),
@@ -2700,6 +2700,8 @@ fn strip_formatting(n: &mut vectorcraft_doc::Node) {
 }
 
 fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
+    // Showing merged colors copies each object's mask.
+    s.clipboard.check_mask_copies(1)?;
     let saved = s.clipboard.nodes.clone();
     // Pasted colors linked to a swatch merged with the document's show its color, so a pasted pie's legend labels take
     // the contrast of the wedges as pasted. A `swatchConflict` the paste refuses is left to its error.

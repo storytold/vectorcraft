@@ -220,14 +220,16 @@ fn a_scale_that_looks_like_a_reversal_keeps_the_current_point() {
     }
 }
 
-/// A path reversed and moved or evenly scaled between two events of the tool keeps its current point, also where its
-/// corners would fit a quarter turn with an uneven scale.
+/// A path reversed and moved, evenly scaled or turned between two events of the tool keeps its current point, also
+/// where its corners would fit a quarter turn or a mirror with an uneven scale.
 #[test]
 fn a_reversed_and_moved_or_scaled_corner_keeps_its_current_point() {
     let clicks = [(100.0, 100.0, true), (200.0, 100.0, true), (200.0, 300.0, true)];
     for (command, params, left) in [
         ("object.move", json!({"dx": 40, "dy": 0}), [(240.0, 100.0, true), (140.0, 100.0, true)]),
         ("object.scale", json!({"sx": 50, "sy": 50, "origin": [0, 0]}), [(100.0, 50.0, true), (50.0, 50.0, true)]),
+        // Half a turn at half the size.
+        ("object.transform", json!({"matrix": [-0.5, 0, 0, -0.5, 500, 500]}), [(400.0, 450.0, true), (450.0, 450.0, true)]),
     ] {
         let mut s = drawing(&clicks);
         run(&mut s, "path.reverse");

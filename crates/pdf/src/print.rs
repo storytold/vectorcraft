@@ -31,6 +31,7 @@ mod depth;
 mod layout;
 mod plates;
 mod settings;
+mod tiles;
 mod tiling;
 
 use std::borrow::Cow;
@@ -355,6 +356,8 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
     {
         return SeparationLosses::default();
     }
+    // Placed art can have another box, and the type that shows a symbol inline keeps its layout.
+    doc.keep_inline_sizes_of(&doc.clone());
     let held: i128 = doc.layers.iter().map(|n| n.count_with_masks() as i128).sum();
     let mut placing = Placing {
         holders,
@@ -1208,10 +1211,19 @@ pub struct PrintPlan<'a> {
 pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>, PdfError> {
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let set = &opts.settings;
-    let job = Job::new(doc, set, opts.postscript)?;
+    let mut job = Job::new(doc, set, opts.postscript)?;
+    let mut overprinting_tiles = BTreeSet::new();
+    if opts.postscript
+        && set.output.mode == OutputMode::Separations
+        && let Some((copied, names)) = tiles::overprinting_tiles(&job.doc)
+    {
+        job.doc = Cow::Owned(copied);
+        overprinting_tiles = names;
+    }
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
-    let sep = Separator::new(&job.doc, set, opts.postscript);
+    let mut sep = Separator::new(&job.doc, set, opts.postscript);
+    sep.overprinting_tiles = overprinting_tiles;
     let inks: Vec<_> = (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).collect();
     let process_images = sep.psd_process_images(inks.iter().filter(|i| !i.spot).map(|i| i.name.as_str())).map_err(|_| PdfError::Cancelled)?;
     let plates: Vec<Document> = inks.into_iter().map(|i| sep.plate_cancellable(&i.name, &process_images)).collect::<Result<_, _>>()?;

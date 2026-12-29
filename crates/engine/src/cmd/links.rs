@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; each linked file whose embedded CMYK profile can't be used, by its name]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. The own fills and strokes of a group or layer around a placed document become paths among its members, so they do not paint the editable art; where they can't (such as under an effect that reshapes the members), the document stays linked, and the command fails when nothing else is embedded; one in a symbol, pattern or other stored art is embedded all the same, with a warning when the paint can't become paths there. One undo step → {embedded: [ids], missing: [ids], leftLive?: [placed documents that stay linked for the paint of a group around them], warnings?: [that some stay for that; spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; each linked file whose embedded CMYK profile can't be used, by its name]}",
             has_doc,
             embed
         ),
@@ -2282,6 +2282,60 @@ impl ShownInks {
             Ok(None) | Err(_) => blob,
         }
     }
+}
+
+/// `d` as a file that stores only the previews of its linked images holds it. Where linked objects
+/// show one CMYK image both through the document's profile and through the one its file embeds, each
+/// way of showing it has an image with a preview of its own: the objects that show it through the
+/// embedded profile get a copy of the image, its key with a copy number ([`matches_image_key`]).
+/// An image whose pixels `d` does not have stays as it is, and one whose previews can't both be made,
+/// such as for lack of memory, is stored whole.
+pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
+    if d.color_mode == ColorMode::Cmyk || d.images.values().all(|b| b.proxy.is_none()) {
+        return Cow::Borrowed(d);
+    }
+    let stored = with_brush_art(d);
+    // By key: whether an object shows the image through the document's profile, and through its own.
+    let mut shown: BTreeMap<&str, [bool; 2]> = BTreeMap::new();
+    stored.visit_images(|n, im| {
+        shown.entry(im.key.as_str()).or_default()[usize::from(n.extras().embedded_profile)] = true;
+    });
+    shown.retain(|_, ways| *ways == [true; 2]);
+    if shown.is_empty() {
+        return Cow::Borrowed(d);
+    }
+    let linked = stored.linked_only_images();
+    let mut out: Option<Document> = None;
+    for key in shown.into_keys().filter(|key| linked.contains(*key)) {
+        let Some(blob) = d.images.get(key).filter(|b| b.proxy.is_some() && !b.is_proxy() && shows_inks(b)) else { continue };
+        let [plain, own] =
+            [false, true].map(|own| fileio::preview_with_clip(ShownInks::in_document(d, own).preview(ImageBlob { proxy: None, ..blob.clone() })));
+        if plain.proxy == own.proxy && plain.proxy.is_some() {
+            if plain.proxy != blob.proxy {
+                out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), plain);
+            }
+            continue;
+        }
+        let out = out.get_or_insert_with(|| d.clone());
+        if plain.proxy.is_none() || own.proxy.is_none() {
+            out.images.insert(key.to_owned(), ImageBlob { proxy: None, ..blob.clone() });
+            continue;
+        }
+        let Some(copy) = (2..).map(|n: u32| format!("{key} {n}")).find(|copy| !out.images.contains_key(copy)) else { continue };
+        out.images.insert(key.to_owned(), plain);
+        out.images.insert(copy.clone(), own);
+        editing_brush_art(out, |d| {
+            d.edit_nodes_where(
+                |n| matches!(&n.kind, NodeKind::Image(im) if im.key == key) && n.extras().embedded_profile,
+                |n| {
+                    if let NodeKind::Image(im) = &mut n.kind {
+                        im.key.clone_from(&copy);
+                    }
+                },
+            );
+        });
+    }
+    out.map_or(Cow::Borrowed(d), Cow::Owned)
 }
 
 /// The linked image file `bytes` (read from `path`, when there is one): a DCS file's plates, else its
@@ -4907,7 +4961,7 @@ fn other_instances(doc: &Document, base: LinkBase, ids: &[NodeId], there: impl F
 
 /// How the new file takes the image's place this time (default: its Placement Options).
 fn preserve_param(p: &Value, command: &str) -> Result<Option<Preserve>> {
-    let Some(v) = str_param(p, "preserve") else { return Ok(None) };
+    let Some(v) = text_param(p, "preserve", command)? else { return Ok(None) };
     let preserve = Preserve::from_id(v);
     preserve.map(Some).ok_or_else(|| bad(command, format!("preserve `{v}` is not transforms|bounds|fileDimensions|fit|fill")))
 }
@@ -5546,11 +5600,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 fn list_with_plates(s: &Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
     const C: &str = "links.list";
     let st = s.doc()?;
-    let show = str_param(p, "show").unwrap_or("all");
+    let show = text_param(p, "show", C)?.unwrap_or("all");
     if !matches!(show, "all" | "missing" | "modified" | "embedded") {
         return Err(bad(C, format!("show `{show}`: all, missing, modified or embedded")));
     }
-    let sort = str_param(p, "sort");
+    let sort = text_param(p, "sort", C)?;
     if let Some(x) = sort.filter(|x| !matches!(*x, "name" | "kind" | "status" | "size")) {
         return Err(bad(C, format!("sort `{x}`: name, kind, status or size")));
     }
@@ -6183,6 +6237,9 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     drop(doc);
+    // Placed documents whose art a fill or stroke of a group around them would paint.
+    let mut left: Vec<NodeId> = vec![];
+    let mut painted_over = false;
     if !done.is_empty() || !documents.is_empty() {
         s.edit("Embed", |d, _| {
             editing_brush_art(d, |d| {
@@ -6211,6 +6268,15 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                         store_image(d, &img.key, img.blob, false);
                     }
                 }
+                // A placed document in a clipping path keeps its frame as the clipping region.
+                let reshaped: Vec<_> = documents.iter().copied().filter(|id| !d.stored_in_clipping_path(*id)).collect();
+                let limit = vectorcraft_doc::live::max_generated();
+                let kept = vectorcraft_flatten::own_paint::before_leaving(d, &reshaped, limit)?;
+                painted_over = vectorcraft_flatten::own_paint::before_stored_targets(d, &reshaped, limit);
+                (left, documents) = documents.iter().partition(|id| kept.contains(*id));
+                if !left.is_empty() && documents.is_empty() && done.is_empty() {
+                    return Err(EngineError::Other(super::expand::LEFT_AS_THEY_ARE.into()));
+                }
                 documents.iter().try_for_each(|id| super::place::document::expand(d, *id, &mut warnings, C))?;
                 super::intertwine::check_placed(d, &documents, C)
             })
@@ -6219,6 +6285,13 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     done.extend(documents);
     warnings.extend(profile_notes.warnings());
     let mut out = json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) });
+    if !left.is_empty() {
+        warnings.push(super::expand::LEFT_AS_THEY_ARE.into());
+        out["leftLive"] = json!(ids_json(&left));
+    }
+    if painted_over {
+        warnings.push(vectorcraft_flatten::own_paint::PAINTED_OVER.into());
+    }
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
@@ -6324,10 +6397,21 @@ fn converted_colors(blob: &vectorcraft_doc::ImageBlob, written: &vectorcraft_doc
     shown.collect()
 }
 
+/// The formats Unembed can name from a stored image's MIME type.
+fn stored_formats() -> impl Iterator<Item = &'static fileio::Format> {
+    fileio::FORMATS.iter().filter(|f| f.raster)
+}
+
+/// The extensions Unembed can add to a file name, including its PNG fallback.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn stored_extensions() -> impl Iterator<Item = &'static str> {
+    stored_formats().filter_map(|f| f.extensions.first().copied()).chain(std::iter::once("png"))
+}
+
 /// The extension of the format embedded image `blob` is stored in (PNG for one Unembed doesn't
 /// name).
 fn stored_extension(blob: &vectorcraft_doc::ImageBlob) -> &'static str {
-    fileio::FORMATS.iter().find(|f| f.raster && f.mime == blob.mime).map_or("png", |f| f.extensions.first().copied().unwrap_or("png"))
+    stored_formats().find(|f| f.mime == blob.mime).and_then(|f| f.extensions.first().copied()).unwrap_or("png")
 }
 
 /// The bytes of embedded image `blob` in the format of extension `ext`: its own buffer when it is
@@ -6344,8 +6428,11 @@ fn with_unembed_extension(path: &str, ext: &str) -> String {
 
 /// The file `links.unembed {id, path}` writes embedded image `id` of the active document to: `path`
 /// with the extension of the format the image is stored in added when `path` has none. `None` when
-/// `id` is not an embedded image there.
+/// `path` is blank or `id` is not an embedded image there.
 pub fn unembed_path(s: &Session, id: u64, path: &str) -> Option<String> {
+    if path.trim().is_empty() {
+        return None;
+    }
     let st = s.doc().ok()?;
     let doc = with_brush_art(&st.doc);
     let im = image_of(&doc, NodeId(id)).filter(|im| im.link.is_none())?;
@@ -6379,6 +6466,9 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     let stored = stored_extension(blob);
     let path = str_param(p, "path");
     let ext = match path.map(fileio::extension) {
+        _ if path.is_some_and(|path| path.trim().is_empty()) => {
+            return Err(bad(C, "`path` is empty: give a file path, or leave it out for `dataBase64`"));
+        }
         Some(e) if UNEMBED_EXTS.contains(&e.as_str()) => e,
         Some(e) if !e.is_empty() => return Err(bad(C, format!("can't write .{e} images: use .png, .jpg, .gif, .webp, .tif or .bmp"))),
         _ => stored.to_string(),

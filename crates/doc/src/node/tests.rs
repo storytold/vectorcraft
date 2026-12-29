@@ -520,6 +520,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     repeater_choice: None,
     stroke_scale: None,
     keep_box_angle: false,
+    start_corner_axes: false,
 };
 
 #[test]
@@ -2385,6 +2386,69 @@ fn crop_marks_alone_make_a_type_frame_drawn() {
         assert_eq!(n.clip_paint().background.is_some(), drawn, "{what}, behind clipping type");
         n.visible = false;
         assert!(n.clip_paint().background.is_none(), "{what}, behind hidden clipping type");
+    }
+}
+
+/// Visible Crop Marks on a clipping path or on clipping type without a stroke give a part over the
+/// clipped art that draws the marks alone, with the effects that reshape the object and none that paint.
+#[test]
+fn crop_marks_alone_draw_over_the_art_that_an_object_clips() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let black = || Paint::solid(Color::BLACK);
+    let square = |fill| {
+        let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::basic(fill, Paint::None, 0.0));
+        n.set_clipping_path(true);
+        n
+    };
+    let style = crate::CharStyle { fill: black(), ..Default::default() };
+    let letters = Node::new(NodeId(4), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "H", style))));
+    let cases = [("an unpainted path", square(Paint::None)), ("a filled path", square(black())), ("filled letters", letters)];
+    for (what, mut n) in cases {
+        n.appearance.effects = vec![effect("distort.transform", true), effect("rasterize", true), effect(crate::marks::CROP_MARKS, false)];
+        n.appearance.set_contents_at(1);
+        let hidden = n.clip_paint();
+        assert!(hidden.stroke.is_none(), "{what}: hidden Crop Marks draw nothing");
+        n.appearance.effects[2].visible = true;
+        let paint = n.clip_paint();
+        let marks = paint.stroke.unwrap_or_else(|| panic!("{what}: the marks draw"));
+        let fill = hidden.fill.map(|mut part| {
+            part.appearance.effects.truncate(2);
+            part
+        });
+        assert_eq!(paint.fill, fill, "{what}: only the visible Crop Marks leave the fill");
+        if matches!(n.kind, NodeKind::Text(_)) {
+            let _frames = crate::marks::MarkedFramesLeftOut::enter();
+            let paint = n.clip_paint();
+            assert!(paint.stroke.is_none(), "{what}: the marks are left out");
+            assert_eq!(paint.fill, fill, "{what}: the fill still draws without marks");
+        }
+        assert!(matches!(marks.kind, NodeKind::Path { .. }), "{what}: no letters are drawn again");
+        assert_eq!(marks.geometric_bounds(), n.geometric_bounds(), "{what}");
+        assert!(marks.appearance.fill_paint().is_none(), "{what}: the fill stays in the clip");
+        let ids: Vec<&str> = marks.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["distort.transform", crate::marks::CROP_MARKS], "{what}");
+        assert!(!n.strokes_as_clip(), "{what}: no stroke paints");
+        assert_eq!(marks.is_clipping_path(), n.is_clipping_path(), "{what}");
+        // A piece of a clipping path keeps its own part in the group of the pieces.
+        let mut unmarked = square(black());
+        unmarked.id = NodeId(6);
+        unmarked.appearance.effects.push(crate::Effect { params: serde_json::json!({"background": "white"}), ..effect("rasterize", true) });
+        let mut pieces = Node::group(NodeId(5), vec![Arc::new(n.clone()), Arc::new(unmarked)]);
+        pieces.extras_mut().clip_pieces = true;
+        pieces.appearance.effects.push(effect(crate::marks::CROP_MARKS, true));
+        let paint = pieces.clip_paint();
+        let part = paint.stroke.unwrap_or_else(|| panic!("{what}: the marks draw in a group"));
+        let group = paint.fill.expect("the fill draws in a group");
+        assert!(group.appearance.has_crop_marks(), "{what}: the fill keeps the group's marks");
+        for child in group.children().unwrap() {
+            child.walk(&mut |piece| assert!(!piece.appearance.has_crop_marks(), "{what}: the fill pieces have no marks"));
+        }
+        assert!(!part.appearance.has_crop_marks(), "{what}: the stroke omits the group's marks");
+        let members = part.children().unwrap();
+        assert_eq!(members.len(), 1, "{what}: the stroke omits the unmarked piece");
+        assert!(members[0].appearance.has_crop_marks(), "{what}: the stroke keeps the marked piece");
+        assert_eq!(part.geometric_bounds(), n.geometric_bounds(), "{what}, in a group");
+        assert!(!pieces.strokes_as_clip(), "{what}, in a group: no stroke paints");
     }
 }
 

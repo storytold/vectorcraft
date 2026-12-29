@@ -7,8 +7,8 @@ use crate::cmd::globaledit::{MeshEffect, Propagation};
 use crate::swatch_state::Delivery;
 
 use super::{
-    Arc, Document, EngineError, Interaction, LastTransform, NamedStep, NodeKind, Result, Selection, Session, TOO_DEEP, Value, cmd, deselect_hidden,
-    doc_sane, objects_in_range,
+    Arc, Document, DrawMode, EngineError, Interaction, LastTransform, NamedStep, NodeKind, Result, Selection, Session, TOO_DEEP, Value, cmd,
+    deselect_hidden, doc_sane, objects_in_range,
 };
 use crate::doc_state::{DocState, kept_from, objects_only};
 use crate::interaction::TextPlace;
@@ -1448,13 +1448,16 @@ impl Session {
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen's own interaction
     /// (an edit made outside it ends the path it draws), and for a copy made with `object.transform` during a drag that
     /// copies (it copies the document as the drag's move left it), and for `document.patch`, which
-    /// applies beneath the drag itself, keeping what the drag changed ([`cmd::patch`]): set aside, the
-    /// drag would move again what a patch wrote back as the drag had moved it. A command that settles,
+    /// applies beneath the drag itself, keeping what the drag changed ([`Session::patch_beneath`]): set
+    /// aside, the drag would move again what a patch wrote back as the drag had moved it. A command that settles,
     /// commits or cancels the interaction, or that hands the active tool actions to apply, gets it
     /// back first ([`Session::put_back_interaction`]), as it found it.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        if cmd::typing_in_progress(self) || id == cmd::patch::CMD {
+        if cmd::typing_in_progress(self) {
             return f(self);
+        }
+        if id == cmd::patch::CMD {
+            return self.patch_beneath(f);
         }
         let quick_pen = self.tool_id() == vectorcraft_tools::quickpen::ID;
         let appearance_item = self.active_appearance_item.clone();
@@ -1835,6 +1838,7 @@ impl Session {
             it.preview_warn_on_snap = false;
             it.clear_preview_commands();
         }
+        it.keep_preview_on_canvas();
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();
         // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
@@ -1997,6 +2001,50 @@ impl Session {
         self.cancel_interaction_with(false)
     }
 
+    /// Runs a patch beneath the interaction in progress. If the patch changes where the tool's
+    /// shown preview belongs, the preview runs again. The reply keeps the revision from before
+    /// that run, so it can be older than the document's revision if the preview changes the document.
+    fn patch_beneath(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        let shown = |s: &Self| {
+            let st = s.active()?;
+            let it = st.interaction.as_ref()?;
+            (it.tool_preview && !it.preview_queued).then(|| (it.id, it.doc.clone(), st.doc.clone()))
+        };
+        let before = shown(self);
+        let r = f(self);
+        if let Some((id, began, preview)) = before
+            && shown(self).is_some_and(|(now, doc, _)| now == id && !Arc::ptr_eq(&doc, &began))
+        {
+            self.preview_where_drawn(&began, &preview);
+        }
+        r
+    }
+
+    /// Runs the tool's shown preview again if the patch changes the placement of an object it
+    /// edits or a container where it drew.
+    fn preview_where_drawn(&mut self, began: &Document, preview: &Document) {
+        let mode = self.draw_mode;
+        let inside = self.draw_inside;
+        let Some(st) = self.active_mut() else { return };
+        let Some(it) = st.interaction.as_mut() else { return };
+        let Some((cmd, p)) = &it.preview else { return };
+        let containers: Vec<_> = cmd::patch::changed_child_lists(began, preview).collect();
+        let mut placed = cmd::oncanvas::edited_on_canvas(cmd, p, &it.selection);
+        if mode == DrawMode::Inside && !containers.is_empty() {
+            // Draw Inside can create a clip group that is absent from the baseline.
+            placed.extend(inside);
+        }
+        placed.extend(containers);
+        if !cmd::oncanvas::placed_anew(placed, began, &it.doc) {
+            return;
+        }
+        it.keep_preview_on_canvas();
+        let (warn_on_snap, tool_preview) = (it.preview_warn_on_snap, it.tool_preview);
+        if let Some((cmd, p)) = it.preview.clone() {
+            self.preview_again(&cmd, &p, warn_on_snap, tool_preview);
+        }
+    }
+
     /// Runs the preview `cmd` again on the document a command from outside the interaction left, and keeps its warning
     /// or error for that command's result. `tool_preview`: it is a preview of the tool's drag
     /// ([`crate::Interaction::tool_preview`]).
@@ -2150,6 +2198,17 @@ impl Session {
         self.preview_count
     }
 
+    /// Whether the preview `cmd` of a handle move, all of whose handles are on paths left out of it
+    /// ([`shared_drag_handles`]), has params the command takes.
+    fn check_unmoved_handles(&self, cmd: &str, params: &Value) -> Result<()> {
+        let spec = cmd::find_command(cmd).ok_or_else(|| EngineError::UnknownCommand(cmd.into()))?;
+        if !self.replaying {
+            self.check_params(cmd, params)?;
+        }
+        let checked = crate::schemas::check(spec, params, self.replaying)?;
+        cmd::check_handle_move(self, checked.as_ref().unwrap_or(params))
+    }
+
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
         self.preview_with_snap_warning(cmd, params, false)
@@ -2287,6 +2346,8 @@ impl Session {
         cmd::compositefonts::sync(self);
         let filtered = self.active().and_then(|st| shared_drag_handles(cmd, params, st, self.menu.guides_locked));
         let no_handles = filtered.as_ref().is_some_and(|p| p["handles"].as_array().is_some_and(Vec::is_empty));
+        // With no handle left the command does not run, so what it refuses in the params is refused here.
+        let unmoved = no_handles.then(|| self.check_unmoved_handles(cmd, params));
         let params = filtered.as_ref().unwrap_or(params);
         let (rw, rewrite_error) = if cmd == "prefs.import" {
             // The journal records a preview with the commands run inside it as one `command.batch`, which refuses this
@@ -2309,8 +2370,8 @@ impl Session {
         let rewrite_failed = rewrite_error.is_some();
         let r = if let Some(error) = rewrite_error {
             Err(error)
-        } else if no_handles {
-            cmd::ok()
+        } else if let Some(checked) = unmoved {
+            checked.and_then(|()| cmd::ok())
         } else if warn_on_snap {
             self.execute_with(cmd, params, |s, _, p| cmd::transform_with_snap_warning(s, p, true))
         } else {
@@ -2576,7 +2637,7 @@ impl Session {
             preview.1.get("dx").and_then(Value::as_f64).unwrap_or(0.0),
             preview.1.get("dy").and_then(Value::as_f64).unwrap_or(0.0),
         );
-        let stroke_before = cmd::actionstudio::StrokeSelectionSnapshot::capture(st, &it.doc, &it.selection);
+        let stroke_before = cmd::actionstudio::StrokeSelectionSnapshot::capture(st, &it.doc, &it.selection, &preview.0);
         let stroke_art = it.preview_stroke_art;
         st.keep_interaction(it);
         // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
@@ -2604,6 +2665,8 @@ impl Session {
                     options[key] = v.clone();
                 }
             }
+            // The drag of a shape took points of its neighbors along, and so does Transform Again.
+            cmd::repeat_neighbors(&st.doc, &st.selection, &preview.1, &mut options);
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
             Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1)))
@@ -3519,7 +3582,7 @@ fn previewed_paths(cmd: &str, params: &Value, doc: &Document, selection: &Select
             }
             return vectorcraft_addons::pathtools::paths_under(doc, &targets());
         }
-        "path.moveHandles" => return items("handles").filter_map(id).collect(),
+        "path.moveHandles" => return items("handles").chain(items("follow")).filter_map(id).collect(),
         "text.reshapeArea" if has(params, "items") => return items("items").filter_map(id).collect(),
         "dimension.create" => {
             use vectorcraft_doc::dimension::DimensionSource;
@@ -3543,19 +3606,14 @@ fn previewed_paths(cmd: &str, params: &Value, doc: &Document, selection: &Select
         _ => false,
     };
     let with = match cmd {
-        "path.insertAnchor"
-        | "path.removeAnchor"
-        | "path.setHandle"
-        | "path.editSegment"
-        | "path.reshapeSegment"
-        | "path.moveAnchors"
-        | "object.nudge" => Some("with"),
-        _ => None,
+        "path.setHandle" | "path.reshapeSegment" => &["with", "follow"][..],
+        "path.insertAnchor" | "path.removeAnchor" | "path.editSegment" | "path.moveAnchors" | "object.nudge" => &["with"],
+        _ => &[],
     };
     id(params)
         .filter(|_| single)
         .into_iter()
-        .chain(with.into_iter().flat_map(items).filter_map(id))
+        .chain(with.iter().copied().flat_map(items).filter_map(id))
         .chain(params.get("connect").filter(|_| cmd == "path.quickPen").and_then(id))
         .collect()
 }
