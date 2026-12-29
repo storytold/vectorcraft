@@ -1212,20 +1212,26 @@ fn art_in_difference_knocks_out_or_overprints_the_spot_ink_below_it() {
 }
 
 /// A composite job writes DeviceCMYK colors with an output intent only for paint that overprints. An
-/// overprinting fill in Multiply does not, so the job is the same as without its overprint.
+/// overprinting fill in Multiply does not, so the job is the same as without its overprint. Flattening
+/// asks for the process numbers before anything is drawn, and gets the answer of the job.
 #[test]
 fn a_composite_job_whose_only_overprint_blends_keeps_the_document_profile() {
-    let printed = |blend: BlendMode, overprint: bool| {
-        let mut n = blending_square(901, 10.0, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), BlendMode::Normal);
+    let set = json!({"advanced": {"overprints": "preserve"}});
+    let printed = |object: BlendMode, blend: BlendMode, overprint: bool| {
+        let mut n = blending_square(901, 10.0, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), object);
         let fill = n.appearance.fill_mut().unwrap();
         (fill.blend, fill.overprint) = (blend, overprint);
-        job(&over_cyan(vec![n]), json!({"advanced": {"overprints": "preserve"}})).bytes
+        let d = over_cyan(vec![n]);
+        (job(&d, set.clone()).bytes, prints_process_numbers(&d, &settings(set.clone()), Some(DocumentColors::Profile)))
     };
     let has_intent = |pdf: &[u8]| String::from_utf8_lossy(pdf).contains("/OutputIntent");
-    assert!(has_intent(&printed(BlendMode::Normal, true)), "a Normal fill overprints");
-    let multiplied = printed(BlendMode::Multiply, true);
-    assert!(!has_intent(&multiplied), "a Multiply fill does not");
-    assert!(multiplied == printed(BlendMode::Multiply, false), "the overprint changes nothing");
+    for object in [BlendMode::Normal, BlendMode::Multiply] {
+        let (pdf, numbers) = printed(object, BlendMode::Normal, true);
+        assert_eq!((has_intent(&pdf), numbers), (true, true), "a Normal fill overprints in an object in {object:?}");
+    }
+    let (multiplied, numbers) = printed(BlendMode::Normal, BlendMode::Multiply, true);
+    assert_eq!((has_intent(&multiplied), numbers), (false, false), "a Multiply fill does not");
+    assert!(multiplied == printed(BlendMode::Normal, BlendMode::Multiply, false).0, "the overprint changes nothing");
 }
 
 /// The copies of symbols and patterns that isolating objects draw blend as Normal on a spot plate

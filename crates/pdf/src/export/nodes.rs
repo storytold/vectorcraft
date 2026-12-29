@@ -6,6 +6,7 @@ use std::sync::Arc;
 use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::overprint::mode_overprints;
 use vectorcraft_doc::{MaskId, NodeId, OpacityMask};
 use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes};
 
@@ -86,18 +87,6 @@ pub(super) fn character_overprints(overprints: bool, paint: &Paint, plate: bool,
     overprints && !paint.is_none() && (plate || !discards_white(paint))
 }
 
-/// Whether an overprinting paint drawn next on `s` in blend mode `mode` leaves any ink below it as it is.
-/// As on the canvas, one with a mode of its own, or of the object it is in, blends in that mode only.
-/// Spot inks take some modes as Normal ([`BlendMode::on_spot_ink`]), and there the paint still overprints
-/// them.
-fn can_overprint(s: &Surface, mode: BlendMode) -> bool {
-    if mode != BlendMode::Normal {
-        return mode.on_spot_ink() == BlendMode::Normal;
-    }
-    let compositing = s.compositing();
-    !compositing.blends || compositing.normal_on_spot_inks
-}
-
 impl PaintOverprint {
     /// Whether the fill or stroke is set to overprint.
     fn asked(self) -> bool {
@@ -107,7 +96,9 @@ impl PaintOverprint {
     }
 
     /// Sets the overprint blend state for `draw` and restores it afterward.
-    /// Uses `mode` to decide how to handle inks and leaves pushing it to the caller.
+    /// Uses `mode`, the paint's own, to decide how to handle inks and whether the paint is marked to
+    /// overprint ([`mode_overprints`]), and leaves pushing it to the caller. An object's mode leaves the
+    /// mark: as on the canvas, the paint overprints first and the result blends (ISO 32000-1, 11.7.4.3).
     pub(super) fn draw<'a>(
         self,
         ex: &mut Exporter<'a>,
@@ -117,14 +108,14 @@ impl PaintOverprint {
         draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
     ) {
         let on = self.asked();
-        let marked = on && can_overprint(s, mode);
+        let marked = on && mode_overprints(mode);
         let outer = ex.overprint_blends;
         // A blend mode applies to the paints until a group or a soft mask is opened in it, which blends as
         // a whole: the paints in that keep the inks below them there.
         ex.overprint_blends = s.compositing().blends || mode != BlendMode::Normal || (outer && !on);
         match self {
             Self::Object(_) => ex.overprinting(s, marked, paint, draw),
-            Self::Character(_) => ex.char_overprinting(s, (on, marked), paint, draw),
+            Self::Character(_) => ex.char_overprinting(s, on, paint, draw),
         }
         ex.overprint_blends = outer;
     }
@@ -2224,10 +2215,10 @@ impl Exporter<'_> {
     /// ([`Node::colorize_opaque`]). A paper white color ([`Self::paper_white`])
     /// that overprints (Discard White Overprint off) puts no ink down, so it paints nothing. One
     /// whose overprint the file can't keep ([`Self::loses_overprint`]) knocks out, with a warning. An
-    /// image with a blend mode blends in that mode only ([`can_overprint`]).
+    /// image with a blend mode blends in that mode only ([`mode_overprints`]).
     fn colorized(&mut self, s: &mut Surface, n: &Node, im: &vectorcraft_doc::ImageObject, p: &Paint) {
         let asked = n.colorize_overprints() && self.overprint;
-        let overprint = asked && can_overprint(s, BlendMode::Normal);
+        let overprint = asked && mode_overprints(n.blend);
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
@@ -2435,21 +2426,14 @@ impl Exporter<'_> {
 
     /// [`Self::overprinting`] for a character fill or stroke, which has no blend mode of its own:
     /// with [`Self::darken_overprints`] an overprinting one is drawn with Darken. Plate
-    /// preparation has already applied Discard White Overprint to the source paint. `marked` says
-    /// whether a file that keeps overprints marks it ([`can_overprint`]).
-    pub(super) fn char_overprinting(
-        &mut self,
-        s: &mut Surface,
-        (overprints, marked): (bool, bool),
-        paint: &Paint,
-        draw: impl FnOnce(&mut Self, &mut Surface),
-    ) {
+    /// preparation has already applied Discard White Overprint to the source paint.
+    pub(super) fn char_overprinting(&mut self, s: &mut Surface, overprints: bool, paint: &Paint, draw: impl FnOnce(&mut Self, &mut Surface)) {
         if self.darken_overprints && character_overprints(overprints, paint, self.brush_plate.is_some(), |p| self.discards_white(p)) {
             s.push_blend_mode(krilla::blend::BlendMode::Darken);
-            self.overprinting(s, marked, paint, draw);
+            self.overprinting(s, overprints, paint, draw);
             s.pop();
         } else {
-            self.overprinting(s, marked, paint, draw);
+            self.overprinting(s, overprints, paint, draw);
         }
     }
 
@@ -2726,32 +2710,16 @@ impl Exporter<'_> {
             None => vectorcraft_doc::StandIn::plain(Paint::solid(vectorcraft_color::Color::gray(0.5))),
         };
         self.warn(written);
+        // Only the modes of the two fills or strokes themselves take the overprint away
+        // ([`PaintOverprint::draw`]).
+        let marked = found.overprint && mode_overprints(found.row_blend) && mode_overprints(mode);
         // The tiles of an opaque Normal fill blend with what is below as their art does
         // ([`Self::clip_area`]).
         let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
-        if self.overprint && self.tiles_overprint && !can_overprint(s, mode) {
-            // The graphics state of the overprinting fill around the paint would keep the inks below it.
-            let outer = std::mem::take(&mut self.tiles_overprint);
-            crate::forms::form(s, Mark::KnockOut, |s| self.stand_in(s, (clip, rule), found, (opacity, mode), area, page));
-            self.tiles_overprint = outer;
-        } else {
-            self.stand_in(s, (clip, rule), found, (opacity, mode), area, page);
-        }
-    }
-
-    /// Fill `clip` with `found`, the one paint for a pattern ([`Self::one_paint_pattern`]), in `mode` and at
-    /// `opacity` times its own.
-    fn stand_in(
-        &mut self,
-        s: &mut Surface,
-        (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
-        found: vectorcraft_doc::StandIn,
-        (opacity, mode): (f32, BlendMode),
-        area: Rect,
-        page: Rect,
-    ) {
         let (p, opacity) = (found.paint, opacity * found.opacity);
-        PaintOverprint::Object(found.overprint).draw(self, s, &p, mode, |ex, s| {
+        let outer = self.overprint_blends;
+        self.overprint_blends = s.compositing().blends || mode != BlendMode::Normal || (outer && !found.overprint);
+        self.overprinting(s, marked, &p, |ex, s| {
             let Some(paint) = ex.paint(s, &p, area) else {
                 ex.paint_past_limits(s, &p, area, (opacity > 0.0).then_some(page));
                 return;
@@ -2765,6 +2733,7 @@ impl Exporter<'_> {
                 s.pop();
             }
         });
+        self.overprint_blends = outer;
     }
 
     /// Draw the instances of `def`'s tile, placed by `at`, that reach `area`. Each is drawn in the

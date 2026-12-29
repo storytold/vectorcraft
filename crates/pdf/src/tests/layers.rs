@@ -442,21 +442,35 @@ fn overprint_preserve_writes_an_overprinting_graphics_state() {
     assert_eq!(overprints(&layered(), json!({})), (0, 0));
 }
 
-/// The canvas draws a fill, or an object with one fill, in its blend mode only. Difference is Normal on
-/// spot inks, so such paint still overprints them.
+/// The canvas draws a fill or stroke with a blend mode of its own in that mode only. Spot inks take some
+/// modes as Normal, so paint in those still overprints them. Paint in an object with a blend mode
+/// overprints, and the result blends.
 #[test]
-fn paint_with_a_blend_mode_overprints_only_where_spot_inks_take_the_mode_as_normal() {
-    let marked = |blend: &dyn Fn(&mut Node)| {
+fn a_fill_or_stroke_in_a_blend_mode_overprints_only_where_spot_inks_take_the_mode_as_normal() {
+    let [rectangle, line, text] = [0, 1, 3];
+    let marked = |object: usize, blend: &dyn Fn(&mut Node)| {
         let mut d = overprinting(RED);
-        let id = d.layers[0].children().unwrap()[0].id;
+        let id = d.layers[0].children().unwrap()[object].id;
         blend(d.node_mut(id).unwrap());
         overprints(&d, json!({})).1
     };
-    for (mode, forms) in
-        [(BlendMode::Normal, 3), (BlendMode::Multiply, 2), (BlendMode::Screen, 2), (BlendMode::Difference, 3), (BlendMode::Luminosity, 3)]
-    {
-        assert_eq!(marked(&|n| n.appearance.fill_mut().unwrap().blend = mode), forms, "the fill in {mode:?}");
-        assert_eq!(marked(&|n| n.blend = mode), forms, "the object in {mode:?}");
+    for mode in BlendMode::ALL {
+        let normal_on_spots = matches!(
+            mode,
+            BlendMode::Normal
+                | BlendMode::Difference
+                | BlendMode::Exclusion
+                | BlendMode::Hue
+                | BlendMode::Saturation
+                | BlendMode::Color
+                | BlendMode::Luminosity
+        );
+        let forms = if normal_on_spots { 3 } else { 2 };
+        assert_eq!(marked(rectangle, &|n| n.appearance.fill_mut().unwrap().blend = mode), forms, "the fill in {mode:?}");
+        assert_eq!(marked(line, &|n| n.appearance.stroke_mut().unwrap().blend = mode), forms, "the stroke in {mode:?}");
+        for object in [rectangle, line, text] {
+            assert_eq!(marked(object, &|n| n.blend = mode), 3, "object {object} in {mode:?}");
+        }
     }
 }
 

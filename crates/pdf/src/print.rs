@@ -887,7 +887,7 @@ pub fn prints_process_numbers(doc: &Document, set: &PrintSettings, colors: Optio
         return set.color.preserve_numbers;
     }
     let Some(colors) = colors else { return true };
-    let (output, advanced) = composite_pdf(doc, set, colors, doc.has_overprint());
+    let (output, advanced) = composite_pdf(doc, set, colors, doc.has_marked_overprint());
     crate::keeps_process_numbers(doc, &PdfSettings { output, advanced, ..Default::default() })
 }
 
@@ -897,7 +897,7 @@ pub fn prints_spot_plates(doc: &Document, set: &PrintSettings, colors: DocumentC
     if set.output.mode.separates() {
         return true;
     }
-    let (output, advanced) = composite_pdf(doc, set, colors, doc.has_overprint());
+    let (output, advanced) = composite_pdf(doc, set, colors, doc.has_marked_overprint());
     crate::keeps_spot_plates(doc, &PdfSettings { output, advanced, ..Default::default() })
 }
 
@@ -1321,7 +1321,7 @@ fn print_inner(
     let plan = plan(doc, opts)?;
     let doc = &*plan.doc;
     let separations = opts.settings.output.mode == OutputMode::Separations;
-    let expected = overprints.unwrap_or_else(|| doc.has_overprint());
+    let expected = overprints.unwrap_or_else(|| doc.has_marked_overprint());
     // Plates are greys already: only composite colours go to the printer profile.
     let (output, advanced) = if separations { Default::default() } else { composite_pdf(doc, &opts.settings, opts.colors, expected) };
     let plain_rgb = writes_plain_srgb(doc, &opts.settings, opts.colors);

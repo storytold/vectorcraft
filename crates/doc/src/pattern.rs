@@ -713,6 +713,8 @@ pub struct StandIn {
     pub overprint: bool,
     /// The mode it blends with what is below the tiles in.
     pub blend: BlendMode,
+    /// The blend mode of the fill or stroke itself, without those of the objects it is in.
+    pub row_blend: BlendMode,
     /// The opacity of the gradient stop, the fill or stroke, the object and its groups together.
     pub opacity: f32,
 }
@@ -720,7 +722,7 @@ pub struct StandIn {
 impl StandIn {
     /// `paint` in Normal mode at full opacity, knocking out.
     pub fn plain(paint: Paint) -> Self {
-        Self { paint, overprint: false, blend: BlendMode::Normal, opacity: 1.0 }
+        Self { paint, overprint: false, blend: BlendMode::Normal, row_blend: BlendMode::Normal, opacity: 1.0 }
     }
 }
 
@@ -880,8 +882,10 @@ impl StandInSearch<'_> {
                 && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
         };
         for i in items.iter().filter(shows) {
-            let shown =
-                |paint: Paint, opacity: f32| Some(StandIn { paint, overprint: i.overprint(), blend: i.blend(), opacity: i.opacity() * opacity });
+            let shown = |paint: Paint, opacity: f32| {
+                let blend = i.blend();
+                Some(StandIn { paint, overprint: i.overprint(), blend, row_blend: blend, opacity: i.opacity() * opacity })
+            };
             match i.paint() {
                 // On a plate that it puts no ink on.
                 Paint::None => return shown(Paint::None, 1.0),

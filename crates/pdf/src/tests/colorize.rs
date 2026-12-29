@@ -183,25 +183,25 @@ fn an_overprinting_colorized_image_sets_overprint() {
 /// is Normal on spot inks, so an image in it still overprints them.
 #[test]
 fn a_colorized_image_with_a_blend_mode_overprints_only_where_spot_inks_take_the_mode_as_normal() {
-    let written = |color: Color, blend: BlendMode, overprint: bool| {
+    let written = |color: Color, (blend, opacity): (BlendMode, f32), overprint: bool| {
         let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(color)));
         d.setup.discard_white_overprint = false;
         let id = d.layers[0].children().unwrap()[0].id;
         let n = d.node_mut(id).unwrap();
-        n.blend = blend;
+        (n.blend, n.opacity) = (blend, opacity);
         n.extras_mut().colorize_overprint = overprint;
         pdf(&d)
     };
     let [black, white] = [1.0, 0.0].map(|k| Color::cmyk(0.0, 0.0, 0.0, k));
-    for blend in [BlendMode::Multiply, BlendMode::Screen] {
+    for look in [(BlendMode::Multiply, 1.0), (BlendMode::Screen, 1.0), (BlendMode::Multiply, 0.5)] {
         for color in [black, white] {
-            let overprinting = written(color, blend, true);
-            assert_eq!(images(&overprinting).len(), 2, "{color:?} in {blend:?}: the image and its soft mask");
-            assert!(overprinting == written(color, blend, false), "{color:?} in {blend:?} is written as one that knocks out");
+            let overprinting = written(color, look, true);
+            assert_eq!(images(&overprinting).len(), 2, "{color:?} in {look:?}: the image and its soft mask");
+            assert!(overprinting == written(color, look, false), "{color:?} in {look:?} is written as one that knocks out");
         }
     }
     for blend in [BlendMode::Normal, BlendMode::Difference] {
-        let pdf = written(black, blend, true);
+        let pdf = written(black, (blend, 1.0), true);
         assert!(String::from_utf8_lossy(&pdf).contains("/OP true/op true"), "{blend:?}");
     }
 }

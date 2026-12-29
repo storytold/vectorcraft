@@ -1131,9 +1131,10 @@ fn overprinting_process_colors_warn_once_in_pdf_a() {
 }
 
 /// The one color of a pattern with more tiles than a fill places blends as the art of the tiles does, so
-/// it knocks out no inks in PDF/A. Other files turn the overprint of the fill off for it.
+/// it knocks out no inks in PDF/A. In other files it overprints with the fill, and is marked again when its
+/// art overprints.
 #[test]
-fn the_one_color_of_blending_tiles_does_not_overprint() {
+fn the_one_color_of_blending_tiles_does_not_knock_out() {
     for (blend, overprint, warnings) in [(BlendMode::Normal, false, 1), (BlendMode::Multiply, false, 0), (BlendMode::Multiply, true, 0)] {
         let mut art = square(0.0, 10.0, Paint::solid(CYAN));
         art.blend = blend;
@@ -1147,8 +1148,32 @@ fn the_one_color_of_blending_tiles_does_not_overprint() {
         assert_eq!(count(&r, PDFA_KNOCKS_OUT), warnings, "{blend:?}, the art overprints: {overprint}: {:?}", r.warnings);
         let pdf = text(&export_with_report(&d, &options()).unwrap());
         assert!(pdf.contains("/VCop"), "{blend:?}, the art overprints: {overprint}: the fill overprints");
-        assert_eq!(pdf.contains("/VCko"), blend == BlendMode::Multiply, "{blend:?}, the art overprints: {overprint}");
+        assert!(!pdf.contains("/VCko"), "{blend:?}, the art overprints: {overprint}");
     }
+}
+
+/// In a fill that knocks out, the one color of a pattern overprints as the art of the tiles does: not when
+/// its fill is in Multiply, and when only its object is.
+#[test]
+fn the_one_color_of_tiles_in_a_fill_that_knocks_out_overprints_as_their_art_does() {
+    let (normal, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    let cases = [(normal, normal, 1.0), (normal, multiply, 1.0), (multiply, normal, 1.0), (normal, multiply, 0.5), (multiply, normal, 0.5)];
+    let marked = cases.map(|(fill, object, opacity)| {
+        let mut art = square(0.0, 10.0, Paint::solid(CYAN));
+        art.blend = object;
+        let row = art.appearance.fill_mut().unwrap();
+        (row.blend, row.overprint) = (fill, true);
+        let mut d = magenta(ColorMode::Cmyk);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(art)]) });
+        let mut n = square(20.0, 60.0, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::scale(1e-7) });
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        add(&mut d, n);
+        let r = export_with_report(&d, &options()).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("written as one color")), "{:?}", r.warnings);
+        text(&r).contains("/VCop")
+    });
+    assert_eq!(marked, [true, true, false, true, false]);
 }
 
 #[test]
