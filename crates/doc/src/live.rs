@@ -59,8 +59,9 @@ mod copies;
 pub use copies::copy_room_limited;
 pub(crate) use copies::take_copy;
 pub use copies::{
-    CopiesMade, CopyRoom, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
-    path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies, without_copy_room,
+    CopiesMade, CopyRoom, EffectCopies, copies_left_out, drawn_anchors, dropping_unused_copies, effect_copies_fit, gradient_lines, own_anchors,
+    paint_lines, path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies,
+    without_copy_room,
 };
 mod expand;
 mod mesh;

@@ -478,7 +478,10 @@ private editing data. VectorCraft:
   the layers and in the tiles of patterns is written as type. Threaded type in opacity masks and pattern tiles and type
   there with attributes the text document does
   not hold, type in the opacity masks of symbols' art, type in the pattern tiles of a large canvas, in patterns that an envelope distorts and in art cut to a
-  clipping object, mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
+  clipping object, type in the art of a symbol instance that is in perspective or has geometry effects, color adjustments
+  or effects on a fill or stroke of its own (type without a thread, outside live objects and nested symbols, stays type
+  in the art of an instance on the layers, a large canvas aside, that has only color adjustments and Transforms that
+  move it without copies), mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of
   type on a path, threads whose frames differ in orientation, type, stories and gradients of type past the sizes VectorCraft's reader reads, and
   type with inline graphics or ruby, gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern or a gradient in a pattern's tile, type painted
@@ -487,8 +490,7 @@ private editing data. VectorCraft:
   is in perspective, a blend, an opacity mask or a pattern's tile, that is threaded or in an instance's art in a graph, that is in an instance's art on a large canvas, that is in the
   definition of a symbol where another object has the type's id (objects of a symbol's or a pattern's opacity masks that share an id with each other have no art
   style either: their geometry effects are applied, without a warning), that has
-  geometry effects and is a clipping path in a symbol's art, that is in the art of an instance in perspective, with
-  geometry effects other than Transforms that move it without copies, or with effects on a fill or stroke of its own, that has
+  geometry effects and is a clipping path in a symbol's art, that has
   effects, gradients or patterns in an envelope, that has gradients, patterns, brushes, dashes aligned to corners or Warps
   in a symbol, a graph or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (patterns
   that can't be written as patterns or placed, lie at more than one place or are moved by an effect,
