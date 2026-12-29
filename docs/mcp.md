@@ -4444,7 +4444,8 @@ that an available family lacks is listed there with its family and shows in the 
 available font without a glyph for some of its type is listed there as for editing data, and
 every export that draws type whose family or style isn't available — PDF, EPS, EMF/WMF, raster images, SVG with
 outlined or embedded fonts — says in its `warnings` that it wrote the fallback font or the closest style; those
-warnings don't name an available font that lacks a glyph). A line whose see-through glyphs overlap and show through each
+warnings don't name an available font that lacks a glyph, and they count type that only shapes a clipping path, also
+where a nested clip in a Pathfinder effect or a clipping layer hides it). A line whose see-through glyphs overlap and show through each
 other in the file (text knockout off, or glyphs of two text objects) comes in as outlines instead, with a warning.
 Where only see-through strokes overlap, over opaque fills with replacement text (`ActualText`) or, with text knockout
 off, over fills that come in as type apart from them, they stay type, and a warning says that they can look different.
