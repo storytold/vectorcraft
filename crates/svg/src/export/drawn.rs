@@ -125,10 +125,14 @@ impl Writer<'_> {
         self.pattern_draws(i.paint(), at, search)
     }
 
-    /// [`Self::draws`] for the tile of a pattern `paint`. One nested too deep is written as one color.
+    /// [`Self::draws`] for the tile of a pattern `paint`. A pattern nested too deep or with a
+    /// refused period walk is written as one color.
     fn pattern_draws(&self, paint: &Paint, at: DrawnPlace, search: &DrawnSearch) -> bool {
         let Paint::Pattern { pattern, xf } = paint else { return false };
-        let Some(def) = self.doc.pattern(pattern).filter(|def| !def.nests_too_deep(*xf, self.pattern_nest + at.patterns)) else { return false };
+        let Some(def) = self.doc.pattern(pattern) else { return false };
+        if def.nests_too_deep(*xf, self.pattern_nest + at.patterns) || self.period_copies.refused(def) {
+            return false;
+        }
         let inside = DrawnPlace { patterns: at.patterns + 1, ..at };
         search.enters(SharedArt::Pattern(pattern.clone(), at.in_brush, at.in_mask()), inside)
             && def.art.iter().any(|tile| self.draws_in(tile, inside, search))

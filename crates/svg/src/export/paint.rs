@@ -1,6 +1,8 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
 use super::glow::inner_glow_filter;
-use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width};
+use super::nodes::{
+    MASK, MAX_SYMBOL_NEST, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
+};
 use super::output::sanitize_id;
 use super::text::extra_decimals;
 use super::{
@@ -17,6 +19,10 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING};
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 use vectorcraft_doc::{NodeKind, PatternDef, StandIn, SymbolBoxes};
+use vectorcraft_effects::{TILES_TOO_DETAILED, TileWriter, TypeStrokes};
+
+/// The warning for a pattern whose period takes more tile positions than a fill places.
+const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
 
 /// The warning for embedded CMYK images.
 const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
@@ -414,7 +420,7 @@ struct PatternPlacement {
     decimals: u8,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
     /// Note `color` (linked to `swatch`, when it is) as written to the file in sRGB: a CMYK or Lab
     /// color, or any color of a spot swatch (counted once by name, whatever its tint), goes into
     /// [`Self::warn_converted_colors`]'s count. RGB and gray colors that are not linked to a spot
@@ -654,7 +660,7 @@ impl Writer<'_> {
 
     /// The link the file names for image `im`: its own with [`ImageMode::Link`], or when its pixels
     /// are missing. `None` when the file holds its pixels.
-    pub(super) fn external_image_link<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a vectorcraft_doc::LinkInfo> {
+    pub(super) fn external_image_link<'i>(&self, im: &'i vectorcraft_doc::ImageObject) -> Option<&'i vectorcraft_doc::LinkInfo> {
         let link = im.link.as_ref()?;
         let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
         external.then_some(link)
@@ -667,18 +673,20 @@ impl Writer<'_> {
     }
 
     /// [`Self::paint`] for a fill or stroke of `opacity`, with the opacity to write: less when a
-    /// pattern nested too deep is written as one color that isn't opaque.
+    /// pattern is written as one color that isn't opaque ([`Self::one_paint_pattern`]).
     pub(super) fn paint_at_opacity(&mut self, p: &Paint, bounds: Option<Rect>, opacity: f32) -> (String, f32) {
         let paint = match p {
             Paint::None => "none".into(),
             Paint::Pattern { pattern, xf } => {
                 let doc = self.doc;
                 if let Some(def) = doc.pattern(pattern).filter(|def| def.nests_too_deep(*xf, self.pattern_nest)) {
-                    return self.one_paint_pattern(def, opacity);
+                    self.pattern_reach = MAX_TILE_DEPTH + 1;
+                    return self.one_paint_pattern(def, opacity, NESTED_WARNING);
                 }
                 match self.pattern_def(pattern, *xf) {
-                    Some(id) => format!("url(#{id})"),
-                    None => "none".into(),
+                    Ok(Some(id)) => format!("url(#{id})"),
+                    Ok(None) => "none".into(),
+                    Err((def, warning)) => return self.one_paint_pattern(def, opacity, warning),
                 }
             }
             Paint::Solid { color, swatch, .. } => self.hex(color, swatch.as_deref()),
@@ -687,26 +695,69 @@ impl Writer<'_> {
         (paint, opacity)
     }
 
-    /// The one paint of `def`, which is nested too deep for its tiles, for a fill or stroke of
-    /// `opacity` ([`PatternDef::stand_in_paint`]): gray for art without a color to take.
-    fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32) -> (String, f32) {
-        self.pattern_reach = MAX_TILE_DEPTH + 1;
+    /// The one paint of `def`, whose tiles aren't written for the reason that `warning` gives, for a fill
+    /// or stroke of `opacity` ([`PatternDef::stand_in_paint`]): gray for art without a color to take.
+    fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32, warning: &str) -> (String, f32) {
         let doc = self.doc;
         let brushes = vectorcraft_brush::BrushLookup::default();
         let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
         let found = found.unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))));
-        if !found.paint.is_none() {
-            self.warn(NESTED_WARNING);
+        // Art that paints nothing can be hidden art that the file would have kept.
+        if !found.paint.is_none() || self.opts.hidden_layers {
+            self.warn(warning);
         }
         (self.paint(&found.paint, None), opacity * found.opacity)
     }
 
-    /// A `<pattern>` def for pattern `name` placed by `xf`: one period (super-tile) of the tiling,
-    /// with every instance that reaches into it.
-    fn pattern_def(&mut self, name: &str, xf: Affine) -> Option<String> {
+    /// Whether the file has room for the copies of `def`'s art, drawn under `placed`, that a
+    /// `<pattern>` holds, where they count ([`vectorcraft_effects::PeriodCopies::counted`]).
+    fn period_fits(&mut self, def: &PatternDef, placed: Affine) -> bool {
+        let Some(count) = self.period_copies.counted(def, self.pattern_nest) else { return true };
+        let writer = TileWriter {
+            hidden: self.opts.hidden_layers,
+            masks: !self.tiny(),
+            // Type that is written as text counts as its outlines too: a file writes ruby, vertical type
+            // and some others that way (see [`Self::text_node`]).
+            type_outlines: true,
+            type_strokes: TypeStrokes::InType,
+            inline_depth: MAX_SYMBOL_NEST,
+            clear: true,
+            trimmed_outlines: true,
+            clipped_strokes: true,
+            conic_wedges: CONIC_WEDGES,
+            diamond_quadrants: true,
+            ..TileWriter::default()
+        }
+        .drawn_under(placed);
+        let (doc, brushes) = (self.doc, &self.brushes);
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+            let (brush, path) = (brushes.stroke(doc, st)?, path?);
+            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+        };
+        self.tile_work.reserve(doc, def, count, writer, &mut art)
+    }
+
+    /// The warning for a pattern whose period isn't written as a `<pattern>`: finding its copies takes more
+    /// tile positions than a fill places, or the file has no room for them ([`Self::period_fits`]).
+    fn period_refusal(&mut self, def: &PatternDef, placed: Affine) -> Option<&'static str> {
+        if self.period_copies.refused(def) {
+            return Some(PATTERN_TILES);
+        }
+        (!self.period_fits(def, placed)).then_some(TILES_TOO_DETAILED)
+    }
+
+    /// The id of a `<pattern>` def for pattern `name` placed by `xf`: one period (super-tile) of the
+    /// tiling, with every instance that reaches into it. `Ok(None)` for a missing pattern, a placement
+    /// without an inverse, or a pattern left out at the nesting limit. The error gives the pattern and
+    /// warning for a period written as one paint ([`Self::period_refusal`]).
+    fn pattern_def(&mut self, name: &str, xf: Affine) -> Result<Option<String>, (&'a PatternDef, &'static str)> {
         let doc = self.doc;
-        let def = doc.pattern(name)?;
+        let Some(def) = doc.pattern(name) else { return Ok(None) };
         let m = self.xf * xf;
+        // The placement in the def being written, which instances with other transforms can share.
+        if !m.inverse().is_finite() {
+            return Ok(None);
+        }
         // Tiny's clips outside strokes are as fine as the patterns around this one enlarge them: a def
         // written for a smaller size is too coarse, unless no more can be written.
         let stretch = if self.tiny() { self.around_stretch } else { 1.0 };
@@ -742,11 +793,14 @@ impl Writer<'_> {
                 self.warn(stroke::OUTSIDE_CLIP_INEXACT);
             }
             self.warn_shared_blends(&id, true);
-            return Some(id);
+            return Ok(Some(id));
         }
         // Only a pattern that paints nothing gets here this deep.
         if nest >= MAX_TILE_DEPTH {
-            return None;
+            return Ok(None);
+        }
+        if let Some(warning) = self.period_refusal(def, placed_on_page) {
+            return Err((def, warning));
         }
         if self.tiny() {
             self.warn("SVG Tiny 1.2 has no patterns: viewers limited to it leave out pattern fills and strokes");
@@ -831,7 +885,7 @@ impl Writer<'_> {
         self.def(1, &head);
         self.defs.push_str(&content);
         self.def(1, "</pattern>");
-        Some(id)
+        Ok(Some(id))
     }
 
     /// What a def for pattern `name` with transform `m` is written for. The pieces of a bent image

@@ -1627,6 +1627,59 @@ fn a_pattern_nested_too_deep_is_written_as_the_color_the_canvas_draws() {
     }
 }
 
+/// A pattern whose period would hold 10,000 copies of a path of 2,000 points is written in the color and
+/// opacity of its art, and the export says so. The same path inside its tile is a `<pattern>`.
+#[test]
+fn a_pattern_with_too_much_in_its_period_is_written_as_one_color() {
+    for (radius, one_color) in [(500.0, true), (4.0, false)] {
+        let mut d = Document::new(40.0, 40.0);
+        let star = shapes::star(craft_geom::Point::new(5.0, 5.0), radius, radius / 2.0, 1_000, 0.0);
+        let mut art = Node::path(d.alloc_id(), star, Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0));
+        art.opacity = 0.5;
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Star", vec![Arc::new(art)]) });
+        patterned_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), "Star");
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        assert_eq!(svg.contains("<pattern"), !one_color, "radius {radius}");
+        assert_eq!(warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), one_color, "radius {radius}: {warnings:?}");
+        if one_color {
+            let green = resvg_render(&svg, 40, 40).over_white(20, 20)[1];
+            assert!(green.abs_diff(128) < 6, "{green}");
+        }
+    }
+}
+
+/// A pattern whose art crosses too many tiles to look for the copies in its period is one color with a
+/// warning. Hidden art gives the warning alone, where the file would keep it, and a pattern flattened to a
+/// line paints nothing.
+#[test]
+fn a_refused_period_walk_warns_for_visible_or_exported_hidden_art() {
+    let warning = "pattern fills with more tiles than a fill places are written as one color";
+    for (visible, hidden_layers, xf, color, patterned, warnings_expected) in [
+        (true, false, Affine::IDENTITY, [255, 0, 0], 0, vec![warning]),
+        (true, false, Affine::scale_non_uniform(0.0, 1.0), [255; 3], 0, vec![]),
+        (false, false, Affine::IDENTITY, [255; 3], 0, vec![]),
+        (false, true, Affine::IDENTITY, [255; 3], 0, vec![warning]),
+    ] {
+        let mut d = Document::new(40.0, 40.0);
+        let mut art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 6_000.0, 6_000.0)),
+            Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0),
+        );
+        art.visible = visible;
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Wide", vec![Arc::new(art)]) });
+        let fill = Paint::Pattern { pattern: "Wide".into(), xf };
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::basic(fill, Paint::None, 0.0));
+        d.insert(d.default_layer(), usize::MAX, square).unwrap();
+        let opts = ExportOptions { hidden_layers, ..ExportOptions::default() };
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &opts);
+        assert_eq!(warnings, warnings_expected, "{visible}, {hidden_layers}, {xf:?}");
+        assert_eq!(svg.matches("<pattern ").count(), patterned, "{svg}");
+        assert_eq!(resvg_render(&svg, 40, 40).over_white(20, 20), color, "{svg}");
+    }
+}
+
 /// Characters filled with a pattern nested too deep take its color's opacity, and the opaque ones
 /// after them in the same line don't.
 #[test]

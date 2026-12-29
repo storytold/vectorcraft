@@ -1168,25 +1168,29 @@ fn a_blur_that_is_not_drawn_leaves_the_feather_around_it_alone() {
     assert!(differ > 0, "the compound path's own blur is drawn");
 }
 
-/// A Feather over a pattern whose art is blurred fades by raw alpha, which keeps the art's halo faint.
+/// Feather uses raw alpha for drawn blur and a solid shape when the pattern is one color.
 #[test]
 fn feather_sees_blur_in_the_art_of_a_pattern() {
     let fx = |id: &str| Effect { id: id.into(), params: json!({"radius": 8.0}), visible: true };
     for on_fill in [false, true] {
-        for blurred in [false, true] {
+        for (blurred, refused) in [(false, false), (true, false), (true, true)] {
             let mut d = Document::new(200.0, 120.0);
-            let mut tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+            let size = if refused { 12_000.0 } else { 20.0 };
+            let mut tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
             if blurred {
                 tile.appearance.effects.push(fx("blur.gaussian"));
             }
-            d.patterns.push(vectorcraft_doc::PatternDef::new("Badge", vec![tile.into()]));
+            let tile_rect = Rect::new(0.0, 0.0, 20.0, 20.0);
+            d.patterns.push(vectorcraft_doc::PatternDef { tile: tile_rect, ..vectorcraft_doc::PatternDef::new("Badge", vec![tile.into()]) });
             let paint = Paint::Pattern { pattern: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
             let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 30.0, 150.0, 90.0)), Appearance::basic(paint, Paint::None, 0.0));
             let effects = if on_fill { &mut n.appearance.fill_mut().unwrap().effects } else { &mut n.appearance.effects };
             effects.push(fx("stylize.feather"));
             d.insert(Some(d.layers[0].id), 0, n).unwrap();
-            let svg = export(&d, &ExportOptions::default());
-            assert_eq!(svg.contains(r#"result="shape""#), !blurred, "{on_fill}: {svg}");
+            let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+            let warning = "pattern fills with more tiles than a fill places are written as one color";
+            assert_eq!(warnings.iter().any(|w| w == warning), refused, "{warnings:?}");
+            assert_eq!(svg.contains(r#"result="shape""#), !blurred || refused, "{on_fill}: {svg}");
         }
     }
 }

@@ -378,6 +378,72 @@ fn a_pattern_fill_is_written_within_the_limit() {
     }
 }
 
+/// PDF and SVG write one period of a pattern with all the copies of the art that reach into it. A
+/// pattern whose period holds too much is written as one color: one whose art is much larger than its
+/// tile, or one inside the tiles of another. Art that reaches only into the tiles next to its own doesn't
+/// count.
+#[test]
+fn the_period_of_a_pattern_is_written_within_the_limit() {
+    let _one = measuring();
+    set_up();
+    // 10 pt tiles with a star of `points` that reaches almost `reach` pt out of them on every side.
+    let tiled = |d: &mut Document, name: &str, reach: f64, points: u32, fill: Paint| {
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let radius = 0.99 * (5.0 + reach);
+        let star = shapes::star(tile.center(), radius, radius / 2.0, points / 2, 0.0);
+        let art = Node::path(d.alloc_id(), star, Appearance::basic(fill, Paint::None, 0.0));
+        d.patterns.push(PatternDef { tile, ..PatternDef::new(name, vec![Arc::new(art)]) });
+    };
+    let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    // The limit on the tiles is four times that on objects, 12,000 here.
+    for (case, nested, reach, points, one_color) in [
+        ("121 copies of 50 points", false, 50.0, 50, false),
+        ("121 copies of 200 points", false, 50.0, 200, true),
+        ("9 copies of 2,000 points", false, 5.0, 2_000, false),
+        ("1 copy of 1,000 points in each of 9 tiles", true, 0.0, 1_000, false),
+        ("1 copy of 2,000 points in each of 9 tiles", true, 0.0, 2_000, true),
+    ] {
+        let d = holding(|d| {
+            tiled(d, "inner", reach, points, Paint::solid(Color::BLACK));
+            tiled(d, "outer", 5.0, 8, pattern("inner"));
+            let fill = pattern(if nested { "outer" } else { "inner" });
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0))
+        });
+        for format in ["svg", "pdf"] {
+            let (_, warnings) = with_max_generated(LIMIT, || fileio::encode_with_warnings(&d, format, &json!({}))).unwrap();
+            assert_eq!(warnings.iter().any(|w| w == TILES_TOO_DETAILED), one_color, "{format}, {case}: {warnings:?}");
+        }
+    }
+}
+
+/// A flattened SVG pattern leaves room for a second pattern with the same tile art.
+#[test]
+fn a_flattened_svg_pattern_does_not_use_the_period_budget() {
+    let _one = measuring();
+    set_up();
+    let d = holding(|d| {
+        let stripe = Arc::new(Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 4.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        ));
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut paths = Vec::new();
+        for (name, xf) in [("Flat", Affine::scale_non_uniform(0.0, 1.0)), ("Full", Affine::IDENTITY)] {
+            d.patterns.push(PatternDef { tile, ..PatternDef::new(name, vec![stripe.clone()]) });
+            let fill = Paint::Pattern { pattern: name.into(), xf };
+            let rect = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+            paths.push(Node::path(d.alloc_id(), rect, Appearance::basic(fill, Paint::None, 0.0)));
+        }
+        group(d, paths)
+    });
+    // The SVG has room for 400 objects and points. Each period takes 300.
+    let (bytes, warnings) = with_max_generated(100, || fileio::encode_with_warnings(&d, "svg", &json!({}))).unwrap();
+    assert_eq!(warnings.iter().filter(|w| w.as_str() == TILES_TOO_DETAILED).count(), 0, "{warnings:?}");
+    let svg = String::from_utf8(bytes).unwrap();
+    assert_eq!(svg.matches("<pattern ").count(), 1, "{svg}");
+}
+
 #[test]
 fn an_art_brush_is_written_within_the_limit() {
     check(art_brush, &[]);

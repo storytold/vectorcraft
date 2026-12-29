@@ -1251,7 +1251,7 @@ impl<'s, 'a> Search<'s, 'a> {
             PaintTransforms::Rebased => (rebased(), rebased()),
         };
         let at = At { in_brush: false, ..at };
-        if (tiling || rebased_tiling) && self.tiles(def, Tiles::Cell, at) {
+        if (tiling || rebased_tiling) && (self.tiles(def, Tiles::Cell, at) || (self.ex.may_be_one_paint(def) && self.stand_in(def, opacity))) {
             return true;
         }
         let blending = self.sought != Sought::Transparency;
@@ -1556,6 +1556,30 @@ mod tests {
             }
             assert_eq!(shows("isolated inks", 0, 2e9, 1.0), overprints, "opaque, overprints {overprints}");
         }
+    }
+
+    /// The overprint of an isolated object stays in the cell of a tiling pattern, and is that of the one
+    /// paint that a pattern across many tiles may be written as.
+    #[test]
+    fn a_tiling_patterns_stand_in_can_overprint_when_its_cell_cannot() {
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, width) in [("Near", 10.0), ("Wide", 500.0)] {
+            let mut art = Node::path(
+                NodeId(0),
+                shapes::rectangle(Rect::new(0.0, 0.0, width, 4.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            art.isolate = true;
+            art.appearance.fill_mut().unwrap().overprint = true;
+            let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            doc.patterns.push(PatternDef { tile, ..PatternDef::new(name, vec![Arc::new(art)]) });
+        }
+        let settings = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&doc, &settings);
+        ex.overprint = true;
+        let mut search = Search::new(&ex, Sought::Mixing, vectorcraft_doc::MAX_SYMBOL_NODES);
+        let mixes = ["Near", "Wide"].map(|name| search.paint(&Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, 1.0, At::default()));
+        assert_eq!(mixes, [false, true]);
     }
 
     /// Art past the PDF number limits in the cell of a tiling pattern may be drawn already placed, so

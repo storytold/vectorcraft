@@ -196,8 +196,8 @@ pub use solids::{MappedFacets, mapped_facets, mapped_spare, spend_mapped};
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use tile_work::{
-    DashPen, MIN_GRADIENT_BAND, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeArt, TypePieces, TypeStrokes,
-    type_as_outlines, type_beside_text,
+    DashPen, FREE_PERIOD_COPIES, MIN_GRADIENT_BAND, PeriodCopies, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeArt,
+    TypePieces, TypeStrokes, type_as_outlines, type_beside_text,
 };
 pub use trap::TRAP;
 pub use type_combine::{combined_type_outline, combined_type_pieces};
