@@ -2687,6 +2687,65 @@ impl Writer<'_> {
         fits.then_some(BlendingKnockout { plan, lifted })
     }
 
+    /// Writes `n` when it is a mesh-warped image whose pieces all blend in one way
+    /// ([`Self::evenly_blended`]). Returns whether it was written.
+    #[inline(never)]
+    fn blended_pieces(&mut self, n: &Node) -> bool {
+        let Some(blended) = self.evenly_blended(n) else { return false };
+        self.node_body(&blended);
+        true
+    }
+
+    /// The pieces of a mesh-warped image `n`, a knockout group that isn't isolated, with the blend mode
+    /// that all of them have on the group and none on the pieces. Only the top piece of a knockout group
+    /// shows at a point, so the group then blends with the art below it as its pieces do, and no light
+    /// line shows between them. `None` for other objects, for pieces whose blend modes differ or can't be
+    /// on the group ([`vectorcraft_effects::blends_with_its_group`]), and for a group with fills, strokes
+    /// or effects. SVG with editor markers keeps each piece's blend mode.
+    fn evenly_blended(&self, n: &Node) -> Option<Node> {
+        let plain = matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
+            && n.blend == BlendMode::Normal
+            && !n.isolate
+            && n.knocks_out(self.knockout)
+            && n.appearance.items.is_empty()
+            && n.appearance.effects.is_empty();
+        if !plain || self.opts.editor_markers || self.tiny() || self.over_nothing() {
+            return None;
+        }
+        let children = n.children()?;
+        let pieces = Node::knockout_elements(children);
+        if pieces.len() < 2 || pieces.iter().any(|c| c.knocked_out_outline().is_none()) || !self.blends_in(n).written {
+            return None;
+        }
+        let mut mode = None;
+        let children = self.without_even_blend(children, &mut mode)?;
+        let mode = mode.filter(|mode| pieces.iter().all(|c| vectorcraft_effects::blends_with_its_group(c, *mode)))?;
+        let mut out = n.clone();
+        out.blend = mode;
+        *out.children_mut()? = children;
+        Some(out)
+    }
+
+    /// `children` with the blend mode `mode` taken out of each element of the knockout group they make
+    /// ([`Self::lifted`]). The first element sets the mode. `None` when another one has a different mode or
+    /// keeps a blend mode inside it.
+    fn without_even_blend(&self, children: &[Arc<Node>], mode: &mut Option<BlendMode>) -> Option<Vec<Arc<Node>>> {
+        let plain = |c: &Arc<Node>| {
+            if !c.visible || c.is_ruler_guide() {
+                return Some(c.clone());
+            }
+            if let Some(members) = c.children().filter(|_| c.passes_knockout_through()) {
+                let members = self.without_even_blend(members, mode)?;
+                let mut group = Node::clone(c);
+                *group.children_mut()? = members;
+                return Some(Arc::new(group));
+            }
+            let Lifted { node, blend, lost, .. } = self.lifted(c);
+            (!lost && *mode.get_or_insert(blend) == blend).then(|| Arc::new(node))
+        };
+        children.iter().map(plain).collect()
+    }
+
     /// The `children` of the knockout group being written, as `plan` says.
     fn blending_children(&mut self, children: &[Arc<Node>], plan: &BlendingKnockout) {
         let elements = Node::knockout_elements(children);
@@ -3001,8 +3060,10 @@ impl Writer<'_> {
     /// element below it merges with the elements left into one run masked by 1 − their
     /// shapes, which hides too much where a shape is partly transparent, with a warning. A mask
     /// holds the shapes of the elements whose painted boxes overlap what it covers (all of them
-    /// when a box can't be told). `None` when there are more than [`MAX_MASKED_ELEMENTS`] elements
-    /// or the masks would hold more than [`MAX_KNOCKOUT_MASK_SHAPES`] shapes.
+    /// when a box can't be told). An element's own mask leaves out a piece of a mesh-warped image that
+    /// covers that element with opaque pixels ([`vectorcraft_effects::ElementSeams`]). `None` when
+    /// there are more than [`MAX_MASKED_ELEMENTS`] elements or the masks would hold more than
+    /// [`MAX_KNOCKOUT_MASK_SHAPES`] shapes.
     ///
     /// `blends` tells which elements blend with the art below the group, or is empty when none is
     /// written so. Such an element hides all the art under it, so its shape must be opaque where it
@@ -3027,13 +3088,20 @@ impl Writer<'_> {
         if partial.iter().zip(blends).any(|(partial, blends)| *partial && *blends) {
             return None;
         }
+        let seams = vectorcraft_effects::ElementSeams::new(self.doc, elements, None, self.links_images(), false);
+        // Where the mask of element `k` leaves part of both pieces, the lower one shows through `j`. A
+        // third piece does that along its edge only, while a held `j` leaves a light line along its own.
+        let fades = |j: usize, k: usize| partial[k] && elements[k].knocked_out_outline().is_none() && overlap(j, k);
         let mut held = 0usize;
         // The mask over `below` of the elements `above` in its run, or of `all` of them merged. The
         // shapes are grouped by opacity. Past the filter limit, the partly transparent shapes
         // share their one opacity and the opaque shapes share the lowest of theirs, which hides
         // the most along their antialiased edges.
         let mut mask = |below: std::ops::Range<usize>, above: std::ops::Range<usize>, all: bool| {
-            let shapes: Vec<usize> = above.filter(|&j| (all || opacities[j].is_some()) && below.clone().any(|i| overlap(i, j))).collect();
+            let mut shapes: Vec<usize> = above.filter(|&j| (all || opacities[j].is_some()) && below.clone().any(|i| overlap(i, j))).collect();
+            if !all && below.len() == 1 {
+                shapes = seams.masking(below.start, shapes, |j| blends.get(j) == Some(&true), fades);
+            }
             held = held.checked_add(shapes.len()).filter(|&s| s <= MAX_KNOCKOUT_MASK_SHAPES)?;
             let groups: Vec<(f32, Vec<usize>)> = if all {
                 vec![(0.0, shapes)]
@@ -3646,6 +3714,20 @@ impl Writer<'_> {
         self.shape_with_path_data(n, path_data, basic, &[path], paint);
     }
 
+    /// Writes the region that `clip` clips to, as every output does, and returns its id. With nothing to
+    /// clip by, an empty clip path hides the clipped art.
+    fn clip_region(&mut self, clip: &Node) -> String {
+        let cid = self.clip_path_id();
+        self.def(1, &format!("<clipPath id=\"{cid}\">"));
+        if let Some((bp, rule)) = vectorcraft_effects::clip_outline_for_output(clip) {
+            let d = self.path_d(&PathData::from_bezpath(&bp), self.xf);
+            let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
+            self.def(2, &format!("<path d=\"{d}\"{r}/>"));
+        }
+        self.def(1, "</clipPath>");
+        cid
+    }
+
     pub(super) fn node_body(&mut self, n: &Node) {
         let in_mask = self.canvas_space.in_mask;
         // A knockout group can write the editing layer's children directly.
@@ -3663,6 +3745,9 @@ impl Writer<'_> {
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
         // layers never print.
         if !(n.visible || self.opts.hidden_layers) {
+            return;
+        }
+        if !isolated && self.blended_pieces(n) {
             return;
         }
         stroke::note_baked_lobe_fallback(n);
@@ -3691,16 +3776,7 @@ impl Writer<'_> {
                 let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
                 // The clipped members, bottom to top, wherever the clipping path sits among them.
                 let rest: Vec<std::sync::Arc<Node>> = rest.cloned().collect();
-                let cid = self.clip_path_id();
-                self.def(1, &format!("<clipPath id=\"{cid}\">"));
-                // The region every output clips to; with nothing to clip by, an empty clip path
-                // hides the clipped art.
-                if let Some((bp, rule)) = vectorcraft_effects::clip_outline_for_output(clip) {
-                    let d = self.path_d(&PathData::from_bezpath(&bp), self.xf);
-                    let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
-                    self.def(2, &format!("<path d=\"{d}\"{r}/>"));
-                }
-                self.def(1, "</clipPath>");
+                let cid = self.clip_region(clip);
                 let id = self.id_attr(n);
                 let a = self.attrs(&self.group_props(n));
                 self.warn_lost_blends(n, isolated);

@@ -51,9 +51,14 @@ fn name_of(run: &str) -> Option<&str> {
 }
 
 /// The paths that the `use`s of a file name.
-pub(super) fn imports(m: &[u8]) -> Vec<String> {
-    let tree = |at: usize| norm(&m[at + "use".len()..statement_end(m, at)]);
-    words(m, b"use", 0, m.len()).into_iter().flat_map(|at| use_leaves(&tree(at))).collect()
+fn imports(m: &[u8]) -> Vec<String> {
+    imports_at(m).map(|(_, path)| path).collect()
+}
+
+/// The offset and path of each leaf in the file's imports.
+pub(super) fn imports_at(m: &[u8]) -> impl Iterator<Item = (usize, String)> + '_ {
+    let tree = move |at: usize| norm(&m[at + "use".len()..statement_end(m, at)]);
+    words(m, b"use", 0, m.len()).into_iter().flat_map(move |at| use_leaves(&tree(at)).into_iter().map(move |path| (at, path)))
 }
 
 /// The keys of what runs a command, which the file `path` names `run`.
