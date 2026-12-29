@@ -2936,7 +2936,7 @@ impl Writer<'_> {
     /// ([`Self::knockout_element`]). `fill` is the lowest element when it is the fill of a clipping
     /// path; `around` and the numbers in `hidden` don't count it. A flattened group goes around each mask
     /// around lower elements that has only its members in it. One with members in such a mask and above
-    /// it that does not go around it is written once inside the mask and once above it.
+    /// it that does not go around it is written in parts, one inside each such mask and one above them.
     fn masked_elements<'n>(
         &mut self,
         all: &[&Node],

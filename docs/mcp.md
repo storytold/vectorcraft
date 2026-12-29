@@ -9522,8 +9522,8 @@ neutral group, or as a sublayer, when it has an SVG id, `data-*` attributes, cla
 applications; a symbol's art keeps the group without them. Otherwise its members come back as elements of the group
 around it. When a knockout mask covers some, but not all, of its members together with other objects, it is
 written and comes back in parts with the same attributes, except that the SVG id gets a number
-after the first part (`both`, `both-2`), and `warnings` reports it. Place and the `clipboard.import*` commands leave the layers of a file out, and put the objects of a knockout layer
-in one knockout group, without its template sublayers and ruler guides (Place leaves out the paths made into guides too).
+after the first part (`both`, `both-2`), and `warnings` reports it.
+Place and the `clipboard.import*` commands leave the layers of a file out, and put the objects of a knockout layer in one knockout group, without its template sublayers and ruler guides (Place leaves out the paths made into guides too).
 Both also make a group of a layer with another look of its own (see Place). A layer that directly contains paths made
 into guides and nothing else makes no group. `clipboard.import*` brings those guides in loose.
 `warnings` of a `clipboard.import*` command reports template sublayers left out this way. When
