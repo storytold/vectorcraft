@@ -2188,6 +2188,88 @@ fn a_closed_documents_pattern_swatches_are_dropped() {
     assert_eq!(kept(), 0);
 }
 
+/// One frame of `panel`: how many tiles draw a picture of their own, and how many of those pictures are gone.
+fn drawn_pictures(panel: &mut Panel) -> (usize, usize) {
+    vectorcraft_ui_dialogs::graphics::begin_frame();
+    let shapes = panel.clipped_shapes();
+    let textures = panel.ctx().tex_manager();
+    let textures = textures.read();
+    let pictures = shapes.iter().filter_map(|(_, shape)| match shape {
+        Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some(textures.meta(mesh.texture_id)),
+        _ => None,
+    });
+    let (mut patterns, mut gone) = (0, 0);
+    for picture in pictures {
+        match picture {
+            Some(meta) => patterns += usize::from(meta.name.starts_with("pattern-swatch-")),
+            None => gone += 1,
+        }
+    }
+    (patterns, gone)
+}
+
+/// The Swatches panel over more pattern swatches than are kept when they are no longer shown, all in view and shown
+/// again from the panel's recording.
+fn replayed_patterns() -> Panel {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{Appearance, NodeId};
+    let mut app = app();
+    let d = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    d.swatches.retain(|w| w.paint.is_none());
+    for n in 0..PATTERN_IMAGES_KEPT + 20 {
+        let name = format!("Pattern {n}");
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let tile = Node::path(NodeId(9_000 + n as u64), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        d.patterns.push(PatternDef::new(&name, vec![Arc::new(tile)]));
+        d.swatches.push(Swatch { paint: pattern_paint(&name), name, global: false, spot: false });
+    }
+    app.ui.swatches_view = View::SmallThumb;
+    let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "swatches"));
+    for _ in 0..12 {
+        drawn_pictures(&mut panel);
+    }
+    let (runs, (patterns, gone)) = (crate::dock::counts::runs(), drawn_pictures(&mut panel));
+    assert_eq!(crate::dock::counts::runs(), runs, "the idle panel is shown from its recording");
+    assert!(patterns > PATTERN_IMAGES_KEPT, "{patterns} pattern swatches are in view");
+    assert_eq!(gone, 0);
+    panel
+}
+
+/// A Swatches panel shown from its recording keeps the pictures of its tiles while another view makes pictures past the
+/// limit, and renders none again when it next runs.
+#[test]
+fn a_replayed_panel_keeps_its_pattern_pictures_past_the_limit() {
+    let mut panel = replayed_patterns();
+    let ctx = panel.ctx().clone();
+    let (runs, renders) = (crate::dock::counts::runs(), PATTERN_RENDERS.with(std::cell::Cell::get));
+    let shown = drawn_pictures(&mut panel);
+    for px in 0..4 {
+        // As another view asks for a pattern swatch it has no picture of.
+        let other: PatternKey = (String::new(), Vec::new(), 0, String::new(), (false, false), 0, 0, px);
+        PATTERN_IMAGES.with(|c| assert!(c.borrow_mut().get(&ctx, &other, |_| true).is_none()));
+        assert_eq!(drawn_pictures(&mut panel), shown, "frame {px}");
+    }
+    assert_eq!(crate::dock::counts::runs(), runs, "every frame came from the recording");
+
+    // The pointer over the panel runs its body.
+    panel.frame_with(vec![egui::Event::PointerMoved(pos2(100.0, 200.0))]);
+    assert!(crate::dock::counts::runs() > runs, "the panel runs again");
+    assert_eq!(PATTERN_RENDERS.with(std::cell::Cell::get), renders, "with the pictures it had");
+}
+
+/// A Swatches panel shown from its recording keeps the pictures of its tiles when the cache lets go of them all.
+#[test]
+fn a_replayed_panel_keeps_pattern_pictures_the_cache_dropped() {
+    let mut panel = replayed_patterns();
+    let runs = crate::dock::counts::runs();
+    let shown = drawn_pictures(&mut panel);
+    PATTERN_IMAGES.with(|c| c.borrow_mut().retain(|_| false));
+    for _ in 0..3 {
+        assert_eq!(drawn_pictures(&mut panel), shown);
+    }
+    assert_eq!(crate::dock::counts::runs(), runs, "every frame came from the recording");
+}
+
 /// A pattern swatch's image made again, because it lacks a CMYK image for want of memory for its inks, takes the place
 /// of the one before: the textures kept don't grow in number.
 #[test]
@@ -2324,7 +2406,7 @@ fn a_pattern_swatch_is_keyed_by_what_its_art_uses() {
     let mut version = Arc::new(d);
     let uses = |d: &Arc<Document>| pattern_key(d, &cms, "Fade", 24).expect("a key").1;
     let first = uses(&version);
-    assert!(Rc::ptr_eq(&first, &uses(&version)), "worked out once for the version");
+    assert!(Arc::ptr_eq(&first, &uses(&version)), "worked out once for the version");
     Arc::make_mut(&mut version).swatch_mut("Ink").unwrap().spot = false;
     assert_ne!(uses(&version).deps.key, first.deps.key, "and again for an edited one");
 }

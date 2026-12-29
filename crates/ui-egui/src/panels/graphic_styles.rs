@@ -179,6 +179,16 @@ fn thumbnails(ctx: &egui::Context, salt: &'static str) -> Thumbnails<StyleKey> {
     Thumbnails::in_context(ctx, salt, ThumbnailOptions::new())
 }
 
+/// Keeps the pictures of the styles of `shown`, the document in front, in the panel and in the Control bar's pop-up.
+/// Those of a closed document's styles go, but for a style of the same name in `shown`: the panel may show that picture
+/// from its recording, and makes the store's one picture of a name again when the look differs.
+pub(crate) fn retain_shown(ctx: &egui::Context, shown: Option<&Document>) {
+    let names: HashSet<&str> = shown.into_iter().flat_map(|d| &d.graphic_styles).map(|g| g.name.as_str()).collect();
+    for store in [STYLE_THUMBS, POPUP_STYLE_THUMBS] {
+        thumbnails(ctx, store).retain(ctx, |name| names.contains(name.as_str()));
+    }
+}
+
 thread_local! {
     // PLAN: the sheet drops RENDERER, but `render` and `render_object` need one renderer that outlives a call.
     static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
@@ -1406,6 +1416,41 @@ mod tests {
         let carried = drag::active::<StyleDrag>(fixture.ctx()).expect("the Graphic Styles browser supplies the canvas payload");
         assert_eq!(carried.document, document);
         assert_eq!(carried.name, "Dragged Style");
+    }
+
+    /// The style pictures of a closed document go with it, and those of the document in front stay.
+    #[test]
+    fn a_closed_documents_style_pictures_are_dropped() {
+        let mut app = app();
+        app.run("graphicStyle.new", json!({"name": "First"})).unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        panel.frame();
+        let ctx = panel.ctx().clone();
+        let kept = |name: &str| {
+            let mut found = false;
+            thumbnails(&ctx, STYLE_THUMBS).retain(&ctx, |key| {
+                found |= key == name;
+                true
+            });
+            found
+        };
+        assert!(kept("First"), "the panel shows the style");
+        {
+            let mut app = panel.app();
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+            app.run("graphicStyle.new", json!({"name": "Second"})).unwrap();
+        }
+        panel.frame();
+        panel.frame();
+        assert!(kept("First") && kept("Second"));
+
+        let mut app = panel.app();
+        app.sync_views();
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.sync_views();
+        crate::closed_memory::release(&mut app, &ctx);
+        assert_eq!((kept("First"), kept("Second")), (false, true));
     }
 
     fn doc(app: &VectorcraftApp) -> Document {

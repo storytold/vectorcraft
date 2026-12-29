@@ -28,7 +28,8 @@ thread_local! {
     static THUMBS: crate::graphics::TexCache<Thumbs> = crate::graphics::TexCache::default();
 }
 
-/// Drops every asset thumbnail. The next frame makes those it shows again.
+/// Drops every asset thumbnail. A panel shown again from its recording keeps those it shows, and the next run of a view
+/// makes its own again.
 pub fn forget_thumbs() {
     THUMBS.with(|c| *c.borrow_mut() = Thumbs::default());
 }
@@ -62,11 +63,12 @@ pub fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Document, 
     let key = (nodes, px, drawn, super::color_key(), vectorcraft_render::effects::stroke::trim_generation());
     let kept = crate::ink_retry::KeptPicture::new(painter.ctx(), "asset-thumbs", &key);
     let tries = kept.tries();
-    let tex = THUMBS.with(|c| c.borrow_mut().get(&key).filter(|(made, _)| *made == tries).map(|(_, tex)| tex.clone())).or_else(|| {
+    let ctx = painter.ctx();
+    let tex = THUMBS.with(|c| c.borrow_mut().get(ctx, &key, |(made, _)| *made == tries).map(|(_, tex)| tex.clone())).or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
         let color = kept.draw(|| RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px)))?;
-        let tex = painter.ctx().load_texture(format!("asset-thumb-{}", a.id), color, egui::TextureOptions::LINEAR);
-        THUMBS.with(|c| c.borrow_mut().insert(key, (tries, tex.clone())));
+        let tex = ctx.load_texture(format!("asset-thumb-{}", a.id), color, egui::TextureOptions::LINEAR);
+        THUMBS.with(|c| c.borrow_mut().insert(ctx, key, (tries, tex.clone())));
         Some(tex)
     });
     if let Some(t) = tex {

@@ -2,7 +2,12 @@
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::Hash;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use craft::ui::runtime::{RecordShift, Shift, journal};
 
 thread_local! {
     /// Bumped when the UI moves to a new egui context: [`TexCache`]s made before are emptied.
@@ -52,11 +57,60 @@ pub fn begin_frame() {
 
 /// Pictures by key. Past `MOST` of them, those that neither this frame nor the one before showed are dropped: a texture
 /// that a frame has drawn must live until that frame is on the screen.
+///
+/// A view shown again from its recording (a `MemoView`) does not ask for its pictures. The recording holds each picture
+/// its run showed, so a texture it names lives as long as it does, also after the picture is dropped here, and each
+/// replay counts as showing them.
 pub struct ShownPictures<K, V, const MOST: usize> {
-    /// Each picture, with the last frame that showed it.
-    pictures: HashMap<K, (u64, V)>,
+    pictures: HashMap<K, Arc<Shown<V>>>,
     /// The last frame that looked for pictures to drop.
     swept: u64,
+}
+
+/// A picture, with the last frame that showed it.
+struct Shown<V> {
+    picture: V,
+    frame: AtomicU64,
+}
+
+impl<V> Shown<V> {
+    fn mark(&self) {
+        self.frame.store(FRAME.with(Cell::get), Ordering::Relaxed);
+    }
+}
+
+/// A picture as the recording of the view that shows it holds it.
+struct Recorded<V>(Arc<Shown<V>>);
+
+impl<V: Send + Sync + 'static> Recorded<V> {
+    /// Marks `shown` as shown in this frame, and in each later one that shows the view being recorded again.
+    fn show(ctx: &egui::Context, shown: &Arc<Shown<V>>) {
+        shown.mark();
+        journal(ctx, || Self(Arc::clone(shown)), |_, recorded| recorded.0.mark());
+    }
+}
+
+impl<V> PartialEq for Recorded<V> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<V> fmt::Debug for Recorded<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Recorded({:p})", Arc::as_ptr(&self.0))
+    }
+}
+
+/// A picture has no place of its own: it stays as it is where the view moves.
+impl<V> Shift for Recorded<V> {
+    fn shifted(&self, _: &RecordShift) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
+    fn snapped(&self, _: &Self, _: f32) -> Self {
+        Self(Arc::clone(&self.0))
+    }
 }
 
 impl<K, V, const MOST: usize> Default for ShownPictures<K, V, MOST> {
@@ -65,35 +119,38 @@ impl<K, V, const MOST: usize> Default for ShownPictures<K, V, MOST> {
     }
 }
 
-impl<K: Eq + Hash, V, const MOST: usize> ShownPictures<K, V, MOST> {
-    /// The picture of `key`, which this frame shows.
-    pub fn get(&mut self, key: &K) -> Option<&V> {
-        let now = FRAME.with(Cell::get);
-        if let Some((shown, _)) = self.pictures.get_mut(key) {
-            *shown = now;
+impl<K: Eq + Hash, V: Send + Sync + 'static, const MOST: usize> ShownPictures<K, V, MOST> {
+    /// The picture of `key`, which this frame shows, when `current` accepts it. The caller replaces one it refuses.
+    pub fn get(&mut self, ctx: &egui::Context, key: &K, current: impl FnOnce(&V) -> bool) -> Option<&V> {
+        if let Some(shown) = self.pictures.get(key).filter(|shown| current(&shown.picture)) {
+            Recorded::show(ctx, shown);
+            self.sweep();
+            return self.pictures.get(key).map(|shown| &shown.picture);
         }
-        self.sweep(now);
-        self.pictures.get(key).map(|(_, picture)| picture)
+        self.sweep();
+        None
     }
 
     /// Keeps the picture of `key`, which this frame shows.
-    pub fn insert(&mut self, key: K, picture: V) {
-        let now = FRAME.with(Cell::get);
-        self.sweep(now);
-        self.pictures.insert(key, (now, picture));
+    pub fn insert(&mut self, ctx: &egui::Context, key: K, picture: V) {
+        self.sweep();
+        let shown = Arc::new(Shown { picture, frame: AtomicU64::default() });
+        Recorded::show(ctx, &shown);
+        self.pictures.insert(key, shown);
     }
 
-    /// Drops the pictures no longer shown when there are too many, looked for once in frame `now`.
-    fn sweep(&mut self, now: u64) {
+    /// Drops the pictures no longer shown when there are too many, looked for once in a frame.
+    fn sweep(&mut self) {
+        let now = FRAME.with(Cell::get);
         if self.pictures.len() > MOST && self.swept != now {
             self.swept = now;
-            self.pictures.retain(|_, (shown, _)| now.wrapping_sub(*shown) <= 1);
+            self.pictures.retain(|_, shown| now.wrapping_sub(shown.frame.load(Ordering::Relaxed)) <= 1);
         }
     }
 
     /// Keeps the pictures that `keep` accepts. Called before a frame draws.
     pub fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
-        self.pictures.retain(|_, (_, picture)| keep(picture));
+        self.pictures.retain(|_, shown| keep(&shown.picture));
     }
 
     /// How many pictures are kept.
@@ -150,27 +207,43 @@ mod tests {
     /// shown at once, and goes after that.
     #[test]
     fn a_full_cache_drops_only_pictures_no_longer_shown() {
+        let ctx = egui::Context::default();
+        let any = |_: &i32| true;
         let mut c = ShownPictures::<i32, i32, 2>::default();
         begin_frame();
         for key in 0..5 {
-            c.insert(key, key);
+            c.insert(&ctx, key, key);
         }
         assert_eq!(c.len(), 5, "one frame shows them all");
         begin_frame();
-        assert_eq!(c.get(&0), Some(&0));
-        c.insert(5, 5);
+        assert_eq!(c.get(&ctx, &0, any), Some(&0));
+        c.insert(&ctx, 5, 5);
         assert_eq!(c.len(), 6, "the frame before showed the others");
         begin_frame();
-        assert_eq!(c.get(&5), Some(&5));
+        assert_eq!(c.get(&ctx, &5, any), Some(&5));
         assert_eq!(c.len(), 2, "a frame that makes no picture drops them too");
-        assert_eq!(c.get(&0), Some(&0));
+        assert_eq!(c.get(&ctx, &0, any), Some(&0));
         c.retain(|picture| *picture == 5);
-        assert_eq!((c.len(), c.get(&5)), (1, Some(&5)));
-        c.insert(6, 6);
-        c.insert(7, 7);
+        assert_eq!((c.len(), c.get(&ctx, &5, any)), (1, Some(&5)));
+        c.insert(&ctx, 6, 6);
+        c.insert(&ctx, 7, 7);
         begin_frame();
         begin_frame();
-        assert_eq!(c.get(&8), None);
+        assert_eq!(c.get(&ctx, &8, any), None);
         assert!(c.is_empty(), "a miss drops pictures no longer shown");
+    }
+
+    /// A picture the caller refuses is not given and does not count as shown.
+    #[test]
+    fn a_refused_picture_is_not_shown() {
+        let ctx = egui::Context::default();
+        let mut c = ShownPictures::<i32, i32, 0>::default();
+        begin_frame();
+        c.insert(&ctx, 1, 10);
+        assert_eq!(c.get(&ctx, &1, |picture| *picture == 11), None);
+        begin_frame();
+        begin_frame();
+        assert_eq!(c.get(&ctx, &1, |picture| *picture == 11), None);
+        assert!(c.is_empty(), "no later frame showed it");
     }
 }
