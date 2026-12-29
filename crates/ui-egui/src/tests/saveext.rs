@@ -875,6 +875,58 @@ fn a_shortcut_text_export_asks_about_a_file_that_only_its_writer_finds() {
     }
 }
 
+/// While an export's options dialog holds a name that was free in the save panel, a control request or a script exports to
+/// the same path. The dialog's OK asks about that file: Cancel keeps it, and OK replaces it.
+#[test]
+fn an_options_dialog_asks_about_a_file_that_a_request_wrote_at_its_name() {
+    type Write = fn(&mut VectorcraftApp, &str);
+    let request: Write = |app, path| {
+        let params = json!({"command": "document.export", "params": {"format": "svg", "path": path}});
+        let r = crate::testing::control_reply(app, "command", params);
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    let script: Write = |app, path| {
+        let source = format!("Folder.selectDialog('Folder'); vc.run('document.export', {{path: {path:?}, format: 'svg'}});");
+        app.session.execute("script.run", &json!({"source": source, "name": "export.js"})).unwrap();
+        for _ in 0..10_000 {
+            if !app.session.script_running() {
+                return;
+            }
+            if app.session.script_picker().is_some() {
+                let paths = vec![Path::new(path).parent().unwrap().to_string_lossy().into_owned()];
+                let allow = vectorcraft_engine::script::files::PickAnswer::Allow { paths, always: false };
+                assert!(app.session.script_pick(allow), "the script takes the folder it asked for");
+            }
+            crate::script_runs::poll(app);
+        }
+        panic!("the script did not end");
+    };
+    for (by, write) in [("request", request), ("script", script)] {
+        for proceed in [false, true] {
+            let (mut app, picker, dir) = on_disk("written-under-a-dialog");
+            let path = in_dir(&dir, "card.svg");
+            save_via(&mut app, &picker, |a| export_as(a, json!({"format": "svg"})), (&path, None));
+            assert_eq!(dialog_path(&app).as_deref(), Some(path.as_str()), "the options dialog holds the free name");
+            let options = open_dialogs(&app).pop().unwrap().id;
+            write(&mut app, &path);
+            assert!(std::fs::read_to_string(&path).unwrap().contains("<svg"), "{by}: {}", app.ui.status);
+            // So that a replacement shows.
+            std::fs::write(&path, b"the first export").unwrap();
+
+            answer_dialog(&mut app, options, &[], true);
+            let ctx = app.ui_ctx.clone().expect("a window context");
+            // The question can wait until the options dialog is gone.
+            picks::draw_dialogs(&mut app, &ctx);
+            let asked = crate::dialogs::confirm::open_replace_files(&app);
+            assert_eq!(asked, Some(vec![path.clone()]), "{by}: {}", app.ui.status);
+            assert_eq!(std::fs::read(&path).unwrap(), b"the first export", "{by}: nothing replaces it while it asks");
+            answer_replace(&mut app, proceed);
+            assert_eq!(std::fs::read(&path).unwrap() == b"the first export", !proceed, "{by}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
 /// A save that streams into the picked file asks when only its writer finds a file there, with either
 /// writer a streamed save can have. Cancel keeps that file, and OK replaces it.
 #[test]

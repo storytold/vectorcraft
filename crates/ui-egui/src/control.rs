@@ -1165,7 +1165,13 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
     app.held_before = Hiding::default();
     // Before the request and after it: neither it nor the window's next edit can hide a change by undoing it.
     crate::dialogs::save_pdf::observe(app);
-    let reply = handle_observed(app, ctx, req);
+    // The answer of a dialog can write the name picked for it. Any other request writes the paths given to it, and a
+    // name that an open dialog holds stays noted as free.
+    let reply = if req.method.starts_with("ui.dialog.") {
+        handle_observed(app, ctx, req)
+    } else {
+        vectorcraft_engine::cmd::fileio::NewNames::apart(|| handle_observed(app, ctx, req))
+    };
     crate::dialogs::save_pdf::observe(app);
     reply
 }
