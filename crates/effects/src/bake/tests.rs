@@ -3927,6 +3927,22 @@ fn a_distorted_repeater_in_a_placed_document_is_baked_as_its_file_shows_it() {
     }
 }
 
+/// The pieces that baking makes of a placed file get ids past those of the objects in the file.
+#[test]
+fn baking_a_placed_file_gives_out_no_id_of_the_file() {
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    assert!(d.clone().alloc_id() < NodeId(20_000));
+    let key = "repeater-high-ids";
+    let art = Node::group(NodeId(899), vec![Arc::new(distorted_repeater(20_000))]);
+    let n = placed_in(&mut d, key, 701, Affine::IDENTITY, (Document::new(100.0, 100.0), art));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    let mut out = bake(&d, None).unwrap();
+    assert!(!holds_live(out.baked_placed_art(key).unwrap()));
+    // The square in the Repeater and its boundary have the two ids after its own.
+    assert!(out.alloc_id() > NodeId(20_002));
+}
+
 /// The art of a file placed in a placed file is baked for the name that the document has it under.
 #[test]
 fn a_distorted_repeater_in_a_file_placed_in_a_placed_file_is_baked() {
