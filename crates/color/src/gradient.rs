@@ -10,6 +10,7 @@ use crate::{Color, ContourGradient};
 
 mod image;
 pub use image::{image_area, shown_area};
+mod inks;
 mod links;
 mod midpoints;
 pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
