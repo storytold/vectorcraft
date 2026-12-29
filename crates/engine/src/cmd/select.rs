@@ -1059,8 +1059,8 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         // A selected top-level object is the only top-level object among the selected ones of
         // itself and its ancestors.
-        let selected = st.doc.ancestry(id).unwrap_or_default().into_iter().filter(|a| st.selection.contains(*a)).collect();
-        if super::edit::roots_of(&st.doc, selected) != [id] {
+        let selected: Vec<NodeId> = st.doc.ancestry(id).unwrap_or_default().into_iter().filter(|a| st.selection.contains(*a)).collect();
+        if super::edit::roots_in_paint_order(&st.doc, &selected) != [id] {
             return Err(bad("select.key", format!("object {id} is not a selected top-level object")));
         }
     }

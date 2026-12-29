@@ -51,8 +51,8 @@ commands:
                   gates, constant echoes, exact pixels... (xtask/src/test_lint.rs); --all lists every hit
                   by crate and never fails
   command-params  check the params texts of the engine's commands: fail on a parameter that a command's
-                  code reads, or a test gives it, and its text does not list, and on an id that a test
-                  runs and no command has
+                  code reads, or a test gives it, and its text does not list, on an id that a test
+                  runs and no command has, and on a params text that cannot be read
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
                   UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
