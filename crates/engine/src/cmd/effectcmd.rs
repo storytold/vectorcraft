@@ -2022,7 +2022,7 @@ fn raster_image(
             image.blend = blend;
         } else if !below {
             image.blend = rasterfx::row_blend(n).unwrap_or(image.blend);
-            budget.blends_lost |= rasterfx::image_loses_blend(n);
+            budget.blends_lost |= rasterfx::image_loses_blend(n) || rasterfx::members_lose_blend(d, n);
         } else if let Some(mode) = modes.next() {
             if modes.all(|m| m == mode) {
                 image.blend = mode;

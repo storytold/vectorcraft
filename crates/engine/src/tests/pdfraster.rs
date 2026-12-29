@@ -8,8 +8,8 @@ use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, ImageBlob, ImageObject, Knockout, LiveShape, Node, NodeKind, Symbol, TextKind,
-    TextObject,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, ImageBlob, ImageObject, Knockout, LiveShape, Node, NodeKind, Symbol, SymbolOverride,
+    TextKind, TextObject,
 };
 use vectorcraft_render::{Rendered, Renderer, effects};
 
@@ -1149,6 +1149,123 @@ fn pdf_warns_of_the_inner_glow_of_a_group_or_an_image_over_its_shadow() {
             add(&mut d, n);
             let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
             assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), *warned, "image {on_image}, isolated {isolate}: {own:?}");
+        }
+    }
+}
+
+fn inner_glow_image_member(d: &mut Document, half_transparent: bool) -> Node {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+
+    let bytes = if half_transparent {
+        let pixels = Image::from_raw(40, 30, ChannelLayout::Rgba, SampleType::U8, [200, 60, 160, 128].repeat(40 * 30)).unwrap();
+        encode(&pixels, Format::Png, &EncodeOptions::default()).unwrap()
+    } else {
+        png(40, 30)
+    };
+    d.images.insert("pic".into(), ImageBlob::png(bytes));
+    let xf = Affine::translate((40.0, 50.0)) * Affine::scale(2.5);
+    let image = ImageObject { key: "pic".into(), width: 40, height: 30, xf, link: None, placement: Default::default(), pixels: None };
+    Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
+}
+
+/// The image of a group with an Inner Glow loses the glow's blend mode where the members let the art
+/// behind the group show, and the blend modes of the members that reach that art.
+#[test]
+fn pdf_warns_of_blends_that_a_groups_inner_glow_makes_an_image_lose_in_its_members() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    for (what, mode, isolate, warned) in [
+        ("opaque", "multiply", false, false),
+        ("filtered", "multiply", false, true),
+        ("half opaque", "multiply", false, true),
+        ("half opaque", "multiply", true, false),
+        ("half opaque", "normal", false, false),
+        ("hidden", "multiply", false, false),
+        ("opaque PNG", "multiply", false, false),
+        ("half-transparent PNG", "multiply", false, true),
+        ("half opaque symbol", "multiply", false, true),
+        ("multiplied", "normal", false, true),
+        ("multiplied in an isolated group", "normal", false, false),
+        ("half opaque in a glowing group", "normal", false, true),
+        ("clipped by a multiplied stroke", "normal", false, true),
+        ("symbol made half opaque by its instance", "multiply", false, true),
+    ] {
+        let (mut d, square) = over_blue_square(false);
+        let mut member = match what {
+            "opaque PNG" => inner_glow_image_member(&mut d, false),
+            "half-transparent PNG" => inner_glow_image_member(&mut d, true),
+            _ => square,
+        };
+        if what == "filtered" {
+            let xml = concat!(
+                r#"<filter id="f"><feComponentTransfer in="SourceGraphic">"#,
+                r#"<feFuncA type="linear" slope="0.5"/></feComponentTransfer></filter>"#,
+            );
+            member.appearance.fill_mut().unwrap().effects.push(Effect { id: effects::SVG_FILTER.into(), params: json!({"xml": xml}), visible: true });
+        }
+        if what.starts_with("half opaque") || what == "hidden" {
+            member.opacity = 0.5;
+        }
+        member.visible = what != "hidden";
+        if what.starts_with("multiplied") {
+            member.blend = vectorcraft_color::BlendMode::Multiply;
+        }
+        if what.ends_with("isolated group") {
+            member = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            member.isolate = true;
+        }
+        let glow = |mode: &str| Effect {
+            id: "stylize.innerGlow".into(),
+            params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": 75}),
+            visible: true,
+        };
+        if what.ends_with("glowing group") {
+            member = with(Node::group(d.alloc_id(), vec![Arc::new(member)]), glow("multiply"));
+        }
+        if what.starts_with("clipped") {
+            let mut clip = rect(&mut d, Rect::new(60.0, 60.0, 100.0, 120.0), Color::BLACK);
+            clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+            clip.appearance.stroke_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+            clip.set_clipping_path(true);
+            member = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        }
+        if what.contains("symbol") {
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(member), dynamic: true });
+            member = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+            if what.ends_with("by its instance") {
+                member.extras_mut().symbol_overrides = vec![SymbolOverride { opacity: Some(0.5), ..Default::default() }];
+            }
+        }
+        let beside = rect(&mut d, Rect::new(130.0, 50.0, 160.0, 130.0), Color::BLACK);
+        let mut group = with(Node::group(d.alloc_id(), vec![Arc::new(member), Arc::new(beside)]), glow(mode));
+        group.isolate = isolate;
+        add(&mut d, group);
+        let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), warned, "{what} member, {mode} glow, isolated {isolate}: {:?}", pdf.warnings);
+    }
+}
+
+/// An effect of the object that changes its art draws all its fills and strokes in one image. Their
+/// blend modes are lost in it under an Inner Glow. Under a blur of the object they stay inside the
+/// object on the canvas too.
+#[test]
+fn pdf_warns_of_blended_fills_and_strokes_that_an_effect_of_the_object_takes_into_one_image() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": "normal", "blur": 4, "opacity": 75}), visible: true };
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    for on_fill in [vec![blur()], vec![blur(), multiply]] {
+        for (own, warned) in [(glow.clone(), true), (blur(), false)] {
+            let (mut d, mut n) = over_blue_square(false);
+            n.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 6.0).into();
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.blend = vectorcraft_color::BlendMode::Multiply;
+            fill.effects = on_fill.clone();
+            n.appearance.effects = vec![own];
+            add(&mut d, n);
+            let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+            let own = &d.layers[0].children().unwrap().last().unwrap().appearance.effects;
+            assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), warned, "{on_fill:?} on the fill, {own:?} on the object");
         }
     }
 }
