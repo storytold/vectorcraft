@@ -946,6 +946,12 @@ impl Tool for GradientTool {
         }
         if let Some(a) = FreeformAnnotator::of(cx) {
             self.lines.sync(a.owner(cx), &a.freeform.lines);
+            // A held click on a point prepared a join with the point indices it saw. A key that
+            // deletes a point before the release would leave the captured indices pointing at the
+            // points after it: cancel the press, so the release dispatches nothing.
+            if matches!(key, ToolKey::Delete | ToolKey::Backspace) {
+                self.free = None;
+            }
             return freeform::key(cx, &a, &mut self.lines, key);
         }
         let (Some(a), Some(i)) = (Annotator::of(cx), cx.gradient_stop) else { return vec![] };
