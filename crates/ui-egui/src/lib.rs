@@ -83,6 +83,7 @@ pub mod icon_data;
 pub mod icons;
 mod ink_retry;
 pub mod io;
+pub mod kept_fonts;
 pub mod keymap;
 pub mod language_packs;
 pub mod layout_migration;
@@ -342,6 +343,12 @@ pub struct VectorcraftApp {
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// [`session_fonts::changes`] when the documents last took up the fonts added in the browser.
+    pub(crate) session_fonts_seen: u64,
+    /// Web: the fonts the browser keeps between visits.
+    pub(crate) kept_fonts: kept_fonts::KeptFonts,
+    /// Web: the line about missing fonts in the status bar, while it is up to date.
+    pub(crate) missing_fonts_notice: Option<dialogs::missing_fonts::Notice>,
     /// When to scan the installed fonts again after a first scan that failed.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) scan_retry: app::fonts::ScanRetry,
