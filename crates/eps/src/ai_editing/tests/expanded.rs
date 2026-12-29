@@ -233,6 +233,111 @@ fn type_in_an_instance_with_a_color_adjustment_stays_type_in_the_adjusted_colors
     assert!(matches!(fill.effects.as_slice(), [e] if e.id == "path.offsetPath"), "{fill:?}");
 }
 
+/// Plain type in the art of an instance whose effects or perspective make outlines of it gives the
+/// warning, and type that stays type there doesn't.
+#[test]
+fn type_that_the_effects_of_its_instance_make_outlines_of_gives_the_warning() {
+    let moved = fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 10.0}));
+    let offset = fx("path.offsetPath", serde_json::json!({"offset": 3.0}));
+    for (what, effect, projected, outlined) in [
+        ("no effect", None, false, false),
+        ("a Transform that moves it", Some(moved), false, false),
+        ("a Warp", Some(old_warp()), false, true),
+        ("an Offset Path", Some(offset), false, true),
+        ("perspective", None, true, true),
+    ] {
+        let mut doc = one_swatch_document(300.0, 200.0);
+        let plain = label(&mut doc, 20.0, 90.0, "Plain");
+        put(&mut doc, plain);
+        let mut doc = layer_as_symbol(doc, true);
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let one = doc.node_mut(id).unwrap();
+        one.appearance.effects.extend(effect);
+        if projected {
+            let attached = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+            let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+            one.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..attached }));
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE), outlined, "{what}: {:?}", out.warnings);
+    }
+}
+
+/// The warning is also given for the type of a symbol that the instance's symbol shows, and for that of a
+/// symbol whose art is hidden in its definition, which an instance shows.
+#[test]
+fn outlined_type_of_nested_and_hidden_symbol_art_gives_the_warning() {
+    for (what, nested, visible) in [("a nested symbol", true, true), ("hidden art", false, false)] {
+        for (effects, outlined) in [(vec![], false), (vec![old_warp()], true)] {
+            let mut doc = one_swatch_document(300.0, 200.0);
+            let mut plain = label(&mut doc, 20.0, 90.0, "Plain");
+            plain.visible = visible;
+            doc.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(plain), dynamic: false });
+            let mut shown = "Inner";
+            if nested {
+                let inner = instance(&mut doc, "Inner", Affine::IDENTITY);
+                let art = group(&mut doc, vec![inner], false);
+                doc.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(art), dynamic: false });
+                shown = "Outer";
+            }
+            let mut one = instance(&mut doc, shown, Affine::IDENTITY);
+            one.appearance.effects.extend(effects);
+            put(&mut doc, one);
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE), outlined, "{what}: {:?}", out.warnings);
+        }
+    }
+}
+
+#[test]
+fn outlined_type_gives_the_warning_when_a_pattern_instance_shares_its_id() {
+    let mut doc = one_swatch_document(300.0, 200.0);
+    let plain = label(&mut doc, 20.0, 90.0, "Plain");
+    let leaf = square(&mut doc, Rect::new(5.0, 5.0, 20.0, 20.0), LEAF);
+    doc.symbols.push(Symbol { name: "Label".into(), art: Arc::new(plain), dynamic: false });
+    doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(leaf), dynamic: false });
+    let mut shown = instance(&mut doc, "Label", Affine::IDENTITY);
+    shown.appearance.effects = vec![old_warp()];
+    let mut placed = instance(&mut doc, "Leaf", Affine::IDENTITY);
+    placed.appearance.effects = vec![old_warp()];
+    placed.id = shown.id;
+    put(&mut doc, shown);
+    let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(placed)]);
+    tile.tile = Rect::new(0.0, 0.0, 30.0, 30.0);
+    doc.patterns.push(tile);
+    let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 50.0)), vec![AppearanceItem::Fill(fill)]);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+}
+
+/// An instance in a pattern's tile is measured where its symbol's 9-slice guides put the art, by the box
+/// they cut before the art's effects: an Offset Path that stays within the tile leaves the pattern
+/// defined by its tile.
+#[test]
+fn a_tile_measures_a_nine_slice_instance_by_the_box_of_the_art_before_its_effects() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut leaf = square(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0), Color::rgb(1.0, 0.0, 0.0));
+    leaf.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 2.0}))];
+    doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(leaf), dynamic: false });
+    doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    // The instance draws from 1 to 45 across. Guides that cut the box of the larger art would put it
+    // from -1 to 47, past the tile.
+    let placed = instance(&mut doc, "Leaf", Affine::new([2.0, 0.0, 0.0, 1.0, 3.0, 5.0]));
+    let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(placed)]);
+    tile.tile = Rect::new(0.0, 0.0, 46.0, 30.0);
+    doc.patterns.push(tile);
+    let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_FOLDED || w == writer::PATTERNS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(back.pattern("Leaves").map(|p| p.tile.width()), Some(46.0));
+    assert_eq!(drawn_apart(&doc, &back), 0);
+}
+
 /// Two type objects of a symbol's art with one id are told apart by their places: in an instance written
 /// as that art each is type with its own words, color and Offset Path.
 #[test]

@@ -40,6 +40,35 @@ use crate::{Appearance, Document, MAX_SYMBOL_NODES, Node, NodeId, NodeKind, Symb
 mod instances;
 pub use instances::InstancePieces;
 
+/// The boxes that 9-slice guides cut in a copy of a document, by symbol name
+/// ([`Document::keep_slice_boxes_of`]).
+#[derive(Clone, Default)]
+pub(crate) struct KeptSliceBoxes(Arc<HashMap<String, Rect>>);
+
+impl KeptSliceBoxes {
+    pub(crate) fn get(&self, name: &str) -> Option<Rect> {
+        self.0.get(name).copied()
+    }
+
+    /// Whether these are the same boxes as `other`.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+/// How output places symbol art, not document content: two documents are equal whatever boxes they keep.
+impl PartialEq for KeptSliceBoxes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for KeptSliceBoxes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeptSliceBoxes")
+    }
+}
+
 /// Document unknown key: `{ symbolName: [left, top, right, bottom] }`.
 pub const SYMBOL_NINE_SLICE: &str = "symbolNineSlice";
 
@@ -1010,9 +1039,25 @@ impl Document {
         found
     }
 
+    /// Cut the art of `source`'s symbols by the boxes that it has in `source`, also after this document,
+    /// a copy of it for output, gets other art for those symbols (art with its live effects applied,
+    /// which the canvas applies after cutting the art). Nothing is kept without 9-slice guides in
+    /// `source`. Not saved.
+    pub fn keep_slice_boxes_of(&mut self, source: &Document) {
+        let mut kept = HashMap::new();
+        if source.symbols.iter().any(|s| source.symbol_nine_slice(&s.name).is_some()) {
+            // The guides place an instance in the art they cut by the box of its own symbol's art, so
+            // the boxes of all the symbols are kept.
+            let boxes = source.symbol_boxes().quick();
+            kept.extend(source.symbols.iter().filter_map(|s| Some((s.name.clone(), boxes.art_bounds(&s.name)?))));
+        }
+        self.kept_slice_boxes = KeptSliceBoxes(Arc::new(kept));
+    }
+
     /// The 9-slice map for an instance of symbol `name` placed by `xf` (see [`NineSliceMap::new`]):
     /// `None` when the symbol has no guides or the instance is at its natural size. The guides cut
-    /// the art's box with the instances in it measured by their own art.
+    /// the art's box with the instances in it measured by their own art, or the box that this document
+    /// keeps ([`Self::keep_slice_boxes_of`]).
     pub fn symbol_slice_map(&self, name: &str, xf: Affine) -> Option<NineSliceMap> {
         self.symbol_boxes().quick().slice_map(name, xf)
     }
@@ -1169,6 +1214,26 @@ mod tests {
         for (g, w) in got.iter().zip(want) {
             assert!(near(*g, *w), "{g:?} vs {w:?} in {got:?}");
         }
+    }
+
+    /// A copy of a document whose symbol art reaches farther places it by the box that the guides cut
+    /// in the document, and measures its instances as it places them.
+    #[test]
+    fn a_copy_that_keeps_slice_boxes_cuts_other_art_where_the_document_does() {
+        let d = markers(Some(SymbolNineSlice::default()));
+        let mut out = d.clone();
+        let grown = square(&mut out, Rect::new(-10.0, -10.0, 110.0, 110.0), 0.0);
+        Arc::make_mut(&mut out.symbols[0].art).children_mut().unwrap()[0] = Arc::new(grown);
+        let xf = Affine::scale_non_uniform(2.0, 1.5);
+        let marks = |d: &Document| boxes(d, xf)[1..].to_vec();
+        assert!(!near(marks(&out)[0], marks(&d)[0]), "the box of the copy's own art is another one");
+        out.keep_slice_boxes_of(&d);
+        assert_boxes(&marks(&out), &marks(&d));
+        let one = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "S".into(), xf });
+        let measured = one.geometric_bounds_with(&out.symbol_boxes()).unwrap();
+        // The parts past the box keep their size, as the corners do.
+        assert!(near(measured, Rect::new(-10.0, -10.0, 210.0, 160.0)), "{measured:?}");
+        assert!(near(measured, boxes(&out, xf)[0]), "{measured:?}");
     }
 
     #[test]
