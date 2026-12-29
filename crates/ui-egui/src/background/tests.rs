@@ -38,6 +38,43 @@ fn a_lane_runs_tasks_pushed_after_one_panicked() {
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the next task runs");
 }
 
+fn settled_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+    }
+    assert!(!ctx.has_requested_repaint());
+    ctx
+}
+
+/// A job dropped without a result closes its channel and asks for a frame, which finds it closed.
+#[test]
+fn a_job_reply_dropped_without_a_result_wakes_the_interface() {
+    let ctx = settled_context();
+    let (sender, result) = std::sync::mpsc::channel::<u8>();
+    drop(super::JobReply::new(sender, Some(ctx.clone())));
+    assert_eq!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    assert!(ctx.has_requested_repaint());
+}
+
+#[test]
+fn a_job_reply_delivers_the_result_and_wakes_the_interface() {
+    let ctx = settled_context();
+    let (sender, result) = std::sync::mpsc::channel();
+    super::JobReply::new(sender, Some(ctx.clone())).send(1_u8);
+    assert_eq!(result.try_recv(), Ok(1));
+    assert!(ctx.has_requested_repaint());
+}
+
+#[test]
+fn a_job_reply_sent_after_its_receiver_is_dropped_wakes_the_interface() {
+    let ctx = settled_context();
+    let (sender, result) = std::sync::mpsc::channel();
+    drop(result);
+    super::JobReply::new(sender, Some(ctx.clone())).send(1_u8);
+    assert!(ctx.has_requested_repaint());
+}
+
 /// A host that keeps each job for the test to run.
 #[derive(Default)]
 struct Held(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);

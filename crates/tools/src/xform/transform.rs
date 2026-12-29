@@ -242,9 +242,9 @@ pub struct TransformTool {
 /// ([`TransformTool::snap_dragged_point`]).
 #[derive(Clone, Copy, PartialEq)]
 struct PointSnapOptions {
-    /// Smart Guides, Snap to Point, the grid and pixels snapping, the guides unlocked and shown, and
-    /// the templates hidden.
-    view: [bool; 8],
+    /// Smart Guides, Snap to Point, the grid and pixels snapping, the guides shown and the templates
+    /// hidden.
+    view: [bool; 7],
     /// The Smart Guides and the Snap to Point distance.
     tolerances: [f64; 2],
     /// How the lines and labels that show where it lands are drawn.
@@ -551,8 +551,8 @@ impl TransformTool {
 
     /// Where the reference point dragged to `p` goes, and the guides showing why. The selection
     /// stays where it is, so its own anchors, center and paths are targets too. They are gathered
-    /// once for the drag, and again when a snapping option or distance is changed, the guides are
-    /// hidden, shown, locked or unlocked, or the templates are hidden or shown, during it.
+    /// once for the drag, and again when a snapping option or distance is changed, or the guides or
+    /// the templates are hidden or shown, during it.
     fn snap_dragged_point(&mut self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
         let pixels = cx.snaps_to_pixel(PixelOp::Drawing);
         let options = PointSnapOptions {
@@ -562,7 +562,6 @@ impl TransformTool {
                 cx.snap_to_grid,
                 cx.grid_overrides_snap_targets(),
                 pixels,
-                cx.guides,
                 cx.guides_visible,
                 cx.hide_templates,
             ],
@@ -1782,7 +1781,7 @@ mod tests {
     }
 
     /// Snap to Point alone pulls the reference point onto ruler guides and not onto paths. Locked
-    /// ruler guides and hidden guides do not pull it, nor does anything with both options off.
+    /// guides pull it too. Hidden guides do not, nor does anything with both options off.
     #[test]
     fn the_snap_options_and_hidden_guides_decide_what_pulls_the_reference_point() {
         let (d, s) = doc_with_paths_and_guides();
@@ -1811,7 +1810,8 @@ mod tests {
         }
         let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
         moves(&locked, guide_object, Point::new(350.0, 470.0));
-        stays(&locked, upright);
+        moves(&locked, upright, Point::new(450.0, 320.0));
+        moves(&locked, slanted, Point::new(270.0, 430.0));
         let hidden = ToolContext { guides: false, guides_visible: false, ..smart };
         for at in [guide_object, upright, slanted] {
             stays(&hidden, at);
@@ -1825,8 +1825,8 @@ mod tests {
     }
 
     /// Guides hidden while the reference point is dragged stop pulling it, at the release too, and
-    /// pull it again once shown. Locking the guides then lets go of the ruler guides alone, and
-    /// switching Smart Guides off lets go of the paths.
+    /// pull it again once shown. Locked guides keep pulling it, and switching Smart Guides off lets
+    /// go of the paths.
     #[test]
     fn view_options_changed_during_a_reference_point_drag_take_effect() {
         let (d, s) = doc_with_paths_and_guides();
@@ -1836,16 +1836,13 @@ mod tests {
         let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
         let points = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
         let (guide_object, ruler) = (Point::new(350.0, 471.0), Point::new(451.0, 320.0));
-        for (at, on_guide, when_locked, when_points) in [
-            (guide_object, Point::new(350.0, 470.0), Point::new(350.0, 470.0), guide_object),
-            (ruler, Point::new(450.0, 320.0), ruler, Point::new(450.0, 320.0)),
-        ] {
+        for (at, on_guide, when_points) in
+            [(guide_object, Point::new(350.0, 470.0), guide_object), (ruler, Point::new(450.0, 320.0), Point::new(450.0, 320.0))]
+        {
             let mut t = TransformTool::new(TransformKind::Rotate);
             let from = t.reference_point(&shown).unwrap();
             t.pointer(&shown, &ev(PointerKind::Down, from.x, from.y));
-            for (cx, want) in
-                [(&shown, on_guide), (&hidden, at), (&shown, on_guide), (&locked, when_locked), (&shown, on_guide), (&points, when_points)]
-            {
+            for (cx, want) in [(&shown, on_guide), (&hidden, at), (&locked, on_guide), (&hidden, at), (&shown, on_guide), (&points, when_points)] {
                 t.pointer(cx, &ev(PointerKind::Drag, at.x, at.y));
                 assert_eq!(t.drag.unwrap().pointer, want);
             }
@@ -1904,7 +1901,7 @@ mod tests {
     }
 
     /// A ruler guide locked on its own, or on a locked layer, still pulls the reference point, as it
-    /// pulls the points of the other tools. Lock Guides is what lets go of the ruler guides.
+    /// pulls the points of the other tools.
     #[test]
     fn a_ruler_guide_locked_on_its_own_pulls_the_reference_point() {
         let (d, s) = doc_with_paths_and_guides();

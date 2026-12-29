@@ -64,6 +64,94 @@ fn commands_are_recorded_as_they_run() {
     assert_eq!(commands(&mut s), recorded);
 }
 
+/// An entry can play when its first step can run: with something selected for a step that acts on the selection, always
+/// for one that makes its own objects. A group and a recorded batch go by their first step.
+#[test]
+fn an_entry_says_why_it_cannot_play_now() {
+    use crate::cmd::actionstudio::play_off_reason;
+
+    let mut s = session_with_doc();
+    let rect = s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.rotate", &json!({ "angle": 30, "ids": [rect] })).unwrap();
+    let turned = json!({ "command": "object.rotate", "params": { "angle": 10 } });
+    s.execute("command.batch", &json!({ "label": "Turn", "commands": [turned] })).unwrap();
+    let ids = ["shape.rectangle", "object.rotate", "command.batch"].map(|command| entry_id(&mut s, command));
+    let [draw, turn, batch] = ids;
+    assert_eq!(ids.map(|id| play_off_reason(&s, id)), [None, None, None], "the rectangle is selected");
+
+    s.execute(
+        "actionStudio.setParams",
+        &json!({
+            "id": batch,
+            "params": { "commands": [{ "command": "command.batch", "params": { "commands": [] } }, turned] }
+        }),
+    )
+    .unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(play_off_reason(&s, draw), None, "drawing needs no selection");
+    for id in [turn, batch] {
+        let why = play_off_reason(&s, id).expect("nothing is selected to rotate");
+        let failed = s.execute("actionStudio.play", &json!({ "id": id })).unwrap_err().to_string();
+        assert!(failed.contains(&why), "playing says {failed:?} and the reason is {why:?}");
+    }
+
+    let guide = s.execute("guide.add", &json!({ "vertical": true, "pos": 50 })).unwrap()["index"].clone();
+    s.execute("guide.select", &json!({ "indexes": [guide] })).unwrap();
+    let why = play_off_reason(&s, turn);
+    let played = s.execute("actionStudio.play", &json!({ "id": turn }));
+    assert_eq!(why.is_some(), played.is_err(), "guide-only selection: {why:?}, {played:?}");
+    assert!(played.is_ok(), "the rotation can act on the selected guide: {played:?}");
+    s.execute("select.none", &json!({})).unwrap();
+
+    let group = s.execute("actionStudio.group", &json!({ "id": turn, "target": draw })).unwrap()["group"].as_u64().unwrap();
+    assert_eq!(play_off_reason(&s, group), None, "the group draws the rectangle it rotates");
+    assert_eq!(play_off_reason(&s, 9999), None, "no such entry");
+    s.execute("actionStudio.setParams", &json!({ "id": batch, "params": { "commands": [] } })).unwrap();
+    let why = play_off_reason(&s, batch).expect("the batch is empty");
+    let failed = s.execute("actionStudio.play", &json!({ "id": batch })).unwrap_err().to_string();
+    assert!(failed.contains(&why), "playing says {failed:?} and the reason is {why:?}");
+
+    s.execute("object.transform", &json!({ "ids": [rect], "matrix": [2, 0, 0, 2, 0, 0] })).unwrap();
+    let scale = entry_id(&mut s, "object.transform");
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(play_off_reason(&s, scale), Some(crate::cmd::has_selection(&s).unwrap_err()));
+    s.execute("select.set", &json!({ "ids": [rect] })).unwrap();
+    assert_eq!(play_off_reason(&s, scale), None);
+
+    s.execute("object.nudge", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    let nudge = entry_id(&mut s, "object.nudge");
+    s.execute("actionStudio.setParams", &json!({ "id": nudge, "params": { "dx": 1, "dy": 0, "meshPoints": [] } })).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let why = play_off_reason(&s, nudge).expect("nudging still needs a selection");
+    let failed = s.execute("actionStudio.play", &json!({ "id": nudge })).unwrap_err().to_string();
+    assert!(failed.contains(&why), "playing says {failed:?} and the reason is {why:?}");
+
+    // Playback leaves out the characters the journal recorded, and keeps an object the step names.
+    let text = s.execute("text.create", &json!({ "x": 10, "y": 40, "text": "hello" })).unwrap()["id"].as_u64().unwrap();
+    for (case, params) in [
+        ("recorded characters", json!({ "case": "upper", "selectedText": { "id": text, "start": 0, "end": 2 } })),
+        ("a named object", json!({ "case": "lower", "id": text })),
+    ] {
+        s.execute("actionStudio.clear", &json!({})).unwrap();
+        s.execute("type.changeCase", &params).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        let change = entry_id(&mut s, "type.changeCase");
+        let why = play_off_reason(&s, change);
+        let played = s.execute("actionStudio.play", &json!({ "id": change }));
+        assert_eq!(why.is_some(), played.is_err(), "{case}: {why:?}, {played:?}");
+        assert_eq!(why.is_some(), case == "recorded characters");
+    }
+
+    // Playback takes an effect's targets out, and the effect commands themselves are on without a selection.
+    s.execute("effect.apply", &json!({ "effect": "stylize.dropShadow", "ids": [text] })).unwrap();
+    let effect = entry_id(&mut s, "effect.apply");
+    assert!(play_off_reason(&s, effect).is_some());
+    s.execute("actionStudio.play", &json!({ "id": effect })).unwrap_err();
+    s.execute("select.set", &json!({ "ids": [text] })).unwrap();
+    assert_eq!(play_off_reason(&s, effect), None);
+    s.execute("actionStudio.play", &json!({ "id": effect })).unwrap();
+}
+
 #[test]
 fn recording_pauses_stop_new_entries() {
     let mut s = session_with_doc();
@@ -105,6 +193,36 @@ fn locks_limit_and_clear_hold_in_the_session() {
     let live = list(&mut s);
     assert_eq!(live["nodes"].as_array().unwrap().len(), 1);
     assert_eq!(live["nodes"][0]["name"], "Kept");
+}
+
+#[test]
+fn a_lock_is_set_on_several_items_at_once() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 30, "height": 30 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
+    let ids = [entry_id(&mut s, "shape.rectangle"), entry_id(&mut s, "paint.setFill")];
+    for bad in [
+        json!({ "items": [] }),
+        json!({ "items": 1 }),
+        json!({ "items": [ids[0], "x"] }),
+        json!({ "items": [ids[0], 999] }),
+        json!({ "id": ids[0], "items": ids }),
+    ] {
+        let mut p = bad.clone();
+        p["lock"] = json!("full");
+        assert!(s.execute("actionStudio.setLock", &p).is_err(), "{bad}");
+    }
+    for params in [json!({ "items": ids }), json!({ "items": ids, "lock": "unknown" })] {
+        let err = s.execute("actionStudio.setLock", &params).unwrap_err();
+        let EngineError::BadParams { cmd, msg } = err else { panic!("unexpected error for {params}: {err}") };
+        assert_eq!(cmd, "actionStudio.setLock");
+        assert_eq!(msg, "`lock` must be none, history or full");
+    }
+    let locks = |s: &mut Session| list(s)["nodes"].as_array().unwrap().iter().map(|n| n["lock"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(locks(&mut s), ["none", "none"], "a refused call locks nothing");
+    let out = s.execute("actionStudio.setLock", &json!({ "items": ids, "lock": "full" })).unwrap();
+    assert_eq!(out, json!({ "items": ids, "lock": "full" }));
+    assert_eq!(locks(&mut s), ["full", "full"]);
 }
 
 #[test]
@@ -521,6 +639,31 @@ fn playing_inside_a_batch_is_refused_and_direct_batches_are_recorded() {
     let stored = s.active().unwrap().action_studio.find_entry(batch_id).unwrap().params.clone();
     assert!(stored["commands"][0]["params"].get("origin").is_none(), "direct batch drops absolute origin: {stored}");
     assert!(stored["commands"][0]["params"].get("originRel").is_some(), "direct batch keeps originRel: {stored}");
+}
+
+/// An action leaves out the paths a drag moved with the selected ones, and their references with them:
+/// a reference to an id that is not there stops the playback.
+#[test]
+fn values_only_a_replay_reads_leave_a_step_with_their_references() {
+    let mut step = json!({ "dx": 5, "dy": 0, "ids": [1], "with": [{ "id": 2, "anchors": [[0, 0]] }],
+        "pickedArt": { "/ids/0": "a:0/2", "/with/0/id": "a:1/2" } });
+    crate::command_sets::strip_replay_only("path.moveAnchors", &mut step);
+    assert_eq!(step, json!({ "dx": 5, "dy": 0, "ids": [1], "pickedArt": { "/ids/0": "a:0/2" } }));
+}
+
+/// A played move acts on the selection, without the ids it was recorded with or their references.
+#[test]
+fn a_batch_with_references_to_new_art_plays_back_on_the_selection() {
+    let mut s = session_with_doc();
+    let rectangle = json!({ "x": 10, "y": 10, "width": 20, "height": 20, "madeArt": ["rect"] });
+    let moved = json!({ "ids": [0], "dx": 40, "dy": 0, "pickedArt": { "/ids/0": "rect:0/1" } });
+    let steps = json!([{ "command": "shape.rectangle", "params": rectangle }, { "command": "object.move", "params": moved }]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap();
+    let batch_id = entry_id(&mut s, "command.batch");
+    s.execute("actionStudio.play", &json!({ "id": batch_id })).unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].clone();
+    let lefts: Vec<f64> = layer.children().unwrap().iter().map(|node| node.geometric_bounds().unwrap().x0).collect();
+    assert_eq!(lefts, [50.0, 50.0]);
 }
 
 #[test]

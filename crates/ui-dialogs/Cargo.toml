@@ -19,6 +19,7 @@ craft = { workspace = true, features = ["ui", "automation", "color-ui", "draw", 
 craft-geom = { workspace = true }
 craft-pathops = { workspace = true }
 vectorcraft-brush = { workspace = true }
+vectorcraft-cad = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }

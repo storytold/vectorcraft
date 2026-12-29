@@ -1,6 +1,8 @@
 // PLAN: control names are the accessible names of the controls (a field "X", not its label "X:"); a name that
 // differs from the one assumed here fails with the visible names listed.
-use egui::{Event, Key, Modifiers};
+use craft::ui::contract::Role;
+use craft::ui::runtime::env::{Env, UnitKind};
+use egui::{Event, Key, Modifiers, vec2};
 use serde_json::Value;
 use vectorcraft_engine::Session;
 
@@ -2079,4 +2081,591 @@ fn a_pending_liquify_draft_requires_a_visible_tool_options_section() {
         let expected = if change == "failed close" { 0.73 } else { 0.5 };
         assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(expected), "{change}");
     }
+}
+
+/// A tool with an options dialog shows its options in the section too, unless it is listed here with the reason.
+#[test]
+fn each_tool_with_an_options_dialog_shows_its_options_in_the_section() {
+    const DIALOG_ONLY: &[(&str, &str)] = &[
+        ("rectangularGrid", "the section has no rows for the grid's dividers and skew"),
+        ("polarGrid", "the section has no rows for the grid's dividers and skew"),
+        ("arc", "the section has no rows for the arc's lengths, type and slope"),
+        ("lineSegment", "the section has no rows for the line's length and angle"),
+        ("ellipse", "the section has no rows for the ellipse's size"),
+        ("flare", "the section has no rows for the flare's rays and rings"),
+        ("blend", "the section has no rows for the blend's spacing"),
+        ("dimension", "the section has no rows for the dimension's style"),
+        ("perspectiveGrid", "the section has no rows for the grid's widgets"),
+    ];
+    let with_dialog: Vec<&str> =
+        vectorcraft_tools::catalog::all_tools().map(|tool| tool.id).filter(|tool| crate::toolbar::has_options_dialog(tool)).collect();
+    let without_rows: Vec<&str> = with_dialog.iter().copied().filter(|tool| !tool_section::shows_options(tool)).collect();
+    let mut listed: Vec<&str> = DIALOG_ONLY.iter().map(|(tool, _)| *tool).collect();
+    let mut unlisted = without_rows.clone();
+    listed.sort_unstable();
+    unlisted.sort_unstable();
+    assert_eq!(unlisted, listed, "a tool with an options dialog needs rows in OPTIONS (tool_section.rs), or a reason here");
+}
+
+/// A panel with `tool` active and nothing selected.
+fn tool_panel(tool: &str) -> Panel {
+    let mut app = new_app();
+    app.select_tool(tool);
+    Panel::new(app, show)
+}
+
+fn tool_option(panel: &Panel, tool: &str, key: &str) -> Value {
+    panel.app().session.tool_options_of(tool)[key].clone()
+}
+
+fn type_over(panel: &mut Panel, field: &str, text: &str) {
+    panel.focus_role(field, Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text(text);
+}
+
+#[test]
+fn a_rotation_typed_for_objects_on_path_is_saved_before_the_canvas_takes_the_press() {
+    let typed = |text: &str| {
+        let mut panel = tool_panel("objectsOnPath");
+        type_over(&mut panel, "Rotate", text);
+        panel
+    };
+    let rotate = |panel: &Panel| tool_option(panel, "objectsOnPath", "rotate").as_f64();
+
+    let mut panel = typed("30");
+    assert_eq!(rotate(&panel), Some(0.0), "typing alone saves nothing");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(rotate(&panel), Some(30.0));
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(rotate(&panel), Some(30.0), "the field keeps the saved value");
+
+    let mut panel = typed("30");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(rotate(&panel), Some(30.0));
+
+    let mut panel = typed("30");
+    panel.key(Key::Escape, Modifiers::NONE);
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(rotate(&panel), Some(0.0), "Escape saves nothing");
+
+    for more in ["abc", "x2", "+1"] {
+        let mut panel = typed("30");
+        panel.type_text(more);
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(rotate(&panel), Some(0.0), "30{more} is no plain number");
+    }
+    let mut panel = typed("30x2");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(rotate(&panel), Some(60.0), "Enter saves what an expression comes to");
+
+    let panel = typed("30");
+    panel.app().run("tool.setOption", json!({"key": "rotate", "value": 45})).unwrap();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(rotate(&panel), Some(45.0), "a newer value stays");
+
+    let panel = typed("30");
+    panel.app().run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(rotate(&panel), Some(0.0), "a press in another document saves nothing");
+
+    let panel = typed("30");
+    drop_unshown_tool_draft(&mut panel.app());
+    drop_unshown_tool_draft(&mut panel.app());
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(rotate(&panel), Some(0.0), "a section no longer drawn leaves no draft");
+}
+
+#[test]
+fn a_clamped_rotation_reports_the_dialogs_range_message() {
+    use craft::ui::text::TextWords;
+
+    let mut panel = tool_panel("objectsOnPath");
+    type_over(&mut panel, "Rotate", "999");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let env = Env::of_root(panel.ctx());
+    let units = env.units();
+    let degrees = |value| units.text(UnitKind::Degrees, value, 0..=1);
+    let expected = env.words::<TextWords>().range_value.fill(&[("low", &degrees(-360.0)), ("high", &degrees(360.0))]);
+    assert_eq!(tool_option(&panel, "objectsOnPath", "rotate").as_f64(), Some(360.0));
+    assert_eq!(panel.app().ui.status, expected);
+}
+
+#[test]
+fn text_in_the_canvas_press_frame_commits_the_final_value() {
+    for (tool, field, key, expected) in [("scallop", "Intensity", "intensity", 0.73), ("objectsOnPath", "Rotate", "rotate", 73.0)] {
+        let mut app = new_app();
+        app.select_tool(tool);
+        app.run("window.panel", json!({"panel": "properties", "open": true})).unwrap();
+        let before = app.session.tool_options_of(tool)[key].clone();
+        let mut panel = Panel::new(app, |app, ui| {
+            app.tick(ui.ctx());
+            app.ui(ui);
+        });
+        panel.room(vec2(1600.0, 900.0));
+        type_over(&mut panel, field, "7");
+        assert_eq!(tool_option(&panel, tool, key), before);
+        let at = panel.app().canvas_view().unwrap().to_screen(craft_geom::Point::new(200.0, 150.0));
+        panel.frame_with(vec![
+            Event::Text("3".into()),
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        assert_eq!(tool_option(&panel, tool, key).as_f64(), Some(expected), "{tool}");
+    }
+}
+
+#[test]
+fn reverting_the_document_drops_both_kinds_of_tool_draft() {
+    for (tool, field, key) in [("scallop", "Intensity", "intensity"), ("objectsOnPath", "Rotate", "rotate")] {
+        for press in [true, false] {
+            let mut panel = tool_panel(tool);
+            let before = tool_option(&panel, tool, key);
+            type_over(&mut panel, field, "73");
+            // Revert increments the counter while keeping the document uid.
+            panel.app().session.active_mut().unwrap().reverts += 1;
+            if press {
+                commit_tool_draft(&mut panel.app());
+            }
+            panel.frame();
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(tool_option(&panel, tool, key), before, "{tool}, canvas press: {press}");
+        }
+    }
+}
+
+#[test]
+fn a_saver_error_reports_the_reason_and_leaves_the_option_unchanged() {
+    use crate::dialogs::objects_on_path_options;
+    use crate::dialogs::tool_options::ToolRows;
+
+    const REASON: &str = "Options refused";
+    fn rejecting_rows(app: &VectorcraftApp, _: &str) -> ToolRows {
+        ToolRows { save: |_, _, _| Err(REASON.into()), ..objects_on_path_options::rows(app) }
+    }
+
+    let tool = "objectsOnPath";
+    let mut app = new_app();
+    app.select_tool(tool);
+    let mut panel = Panel::new(app, |app, ui| tool_rows::option_rows(app, ui, "objectsOnPath", rejecting_rows));
+    let before = tool_option(&panel, tool, "rotate");
+    type_over(&mut panel, "Rotate", "30");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().ui.status, REASON);
+    assert_eq!(tool_option(&panel, tool, "rotate"), before);
+}
+
+#[test]
+fn reset_puts_back_the_pivot_and_the_rotation_of_objects_on_path() {
+    let mut app = new_app();
+    app.select_tool("objectsOnPath");
+    let saved = app.session.tool_options_of("objectsOnPath");
+    app.run("tool.setOption", json!({"values": {"pivot": 0, "rotate": 30}})).unwrap();
+    assert_ne!(app.session.tool_options_of("objectsOnPath"), saved);
+    let mut panel = Panel::new(app, show);
+    panel.click("Reset");
+    assert_eq!(panel.app().session.tool_options_of("objectsOnPath"), saved);
+}
+
+#[test]
+fn a_switch_in_the_section_saves_only_its_own_option() {
+    for (tool, label, key) in [
+        ("threePointArc", "Third Point Sets Direction", "direction"),
+        ("curvatureCircle", "Annotate Radius", "annotateRadius"),
+        ("shapeBuilder", "Cursor Swatch Preview", "cursorSwatchPreview"),
+        ("fillArea", "Consider Open Filled Paths as Closed", "openFilledAsClosed"),
+        ("pencil", "Keep selected", "keepSelected"),
+        ("warp", "Show Brush Size", "showBrush"),
+        ("wrinkle", "Out Tangent Handles", "affectOut"),
+        (vectorcraft_tools::addons::anchor_eraser::ID, "Pressure", "pressure"),
+        (vectorcraft_tools::addons::tangent_circle::ID, "Ask For Circle Radius", "askRadius"),
+    ] {
+        let mut app = new_app();
+        app.select_tool(tool);
+        if tool == "shapeBuilder" {
+            app.run("tool.setOption", json!({"key": "pickColorFrom", "value": "swatches"})).unwrap();
+        }
+        let mut expected = app.session.tool_options_of(tool);
+        let on = expected[key].as_bool().unwrap_or_else(|| panic!("{tool} has no switch {key}: {expected}"));
+        expected[key] = json!(!on);
+        let mut panel = Panel::new(app, show);
+        panel.click(label);
+        assert_eq!(panel.app().session.tool_options_of(tool), expected, "{tool}: {label}");
+    }
+}
+
+#[test]
+fn a_tool_highlight_picker_applies_only_to_the_option_it_opened_on() {
+    use craft::color_ui::ui::ColorPickerDialog;
+    use craft::ui::dialog::StackDialog as _;
+
+    for (tool, enabled, key) in [("livePaintBucket", "highlight", "color"), ("shapeBuilder", "highlightStroke", "highlightColor")] {
+        for action in ["accept", "cancel", "disable", "replace", "switch tool", "switch document", "revert"] {
+            let mut app = new_app();
+            app.select_tool(tool);
+            app.run("tool.setOption", json!({"key": enabled, "value": true})).unwrap();
+            let dir = (action == "revert").then(|| vectorcraft_testkit::TempDir::new("tool-highlight-revert"));
+            if let Some(dir) = &dir {
+                app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+                app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+                app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+            }
+            let before = app.session.tool_options_of(tool)[key].clone();
+            let mut panel = Panel::new(app, |app, ui| {
+                show(app, ui);
+                crate::tests::picks::dialogs(app, ui);
+            });
+            panel.click_role("Color", Role::COMBO_BOX);
+            // Select Custom Color is the last row, below the part of the list that is in view.
+            panel.key(Key::End, Modifiers::NONE);
+            panel.key(Key::Enter, Modifiers::NONE);
+            panel.frame();
+            let dialogs = panel.app().dialogs().unwrap();
+            let ctx = panel.ctx().clone();
+            let id = dialogs.with(|host| host.get::<ColorPickerDialog>().map(|picker| picker.id())).unwrap();
+            let picked = json!("#123456");
+            dialogs.with(|host| host.set_json_field(&ctx, id, "color", picked.clone())).unwrap();
+            panel.frame();
+            let expected = match action {
+                "accept" => picked,
+                "disable" => {
+                    panel.app().run("tool.setOption", json!({"key": enabled, "value": false})).unwrap();
+                    before
+                }
+                "replace" => {
+                    panel.app().run("tool.setOption", json!({"key": key, "value": "#abcdef"})).unwrap();
+                    tool_option(&panel, tool, key)
+                }
+                "switch tool" => {
+                    panel.app().select_tool("selection");
+                    assert_eq!(panel.app().session.tool_id(), "selection");
+                    before
+                }
+                "switch document" => {
+                    let uid = panel.app().session.active().unwrap().uid;
+                    panel.app().run("file.new", json!({"width": 400, "height": 300})).unwrap();
+                    assert_ne!(panel.app().session.active().unwrap().uid, uid);
+                    assert_eq!(panel.app().session.tool_id(), tool);
+                    before
+                }
+                "revert" => {
+                    let reverts = panel.app().session.active().unwrap().reverts;
+                    // Revert needs a change since the save.
+                    panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+                    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+                    assert_eq!(panel.app().session.active().unwrap().reverts, reverts + 1);
+                    assert_eq!(panel.app().session.tool_id(), tool);
+                    before
+                }
+                _ => before,
+            };
+            if action == "cancel" {
+                assert!(dialogs.with(|host| host.cancel_by_id(&ctx, id)));
+            } else {
+                assert!(dialogs.with(|host| host.confirm_by_id(&ctx, id)));
+            }
+            panel.frame();
+            assert_eq!(tool_option(&panel, tool, key), expected, "{tool}: {action}");
+            assert_eq!(tool_option(&panel, tool, enabled).as_bool(), Some(action != "disable"), "{tool}: {action}");
+        }
+    }
+}
+
+#[test]
+fn fill_area_shows_only_the_options_it_takes_from_the_shape_builder() {
+    let panel = tool_panel("fillArea");
+    assert!(panel.shows("Gap Detection") && panel.shows("Gap Length") && panel.shows("Consider Open Filled Paths as Closed"));
+    assert!(!panel.shows("Pick Color From") && !panel.shows("Stroke When Editable"));
+    assert!(tool_panel("shapeBuilder").shows("Pick Color From"));
+}
+
+#[test]
+fn a_custom_gap_length_is_saved_before_the_canvas_takes_the_press() {
+    for tool in ["shapeBuilder", "fillArea"] {
+        let typed = || {
+            let mut app = new_app();
+            app.select_tool(tool);
+            app.run("tool.setOption", json!({"values": {"gapDetection": true, "gapLength": 9.5}})).unwrap();
+            let mut panel = Panel::new(app, show);
+            type_over(&mut panel, "Custom", "7");
+            panel
+        };
+        let gap = |panel: &Panel| tool_option(panel, tool, "gapLength").as_f64();
+        let panel = typed();
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(gap(&panel), Some(7.0), "{tool}");
+
+        let panel = typed();
+        panel.app().run("tool.setOption", json!({"key": "gapDetection", "value": false})).unwrap();
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(gap(&panel), Some(9.5), "{tool}: Gap Detection dims the field and drops the draft");
+    }
+}
+
+#[test]
+fn clamped_option_form_fields_report_the_range() {
+    use craft::ui::text::TextWords;
+    use vectorcraft_tools::builder::{LP_BUCKET_WIDTH_RANGE, LP_SELECT_WIDTH_RANGE, SHAPE_BUILDER_MAX_GAP};
+
+    let gap = (0.0, SHAPE_BUILDER_MAX_GAP);
+    for (tool, field, key, unit, (low, high)) in [
+        ("shapeBuilder", "Custom", "gapLength", UnitKind::Points, gap),
+        ("fillArea", "Custom", "gapLength", UnitKind::Points, gap),
+        ("livePaintBucket", "Width", "width", UnitKind::Pixels, LP_BUCKET_WIDTH_RANGE),
+        ("livePaintSelection", "Width", "width", UnitKind::Pixels, LP_SELECT_WIDTH_RANGE),
+    ] {
+        let mut panel = tool_panel(tool);
+        if key == "gapLength" {
+            panel.app().run("tool.setOption", json!({"values": {"gapDetection": true, "gapLength": 9.5}})).unwrap();
+        } else if tool == "livePaintBucket" {
+            panel.app().run("tool.setOption", json!({"key": "highlight", "value": true})).unwrap();
+        }
+        type_over(&mut panel, field, &(high + 10.0).to_string());
+        panel.key(Key::Enter, Modifiers::NONE);
+        let env = Env::of_root(panel.ctx());
+        let units = env.units();
+        let words = env.words::<TextWords>();
+        let symbol = units.symbol(unit);
+        let end = |value| words.range_end.fill(&[("n", &units.number(value, 0..=1)), ("unit", &symbol)]);
+        // The highlight widths take whole pixels only.
+        let sentence = if key == "width" { &words.range_integer } else { &words.range_value };
+        let expected = sentence.fill(&[("low", &end(low)), ("high", &end(high))]);
+        assert_eq!(tool_option(&panel, tool, key).as_f64(), Some(high), "{tool}");
+        assert_eq!(panel.app().ui.status, expected, "{tool}");
+    }
+}
+
+#[test]
+fn a_clamped_liquify_intensity_reports_the_range() {
+    use craft::ui::text::TextWords;
+
+    let mut panel = tool_panel("scallop");
+    type_over(&mut panel, "Intensity", "120");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let env = Env::of_root(panel.ctx());
+    let percent = |value| env.units().text(UnitKind::Percent, value, 0..=0);
+    let expected = env.words::<TextWords>().range_integer.fill(&[("low", &percent(1.0)), ("high", &percent(100.0))]);
+    assert_eq!(tool_option(&panel, "scallop", "intensity").as_f64(), Some(1.0));
+    assert_eq!(panel.app().ui.status, expected);
+}
+
+#[test]
+fn an_invalid_suffix_withdraws_a_custom_rows_canvas_draft() {
+    for (tool, field, key) in
+        [("eraser", "Size Value", "size"), ("pencil", "Fidelity", "fidelity"), ("pencil", "Edit selected paths within", "editWithin")]
+    {
+        for suffix in ["", "abc"] {
+            let mut panel = tool_panel(tool);
+            let before = tool_option(&panel, tool, key);
+            assert_ne!(before.as_f64(), Some(50.0), "{field}");
+            type_over(&mut panel, field, "50");
+            if !suffix.is_empty() {
+                panel.type_text(suffix);
+            }
+            assert_eq!(tool_option(&panel, tool, key), before, "{field}: typing alone saves nothing");
+            commit_tool_draft(&mut panel.app());
+            let expected = if suffix.is_empty() { json!(50.0) } else { before };
+            assert_eq!(tool_option(&panel, tool, key).as_f64(), expected.as_f64(), "{field}: 50{suffix}");
+        }
+    }
+}
+
+#[test]
+fn a_fidelity_typed_for_a_freehand_tool_is_saved_on_commit_only() {
+    for tool in ["pencil", "paintbrush", "smooth", "blobBrush"] {
+        let mut panel = tool_panel(tool);
+        let before = tool_option(&panel, tool, "fidelity");
+        type_over(&mut panel, "Fidelity", "7");
+        assert_eq!(tool_option(&panel, tool, "fidelity"), before, "{tool}: typing alone saves nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(tool_option(&panel, tool, "fidelity"), before, "{tool}: Escape saves nothing");
+        type_over(&mut panel, "Fidelity", "7");
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(tool_option(&panel, tool, "fidelity").as_f64(), Some(7.0), "{tool}: a press on the canvas saves it");
+        type_over(&mut panel, "Fidelity", "3");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tool_option(&panel, tool, "fidelity").as_f64(), Some(3.0), "{tool}");
+    }
+}
+
+#[test]
+fn a_fidelity_slider_drag_saves_when_it_ends() {
+    let mut panel = tool_panel("smooth");
+    let before = tool_option(&panel, "smooth", "fidelity");
+    panel.drag_hold_role("Fidelity", Role::SLIDER, vec2(30.0, 0.0));
+    assert_eq!(tool_option(&panel, "smooth", "fidelity"), before, "the drag saves nothing");
+    panel.release();
+    assert_ne!(tool_option(&panel, "smooth", "fidelity"), before, "its end does");
+}
+
+#[test]
+fn a_blob_brush_tip_drag_saves_whole_percent_when_it_ends() {
+    let tool = "blobBrush";
+    let mut panel = tool_panel(tool);
+    let before = panel.app().session.tool_options_of(tool);
+    let center = panel.rect_role("Tip", Role::SLIDER).center();
+    let dot = panel.part_rect_role("Tip", Role::SLIDER, craft::behavior::PartKey::new("dot").at(0)).unwrap().center();
+    panel.drag_hold_between(dot, center + (dot - center) * 0.643);
+    assert_eq!(panel.app().session.tool_options_of(tool), before, "the drag saves nothing");
+    panel.release();
+    let roundness = tool_option(&panel, tool, "roundness").as_f64().unwrap();
+    assert_ne!(Some(roundness), before["roundness"].as_f64());
+    assert_eq!(roundness, roundness.round());
+}
+
+#[test]
+fn a_distance_switched_off_and_on_comes_back() {
+    let mut app = new_app();
+    app.select_tool("pencil");
+    app.run("tool.setOption", json!({"key": "editWithin", "value": 7})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click("Edit selected paths");
+    assert_eq!(tool_option(&panel, "pencil", "editWithin").as_f64(), Some(0.0));
+    panel.app().select_tool("paintbrush");
+    panel.frame();
+    panel.click("Edit selected paths");
+    panel.app().select_tool("pencil");
+    panel.frame();
+    panel.click("Edit selected paths");
+    assert_eq!(tool_option(&panel, "pencil", "editWithin").as_f64(), Some(7.0), "an edit for another tool in between changes nothing");
+}
+
+/// A distance of 0 switches the row off when its typing ends, and a digit typed after the 0 still counts.
+#[test]
+fn a_zero_typed_for_a_distance_leaves_the_field_open_until_the_typing_ends() {
+    let mut panel = tool_panel("pencil");
+    let name = "Edit selected paths within";
+    type_over(&mut panel, name, "0");
+    panel.frame();
+    assert!(panel.enabled_role(name, Role::SPIN_BUTTON), "the field takes more digits");
+    panel.type_text("5");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(tool_option(&panel, "pencil", "editWithin").as_f64(), Some(5.0));
+    type_over(&mut panel, name, "0");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(tool_option(&panel, "pencil", "editWithin").as_f64(), Some(0.0));
+    panel.frame();
+    assert!(!panel.enabled_role(name, Role::SPIN_BUTTON), "0 switches the row off");
+}
+
+/// Two rows show a preference in place of an option of the tool, and set that preference.
+#[test]
+fn the_rows_of_a_preference_set_the_preference() {
+    let mut panel = tool_panel("paintbrush");
+    let before = panel.app().session.prefs.paintbrush_click_draws_dot;
+    panel.click("Paintbrush Click Draws a Dot");
+    assert_eq!(panel.app().session.prefs.paintbrush_click_draws_dot, !before);
+
+    let mut panel = tool_panel(vectorcraft_tools::addons::measure_inspect::ID);
+    type_over(&mut panel, "Curve Normal Divisions", "7");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.prefs.measure_curve_normal_divisions, 7);
+}
+
+/// The dialog's percentages are whole, while the tool keeps fractions: an edit of one option leaves the others exact.
+#[test]
+fn a_liquify_edit_leaves_the_other_fractions_exact() {
+    let mut app = new_app();
+    app.select_tool("wrinkle");
+    app.run("tool.setOption", json!({"values": {"horizontal": 0.304, "vertical": 0.707, "intensity": 0.123}})).unwrap();
+    let mut panel = Panel::new(app, show);
+    type_over(&mut panel, "Vertical", "55");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let options = panel.app().session.tool_options_of("wrinkle");
+    let kept = ["horizontal", "vertical", "intensity"].map(|key| options[key].as_f64());
+    assert_eq!(kept, [Some(0.304), Some(0.55), Some(0.123)]);
+}
+
+#[test]
+fn explicitly_typing_the_shown_liquify_percentage_replaces_the_saved_fraction() {
+    for (field, key) in [("Horizontal", "horizontal"), ("Vertical", "vertical")] {
+        for press in [true, false] {
+            let mut app = new_app();
+            app.select_tool("wrinkle");
+            app.run("tool.setOption", json!({"key": key, "value": 0.304})).unwrap();
+            let mut panel = Panel::new(app, show);
+            panel.focus_role(field, Role::SPIN_BUTTON);
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.304));
+            type_over(&mut panel, field, "30");
+            // The field proposes the percentage it already shows when it commits, which follows a press on the canvas.
+            if press {
+                commit_tool_draft(&mut panel.app());
+            }
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.3), "{field}, canvas press: {press}");
+        }
+    }
+}
+
+#[test]
+fn an_expression_is_dropped_when_the_saved_fraction_changes_under_the_same_percentage() {
+    for newer in [json!({"horizontal": 0.303}), json!({"horizontal": 0.303, "vertical": 0.5})] {
+        let mut app = new_app();
+        app.select_tool("wrinkle");
+        app.run("tool.setOption", json!({"key": "horizontal", "value": 0.304})).unwrap();
+        let mut panel = Panel::new(app, show);
+        type_over(&mut panel, "Horizontal", "40+2");
+        panel.app().run("tool.setOption", json!({"values": newer})).unwrap();
+        panel.frame();
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tool_option(&panel, "wrinkle", "horizontal").as_f64(), Some(0.303), "{newer}");
+    }
+}
+
+#[test]
+fn a_radius_expression_is_dropped_when_length_settings_change() {
+    let tool = vectorcraft_tools::addons::tangent_circle::ID;
+    for change_unit in [true, false] {
+        let mut app = new_app();
+        app.run("document.setUnits", json!({"units": "Inches"})).unwrap();
+        app.select_tool(tool);
+        let mut panel = Panel::new(app, show);
+        let before = tool_option(&panel, tool, "radius");
+        type_over(&mut panel, "Radius", "40+2");
+        {
+            let mut app = panel.app();
+            if change_unit {
+                app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+            } else {
+                let bare_points = &mut app.session.prefs.numbers_without_units_are_points;
+                *bare_points = !*bare_points;
+            }
+        }
+        panel.frame();
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tool_option(&panel, tool, "radius"), before, "changed General unit: {change_unit}");
+    }
+}
+
+/// Saving a typed 0 through a press on the canvas keeps the distance to come back to, as Enter does.
+#[test]
+fn a_zero_saved_by_a_canvas_press_keeps_the_distance_to_come_back_to() {
+    let mut app = new_app();
+    app.select_tool("pencil");
+    app.run("tool.setOption", json!({"key": "editWithin", "value": 7})).unwrap();
+    let mut panel = Panel::new(app, show);
+    type_over(&mut panel, "Edit selected paths within", "0");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(tool_option(&panel, "pencil", "editWithin").as_f64(), Some(0.0));
+    panel.frame();
+    panel.click("Edit selected paths");
+    assert_eq!(tool_option(&panel, "pencil", "editWithin").as_f64(), Some(7.0));
+}
+
+#[test]
+fn simplify_dims_its_number_and_drops_what_was_typed() {
+    let mut app = new_app();
+    app.select_tool("warp");
+    app.run("tool.setOption", json!({"key": "simplifyOn", "value": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let before = tool_option(&panel, "warp", "simplify");
+    type_over(&mut panel, "Simplify", "33");
+    panel.app().run("tool.setOption", json!({"key": "simplifyOn", "value": false})).unwrap();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(tool_option(&panel, "warp", "simplify"), before);
+    panel.frame();
+    assert!(!panel.enabled_role("Simplify", Role::SPIN_BUTTON));
 }

@@ -557,8 +557,7 @@ impl CanvasTool for SessionTool<'_> {
             // An owned Tabs gesture ignores its late events through its settled record.
             app.canvas.committed_preview = tabs_gesture.is_none();
         }
-        // A tool option being typed in the Properties panel applies to the stroke this press begins.
-        crate::panels::properties::commit_tool_draft(&mut app);
+        crate::panels::properties::commit_tool_draft_on_press(&mut app, self.ui);
         // A length being typed in the Path Length panel goes to the paths it was typed for. The canvas has not shown them at
         // that length yet, so the press still picks from the art it was aimed at.
         let shown = crate::panels::path_length::commit_draft(&mut app);

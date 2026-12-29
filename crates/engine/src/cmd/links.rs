@@ -22,9 +22,10 @@
 //! work alike, and they are listed. Embed (Break Link) turns one into an editable copy of its art.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_docpath::PathKind;
@@ -676,10 +677,20 @@ impl Found {
         Some(same)
     }
 
+    /// Whether a placed document's file can be held: its bytes are, or it is no longer than its
+    /// [`file_room`](super::place::document::file_room). Where the free memory isn't known, any file is read.
+    fn has_room(&self) -> bool {
+        use super::place::document::file_room;
+        self.bytes.is_some() || vectorcraft_doc::source::free_memory().is_none() || self.size <= file_room(self.size) as u64
+    }
+
     /// Reads and holds the bytes of a file whose hash was taken on disk and checks that hash.
-    /// Returns `Some(true)` if no hash was taken and `None` if the read fails.
+    /// Returns `Some(true)` if no hash was taken and `None` if the read fails or there isn't the memory for it.
     fn holds_what_was_hashed(&mut self) -> Option<bool> {
         let Some(hash) = self.hash.take() else { return Some(true) };
+        if !self.has_room() {
+            return None;
+        }
         let bytes = self.read().ok()?;
         let same = hash_bytes(&bytes) == hash;
         self.bytes = Some(bytes);
@@ -1147,7 +1158,7 @@ pub(crate) fn link_place(link: &LinkInfo) -> LinkPlace {
 /// one place can show different content of a file that is missing now.
 pub(crate) type ShownLink = (LinkPlace, String);
 
-/// A linked file of a document (File → Package): its path, name and bytes.
+/// A linked file of a document (File → Package): its path, its name and where its bytes are.
 pub(crate) struct LinkedFile {
     /// The links' stored path.
     pub path: String,
@@ -1155,66 +1166,124 @@ pub(crate) struct LinkedFile {
     pub links: Vec<ShownLink>,
     /// The file name of the stored path.
     pub name: String,
-    /// For a file that is missing or can't be read, the hash of the content the document holds of it,
-    /// else the hash the link keeps of the file as last read. `None` when the file is read.
+    /// `None` for [`LinkedBytes::Unread`]. For [`LinkedBytes::Held`], the hash of the content the
+    /// document holds, else the hash the link recorded, else `None`.
     pub held_hash: Option<String>,
     /// Where the file is, which may be next to the current document after a move.
     /// Nested links must be resolved against this folder, not the obsolete original path.
     pub found_path: Option<String>,
-    /// Read from where the file is found, else the pixels the document holds when they are the
-    /// file's own (the buffer the document holds); `None` when neither.
-    pub bytes: Option<Arc<Vec<u8>>>,
+    /// Where [`Self::read`] takes its bytes from.
+    pub bytes: LinkedBytes,
+    /// The number of the first of `links` in the order [`linked_files`] visits them. It visits each
+    /// stored path and content group with its relative paths.
+    pub first: usize,
+    /// The number of each of `links`, in their order, and what the document holds for it.
+    held: Vec<(usize, Rc<HeldFile>)>,
+}
+
+/// Where the bytes of a [`LinkedFile`] are.
+pub(crate) enum LinkedBytes {
+    /// In the file at [`LinkedFile::found_path`], which has not been read.
+    Unread,
+    /// The bytes the document holds of the file, of any linked format, or `None` when it holds none or
+    /// only a preview.
+    Held(Option<Arc<Vec<u8>>>),
+}
+
+/// The content a document holds of a linked file.
+struct HeldFile {
+    /// [`held_file`].
+    bytes: Option<Arc<Vec<u8>>>,
+    /// The hash the link keeps of the file as last read.
+    link_hash: Option<String>,
+    /// The hash of `bytes`, once it was asked for.
+    hashed: OnceCell<String>,
+}
+
+impl HeldFile {
+    fn hash(&self) -> Option<String> {
+        self.bytes.as_ref().map(|bytes| self.hashed.get_or_init(|| hash_bytes(bytes)).clone()).or_else(|| self.link_hash.clone())
+    }
+}
+
+impl LinkedFile {
+    /// The file's bytes, read now when it was found. `None` when it can't be read
+    /// ([`Self::held_versions`] then stand for it) and when the document holds nothing of a missing one.
+    pub fn read(&self) -> Option<Arc<Vec<u8>>> {
+        match &self.bytes {
+            LinkedBytes::Unread => read_file(self.found_path.as_deref()?).ok().map(fileio::share_file),
+            LinkedBytes::Held(bytes) => bytes.clone(),
+        }
+    }
+
+    /// What the document holds of the file, for one that is missing or can't be read: one file for each
+    /// content that its links show.
+    pub fn held_versions(&self) -> Vec<Self> {
+        let mut out: Vec<Self> = vec![];
+        let mut index: BTreeMap<Option<String>, usize> = BTreeMap::new();
+        for (link, (number, held)) in self.links.iter().zip(&self.held) {
+            let held_hash = held.hash();
+            let i = *index.entry(held_hash.clone()).or_insert(out.len());
+            if let Some(known) = out.get_mut(i) {
+                known.links.push(link.clone());
+                known.held.push((*number, held.clone()));
+                if matches!(known.bytes, LinkedBytes::Held(None)) {
+                    known.bytes = LinkedBytes::Held(held.bytes.clone());
+                }
+                continue;
+            }
+            out.push(Self {
+                path: self.path.clone(),
+                links: vec![link.clone()],
+                name: self.name.clone(),
+                held_hash,
+                found_path: self.found_path.clone(),
+                bytes: LinkedBytes::Held(held.bytes.clone()),
+                first: *number,
+                held: vec![(*number, held.clone())],
+            });
+        }
+        out
+    }
 }
 
 /// Every file the linked images of `d` (looking from `base`) show, in the layers, symbols and
 /// patterns, once for each stored path that leads to it. The links of one stored path can lead to
-/// several files by their relative paths. Those whose file is missing or can't be read are one file
-/// when they show one content, and files of their own when they show different content.
+/// several files by their relative paths. Those whose file is missing are one file when they show one
+/// content, and files of their own when they show different content. Reads are deferred to
+/// [`LinkedFile::read`]. The caller decides how many file payloads to keep.
 pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
     let mut seen: BTreeSet<ShownLink> = BTreeSet::new();
-    // Each place is looked at once and each file found is read once, whatever content is shown of it.
+    // Each place is looked at once, whatever content is shown of it.
     let mut located: BTreeMap<LinkPlace, Option<String>> = BTreeMap::new();
-    let mut read: BTreeMap<String, Option<Arc<Vec<u8>>>> = BTreeMap::new();
-    let mut out: Vec<LinkedFile> = vec![];
-    // The index in `out` by stored path, path found and [`LinkedFile::held_hash`].
-    let mut index: BTreeMap<(String, Option<String>, Option<String>), usize> = BTreeMap::new();
+    let mut files: Vec<LinkedFile> = vec![];
+    // The index in `files` by stored path and path found.
+    let mut index: BTreeMap<(String, Option<String>), usize> = BTreeMap::new();
     for g in groups(d, None) {
-        // Hashed once for the relative paths of a group, and only when a file isn't read.
-        let held = std::cell::LazyCell::new(|| held_file(d, &g).map(|bytes| (hash_bytes(&bytes), bytes)));
-        let held_bytes = || held.as_ref().map(|(_, bytes)| bytes.clone());
-        let hash = || held.as_ref().map(|(hash, _)| hash.clone()).or_else(|| g.link.hash.clone());
+        let held = Rc::new(HeldFile { bytes: held_file(d, &g), link_hash: g.link.hash.clone(), hashed: OnceCell::new() });
         for link in g.links() {
             let place = link_place(&link);
             let shown = (place.clone(), g.key.clone());
+            let first = seen.len();
             if !seen.insert(shown.clone()) {
                 continue;
             }
-            let found_path = located
-                .entry(place)
-                .or_insert_with(|| {
-                    let mut found = locate(&link, base)?;
-                    let path = found.path.clone();
-                    read.entry(path.clone()).or_insert_with(|| found.read().ok());
-                    Some(path)
-                })
-                .clone();
-            let bytes = found_path.as_ref().and_then(|path| read.get(path)?.clone());
-            let held_hash = if bytes.is_none() { hash() } else { None };
-            let file = (link.path.clone(), found_path.clone(), held_hash.clone());
-            if let Some(known) = index.get(&file).and_then(|&i| out.get_mut(i)) {
+            let found_path = located.entry(place).or_insert_with(|| located_path(&link, base)).clone();
+            let i = *index.entry((link.path.clone(), found_path.clone())).or_insert(files.len());
+            if let Some(known) = files.get_mut(i) {
                 known.links.push(shown);
-                if known.bytes.is_none() {
-                    known.bytes = held_bytes();
-                }
+                known.held.push((first, held.clone()));
                 continue;
             }
-            index.insert(file, out.len());
-            let bytes = bytes.or_else(held_bytes);
             let name = link.name().to_string();
-            out.push(LinkedFile { path: link.path, links: vec![shown], name, held_hash, found_path, bytes });
+            let (links, held) = (vec![shown], vec![(first, held.clone())]);
+            files.push(LinkedFile { path: link.path, links, name, held_hash: None, found_path, bytes: LinkedBytes::Unread, first, held });
         }
     }
-    out
+    let mut files: Vec<LinkedFile> =
+        files.into_iter().flat_map(|file| if file.found_path.is_some() { vec![file] } else { file.held_versions() }).collect();
+    files.sort_by_key(|file| file.first);
+    files
 }
 
 /// The content `d` holds of the file of group `g`, when it is the file's own.
@@ -2297,6 +2366,9 @@ fn read_for(d: &Document, f: &mut Found, g: &Group, cmd: &str, reads: &mut Image
     if let Some((bounding, page_box)) = g.document
         && !(is_unread(d, &g.link, &g.key, true) && is_dcs_file(f))
     {
+        if !f.has_room() {
+            return Err(bad(cmd, format!("`{}`: {}", fileio::file_name(&f.path), super::place::document::no_room())));
+        }
         let bytes = f.read()?;
         let page = g.link.page.unwrap_or(1);
         let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
@@ -7072,6 +7144,34 @@ mod tests {
         assert_eq!(gone.holds_what_was_hashed(), None);
     }
 
+    /// A placed document's file past the limit of one read is not read without the free memory for it. What is
+    /// held already, and a file where that memory isn't known, are.
+    #[test]
+    fn a_large_document_file_is_read_only_into_free_memory() {
+        use super::super::place::document::MAX_FILE;
+        use vectorcraft_doc::source::with_free;
+
+        let dir = Folder::new("link-large-room");
+        let path = dir.file("card.pdf");
+        write(&path, b"first");
+        let link = link_info(&path, b"first");
+        let hashed = || {
+            let mut file = found_at(path.clone()).unwrap();
+            assert_eq!(file.is_document_of(&link), Some(true));
+            // As if it were that long: only its size is looked at.
+            file.size = MAX_FILE as u64 + 1;
+            file
+        };
+        let held = |free| with_free(free, None, || hashed().holds_what_was_hashed());
+        assert_eq!([held(Some(0)), held(Some(u64::MAX))], [None, Some(true)]);
+        let mut file = hashed();
+        file.bytes = Some(Arc::new(b"first".to_vec()));
+        assert_eq!(with_free(Some(0), None, || file.holds_what_was_hashed()), Some(true));
+        let mut small = hashed();
+        small.size = 5;
+        assert_eq!(with_free(Some(0), None, || small.holds_what_was_hashed()), Some(true));
+    }
+
     /// Placement keeps a settled time while the file matches the read stamp.
     #[test]
     fn a_file_placed_from_bytes_read_earlier_keeps_only_the_time_of_that_read() {
@@ -7645,6 +7745,16 @@ mod tests {
         assert_eq!(groups.len(), 2);
         for g in groups {
             let mut found = found_at(g.link.path.clone()).unwrap();
+            // A placed document is not read when it is longer than there is free memory for.
+            if g.document.is_some() {
+                use super::super::place::document::{MAX_FILE, no_room};
+                let size = std::mem::replace(&mut found.size, MAX_FILE as u64 + 1);
+                let mut reads = ImageReads::new();
+                let read = vectorcraft_doc::source::with_free(Some(0), None, || read_for(&d, &mut found, &g, "links.update", &mut reads));
+                let error = read.err().unwrap().to_string();
+                assert!(error.contains(&no_room()), "{error}");
+                found.size = size;
+            }
             let bytes = found.read().unwrap();
             found.bytes = Some(bytes.clone());
             let kept = match read_for(&d, &mut found, &g, "links.update", &mut ImageReads::new()).unwrap() {
@@ -7677,7 +7787,7 @@ mod tests {
         let files = linked_files(&d, LinkBase::default());
         let [file] = files.as_slice() else { panic!("one linked file") };
         assert_eq!(file.found_path, None);
-        assert!(file.bytes.as_ref().is_some_and(|bytes| Arc::ptr_eq(bytes, &blob.bytes)));
+        assert!(file.read().is_some_and(|bytes| Arc::ptr_eq(&bytes, &blob.bytes)));
         assert!(Arc::ptr_eq(&unembed_bytes(blob, "png", false, false).unwrap(), &blob.bytes));
     }
 
@@ -7719,7 +7829,7 @@ mod tests {
             .map(|file| {
                 let mut relatives: Vec<_> = file.links.iter().filter_map(|((_, relative), _)| relative.as_deref()).collect();
                 relatives.sort_unstable();
-                (relatives, file.bytes.as_ref().unwrap().to_vec())
+                (relatives, file.read().unwrap().to_vec())
             })
             .collect();
         read.sort_by(|a, b| a.0.cmp(&b.0));

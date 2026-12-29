@@ -1918,6 +1918,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{color?: #rrggbb or a preset name (Light Red, the default, then the layer colors such as \"Light Blue\"), solidDashes?: bool (Draw Dashed Lines as Solid Lines, off by default: the Navigator's thumbnail draws dashed strokes without their dashes; the canvas, printing and exports keep them), viewArtboardContentsOnly?: bool (View Artboard Contents Only in the panel menu, on by default and for UI state saved without it: the thumbnail fits the artboards and draws only the art inside them, cut at each artboard's edges; off, it also shows the art on the pasteboard)} set the Navigator panel's options, the color its view box is drawn in, solid dashes and artboard contents only (kept with the UI state) → {color, solidDashes, viewArtboardContentsOnly}; with none, open its Panel Options (dialog `ui.navigatorPanelOptions`, fields color, solidDashes; OK sets them); an error for a value that is not a color or not true or false, which changes nothing",
     ),
     (
+        "ui.actionStudio.replay",
+        "Replay Recorded Operation",
+        "",
+        "{} play an entry or group of the active document's Action Studio list on the selection, as playing it in the panel does: the one selected in the panel while the panel shows, else the entry recorded last; one undo step with Accelerated playback, never recorded; off while the list is empty, while the first step needs a selection there is not and while a playback that runs the entries one by one goes on → the reply of actionStudio.play, or null when Playback Options runs the entries one by one",
+    ),
+    (
+        "ui.actionStudio.toggleRecording",
+        "Resume Recording",
+        "",
+        "{} resume recording commands in the active document's Action Studio list, or pause it while it records → {recordingPaused}",
+    ),
+    (
+        "ui.actionStudio.limit",
+        "History Limit…",
+        "",
+        "{} open the dialog that sets how many entries the active document's Action Studio list keeps, which Edit › Recorded Operations lists too",
+    ),
+    (
+        "ui.actionStudio.openPanel",
+        "Open Action Studio",
+        "",
+        "{} show the Action Studio panel, expanded when its group is minimized; a panel that shows already stays as it is",
+    ),
+    (
         "ui.attributesPanelOptions",
         "Panel Options…",
         "",
@@ -2698,7 +2722,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "imageTrace.cancelRuns",
         "Cancel Image Trace",
         "",
-        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing, but one that downloads AI Enlarge's file stops the download only and traces the image at its own size → {cancelled: n}",
+        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing → {cancelled: n}",
     ),
     (
         "imageTrace.hideRuns",

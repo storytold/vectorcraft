@@ -33,8 +33,9 @@ const MAX_ORDERED_MARKS: usize = 32;
 /// Appends the parts of `c`'s canonical decomposition that the font can draw, and splits the first
 /// part further where the font has those parts too. Returns false and appends nothing when the font
 /// cannot draw `c` in parts, and for the Indic letters that the shaper's Indic rules keep whole. A
-/// font whose layout tables name only the default or the Latin script is shaped without those rules;
-/// such a letter then falls back although its parts could be drawn.
+/// font whose layout tables name only the default or the Latin script, or a script tag that ends in 3
+/// such as `dev3`, is shaped without those rules; such a letter then falls back although its parts
+/// could be drawn.
 fn decompose_in_font(c: char, has: &impl Fn(char) -> bool, parts: &mut Vec<char>) -> bool {
     if matches!(c, '\u{0931}' | '\u{09DC}' | '\u{09DD}' | '\u{0B94}') {
         return false;

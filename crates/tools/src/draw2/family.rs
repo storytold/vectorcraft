@@ -327,7 +327,7 @@ impl FamilyTool {
         if !self.can_join(cx) || m.shift || m.space {
             return snapped;
         }
-        match self.join.land(cx, (!m.alt).then_some(s), raw, snapped) {
+        match self.join.land(cx, (!m.alt).then_some(s), (raw, snapped), |_| true) {
             Some(landing) => {
                 self.snap.clear();
                 landing.at()

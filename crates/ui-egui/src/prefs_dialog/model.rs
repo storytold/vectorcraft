@@ -877,12 +877,6 @@ impl PreferencesModel for Live<'_> {
             .keywords(tl!("spelling dictionary hyphenation language download install remove"));
         let at = pages.iter().position(|p| p.id == "Hyphenation").map_or(pages.len(), |i| i + 1);
         pages.insert(at, packs);
-        // The ArtCraft account, a page of its own too: signing in and out and its one setting happen at once.
-        if crate::artcraft_account::available(self.app) {
-            use crate::artcraft_account::PAGE;
-            let keywords = tl!("sign in out account credits balance buy website online");
-            pages.push(PageSpec::custom(PAGE, tl!(PAGE)).keywords(keywords).resettable(false));
-        }
         // The agent settings, drawn whole by the framework's Agents page, on the desktop.
         #[cfg(not(target_arch = "wasm32"))]
         if self.app.agents.is_some() {
@@ -1021,12 +1015,8 @@ impl PreferencesModel for Live<'_> {
                 let hint = self.folder_hint(key);
                 let output = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).placeholder(hint).show(ui);
                 let touched = output.changed || output.picked.is_some();
-                // The field commits in a later pass, which can be the person's, what injected input typed in it.
-                if self.w.typed.pending() && output.changed && output.picked.is_none() {
-                    let folder = self.w.draft.get::<Value>(key).unwrap_or_default();
-                    self.w.remember_folder_field(key, &folder);
-                }
                 if touched {
+                    self.w.note_folder_edit(key, output.picked.is_some());
                     // OK saves the folder set in the window, even if Browse picks the folder the field already shows.
                     self.w.touched.insert(key.to_string());
                 }
@@ -1044,11 +1034,7 @@ impl PreferencesModel for Live<'_> {
         if page == crate::language_packs::PAGE {
             crate::language_packs::page(self.app, ui);
         }
-        if page == crate::artcraft_account::PAGE {
-            let go_to = crate::artcraft_account::page(self.app, &mut self.w.nested, ui);
-            self.w.go_to = go_to.or(self.w.go_to);
-        }
-        // Nothing of the draft changes: these pages do what they are asked at once.
+        // Nothing of the draft changes: a pack installs or is removed at once.
         false
     }
 
@@ -1082,7 +1068,6 @@ impl PreferencesModel for Live<'_> {
         {
             crate::dialogs::tool_options::announce_move(ui.ctx(), asked.group, dialog);
         }
-        crate::artcraft_account::answers(self.app, &mut self.w.nested, ui.ctx());
         self.take_answers();
     }
 
