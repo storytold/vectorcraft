@@ -4083,12 +4083,14 @@ mod tests {
     /// art of its opacity mask keeps its own, also while the mask is disabled.
     #[test]
     fn the_frame_of_outlined_clipping_type_keeps_its_random_move() {
+        use vectorcraft_color::Paint;
         use vectorcraft_doc::random_transform::share;
-        use vectorcraft_doc::{TextKind, TextObject};
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
 
         for disabled in [false, true] {
             let mut d = Document::new(100.0, 100.0);
-            let mut text = TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+            let style = CharStyle { fill: Paint::None, ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "", style);
             text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)) };
             let mut look = Appearance::default_art();
             look.effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30, "random": true}), visible: true }];
