@@ -82,8 +82,9 @@ commands:
                   archive $NEXTEST_ARCHIVE_FILE, with the features `cargo test --workspace` gives them
   ci libraries <minutes>
                   build the desktop app's tests, and with them the libraries that the shards share.
-                  After <minutes> no further compile starts, and the command succeeds with what is
-                  built; the same command in a later job builds the rest
+                  After <minutes> no further compile of a crate starts (build scripts still run).
+                  The command succeeds with what is built, and the same command in a later job
+                  builds the rest
   ci font-tests   the tests built without the bundled fonts (no-bundled-fonts-tests) and the text
                   library, CLI and PDF tests for the font folder (font-folder-tests); skips both
                   when $GATE_TESTS is none, or is some and the pull request touches no fonts code
@@ -157,13 +158,7 @@ fn main() -> ExitCode {
         Some("pdf-deps") => pdf_deps::run(&root()),
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test().and_then(|()| cmd_doctests()),
-        Some("ci") if rest.first() == Some(&"group") => cmd_ci_group(&rest[1..]),
-        Some("ci") if rest.first() == Some(&"shard") => cmd_ci_shard(),
-        Some("ci") if rest.first() == Some(&"archive") => cmd_ci_archive(),
-        Some("ci") if rest.first() == Some(&"libraries") => cmd_ci_libraries(&rest[1..]),
-        Some("ci") if rest.first() == Some(&"font-tests") => cmd_ci_font_tests(),
-        Some("ci") if rest.first() == Some(&"checks") => cmd_ci_checks(),
-        Some("ci") => cmd_ci(),
+        Some("ci") => ci_subcommand(&rest),
         Some("shards") => shards::run().and_then(|_| gate_groups::run()),
         Some("corpus") => cmd_corpus_args(&rest),
         Some("reader-growth") => reader_growth::run(&rest),
@@ -453,6 +448,20 @@ type Step = (&'static str, Box<dyn Fn() -> Result<(), String>>);
 /// The `ci` steps that build and run tests of the whole workspace; `ci shard` runs them per shard,
 /// and `ci checks` runs the other steps.
 const TEST_STEPS: [&str; 3] = ["test", "doctests", "i18n-report"];
+
+/// `cargo xtask ci <args>`: the subcommand that `args` names, or all of `ci` without one.
+fn ci_subcommand(args: &[&str]) -> Result<(), String> {
+    match args {
+        ["group", rest @ ..] => cmd_ci_group(rest),
+        ["shard", ..] => cmd_ci_shard(),
+        ["archive", ..] => cmd_ci_archive(),
+        ["libraries", rest @ ..] => cmd_ci_libraries(rest),
+        ["font-tests", ..] => cmd_ci_font_tests(),
+        ["checks", ..] => cmd_ci_checks(),
+        [other, ..] => Err(format!("unknown ci subcommand `{other}`\n\n{USAGE}")),
+        [] => cmd_ci(),
+    }
+}
 
 /// `cargo xtask ci`: each step in turn, stopping at the first that fails; the summary names the
 /// steps that passed and, after a failure, the one that failed and those skipped.
@@ -1206,6 +1215,13 @@ mod tests {
         let mut all: Vec<String> = shards::members(&meta).unwrap().into_iter().map(|m| m.name).collect();
         all.sort_unstable();
         assert_eq!(archived, all);
+    }
+
+    #[test]
+    fn ci_doctests_is_refused() {
+        let error = ci_subcommand(&["doctests"]).unwrap_err();
+        assert!(error.contains("unknown ci subcommand `doctests`"));
+        assert!(error.contains(USAGE));
     }
 
     #[test]

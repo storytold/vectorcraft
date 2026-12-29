@@ -111,9 +111,13 @@ fn note(lock: &Path, name: &str) {
 }
 
 /// Whether `now` is past the time `deadline` names ([`DEADLINE_ENV`]).
-fn past(deadline: Option<&OsStr>, now: SystemTime) -> bool {
-    let deadline = deadline.and_then(OsStr::to_str).and_then(|d| d.parse().ok()).map(Duration::from_secs);
-    deadline.is_some_and(|d| now.duration_since(UNIX_EPOCH).is_ok_and(|now| now >= d))
+fn past(deadline: Option<&OsStr>, now: SystemTime) -> Result<bool, String> {
+    let Some(deadline) = deadline else { return Ok(false) };
+    let seconds = deadline
+        .to_str()
+        .and_then(|d| d.parse().ok())
+        .ok_or_else(|| format!("invalid {DEADLINE_ENV} value {deadline:?}. Expected seconds since the Unix epoch"))?;
+    Ok(now.duration_since(UNIX_EPOCH).is_ok_and(|now| now >= Duration::from_secs(seconds)))
 }
 
 /// Whether a build script started this compile, as a probe for a compiler feature. It runs after the
@@ -161,6 +165,7 @@ fn crate_name(args: &[OsString]) -> Option<&OsString> {
 
 /// Cargo runs `xtask <rustc> <args>...` as `RUSTC_WRAPPER`: runs rustc (through the wrapper that
 /// was set before, if any) with its memory reserved in the folder `lock`, and exits with its status.
+/// After the deadline, it fails without running the build's compile. Build script probes still run.
 pub fn wrap(lock: &Path, argv: &[OsString]) -> ExitCode {
     let cargo = parent();
     let Some((rustc, args)) = argv.split_first() else {
@@ -168,22 +173,19 @@ pub fn wrap(lock: &Path, argv: &[OsString]) -> ExitCode {
         return ExitCode::from(2);
     };
     let weight = weight(args);
+    let own = weight.is_some() && !in_build_script();
     // The reservation ends when `_held` drops, after rustc exits.
     let _held = match weight.map(|gib| reserve(lock, gib, LIMIT, || JobServer::from_env(cargo))) {
         Some(Err(e)) => {
             eprintln!("xtask: rustc locks in {}: {e}", lock.display());
+            if own {
+                note(lock, FAILED);
+            }
             return ExitCode::from(2);
         }
         Some(Ok(held)) => held,
         None => Vec::new(),
     };
-    // After the wait for memory, which can outlast the limit.
-    let own = weight.is_some() && !in_build_script();
-    if own && past(std::env::var_os(DEADLINE_ENV).as_deref(), SystemTime::now()) {
-        eprintln!("xtask: the time for this build is over, so a later build compiles this crate");
-        note(lock, STOPPED);
-        return ExitCode::FAILURE;
-    }
     let mut c = match std::env::var_os(INNER_ENV).filter(|w| !w.is_empty()) {
         Some(inner) => {
             let mut c = Command::new(inner);
@@ -193,6 +195,26 @@ pub fn wrap(lock: &Path, argv: &[OsString]) -> ExitCode {
         None => Command::new(rustc),
     };
     c.args(args).env_remove(LOCK_ENV).env_remove(INNER_ENV);
+    run_compile(lock, c, own, std::env::var_os(DEADLINE_ENV).as_deref())
+}
+
+/// Runs `c`, a rustc command, and exits with its status. When it is the build's `own` compile and
+/// `deadline` ([`DEADLINE_ENV`]) has passed, it fails without running it. Notes both in `lock`.
+fn run_compile(lock: &Path, mut c: Command, own: bool, deadline: Option<&OsStr>) -> ExitCode {
+    // Check the deadline after waiting for memory.
+    match past(deadline, SystemTime::now()) {
+        Ok(true) if own => {
+            eprintln!("xtask: the time for this build is over, so a later build compiles this crate");
+            note(lock, STOPPED);
+            return ExitCode::FAILURE;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("xtask: {e}");
+            note(lock, FAILED);
+            return ExitCode::from(2);
+        }
+    }
     let status = c.status();
     if own && !status.as_ref().is_ok_and(ExitStatus::success) {
         note(lock, FAILED);
@@ -200,7 +222,7 @@ pub fn wrap(lock: &Path, argv: &[OsString]) -> ExitCode {
     match status {
         Ok(status) => status.code().and_then(|code| u8::try_from(code).ok()).map_or(ExitCode::FAILURE, ExitCode::from),
         Err(e) => {
-            eprintln!("xtask: failed to run {}: {e}", rustc.to_string_lossy());
+            eprintln!("xtask: failed to run {}: {e}", c.get_program().to_string_lossy());
             ExitCode::FAILURE
         }
     }
@@ -366,6 +388,7 @@ fn parent() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
     use std::sync::mpsc::{self, Receiver, TryRecvError};
 
     fn args(list: &[&str]) -> Vec<OsString> {
@@ -381,13 +404,41 @@ mod tests {
     fn a_deadline_passes_at_its_time_and_a_build_without_one_has_none() {
         let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
         let deadline = Some(OsStr::new("100"));
-        assert_eq!([at(99), at(100)].map(|now| past(deadline, now)), [false, true]);
-        assert!(!past(None, at(100)));
+        assert_eq!([at(99), at(100)].map(|now| past(deadline, now)), [Ok(false), Ok(true)]);
+        assert_eq!(past(None, at(100)), Ok(false));
         // The value that a build gets is one that its compiles read.
         let mut build = Command::new("cargo");
         stop_after(&mut build, Duration::from_secs(3600)).unwrap();
         let deadline = build.get_envs().find(|(k, _)| *k == DEADLINE_ENV).and_then(|(_, v)| v);
-        assert_eq!([at(0), at(u32::MAX.into())].map(|now| past(deadline, now)), [false, true]);
+        assert_eq!([at(0), at(u32::MAX.into())].map(|now| past(deadline, now)), [Ok(false), Ok(true)]);
+    }
+
+    fn compile(lock: &Path, flag: &str, own: bool, deadline: &str) -> ExitCode {
+        let mut cmd = crate::cargo();
+        cmd.arg(flag).stdout(Stdio::null()).stderr(Stdio::null());
+        run_compile(lock, cmd, own, Some(OsStr::new(deadline)))
+    }
+
+    #[test]
+    fn a_compile_before_the_deadline_leaves_no_notes() {
+        let lock = tempfile::tempdir().unwrap();
+        assert_eq!(compile(lock.path(), "--version", true, &u64::MAX.to_string()), ExitCode::SUCCESS);
+        assert_eq!(lock.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_compile_after_the_deadline_is_skipped() {
+        let lock = tempfile::tempdir().unwrap();
+        assert_eq!(compile(lock.path(), "--version", true, "0"), ExitCode::FAILURE);
+        assert!(stopped(lock.path()));
+    }
+
+    #[test]
+    fn build_script_probes_run_after_the_deadline_and_leave_no_notes() {
+        let lock = tempfile::tempdir().unwrap();
+        assert_eq!(compile(lock.path(), "--version", false, "0"), ExitCode::SUCCESS);
+        assert_ne!(compile(lock.path(), "--unknown-flag", false, "0"), ExitCode::SUCCESS);
+        assert_eq!(lock.path().read_dir().unwrap().count(), 0);
     }
 
     #[test]
@@ -396,8 +447,15 @@ mod tests {
         assert!(!stopped(lock.path()));
         note(lock.path(), STOPPED);
         assert!(stopped(lock.path()));
-        // A compile that was running at the deadline failed.
-        note(lock.path(), FAILED);
+        assert_ne!(compile(lock.path(), "--unknown-flag", true, &u64::MAX.to_string()), ExitCode::SUCCESS);
+        assert!(!stopped(lock.path()));
+    }
+
+    #[test]
+    fn a_malformed_deadline_fails_the_build() {
+        let lock = tempfile::tempdir().unwrap();
+        note(lock.path(), STOPPED);
+        assert_eq!(compile(lock.path(), "--version", true, "soon"), ExitCode::from(2));
         assert!(!stopped(lock.path()));
     }
 
