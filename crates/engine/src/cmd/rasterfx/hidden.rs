@@ -82,9 +82,9 @@ impl ImageMembers {
 
 /// The topmost hidden members of `n` that the file holds, which an image of `n` doesn't show. Those in a
 /// shown group or layer that clips or has transparency are in a group or layer with its clip and
-/// transparency. What a hidden clipping path of such a group paints counts too, and that of `n` does not
-/// ([`clip_paint`]).
-pub(super) fn image_members(n: &Node) -> ImageMembers {
+/// transparency. The hidden paint of their clipping paths stays with those groups. The caller puts the
+/// hidden paint of `n`'s clipping path beside the image using [`clip_paint`].
+pub(super) fn image_members(out: &mut Document, n: &Node) -> ImageMembers {
     let mut all = ImageMembers { members: vec![], below: 0, empty: false };
     if WRITTEN.get() == HiddenArtwork::Omitted || !super::is_container(n) {
         return all;
@@ -104,17 +104,24 @@ pub(super) fn image_members(n: &Node) -> ImageMembers {
             all.add(ImageMembers { below: members.len(), members, empty: true });
             continue;
         }
-        let inner = image_members(c);
+        let inner = image_members(out, c);
         let painted = c.clipping_path().filter(|clip| paints_hidden(c, clip));
-        if painted.is_none() && (inner.members.is_empty() || !c.clips() && c.has_default_transparency()) {
+        let paint = hidden_piece_paint(out, c);
+        let has_paint = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
+        if !has_paint && painted.is_none() && (inner.members.is_empty() || !c.clips() && c.has_default_transparency()) {
             all.add(inner);
             continue;
         }
         let empty = inner.empty;
         // The strokes of the clipping path are over all that the group shows.
-        let over = !empty && painted.is_some_and(|clip| clip.clip_paint().stroke.is_some());
+        let over = !empty && (paint.stroke.is_some() || painted.is_some_and(|clip| clip.clip_paint().stroke.is_some()));
         let below = usize::from(!over && inner.below == inner.members.len());
-        let mut around = match c.clipping_path() {
+        let around = match c.clipping_path() {
+            Some(clip) if has_paint => {
+                let mut group = Node::group(c.id, vec![]);
+                put_beside(out, &mut group, (inner.members, vec![]), Some(clip), paint);
+                group
+            }
             Some(clip) if painted.is_some() => {
                 let mut clip = Node::clone(clip);
                 clip.extras_mut().wrap = None;
@@ -123,38 +130,73 @@ pub(super) fn image_members(n: &Node) -> ImageMembers {
             Some(clip) => clipped(c.id, region(clip), inner.members),
             None => Node::group(c.id, inner.members),
         };
-        if c.is_layer() {
-            // It stays a layer, in which a PDF makes layers of the sublayers.
-            let mut layer = Node::clone(c);
-            layer.appearance = Default::default();
-            layer.set_clips(around.clips());
-            if let (Some(members), Some(inner)) = (layer.children_mut(), around.children_mut()) {
-                *members = std::mem::take(inner);
-            }
-            around = layer;
-        } else {
-            (around.opacity, around.blend, around.isolate) = (c.opacity, c.blend, c.isolate);
-            (around.knockout, around.knockout_shape) = (c.knockout, c.knockout_shape);
-            if c.extras().mask.is_some() {
-                around.extras_mut().mask.clone_from(&c.extras().mask);
-            }
-        }
+        let around = keep_container_properties(c, around);
         all.add(ImageMembers { members: vec![Arc::new(around)], below, empty });
     }
     all
 }
 
+/// Keep the source container's transparency and, for a layer, its layer properties.
+fn keep_container_properties(source: &Node, mut around: Node) -> Node {
+    if source.is_layer() {
+        let mut layer = source.clone();
+        layer.appearance = Default::default();
+        layer.set_clips(around.clips());
+        if let (Some(members), Some(inner)) = (layer.children_mut(), around.children_mut()) {
+            *members = std::mem::take(inner);
+        }
+        return layer;
+    }
+    (around.opacity, around.blend, around.isolate) = (source.opacity, source.blend, source.isolate);
+    (around.knockout, around.knockout_shape) = (source.knockout, source.knockout_shape);
+    if source.extras().mask.is_some() {
+        around.extras_mut().mask.clone_from(&source.extras().mask);
+    }
+    around
+}
+
+/// The hidden pieces of the shown clipping path `clip` ([`vectorcraft_doc::NodeExtras::clip_pieces`]) that
+/// the file holds, those in a shown group in a copy of the group.
+fn hidden_pieces(clip: &Node) -> Option<Node> {
+    fn only_hidden(group: &Node) -> Option<Node> {
+        let NodeKind::Group { children, clip: false } = &group.kind else { return None };
+        let kept = |c: &Arc<Node>| if c.visible { only_hidden(c).map(Arc::new) } else { Some(c.clone()) };
+        let children: Vec<_> = children.iter().filter_map(kept).collect();
+        if children.is_empty() {
+            return None;
+        }
+        Some(Node { kind: NodeKind::Group { children, clip: false }, ..group.clone() })
+    }
+
+    if !clip.visible || !clip.extras().clip_pieces || WRITTEN.get() != HiddenArtwork::Included {
+        return None;
+    }
+    only_hidden(clip)
+}
+
 /// Whether `clip`, the clipping path of `n`, is hidden, paints and is in the file. A Pathfinder effect of
 /// `n` replaces its members, so the path paints nothing of its own then.
 fn paints_hidden(n: &Node, clip: &Node) -> bool {
-    !clip.visible && written(clip) && !effects::has_pathfinder(n) && effects::clip_paints(&Node { visible: true, ..clip.clone() })
+    !clip.visible && written(clip) && !effects::has_pathfinder(n) && effects::clip_paints_kept(clip)
 }
 
-/// What the hidden clipping path of `n` paints, as hidden art of its own, when the file holds it. An image
-/// of `n` doesn't show it.
+/// What the clipping path of `n` paints as hidden art of its own, when the file holds it.
 pub(super) fn clip_paint(out: &mut Document, n: &Node) -> ClipPaint {
-    let Some(clip) = n.clipping_path().filter(|clip| paints_hidden(n, clip)) else { return ClipPaint::default() };
-    let mut paint = Node { visible: true, ..Node::clone(clip) }.clip_paint();
+    if let Some(clip) = n.clipping_path().filter(|clip| paints_hidden(n, clip)) {
+        return hidden_paint(out, clip);
+    }
+    hidden_piece_paint(out, n)
+}
+
+fn hidden_piece_paint(out: &mut Document, n: &Node) -> ClipPaint {
+    n.clipping_path()
+        .filter(|_| !effects::has_pathfinder(n))
+        .and_then(|clip| hidden_pieces(clip))
+        .map_or_else(ClipPaint::default, |pieces| hidden_paint(out, &pieces))
+}
+
+fn hidden_paint(out: &mut Document, clip: &Node) -> ClipPaint {
+    let mut paint = clip.clip_paint_kept(true);
     paint.keep_shared_stroke_links();
     let mut seen = std::collections::HashSet::new();
     effects::preserving_shared_mask_ids(|| {
@@ -172,7 +214,7 @@ pub(super) fn clip_paint(out: &mut Document, n: &Node) -> ClipPaint {
 
 /// Put `below` and `above`, hidden members of the object that the image or images in `n` replace, under
 /// and over the images. `clip`, the clipping path of that object, clips them. `paint` is what that path
-/// paints when it is hidden ([`clip_paint`]): its fills go under the members and its strokes over them.
+/// paints as hidden art ([`clip_paint`]): its fills go under the members and its strokes over them.
 pub(super) fn put_beside(
     out: &mut Document,
     n: &mut Node,
@@ -573,10 +615,11 @@ mod tests {
         let mut group = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(plain)], clip: true });
         group.opacity = 0.5;
         let layer = Node::group(NodeId(6), vec![Arc::new(group)]);
-        assert!(image_members(&layer).members.is_empty());
+        let mut d = Document::new(100.0, 100.0);
+        assert!(image_members(&mut d, &layer).members.is_empty());
 
         let _written = WrittenHidden::enter(HiddenArtwork::Included);
-        let ImageMembers { members, below, .. } = image_members(&layer);
+        let ImageMembers { members, below, .. } = image_members(&mut d, &layer);
         assert_eq!(below, 0, "the clipping path has a fill");
         let around: Vec<_> = members.iter().map(|n| (n.id.0, n.opacity, n.clipping_path().map(|c| c.id.0))).collect();
         assert_eq!(around, [(5, 0.5, Some(4))]);
@@ -623,6 +666,63 @@ mod tests {
             assert_eq!((fill.visible, fill.is_clipping_path(), fills(fill)), (false, false, vec![true]));
             assert_eq!(fills(&beside[2]), [false]);
             assert_ne!(fill.id, beside[2].id);
+        }
+    }
+
+    /// The painted frame of hidden type stays under the image that a clip group becomes, when the file holds
+    /// hidden objects, also when the type is a hidden piece of a hidden or shown clipping path.
+    #[test]
+    fn the_frame_of_hidden_clipping_type_stays_beside_the_image() {
+        for (piece, shown, nested) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)] {
+            let mut d = Document::new(200.0, 200.0);
+            let style = vectorcraft_doc::CharStyle { fill: vectorcraft_color::Paint::None, ..Default::default() };
+            let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "H", style);
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 28.0, 180.0, 140.0)) };
+            let look = Appearance::default_art();
+            text.type_path_paint = Some(Box::new(look.clone()));
+            let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            clip.visible = false;
+            if piece {
+                clip = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(square(d.alloc_id(), &[]))]);
+                clip.extras_mut().clip_pieces = true;
+                clip.visible = shown;
+            }
+            let mut members = vec![Arc::new(clip), Arc::new(square(d.alloc_id(), &[]))];
+            if shown {
+                let mut hidden = square(d.alloc_id(), &[]);
+                hidden.visible = false;
+                members.push(Arc::new(hidden));
+            }
+            let mut group = Node::group(d.alloc_id(), members);
+            group.set_clips(true);
+            if nested {
+                group = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+            }
+            let (effect, params) = radial();
+            group.appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+            let id = d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+            let _written = WrittenHidden::enter(HiddenArtwork::Included);
+            let flat = flatten_pixel_effects(&d).unwrap();
+
+            let mut images = 0;
+            let mut frames = vec![];
+            let is_frame = |n: &Node| {
+                let bounds = n.path_data().and_then(|path| path.bounds());
+                bounds.is_some_and(|b| b.width() > 100.0) && n.appearance.items == look.items
+            };
+            let mut ids = std::collections::HashSet::new();
+            flat.node(id).unwrap().walk(&mut |n| {
+                assert!(ids.insert(n.id), "duplicate id {:?}", n.id);
+                images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+                if is_frame(n) {
+                    frames.push(n.visible);
+                }
+                if n.clips() {
+                    n.walk(&mut |member| assert!(!is_frame(member), "the frame is inside a clip group"));
+                }
+            });
+            assert_eq!((images, frames), (1, vec![false]), "a piece: {piece}, of a shown path: {shown}, nested: {nested}");
         }
     }
 

@@ -1142,7 +1142,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         let found = art_warnings(warning_art, &set, &printed_areas, bitmap, live, false);
         refuse_without_inks(&found, &prepared_losses)?;
         note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
-        let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
+        let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
         // The driver's options go to the print queue with the job, not into the PDF.
         let driver = set.printer_options.clone();
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
@@ -1163,6 +1163,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
+        warnings.extend(printed_resolution_warnings(&lost, warning_art, &objects, &printed_areas, bitmap));
         super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
@@ -1250,11 +1251,12 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let found = art_warnings(warning_art, &options.settings, &areas, bitmap, omits, true);
     refuse_without_inks(&found, &prepared_losses)?;
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
-    let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
+    let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     note_printed_contours(warning_art, &areas, &contours, bitmap, &mut warnings);
+    warnings.extend(printed_resolution_warnings(&lost, warning_art, &objects, &areas, bitmap));
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -1317,6 +1319,25 @@ fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, loss
         losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(())
+}
+
+/// The warnings of a print job about the images of raster effects that a size limit made coarser than
+/// they were asked for ([`LostImages::resolution_warnings`]). The effects of all of `art` are rendered,
+/// and those of the printed `objects` count.
+fn printed_resolution_warnings(lost: &LostImages, art: &Document, objects: &PrintedObjects, areas: &[Rect], bitmap: bool) -> Vec<String> {
+    // No area means that no artwork was printed.
+    if areas.is_empty() {
+        return vec![];
+    }
+    let used = std::cell::OnceCell::new();
+    lost.resolution_warnings(art, objects, |_, key| {
+        let used = used.get_or_init(|| {
+            let scoped = vectorcraft_brush::with_placed_brushes(art);
+            let shown = super::fileio::shown_art(&scoped.with_placed_art(), &shown_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted);
+            super::fileio::drawn_definitions(&shown).0
+        });
+        used.contains(key)
+    })
 }
 
 /// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`

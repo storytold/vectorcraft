@@ -2803,7 +2803,7 @@ fn expanded_clip_alone(
         *slot = Arc::new(form.clone());
     }
     let members: HashSet<_> = g.children_over_clipping_path().skip(1).map(|c| c.id).collect();
-    let painted = g.clipping_path().is_some_and(|c| effects::clip_paints(c));
+    let painted = g.clipping_path().is_some_and(|c| effects::clip_paints_kept(c));
     let clipped: Vec<NodeId> = members.iter().copied().filter(|id| !skip.other.contains(id)).collect();
     let before = out.len();
     skip.other.extend(&clipped);
@@ -3206,7 +3206,7 @@ fn expanded_parts(
     };
     if let Some((group, clip)) = parts {
         let before = out.len();
-        let painted = clip.is_some() && n.clipping_path().is_some_and(|c| effects::clip_paints(c));
+        let painted = clip.is_some() && n.clipping_path().is_some_and(|c| effects::clip_paints_kept(c));
         let images = (painted || has_seeded_frame(&group)).then(|| d.images.keys().cloned().collect::<HashSet<_>>());
         let budget = (raster.images, raster.pixels, raster.blends_lost);
         let (left, wrap_dropped) = (raster.left_counts(), raster.wrap_dropped);

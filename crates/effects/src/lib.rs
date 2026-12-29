@@ -106,8 +106,8 @@ pub use bake::{
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
-    expanded_clip, geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, unread_warp_pieces,
+    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, clip_paints_kept,
+    expand_clipping, expanded_clip, geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, unread_warp_pieces,
     warp_pieces_translucent, warp_pieces_translucent_under, without_clipped_raster,
 };
 pub use distort::{

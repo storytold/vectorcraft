@@ -1,5 +1,6 @@
-//! PDF export warns once per object when the 64 million pixel cap or the 32,768 pixel side limit
-//! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution.
+//! PDF, SVG and metafile export and printing warn once per object when the 64 million pixel cap or the
+//! 32,768 pixel side limit reduces an image below the document's raster effects resolution or a Rasterize
+//! effect's finer resolution.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -32,7 +33,7 @@ pub(super) struct FlattenReport {
     definition: Option<Definition>,
     /// The symbol instance whose art is being looked at in its place ([`Self::in_instance`]).
     instance: Option<NodeId>,
-    reductions: Vec<Reduction>,
+    pub reductions: Vec<Reduction>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
@@ -144,15 +145,17 @@ pub(super) struct Definition {
     pub key: (bool, String),
 }
 
-struct Reduction {
+/// An image of raster effects that a size limit made coarser than it was asked for.
+#[derive(Clone)]
+pub(super) struct Reduction {
     /// [`FlattenReport::file`] of the object `id`.
-    file: Option<String>,
-    id: NodeId,
+    pub file: Option<String>,
+    pub id: NodeId,
     name: Option<String>,
     /// `None` for an image in the layers or in the art of a placed file.
-    definition: Option<Definition>,
+    pub definition: Option<Definition>,
     /// The symbol instance that the image was made for, when the object is in the art of its symbol.
-    instance: Option<NodeId>,
+    pub instance: Option<NodeId>,
     requested_ppi: f64,
     achieved_ppi: f64,
     /// The image size limit met, for the user.
@@ -452,30 +455,35 @@ impl FlattenReport {
     /// A warning for each object with a reduced image, about the image that got the smallest share of
     /// the resolution it was asked for, and one when images lose a blend mode.
     pub fn warnings(self) -> Vec<String> {
-        let mut lowest: Vec<Reduction> = vec![];
-        for reduction in self.reductions {
-            if let Some(existing) = lowest.iter_mut().find(|r| r.id == reduction.id && r.file == reduction.file) {
-                if reduction.share() < existing.share() {
-                    *existing = reduction;
-                }
-            } else {
-                lowest.push(reduction);
-            }
-        }
-        lowest
-            .into_iter()
-            .map(|r| {
-                // The id and the name are one value of the message, so a catalog can match it.
-                let object = match r.name {
-                    Some(name) => format!("{} ({name})", r.id.0),
-                    None => r.id.0.to_string(),
-                };
-                let (requested, achieved, limit) = (r.requested_ppi, r.achieved_ppi, r.limit);
-                format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the {limit}")
-            })
-            .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
-            .collect()
+        let mut warnings = reduction_warnings(self.reductions);
+        warnings.extend((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()));
+        warnings
     }
+}
+
+/// A warning for each object in `reductions`, about its image that got the smallest share of the
+/// resolution it was asked for.
+pub(super) fn reduction_warnings(reductions: impl IntoIterator<Item = Reduction>) -> Vec<String> {
+    let mut lowest: Vec<Reduction> = vec![];
+    for reduction in reductions {
+        if let Some(existing) = lowest.iter_mut().find(|r| r.id == reduction.id && r.file == reduction.file) {
+            if reduction.share() < existing.share() {
+                *existing = reduction;
+            }
+        } else {
+            lowest.push(reduction);
+        }
+    }
+    let warning = |r: Reduction| {
+        // The id and the name are one value of the message, so a catalog can match it.
+        let object = match r.name {
+            Some(name) => format!("{} ({name})", r.id.0),
+            None => r.id.0.to_string(),
+        };
+        let (requested, achieved, limit) = (r.requested_ppi, r.achieved_ppi, r.limit);
+        format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the {limit}")
+    };
+    lowest.into_iter().map(warning).collect()
 }
 
 #[cfg(test)]

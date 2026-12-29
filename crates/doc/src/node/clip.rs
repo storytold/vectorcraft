@@ -443,15 +443,27 @@ impl Node {
     /// stroke without a paint counts as one that paints: it puts no ink on that plate
     /// ([`crate::PatternDef::stand_in_paint`]).
     pub(crate) fn clip_paint_on(&self, plate: bool) -> ClipPaint {
+        self.clip_paint_with(plate, false)
+    }
+
+    /// [`Self::clip_paint`] for output that keeps hidden objects when `hidden`: the frame or type path of
+    /// hidden type, and the Crop Marks of a hidden piece ([`crate::NodeExtras::clip_pieces`]), are given
+    /// too, as hidden art like the fills and strokes.
+    pub fn clip_paint_kept(&self, hidden: bool) -> ClipPaint {
+        self.clip_paint_with(false, hidden)
+    }
+
+    fn clip_paint_with(&self, plate: bool, hidden: bool) -> ClipPaint {
         if matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().clip_pieces {
             let as_art = |mut n: Node| {
                 n.extras_mut().clip_pieces = false;
                 n.extras_mut().wrap = None;
                 n
             };
-            let stroke = if self.clip_part_paints(false, plate) { pieces_of(self, false, plate) } else { marks_of(self, plate) }.map(as_art);
-            let fill = self.clip_part_paints(true, plate).then(|| pieces_of(self, true, plate)).flatten().map(as_art);
-            let background = backgrounds_of(self, plate).map(as_art).map(|mut n| {
+            let paints = |fill: bool| self.clip_part_paints(fill, plate);
+            let stroke = if paints(false) { pieces_of(self, false, plate, hidden) } else { marks_of(self, plate, hidden) }.map(as_art);
+            let fill = paints(true).then(|| pieces_of(self, true, plate, hidden)).flatten().map(as_art);
+            let background = backgrounds_of(self, plate, hidden).map(as_art).map(|mut n| {
                 if fill.is_some() || stroke.is_some() {
                     n.name = None;
                     n.extras_mut().attrs = None;
@@ -492,7 +504,7 @@ impl Node {
                 || effects_leave_pixels(&n.appearance.effects, true)
                 || n.appearance.items.iter().any(|i| item(i.is_fill(), i))
         };
-        let background = self.type_path_shape().filter(|frame| self.visible && draws(frame)).map(|mut frame| {
+        let background = self.type_path_shape().filter(|frame| (self.visible || hidden) && draws(frame)).map(|mut frame| {
             if !self.effects_on_pieces().is_empty() {
                 let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
                 outer.take_effects_on_pieces(self);
@@ -709,9 +721,9 @@ fn holds_type(n: &Node) -> bool {
     }
 }
 
-/// Is `n` a shown path, compound path or type with visible Crop Marks?
-fn is_marked_piece(n: &Node) -> bool {
-    n.visible
+/// Is `n` a path, compound path or type with visible Crop Marks, shown or allowed to be `hidden`?
+fn is_marked_piece(n: &Node, hidden: bool) -> bool {
+    (n.visible || hidden)
         && matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
         && n.appearance.has_crop_marks()
 }
@@ -734,29 +746,31 @@ fn with_members(n: &Node, kept: Vec<Arc<Node>>) -> Option<Node> {
 }
 
 /// `n`, a group of a clipping path's pieces or one of them, keeping only what the type in it paints
-/// behind the glyph clip ([`ClipPaint::background`]); `None` when it holds no shown type that does.
-fn backgrounds_of(n: &Node, plate: bool) -> Option<Node> {
+/// behind the glyph clip ([`ClipPaint::background`]); `None` when it holds no type that does. Hidden type
+/// counts with `hidden` only.
+fn backgrounds_of(n: &Node, plate: bool, hidden: bool) -> Option<Node> {
     match &n.kind {
-        _ if !n.visible => None,
-        NodeKind::Text(_) => n.clip_paint_on(plate).background,
+        _ if !(n.visible || hidden) => None,
+        NodeKind::Text(_) => n.clip_paint_with(plate, hidden).background,
         NodeKind::Group { children, clip: false } => {
-            with_members(n, children.iter().filter_map(|c| backgrounds_of(c, plate).map(Arc::new)).collect())
+            with_members(n, children.iter().filter_map(|c| backgrounds_of(c, plate, hidden).map(Arc::new)).collect())
         }
         _ => None,
     }
 }
 
-/// Keep only the visible Crop Marks of the pieces of `n` when no stroke paints.
-fn marks_of(n: &Node, plate: bool) -> Option<Node> {
+/// Keep only the visible Crop Marks of the pieces of `n`, the hidden pieces with `hidden` only, when no
+/// stroke paints.
+fn marks_of(n: &Node, plate: bool, hidden: bool) -> Option<Node> {
     match &n.kind {
-        _ if !n.visible => None,
+        _ if !(n.visible || hidden) => None,
         NodeKind::Group { children, clip: false } => {
-            let mut group = with_members(n, children.iter().filter_map(|c| marks_of(c, plate).map(Arc::new)).collect())?;
+            let mut group = with_members(n, children.iter().filter_map(|c| marks_of(c, plate, hidden).map(Arc::new)).collect())?;
             remove_visible_crop_marks(&mut group);
             Some(group)
         }
-        NodeKind::Text(_) if is_marked_piece(n) => n.clip_paint_on(plate).stroke,
-        _ if is_marked_piece(n) => n.clip_marks(false),
+        NodeKind::Text(_) if is_marked_piece(n, hidden) => n.clip_paint_with(plate, hidden).stroke,
+        _ if is_marked_piece(n, hidden) => n.clip_marks(false),
         _ => None,
     }
 }
@@ -767,20 +781,20 @@ fn marks_of(n: &Node, plate: bool) -> Option<Node> {
 /// stroke beside a fill, whose width an effect around the pieces takes, makes no piece of a stroke. A
 /// piece without a stroke that paints gives its visible Crop Marks ([`Node::clip_marks`]). A
 /// member that draws in the opposite pass keeps only the rows for this pass.
-fn pieces_of(n: &Node, fill: bool, plate: bool) -> Option<Node> {
+fn pieces_of(n: &Node, fill: bool, plate: bool, hidden: bool) -> Option<Node> {
     use crate::appearance::AppearanceItem;
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
-            return with_members(n, children.iter().filter_map(|c| pieces_of(c, fill, plate).map(Arc::new)).collect());
+            return with_members(n, children.iter().filter_map(|c| pieces_of(c, fill, plate, hidden).map(Arc::new)).collect());
         }
         NodeKind::Text(_) => {
-            let own = n.clip_paint_on(plate);
+            let own = n.clip_paint_with(plate, hidden);
             return if fill { own.fill } else { own.stroke };
         }
         _ => {}
     }
     let items = &n.appearance.items;
-    if !fill && is_marked_piece(n) && !items.iter().any(|i| item_paints(false, i, plate)) {
+    if !fill && is_marked_piece(n, hidden) && !items.iter().any(|i| item_paints(false, i, plate)) {
         return n.clip_marks(false);
     }
     let filled = items.iter().any(AppearanceItem::is_fill);
@@ -801,7 +815,7 @@ fn pieces_of(n: &Node, fill: bool, plate: bool) -> Option<Node> {
         (true, true) => n.only_fills(),
         (true, false) => n.only_strokes(),
     };
-    if fill && is_marked_piece(n) {
+    if fill && is_marked_piece(n, hidden) {
         remove_visible_crop_marks(&mut piece);
     }
     Some(piece)

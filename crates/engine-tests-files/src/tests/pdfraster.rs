@@ -286,6 +286,83 @@ fn pdf_resolution_cap_names_the_object_whose_moved_image_has_a_shadow() {
     assert!(capped[0].contains(&format!("object {} (Long strip):", id.0)), "{:?}", r.warnings);
 }
 
+/// An SVG, a metafile and a print job name the objects whose raster effects have an image that a size
+/// limit makes coarser than they ask for, and only those that they show.
+#[test]
+fn the_resolution_cap_names_objects_in_svg_metafile_and_print() {
+    let mut d = two_wide_artboards();
+    // On the first artboard, in a symbol there, and beside both artboards.
+    let [shown, held, beside] = [20.0, 60.0, 1500.0].map(|y| {
+        let mut strip = rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK);
+        strip.appearance.effects = vec![Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true }];
+        strip
+    });
+    let ids = [shown.id, held.id, beside.id];
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(held), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+    for n in [shown, instance, beside] {
+        add(&mut d, n);
+    }
+    // How many of `warnings` name each strip.
+    let named = |warnings: &[String]| {
+        ids.map(|id| {
+            let warning = format!("raster effects on object {}: requested 2400.0 ppi", id.0);
+            warnings.iter().filter(|w| w.starts_with(&warning)).count()
+        })
+    };
+
+    for (format, params, want) in [
+        ("svg", json!({"artboard": 0}), [1, 1, 0]),
+        ("svg", json!({"artboard": 0, "profile": "tiny12"}), [1, 1, 0]),
+        ("svg", json!({"artboard": 1}), [0, 0, 0]),
+        ("emf", json!({"artboard": 0}), [1, 1, 0]),
+    ] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, format, &params).unwrap();
+        assert_eq!(named(&warnings), want, "{format} {params}: {warnings:?}");
+    }
+
+    // A WMF or PICT writes one color for a pattern, so its tile has no image there.
+    let mut tiled = two_wide_artboards();
+    let mut strip = rect(&mut tiled, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK);
+    strip.appearance.effects = vec![Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true }];
+    let warning = format!("raster effects on object {}:", strip.id.0);
+    let tile_warnings = |warnings: &[String]| warnings.iter().filter(|w| w.starts_with(&warning)).count();
+    let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+    tiled.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Strip", vec![Arc::new(strip)]) });
+    let paint = Paint::Pattern { pattern: "Strip".into(), xf: Affine::IDENTITY };
+    let filled = Node::path(tiled.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
+    let filled_id = filled.id;
+    add(&mut tiled, filled);
+    for (format, want) in [("svg", 1), ("emf", 1), ("wmf", 0), ("pict", 0)] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&tiled, format, &json!({"artboard": 0})).unwrap();
+        assert_eq!(tile_warnings(&warnings), want, "{format}: {warnings:?}");
+    }
+
+    // A staged tile draws into the shadow's image.
+    let transform = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    Arc::make_mut(&mut tiled.patterns[0].art[0]).appearance.effects.push(transform);
+    *tiled.node_mut(filled_id).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 24.0));
+    for with_shadow in [false, true] {
+        if with_shadow {
+            let effect = Effect { params: json!({"x": 1.0, "y": 1.0, "blur": 0.0}), ..shadow() };
+            tiled.node_mut(filled_id).unwrap().appearance.effects.push(effect);
+        }
+        for format in ["wmf", "pict"] {
+            let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&tiled, format, &json!({"artboard": 0})).unwrap();
+            assert_eq!(tile_warnings(&warnings), usize::from(with_shadow), "{format}, shadow: {with_shadow}: {warnings:?}");
+        }
+    }
+
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 1300, "height": 100})).unwrap();
+    s.doc_mut().unwrap().doc = Arc::new(d);
+    for format in ["pdf", "postscript"] {
+        let reply = s.execute("file.print", &json!({"settings": {}, "format": format})).unwrap();
+        let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap();
+        assert_eq!(named(&warnings), [1, 1, 0], "print to {format}: {warnings:?}");
+    }
+}
+
 /// How the art of a page uses the symbol or pattern `Strip` ([`strip_is_named`]).
 #[derive(Clone, Copy, Debug)]
 enum Use {

@@ -448,7 +448,8 @@ fn encode_flattening(
         enc.files.push((artboard, if compressed { vectorcraft_svg::compress_bytes(&bytes) } else { bytes }));
     }
     // The writer finds only the finished pixels of the raster effects made into images.
-    lost.note_over(source, regions.as_deref(), hidden, opts.profile == vectorcraft_svg::Profile::Tiny12, &mut enc.warnings);
+    lost.note_over(source, regions.as_deref(), hidden, !filters, &mut enc.warnings);
+    lost.note_resolution_over(source, doc, regions.as_deref(), hidden, !filters, &mut enc.warnings);
     checks.warn(&mut enc.warnings);
     if let Some(previews) = previews {
         previews.warn(&mut enc.warnings);

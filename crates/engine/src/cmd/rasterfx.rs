@@ -1294,10 +1294,10 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
 }
 
 /// [`replace_with_image`], with the members that the image does not show ([`hidden::image_members`])
-/// beside it after `prepare` ([`hidden::put_beside`]), and with what a hidden clipping path paints
+/// beside it after `prepare` ([`hidden::put_beside`]), and with the hidden paint of its clipping path
 /// ([`hidden::clip_paint`]).
 fn replace_with_hidden_members(out: &mut Document, v: Node, mut image: Node, report: &mut FlattenReport, prepare: Prepare) -> Node {
-    let hidden::ImageMembers { members, below, .. } = hidden::image_members(&v);
+    let hidden::ImageMembers { members, below, .. } = hidden::image_members(out, &v);
     let paint = hidden::clip_paint(out, &v);
     let paints = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
     if members.is_empty() && !paints {
@@ -1759,7 +1759,7 @@ fn clip_paint_needs(clip: &Node, which: Which) -> bool {
         return false;
     }
     let clip = if clip.visible { Cow::Borrowed(clip) } else { Cow::Owned(Node { visible: true, ..clip.clone() }) };
-    let paint = clip.clip_paint();
+    let paint = clip.clip_paint_kept(true);
     [paint.background, paint.fill, paint.stroke].into_iter().flatten().any(|mut part| {
         part.set_clipping_path(false);
         needs(&part, which)
@@ -2033,7 +2033,7 @@ fn separate_raster_type_clip(n: &Node, which: Which) -> Option<Node> {
     let first = n.clipping_path()?;
     let rasterizes = match &first.kind {
         NodeKind::Group { .. } if first.clips_as_type() => {
-            let paint = first.clip_paint();
+            let paint = first.clip_paint_kept(true);
             [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| needs(part, which))
         }
         _ => {
