@@ -666,7 +666,7 @@ pub struct PaletteSwatches {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
-    /// The notes for omitted patterns or appearance left out of their tiles.
+    /// The notes for omitted patterns, appearance left out of their tiles, and definitions left out for a limit.
     pub notes: Vec<String>,
 }
 
@@ -886,6 +886,7 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
         .then_some(TYPED_TILES_LEFT_OUT)
         .into_iter()
         .chain(pattern_appearance_note(&r, &added, &renamed))
+        .chain(r.definitions_note())
         .map(str::to_owned)
         .collect();
     Some(PaletteSwatches { swatches, groups, patterns: added, images, notes })
@@ -899,7 +900,8 @@ pub struct Brushes {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
-    /// The notes about brushes, brush settings, and brush art appearance left out.
+    /// The notes about brushes, brush settings, and brush art appearance left out, and about definitions left
+    /// out for a limit.
     pub notes: Vec<String>,
 }
 
@@ -951,6 +953,7 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     if !notes.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
         notes.extend(pattern_appearance_note(&r, &added, &renamed).map(str::to_owned));
     }
+    notes.extend(r.definitions_note().map(str::to_owned));
     Some(Brushes { brushes: lib, patterns: added, images, notes })
 }
 
@@ -1122,6 +1125,7 @@ fn style_list_has_content(data: &[u8]) -> bool {
 }
 
 /// The symbols of a `.ai` file's editing data, as [`symbols`] reads them.
+#[derive(Default)]
 pub struct Symbols {
     /// The symbols in the Symbols panel's order, each with its Symbol Options.
     pub symbols: Vec<(Symbol, crate::symbol_guides::Options)>,
@@ -1144,15 +1148,20 @@ pub struct Symbols {
     pub scale: Option<f64>,
     /// A symbol holds a blend that kept its drawn steps.
     pub blends_drawn: bool,
+    /// The note when definitions of symbols, patterns or brush art were left out for a limit.
+    pub limit_note: Option<&'static str>,
+    /// The notes on the look of type in the definitions that was left out for a limit.
+    pub text_notes: Vec<&'static str>,
 }
 
 /// The symbols of the editing data `data`, for a file whose layers aren't read (a symbol library
 /// has none), as [`read`] makes them: in the symbol list's order, without those that hold an
 /// instance of a symbol the data doesn't define, and with links to graphic styles kept in `visible`.
 /// The symbols are those defined before reading stops and before the first layer; `None` when there
-/// are none, or when a scale given later, which their art is drawn at, makes a blend steps that a symbol can't have. Art they give no color is black in the color mode the header gives, or else in that of
-/// `visible`. `names` reads their names and keeps the notes on those it brings in. `scale`: how many
-/// times as large their art is to be drawn, from the data's declared large canvas scale (1 when it
+/// are none, or when a scale given later, which their art is drawn at, makes a blend steps that a symbol can't have.
+/// Where definitions were left out for a limit, it has the note on them in place of `None`. Art they give no color is
+/// black in the color mode the header gives, or else in that of `visible`. `names` reads their names and keeps
+/// the notes on those it brings in. `scale`: how many times as large their art is to be drawn, from the data's declared large canvas scale (1 when it
 /// declares none); their blends that would then make another number of steps are their drawn steps,
 /// or the steps they make now where those weren't kept. It isn't asked for data VectorCraft wrote, whose
 /// symbols are at their own size.
@@ -1161,13 +1170,15 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     let mut r = read_definitions(data, visible.color_mode, names.encoding, false, true);
     r.check_symbols();
     r.order_symbols();
+    let limit_note = r.definitions_note();
+    let none_read = || limit_note.map(|_| Symbols { limit_note, ..Symbols::default() });
     if r.doc.symbols.is_empty() {
-        return None;
+        return none_read();
     }
     let scale = if r.symbols_own_size { None } else { scale(r.canvas_scale) };
     // (As in [`Reader::finish`]: a large canvas scale given after the first layer, when the art is drawn at it.)
     if scale == Some(r.canvas_scale) && r.has_barred_symbol() {
-        return None;
+        return none_read();
     }
     let mut room = StepRoom::default();
     let mut steps_back = false;
@@ -1260,7 +1271,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     absorb_used(names, &mut r, &used, &paints, &[]);
     let blends_drawn = steps_back || symbols.iter().any(|(s, _)| r.symbol_blends_drawn.contains(&s.name));
     let appearance_note = symbols.iter().any(|(s, _)| r.symbol_appearance_left_out.contains(&s.name)).then_some(APPEARANCE_LEFT_OUT);
-    Some(Symbols { symbols, guides_warning, inks_warning, appearance_note, images, patterns, swatches, scale, blends_drawn })
+    let text_notes = r.definition_text_notes().collect();
+    Some(Symbols { symbols, guides_warning, inks_warning, appearance_note, images, patterns, swatches, scale, blends_drawn, limit_note, text_notes })
 }
 
 /// Gives the spot inks of placed PDFs (`placed`) their swatches in `doc`, each new name under the ink's

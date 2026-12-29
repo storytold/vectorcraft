@@ -1099,6 +1099,11 @@ pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be ke
 pub(crate) const APPEARANCE_LEFT_OUT: &str =
     "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
 
+/// The note for definitions of symbols, patterns and brush art left out because the file has more of them
+/// ([`MAX_SYMBOLS`], [`MAX_PATTERNS`], [`crate::import::ai::brush::MAX_BRUSH_ART`]) or more objects
+/// ([`NodeRoom`]) than are read.
+pub(crate) const DEFINITIONS_LEFT_OUT: &str = "symbols, patterns and brush art past VectorCraft's limits were left out";
+
 /// The note for an instance of a dynamic symbol with a change of its own that isn't read
 /// ([`super::dynamic`]).
 pub(crate) const INSTANCE_CHANGES_LEFT_OUT: &str = "changes to instances of dynamic symbols that VectorCraft can't read were left out";

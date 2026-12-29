@@ -100,8 +100,8 @@ pub use read::read;
 #[cfg(test)]
 pub(crate) use read::with_image_limits;
 pub(crate) use read::{
-    APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATH_EFFECTS_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT,
-    TYPE_STYLE_UNREAD,
+    APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, FONT_NAMES_CUT, INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATH_EFFECTS_LEFT_OUT,
+    PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD,
 };
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
@@ -117,8 +117,8 @@ pub use read::{
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use read::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 pub(crate) use read::{
-    MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, program_artboard, read_eps_locks,
-    read_leaving_out, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
+    MAX_PLACED_ELSEWHERE, default_black, font_name, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, program_artboard,
+    read_eps_locks, read_leaving_out, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;

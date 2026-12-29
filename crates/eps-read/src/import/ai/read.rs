@@ -217,8 +217,8 @@ pub(crate) use document::{free_swatch_name, link_copies, linked_styles, program_
 use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
-pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
-pub(crate) use legacy_text::{NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT};
+pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, kept_looks, legacy_data_lines};
+pub(crate) use legacy_text::{FONT_NAMES_CUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, font_name};
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
@@ -239,7 +239,7 @@ pub(crate) use raster::with_image_limits;
 pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub use types::MAX_SIDE as MAX_AI_ART_COORD;
 pub(crate) use types::default_black;
-pub(crate) use types::{APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
+pub(crate) use types::{APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, LockOrigins, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope,

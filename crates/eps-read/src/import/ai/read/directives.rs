@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use super::super::brush;
 use super::art::{MESH_LINKS_LIMIT, four, sane, two};
 use super::containers::{depth, drop_commented_copies};
+use super::legacy_text::DEFINITION_TEXT_NOTES;
 use super::ops::Dictionaries;
 use super::placed_pdf::PlacedParts;
 use super::profile::Foreign;
 use super::raster::{end_hex, push_hex};
 use super::types::{
-    APPEARANCE_LEFT_OUT, FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
-    PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
+    APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK,
+    MAX_SUBREADERS, MAX_SYMBOLS, PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use crate::import::ai::envelope::show_members;
@@ -590,7 +591,11 @@ impl<'a> Reader<'a> {
     /// unbalanced groups, no tile) isn't kept: art
     /// filled with it can't be read.
     fn define_pattern(&mut self, section: &[u8]) {
-        if self.pattern_tiles.len() >= MAX_PATTERNS || self.subreader_depth >= MAX_SUBREADERS {
+        if self.subreader_depth >= MAX_SUBREADERS {
+            return;
+        }
+        if self.pattern_tiles.len() >= MAX_PATTERNS {
+            self.warn(DEFINITIONS_LEFT_OUT);
             return;
         }
         match legacy_pattern(section) {
@@ -619,7 +624,7 @@ impl<'a> Reader<'a> {
         self.lend_budgets(&mut sub);
         let read = sub.open(Kind::Group, false).and_then(|()| sub.run());
         self.take_back_budgets(&mut sub);
-        self.nodes = sub.nodes;
+        self.take_back_objects(&sub, &read);
         self.gradients = std::mem::take(&mut sub.gradients);
         self.names.absorb(std::mem::take(&mut sub.names));
         self.global_names = std::mem::take(&mut sub.global_names);
@@ -660,7 +665,7 @@ impl<'a> Reader<'a> {
             read = sub.pattern_layer(layer, def.tile);
         }
         self.take_back_budgets(&mut sub);
-        self.nodes = sub.nodes;
+        self.take_back_objects(&sub, &read);
         self.gradients = std::mem::take(&mut sub.gradients);
         self.global_names = std::mem::take(&mut sub.global_names);
         self.styles = std::mem::take(&mut sub.styles);
@@ -876,12 +881,11 @@ impl<'a> Reader<'a> {
 
     /// [`Self::define_symbol`], its reader starting from `head`.
     fn define_symbol_from(&mut self, section: &[u8], head: SymbolHead) {
-        if self.symbol.is_some()
-            || self.pattern.is_some()
-            || self.symbols_checked
-            || self.subreader_depth >= MAX_SUBREADERS
-            || self.doc.symbols.len() + self.symbol_bounds.len() >= MAX_SYMBOLS
-        {
+        if self.symbol.is_some() || self.pattern.is_some() || self.symbols_checked || self.subreader_depth >= MAX_SUBREADERS {
+            return;
+        }
+        if self.doc.symbols.len() + self.symbol_bounds.len() >= MAX_SYMBOLS {
+            self.warn(DEFINITIONS_LEFT_OUT);
             return;
         }
         let name = match Lexer::new(section).next_token().map(|t| t.tok) {
@@ -905,7 +909,7 @@ impl<'a> Reader<'a> {
         self.lend_budgets(&mut sub);
         let read = sub.open(Kind::Group, false).and_then(|()| sub.run());
         self.take_back_budgets(&mut sub);
-        self.nodes = sub.nodes;
+        self.take_back_objects(&sub, &read);
         self.gradients = std::mem::take(&mut sub.gradients);
         self.global_names = std::mem::take(&mut sub.global_names);
         self.styles = std::mem::take(&mut sub.styles);
@@ -1261,7 +1265,11 @@ impl<'a> Reader<'a> {
     /// [`brush::MAX_BRUSH_ART_COLORS`] names. Art defined again replaces the art, except in
     /// brushes that a path has opened with ([`Reader::set_brush_art_aside`]).
     fn define_brush_art(&mut self, section: &[u8]) {
-        if self.brush_art_sections >= brush::MAX_BRUSH_ART || self.subreader_depth >= MAX_SUBREADERS {
+        if self.subreader_depth >= MAX_SUBREADERS {
+            return;
+        }
+        if self.brush_art_sections >= brush::MAX_BRUSH_ART {
+            self.warn(DEFINITIONS_LEFT_OUT);
             return;
         }
         self.brush_art_sections += 1;
@@ -1288,7 +1296,7 @@ impl<'a> Reader<'a> {
         self.lend_budgets(&mut sub);
         let read = sub.open(Kind::Group, false).and_then(|()| sub.run());
         self.take_back_budgets(&mut sub);
-        self.nodes = sub.nodes;
+        self.take_back_objects(&sub, &read);
         self.gradients = std::mem::take(&mut sub.gradients);
         self.styles = std::mem::take(&mut sub.styles);
         self.arrowheads = std::mem::take(&mut sub.arrowheads);
@@ -1303,7 +1311,7 @@ impl<'a> Reader<'a> {
             && sub.unknown.is_empty()
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
-            && sub.warnings.iter().all(|w| w == MESH_LINKS_LIMIT || w == APPEARANCE_LEFT_OUT)
+            && sub.warnings.iter().all(|w| w == MESH_LINKS_LIMIT || w == APPEARANCE_LEFT_OUT || w == DEFINITIONS_LEFT_OUT)
             && sub.frames.len() == 1
             && sub.doc.images.is_empty();
         let Some(frame) = sub.frames.pop().filter(|f| whole && !f.children.is_empty()) else { return };
@@ -1415,6 +1423,26 @@ impl<'a> Reader<'a> {
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
         sub.straight_previews = self.straight_previews;
+    }
+
+    /// Take back from `sub`, which read a definition (`read`), its count of the objects read, after
+    /// [`Self::take_back_budgets`]. A definition that the limit of objects stopped is noted, and so is one in it.
+    fn take_back_objects(&mut self, sub: &Reader<'_>, read: &Result<(), String>) {
+        self.nodes = sub.nodes;
+        let stopped = read.is_err() && self.node_room.check(self.nodes).is_err();
+        if stopped || sub.definitions_note().is_some() {
+            self.warn(DEFINITIONS_LEFT_OUT);
+        }
+    }
+
+    /// The text attribute notes present in this reader's warnings.
+    pub(super) fn definition_text_notes(&self) -> impl Iterator<Item = &'static str> + '_ {
+        DEFINITION_TEXT_NOTES.into_iter().filter(|note| self.warnings.iter().any(|w| w.as_str() == *note))
+    }
+
+    /// The note [`DEFINITIONS_LEFT_OUT`], if definitions were left out for a limit.
+    pub(super) fn definitions_note(&self) -> Option<&'static str> {
+        self.warnings.iter().any(|w| w == DEFINITIONS_LEFT_OUT).then_some(DEFINITIONS_LEFT_OUT)
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with the names of
@@ -1886,6 +1914,50 @@ mod tests {
         }
         assert_eq!(reader.doc.symbols.len(), MAX_SYMBOLS);
         assert_eq!(reader.doc.symbols.last().map(|s| s.name.as_str()), Some(format!("Same {MAX_SYMBOLS}").as_str()));
+        assert_eq!(reader.warnings, [DEFINITIONS_LEFT_OUT]);
+    }
+
+    /// Definitions that the reader has no room for are noted once: those past the limit of objects, and those
+    /// past the number of patterns and of sections of brush art.
+    #[test]
+    fn definitions_past_a_limit_are_noted() {
+        let squares = "0 g\n0 0 m\n4 0 L\n4 4 L\nf\n".repeat(5);
+        let symbol = symbol_section("S", &squares);
+        let pattern = format!("(P) 0 0 20 20\n0 A\n0 Xw\n0 Ae\n{squares}E\n");
+        let art = format!("(B)\n{squares}");
+        let mut reader = Reader::new(b"");
+        for (nodes, note) in [(0, None), (MAX_NODES - 2, Some(DEFINITIONS_LEFT_OUT))] {
+            reader.nodes = nodes;
+            reader.define_symbol(symbol.as_bytes());
+            reader.define_pattern(pattern.as_bytes());
+            reader.define_brush_art(art.as_bytes());
+            assert_eq!(reader.definitions_note(), note, "{nodes} objects before");
+            assert_eq!((reader.doc.symbols.len(), reader.brush_art.len()), (1, 1), "{nodes} objects before");
+        }
+        assert_eq!(reader.warnings, [DEFINITIONS_LEFT_OUT]);
+        // One reader for each kind, as the first one stopped would leave the others no room.
+        type Define = for<'r, 's> fn(&mut Reader<'r>, &'s [u8]);
+        let kinds: [(&str, Define, &str); 3] = [
+            ("symbol", |r, s| r.define_symbol(s), &symbol),
+            ("pattern", |r, s| r.define_pattern(s), &pattern),
+            ("brush art", |r, s| r.define_brush_art(s), &art),
+        ];
+        for (what, define, section) in kinds {
+            let mut reader = Reader::new(b"");
+            reader.nodes = MAX_NODES - 2;
+            define(&mut reader, section.as_bytes());
+            assert_eq!(reader.warnings, [DEFINITIONS_LEFT_OUT], "{what}");
+        }
+        let mut full = Reader::new(b"");
+        full.brush_art_sections = brush::MAX_BRUSH_ART;
+        full.define_brush_art(art.as_bytes());
+        assert_eq!((full.brush_art.len(), full.definitions_note()), (0, Some(DEFINITIONS_LEFT_OUT)));
+        let mut full = Reader::new(b"");
+        full.define_pattern(pattern.as_bytes());
+        let tile = *full.pattern_tiles.get("P").expect("the pattern's tile");
+        full.pattern_tiles.extend((1..MAX_PATTERNS).map(|i| (format!("P{i}"), tile)));
+        full.define_pattern(pattern.replace("(P)", "(Q)").as_bytes());
+        assert_eq!((full.doc.patterns.len(), full.definitions_note()), (1, Some(DEFINITIONS_LEFT_OUT)));
     }
 
     /// The page's art within the box of a symbol left out stands for its instances. Type can be out of

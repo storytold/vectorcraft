@@ -95,9 +95,19 @@ pub fn document_font_kept(
     version: Option<&str>,
     widths: Option<&vectorcraft_pdf::FontWidths>,
 ) -> (String, String, Option<String>, Option<String>) {
+    document_font_with_fallback(name, version, widths, name)
+}
+
+/// Resolves the full PostScript name and uses `fallback_name` when no installed face has it.
+pub(super) fn document_font_with_fallback(
+    name: &str,
+    version: Option<&str>,
+    widths: Option<&vectorcraft_pdf::FontWidths>,
+    fallback_name: &str,
+) -> (String, String, Option<String>, Option<String>) {
     match named_font(name, version, widths) {
         Some((family, style, version)) => (family, style, version, None),
-        None => fallback_font(name),
+        None => fallback_font(fallback_name),
     }
 }
 
