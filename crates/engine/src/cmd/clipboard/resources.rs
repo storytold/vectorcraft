@@ -1846,12 +1846,44 @@ pub(crate) struct Imported {
     pub reserved_named: bool,
 }
 
+/// Whether type in `art`, opacity masks included, shows a symbol inline.
+fn shows_inline(art: &Node) -> bool {
+    let mut found = false;
+    walk_with_masks(art, &mut |n| {
+        if let NodeKind::Text(t) = &n.kind {
+            found |= t.runs.iter().any(|r| r.inline.is_some());
+        }
+    });
+    found
+}
+
+/// Wrap the type in the graph designs of `d` named in `added` that show a symbol inline, within `wrap`,
+/// after they were measured. `unmeasured`: the art of each design of `d` before that. A design that takes
+/// more than is left of `wrap` keeps its wrap shapes.
+fn wrap_measured_designs(d: &mut Document, unmeasured: &[Arc<Node>], added: &BTreeSet<String>, wrap: &mut WrapRefreshBudget) {
+    for (design, old) in d.graph_designs.iter_mut().zip(unmeasured) {
+        if added.contains(&design.name)
+            && shows_inline(&design.art)
+            && let Ok(now) = refresh_inline_art_wrap(old, &design.art, wrap)
+        {
+            design.art = now;
+        }
+    }
+}
+
 /// Give the inline graphics in the art of the symbols, graph designs and patterns of `d` named in `added`
-/// the sizes of their symbols, and wrap the type in that art again within `wrap`. Each symbol, design or
-/// pattern that takes more than is left of it keeps its wrap shapes. The end of an edit sizes and wraps
-/// type too, but refuses the edit when the art takes too much work, so it must find these sizes in place.
+/// the sizes of their symbols, and wrap the type in the art that this changes again within `wrap`. Each
+/// symbol, design or pattern that takes more than is left of it keeps its wrap shapes. The end of an edit
+/// sizes and wraps type too (`refresh_inline_layout`), but refuses the edit when the art takes too much
+/// work, so it must find these sizes in place.
 fn size_inline_in(d: &mut Document, added: [&BTreeSet<String>; 3], wrap: &mut WrapRefreshBudget) {
     let [symbols, designs, patterns] = added;
+    let in_symbols = d.symbols.iter().filter(|s| symbols.contains(&s.name)).map(|s| &s.art);
+    let in_designs = d.graph_designs.iter().filter(|g| designs.contains(&g.name)).map(|g| &g.art);
+    let in_patterns = d.patterns.iter().filter(|p| patterns.contains(&p.name)).flat_map(|p| p.art.iter());
+    if !in_symbols.chain(in_designs).chain(in_patterns).any(|art| shows_inline(art)) {
+        return;
+    }
     // Type with new lines can give its symbol another size, which the inline graphics of it take.
     for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
         let sized = symbols_sized(d);
@@ -1934,13 +1966,14 @@ impl Imported {
     /// document kept, and with none this import added, are drawn again first. Resolve wrap in added
     /// symbols before measuring graph designs around symbols at their final sizes
     /// ([`symbols_sized`]). Then resolve wrap in the
-    /// added designs, using the same work limit. A design past the limit keeps its saved wrap shapes
-    /// and its measured inline sizes. Designs whose wrap changes are marked in [`Self::kept_designs`],
+    /// added designs, using the same work limit. Designs past the limit keep their saved wrap shapes
+    /// and their measured inline sizes. Designs whose wrap changes are marked in [`Self::kept_designs`],
     /// and graphs in the added symbols and patterns that use those designs are drawn again here.
     /// Resolve wrap in added patterns after their graphs are drawn, and in the added symbols whose
     /// graphs draw with an added design, which is done twice only for a symbol that such a design
     /// shows. When some of that is past the limit, the inline graphics in the added art are sized here
-    /// ([`size_inline_in`]).
+    /// ([`size_inline_in`]), and each added design that shows one and fits in the work left for that is
+    /// wrapped on its own ([`wrap_measured_designs`]).
     pub(crate) fn lay_out_added(&mut self, d: &mut Document, wrap: &mut AddedWrap) {
         if self.added_symbols.is_empty() && self.added_patterns.is_empty() && self.added_designs.is_empty() {
             return;
@@ -1975,6 +2008,9 @@ impl Imported {
         wrap.resolve(d, |d, art| {
             d.graph_designs.iter_mut().filter(|g| self.added_designs.contains(&g.name)).for_each(|g| art(&mut g.art));
         });
+        if wrap.warning.is_some() {
+            wrap_measured_designs(d, &unmeasured, &self.added_designs, &mut wrap.inline);
+        }
         let changed: BTreeSet<String> =
             d.graph_designs.iter().zip(&measured).filter(|(g, measured)| !Arc::ptr_eq(&g.art, measured)).map(|(g, _)| g.name.clone()).collect();
         self.kept_designs.extend(changed);
