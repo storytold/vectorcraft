@@ -482,9 +482,16 @@ impl Drop for SeekRows<'_> {
     }
 }
 
-/// The first row that reading `file` for its rows from `row` on decompresses.
-pub(crate) fn first_row_read(file: &Arc<Vec<u8>>, row: u32) -> u32 {
-    crate::images::store().restarts(file).rows().take_while(|place| *place <= row).last().unwrap_or(0)
+/// The pixels that [`decode_stack_tiles`] reads or passes over for `tiles` of `files`, images of `size`
+/// pixels: in each file those from the last place known above the tiles to their end.
+pub(crate) fn stack_pixels_read(files: &[StackFile], size: (u32, u32), mip: u8, tiles: &[(u32, u32)]) -> Option<u64> {
+    let spans = tiles.iter().map(|tile| TileSpan::of(*tile, mip, size)).collect::<Option<Vec<_>>>()?;
+    let first = spans.iter().map(|span| span.rows.start).min()?;
+    let last = spans.iter().map(|span| span.rows.end).max()?;
+    let store = crate::images::store();
+    let from = |file: &StackFile| store.restarts(&file.bytes).rows().take_while(|place| *place <= first).last().unwrap_or(0);
+    let rows: u64 = files.iter().map(|file| u64::from(last - from(file))).sum();
+    Some(u64::from(size.0) * rows)
 }
 
 /// The rows of an image that is [`drawn_in_tiles`], read one at a time.

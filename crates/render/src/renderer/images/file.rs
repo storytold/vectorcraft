@@ -633,7 +633,7 @@ impl Renderer {
         if bytes.saturating_mul(stack.files.len() as u64) > room || !crate::paint::stack_tiles_fit(&stack.files, mip, missing) {
             return None;
         }
-        if !self.charge_stack_work(pixels_read(stack, mip, missing)?) {
+        if !self.charge_stack_work(crate::paint::stack_pixels_read(&stack.files, stack.size, mip, missing)?) {
             self.stats.stacks_deferred += 1;
             return Some(None);
         }
@@ -688,16 +688,6 @@ impl Renderer {
         }
         Some(StackFiles { id: stack.id(), size: size?, files, tints, keys: crate::stacked::StackKeys::new(own) })
     }
-}
-
-/// The pixels that one pass over the files of `stack` for its tiles `missing` at mip `mip` reads: those from
-/// the last place known in each file above the tiles ([`crate::paint::first_row_read`]) to their end.
-fn pixels_read(stack: &StackFiles, mip: u8, missing: &[(u32, u32)]) -> Option<u64> {
-    let top = |row: u32| ((u64::from(row) * u64::from(images::TILE)) << mip).min(u64::from(stack.size.1));
-    let first = u32::try_from(missing.iter().map(|(_, row)| top(*row)).min()?).ok()?;
-    let last = missing.iter().map(|(_, row)| top(*row + 1)).max()?;
-    let rows: u64 = stack.files.iter().map(|file| last - u64::from(crate::paint::first_row_read(&file.bytes, first))).sum();
-    Some(u64::from(stack.size.0) * rows)
 }
 
 /// Charges each adjustment for the source pixels under the tiles before averaging.

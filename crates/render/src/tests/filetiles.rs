@@ -852,8 +852,40 @@ fn a_later_read_of_tiles_starts_below_the_top_of_the_file() {
     assert_eq!(read(&Arc::new(pattern(41)), roomy, (1, 1)).0, all, "another buffer");
 }
 
+/// Tiles below rows that can't be read, or that a cancel stops the read at, aren't made.
+#[test]
+fn tiles_below_rows_that_are_not_read_are_not_made() {
+    let file = pattern(46);
+    let read = |file: &[u8]| {
+        let file = Arc::new(file.to_vec());
+        rows_read(|| with_allowance(ALLOWANCE, || paint::decode_tiles(&file, &[(0, (1, 1))], &[], None).map(|made| made.len())))
+    };
+    assert_eq!(read(&file), (u64::from(SIDE), Some(1)));
+    let (rows, made) = read(&file[..file.len() / 2]);
+    assert!(rows < u64::from(images::TILE) && made.is_none(), "cut short above the tile, after {rows} rows");
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    assert_eq!(vectorcraft_doc::cancel::scope(&token, None, || read(&file)), (0, None));
+}
+
+/// The check whether an image is black and white keeps places for the read of its tiles, where there is
+/// room for them.
+#[test]
+fn a_bilevel_scan_keeps_places_for_the_tiles() {
+    let rows_after = |room, mark| {
+        let img = image::RgbImage::from_fn(SIDE, SIDE, |x, y| image::Rgb([if is_black(x, y, mark) { 0 } else { 255 }; 3]));
+        let file = Arc::new(encoded(image::DynamicImage::ImageRgb8(img), image::ImageFormat::Png));
+        let scan = || paint::rows_bilevel(&file, &[], paint::Stencil::Opaque);
+        assert_eq!(with_allowance(ALLOWANCE, || paint::with_decode_room(room, scan)), Some(true));
+        let tiles = || paint::decode_tiles(&file, &[(0, (1, 1))], &[], None).expect("read");
+        rows_read(|| with_allowance(ALLOWANCE, || paint::with_decode_room(64 << 20, tiles))).0
+    };
+    assert_eq!(rows_after(6_000_000, 47), u64::from(SIDE));
+    assert!(rows_after(64 << 20, 48) < u64::from(SIDE) / 2);
+}
+
 /// The places of all files stay within their part of the store's budget: those of the file read longest ago
-/// go first.
+/// go first, and those of a file that are over it alone replace none.
 #[test]
 fn places_in_files_stay_within_a_part_of_the_budget() {
     let files = [44, 45].map(|mark| Arc::new(pattern(mark)));
@@ -872,26 +904,41 @@ fn places_in_files_stay_within_a_part_of_the_budget() {
     assert_eq!(store.restarts(&files[0]).bytes(), 0, "read longest ago");
     store.set_budget(16 * bytes - 1);
     assert_eq!(store.restarts(&files[1]).bytes(), 0);
+    // A file with one place, where the others have two.
+    let img = image::RgbImage::from_fn(SIDE, 700, |x, y| image::Rgb(color(x, y, 49)));
+    let small = Arc::new(encoded(image::DynamicImage::ImageRgb8(img), image::ImageFormat::Png));
+    let top = || paint::decode_tiles(&small, &[(0, (0, 0))], &[], None).is_some();
+    assert!(with_allowance(ALLOWANCE, || paint::with_decode_room(64 << 20, top)));
+    let one = images::store().restarts(&small);
+    assert!((1..bytes).contains(&one.bytes()), "{} of {bytes}", one.bytes());
+    store.keep_restarts(&small, one.clone());
+    store.keep_restarts(&files[0], places[0].clone());
+    assert_eq!((store.restarts(&small).bytes(), store.restarts(&files[0]).bytes()), (one.bytes(), 0));
 }
 
 /// The tiles of a stack are made from the places kept in each of its files, and the frame's budget is
-/// charged for the rows below them.
+/// charged for the rows below them. A read without room for the places keeps none.
 #[test]
 fn a_later_read_of_a_stack_starts_below_the_top_of_its_files() {
     let files = [42, 43].map(|mark| paint::StackFile { bytes: Arc::new(pattern(mark)), recolor: Vec::new() });
     let tint = |rgb| images::Tint { rgb, conversion: None, direct: false, plates: None, paper: None };
     let tints = [tint([255, 0, 0]), tint([0, 0, 255])];
-    let read = || {
+    let read = |room| {
         let tiles = || paint::decode_stack_tiles(&files, &tints, 0, &[(1, 1)]).expect("read").into_iter().flatten().collect::<Vec<_>>();
-        rows_read(|| with_allowance(ALLOWANCE, || paint::with_decode_room(64 << 20, tiles)))
+        rows_read(|| with_allowance(ALLOWANCE, || paint::with_decode_room(room, tiles)))
     };
-    assert_eq!(paint::first_row_read(&files[0].bytes, SIDE - 1), 0);
-    let (all, from_top) = read();
-    assert_eq!(all, 2 * u64::from(SIDE));
-    let first = paint::first_row_read(&files[0].bytes, images::TILE);
-    assert!((SIDE / 2..=images::TILE).contains(&first), "from row {first}");
-    let (fewer, made) = read();
-    assert_eq!(fewer, 2 * u64::from(SIDE - first));
+    let charged = || paint::stack_pixels_read(&files, (SIDE, SIDE), 0, &[(1, 1)]).unwrap() / u64::from(SIDE);
+    let side = u64::from(SIDE);
+    assert_eq!((read(6_000_000).0, charged()), (2 * side, 2 * side));
+    // One of the two files has places.
+    let one = || paint::decode_tiles(&files[0].bytes, &[(0, (1, 1))], &[], None).is_some();
+    assert!(with_allowance(ALLOWANCE, || paint::with_decode_room(64 << 20, one)));
+    let half = charged();
+    assert!((side..side * 3 / 2).contains(&half), "{half} rows");
+    let (rows, from_top) = read(64 << 20);
+    assert_eq!((rows, charged()), (half, 2 * (half - side)));
+    let (rows, made) = read(64 << 20);
+    assert_eq!(rows, 2 * (half - side));
     assert!(colors(&made) == colors(&from_top));
 }
 

@@ -344,12 +344,13 @@ impl ImageStore {
     }
 
     /// Keep the places `made` that a read of `file` knows, beside those that other reads have found, and
-    /// drop the ones of the files read longest ago over the [`RESTARTS_SHARE`].
+    /// drop the ones of the files read longest ago over the [`RESTARTS_SHARE`]. Places of one file that are
+    /// over it alone aren't kept.
     pub(crate) fn keep_restarts(&mut self, file: &Arc<Vec<u8>>, made: PngRestarts) {
         let mut known = self.restarts(file);
         known.merge(made);
         self.restarts.retain(|(of, _)| of.strong_count() > 0 && of.as_ptr() != Arc::as_ptr(file));
-        if known.rows().next().is_some() {
+        if (1..=self.budget / RESTARTS_SHARE).contains(&known.bytes()) {
             self.restarts.push((Arc::downgrade(file), known));
         }
         self.drop_restarts();
@@ -537,6 +538,7 @@ impl ImageStore {
         !ids.is_empty() && self.entries.values().any(|e| ids.binary_search(&e.id).is_ok())
     }
 
+    /// Set the byte budget, and drop images and places in files ([`Self::restarts`]) that are over it.
     pub(crate) fn set_budget(&mut self, budget: usize) {
         self.budget = budget;
         self.evict();
@@ -660,7 +662,9 @@ pub(crate) fn store() -> MutexGuard<'static, ImageStore> {
     STORE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Set the byte budget of the decoded images all renderers share (see [`IMAGE_CACHE_MAX`]).
+/// Set the byte budget of the decoded images all renderers share (see [`IMAGE_CACHE_MAX`]). On top of it,
+/// a sixteenth of it is kept of what lets the tiles of large PNG files be read again without their upper
+/// rows.
 pub fn set_image_cache_budget(bytes: usize) {
     store().set_budget(bytes);
 }
