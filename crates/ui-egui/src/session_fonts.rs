@@ -17,6 +17,11 @@ pub(crate) fn changes() -> u64 {
     ADDED.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or(0, |added| added.len() as u64)
 }
 
+/// Whether this file was already added during this session.
+pub(crate) fn is_added(digest: &str) -> bool {
+    ADDED.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|added| added.contains(digest))
+}
+
 /// Why [`add_file`] added no font.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Refusal {
@@ -84,8 +89,8 @@ pub fn add(name: &str, bytes: Vec<u8>) -> Result<usize, String> {
 /// [`add`] for bytes whose [`digest`] is known.
 pub(crate) fn add_file(name: &str, bytes: Vec<u8>, digest: &str) -> Result<usize, Refusal> {
     check_file(name, bytes.len()).map_err(Refusal::Other)?;
-    // Before the session's limit, which a file that is already in takes no more of.
-    if ADDED.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|added| added.contains(digest)) {
+    // A file already in use takes no more of the session budget.
+    if is_added(digest) {
         return Err(Refusal::Repeated);
     }
     let len = bytes.len();
@@ -104,6 +109,12 @@ pub(crate) fn add_file(name: &str, bytes: Vec<u8>, digest: &str) -> Result<usize
     };
     RETAINED_BYTES.fetch_sub(len, Ordering::AcqRel);
     Err(refusal)
+}
+
+#[cfg(test)]
+/// Fills the byte budget without allocating font bytes. Use in a test running in its own process.
+pub(crate) fn fill_budget_for_test() {
+    RETAINED_BYTES.store(MAX_SESSION_BYTES, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -147,7 +158,7 @@ mod tests {
         let names = ("Full Session Test Sans", "Regular", "Version 1.000", "FullSessionTestSans-Regular");
         let bytes = vectorcraft_text::test_fonts::named_copy(false, names).unwrap();
         assert_eq!(add("full.ttf", bytes.clone()), Ok(1));
-        RETAINED_BYTES.store(MAX_SESSION_BYTES, Ordering::Release);
+        fill_budget_for_test();
         assert_eq!((picker_read_limit(false), picker_read_limit(true)), (0, MAX_FONT_BYTES));
         assert!(matches!(add_file("full.ttf", bytes.clone(), &digest(&bytes)), Err(Refusal::Repeated)));
         assert!(matches!(add_file("other.ttf", vec![1], &digest(&[1])), Err(Refusal::Other(_))));

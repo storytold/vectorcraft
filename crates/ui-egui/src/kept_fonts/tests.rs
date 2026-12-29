@@ -1,5 +1,4 @@
-//! The kept fonts with a store in memory, which answers a request before it returns. Each test
-//! registers fonts for the whole process, so it runs in one of its own.
+//! Tests for kept fonts with an in-memory store. Tests that register fonts run in their own process.
 
 use std::cell::Cell;
 
@@ -30,7 +29,12 @@ struct Shelf {
     records: RefCell<Vec<(KeptFont, Vec<u8>)>>,
     /// The error of every write, while there is one.
     refuses: Cell<Option<&'static str>>,
+    /// The error to return on the next read.
+    read_error: Cell<Option<&'static str>>,
+    reads: Cell<usize>,
     writes: Cell<usize>,
+    /// When set, successful write answers wait here in request order.
+    held_writes: RefCell<Option<VecDeque<Answer<()>>>>,
 }
 
 impl Shelf {
@@ -44,6 +48,11 @@ impl Shelf {
     fn names(&self) -> Vec<String> {
         self.records.borrow().iter().map(|(font, _)| font.name.clone()).collect()
     }
+
+    fn finish_write(&self) {
+        let done = self.held_writes.borrow_mut().as_mut().unwrap().pop_front().unwrap();
+        done(Ok(()));
+    }
 }
 
 impl KeptFontStore for Shelf {
@@ -52,6 +61,10 @@ impl KeptFontStore for Shelf {
     }
 
     fn read(&self, font: &KeptFont, done: Answer<Option<Vec<u8>>>) {
+        self.reads.set(self.reads.get() + 1);
+        if let Some(e) = self.read_error.take() {
+            return done(Err(e.into()));
+        }
         done(Ok(self.records.borrow().iter().find(|(kept, _)| kept.digest == font.digest).map(|(_, bytes)| bytes.clone())));
     }
 
@@ -61,7 +74,11 @@ impl KeptFontStore for Shelf {
             return done(Err(e.into()));
         }
         self.put(font.clone(), bytes.to_vec());
-        done(Ok(()));
+        if let Some(held) = self.held_writes.borrow_mut().as_mut() {
+            held.push_back(done);
+        } else {
+            done(Ok(()));
+        }
     }
 
     fn remove(&self, digest: &str, done: Answer<()>) {
@@ -204,6 +221,51 @@ fn type_waiting_for_a_kept_font_is_laid_out_in_it() {
 }
 
 #[test]
+fn closing_a_document_clears_only_its_own_missing_font_notice() {
+    for later_status in [false, true] {
+        let (mut app, _) = visit(&Rc::new(Shelf::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("text.create", json!({"x": 10, "y": 40, "text": "Missing font", "font": "Kept Missing Sans"})).unwrap();
+        crate::dialogs::missing_fonts::after_open_on_web(&mut app);
+        assert!(app.missing_fonts_notice.is_some());
+        let notice = app.ui.status.clone();
+        if later_status {
+            // A later status can have the same text.
+            app.status(notice.clone());
+        }
+        assert!(app.session.close_document(0));
+        crate::dialogs::missing_fonts::follow_notice(&mut app);
+        assert!(app.missing_fonts_notice.is_none());
+        assert_eq!(app.ui.status, if later_status { notice.as_str() } else { "" });
+    }
+}
+
+#[test]
+fn the_latest_pick_owns_an_identical_status_line() {
+    if !in_own_process("kept_fonts::tests::the_latest_pick_owns_an_identical_status_line") {
+        return;
+    }
+    let shelf = Rc::new(Shelf { held_writes: RefCell::new(Some(VecDeque::new())), ..Default::default() });
+    let (mut app, ctx) = visit(&shelf);
+    pump(&mut app, &ctx);
+
+    let first = file("Kept First Pick Sans");
+    pick(&mut app, std::slice::from_ref(&first));
+    let initial = app.ui.status.clone();
+    assert_eq!(initial, "1 font face added");
+    pick(&mut app, &[first, file("Kept Second Pick Sans")]);
+    assert_eq!(app.ui.status, initial);
+
+    shelf.finish_write();
+    pump(&mut app, &ctx);
+    assert_eq!(app.ui.status, initial);
+    shelf.finish_write();
+    shelf.finish_write();
+    pump(&mut app, &ctx);
+    assert!(app.ui.status.contains("Font files kept in this browser: 2"), "{}", app.ui.status);
+}
+
+#[test]
 fn a_font_the_store_refuses_works_for_this_visit() {
     if !in_own_process("kept_fonts::tests::a_font_the_store_refuses_works_for_this_visit") {
         return;
@@ -248,6 +310,45 @@ fn a_damaged_record_is_removed_and_the_others_load() {
     assert!(!has("Kept Cut Sans") && !has("Kept Changed Sans"));
     assert_eq!(shelf.names(), ["Kept Whole Sans.ttf"]);
     assert_eq!(listed(&app), ["Kept Whole Sans.ttf"]);
+}
+
+#[test]
+fn a_read_error_keeps_the_record_and_the_next_font_loads() {
+    if !in_own_process("kept_fonts::tests::a_read_error_keeps_the_record_and_the_next_font_loads") {
+        return;
+    }
+    let shelf = Rc::new(Shelf::default());
+    for family in ["Kept Unread Sans", "Kept Read Sans"] {
+        let (font, bytes) = file(family);
+        shelf.put(font, bytes);
+    }
+    shelf.read_error.set(Some("the browser's storage is not available"));
+    let (mut app, ctx) = visit(&shelf);
+    frames(&mut app, &ctx);
+    assert!(!has("Kept Unread Sans"));
+    assert!(has("Kept Read Sans"));
+    assert_eq!(shelf.names(), ["Kept Unread Sans.ttf", "Kept Read Sans.ttf"]);
+    let message = "Kept fonts not loaded: 1. Kept Unread Sans.ttf: the browser's storage is not available";
+    assert!(app.ui.status.contains(message), "{}", app.ui.status);
+}
+
+#[test]
+fn a_kept_font_already_added_is_skipped_even_when_the_session_is_full() {
+    if !in_own_process("kept_fonts::tests::a_kept_font_already_added_is_skipped_even_when_the_session_is_full") {
+        return;
+    }
+    let shelf = Rc::new(Shelf::default());
+    let (font, bytes) = file("Kept Already Added Sans");
+    assert_eq!(session_fonts::add(&font.name, bytes.clone()), Ok(1));
+    session_fonts::fill_budget_for_test();
+    assert!(session_fonts::check(&font.name, font.size).is_err());
+    shelf.put(font, bytes);
+    let (mut app, ctx) = visit(&shelf);
+    app.status("Ready");
+    pump(&mut app, &ctx);
+    assert_eq!(listed(&app), ["Kept Already Added Sans.ttf"]);
+    assert_eq!(shelf.reads.get(), 0);
+    assert_eq!(app.ui.status, "Ready");
 }
 
 /// The page's `vectorcraft.addFont` goes through [`session_fonts::add`], which keeps nothing.

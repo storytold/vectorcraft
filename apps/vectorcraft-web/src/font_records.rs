@@ -24,13 +24,17 @@ pub fn described(digest: &str, stored: &[Description]) -> Option<KeptFont> {
     stored.iter().find(|(key, _)| key == digest).and_then(read).map(|(_, font)| font)
 }
 
-/// The text that describes `font` among the `stored` descriptions: the one it has when it is kept
-/// already, else a new one after all the others.
+/// Describes `font` with its current size. A stored record keeps its order and keeps its name if
+/// that name is valid with the current size. A new record goes after all the others.
 pub fn describe(font: &KeptFont, stored: &[Description]) -> String {
-    let records: Vec<_> = stored.iter().filter_map(read).collect();
-    let known = records.iter().find(|(_, kept)| kept.digest == font.digest);
+    let mut records: Vec<_> = stored.iter().filter_map(read).collect();
+    let known = records.iter().position(|(_, kept)| kept.digest == font.digest);
     let (order, name) = match known {
-        Some((order, kept)) => (*order, &kept.name),
+        Some(at) => {
+            let (order, kept) = &mut records[at];
+            kept.size = font.size;
+            (*order, if kept.has_valid_description() { &kept.name } else { &font.name })
+        }
         None => (records.iter().map(|(order, _)| order.saturating_add(1)).max().unwrap_or(0), &font.name),
     };
     json!({"name": name, "size": font.size, "order": order}).to_string()
@@ -114,10 +118,19 @@ mod tests {
     #[test]
     fn a_font_kept_again_has_the_size_of_its_bytes() {
         let mut stored = Vec::new();
-        keep(&mut stored, &font("01", "a.ttf", 3));
+        keep(&mut stored, &font("01", "a.ttf", 0));
         keep(&mut stored, &font("01", "again.ttf", 4));
         assert_eq!(described("01", &stored), Some(font("01", "a.ttf", 4)));
         assert_eq!(described("02", &stored), None);
+
+        keep(&mut stored, &font("02", "face.txt", 3));
+        let after = font("03", "after.ttf", 4);
+        keep(&mut stored, &after);
+        let repaired = font("02", "face.ttf", 4);
+        keep(&mut stored, &repaired);
+        let bytes = ["01", "02", "03"].map(str::to_owned);
+        let (fonts, _) = sort_out(&stored, &bytes);
+        assert_eq!(fonts, [font("01", "a.ttf", 4), repaired, after]);
     }
 
     #[test]

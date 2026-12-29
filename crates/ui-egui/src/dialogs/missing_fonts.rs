@@ -455,6 +455,7 @@ pub(crate) struct Notice {
     /// The uid of the document.
     uid: u64,
     text: String,
+    status_sets: u64,
     /// The generation of the fonts the line counts.
     generation: u64,
 }
@@ -468,23 +469,28 @@ fn show_notice(app: &mut VectorcraftApp, uid: u64, n: usize, generation: u64) {
         &[],
     );
     app.status(text.clone());
-    app.missing_fonts_notice = Some(Notice { uid, text, generation });
+    app.missing_fonts_notice = Some(Notice { uid, text, status_sets: app.ui.status_sets, generation });
 }
 
-/// Once per frame: when fonts arrived since the web's line about missing fonts was written, and the status
-/// bar still shows it, counts them again. The line goes away when none is missing or the document is closed.
+/// Clears the notice when its document closes. While the document is open and the notice is still
+/// showing, counts missing fonts again only after the font generation changes.
 pub(crate) fn follow_notice(app: &mut VectorcraftApp) {
     let Some(notice) = &app.missing_fonts_notice else { return };
-    let (uid, generation) = (notice.uid, vectorcraft_text::FontDb::global().generation());
-    if notice.text != app.ui.status {
+    if notice.status_sets != app.ui.status_sets || notice.text != app.ui.status {
         app.missing_fonts_notice = None;
         return;
     }
+    let uid = notice.uid;
+    let Some(doc) = app.session.documents().iter().find(|st| st.uid == uid) else {
+        app.missing_fonts_notice = None;
+        app.status("");
+        return;
+    };
+    let generation = vectorcraft_text::FontDb::global().generation();
     if notice.generation == generation {
         return;
     }
-    let doc = app.session.documents().iter().find(|st| st.uid == uid);
-    match doc.map_or(0, |st| vectorcraft_engine::cmd::fontfiles::missing_fonts(&st.doc).len()) {
+    match vectorcraft_engine::cmd::fontfiles::missing_fonts(&doc.doc).len() {
         0 => {
             app.missing_fonts_notice = None;
             app.status("");

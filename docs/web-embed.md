@@ -146,10 +146,11 @@ Each font file is limited to 64 MiB, and fonts added through the picker and this
 method share a 256 MiB session budget. The catalog holds up to 1,000 added face
 records. A collection with new faces uses one record for each readable face in
 the file.
-The picker rejects the entire selection before reading if a file exceeds the
-per-file limit or the session budget remaining when the picker opened. The app
-checks the live budget as it adds each file and skips individual files that
-exceed it.
+If any selected file exceeds 64 MiB, the web app's picker rejects the selection
+before reading. It can read files up to that size even when the session is full,
+so you can pick a font already in use to keep it in the browser. After reading,
+the app skips new fonts that would exceed the 256 MiB session budget. The status
+line shows how many files were skipped and names the first one with the reason.
 The app does not install these fonts into the
 operating system.
 

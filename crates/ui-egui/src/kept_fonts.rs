@@ -52,9 +52,11 @@ pub trait KeptFontStore {
     /// Records that are incomplete are removed and not listed.
     fn list(&self, done: Answer<Vec<KeptFont>>);
     /// The bytes of `font`, or `None` when it is no longer kept (another tab can remove it).
+    /// For a damaged record, return `Some` with bytes that [`KeptFont::is_sound`] rejects, such as
+    /// an empty vector. Return `Err` when the browser cannot read the record, which stays in the store.
     fn read(&self, font: &KeptFont, done: Answer<Option<Vec<u8>>>);
-    /// Keep `bytes` as `font`, all of it or nothing. A font that is kept already keeps its name and
-    /// its place in the order.
+    /// Keep `bytes` as `font`, all of it or nothing. An existing record keeps its place in the order
+    /// and keeps its name if the name is valid with the new size.
     fn write(&self, font: &KeptFont, bytes: &[u8], done: Answer<()>);
     /// Remove the font with this digest. One that is not kept is no error.
     fn remove(&self, digest: &str, done: Answer<()>);
@@ -83,8 +85,9 @@ enum Event {
 /// The files of one pick that are being written.
 struct Batch {
     id: u64,
-    /// What the status line said when the fonts were added.
+    /// The status message and its revision when the fonts were added.
     text: String,
+    status_sets: u64,
     /// The writes without an answer yet.
     left: usize,
     kept: usize,
@@ -186,7 +189,9 @@ fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, event: Event) {
 fn read_next(app: &mut VectorcraftApp) {
     let Some(store) = app.services.kept_fonts.clone() else { return };
     while let Some(font) = app.kept_fonts.unread.pop_front() {
-        // One the session has no room for is not read.
+        if session_fonts::is_added(&font.digest) {
+            continue;
+        }
         if let Err(e) = session_fonts::check(&font.name, font.size) {
             if !font.has_valid_description() {
                 store.discard_damaged(&font, app.kept_fonts.answer(discarded));
@@ -279,7 +284,7 @@ pub(crate) fn add_picked(app: &mut VectorcraftApp, files: Vec<(String, Vec<u8>)>
         ctx.request_repaint();
     }
     if left > 0 {
-        app.kept_fonts.batches.push(Batch { id, text, left, kept: 0, failed: Vec::new() });
+        app.kept_fonts.batches.push(Batch { id, text, status_sets: app.ui.status_sets, left, kept: 0, failed: Vec::new() });
     }
     let skipped: Vec<_> = skipped.into_iter().map(|(name, reason)| format!("{name}: {reason}")).collect();
     json!({"added": added, "skipped": skipped})
@@ -330,7 +335,8 @@ fn wrote(app: &mut VectorcraftApp, id: u64, name: String, result: Result<(), Str
     }
     let batch = batches.remove(at);
     refresh(app);
-    let showing = app.ui.status == batch.text;
+    // Some command errors change the text directly without updating the revision.
+    let showing = app.ui.status_sets == batch.status_sets && app.ui.status == batch.text;
     let line = match batch.failed.first() {
         Some((name, e)) => crate::i18n::fmt(
             tl_later!("Fonts not kept for the next visit: {count}. {name}: {e}"),
