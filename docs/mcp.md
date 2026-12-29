@@ -19798,7 +19798,8 @@ default: on, a click away from a panel popped out of the icon column puts it awa
 default, `tint` or `glow`: the look of the lines between the sections of panels; `tint` and `glow` use the accent color,
 and with high contrast the setting has no effect), `hideStatusBarSnapping` (off by
 default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides
-and Snapping menus),
+and Snapping menus), `showStatusBarTimings` (off by default: on, the status bar shows how long the last canvas render
+and the last interface frame took, and the frame rate, when it has room for them; `ui.inspect` gives these values in `perf` either way),
 `hidePropertiesSnapOptions` (off by default: on, the Properties panel leaves out the Snap Options section it shows with
 nothing selected; neither setting changes snapping, the View menu, the shortcuts or the Control bar's Smart Guides and
 Snapping menus), `swatchGroupFolders` (Swatches panel menu ›
