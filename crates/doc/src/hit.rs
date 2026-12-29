@@ -3176,8 +3176,26 @@ fn lie_apart(a: &CubicBez, b: &CubicBez) -> bool {
 
 /// Where the ranges `a` and `b`, each ascending and apart from each other, overlap by more than a point.
 fn overlaps(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let pairs = a.iter().flat_map(|x| b.iter().map(move |y| (x.0.max(y.0), x.1.min(y.1))));
-    pairs.filter(|(from, to)| to - from > PARAM_TIE).collect()
+    ranges_in_both(a, b, PARAM_TIE)
+}
+
+/// Where the ranges `a` and `b`, each ascending and apart from each other, share a stretch longer than
+/// `least`. Below zero, `least` also takes two that end that close to each other, as the point there.
+fn ranges_in_both(a: &[(f64, f64)], b: &[(f64, f64)], least: f64) -> Vec<(f64, f64)> {
+    let (mut i, mut j) = (0, 0);
+    let mut both = vec![];
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        let (from, to) = (x.0.max(y.0), x.1.min(y.1));
+        if to - from > least {
+            both.push((from.min(to), to));
+        }
+        if x.1 < y.1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    both
 }
 
 #[cfg(test)]
@@ -6736,30 +6754,21 @@ fn probed_ranges(area: &ClipArea<Vec<ProbedShape<'_>>>, line: Line) -> Vec<(f64,
                 if shown.is_empty() {
                     break;
                 }
-                shown = common_ranges(&shown, &probed_ranges(area, line), PARAM_TIE.min(1e-6 / line.p0.distance(line.p1)));
+                shown = common_ranges(&shown, &probed_ranges(area, line), line);
             }
             shown
         }
     }
 }
 
-/// Where the ranges `a` and `b`, each ascending and apart from each other, share a stretch or a point.
-/// Two that end no further apart than `tie`, by the rounding of the crossings, share the point there.
-fn common_ranges(a: &[(f64, f64)], b: &[(f64, f64)], tie: f64) -> Vec<(f64, f64)> {
-    let (mut i, mut j) = (0, 0);
-    let mut common = vec![];
-    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
-        let (from, to) = (x.0.max(y.0), x.1.min(y.1));
-        if from <= to + tie {
-            common.push((from.min(to), to));
-        }
-        if x.1 < y.1 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    joined_ranges(common, 0.0)
+/// Where the ranges `a` and `b` of the parameter of `line`, each ascending and apart from each other,
+/// share a stretch or a point. Gaps smaller than the crossing tolerance count as point contacts.
+/// The tolerance scales with the line's endpoint coordinates, is capped at 1e-6 document units,
+/// and is divided by the line length and limited to `PARAM_TIE` in parameter space.
+fn common_ranges(a: &[(f64, f64)], b: &[(f64, f64)], line: Line) -> Vec<(f64, f64)> {
+    let size = [line.p0.x, line.p0.y, line.p1.x, line.p1.y].into_iter().fold(1.0, |size: f64, v| size.max(v.abs()));
+    let tie = PARAM_TIE.min((1e-12 * size).min(1e-6) / line.p0.distance(line.p1));
+    joined_ranges(ranges_in_both(a, b, -tie), 0.0)
 }
 
 /// Clips `probe_segs` to `area` (each shape closed as `fill_contains` fills it), returning `None` when

@@ -798,14 +798,20 @@ fn a_drag_path_keeps_the_pieces_in_nested_overlaps() {
 }
 
 /// Members of an overlap with a gap between them share nothing, also on a drag path so long that the gap
-/// is a tiny part of it.
+/// is a tiny part of it. Members that touch share the point there.
 #[test]
 fn a_long_drag_path_shows_nothing_in_a_gap_between_members() {
     let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
-    let mut apart = Node::group(NodeId(3), vec![square(1, 0.0), square(2, 20.0005)]);
-    apart.extras_mut().clip_intersect = true;
-    let probe = Probe::from_path(&[Point::new(-1_000_000.0, 10.0), Point::new(1_000_000.0, 10.0)]).unwrap();
-    assert!(probe_in_clip(&apart, &probe, true).is_none());
+    let shows = |reach: f64, gap: f64| {
+        let mut members = Node::group(NodeId(3), vec![square(1, 0.0), square(2, 20.0 + gap)]);
+        members.extras_mut().clip_intersect = true;
+        let probe = Probe::from_path(&[Point::new(-reach, 10.0), Point::new(reach, 10.0)]).unwrap();
+        probe_in_clip(&members, &probe, true).is_some()
+    };
+    for (reach, gap) in [(1_000_000.0, 0.0005), (512.0, 5e-7), (100_000_000.0, 0.00005)] {
+        assert!(!shows(reach, gap), "a gap of {gap} on a path that reaches {reach}");
+        assert!(shows(reach, 0.0), "no gap on a path that reaches {reach}");
+    }
 }
 
 /// The kept region and box of a clipping path whose art is past the generation budget count as a
