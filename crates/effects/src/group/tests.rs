@@ -156,6 +156,35 @@ fn trap_effect_adds_an_overprinting_strip_above_the_members() {
     assert_eq!(fill.paint.color(), Some(yellow));
 }
 
+/// The Trap effect knows a spot ink from a global process color by the document's swatch, and an
+/// overprinting member by its fill: no strip takes ink away on the plates.
+#[test]
+fn trap_effect_adds_no_ink_that_is_there_already() {
+    let yellow = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+    let (red, cyan) = (Color::cmyk(0.0, 1.0, 1.0, 0.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let linked = |mut n: Arc<Node>| {
+        Arc::make_mut(&mut n).appearance.set_fill(Paint::Solid { color: yellow, swatch: Some("Sun".into()), tint: 1.0 });
+        n
+    };
+    let overprinting = |mut n: Arc<Node>| {
+        *Arc::make_mut(&mut n).appearance.items[0].overprint_mut() = true;
+        n
+    };
+    let wide = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0)), Appearance::basic(Paint::solid(yellow), Paint::None, 0.0));
+    for (what, spot, members, strips) in [
+        ("a global color", false, vec![linked(sq(1, 0.0, yellow)), sq(2, 10.0, red)], 0),
+        ("a spot color", true, vec![linked(sq(1, 0.0, yellow)), sq(2, 10.0, red)], 1),
+        ("on cyan", false, vec![Arc::new(wide.clone()), sq(2, 10.0, cyan)], 1),
+        ("on overprinting cyan", false, vec![Arc::new(wide), overprinting(sq(2, 10.0, cyan))], 0),
+    ] {
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Sun".into(), paint: Paint::solid(yellow), global: true, spot });
+        let mut g = Node::group(NodeId(10), members);
+        g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params: serde_json::json!({"thickness": 1.0}), visible: true });
+        assert_eq!(pathfinder_children(Some(&d), &g, None).unwrap().len(), 2 + strips, "{what}");
+    }
+}
+
 /// A member filled with a gradient traps too: the strip is painted with the gradient as it is
 /// placed on the member.
 #[test]
@@ -174,6 +203,59 @@ fn trap_effect_spreads_a_gradient_from_its_member() {
     assert!(fill.overprint);
     let want = GradientPaint { geom: Some(paint.resolve(Rect::new(0.0, 0.0, 10.0, 10.0))), ..paint };
     assert_eq!(fill.paint, Paint::Gradient(Box::new(want)));
+}
+
+/// Beside a member that the art below shows through, for the opacity of its fill, of itself or of a group
+/// around it, or for an opacity mask or a blend mode, the strip has only the ink it adds: that member prints less than its
+/// color has.
+#[test]
+fn trap_effect_takes_no_ink_from_a_member_that_is_not_opaque() {
+    let (green, orange) = (Color::cmyk(0.5, 0.0, 1.0, 0.0), Color::cmyk(0.0, 1.0, 0.5, 0.2));
+    type Change = fn(&mut Node);
+    let around: Change = |n| *n = Node::group(NodeId(3), vec![Arc::new(n.clone())]);
+    let half: Change = |n| n.opacity = 0.5;
+    let masked: Change = |n| n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*sq(9, 10.0, Color::WHITE)).clone(), true)));
+    let feathered: Change = |n| n.appearance.effects.push(effect("stylize.feather", serde_json::json!({})));
+    let faded: Change = |n| n.appearance.fill_mut().unwrap().opacity = 0.5;
+    let multiplied: Change = |n| n.blend = BlendMode::Multiply;
+    let isolated: Change = |n| n.isolate = true;
+    // A fill of the group itself, on a path of its own for its effect.
+    let own: Change = |n| {
+        let fill = n.appearance.fill_paint();
+        n.appearance.set_fill(Paint::None);
+        *n = Node::group(NodeId(3), vec![Arc::new(n.clone())]);
+        n.appearance.set_fill(fill);
+        n.appearance.fill_mut().unwrap().effects.push(effect("path.offsetPath", serde_json::json!({"offset": 1})));
+    };
+    let whole = [0.2, 1.0, 0.5, 0.2];
+    let added = [0.2, 0.0, 0.0, 0.0];
+    for (what, changes, want) in [
+        ("opaque", vec![], whole),
+        ("in a group", vec![around], whole),
+        ("a fill at 50%", vec![faded], added),
+        ("an object at 50%", vec![half], added),
+        ("in a group at 50%", vec![around, half], added),
+        ("masked", vec![masked], added),
+        ("in a masked group", vec![around, masked], added),
+        ("feathered", vec![feathered], added),
+        ("in a feathered group", vec![around, feathered], added),
+        ("multiplied", vec![multiplied], added),
+        ("in an isolated group", vec![around, isolated], whole),
+        ("multiplied in an isolated group", vec![multiplied, around, isolated], added),
+        ("in a multiplied group in an isolated one", vec![around, multiplied, around, isolated], added),
+        ("the fill of a group", vec![own], whole),
+        ("the fill of a masked group", vec![own, masked], added),
+    ] {
+        let mut member = (*sq(2, 10.0, orange)).clone();
+        changes.into_iter().for_each(|change| change(&mut member));
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, green), Arc::new(member)]);
+        // The opacity of the group with the effect is that of its strips too.
+        g.opacity = 0.7;
+        g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params: serde_json::json!({"thickness": 1.0}), visible: true });
+        let out = pathfinder_children(None, &g, None).unwrap();
+        assert_eq!(out.len(), 3, "{what}");
+        assert_eq!(out[2].appearance.fill_paint().color().unwrap().to_cmyk(), want, "{what}");
+    }
 }
 
 /// Trap takes each member's top fill that paints: a hidden fill or one at 0% on top is skipped, and a member
