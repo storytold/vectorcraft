@@ -2224,7 +2224,7 @@ impl WarpedType {
     /// place, except where the text object in the group has an opacity mask of its own, which doesn't
     /// mask the frame: there the look takes the place of the text object alone. The file writes the
     /// opacity mask of what the look replaces on that and not on the look, so the two are compared
-    /// without it, and a look without a mask, on it or in it, takes it with the place. A text object in
+    /// without it, and the look takes it with the place where it needs it ([`mask_for_look`]). A text object in
     /// `threaded` stays type, since the frames of a thread share one story. A replaced object's box
     /// goes back into the comparisons with the page (out of `restyled`), and only what `doc` shows
     /// counts against the share of the budget of each page it is on, of which the type has at least
