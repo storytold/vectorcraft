@@ -107,6 +107,42 @@ fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
 }
 
 #[test]
+fn a_gradient_picker_on_whole_type_keeps_each_runs_other_stops() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AB"})).unwrap()["id"].as_u64().unwrap();
+    app.run(
+        "paint.setFill",
+        json!({"ids": [id], "gradient": {"stops": [
+            {"offset": 0, "color": "#c00000"}, {"offset": 1, "color": "#1020b0"}
+        ]}}),
+    )
+    .unwrap();
+    let state = app.session.doc_mut().unwrap();
+    let node = std::sync::Arc::make_mut(&mut state.doc).node_mut(NodeId(id)).unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &mut node.kind else { panic!("text fixture") };
+    let mut second = text.runs[0].clone();
+    text.runs[0].text = "A".into();
+    second.text = "B".into();
+    let Paint::Gradient(gradient) = &mut second.style.fill else { panic!("gradient fixture") };
+    gradient.gradient.stops[1].set_color(Color::BLACK, None);
+    text.runs.push(second);
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+    let colors: Vec<_> = text
+        .runs
+        .iter()
+        .map(|run| {
+            let Paint::Gradient(gradient) = &run.style.fill else { panic!("the run keeps its gradient") };
+            gradient.gradient.stops.iter().map(|stop| stop.color.to_hex()).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(colors, [vec!["#008000", "#1020b0"], vec!["#008000", "#000000"]]);
+}
+
+#[test]
 fn a_gradient_picker_rejects_a_change_to_solid_character_paint() {
     let (mut app, ctx) = app();
     let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AAAA BBBB"})).unwrap()["id"].as_u64().unwrap();

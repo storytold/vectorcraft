@@ -42,7 +42,6 @@ use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
 use vectorcraft_engine::script::DialogAnswer;
 use vectorcraft_engine::swatch_state::SwatchEdit;
-use vectorcraft_tools::params::stops_json;
 
 use super::color_context::{OwnerProfiles, OwnerRgb};
 use super::preview::LivePreview;
@@ -1943,21 +1942,10 @@ fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static s
         | Target::Script { .. }
         | Target::ActionStudio { .. }
         | Target::FindReplaceArt { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
-        // The selected characters can have different gradients: each one keeps its other stops.
-        Target::GradientStop { stroke, owner, type_paths, characters, defaults_only, index, .. }
-            if characters.is_some() || (!type_paths.is_empty() && !*defaults_only) =>
-        {
+        // Every targeted gradient keeps its own ramp, including the runs of a whole type object.
+        Target::GradientStop { stroke, owner, type_paths, defaults_only, index, .. } => {
             let stop = json!({ "index": index, "color": color_json(&c), "skipFreeform": true });
             let mut params = json!({ "stroke": stroke, "stop": stop, "keepModel": true });
-            set_owner(&mut params, *owner, !type_paths.is_empty());
-            ("paint.editGradient", params)
-        }
-        Target::GradientStop { stroke, owner, type_paths, defaults_only, index, .. } => {
-            let mut updated = current_gradient_stops(app, *stroke, *owner, !type_paths.is_empty()).unwrap_or_default();
-            if let Some(s) = updated.get_mut(*index) {
-                s.set_color(c, None);
-            }
-            let mut params = json!({ "stroke": stroke, "stops": stops_json(&updated), "keepModel": true });
             set_owner(&mut params, *owner, !type_paths.is_empty());
             if *defaults_only {
                 params["defaultsOnly"] = json!(true);
