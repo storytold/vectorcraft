@@ -3057,7 +3057,7 @@ pub(super) fn copied_alike(
     added > 0
         && any.saturating_mul(2) <= first.min(added)
         && any.saturating_mul(2).saturating_mul(copies.saturating_add(1)) <= inked
-        && heads_alike(live, drawn, copies, region, layer, shared, spent)
+        && heads_alike(live, drawn, region, layer, shared, spent)
 }
 
 /// The least area, in pixels, of an arrowhead that [`head_alike`] takes as covered by other art where
@@ -3068,21 +3068,21 @@ const SEEN_HEAD: f64 = 16.0;
 /// alike over `region`, on every copy? For each arrowhead ([`head_alike`]), the object is drawn twice
 /// more without it, as a look without it can have the stroke end where it ends under the arrowhead or
 /// at the path's end: [`CopyChecks::take`] limits how often, and what geometry effects make for it is
-/// taken from what `spent` has left. The places of an arrowhead are known where the object's one
-/// geometry effect moves it ([`transform_step`]) and no other effect changes what has the arrowhead. A
-/// path or compound path whose arrowheads can't be placed isn't alike. Those of another object are
-/// compared only together with all else it draws ([`copied_alike`]).
-fn heads_alike(live: &Node, drawn: &Node, copies: usize, region: Rect, layer: NodeId, shared: &Shared<'_>, spent: &mut Spent) -> bool {
+/// taken from what `spent` has left. The places of an arrowhead are known where Transforms are the
+/// object's only geometry effects, which on a group only move it
+/// ([`vectorcraft_effects::transform_places`]), and no other effect changes what has the arrowhead
+/// ([`take_head`]). Other arrowheads are compared only together with all else the object draws
+/// ([`copied_alike`]).
+fn heads_alike(live: &Node, drawn: &Node, region: Rect, layer: NodeId, shared: &Shared<'_>, spent: &mut Spent) -> bool {
     let heads = arrowheads(live, &live.appearance);
     if heads == 0 {
         return true;
     }
-    let path = matches!(live.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    let Some(step) = transform_step(&live.appearance) else { return !path };
-    if path && live.appearance.items.iter().any(|i| i.visible() && vectorcraft_effects::has_geometry(i.effects())) {
-        return false;
-    }
+    let Some(maps) = vectorcraft_effects::transform_places(live) else { return true };
+    let mut original = live.clone();
+    original.appearance.effects.clear();
     let scale = compare_scale(region);
+    let view = Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
     let draw = |n: &Node| rendered(&alone(n, layer, shared), region, scale);
     let mut both = None;
     for at in 0..heads {
@@ -3100,10 +3100,22 @@ fn heads_alike(live: &Node, drawn: &Node, copies: usize, region: Rect, layer: No
             both = draw(live).zip(draw(drawn));
         }
         let Some((whole, look)) = &both else { return false };
-        let place = (Affine::scale(scale) * Affine::translate(-region.origin().to_vec2())).transform_rect_bbox(outline.bounding_box());
-        let places = || (0..=copies).map(|k| place + step * (scale * k as f64));
-        let area = outline.area().abs() * scale * scale;
-        let alike = |bare: &Node| draw(bare).is_some_and(|bare| head_alike(whole, look, &bare, places(), area));
+        let placed = |head: &BezPath| (view.transform_rect_bbox(head.bounding_box()), head.area().abs() * scale * scale);
+        let (first, area) = placed(&outline);
+        let places: Vec<(Rect, f64)> = maps
+            .iter()
+            .map(|(map, by)| {
+                if map.with_translation(Vec2::ZERO) == Affine::IDENTITY && *by == 1.0 {
+                    return (first + map.translation() * scale, area);
+                }
+                // An arrowhead is as large as the copy's stroke has it and points along the copy's path.
+                let mut copy = original.clone();
+                copy.transform(*map, false);
+                copy.appearance.scale_strokes(*by);
+                placed(&take_head(&mut copy, &mut { at }, true).unwrap_or_default())
+            })
+            .collect();
+        let alike = |bare: &Node| draw(bare).is_some_and(|bare| head_alike(whole, look, &bare, &places));
         if !spent.pays(&short, &long, shared.patterns) || !alike(&short) || !alike(&long) {
             return false;
         }
@@ -3111,28 +3123,36 @@ fn heads_alike(live: &Node, drawn: &Node, copies: usize, region: Rect, layer: No
     true
 }
 
-/// How far the Transform of `appearance` moves each copy from the one before it. `None` when it does
-/// more than move them, or isn't the only geometry effect that shows.
-fn transform_step(appearance: &Appearance) -> Option<Vec2> {
-    let mut shown = appearance.effects.iter().filter(|e| e.visible && vectorcraft_effects::is_geometry(&e.id));
-    let (Some(effect), None) = (shown.next(), shown.next()) else { return None };
-    let mut effect = effect.clone();
-    // Whether patterns move and strokes scale along makes no difference to where a copy is.
-    if let Some(p) = effect.params.as_object_mut() {
-        p.extend(["patterns", "strokes"].map(|key| (key.into(), false.into())));
+/// The [`pixel_sums`] of the pixels of a raster `w` wide and `h` high that two or more of `boxes`, each
+/// the columns and the rows from the first number to the one before the second, have in them.
+fn shared_pixels(w: usize, h: usize, boxes: &[([usize; 2], [usize; 2])]) -> Vec<u32> {
+    // What each pixel adds to the number of boxes for those below it and to its right, itself included.
+    let mut steps = vec![0i64; (w + 1) * (h + 1)];
+    for &([x0, x1], [y0, y1]) in boxes {
+        for (x, y, step) in [(x0, y0, 1), (x1, y0, -1), (x0, y1, -1), (x1, y1, 1)] {
+            steps[y * (w + 1) + x] += step;
+        }
     }
-    vectorcraft_effects::transform_translation(&effect).map(|(step, _)| step)
+    for i in 0..steps.len() {
+        let (x, y) = (i % (w + 1), i / (w + 1));
+        let left = if x > 0 { steps[i - 1] } else { 0 };
+        let above = if y > 0 { steps[i - (w + 1)] } else { 0 };
+        let both = if x > 0 && y > 0 { steps[i - (w + 1) - 1] } else { 0 };
+        steps[i] += left + above - both;
+    }
+    pixel_sums(w, h, |i| steps[i / w * (w + 1) + i % w] > 1)
 }
 
-/// Is an arrowhead that covers `area` pixels, drawn in `live` within each of `places` (in pixels), one
-/// for each copy, drawn alike in each of them in `drawn`? `bare` is `live` without it. Of the pixels in
-/// a place, those where `drawn` looks different from `live` are at most half of those that look
-/// different without the arrowhead. Where none does, it is alike only when it is large enough to be
-/// seen ([`SEEN_HEAD`]) and other art covers it: hardly a pixel changes even faintly without it, and
-/// `drawn` hardly differs. A smaller or fainter one isn't told from none, so it isn't alike. Where the
-/// places of copies overlap, what one arrowhead alone draws can be any part of them: it must be large
-/// enough to be seen and no pixel that looks different without it may differ in `drawn`.
-fn head_alike(live: &Rendered, drawn: &Rendered, bare: &Rendered, places: impl IntoIterator<Item = Rect>, area: f64) -> bool {
+/// Is an arrowhead, drawn in `live` within each of `places`, one for each copy, each with the area that
+/// the arrowhead covers there (all in pixels), drawn alike in each of them in `drawn`? `bare` is `live`
+/// without it. Of the pixels in a place, those where `drawn` looks different from `live` are at most
+/// half of those that look different without the arrowhead. Where none does, it is alike only when it is
+/// large enough to be seen ([`SEEN_HEAD`]) and other art covers it: hardly a pixel changes even faintly
+/// without it, and `drawn` hardly differs. A smaller or fainter one isn't told from none, so it isn't
+/// alike. Where a place overlaps another ([`shared_pixels`]), what its arrowhead alone draws can be any
+/// part of it: it must be large enough to be seen and no pixel in the place that looks different without
+/// it may differ in `drawn`.
+fn head_alike(live: &Rendered, drawn: &Rendered, bare: &Rendered, places: &[(Rect, f64)]) -> bool {
     let (w, h) = (live.width as usize, live.height as usize);
     if [drawn, bare].iter().any(|r| (r.width, r.height) != (live.width, live.height)) {
         return false;
@@ -3142,20 +3162,19 @@ fn head_alike(live: &Rendered, drawn: &Rendered, bare: &Rendered, places: impl I
     let is_wrong = |i: usize| looks_apart(&pixel(live, i), &pixel(drawn, i));
     let (shown, wrong) = (pixel_sums(w, h, is_shown), pixel_sums(w, h, is_wrong));
     let changed = pixel_sums(w, h, |i| pixel(live, i) != pixel(bare, i));
-    let exact = std::cell::LazyCell::new(|| area >= SEEN_HEAD && !(0..w * h).any(|i| is_shown(i) && is_wrong(i)));
-    let mut last = None::<Rect>;
-    places.into_iter().all(|place| {
-        // Each copy is as far from the one before it as any other is.
-        if last.replace(place).is_some_and(|last| last.inflate(2.0, 2.0).overlaps(place)) && !*exact {
-            return false;
-        }
-        // The whole pixels that hold the place and one more on each side.
-        let [x0, x1] = [place.x0.floor() - 1.0, place.x1.ceil() + 1.0].map(|x| x.clamp(0.0, w as f64) as usize);
-        let [y0, y1] = [place.y0.floor() - 1.0, place.y1.ceil() + 1.0].map(|y| y.clamp(0.0, h as f64) as usize);
+    // The whole pixels that hold a place and one more on each side.
+    let pixels = |from: f64, to: f64, size: usize| [from.floor() - 1.0, to.ceil() + 1.0].map(|v| v.clamp(0.0, size as f64) as usize);
+    let boxes: Vec<_> = places.iter().map(|(place, _)| (pixels(place.x0, place.x1, w), pixels(place.y0, place.y1, h))).collect();
+    let shared = shared_pixels(w, h, &boxes);
+    let missed = pixel_sums(w, h, |i| is_shown(i) && is_wrong(i));
+    boxes.iter().zip(places).all(|(&([x0, x1], [y0, y1]), &(_, area))| {
         let count = |sums: &[u32]| {
             let at = |x: usize, y: usize| sums[y * (w + 1) + x];
             f64::from(at(x1, y1) + at(x0, y0) - at(x0, y1) - at(x1, y0))
         };
+        if count(&shared) > 0.0 && (area < SEEN_HEAD || count(&missed) > 0.0) {
+            return false;
+        }
         let (shown, wrong) = (count(&shown), count(&wrong));
         if shown > 0.0 { wrong * 2.0 <= shown } else { area >= SEEN_HEAD && wrong * 8.0 <= area && count(&changed) * 2.0 <= area }
     })
@@ -3904,45 +3923,37 @@ mod tests {
             Rendered { width: 60, height: 10, pixels }
         };
         // The original's and one copy's, of which two columns show.
-        let places = [0.0, 40.0].map(|x| Rect::new(x, 0.0, x + 10.0, 10.0));
+        let at = |x: f64, area: f64| (Rect::new(x, 0.0, x + 10.0, 10.0), area);
+        let places = [at(0.0, 100.0), at(40.0, 100.0)];
         let (none, whole, part) = (raster(&[]), (0..10, 255), (40..42, 255));
         let both = raster(&[whole.clone(), part.clone()]);
-        let alike = |drawn: &Rendered| head_alike(&both, drawn, &none, places, 100.0);
+        let alike = |drawn: &Rendered| head_alike(&both, drawn, &none, &places);
         assert!(alike(&both));
         assert!(!alike(&raster(std::slice::from_ref(&whole))), "missing on the copy");
         assert!(!alike(&raster(std::slice::from_ref(&part))), "missing on the original");
         assert!(alike(&raster(&[whole.clone(), part.clone(), (20..35, 255)])), "much drawn elsewhere");
         // Faint on the copy: told from none only by a few levels.
         let faint = raster(&[whole, (40..50, 20)]);
-        assert!(!head_alike(&faint, &faint, &none, places, 100.0));
+        assert!(!head_alike(&faint, &faint, &none, &places));
         // Covered by other art, with a sliver of it that shows through faintly.
         let (cover, sliver) = (raster(&[(0..60, 255)]), raster(&[(0..40, 255), (40..42, 235), (42..60, 255)]));
-        assert!(head_alike(&cover, &cover, &sliver, places, 100.0));
-        assert!(!head_alike(&cover, &cover, &sliver, places, 10.0), "too small to tell from none");
-        assert!(!head_alike(&none, &both, &none, places, 100.0), "drawn by the look alone");
+        assert!(head_alike(&cover, &cover, &sliver, &places));
+        assert!(!head_alike(&cover, &cover, &sliver, &[places[0], at(40.0, 10.0)]), "too small on the copy to tell from none");
+        assert!(!head_alike(&none, &both, &none, &places), "drawn by the look alone");
         // Three close copies, each of them over at least half of the next: what one alone draws is a
         // small part of the pixels in its place.
-        let close = [0.0, 4.0, 8.0].map(|x| Rect::new(x, 0.0, x + 10.0, 10.0));
+        let close = [0.0, 4.0, 8.0].map(|x| at(x, 100.0));
         let (all, without) = (raster(&[(0..18, 255)]), raster(&[(0..8, 255), (10..18, 255)]));
-        assert!(head_alike(&all, &all, &none, close, 100.0));
-        assert!(!head_alike(&all, &without, &none, close, 100.0));
-    }
-
-    /// Where copies are doesn't depend on whether patterns and strokes go along with the object, and
-    /// copies made with Transform Objects off are all in the same place.
-    #[test]
-    fn copies_are_a_step_apart_however_patterns_and_strokes_go() {
-        let step = |params: serde_json::Value| {
-            let effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
-            transform_step(&Appearance { effects, ..Appearance::default() })
-        };
-        for on in [false, true] {
-            let params =
-                |objects: bool| serde_json::json!({"moveH": 3.0, "moveV": 4.0, "copies": 2, "objects": objects, "patterns": on, "strokes": on});
-            assert_eq!(step(params(true)), Some(Vec2::new(3.0, 4.0)), "{on}");
-            assert_eq!(step(params(false)), Some(Vec2::ZERO), "{on}");
-        }
-        assert_eq!(step(serde_json::json!({"moveH": 3.0, "rotate": 10.0, "copies": 2})), None);
+        assert!(head_alike(&all, &all, &none, &close));
+        assert!(!head_alike(&all, &without, &none, &close));
+        // The original's and the second copy's in the same place, with the first copy's elsewhere.
+        let back = [at(0.0, 100.0), at(40.0, 100.0), at(0.0, 100.0)];
+        let (all, without) = (raster(&[(0..10, 255), (40..50, 255)]), raster(&[(0..8, 255), (40..50, 255)]));
+        assert!(head_alike(&all, &all, &none, &back));
+        assert!(!head_alike(&all, &without, &none, &back));
+        let small = [at(0.0, 100.0), at(40.0, 10.0), at(0.0, 100.0)];
+        assert!(head_alike(&all, &all, &none, &small), "a small one that shows in a place of its own");
+        assert!(head_alike(&all, &without, &none, &back[..2]), "a small part of one that is alone in its place");
     }
 
     /// A copy drawn without one of its arrowheads is seen whether the object's other heads are smaller
@@ -4242,23 +4253,43 @@ mod tests {
         assert_eq!(saved(all + fewer - 1).0, None);
     }
 
-    /// Where a Transform does more than move its copies, a group with an arrowhead in it is alike when all
-    /// it draws is, and a path with one never is.
+    /// A path whose Transform scales, rotates or reflects its copy has its arrowhead compared where the
+    /// copy has it, as large as the copy's stroke has it. That of a member of a group is compared with
+    /// all that the group draws.
     #[test]
-    fn arrowheads_of_scaled_copies_are_compared_with_the_group() {
+    fn an_arrowhead_is_compared_where_a_scaled_rotated_or_reflected_copy_has_it() {
         let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 72.0 };
-        let mut bp = BezPath::new();
-        bp.move_to((0.0, 0.0));
-        bp.line_to((100.0, 0.0));
-        let stroke = StrokeLayer { end_arrow: Some(Arrowhead::Triangle), ..StrokeLayer::new(Paint::solid(Color::BLACK), 4.0) };
-        let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
-        let mut line = Node::path(NodeId(1), PathData::from_bezpath(&bp), appearance);
-        let mut group = Node::group(NodeId(2), vec![Arc::new(line.clone())]);
-        let params = serde_json::json!({"moveV": 50.0, "scaleH": 80.0, "scaleV": 80.0, "copies": 1});
-        for (n, alike) in [(&mut line, false), (&mut group, true)] {
-            n.appearance.effects = vec![Effect { id: "distort.transform".into(), params: params.clone(), visible: true }];
-            assert_eq!(copied_alike(n, n, 1, None, NodeId(999), &shared, &mut Spent::default()), alike, "{:?}", n.kind);
+        let line = |id: u64, from: (f64, f64), to: (f64, f64), width: f64, head: bool| {
+            let mut bp = BezPath::new();
+            bp.move_to(from);
+            bp.line_to(to);
+            let stroke = StrokeLayer { end_arrow: head.then_some(Arrowhead::Triangle), ..StrokeLayer::new(Paint::solid(Color::BLACK), width) };
+            let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+            Node::path(NodeId(id), PathData::from_bezpath(&bp), appearance)
+        };
+        let transform = |params: serde_json::Value| Effect { id: "distort.transform".into(), params, visible: true };
+        let original = |id: u64| line(id, (0.0, 0.0), (400.0, 0.0), 4.0, true);
+        for (params, from, to, width) in [
+            (serde_json::json!({"moveV": 100.0, "scaleH": 80.0, "scaleV": 80.0, "copies": 1}), (40.0, 100.0), (360.0, 100.0), 4.0),
+            (serde_json::json!({"moveV": 100.0, "scaleH": 75.0, "scaleV": 75.0, "strokes": true, "copies": 1}), (50.0, 100.0), (350.0, 100.0), 3.0),
+            (serde_json::json!({"rotate": 90.0, "copies": 1}), (200.0, 200.0), (200.0, -200.0), 4.0),
+            (serde_json::json!({"moveV": 100.0, "reflectX": true, "copies": 1}), (400.0, 100.0), (0.0, 100.0), 4.0),
+        ] {
+            let mut live = original(1);
+            live.appearance.effects = vec![transform(params.clone())];
+            for head in [true, false] {
+                let look = Node::group(NodeId(2), vec![Arc::new(line(3, from, to, width, head)), Arc::new(original(4))]);
+                assert_eq!(copied_alike(&live, &look, 1, None, NodeId(999), &shared, &mut Spent::default()), head, "{params}");
+            }
+            let mut group = Node::group(NodeId(5), vec![Arc::new(original(6))]);
+            group.appearance.effects = vec![transform(params.clone())];
+            assert!(copied_alike(&group, &group, 1, None, NodeId(999), &shared, &mut Spent::default()), "{params}: a group");
         }
+        // Another geometry effect: where the arrowheads are isn't known.
+        let mut twisted = original(1);
+        let twist = Effect { id: "distort.twist".into(), params: serde_json::json!({"angle": 0.0}), visible: true };
+        twisted.appearance.effects = vec![twist, transform(serde_json::json!({"reflectX": true, "copies": 1}))];
+        assert!(copied_alike(&twisted, &twisted, 1, None, NodeId(999), &shared, &mut Spent::default()));
     }
 
     /// The drawings that compare an arrowhead take from what is left for effects too.

@@ -20957,10 +20957,10 @@ fn an_arrowed_line_whose_copies_are_drawn_another_way_keeps_the_drawn_look() {
     }
 }
 
-/// A line with an arrowhead whose Transform scales, rotates or reflects it about its center keeps its
-/// drawn look, with a copy and without, also where the bounds stay those of the line alone.
+/// A line with an arrowhead whose Transform scales, rotates or reflects it about its center is live with
+/// a copy, which leaves the bounds those of the line alone, and keeps its drawn look without one.
 #[test]
-fn an_arrowed_line_whose_transform_does_more_than_move_it_keeps_the_drawn_look() {
+fn an_arrowed_line_whose_transform_does_more_than_move_it_is_live_only_with_a_copy() {
     // The line drawn from `from` to its head's tip at `to`.
     let arrow = |from: f64, to: f64| {
         let back = |by: f64| to - by * (to - from).signum();
@@ -20968,14 +20968,19 @@ fn an_arrowed_line_whose_transform_does_more_than_move_it_keeps_the_drawn_look()
         format!("0 0 0 1 0 0 0 XA\n2 w\n{from} 50 m\n{end} 50 l\nS\n0 0 0 1 0 0 0 Xa\n{wide} 53 m\n{to} 50 l\n{wide} 47 l\nf\n")
     };
     let half_turn = format!("{} /Real (rotate_Radians) ,\n", std::f64::consts::PI);
-    for (what, keys, moved) in [
-        ("scaled", "0.5 /Real (scaleH_Factor) ,\n", arrow(25.0, 75.0)),
-        ("rotated", half_turn.as_str(), arrow(100.0, 0.0)),
-        ("reflected", "1 /Bool (reflectX) ,\n", arrow(100.0, 0.0)),
+    for (what, keys, (from, to)) in [
+        ("scaled", "0.5 /Real (scaleH_Factor) ,\n", (25.0, 75.0)),
+        ("rotated", half_turn.as_str(), (100.0, 0.0)),
+        ("reflected", "1 /Bool (reflectX) ,\n", (100.0, 0.0)),
     ] {
-        keeps_the_look(what, &transformed_arrow(&(copied(0, 0.0) + keys), &moved));
-        let look = moved + &arrow(0.0, 100.0);
-        keeps_the_look(&format!("{what} in a copy"), &transformed_arrow(&(copied(1, 0.0) + keys), &look));
+        keeps_the_look(what, &transformed_arrow(&(copied(0, 0.0) + keys), &arrow(from, to)));
+        let with_copy = |copy: String| transformed_arrow(&(copied(1, 0.0) + keys), &(copy + &arrow(0.0, 100.0)));
+        let (object, s) = arrowed(&read_ok(&with_copy(arrow(from, to))));
+        assert!(s.end_arrow.is_some(), "{what}: the head");
+        let [e] = object.appearance.effects.as_slice() else { panic!("{what}: {:?}", object.appearance) };
+        assert_eq!((e.id.as_str(), e.params["copies"].as_u64()), ("distort.transform", Some(1)), "{what}");
+        let bare = format!("0 0 0 1 0 0 0 XA\n2 w\n{from} 50 m\n{to} 50 l\nS\n");
+        keeps_the_look(&format!("{what}, the copy without its head"), &with_copy(bare));
     }
 }
 

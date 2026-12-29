@@ -4543,20 +4543,31 @@ fn painted_bounds(object: &Node, appearance: &Appearance) -> Option<Rect> {
     out
 }
 
-/// What `effect` draws of an object that paints `bounds`: when it is a Transform that only moves, the
-/// bounds moved, or for copies the box from the original to the last copy (each copy is moved once
-/// more than the one before, so the others lie between them). `bounds` for any other effect.
-fn moved_bounds(bounds: Rect, effect: &vectorcraft_doc::Effect) -> Rect {
-    let mut effect = effect.clone();
-    // Whether patterns move along makes no difference to where the object is.
-    if let Some(p) = effect.params.as_object_mut() {
-        p.insert("patterns".into(), false.into());
+/// What an object that paints `bounds` draws with the Transforms of `appearance` that only move it: the
+/// bounds moved, or for copies the box from the original to the last copy (each copy is moved once more
+/// than the one before, so the others lie between them). Its other effects leave the bounds as they are.
+/// So do all of them where it has copies and an effect other than Transform reshapes it or a fill or
+/// stroke of it: the arrowheads on its copies are then not compared one by one with its drawn look
+/// ([`crate::import::ai::envelope::copied_alike`]).
+fn moved_bounds(bounds: Rect, appearance: &Appearance) -> Rect {
+    let reshapes = |e: &Effect| e.visible && e.id != "distort.transform" && vectorcraft_effects::is_geometry(&e.id);
+    let reshaped =
+        appearance.effects.iter().any(reshapes) || appearance.items.iter().any(|i| i.visible() && vectorcraft_effects::has_geometry(i.effects()));
+    if reshaped && crate::import::ai::envelope::copies(appearance) > 0 {
+        return bounds;
     }
-    match vectorcraft_effects::transform_translation(&effect) {
-        Some((step, 0)) => bounds + step,
-        Some((step, copies)) => bounds.union(bounds + step * copies as f64),
-        None => bounds,
-    }
+    appearance.effects.iter().fold(bounds, |bounds, e| {
+        let mut effect = e.clone();
+        // Whether patterns move along makes no difference to where the object is.
+        if let Some(p) = effect.params.as_object_mut() {
+            p.insert("patterns".into(), false.into());
+        }
+        match vectorcraft_effects::transform_translation(&effect) {
+            Some((step, 0)) => bounds + step,
+            Some((step, copies)) => bounds.union(bounds + step * copies as f64),
+            None => bounds,
+        }
+    })
 }
 
 /// `appearance` (on `object`, whose drawn look is `look`, in a space `space` takes to the
@@ -4599,7 +4610,7 @@ fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: A
         let mut scaled = appearance.clone();
         scaled.scale_strokes(k);
         scaled.scale_effects(k, vectorcraft_effects::scale_effect);
-        let got = scaled.effects.iter().fold(painted_bounds(object, &scaled)?, moved_bounds);
+        let got = moved_bounds(painted_bounds(object, &scaled)?, &scaled);
         let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().fold(0.0f64, |m, d| m.max(d.abs()));
         if off <= tolerance {
             fits.push(align);
