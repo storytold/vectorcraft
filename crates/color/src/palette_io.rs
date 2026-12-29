@@ -10,6 +10,7 @@ pub use craft_cms::palette::css_property;
 use craft_cms::palette::{self as cms_palette, Palette, PaletteColor, PaletteError, PaletteGroup, PaletteSwatch};
 use serde::{Deserialize, Serialize};
 
+use crate::gradient::{MAX_SPREAD_STOPS, premultiplied_stops};
 use crate::{Color, GradientKind, Paint, Swatch, SwatchGroup, SwatchLibrary};
 
 /// A swatch library file format.
@@ -240,13 +241,16 @@ fn write_css(lib: &SwatchLibrary, keep: impl Fn(&&Swatch) -> bool) -> String {
                     // midpoint and the curve of a Perceptual or hue gradient are written as stops
                     // of their own, each with its color and opacity. A gradient that would need
                     // more than `MAX_SPREAD_STOPS` stops that way is written with its own stops.
+                    // CSS mixes colors premultiplied by their opacity, so stops are added between two
+                    // that differ in both, as many as the limit leaves room for.
                     let shown = g.gradient.without_links();
                     let unrolled = shown.unrolled();
-                    let expanded: Vec<(f32, Color, f32)> = if unrolled.expanded().nth(crate::gradient::MAX_SPREAD_STOPS).is_none() {
+                    let expanded: Vec<(f32, Color, f32)> = if unrolled.expanded().nth(MAX_SPREAD_STOPS).is_none() {
                         unrolled.expanded_stops()
                     } else {
                         unrolled.stops.iter().map(|s| (s.offset, s.color, s.opacity)).collect()
                     };
+                    let expanded = premultiplied_stops(&expanded, MAX_SPREAD_STOPS).stops;
                     let stops: Vec<String> = if mirrored { expanded.iter().rev().map(stop).collect() } else { expanded.iter().map(stop).collect() };
                     match g.gradient.kind {
                         GradientKind::Radial => format!("radial-gradient(circle, {})", stops.join(", ")),

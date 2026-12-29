@@ -4751,7 +4751,12 @@ change its colors least. Each run keeps its ends; sharp steps and swatch-linked 
 but a run with more of them than its share of the limit loses some. The same applies to a gradient along or across a
 stroke, and to CSS's conic gradient, past 16,384 stops, and to Outline Stroke's mesh past 1,024. For CSS the 16,384
 counts the gradient's stops before they are written: CSS then adds a stop for each midpoint, and for a Perceptual
-gradient or one mixed around the hue wheel stops along each span's curve, so the written gradient can hold more. When
+gradient or one mixed around the hue wheel stops along each span's curve, so the written gradient can hold more.
+Browsers mix the colors of a CSS gradient premultiplied by their opacity
+(https://www.w3.org/TR/css-images-3/#coloring-gradient-line), and the canvas mixes color and opacity each on its own, so
+CSS also adds stops between two that differ in both. They keep what shows within half a color level of the canvas, or
+are spaced wider where the written gradient would hold more than 16,384 stops, and are left out where it already does.
+The CSS of objects warns in those two cases, and a swatch library saved as CSS does not. When
 the repeats hold more than 256 Smooth midpoints, the stops along their curves are added first and count too; PDF and
 EPS export warn when they leave some of those out. In PDF and EPS, a midpoint between a swatch and another color, whose
 inks one stop can't hold, gets no such stops: it is written Straight, and the export warns. PDF
@@ -13794,7 +13799,8 @@ swatches as a library. `.vcswatches` keeps color models, global and spot swatche
 groups. `.gpl` is 8-bit RGB. A swatch exchange `.ase` file keeps solid colors in their own model
 (RGB, CMYK, Lab or Gray) as global, spot or process colors and keeps color groups. It writes a tint swatch
 as the color it shows and leaves gradients out. CSS writes custom properties and adds stops where
-neighboring stops of a Classic gradient use two spot inks, showing them printed over each other.
+neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. It also adds stops
+between two that differ in both color and opacity, as the CSS of objects does.
 Perceptual and hue gradients keep their own mix. `.gpl` and CSS hold the colors
 the document shows and write a Lab spot color as its CMYK equivalent when `swatch.spotOptions` has
 `useLab: false`. Without `path`

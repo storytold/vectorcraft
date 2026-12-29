@@ -13,6 +13,8 @@ pub use image::{image_area, shown_area};
 mod inks;
 mod midpoints;
 pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
+mod premultiplied;
+pub use premultiplied::{ExpandedStop, PremultipliedStops, premultiplied_stops};
 mod spot;
 pub use spot::SpotMix;
 mod spread;
