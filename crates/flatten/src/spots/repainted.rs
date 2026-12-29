@@ -2,28 +2,59 @@
 //! of a dynamic symbol or a stain. Whether art overprints on a plate depends on the paint it shows, and
 //! a stain mixes with the art's own colors rather than with their amounts on a plate. An instance that
 //! repaints such art therefore draws a copy that holds the paints it shows. So does an instance or an
-//! inline graphic without paints of its own whose symbol shows such an instance. The symbols of the
-//! document stay as they are, for the instances that get no copy.
+//! inline graphic without paints of its own whose symbol shows such an instance. A blend that holds an
+//! instance of either kind becomes the group of its keys and steps, whose instances draw such copies. The
+//! symbols of the document stay as they are, for the instances that get no copy.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use vectorcraft_color::Paint;
 use vectorcraft_doc::repeater_template::template_name_in;
-use vectorcraft_doc::{Document, Node, NodeKind, Symbol, symbol_overrides};
+use vectorcraft_doc::{Document, Node, NodeKind, Symbol, live, symbol_overrides};
 
 use super::Spots;
 use super::definitions::{Definitions, Question};
 use super::mixes::Mixes;
 
-/// How many objects all the copies hold at most. Instances past that keep the overprints of their
-/// symbol's art, and mix their stain with its amounts on a plate.
+/// How many objects all the copies hold at most, and how many all the keys and steps of the blends that
+/// become groups. Instances past that keep the overprints of their symbol's art, and mix their stain with
+/// its amounts on a plate.
 const MAX_COPIED_OBJECTS: usize = 200_000;
+
+#[cfg(feature = "test-access")]
+std::thread_local! {
+    /// The limit in place of [`MAX_COPIED_OBJECTS`] while [`with_copied_objects`] runs.
+    static COPIED_OBJECTS: Cell<usize> = const { Cell::new(MAX_COPIED_OBJECTS) };
+}
+
+/// [`MAX_COPIED_OBJECTS`], or the limit that a test runs with.
+fn max_copied_objects() -> usize {
+    #[cfg(feature = "test-access")]
+    return COPIED_OBJECTS.get();
+    #[cfg(not(feature = "test-access"))]
+    MAX_COPIED_OBJECTS
+}
+
+/// What `run` gives when the copies, and the steps of blends, hold at most `limit` objects, on this thread.
+#[cfg(feature = "test-access")]
+pub fn with_copied_objects<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COPIED_OBJECTS.set(self.0);
+        }
+    }
+    let _restore = Restore(COPIED_OBJECTS.replace(limit));
+    run()
+}
 
 /// Give the instances in `art`, in the symbols it shows and in its patterns (those of `spots`) that
 /// repaint art whose plates depend on the paints it shows copies of their symbols in `out`, a clone of
 /// `d`. The copies have the paints that the instances show, and those that `art` draws are made first.
-/// An instance with such a copy has no stain or paints for objects of its own left.
+/// An instance with such a copy has no stain or paints for objects of its own left. A blend with such
+/// instances is a group of its keys and steps then.
 /// Returns the names of the copies.
 pub(super) fn copy_symbols(d: &Document, spots: &Spots, out: &mut Document, art: &mut Node) -> BTreeSet<String> {
     let mut copies = Copies::new(d, spots.overprints());
@@ -70,7 +101,10 @@ struct Copies<'a> {
     definitions: Definitions<'a>,
     /// Copies whose own art is still to be visited, each with the name of the symbol it is a copy of.
     pending: Vec<(String, Symbol)>,
+    /// How many objects more copies can hold.
     objects_left: usize,
+    /// How many objects more keys and steps of blends can hold.
+    steps_left: usize,
     /// Looks at the instances that get no copy ([`leaves_mixes`]). No more copies are made once it finds
     /// a mix.
     mixes: Option<Mixes<'a>>,
@@ -85,7 +119,8 @@ impl<'a> Copies<'a> {
             names: BTreeMap::new(),
             definitions: Definitions::new(d),
             pending: vec![],
-            objects_left: MAX_COPIED_OBJECTS,
+            objects_left: max_copied_objects(),
+            steps_left: max_copied_objects(),
             mixes: None,
         }
     }
@@ -136,8 +171,13 @@ impl<'a> Copies<'a> {
             }
         }
         match &n.kind {
-            // The steps between two instances of one symbol differ from those between two symbols.
-            NodeKind::Blend { .. } => return self.note_left(n),
+            // The steps between two instances of one symbol differ from those between two symbols, so the
+            // keys of a blend get no copies before its steps are made.
+            NodeKind::Blend { .. } => {
+                if !self.makes_steps(n) {
+                    return self.note_left(n);
+                }
+            }
             // The color each copy samples replaces the instance's own paints and what they mix.
             NodeKind::Repeat(spec) if spec.samples_colors() => return,
             // A compound path paints with its own fills and strokes, not with those of its members.
@@ -147,6 +187,62 @@ impl<'a> Copies<'a> {
         for c in n.children_mut().into_iter().flatten() {
             self.visit(Arc::make_mut(c));
         }
+    }
+
+    /// Make the blend `n` the group of its keys and steps when an instance in it can need a copy of its
+    /// symbol. `false`, with `n` as it was, when none can or when the group or the copies for its instances
+    /// do not fit in what is left of [`MAX_COPIED_OBJECTS`]. All steps of a blend then look alike.
+    fn makes_steps(&mut self, n: &mut Node) -> bool {
+        if !symbol_overrides::blends_a_stain(n) && !self.shows_repainted(n) {
+            return false;
+        }
+        let left = Cell::new(self.steps_left);
+        let charge = |objects: usize| {
+            let rest = left.get().checked_sub(objects);
+            left.set(rest.unwrap_or(left.get()));
+            rest.is_some()
+        };
+        let Some(group) = live::blend_as_group(n, &charge) else { return false };
+        self.steps_left = left.get();
+        let fits = self.copies_fit(&group);
+        if fits {
+            *n = group;
+        }
+        fits
+    }
+
+    /// Whether the copies that the instances in `n` need fit in what is left of [`MAX_COPIED_OBJECTS`].
+    fn copies_fit(&mut self, n: &Node) -> bool {
+        let mut needed = BTreeSet::new();
+        let mut objects = 0_usize;
+        n.walk(&mut |c| {
+            let NodeKind::SymbolInstance { symbol: from, .. } = &c.kind else { return };
+            if !symbol_overrides::repaints(c) {
+                return;
+            }
+            let Some(source) = self.d.symbol(from) else { return };
+            if let Some(key) = self.repainted_key(c, from)
+                && !self.names.contains_key(&key)
+                && needed.insert(key)
+            {
+                objects = objects.saturating_add(copied_objects(source));
+            }
+        });
+        objects <= self.objects_left
+    }
+
+    /// Whether an instance or inline graphic in `n` shows a symbol that holds an instance with paints of
+    /// its own.
+    fn shows_repainted(&mut self, n: &Node) -> bool {
+        let mut shown = BTreeSet::new();
+        n.walk(&mut |c| match &c.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                shown.insert(symbol.as_str());
+            }
+            NodeKind::Text(t) => shown.extend(t.runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()))),
+            _ => {}
+        });
+        shown.into_iter().any(|symbol| self.definitions.any(symbol, Question::Repaints))
     }
 
     fn point_at_copy(&mut self, n: &mut Node) {
@@ -174,17 +270,23 @@ impl<'a> Copies<'a> {
     fn repainted_copy(&mut self, n: &Node, from: &str) -> Option<String> {
         let d = self.d;
         let source = d.symbol(from)?;
+        let key = self.repainted_key(n, from)?;
+        if let Some(name) = self.names.get(&key) {
+            return Some(name.clone());
+        }
+        self.objects_left = self.objects_left.checked_sub(copied_objects(source))?;
+        Some(self.add_copy(key, source, Arc::new(repainted(&source.art, n))))
+    }
+
+    /// The key in [`Self::names`] of the copy of symbol `from` in the paints that instance `n` shows it in.
+    /// `None` when its plates do not depend on them.
+    fn repainted_key(&mut self, n: &Node, from: &str) -> Option<(String, String)> {
         if !symbol_overrides::mixes_paints(n) && !self.definitions.any(from, self.depends_on_paints) {
             return None;
         }
         let stain = symbol_overrides::stain(n).and_then(|(_, amount)| Some((amount, n.appearance.fill()?)));
         let stained_by = stain.map(|(amount, fill)| (&fill.paint, &fill.source_inks, amount));
-        let key = (from.to_owned(), format!("{:?}", (&n.extras().symbol_overrides, stained_by)));
-        if let Some(name) = self.names.get(&key) {
-            return Some(name.clone());
-        }
-        self.objects_left = self.objects_left.checked_sub(source.art.count_with_masks().max(1))?;
-        Some(self.add_copy(key, source, Arc::new(repainted(&source.art, n))))
+        Some((from.to_owned(), format!("{:?}", (&n.extras().symbol_overrides, stained_by))))
     }
 
     /// The copy of symbol `from` in its own paints, whose instances are given copies in turn. There is
@@ -214,6 +316,11 @@ impl<'a> Copies<'a> {
     }
 }
 
+/// How many objects of [`MAX_COPIED_OBJECTS`] a copy of symbol `source` takes.
+fn copied_objects(source: &Symbol) -> usize {
+    source.art.count_with_masks().max(1)
+}
+
 /// Symbol art `art` in the paints that instance `n` shows it in. The instance still scales the strokes
 /// of the copy and counts its images.
 fn repainted(art: &Node, n: &Node) -> Node {
@@ -235,7 +342,7 @@ fn drop_stain(n: &mut Node) {
 mod tests {
     use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_color::Color;
-    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, NodeId};
+    use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, BlendSpec, FillLayer, NodeId};
 
     use super::*;
 
@@ -272,7 +379,8 @@ mod tests {
         }
     }
 
-    /// The search for a stain that mixes the amounts of two inks copies no symbol after it found one.
+    /// The search for a stain that mixes the amounts of two inks copies no symbol after it found one, here
+    /// in a blend whose keys do not fit in what is left of the limit.
     #[test]
     fn the_search_for_mixed_amounts_stops_at_the_first() {
         let ink = Paint::Solid { color: Color::rgb(0.8, 0.0, 0.4), swatch: Some("Ink".into()), tint: 1.0 };
@@ -289,9 +397,31 @@ mod tests {
             let mut art = Node::group(NodeId(105), members.map(|n| Arc::new(n.clone())).to_vec());
             let spots = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
             let mut copies = Copies::new(&d, false);
+            copies.steps_left = 1;
             copies.mixes = Some(Mixes::new(&d, &spots, &converted));
             copies.visit(&mut art);
             assert_eq!((copies.found_mix(), copies.names.len()), (true, copies_made));
+        }
+    }
+
+    /// The keys and the step of a blend get copies only when there is room for all of them, and their own
+    /// objects take none of the room for copies.
+    #[test]
+    fn a_blend_stays_live_unless_every_step_gets_its_copy() {
+        let paint = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let mark = Node::path(NodeId(100), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let mut d = Document::new(40.0, 40.0);
+        d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(mark), dynamic: false }];
+        let keys = vec![Arc::new(instance(101, "Mark", Some(0.2))), Arc::new(instance(102, "Mark", Some(0.8)))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+        let blend = Node::new(NodeId(103), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        for (room, copies_made, stays_live) in [(2, 0, true), (3, 3, false)] {
+            let mut art = blend.clone();
+            let mut copies = Copies::new(&d, false);
+            copies.objects_left = room;
+            copies.visit(&mut art);
+            let live = matches!(art.kind, NodeKind::Blend { .. });
+            assert_eq!((copies.names.len(), live, copies.objects_left), (copies_made, stays_live, room - copies_made), "room for {room}");
         }
     }
 }

@@ -28,7 +28,7 @@ use crate::options::FlattenOptions;
 
 mod definitions;
 mod mixes;
-mod repainted;
+pub(crate) mod repainted;
 
 /// The most inks a DeviceN color space has in PDF and PostScript, which write an image with spot
 /// plates in one.
@@ -500,8 +500,9 @@ impl Spots {
         Some((out, art))
     }
 
-    /// `art` with `d`'s resources, where instances show copies of their symbols in the paints they give
-    /// them ([`copy_symbols`]): the plates of a color depend on the paint it shows.
+    /// `art` with `d`'s resources, where instances, those in the steps of blends too, show copies of their
+    /// symbols in the paints they give them ([`copy_symbols`]): the plates of a color depend on the paint it
+    /// shows.
     fn with_copies(&self, d: &Document, art: &Node) -> Copied {
         let (mut out, mut art) = (d.clone(), art.clone());
         let names = copy_symbols(d, self, &mut out, &mut art);
@@ -509,9 +510,8 @@ impl Spots {
     }
 
     /// Whether the images of `art` mix a partial stain with the art of its symbol by the amounts of each
-    /// ink. A spot ink can then print where the mixed color has none. Instances in a live blend do this, and
-    /// so do those past the limit on copied symbols. The job prints the spot swatches `converted` in process
-    /// colors.
+    /// ink. A spot ink can then print where the mixed color has none. Instances past the limit on copied
+    /// symbols and blend steps do this. The job prints the spot swatches `converted` in process colors.
     pub fn mixes_ink_amounts(&self, d: &Document, art: &Node, converted: &BTreeSet<String>) -> bool {
         !self.symbols.is_empty() && leaves_mixes(d, self, art, converted)
     }

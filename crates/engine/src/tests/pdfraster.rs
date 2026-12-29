@@ -1308,11 +1308,13 @@ fn stained_blend(art: Paint, opacity: f32, x: f64) -> (Document, Node) {
     (d, blend)
 }
 
-/// An image made of an image that mixes a stain by the amounts of each ink gives the warning in its place
-/// when it keeps the spot ink. A Rasterize effect in grayscale leaves none of the ink.
+/// An image made of an image that mixes a stain by the amounts of each ink, here one without room for the
+/// steps of its blend, gives the warning in its place when it keeps the spot ink. A Rasterize effect in
+/// grayscale leaves none of the ink.
 #[test]
 fn an_image_made_of_an_image_with_mixed_inks_warns_of_them() {
     use crate::cmd::rasterfx::{INKS_MIXED, export_pdf_with_report};
+    use vectorcraft_flatten::testing::with_copied_objects;
 
     let rasterize = |model: &str| effect(effects::RASTERIZE, json!({"colorModel": model}));
     let (mut d, blend) = stained_blend(Paint::solid(Color::BLACK), 0.5, 40.0);
@@ -1324,16 +1326,18 @@ fn an_image_made_of_an_image_with_mixed_inks_warns_of_them() {
         let mut d = d.clone();
         let group = Node::group(d.alloc_id(), vec![Arc::new(card.clone())]);
         add(&mut d, with(group, around));
-        let warnings = export_pdf_with_report(&d, &Default::default()).unwrap().warnings;
+        let warnings = with_copied_objects(0, || export_pdf_with_report(&d, &Default::default())).unwrap().warnings;
         assert_eq!(warnings.iter().filter(|w| *w == INKS_MIXED).count(), times, "{what}: {warnings:?}");
     }
 }
 
 /// A composite print job warns of the images that mix a stain by the amounts of each ink when it prints
-/// spot inks, and not when it prints all colors in sRGB or as a bitmap.
+/// spot inks, and not when it prints all colors in sRGB or as a bitmap. The images have no room for the
+/// steps of the blend here.
 #[test]
 fn composite_print_warns_of_mixed_inks_when_it_prints_spot_inks() {
     use crate::cmd::rasterfx::INKS_MIXED;
+    use vectorcraft_flatten::testing::with_copied_objects;
 
     let (mut d, blend) = stained_blend(Paint::solid(Color::BLACK), 0.5, 40.0);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
@@ -1346,17 +1350,19 @@ fn composite_print_warns_of_mixed_inks_when_it_prints_spot_inks() {
         ("sRGB", json!({"format": "pdf", "documentColors": "srgb"}), 0),
         ("bitmap", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 72}}}), 0),
     ] {
-        let warnings = s.execute("file.print", &p).unwrap()["warnings"].clone();
+        let warnings = with_copied_objects(0, || s.execute("file.print", &p)).unwrap()["warnings"].clone();
         let printed = warnings.as_array().unwrap().iter().filter(|w| **w == INKS_MIXED).count();
         assert_eq!(printed, times, "{what}: {warnings}");
     }
 }
 
-/// PDF export and print say when an image that they write mixes a partial stain of a symbol in a live
-/// blend by the amounts of each ink, and not when the image is off the page.
+/// PDF export and print say when an image that they write mixes a partial stain of a symbol by the amounts
+/// of each ink, as in a blend whose steps are past the limit on copied objects. They do not when the image
+/// is off the page, or has the steps of the blend.
 #[test]
 fn pdf_and_print_warn_of_a_blend_whose_stains_mix_two_inks() {
     use crate::cmd::rasterfx::{INKS_MIXED, export_pdf_with_report};
+    use vectorcraft_flatten::testing::with_copied_objects;
 
     for (what, art, opacity, x, warned) in [
         ("half stains", Paint::solid(Color::BLACK), 0.5, 40.0, true),
@@ -1378,10 +1384,12 @@ fn pdf_and_print_warn_of_a_blend_whose_stains_mix_two_inks() {
         add(&mut d, blend);
         let times = usize::from(warned);
         let exported = |d: &Document, options: &vectorcraft_pdf::PdfOptions| {
-            let warnings = export_pdf_with_report(d, options).unwrap().warnings;
+            let warnings = with_copied_objects(0, || export_pdf_with_report(d, options)).unwrap().warnings;
             warnings.iter().filter(|w| *w == INKS_MIXED).count()
         };
         assert_eq!(exported(&d, &Default::default()), times, "{what}, PDF");
+        let with_steps = export_pdf_with_report(&d, &Default::default()).unwrap().warnings;
+        assert!(!with_steps.iter().any(|w| w == INKS_MIXED), "{what}, PDF with the steps: {with_steps:?}");
         // A PDF/A file has the ink in process colors.
         let mut pdf_a = vectorcraft_pdf::PdfOptions { created: Some(0), ..Default::default() };
         let standard = vectorcraft_pdf::Standard::PdfA2b;
@@ -1392,7 +1400,7 @@ fn pdf_and_print_warn_of_a_blend_whose_stains_mix_two_inks() {
         s.add_document(d, None);
         for format in ["pdf", "postscript"] {
             let p = json!({"format": format, "settings": {"output": {"mode": "separations"}}});
-            let warnings = s.execute("file.print", &p).unwrap()["warnings"].clone();
+            let warnings = with_copied_objects(0, || s.execute("file.print", &p)).unwrap()["warnings"].clone();
             let printed = warnings.as_array().unwrap().iter().filter(|w| **w == INKS_MIXED).count();
             assert_eq!(printed, times, "{what}, print as {format}: {warnings}");
         }
