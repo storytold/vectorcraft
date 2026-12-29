@@ -1327,8 +1327,10 @@ fn printed_left_out(art: &Document, areas: &[Rect], before: super::rasterfx::Lef
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't
 /// hold, or when the raster effects of the art that prints miss an image
 /// ([`LostImages::missing_from`]). The effects of all of `art` are rendered, also where nothing
-/// prints, and the writer finds only the finished pixels.
+/// prints, and the writer finds only the finished pixels. The warning of
+/// [`LostImages::note_unsized_symbols`] is added too.
 fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, losses: &mut Vec<String>) -> Result<()> {
+    lost.note_unsized_symbols(losses);
     if losses.iter().any(|w| w == super::rasterfx::UNDECODED) {
         return Ok(());
     }

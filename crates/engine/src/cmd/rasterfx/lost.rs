@@ -13,13 +13,14 @@ use vectorcraft_doc::swatches::{node_paints, node_paints_mut, walk_with_masks};
 use vectorcraft_doc::{Document, ImageBlob, Node};
 use vectorcraft_render::DecodeFailures;
 
-use super::report::{FlattenReport, ObjectLoss, Reduction, reduction_warnings};
+use super::report::{FlattenReport, ObjectLoss, Reduction, UNSIZED_SYMBOLS, reduction_warnings};
 use super::{BlendLosses, Result, UNDECODED, Which, imaged};
 use crate::cmd::fileio::{HiddenArtwork, drawn_definitions, drawn_ids, shown_art};
 use crate::cmd::fonts::{PrintedImage, PrintedObjects, exported_art};
 
 /// The images left out while the raster effects of the document were rendered, those that
 /// [`vectorcraft_render::decode_failures`] counts, and the images of effects that lose a blend mode.
+/// With them, whether effects in symbols have another size for lack of room.
 #[derive(Default)]
 pub(in crate::cmd) struct LostImages {
     /// Whether any image was left out.
@@ -37,9 +38,18 @@ pub(in crate::cmd) struct LostImages {
     reductions: Vec<Reduction>,
     /// Whether the writer uses a solid color for patterns outside raster effects.
     omit_pattern_tiles: bool,
+    /// [`FlattenReport::unsized_symbols`].
+    unsized_symbols: bool,
 }
 
 impl LostImages {
+    /// Add the warning about effects that have the size of a symbol's art to `warnings`, once.
+    pub fn note_unsized_symbols(&self, warnings: &mut Vec<String>) {
+        if self.unsized_symbols && !warnings.iter().any(|w| w == UNSIZED_SYMBOLS) {
+            warnings.push(UNSIZED_SYMBOLS.into());
+        }
+    }
+
     /// The losses that `report` holds, of effects drawn since [`vectorcraft_render::decode_failures`]
     /// was `before`. The report keeps its reductions.
     pub(super) fn take(report: &mut FlattenReport, before: u64) -> Self {
@@ -51,6 +61,7 @@ impl LostImages {
             blends_lost: report.blends_lost.clone(),
             reductions: report.reductions.clone(),
             omit_pattern_tiles: false,
+            unsized_symbols: report.unsized_symbols,
         }
     }
 
@@ -204,8 +215,9 @@ impl LostImages {
     /// prepared for the whole document, and the writer finds only the finished pixels. An effect
     /// counts where it paints: the padding around its image holds only the background, with the lost
     /// image or without it. A canceled check adds no note, so the caller has to check for
-    /// cancellation afterwards.
+    /// cancellation afterwards. [`Self::note_unsized_symbols`] adds its warning too.
     pub fn note_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, omit_masks: bool, warnings: &mut Vec<String>) {
+        self.note_unsized_symbols(warnings);
         if !self.by_object.is_empty()
             && !warnings.iter().any(|w| w == UNDECODED)
             && self.missing_over(doc, regions, hidden, omit_masks).unwrap_or(false)

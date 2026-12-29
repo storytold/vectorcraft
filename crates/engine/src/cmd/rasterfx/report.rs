@@ -12,8 +12,18 @@ use vectorcraft_render::DecodeFailures;
 use super::placed_rasters::PlacedRasters;
 use super::{BlendLosses, ShadowCache, Stored, Which};
 
+/// The warning for [`FlattenReport::unsized_symbols`].
+pub(crate) const UNSIZED_SYMBOLS: &str =
+    "the document has too many different sizes of symbols with raster effects: some of the effects are scaled with their instances";
+
 pub(super) struct FlattenReport {
     pub which: Which,
+    /// Whether the writer clips art to the cells of 9-slice guides it crosses. One that can't places
+    /// it in the cell of its center.
+    pub clips: bool,
+    /// Whether images in the art of a symbol are made at the size of the symbol's art, for lack of
+    /// room for art at the size of every instance.
+    pub unsized_symbols: bool,
     /// Whether the objects being walked are elements of a knockout group.
     pub knocked_out: bool,
     pub stored: Stored,
@@ -27,6 +37,8 @@ pub(super) struct FlattenReport {
     file: Option<String>,
     /// The object IDs present in the file art before this pass prepares it.
     file_source_ids: BTreeSet<NodeId>,
+    /// The names of the symbols made for the sizes of instances, and of the symbol each one is made from.
+    pub sized_from: HashMap<String, String>,
     /// Whether the images being made are those of staging, which later effects can draw.
     pub staging: bool,
     /// The symbol or pattern whose art is being looked at.
@@ -189,6 +201,8 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         Self {
             which,
+            clips: true,
+            unsized_symbols: false,
             knocked_out: false,
             // SVG has no CMYK images.
             stored: Stored { inks: which == Which::All, ..Default::default() },
@@ -197,6 +211,7 @@ impl FlattenReport {
             mask_definitions: Default::default(),
             file: None,
             file_source_ids: BTreeSet::new(),
+            sized_from: Default::default(),
             staging: false,
             definition: None,
             instance: None,
@@ -235,9 +250,11 @@ impl FlattenReport {
     }
 
     /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`, as
-    /// [`Self::in_shared_art`] does.
+    /// [`Self::in_shared_art`] does. An image that staging makes for a symbol of `sized_from` counts for
+    /// the document's own symbol.
     pub fn in_definition<T>(&mut self, pattern: bool, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
-        let definition = Definition { staged: self.staging, key: (pattern, name.to_owned()) };
+        let source = if self.staging && !pattern { self.sized_from.get(name) } else { None };
+        let definition = Definition { staged: self.staging, key: (pattern, source.map_or_else(|| name.to_owned(), String::clone)) };
         self.in_shared_art(name, Some(definition), make)
     }
 
@@ -464,6 +481,7 @@ impl FlattenReport {
     /// the resolution it was asked for, and one when images lose a blend mode.
     pub fn warnings(self) -> Vec<String> {
         let mut warnings = reduction_warnings(self.reductions);
+        warnings.extend(self.unsized_symbols.then(|| UNSIZED_SYMBOLS.to_owned()));
         warnings.extend((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()));
         warnings
     }
