@@ -418,6 +418,7 @@ const ROWS: &[Row] = &[
             Keep { file: "crates/doc/src/node/clip.rs", function: "Node::push_clip_regions", why: "it adds the region of each member" },
             Keep { file: "crates/doc/src/node/ops.rs", function: "Node::clip_box", why: "it adds the box of each member" },
             Keep { file: "crates/doc/src/symbols.rs", function: "SymbolBoxes::sort_sliced_clip", why: "it adds the parts of each member" },
+            Keep { file: "crates/doc/src/pattern.rs", function: "overlap_member_bounds", why: "it adds the box of each member" },
             Keep { file: "crates/doc/src/text/wrap.rs", function: "push", why: "it adds each member that does not clip to an overlap" },
             Keep { file: "crates/doc/src/text/wrap.rs", function: "overlap_members", why: "it adds the area of each member" },
             Keep {
