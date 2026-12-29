@@ -3014,8 +3014,8 @@ fn a_layers_appearance_is_written_without_its_template_sublayers() {
     let half = serde_json::json!({"scaleH": 50, "scaleV": 50});
     let copies = serde_json::json!({"moveH": 5, "copies": 2});
     // Each look and the template's blue square as the canvas shows it: in its place, scaled about the
-    // center of all the layer's art, (45, 35), and the copy farthest from the original.
-    let looks = [(None, [6000, 4000, 8000, 6000]), (Some(half), [5250, 3750, 6250, 4750]), (Some(copies), [7000, 4000, 9000, 6000])];
+    // center of all the layer's art, (45, 35), and, with copies beside it, in its place.
+    let looks = [(None, [6000, 4000, 8000, 6000]), (Some(half), [5250, 3750, 6250, 4750]), (Some(copies), [6000, 4000, 8000, 6000])];
     for (look, blue) in looks {
         for in_symbol in [false, true] {
             let read = |drawn: bool| {
@@ -3041,6 +3041,32 @@ fn a_layers_appearance_is_written_without_its_template_sublayers() {
             assert_eq!(held, [blue], "{look:?}, in a symbol {in_symbol}: the template's art");
         }
     }
+}
+
+#[test]
+fn a_template_layer_keeps_only_the_original_nested_template_after_transform_copies() {
+    let mut doc = Document::new(100.0, 80.0);
+    let mut art = dressed(&mut doc, Some(serde_json::json!({"moveH": 5})), true);
+    let notes = art.children_mut().unwrap().pop().unwrap();
+    let path = square(&mut doc, Rect::new(40.0, 20.0, 50.0, 30.0), Color::BLACK);
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(path), notes]);
+    let params = serde_json::json!({"moveH": 5, "copies": 2});
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let mut outer = Node::layer(doc.alloc_id(), "Outer", LayerColor::Preset(2));
+    if let NodeKind::Layer { children, template, .. } = &mut outer.kind {
+        *template = true;
+        children.push(Arc::new(group));
+    }
+    art.children_mut().unwrap().push(Arc::new(outer));
+    doc.layers = vec![Arc::new(art)];
+
+    let mut count = 0;
+    read_back(&doc).walk(|n| {
+        if n.is_template() && n.name.as_deref() == Some("Notes") {
+            count += 1;
+        }
+    });
+    assert_eq!(count, 1);
 }
 
 /// A layer with a fill or an effect inside a template layer, also one that is itself in a filled

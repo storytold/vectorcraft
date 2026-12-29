@@ -10630,6 +10630,15 @@ fn without_guides(n: &mut Node) {
     children.iter_mut().for_each(|c| without_guides(Arc::make_mut(c)));
 }
 
+/// Mark the template layers anywhere in `n`, art that a Transform effect is to copy
+/// ([`vectorcraft_doc::NodeExtras::effect_copy`]).
+fn mark_copied_templates(n: &mut Node) {
+    if n.is_template() {
+        n.extras_mut().effect_copy = true;
+    }
+    n.children_mut().into_iter().flatten().for_each(|c| mark_copied_templates(Arc::make_mut(c)));
+}
+
 /// Remove the subpaths without anchors ([`crate::distort::drop_empty_subpaths`]) from the paths of `n`
 /// and of everything under it, the art of opacity masks included, from the uncut outlines of their
 /// Live Corners, and the members of compound paths that are left without a subpath. They draw nothing,
@@ -10728,6 +10737,7 @@ fn copy_art_counting(
     room.set(room.get() + room_for(freed) - 1);
     let mut drawn = original.clone();
     without_guides(&mut drawn);
+    mark_copied_templates(&mut drawn);
     let made_nodes = drawn.count_with_masks();
     let one = made_nodes.saturating_sub(around);
     let steps = placing_work(&drawn);

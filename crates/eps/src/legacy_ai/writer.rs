@@ -12,7 +12,7 @@ use super::{
 };
 use super::{
     CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, MIXES_PAST_LIMIT, OMITTED_SYMBOL,
-    PERCEPTUAL_STOPS, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
+    PERCEPTUAL_STOPS, RASTER_FX, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
@@ -206,6 +206,8 @@ pub(super) struct Writer<'a> {
     brushes: vectorcraft_brush::BrushLookup,
     /// How many more objects and path points of brush art the file may hold.
     pub(super) brush_room: usize,
+    /// Objects left to look at for the raster effects warning.
+    look_left: usize,
 }
 
 impl<'a> Writer<'a> {
@@ -253,6 +255,7 @@ impl<'a> Writer<'a> {
             mixed_ink_ramps: ai_ops::MixedInkRamps::default(),
             brushes: vectorcraft_brush::BrushLookup::default(),
             brush_room: vectorcraft_doc::pattern::MAX_TILE_WORK,
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
         }
     }
 
@@ -363,6 +366,9 @@ impl<'a> Writer<'a> {
         };
         let start = self.body.len();
         self.contents(&art, *clip, false);
+        if n.opacity > 0.0 && self.body[start..].lines().any(|line| !matches!(line, "0 A" | "1 A")) {
+            self.note_raster_effects(n);
+        }
         self.warn_layer_transparency(n, start);
         self.in_hidden = false;
         self.line("LB\n%AI5_EndLayer--");
@@ -430,6 +436,42 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Warn when `n` or a fill or stroke of it has a raster effect that draws something: the file holds
+    /// `n` without it. The effects of the document's own objects are images by then where they fit, but
+    /// those in the art of live objects are not.
+    fn note_raster_effects(&mut self, n: &Node) {
+        // Asked until the first warning: it can take the art of brushes.
+        if !self.warnings.iter().any(|w| w == RASTER_FX) && self.has_raster_effects(n) {
+            self.warn(RASTER_FX);
+        }
+    }
+
+    /// Does `n`, its type path, or its live object art have a raster effect that draws something?
+    /// The expansion of `n` leaves out the effects of the live objects in it.
+    fn has_raster_effects(&mut self, n: &Node) -> bool {
+        let (doc, left) = (self.doc, &mut self.look_left);
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
+        // Whether the art of `n` draws is looked at only when it matters.
+        let own = vectorcraft_effects::raster_effects_draw(doc, n, true, left, &mut art) && {
+            let drawn = vectorcraft_effects::art_draws(doc, n, false, left, &mut art);
+            vectorcraft_effects::raster_effects_draw(doc, n, drawn, left, &mut art)
+        };
+        own || n.type_path_shape().is_some_and(|frame| self.has_raster_effects(&frame))
+            || (vectorcraft_doc::live::is_live(n) && self.members_have_raster_effects(n))
+    }
+
+    /// [`Self::has_raster_effects`] for the art in `n`, part of a live object. Art that isn't written is
+    /// passed over.
+    fn members_have_raster_effects(&mut self, n: &Node) -> bool {
+        let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
+        n.children().into_iter().flatten().any(|c| {
+            (c.visible || hidden)
+                && c.opacity > 0.0
+                && (self.has_raster_effects(c)
+                    || (matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && self.members_have_raster_effects(c)))
+        })
+    }
+
     /// One object (inside a container locked when `locked`).
     fn node(&mut self, n: &Node, locked: bool) {
         // Ruler guides are kept in the document's native copy only.
@@ -461,6 +503,7 @@ impl<'a> Writer<'a> {
         if has_transparency(n) {
             self.warn(TRANSPARENCY);
         }
+        self.note_raster_effects(n);
         if n.name.as_deref().is_some_and(|s| !s.is_empty()) && !n.is_layer() {
             self.warn(NAMES);
         }

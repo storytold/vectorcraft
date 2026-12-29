@@ -3909,7 +3909,9 @@ fn fresh_ids_in(
     in_mask: bool,
     renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
 ) {
-    if (!in_mask || masks.is_some_and(|ids| ids.contains(&n.id))) && !seen.insert(n.id) && !kept.contains(&n.id) {
+    // A template layer in a copy leaves its id to the layer copied, which is visited after the copies.
+    let copied = n.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.effect_copy));
+    if (!in_mask || masks.is_some_and(|ids| ids.contains(&n.id))) && (copied || !seen.insert(n.id)) && !kept.contains(&n.id) {
         let old = n.id;
         n.id = d.alloc_id();
         seen.insert(n.id);
