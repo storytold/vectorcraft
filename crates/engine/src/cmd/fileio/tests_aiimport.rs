@@ -1422,6 +1422,32 @@ fn the_overflow_of_an_outlined_frame_stays_in_the_carried_font() {
     assert_frame_in_carried_font(first);
 }
 
+/// When two frames stay threaded after the last one is outlined, both keep the font the file carries
+/// with the text that the outlined frame had no room for.
+#[test]
+fn frames_that_stay_threaded_take_overflow_in_the_carried_font() {
+    let (mut s, [a, b], _) = session_with_carried_thread();
+    s.edit("Smaller", |d, _| {
+        for _ in 0..3 {
+            halve_frame(d, b);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let c = NodeId(s.execute("text.thread.add", &json!({"from": b.0, "at": [400, 10]})).unwrap()["id"].as_u64().unwrap());
+    let texts = [a, b, c].map(|id| imported_frame(&s.doc().unwrap().doc, id).plain_text());
+    run_on(&mut s, &[c], "type.createOutlines", &json!({}));
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.text_threads, [vec![a, b]]);
+    assert_eq!(imported_frame(doc, a).plain_text(), texts[0]);
+    let text = imported_frame(doc, b).plain_text();
+    let Some(rest) = text.strip_prefix(&texts[1]) else { panic!("the frame keeps its text: {text:?}") };
+    assert!(!rest.is_empty() && rest.len() < texts[2].len() && texts[2].ends_with(rest), "the frame takes the overflow: {rest:?}");
+    for id in [a, b] {
+        assert_frame_in_carried_font(imported_frame(doc, id));
+    }
+}
+
 /// Clearing a frame edits the story: the text that fills the frame is set in the font it names, or
 /// its substitute, as after the deletion of a part of the frame's text.
 #[test]

@@ -1890,11 +1890,8 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         // Labels with characters that kept their font leave the font of their kind alone.
         let (own_font, whole): (Vec<NodeId>, Vec<NodeId>) = whole.into_iter().partition(|id| protected.contains(id));
         let new_stroke = stroke.as_ref().is_some_and(|f| !f.is_none());
-        let groups = [(own_font, false), (whole, true)].map(|(labels, takes_font)| {
+        for (labels, takes_font) in [(own_font, false), (whole, true)] {
             let groups = if new_stroke { by_stroke_weight(d, &labels) } else { vec![(1.0, labels)] };
-            groups.into_iter().map(move |(weight, labels)| (labels, takes_font, weight))
-        });
-        for (labels, takes_font, weight) in groups.into_iter().flatten().filter(|(labels, ..)| !labels.is_empty()) {
             let gives_character = (takes_font && (font.is_some() || style.is_some()))
                 || size.is_some()
                 || leading.is_some()
@@ -1904,7 +1901,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 || !stroke_weight.is_empty()
                 || features.is_some()
                 || feature_changes.as_ref().is_some_and(|c| !c.is_empty());
-            let change = |st: &mut vectorcraft_doc::CharStyle| {
+            let change = |weight: &f64, st: &mut vectorcraft_doc::CharStyle| {
                 if takes_font {
                     change_font(st, font.as_deref(), style.as_deref());
                 }
@@ -1922,7 +1919,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 if let Some(f) = &stroke {
                     if !f.is_none() && st.stroke_width == 0.0 {
-                        st.stroke_width = weight;
+                        st.stroke_width = *weight;
                     }
                     st.stroke = f.clone();
                 }
@@ -1937,11 +1934,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             };
             // A command that gives character attributes keeps the style even when they equal the labels' own.
-            labels_changed |= if gives_character {
-                super::graph::capture_label_styles_given(d, &labels, &change)
-            } else {
-                super::graph::capture_label_styles(d, &labels, &change)
-            };
+            labels_changed |= super::graph::capture_label_styles_by(d, &groups, !gives_character, &change);
         }
         Ok(((), labels_changed))
     })?;

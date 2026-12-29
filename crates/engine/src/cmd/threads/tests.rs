@@ -45,8 +45,8 @@ fn patterned_thread() -> (Session, u64, u64, craft_geom::Affine) {
 }
 
 /// Every character of frame `id` has the pattern where `tile` places it on the page, in one run.
-fn assert_pattern_placed(s: &Session, id: u64, tile: craft_geom::Affine, what: &str) {
-    let t = text_of(&s.doc().unwrap().doc, NodeId(id)).unwrap();
+fn assert_pattern_placed(d: &Document, id: u64, tile: craft_geom::Affine, what: &str) {
+    let t = text_of(d, NodeId(id)).unwrap();
     assert_eq!(t.runs.len(), 1, "{what}: frame {id} has one style: {:?}", t.runs);
     let vectorcraft_color::Paint::Pattern { xf, .. } = &t.runs[0].style.fill else { panic!("{what}: {:?}", t.runs[0].style.fill) };
     for (got, want) in (t.xf * *xf).as_coeffs().into_iter().zip(tile.as_coeffs()) {
@@ -64,12 +64,12 @@ fn text_that_reflows_into_a_turned_frame_keeps_its_pattern_in_place() {
     s.execute("text.editRange", &json!({"id": a, "start": 0, "end": 0, "insert": added})).unwrap();
     assert!(text(&s, b).len() > second.len(), "text moves to the second frame");
     for id in [a, b] {
-        assert_pattern_placed(&s, id, tile, "typed");
+        assert_pattern_placed(&s.doc().unwrap().doc, id, tile, "typed");
     }
     s.execute("text.editRange", &json!({"id": a, "start": 0, "end": added.len(), "insert": ""})).unwrap();
     assert_eq!([text(&s, a), text(&s, b)], [first, second], "text moves back");
     for id in [a, b] {
-        assert_pattern_placed(&s, id, tile, "deleted");
+        assert_pattern_placed(&s.doc().unwrap().doc, id, tile, "deleted");
     }
 }
 
@@ -90,10 +90,50 @@ fn released_and_broken_threads_keep_patterns_and_ruby_in_place() {
         let what = format!("{command} of frame {released}");
         assert!(threads(&s).is_empty(), "{what}");
         assert_eq!(text(&s, stays), story, "{what}");
-        assert_pattern_placed(&s, stays, tile, &what);
+        assert_pattern_placed(&s.doc().unwrap().doc, stays, tile, &what);
         let t = text_of(&s.doc().unwrap().doc, NodeId(stays)).unwrap();
         assert_eq!(t.ruby, [vectorcraft_doc::RubySpan::new(base, base + 1, "reading")], "{what}");
     }
+}
+
+/// The text that a last frame has no room for goes to the frame before it, in another space, when the
+/// last frame becomes other art: its pattern stays where it is on the page and its ruby on its
+/// characters.
+#[test]
+fn overset_text_of_a_frame_that_leaves_keeps_its_pattern_and_ruby_in_place() {
+    let (s, a, b, tile) = patterned_thread();
+    let (head, tail) = (text(&s, a), text(&s, b));
+    let word = tail.rfind("story").unwrap();
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let Some(NodeKind::Text(t)) = d.node_mut(NodeId(b)).map(|n| &mut n.kind) else { panic!("not text") };
+    let TextKind::Area { frame } = &mut t.kind else { panic!("not area type") };
+    frame.transform(craft_geom::Affine::scale_non_uniform(1.0, 0.125));
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(word, word + 5, "reading")];
+    refresh_bounds(t);
+    let shown = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), t);
+    assert!((1..word).contains(&shown), "the frame shows {shown} bytes of its text");
+    let was = frames(&d);
+    d.node_mut(NodeId(b)).unwrap().kind = Node::group(NodeId(b), vec![]).kind;
+    leave_threads(&mut d, &was);
+    let t = text_of(&d, NodeId(a)).unwrap();
+    assert_eq!(t.plain_text(), format!("{head}{}", &tail[shown..]));
+    assert_pattern_placed(&d, a, tile, "overset");
+    let start = head.len() + word - shown;
+    assert_eq!(t.ruby, [vectorcraft_doc::RubySpan::new(start, start + 5, "reading")]);
+}
+
+/// A new text for a story whose first frame holds none of it takes the pattern of the frame that does,
+/// where that frame has it on the page.
+#[test]
+fn a_new_story_keeps_the_pattern_of_a_later_frame_in_place() {
+    let (s, a, b, tile) = patterned_thread();
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let Some(NodeKind::Text(t)) = d.node_mut(NodeId(a)).map(|n| &mut n.kind) else { panic!("not text") };
+    t.runs = vec![TextRun::new("", Default::default())];
+    refresh_bounds(t);
+    crate::cmd::textedit::set_story_text(&mut d, NodeId(b), "NEW WORDS").unwrap();
+    assert_eq!(text_of(&d, NodeId(a)).unwrap().plain_text(), "NEW WORDS");
+    assert_pattern_placed(&d, a, tile, "new story");
 }
 
 /// Duplicate Artboard copies the frames of a thread on the artboard as a thread of their own.

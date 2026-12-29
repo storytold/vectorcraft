@@ -8908,8 +8908,7 @@ fn a_new_stroke_on_labels_is_kept_with_the_weight_each_graph_shows() {
     assert!((kept[0] - 1.0).abs() < 1e-6 && (kept[1] - 2.0).abs() < 1e-6, "{kept:?}");
 }
 
-/// A graph keeps a leading within the limits the label's own has, and a gradient that `keepSame` leaves on a label
-/// changes nothing the graph keeps.
+/// A graph keeps a leading within the limits the label's own has, and a stroke weight of 0 given with a stroke.
 #[test]
 fn a_range_style_on_a_label_is_kept_as_the_label_takes_it() {
     let mut s = Session::new();
@@ -8920,9 +8919,25 @@ fn a_range_style_on_a_label_is_kept_as_the_label_takes_it() {
     s.execute("text.setRangeStyle", &json!({"id": q2.0, "leading": -1, "stroke": stroke, "strokeWidth": 0})).unwrap();
     let kept = spec(&s, id).label_styles.categories.unwrap();
     assert_eq!((kept.leading, kept.stroke_width), (Some(0.1), 0.0));
+}
+
+/// A gradient that a label has from edits of parts of its text, which a graph does not keep, is not kept either when
+/// `keepSame` leaves it on the whole label. Without `keepSame` it is.
+#[test]
+fn a_paint_that_keep_same_leaves_on_a_label_is_not_kept_for_its_kind() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    let stroke = json!({"gradient": {"start": [30, 60], "end": [90, 60]}});
+    for start in [0, 1] {
+        s.execute("text.setRangeStyle", &json!({"id": q2.0, "start": start, "end": start + 1, "stroke": stroke})).unwrap();
+    }
     s.execute("text.setRangeStyle", &json!({"id": q2.0, "stroke": stroke, "keepSame": true})).unwrap();
-    assert_eq!(label_run_style(&s, id, "Axes", "Q2").stroke_width, 0.0);
-    assert_eq!(spec(&s, id).label_styles.categories, Some(kept));
+    assert_eq!(spec(&s, id).label_styles.categories, None);
+    s.execute("text.setRangeStyle", &json!({"id": q2.0, "stroke": stroke})).unwrap();
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert!(matches!(&kept.stroke, Paint::Gradient(g) if g.geom.is_none()), "{:?}", kept.stroke);
 }
 
 /// A label with characters that keep their font, because the new one lacks them, leaves the font of its kind alone. The
