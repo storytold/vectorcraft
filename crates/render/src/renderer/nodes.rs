@@ -992,7 +992,8 @@ impl Renderer {
     /// [`Self::snapped_type`] of member `art` on its own grid when it has one. For output, text whose
     /// Rasterize image is moved or copied uses the outline in each place the image is drawn. A text
     /// clipping path takes its grid from the paint that draws its letters. With [`Snapping::painted`], a
-    /// member that its effects draw as an image on white is the box of that image.
+    /// member that its effects draw as an image on white is the box of that image. A member with Crop
+    /// Marks is the object inside them ([`Self::snapped_in_marks`]).
     pub(super) fn snapped_part(
         &mut self,
         snap: &mut Snapping,
@@ -1006,6 +1007,9 @@ impl Renderer {
         let placed = self.placed_letters(snap, (art, source), clip);
         if let Some(letters) = placed.or_else(|| self.placed_in_symbol(snap, (art, source), grid, clip)) {
             return Some(letters);
+        }
+        if !clip && effects::has_outer_crop_marks(art) {
+            return self.snapped_in_marks(snap, (art, source), grid);
         }
         let live = effects::draws_type_live(art);
         let paint;
@@ -1041,6 +1045,30 @@ impl Renderer {
             None => return None,
         };
         self.snapped_type(snap, (art, source), grid)
+    }
+
+    /// [`Self::snapped_part`] of the object that member `art` draws inside its Crop Marks, without the
+    /// marks: its type is drawn as that of an object without them.
+    fn snapped_in_marks(&mut self, snap: &mut Snapping, (art, source): (&Node, &Arc<Node>), grid: (Affine, AntiAlias)) -> Option<Node> {
+        let object = self.kept_in_marks(source).unwrap_or_else(|| Arc::new(effects::without_outer_crop_marks(source)));
+        if effects::has_outer_crop_marks(&object) {
+            return None;
+        }
+        let resolved = snap.symbols.document().inline_resolved_art(&object);
+        let mut shape = self.snapped_part(snap, (resolved.as_ref().unwrap_or(&object), &object), grid, false)?;
+        shape.visible = art.visible;
+        Some(shape)
+    }
+
+    /// The object that `a` was last drawn as inside its Crop Marks ([`effects::crop_marks_art`]), when
+    /// that art is still kept. The grids of its type are kept under this object.
+    fn kept_in_marks(&mut self, a: &Arc<Node>) -> Option<Arc<Node>> {
+        if !effects::has_outer_crop_marks(a) {
+            return None;
+        }
+        let (node, art, ..) = self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp)?;
+        let object = art.children()?.first()?;
+        (Arc::ptr_eq(node, a) && object.id == a.id && !effects::has_outer_crop_marks(object)).then(|| Arc::clone(object))
     }
 
     /// [`Self::snapped_type`] of blend, repeat or intertwine `a`: a group of the objects it draws
@@ -1136,6 +1164,10 @@ impl Renderer {
     /// `c` is the clipping path of that group.
     fn find_grid_of(&mut self, c: &Arc<Node>, view: Affine, found: &mut FoundGrids, clip: bool) {
         if self.find_placed_type(c, view, found, clip) {
+            return;
+        }
+        if !clip && let Some(object) = self.kept_in_marks(c) {
+            self.find_grid_of(&object, view, found, false);
             return;
         }
         let (mut inner, around) = (view, found.anti_alias);

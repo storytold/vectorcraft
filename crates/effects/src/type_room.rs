@@ -30,9 +30,22 @@ pub fn draws_type_live(n: &Node) -> bool {
     !outlines_type(n) && !rasterizes(n)
 }
 
+/// Does a Vector Bevel effect of `n` draw the type in it as facets made from its outlines
+/// ([`crate::vector_bevel_art`])? Not in a group or layer that holds a clipping path, which the effect
+/// leaves as it is.
+fn bevels_type(n: &Node) -> bool {
+    if !crate::has_vector_bevel(n) {
+        return false;
+    }
+    let mut clips = false;
+    n.walk(&mut |c| clips |= c.clipping_path_index().is_some());
+    !clips
+}
+
 /// Do effects that reshape the type in `n`, or perspective, draw it as outlines?
 pub fn outlines_type(n: &Node) -> bool {
     crate::has_geometry(&n.appearance.effects)
+        || bevels_type(n)
         || crate::has_item_geometry(n)
         || crate::has_pathfinder(n)
         || crate::has_revolve(n)
