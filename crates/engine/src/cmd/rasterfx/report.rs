@@ -1,11 +1,11 @@
-//! The PDF export warnings for raster effects whose images the 64 million pixel cap rendered below
-//! the document's raster effects resolution, one per object of the document.
+//! PDF export warns once per object when the 64 million pixel cap or the 32,768 pixel side limit
+//! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Weak};
 
-use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, MaskId, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_render::DecodeFailures;
 
 use super::placed_rasters::PlacedRasters;
@@ -21,7 +21,6 @@ pub(super) struct FlattenReport {
     pub spot_plates: BTreeSet<String>,
     /// The symbols and patterns that only opacity masks show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
-    requested_ppi: f64,
     reductions: Vec<Reduction>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
@@ -31,19 +30,32 @@ pub(super) struct FlattenReport {
     pub staged_images: Vec<ImageBlob>,
     /// The last images that Transform effects place, for copies of the same shape to share.
     pub placed_rasters: PlacedRasters,
+    /// The objects that the placements of images can still add, of the limit on generated objects that
+    /// all the images of the document share.
+    pub placements_left: usize,
     /// Staging leaves the effects, fills and strokes of groups and layers live: in the art of a symbol,
     /// for each instance to apply, and in an object at 0% opacity, which draws none of them.
     pub groups_live: bool,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
-    /// What the distorted Repeaters in the masks and tiles that the flattening bakes may still
-    /// generate.
-    pub repeaters_left: usize,
+    /// What baking may still make of the masks and tiles that the flattening bakes.
+    pub art_left: vectorcraft_render::effects::ArtAllowance,
     /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
     pub blends_lost: BlendLosses,
+    prepared_masks: HashMap<MaskContext, PreparedMask>,
+    mask_order: VecDeque<MaskContext>,
+}
+
+type MaskContext = (MaskId, bool, bool, super::effects::ArtAllowance, super::effects::RasterStagingWork);
+
+struct PreparedMask {
+    // Keep the original allocation alive for as long as its address is a cache key.
+    _source: Weak<Node>,
+    art: Option<Arc<Node>>,
+    losses: (u64, u64, u64),
 }
 
 #[derive(Default)]
@@ -107,7 +119,27 @@ impl SvgPreviews {
 struct Reduction {
     id: NodeId,
     name: Option<String>,
+    requested_ppi: f64,
     achieved_ppi: f64,
+    /// The image size limit met, for the user.
+    limit: &'static str,
+}
+
+/// The limit of [`super::effect_region`] that the reduced `image` met. The sides are rounded up to whole
+/// pixels, so an image reduced for the pixel cap holds at least that many.
+fn limit_met(image: &ImageObject) -> &'static str {
+    if u64::from(image.width) * u64::from(image.height) >= 64_000_000 {
+        "64 million pixel cap"
+    } else {
+        "32,768 pixel limit on each side of an image"
+    }
+}
+
+impl Reduction {
+    /// The achieved resolution as a share of the requested one.
+    fn share(&self) -> f64 {
+        self.achieved_ppi / self.requested_ppi
+    }
 }
 
 impl FlattenReport {
@@ -120,18 +152,20 @@ impl FlattenReport {
             shadow_cache: None,
             spot_plates: Default::default(),
             mask_definitions: Default::default(),
-            requested_ppi: super::effects_scale(doc) * 72.0,
             reductions: vec![],
             own_resolution: Default::default(),
             lost: vec![],
             staged_images: vec![],
             placed_rasters: Default::default(),
+            placements_left: vectorcraft_doc::live::max_generated(),
             groups_live: false,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
-            repeaters_left: vectorcraft_doc::live::MAX_GENERATED,
+            art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
             keeps_live: false,
             blends_lost: Default::default(),
+            prepared_masks: HashMap::new(),
+            mask_order: VecDeque::new(),
         }
     }
 
@@ -140,6 +174,7 @@ impl FlattenReport {
     /// that the source does not. The source definition reports resolution reductions.
     pub fn in_definition<T>(&mut self, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
         self.placed_rasters.clear();
+        self.clear_prepared_masks();
         if !self.mask_definitions.contains(name) {
             return make(self);
         }
@@ -160,6 +195,41 @@ impl FlattenReport {
         self.knocked_out = enclosing;
         self.spot_plates = spot_plates;
         made
+    }
+
+    /// Reuse the result when several separated paint parts draw the same mask. Each pass uses
+    /// fixed definitions. A result with new warnings or changed generation budget stays per use.
+    pub fn prepare_mask(&mut self, mask: &OpacityMask, make: impl FnOnce(&mut Self) -> Option<Node>) -> Option<Arc<Node>> {
+        let with_visibility = |art| Arc::new(Node { visible: mask.art.visible, ..art });
+        if vectorcraft_doc::live::copy_room_limited() {
+            return self.in_mask(make).map(with_visibility);
+        }
+        let work = super::effects::raster_staging_work();
+        let key = (mask.id(), self.groups_live, self.keeps_live, self.art_left, work);
+        if let Some(prepared) = self.prepared_masks.get(&key) {
+            super::effects::replay_raster_staging_losses(prepared.losses);
+            return prepared.art.clone();
+        }
+        let before = (self.checkpoint(), self.art_left, work);
+        let losses = super::effects::raster_staging_losses();
+        let art = self.in_mask(make).map(with_visibility);
+        if before == (self.checkpoint(), self.art_left, super::effects::raster_staging_work()) && !vectorcraft_doc::cancel::is_cancelled() {
+            if self.mask_order.len() == 256
+                && let Some(oldest) = self.mask_order.pop_front()
+            {
+                self.prepared_masks.remove(&oldest);
+            }
+            let after = super::effects::raster_staging_losses();
+            let losses = (after.0.saturating_sub(losses.0), after.1.saturating_sub(losses.1), after.2.saturating_sub(losses.2));
+            self.prepared_masks.insert(key, PreparedMask { _source: Arc::downgrade(&mask.art), art: art.clone(), losses });
+            self.mask_order.push_back(key);
+        }
+        art
+    }
+
+    pub fn clear_prepared_masks(&mut self) {
+        self.prepared_masks.clear();
+        self.mask_order.clear();
     }
 
     pub fn track_svg_previews(&mut self, doc: &Document) {
@@ -228,13 +298,14 @@ impl FlattenReport {
         });
     }
 
-    /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution:
-    /// an image, or a group of images of one resolution. One that [`Self::keep_resolution`] noted
-    /// has the resolution it was asked for.
-    pub fn record(&mut self, original: &Node, image: &Node) {
+    /// Note `image` (made in `doc` for the raster effects of `original`) when the cap lowered its
+    /// resolution below the one it was asked for ([`super::image_scale`]): an image, or a group of
+    /// images of one resolution. One that [`Self::keep_resolution`] noted has the resolution it was
+    /// asked for.
+    pub fn record(&mut self, doc: &Document, original: &Node, image: &Node) {
         if let NodeKind::Group { children, clip: false } = &image.kind {
             if let Some(first) = children.first() {
-                self.record(original, first);
+                self.record(doc, original, first);
             }
         } else if let NodeKind::Image(image) = &image.kind
             && !self.own_resolution.contains(&image.key)
@@ -243,8 +314,10 @@ impl FlattenReport {
             // reflected.
             let [a, b, ..] = image.xf.as_coeffs();
             let achieved_ppi = 72.0 / a.hypot(b);
-            if achieved_ppi + 1e-6 < self.requested_ppi {
-                self.reductions.push(Reduction { id: original.id, name: original.name.clone(), achieved_ppi });
+            let requested_ppi = super::image_scale(doc, original) * 72.0;
+            if achieved_ppi + 1e-6 < requested_ppi {
+                let (id, name) = (original.id, original.name.clone());
+                self.reductions.push(Reduction { id, name, requested_ppi, achieved_ppi, limit: limit_met(image) });
             }
         }
     }
@@ -282,11 +355,15 @@ impl FlattenReport {
         }
     }
 
+    /// A warning for each object with a reduced image, about the image that got the smallest share of
+    /// the resolution it was asked for, and one when images lose a blend mode.
     pub fn warnings(self) -> Vec<String> {
         let mut lowest: Vec<Reduction> = vec![];
         for reduction in self.reductions {
             if let Some(existing) = lowest.iter_mut().find(|r| r.id == reduction.id) {
-                existing.achieved_ppi = existing.achieved_ppi.min(reduction.achieved_ppi);
+                if reduction.share() < existing.share() {
+                    *existing = reduction;
+                }
             } else {
                 lowest.push(reduction);
             }
@@ -299,8 +376,8 @@ impl FlattenReport {
                     Some(name) => format!("{} ({name})", r.id.0),
                     None => r.id.0.to_string(),
                 };
-                let (requested, achieved) = (self.requested_ppi, r.achieved_ppi);
-                format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the 64 million pixel cap")
+                let (requested, achieved, limit) = (r.requested_ppi, r.achieved_ppi, r.limit);
+                format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the {limit}")
             })
             .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
             .collect()
@@ -311,7 +388,49 @@ impl FlattenReport {
 mod tests {
     use super::*;
     use craft_geom::Affine;
-    use vectorcraft_doc::ImageObject;
+
+    #[test]
+    fn mask_preparation_reuses_only_results_in_the_same_context() {
+        let mask = OpacityMask::new(Node::group(NodeId(2), vec![]), true);
+        let doc = Document::new(10.0, 10.0);
+        let mut report = FlattenReport::new(Which::All, &doc);
+        let prepare = |_: &mut FlattenReport| Some(Node::group(NodeId(3), vec![]));
+        let first = report.prepare_mask(&mask, prepare).unwrap();
+        let shared = report.prepare_mask(&mask, |_| panic!("identical mask prepared twice")).unwrap();
+        assert!(Arc::ptr_eq(&first, &shared));
+
+        report.groups_live = true;
+        let limited = report
+            .prepare_mask(&mask, |report| {
+                report.art_left = super::super::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated() - 1);
+                Some(Node::group(NodeId(4), vec![]))
+            })
+            .unwrap();
+        assert_eq!(limited.id, NodeId(4));
+        let retry = report.prepare_mask(&mask, prepare).unwrap();
+        assert_eq!(retry.id, NodeId(3));
+        assert!(!Arc::ptr_eq(&retry, &first));
+
+        let (limited, _) =
+            vectorcraft_doc::live::with_copy_room(10, || report.prepare_mask(&mask, |_| Some(Node::group(NodeId(5), vec![]))).unwrap());
+        assert_eq!(limited.id, NodeId(5));
+    }
+
+    #[test]
+    fn a_shared_mask_reports_the_same_staging_loss_for_each_use() {
+        let mask = OpacityMask::new(Node::group(NodeId(2), vec![]), true);
+        let doc = Document::new(10.0, 10.0);
+        let mut report = FlattenReport::new(Which::All, &doc);
+        let (group_losses, _, refusals) = super::super::effects::raster_staging_losses();
+        let first = report.prepare_mask(&mask, |_| {
+            super::super::effects::replay_raster_staging_losses((1, 0, 2));
+            None
+        });
+        let second = report.prepare_mask(&mask, |_| panic!("unchanged staging allowance must reuse the mask"));
+        assert!(first.is_none() && second.is_none());
+        assert_eq!(super::super::effects::raster_staging_losses().0, group_losses + 2);
+        assert_eq!(super::super::effects::raster_staging_losses().2, refusals + 4);
+    }
 
     fn image(ppi: f64) -> Node {
         Node::new(
@@ -348,7 +467,7 @@ mod tests {
                 vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() },
             );
             report.record_lost(&source, before);
-            report.record(&source, &image(36.0));
+            report.record(&doc, &source, &image(36.0));
         });
         assert!(matches!(&report.lost[..], [(id, loss)] if *id == source.id && loss.any()));
         assert!(report.warnings().is_empty());
@@ -362,12 +481,32 @@ mod tests {
         let mut report = FlattenReport::new(Which::All, &doc);
 
         for ppi in [1800.0, 1200.0, 1500.0] {
-            report.record(original, &image(ppi));
+            report.record(&doc, original, &image(ppi));
         }
 
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("achieved 1200.0 ppi"), "{:?}", warnings);
+    }
+
+    /// The fills and strokes of one object can ask for different resolutions. Its warning gives the
+    /// request and the result of the image that got the smallest share of its resolution.
+    #[test]
+    fn the_image_reduced_the_most_is_reported_with_the_resolution_it_asked_for() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        let plain = Node::group(NodeId(7), vec![]);
+        let mut fine = plain.clone();
+        let params = serde_json::json!({"useDocumentResolution": false, "resolution": 600});
+        fine.appearance.effects = vec![vectorcraft_doc::Effect { id: super::super::effects::RASTERIZE.into(), params, visible: true }];
+        for order in [[(&plain, 60.0), (&fine, 100.0)], [(&fine, 100.0), (&plain, 60.0)]] {
+            let mut report = FlattenReport::new(Which::All, &doc);
+            for (original, ppi) in order {
+                report.record(&doc, original, &image(ppi));
+            }
+            let warnings = report.warnings();
+            assert!(matches!(&warnings[..], [w] if w.contains("requested 600.0 ppi, achieved 100.0 ppi")), "{warnings:?}");
+        }
     }
 
     /// A Transform effect after a Rasterize effect can turn or reflect the image.
@@ -383,7 +522,7 @@ mod tests {
                 let NodeKind::Image(placed) = &mut image.kind else { panic!("an image") };
                 placed.xf = map * placed.xf;
                 let mut report = FlattenReport::new(Which::All, &doc);
-                report.record(original, &image);
+                report.record(&doc, original, &image);
                 report.warnings()
             };
             assert_eq!(warnings(300.0), Vec::<String>::new(), "{map:?}");
@@ -399,7 +538,7 @@ mod tests {
         let generated = Node::group(NodeId(998), vec![]);
         let mut report = FlattenReport::new(Which::All, &doc);
 
-        report.record(&generated, &image(36.0));
+        report.record(&doc, &generated, &image(36.0));
         report.attribute_since((0, 0), original);
 
         let warnings = report.warnings();
@@ -418,8 +557,8 @@ mod tests {
         original.name = Some("Logo".into());
         let mut report = FlattenReport::new(Which::All, &doc);
 
-        report.record(&other, &image(150.0));
-        report.record(&Node::group(id, vec![]), &image(72.0));
+        report.record(&doc, &other, &image(150.0));
+        report.record(&doc, &Node::group(id, vec![]), &image(72.0));
         report.attribute_since((0, 0), &original);
 
         let warnings = report.warnings();
@@ -436,8 +575,8 @@ mod tests {
         named.name = Some("Logo".into());
         let unnamed = Node::group(NodeId(8), vec![]);
         let mut report = FlattenReport::new(Which::All, &doc);
-        report.record(&named, &image(72.0));
-        report.record(&unnamed, &image(150.0));
+        report.record(&doc, &named, &image(72.0));
+        report.record(&doc, &unnamed, &image(150.0));
         assert_eq!(
             report.warnings(),
             [

@@ -139,8 +139,13 @@ fn pages(pdf: &[u8]) -> usize {
 /// The texts the whole window paints, with where each is drawn, once the open dialog has faded in (each frame is a
 /// quarter second on).
 fn window_texts(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
+    window_texts_in(app, egui::vec2(1400.0, 1000.0))
+}
+
+/// [`window_texts`] in a window of `size`.
+fn window_texts_in(app: &mut VectorcraftApp, size: egui::Vec2) -> Vec<(String, egui::Rect)> {
     let ctx = ctx(app);
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
     let start = ctx.input(|input| input.time);
     let mut texts = vec![];
     for k in 1..=4 {

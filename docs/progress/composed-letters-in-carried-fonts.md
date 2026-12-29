@@ -1,0 +1,1 @@
+A letter typed with a combining mark keeps its font if the font has the composed letter, even if it has no glyph for the mark. This applies to `.ai` import with fonts the file carries, threaded type in those fonts, PSD type layers, and font list samples. PSD type layers leave out empty runs.

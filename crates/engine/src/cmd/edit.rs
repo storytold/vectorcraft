@@ -772,18 +772,23 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
         return s.cancel_interaction();
     }
     let typing = typing_in_progress(s);
-    match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
+    // The preview applied again here still draws what the tool drew.
+    let by_tool = s.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_preview);
+    let outer = s.set_drawn_by_hand(by_tool);
+    let settled = match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     s.note_settled_warning(w);
                 }
-                s.commit_interaction()?
+                s.commit_interaction()
             }
-            Err(_) => s.cancel_interaction()?,
+            Err(_) => s.cancel_interaction(),
         },
-        None => s.commit_interaction()?,
-    }
+        None => s.commit_interaction(),
+    };
+    s.set_drawn_by_hand(outer);
+    settled?;
     if typing {
         s.set_tool_option("endTyping", &Value::Bool(true));
     }
@@ -801,20 +806,21 @@ pub(crate) struct Unrecorded {
     export_settings: serde_json::Map<String, Value>,
     brush: Option<Value>,
     symbol: Option<Value>,
-    options: [bool; 5],
-    plane: Plane,
+    perspective: Option<([bool; 5], Plane)>,
 }
 
 impl Unrecorded {
     pub(crate) fn of(d: &Document) -> Self {
-        let g = PerspectiveGrid::current(d);
+        let perspective = PerspectiveGrid::unreadable(d).is_none().then(|| {
+            let g = PerspectiveGrid::current(d);
+            ([g.visible, g.locked, g.lock_station, g.snap, g.rulers], g.plane)
+        });
         Unrecorded {
             grid: d.grid.clone(),
             export_settings: d.export_settings.clone(),
             brush: d.unknown.get(vectorcraft_brush::CURRENT_KEY).cloned(),
             symbol: d.unknown.get(super::brushsym::CURRENT_SYMBOL).cloned(),
-            options: [g.visible, g.locked, g.lock_station, g.snap, g.rulers],
-            plane: g.plane,
+            perspective,
         }
     }
 
@@ -829,14 +835,23 @@ impl Unrecorded {
             export_settings: pick(&back.export_settings, &step.export_settings, &self.export_settings),
             brush: pick(&back.brush, &step.brush, &self.brush),
             symbol: pick(&back.symbol, &step.symbol, &self.symbol),
-            options: std::array::from_fn(|i| pick(&back.options[i], &step.options[i], &self.options[i])),
-            plane: pick(&back.plane, &step.plane, &self.plane),
+            perspective: match (back.perspective, step.perspective, self.perspective) {
+                (Some((back_options, back_plane)), Some((step_options, step_plane)), Some((now_options, now_plane))) => Some((
+                    std::array::from_fn(|i| pick(&back_options[i], &step_options[i], &now_options[i])),
+                    pick(&back_plane, &step_plane, &now_plane),
+                )),
+                _ => back.perspective,
+            },
         }
     }
 
     /// This state as `d` can have it: a current brush or symbol that `d` does not hold is as in `back`,
     /// the state that comes with `d`.
+    /// An unreadable grid has no view state to carry over.
     pub(crate) fn held_by(mut self, d: &Document, back: &Self) -> Self {
+        if self.perspective.is_none() || back.perspective.is_none() {
+            self.perspective = back.perspective;
+        }
         if self.brush != back.brush && self.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
             self.brush = back.brush.clone();
         }
@@ -873,11 +888,13 @@ pub(crate) fn put_unrecorded(want: Unrecorded, d: &mut Arc<Document>) {
             None => m.unknown.remove(key),
         };
     }
-    if (want.options, want.plane) != (back.options, back.plane) {
+    if let Some((options, plane)) = want.perspective
+        && want.perspective != back.perspective
+    {
         let mut g = PerspectiveGrid::current(m);
-        [g.visible, g.locked, g.lock_station, g.snap, g.rulers] = want.options;
-        if g.plane != want.plane {
-            g.plane = want.plane;
+        [g.visible, g.locked, g.lock_station, g.snap, g.rulers] = options;
+        if g.plane != plane {
+            g.plane = plane;
             g.inferred = None;
         }
         g.keep_positioning_valid();
@@ -1804,21 +1821,11 @@ fn clear_with(s: &mut Session, p: &Value, picks: &[PointPicks]) -> Result<Value>
     super::oncanvas::holding(s, picks.iter().map(|(id, _)| *id), |s| {
         s.edit("Clear", |d, sel| {
             remove_point_picks(d, picks)?;
-            let clipped = clipped_ancestors(d, ids.iter().copied());
-            let emptied = if keep_empty { Vec::new() } else { emptied_compounds(d, &ids) };
-            // A compound path inside another emptied one leaves with it.
-            let outer: Vec<NodeId> = emptied
-                .iter()
-                .copied()
-                .filter(|p| !d.ancestry(*p).unwrap_or_default().iter().rev().skip(1).any(|a| emptied.binary_search(a).is_ok()))
-                .collect();
-            d.remove_many(&ids)?;
-            d.remove_many(&outer)?;
+            remove_objects(d, &ids, keep_empty)?;
             if with_guides {
                 let gone = sel.guides.clone();
                 d.retain_guides(sel, |g| !g.id.is_some_and(|id| gone.contains(&id)));
             }
-            release_empty_clips(d, clipped);
             if is_explicit {
                 sel.remove_all(ids.iter().copied());
                 sel.prune(d);
@@ -1830,6 +1837,23 @@ fn clear_with(s: &mut Session, p: &Value, picks: &[PointPicks]) -> Result<Value>
         })
     })?;
     ok()
+}
+
+/// Remove the objects `ids`, none of them inside another, from `d`. A clipping mask left without its clipping path is
+/// released. The compound paths left without members ([`emptied_compounds`]) are removed too, unless `keep_empty`.
+pub(super) fn remove_objects(d: &mut Document, ids: &[NodeId], keep_empty: bool) -> Result<()> {
+    let clipped = clipped_ancestors(d, ids.iter().copied());
+    let emptied = if keep_empty { Vec::new() } else { emptied_compounds(d, ids) };
+    // A compound path inside another emptied one leaves with it.
+    let outer: Vec<NodeId> = emptied
+        .iter()
+        .copied()
+        .filter(|p| !d.ancestry(*p).unwrap_or_default().iter().rev().skip(1).any(|a| emptied.binary_search(a).is_ok()))
+        .collect();
+    d.remove_many(ids)?;
+    d.remove_many(&outer)?;
+    release_empty_clips(d, clipped);
+    Ok(())
 }
 
 /// The compound paths that deleting the objects `ids` together leaves with no members, sorted by

@@ -54,6 +54,8 @@ pub struct Interaction {
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// The art drawn or changed by the current stroke preview.
+    pub(crate) preview_stroke_art: Option<NodeId>,
     /// Whether the stored matrix should report pixel alignment when reapplied.
     pub(crate) preview_warn_on_snap: bool,
     /// The preview is queued for release rather than already applied.
@@ -194,6 +196,17 @@ impl Interaction {
     /// preview on show as it was.
     pub(crate) fn taken_back(&self, rollbacks: u64) -> u64 {
         rollbacks.saturating_sub(self.resumed_rollbacks)
+    }
+
+    /// Sends the coordinates of the tool's preview as the canvas's (`drawn`) when the baseline that replaced the one it
+    /// was made for draws an object it edits away from where it is stored. The tool gives the points the user sees, and
+    /// leaves `drawn` out while both places are the same.
+    pub(crate) fn keep_preview_on_canvas(&mut self) {
+        if self.tool_preview
+            && let Some((cmd, params)) = &mut self.preview
+        {
+            crate::cmd::oncanvas::mark_drawn(cmd, params, &self.doc, &self.selection);
+        }
     }
 
     /// Whether the preview on show is of character settings for new type.

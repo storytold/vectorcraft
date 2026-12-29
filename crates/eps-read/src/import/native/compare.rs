@@ -282,6 +282,9 @@ struct Page {
     /// rendering of the style there, the layers VectorCraft's live effects, and the two aren't
     /// held to look alike.
     restyled: Vec<Rect>,
+    /// Where type of the page that the layers have as outlines lies, and those outlines, in its pixels
+    /// ([`PageView::outlined`]).
+    outlined: Vec<Rect>,
     /// The column and row of its pixels that its move ([`Self::region`]) took partly off its area,
     /// where the layers can draw a neighboring artboard's art and the page the space between pages:
     /// they count as alike.
@@ -322,7 +325,7 @@ impl Page {
             d if d < -1e-6 => edges.push(Rect::new(0.0, hf - 1.0, wf, hf)),
             _ => {}
         }
-        Self { drawn, page_type, restyled: vec![], edges, page_marks, scale, size: (ra.width(), ra.height()), region }
+        Self { drawn, page_type, restyled: vec![], outlined: vec![], edges, page_marks, scale, size: (ra.width(), ra.height()), region }
     }
 
     /// The pixels that count as alike: the restyled looks' and the edges'.
@@ -334,8 +337,8 @@ impl Page {
     /// type, in the page's pixels. With `reflow` (`b`'s type laid out again from the file's text),
     /// type counts as type only where both have something: `b`'s where the page has type or draws
     /// anything in at least [`MARKED`] of it, the page's where at least half of it lies where `b` has
-    /// a text object, shown or not, or a placed file, including those in symbol instances.
-    /// Elsewhere it is art the other lacks.
+    /// a text object, shown or not, or a placed file, including those in symbol instances, or has the
+    /// type as outlines ([`Self::outlined`]). Elsewhere it is art the other lacks.
     fn counted_type(&self, b: &Document, rb: Rect, reflow: bool, flowed: &[Rect]) -> Vec<Rect> {
         let mut areas = vec![];
         type_areas(b, rb, self.scale, &mut areas);
@@ -354,11 +357,17 @@ impl Page {
             }));
             let on_layers = shares(&in_areas(&texts, w, h), w, h, &self.page_type);
             areas.extend(self.page_type.iter().zip(on_layers).filter(|(_, share)| *share >= 0.5).map(|(r, _)| *r));
+            areas.extend(&self.outlined);
         } else {
             areas.extend(&self.page_type);
         }
         areas
     }
+}
+
+/// `r` in the pixels of `region` drawn at `scale`.
+fn in_pixels(r: Rect, region: Rect, scale: f64) -> Rect {
+    Rect::new((r.x0 - region.x0) * scale, (r.y0 - region.y0) * scale, (r.x1 - region.x0) * scale, (r.y1 - region.y0) * scale)
 }
 
 /// `rb`, or when its sides are within half a point of `size` (a page area's, as an artboard taken for
@@ -581,6 +590,8 @@ pub(super) struct PageView {
     samples: u32,
     layers: Box<vectorcraft_render::Renderer>,
     flowed_paths: FlowedPaths,
+    /// Outlined type areas in the layers' coordinates for comparison beyond the page.
+    outlined: Vec<Rect>,
     /// As the frame's.
     non_printing: bool,
     /// Is the page in CMYK?
@@ -643,6 +654,7 @@ impl PageView {
             samples,
             layers: new_renderer(),
             flowed_paths: FlowedPaths::default(),
+            outlined: vec![],
             non_printing: frame.non_printing,
             cmyk: frame.page.color_mode == ColorMode::Cmyk,
             reflow: false,
@@ -758,6 +770,18 @@ impl PageView {
         for (i, page) in self.pages.iter_mut().enumerate() {
             let (s, region) = (page.scale, if i == 0 { region } else { page.region });
             page.restyled = self.left_out.iter().map(|r| in_pixels(*r, region, s)).collect();
+        }
+        self.drawn.clear();
+    }
+
+    /// Counts outlined type areas as type when comparing reflowed text. Each page gets the areas
+    /// that touch its region, converted to its pixels.
+    pub(super) fn outlined(&mut self, areas: &[Rect], region: Rect) {
+        self.outlined.clear();
+        self.outlined.extend_from_slice(areas);
+        for (i, page) in self.pages.iter_mut().enumerate() {
+            let region = if i == 0 { region } else { page.region };
+            page.outlined = areas.iter().filter(|r| region.overlaps(**r)).map(|r| in_pixels(*r, region, page.scale)).collect();
         }
         self.drawn.clear();
     }
@@ -1067,9 +1091,9 @@ fn colour_share(x: &vectorcraft_render::Rendered, y: &vectorcraft_render::Render
 
 /// How `a` on `ra` and `b` on `rb` (rectangles of the same size) draw differently ([`compared`]),
 /// for a region other than the page's ([`PageView`] draws that one once), away from the areas
-/// `left_out` of `b`.
+/// `left_out` of `b`. The areas `outlined` of `b` count as type.
 #[inline(never)]
-fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect, left_out: &[Rect]) -> Difference {
+fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect, left_out: &[Rect], outlined: &[Rect]) -> Difference {
     let scale = compare_scale(ra);
     // A renderer each: the two documents' images can share their keys and not their pixels.
     let samples = comparison_samples(a);
@@ -1078,15 +1102,9 @@ fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect, left_out: &[Rect])
     let mut areas = vec![];
     type_areas(a, ra, scale, &mut areas);
     type_areas(b, rb, scale, &mut areas);
+    areas.extend(outlined.iter().map(|r| in_pixels(*r, rb, scale)));
     let left_out: Vec<Rect> = left_out.iter().map(|r| in_pixels(*r, rb, scale)).collect();
     compared(&x, &y, &areas, &left_out)
-}
-
-/// `area` of a document in the pixels of its drawing of `region` at `scale`.
-fn in_pixels(area: Rect, region: Rect, scale: f64) -> Rect {
-    let x = |v: f64| (v - region.x0) * scale;
-    let y = |v: f64| (v - region.y0) * scale;
-    Rect::new(x(area.x0), y(area.y0), x(area.x1), y(area.y1))
 }
 
 /// The raster of one visible page, reused while weighing its candidate artboards.
@@ -1444,7 +1462,8 @@ fn difference_from_page(frame: &Frame<'_>, view: &mut PageView, layered: &Docume
     // The page and the art the layers print beyond it, each in its own document's place.
     let all = frame.rect.union(art);
     let (dx, dy) = (frame.page_rect.x0 - frame.rect.x0, frame.page_rect.y0 - frame.rect.y0);
-    diff.max(difference(frame.page, Rect::new(all.x0 + dx, all.y0 + dy, all.x1 + dx, all.y1 + dy), page_layers, all, &view.left_out))
+    let page = Rect::new(all.x0 + dx, all.y0 + dy, all.x1 + dx, all.y1 + dy);
+    diff.max(difference(frame.page, page, page_layers, all, &view.left_out, &view.outlined))
 }
 
 /// Do the layers' art and the page's own look alike (where the page holds all the art that prints,
@@ -1603,7 +1622,7 @@ mod tests {
         let mut comparison = PageComparison::new(&visible, page[0], &layers);
         for board in [boards[0], boards[1], boards[2], boards[0]] {
             let printed = as_printed(&layers);
-            let fresh = difference(&visible, page[0], printed.as_deref().unwrap_or(&layers), board, &[]).any;
+            let fresh = difference(&visible, page[0], printed.as_deref().unwrap_or(&layers), board, &[], &[]).any;
             let reused = comparison.difference(board);
             assert_eq!(reused, fresh, "candidate at {board:?} ranks as with a fresh renderer");
         }
@@ -1776,6 +1795,25 @@ mod tests {
             says_hidden: true,
             lines: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn whole_page_comparison_counts_outline_areas_as_type() {
+        let page = Document::new(100.0, 100.0);
+        let mut layers = page.clone();
+        let layer = layers.layers[0].id;
+        let outline = Rect::new(-20.0, 30.0, -10.0, 40.0);
+        square(&mut layers, layer, outline);
+        let mut frame = Frame::alone(&page, page.artboards[0].rect);
+        frame.whole = true;
+        let mut view = PageView::new(&frame).with_reflow(true);
+        let before = difference_from_page(&frame, &mut view, &layers, true);
+        assert!(before.art > 0.0);
+
+        view.outlined(&[outline.inflate(1.0, 1.0)], frame.rect);
+        let after = difference_from_page(&frame, &mut view, &layers, true);
+        assert_eq!(after.any, before.any);
+        assert!(after.art < before.art && after.typed > before.typed);
     }
 
     /// Type on a template layer, or at 0% opacity by the layer around it, isn't on the page: a

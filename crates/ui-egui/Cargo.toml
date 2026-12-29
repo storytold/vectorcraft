@@ -27,7 +27,6 @@ craft = { workspace = true, features = [
     "ui",
     # The framework's stack uses egui's own default faces, which egui's `default_fonts` below embeds already.
     "ui-egui_fonts",
-    "artcraft-ui",
     "automation",
     "cms",
     "color-ui",
@@ -108,24 +107,13 @@ tempfile = "3"
 # server and the Agents page of Preferences (`automation-agents`), and the default agent folder (`control-agents`).
 # The Craft apps' shared font store with its built-in font list (`src/font_downloads.rs`).
 # The user's font library, read only (`font-marks`, `src/font_library.rs`).
-# The ArtCraft account service and the Craft apps' shared sign-in (`src/artcraft_account/desktop.rs`).
-# Pictures made at ArtCraft, with their records on this computer (`src/artcraft_generate/desktop.rs`).
-craft = { workspace = true, features = [
-    "dialogs",
-    "update",
-    "artcraft-account",
-    "artcraft-account-generate",
-    "automation-agents",
-    "control-agents",
-    "font-store-bundled-index",
-    "font-marks",
-    "suite-account",
-] }
+craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "control-agents", "font-store-bundled-index", "font-marks"] }
 # The local date and time the status bar's Date and Time readout shows (`chrono::Local`). Already in
 # Cargo.lock with the time-zone crates `clock` uses.
 chrono = { workspace = true, features = ["clock"] }
 # The USB, serial, network and file ports the Cut dialog's Send sends a job through.
 vectorcraft-cut = { workspace = true, features = ["device"] }
+vectorcraft-quicklook = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The status bar's Date and Time readout reads the page's clock with this crate in the web build. It

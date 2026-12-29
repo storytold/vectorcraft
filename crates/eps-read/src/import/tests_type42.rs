@@ -6,11 +6,12 @@
 //! `ashow`, `widthshow` and `xshow` entries of chapter 8) is kept on live type as tracking. The
 //! fonts are written from scratch around the bundled Source Sans 3.
 
+use skrifa::raw::TableProvider;
 use skrifa::{FontRef, MetadataProvider};
 use vectorcraft_doc::{NodeKind, TextObject};
 
-use super::tests::{all, read};
-use super::tests_composite::{FONT, glyph, sfnts};
+use super::tests::{all, bounds, read};
+use super::tests_composite::{FONT, glyph, sfnts, sfnts_of};
 
 /// A program defining Type 42 font `/Plain42` whose `Encoding` gives codes 1 to `names.len()`
 /// glyph names `/g1`, `/g2`… mapped through `CharStrings` to the glyph of each of `glyphs`.
@@ -131,6 +132,47 @@ fn type_in_a_carried_type42_font_draws_with_the_files_glyphs() {
     assert!((o[1] - o[0] - 50.0 * wh).abs() < 0.05, "{o:?}");
 }
 
+/// A string with a glyph too large for the font kept from the file is drawn as outlines, also after
+/// type in that font. Its other characters still come in as type in strings without that glyph.
+#[test]
+fn a_string_with_a_glyph_the_kept_font_cannot_write_is_drawn_as_outlines() {
+    let source = FontRef::new(FONT).unwrap();
+    // At 45 units per em, I still fits the kept font, but the wider W exceeds its coordinate limit.
+    let mut head = source.table_data(skrifa::Tag::new(b"head")).unwrap().as_bytes().to_vec();
+    head[18..20].copy_from_slice(&45u16.to_be_bytes());
+    let program = vectorcraft_text::test_fonts::with_tables(FONT, &[(b"head", Some(head))]).unwrap();
+    let font = font_of(&sfnts_of(&program), &[glyph('I').0, glyph('W').0]);
+    for (shown, text, outlines) in [
+        ("10 20 moveto (\\001\\002) show", "", 2),
+        ("10 20 moveto (\\001) show 10 200 moveto (\\001\\002) show", "I", 2),
+        ("10 20 moveto (\\001\\002) show 10 200 moveto (\\001) show", "I", 2),
+    ] {
+        let r = read(&format!("{font} /Plain42 findfont 4 scalefont setfont {shown}"));
+        let texts = texts(&r);
+        assert_eq!(texts.iter().map(TextObject::plain_text).collect::<String>(), text, "{shown}: {:?}", r.warnings);
+        assert_eq!(texts.iter().filter(|t| t.file_fonts.is_none()).count(), 0, "{shown}: the type is in the font kept from the file");
+        let paths = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!(paths, outlines, "{shown}");
+    }
+}
+
+#[test]
+fn a_glyph_with_an_advance_the_kept_font_cannot_write_is_drawn_as_outlines() {
+    let source = FontRef::new(FONT).unwrap();
+    let (i, _) = glyph('I');
+    assert!(i < u32::from(source.hhea().unwrap().number_of_h_metrics()));
+    let mut hmtx = source.table_data(skrifa::Tag::new(b"hmtx")).unwrap().as_bytes().to_vec();
+    let offset = i as usize * 4;
+    hmtx[offset..offset + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+    let program = vectorcraft_text::test_fonts::with_tables(FONT, &[(b"hmtx", Some(hmtx))]).unwrap();
+    let font = font_of(&sfnts_of(&program), &[i]);
+    let r = read(&format!("{font} /Plain42 findfont 4 scalefont setfont 10 20 moveto (\\001) show (\\001) show"));
+    assert!(texts(&r).is_empty());
+    let paths: Vec<_> = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).map(|n| bounds(n)).collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!((paths[1].x0 - paths[0].x0 - 65.535 * 4.0).abs() < 0.01, "{paths:?}");
+}
+
 /// A program that shows `ch`, a box `width` wide, in a font program of its own for `/Plain42`
 /// with license flags `fs_type`, `y` up the page.
 fn boxed_in_plain42(ch: char, width: f64, fs_type: u16, y: u32) -> String {
@@ -151,21 +193,20 @@ fn boxed_in_plain42(ch: char, width: f64, fs_type: u16, y: u32) -> String {
 /// take, which is drawn as outlines, or that shows only spaces leaves the flags as they were.
 #[test]
 fn two_type42_programs_of_one_font_keep_the_stricter_license() {
-    use vectorcraft_text::embed::Embedding;
-
-    let (editable, restricted, whole) = (0x0008, 0x0002, 0x0100);
+    let (editable, print_only, restricted, whole) = (0x0008, 0x0004, 0x0002, 0x0100);
     for (first, second, shown, outlined, want) in [
-        (('H', 400.0, editable), ('I', 300.0, restricted), "HI", 0, Embedding::Forbidden),
-        (('H', 400.0, restricted), ('I', 300.0, editable), "HI", 0, Embedding::Forbidden),
-        (('H', 400.0, editable), ('I', 300.0, whole), "HI", 0, Embedding::Whole),
-        (('H', 400.0, editable), ('I', 300.0, editable), "HI", 0, Embedding::Subset),
+        (('H', 400.0, editable), ('I', 300.0, restricted), "HI", 0, restricted),
+        (('H', 400.0, restricted), ('I', 300.0, editable), "HI", 0, restricted),
+        (('H', 400.0, editable), ('I', 300.0, print_only), "HI", 0, print_only),
+        (('H', 400.0, editable), ('I', 300.0, whole), "HI", 0, editable | whole),
+        (('H', 400.0, editable), ('I', 300.0, editable), "HI", 0, editable),
         // The glyph the kept font has already.
-        (('H', 400.0, editable), ('H', 400.0, restricted), "HH", 0, Embedding::Forbidden),
+        (('H', 400.0, editable), ('H', 400.0, restricted), "HH", 0, restricted),
         // Another glyph for its character.
-        (('H', 400.0, editable), ('H', 300.0, restricted), "H", 1, Embedding::Subset),
+        (('H', 400.0, editable), ('H', 300.0, restricted), "H", 1, editable),
         // Nothing but a space, after the type and before it.
-        (('H', 400.0, editable), (' ', 300.0, restricted), "H", 0, Embedding::Subset),
-        ((' ', 300.0, restricted), ('H', 400.0, editable), "H", 0, Embedding::Subset),
+        (('H', 400.0, editable), (' ', 300.0, restricted), "H", 0, editable),
+        ((' ', 300.0, restricted), ('H', 400.0, editable), "H", 0, editable),
     ] {
         let program = |(ch, width, fs_type), y| boxed_in_plain42(ch, width, fs_type, y);
         let r = read(&(program(first, 10) + &program(second, 55)));
@@ -177,7 +218,7 @@ fn two_type42_programs_of_one_font_keep_the_stricter_license() {
             texts.iter().flat_map(|t| &t.file_fonts.as_ref().unwrap().fonts).map(|f| f.key.as_str()).collect();
         let [key] = keys.into_iter().collect::<Vec<_>>()[..] else { panic!("{shown}: one font is kept for both programs") };
         let face = vectorcraft_text::FontDb::global().keep_file_font(&r.document.images[key]).unwrap();
-        assert_eq!(face.embedding(), want, "{shown}");
+        assert_eq!(face.fs_type(), want, "{first:?} {second:?}");
     }
 }
 
@@ -326,13 +367,18 @@ fn moves_past_the_range_of_tracking_start_type_of_their_own() {
         let far = gap(show);
         assert!((far - want).abs() < 0.05, "{show}: {far} {want}");
     }
-    let r = read("/Helvetica findfont 2 scalefont setfont 50 20 moveto { pop pop 30 0 rmoveto currentpoint 2 2 rectfill } (AB) kshow");
-    let kinds: Vec<bool> = all(&r.document)
-        .iter()
-        .filter(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Path { .. }))
-        .map(|n| matches!(n.kind, NodeKind::Text(_)))
-        .collect();
-    assert_eq!(kinds, [true, true, false]);
+    // Moves along the baseline, and off it.
+    for off in [0, 6] {
+        let r = read(&format!(
+            "/Helvetica findfont 2 scalefont setfont 50 20 moveto {{ pop pop 30 {off} rmoveto currentpoint 2 2 rectfill }} (AB) kshow"
+        ));
+        let kinds: Vec<bool> = all(&r.document)
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Path { .. }))
+            .map(|n| matches!(n.kind, NodeKind::Text(_)))
+            .collect();
+        assert_eq!(kinds, [true, true, false], "{off}");
+    }
     // The type keeps the color it was shown in, whatever the procedure sets.
     let set = "/Helvetica findfont 2 scalefont setfont 0 0 1 setrgbcolor 50 20 moveto";
     let fills = |show: &str| -> Vec<_> { texts(&read(&format!("{set} {show}"))).iter().map(|t| t.runs[0].style.fill.clone()).collect() };
@@ -376,6 +422,26 @@ fn kshow_procedures_kern_live_type() {
         .map(|n| matches!(n.kind, NodeKind::Text(_)))
         .collect();
     assert_eq!(kinds, [true, false]);
+}
+
+#[test]
+fn kshow_off_the_baseline_uses_each_letters_paint_and_matrix() {
+    let set = "/Helvetica findfont 20 scalefont setfont 0 0 1 setrgbcolor 20 40 moveto";
+    let adjust = "1 0 0 setrgbcolor 2 1 scale 0 6 rmoveto";
+    let separate = read(&format!("{set} (A) show {adjust} (B) show"));
+    let together = read(&format!("{set} {{ pop pop {adjust} }} (AB) kshow"));
+    let expected = texts(&separate);
+    let actual = texts(&together);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(actual.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["A", "B"]);
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.first_style().fill, expected.first_style().fill);
+        let a = actual.xf.as_coeffs();
+        let b = expected.xf.as_coeffs();
+        for (n, (x, y)) in a.into_iter().zip(b).enumerate() {
+            assert!((x - y).abs() < 1e-6, "{n}: {a:?} vs {b:?}");
+        }
+    }
 }
 
 /// Characters the installed font would join in a ligature (`fi`) keep the places the file gives

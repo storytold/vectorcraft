@@ -1651,6 +1651,20 @@ pub struct RepeatSpec {
     pub source: Vec<Arc<Node>>,
 }
 
+/// Repeater boundary `boundary` as the path `path` filled by `rule`. A path or compound path keeps all its
+/// attributes. Type, an image or other art keeps those that every object has, its opacity mask and its
+/// attributes note, and loses the ones that belong to its kind, such as an image's distortion.
+fn as_area(boundary: &Node, path: craft_geom::PathData, rule: FillRule) -> Node {
+    let mut area = boundary.clone();
+    area.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+    if !matches!(boundary.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        let extras = boundary.extras();
+        let (mask, attrs) = (extras.mask.clone(), extras.attrs.clone());
+        *area.extras_mut() = crate::node::NodeExtras { mask, attrs, ..Default::default() };
+    }
+    area
+}
+
 /// Most instances a Repeat makes in all, those of the Repeats nested in its source included: as
 /// many as one 500 × 500 grid, the budget [`PatternDef::offsets_covering`] also keeps.
 const MAX_REPEAT_INSTANCES: usize = 250_000;
@@ -2717,6 +2731,12 @@ fn resets_envelope_frame(content: &[Arc<Node>], transform: Affine) -> bool {
 /// `interrupted` when a nested layout or the shared measurement allowance stopped early; the
 /// bounds returned at the document's own axes are then the nested layouts' estimates.
 fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>, interrupted: &Cell<bool>) -> Option<Rect> {
+    // A placed Grid can replace a symbol instance by a group while keeping its layout square.
+    if blank_type.is_none()
+        && let Some(b) = n.extras().layout_box
+    {
+        return Some(m.transform_rect_bbox(b));
+    }
     match &n.kind {
         // The Warp measures moving art into its axes before evaluating live layouts. In
         // particular a Grid Repeat still lays out along those axes after its source is rotated.
@@ -2810,9 +2830,6 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
         _ => {
             if let Some(blank) = blank_type {
                 return crate::live::envelope_content_geometry(n, m, blank);
-            }
-            if let Some(b) = n.extras().layout_box {
-                return Some(m.transform_rect_bbox(b));
             }
             if m == Affine::IDENTITY {
                 return n.geometric_bounds();
@@ -2995,14 +3012,46 @@ impl RepeatSpec {
         if matches!(self.kind, RepeatKind::Repeater(_)) { self.source.last() } else { None }
     }
 
+    /// The region the engine saved for the boundary ([`RepeaterGrid::boundary_region`]), for a boundary that is
+    /// not a path, compound path or image, whose shape is read from the object.
+    fn saved_region<'a>(&self, grid: &'a RepeaterGrid) -> Option<&'a (craft_geom::PathData, FillRule)> {
+        let own = matches!(self.boundary()?.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_));
+        grid.boundary_region.as_deref().filter(|_| !own)
+    }
+
+    /// The boundary's shape before its live shape effects: its path or paths, an image's frame, or the saved
+    /// region. `None` for another object without one.
+    fn boundary_shape(&self, grid: &RepeaterGrid) -> Option<(craft_geom::PathData, FillRule)> {
+        if let Some(region) = self.saved_region(grid) {
+            return Some(region.clone());
+        }
+        let boundary = self.boundary()?;
+        if let Some(frame) = boundary.image_frame() {
+            return Some((craft_geom::PathData::from_bezpath(&frame), FillRule::NonZero));
+        }
+        crate::blend::node_path(boundary).map(|(path, rule, _)| (path, rule))
+    }
+
+    /// The boundary of a Repeater as a path or compound path, before its live shape effects: type as its letters
+    /// and an image as its frame, with the boundary's id, name, opacity and mask. `None` for the other kinds
+    /// and for a boundary without a shape.
+    pub fn boundary_area(&self) -> Option<Node> {
+        let RepeatKind::Repeater(grid) = &self.kind else { return None };
+        let boundary = self.boundary()?;
+        if matches!(boundary.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            return Some((**boundary).clone());
+        }
+        let (path, rule) = self.boundary_shape(grid)?;
+        Some(as_area(boundary, path, rule))
+    }
+
     fn layout_outline(&self, grid: &RepeaterGrid) -> Option<(craft_geom::PathData, FillRule)> {
         if !grid.distorted
             && let Some(distortion) = &grid.boundary_distortion
         {
             return distortion.outline.clone();
         }
-        let (path, rule, _) = crate::blend::node_path(self.boundary()?)?;
-        Some((path, rule))
+        self.boundary_shape(grid)
     }
 
     fn clipping_bounds(&self, grid: &RepeaterGrid) -> Option<Rect> {
@@ -3010,6 +3059,9 @@ impl RepeatSpec {
             && let Some(distortion) = &grid.boundary_distortion
         {
             return distortion.outline.as_ref()?.0.bounds();
+        }
+        if let Some((region, _)) = self.saved_region(grid) {
+            return region.bounds();
         }
         self.boundary()?.geometric_bounds()
     }
@@ -3025,6 +3077,11 @@ impl RepeatSpec {
             let mut outline = distortion.outline.as_ref()?.0.clone();
             outline.transform(to_frame);
             return outline.bounds();
+        }
+        if let Some((region, _)) = self.saved_region(grid) {
+            let mut region = region.clone();
+            region.transform(to_frame);
+            return region.bounds();
         }
         self.boundary()?.bounds_in_frame(symbols, to_frame, false)
     }
@@ -3178,7 +3235,7 @@ impl RepeatSpec {
 
     /// A Repeater's grid frame: grid coordinates, with the center cell at the origin, to the
     /// document ([`crate::repeater::grid_frame`]). None for the other kinds, and for a boundary
-    /// that is not a path or compound path or has no area.
+    /// without a shape ([`Self::boundary_area`]) or whose shape has no area.
     pub fn repeater_frame(&self) -> Option<Affine> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         let (path, rule) = self.layout_outline(grid)?;
@@ -3399,8 +3456,10 @@ impl RepeatSpec {
             RepeatKind::Repeater(grid) => {
                 #[cfg(test)]
                 tests::SOURCE_LAYOUTS.with(|n| n.set(n.get() + 1));
-                let Some(boundary) = self.boundary().filter(|n| grid.valid() && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }))
-                else {
+                let has_shape = |n: &&Arc<Node>| {
+                    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_)) || self.saved_region(grid).is_some()
+                };
+                let Some(boundary) = self.boundary().filter(|_| grid.valid()).filter(has_shape) else {
                     return Some(RepeatPlacements::default());
                 };
                 if let Some(sources) = template {
@@ -3698,13 +3757,16 @@ impl RepeatSpec {
             let clipping = match (&self.kind, self.boundary()) {
                 (RepeatKind::Repeater(g), Some(b)) if g.clipped => {
                     let mask = b.extras().mask.as_ref().map_or(0, |m| crate::live::placement_size(&m.art));
-                    // The reshaped outline of the boundary replaces its paths.
+                    // The reshaped outline of the boundary, or its saved region, replaces its paths.
                     let reshaped = if g.distorted { None } else { g.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()) };
+                    let reshaped = reshaped.or_else(|| self.saved_region(g));
                     let mut anchors = crate::intertwine::area_anchors(b);
                     if crate::live::placement_counts_anchors() {
                         let mut add = |count: usize| anchors = anchors.saturating_add(count);
                         match (reshaped, &b.kind) {
                             (Some((path, _)), _) => add(path.anchor_count()),
+                            // An image clips by the corners of its frame.
+                            (None, NodeKind::Image(_)) => add(4),
                             // The one path of a compound boundary has no uncut outlines of its members.
                             (None, NodeKind::Compound { .. }) => b.walk(&mut |c| add(c.path_data().map_or(0, |path| path.anchor_count()))),
                             // A path keeps its live shape with the uncut outline.
@@ -3773,13 +3835,15 @@ impl RepeatSpec {
                     // the layout reads, so no member paint or effect changes the clipped region.
                     (NodeKind::Compound { .. }, None) => crate::blend::node_path(b).map(|(path, rule, _)| (path, rule)),
                     // A path keeps its live shape, so the expanded clip stays editable.
-                    _ => None,
+                    (NodeKind::Path { .. }, None) => None,
+                    // Type clips as its letters and an image as its frame, the region the layout fills.
+                    _ => self.boundary_shape(g),
                 };
                 // The clip keeps the boundary's name and other attributes.
-                let mut clip = (**b).clone();
-                if let Some((path, rule)) = clip_path {
-                    clip.kind = NodeKind::Path { path, rule, live: None, clipping: true, guide: false };
-                }
+                let mut clip = match clip_path {
+                    Some((path, rule)) => as_area(b, path, rule),
+                    None => (**b).clone(),
+                };
                 if !keep_source_ids {
                     zero_ids(&mut clip);
                 }
@@ -7608,7 +7672,7 @@ mod tests {
             };
             art_size(&Node::new(NodeId(3), kind))
         };
-        assert_eq!(envelope(EnvelopeKind::TopObject { path: line(7), corners: None }), 1 + 7 + plain);
+        assert_eq!(envelope(EnvelopeKind::TopObject { path: line(7), corners: None, axes: None }), 1 + 7 + plain);
         assert_eq!(envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![Point::ZERO; 4], handles: vec![] }), 1 + 4 + plain);
     }
 

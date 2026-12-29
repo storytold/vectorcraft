@@ -96,6 +96,11 @@ pub struct Prefs {
     /// copies fit, and Fixed Tile Count fits the steps to the new boundary
     /// ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater scales, copies included.
     pub repeater_resize_changes_count: bool,
+    /// The Repeater panel menu's Create Mode: what `object.repeater.make` fills when the call names no `boundary` and
+    /// no `createMode`. `largest` (the default) fills the path, compound path, type or image with the largest bounds,
+    /// `first` the object selected first, and `all` repeats every object without a boundary shape. Saved steps
+    /// and calls from a running filter plug-in do not read it.
+    pub repeater_create_mode: String,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -318,10 +323,18 @@ pub struct Prefs {
     /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
     /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display › Arrow Keys Move Selected Handles: on, an arrow key nudges the
+    /// direction handles picked with Direct Selection or Shared Points. Off (the default), it
+    /// moves the selected anchors or objects.
+    pub arrow_keys_move_handles: bool,
     /// Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First: on, a drag
     /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
     /// default), Alt at the release of the button decides between a copy and a move.
     pub alt_drag_keeps_copy: bool,
+    /// Selection & Anchor Display › Draw the Reflect Axis with One Drag: on, a Reflect tool drag draws
+    /// the axis from the point it starts on to the pointer. Off (the default), it draws the axis from
+    /// the reference point.
+    pub reflect_drag_draws_axis: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -551,6 +564,8 @@ pub struct Prefs {
     pub window_panels_in_one_list: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
+    /// Opacity percentage (`0.0..=100.0`) for non-isolated artwork in isolation mode (default `50.0`).
+    pub isolation_dim_opacity: f64,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
     /// The list of languages belongs to the shell (`ui-egui` i18n); an unknown code reads as `auto`.
     pub interface_language: String,
@@ -784,6 +799,12 @@ pub struct Prefs {
     /// Not a Preferences dialog field.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub last_print_paper: serde_json::Map<String, serde_json::Value>,
+    /// The choices the Export for Screens window was last accepted with
+    /// ([`crate::Session::keep_screen_export`]): the window opens on them in a document that has no
+    /// export settings of its own. `tab`, `view` and `documentFolder` (Export to the Document's
+    /// Folder) hold for every document. Not a Preferences dialog field.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub last_screen_export: serde_json::Map<String, serde_json::Value>,
     /// Constrain Width and Height Proportions: the link between W and H in the Transform panel,
     /// the Properties panel and the Control bar (their size fields pass `proportional` to
     /// `object.setBounds`), and in the Pattern Options panel (to `pattern.options`).
@@ -1205,6 +1226,7 @@ impl Default for Prefs {
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeater_resize_changes_count: false,
+            repeater_create_mode: s("largest"),
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -1280,7 +1302,9 @@ impl Default for Prefs {
             reshape_keeps_handle_angles: false,
             reshape_bends_near_pointer: false,
             cmd_drag_scales_handles: false,
+            arrow_keys_move_handles: false,
             alt_drag_keeps_copy: false,
+            reflect_drag_draws_axis: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -1397,6 +1421,7 @@ impl Default for Prefs {
             window_panels_in_one_list: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
+            isolation_dim_opacity: 50.0,
             interface_language: s("auto"),
             ui_direction: s("language"),
             system_title_bar: false,
@@ -1473,6 +1498,7 @@ impl Default for Prefs {
             print_presets: vec![],
             repeater_presets: Default::default(),
             last_print_paper: serde_json::Map::new(),
+            last_screen_export: serde_json::Map::new(),
             constrain_proportions: false,
             single_corner_radius: true,
             transform_panel_patterns: "default".to_string(),

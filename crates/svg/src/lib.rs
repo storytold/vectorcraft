@@ -367,8 +367,10 @@ pub struct ExportOptions {
     /// outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning, and bidirectional type, or type in a font only the document carries, that uses
-    /// it is written as outlines. `None` embeds them all. Callers set it, so it is not deserialized.
+    /// with a warning, and bidirectional type that uses it is written as outlines. `None` embeds them
+    /// all. A font only the document carries is not one of them: it has just some of its font's glyphs,
+    /// so its type is written as outlines where the license forbids subsetting. Callers set it, so it
+    /// is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object
@@ -532,7 +534,7 @@ pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) 
     export_full_observing_image_sources(doc, opts, native, None)
 }
 
-pub use export::{ImageSource, ImageSourceObserver};
+pub use export::{ImageSource, ImageSourceObserver, SHARED_IMAGE_SIZE};
 
 /// A callback receiving an emitted image's key and original pixel blob.
 pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
@@ -882,6 +884,11 @@ fn push_num_scaled(out: &mut String, v: f64, decimals: u8) -> bool {
         out.extend(fraction.iter().skip(zeros).rev().map(|&d| char::from(d)));
     }
     true
+}
+
+/// Increase stop precision until distinct neighboring positions round apart or reach the limit.
+fn stop_decimals<I: Iterator<Item = f64>>(positions: impl Fn() -> I, least: u8, limit: u8) -> u8 {
+    (least..limit).find(|&d| !positions().zip(positions().skip(1)).any(|(a, b)| a != b && fmt_num(a, d) == fmt_num(b, d))).unwrap_or(least.max(limit))
 }
 
 /// Format a number with at most `decimals` places, trimming trailing zeros.

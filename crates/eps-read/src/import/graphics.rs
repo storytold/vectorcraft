@@ -7,13 +7,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
-use kurbo::{PathEl, Shape};
+use kurbo::{Circle, Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips};
 use vectorcraft_doc::pattern::PatternDef;
+use vectorcraft_doc::stroke_geometry::stretched::MAX_OUTLINED;
 pub(super) use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, LINE_OUTLINE, STROKED_FILL};
-use vectorcraft_doc::stroke_geometry::stretched::{MAX_OUTLINED, MEAN_WEIGHTS};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask, StrokeLayer};
 
 use super::cid::Unsure;
@@ -34,8 +34,11 @@ pub(crate) use paint::{collapse, spot_bytes};
 pub(crate) use state::{GState, Out, Space, paint_bytes, process};
 pub(crate) use strips::merge_strips;
 
-/// Most objects one file makes.
+/// Most objects each chunk of a file makes ([`Chunks::of_art`](vectorcraft_doc::source::Chunks::of_art)).
 const MAX_NODES: usize = 1 << 20;
+/// About the memory (bytes) an object takes without its path, and an element of its path.
+const NODE_MEMORY: u64 = 1 << 10;
+const ELEMENT_MEMORY: u64 = 64;
 /// Objects reaching further than this from the page (points) come from damaged coordinates and
 /// are left out.
 const LIMIT: f64 = 1e6;
@@ -48,7 +51,7 @@ const MAX_DASH_ENTRIES: usize = 65_535;
 const MAX_HIVAL: usize = 4095;
 /// Most elements the current path may have.
 pub(crate) const MAX_PATH: usize = 1 << 20;
-/// Most path elements drawn in all (each object's clips and groups counting as elements too, and
+/// Most path elements drawn for each chunk of a file (each object's clips and groups counting as elements too, and
 /// the outlines of lines, of which there are at most a quarter as many: [`MAX_OUTLINED`]).
 const MAX_DRAWN: usize = 1 << 24;
 /// Samples taken of a shading function that isn't a plain interpolation, or whose colours aren't
@@ -74,6 +77,7 @@ const FUNCTION_OPS: u64 = 8;
 
 pub(super) const FAR_AWAY: &str = "objects far outside the page were left out";
 pub(super) const TOO_MUCH: &str = "the file draws more than VectorCraft reads: the rest was left out";
+pub(super) const NO_MEMORY_FOR_ART: &str = "there is not enough memory for all the file draws: the rest was left out";
 const NESTED_PATTERNS: &str = "patterns nested too deeply are filled with mid-grey";
 /// Deepest patterns and glyph procedures drawn inside each other's art.
 pub(crate) const MAX_APART: u32 = 8;

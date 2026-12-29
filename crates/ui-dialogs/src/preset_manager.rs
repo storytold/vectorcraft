@@ -8,6 +8,7 @@
 //! which this dialog does not use: it has a detail column and buttons under the list.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft::behavior::{ColumnWidth, DisplayOrder, ItemSource, Selection};
@@ -35,6 +36,7 @@ use serde_json::Value;
 use super::{flattener_presets, pdf_presets, print_presets};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
+use crate::form;
 
 /// The columns of a preset manager: the list with its buttons, and the selected preset's details.
 pub(crate) const MANAGER_COLUMNS: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
@@ -131,6 +133,8 @@ pub enum ManagerEvent {
     Rename(String),
     /// A row of the options changed; these are the values after it.
     Edited(DialogFields),
+    /// Automation set one option, with its key and checked value.
+    SetOption(String, Value),
 }
 
 /// What distinguishes one manager from another: its key, words and buttons, and how it reads and changes its
@@ -181,7 +185,7 @@ pub fn import(app: &mut VectorcraftApp, key: &'static str, command: &'static str
         if let (Some(opening), Some(first)) = (opening, imported["imported"].get(0).and_then(Value::as_str)) {
             with_manager(app, id, |manager| {
                 if Arc::ptr_eq(&opening, &manager.opening) {
-                    manager.selected = first.to_owned();
+                    manager.select(first.to_owned());
                 }
             });
         }
@@ -207,16 +211,20 @@ pub(crate) fn export_file_name(name: &str, ext: &str) -> String {
     crate::io::dated_settings_filename(&vectorcraft_engine::cmd::library::file_stem_for(stem), ext)
 }
 
-/// Opens the manager of `source` on the preset `selected` (the first one when none has that name).
-pub fn open(app: &mut VectorcraftApp, source: &'static Source, selected: &str) {
+/// The error for a `name` that no preset has.
+pub fn no_preset(name: &str) -> String {
+    format!("no preset named `{name}`")
+}
+
+/// Opens the manager of `source` on the preset `selected`. A name that no preset has is an error, and nothing opens.
+pub fn open(app: &mut VectorcraftApp, source: &'static Source, selected: &str) -> Result<(), String> {
     let rows = (source.rows)(app);
-    let selected = find(&rows, selected).or(rows.first()).map(|row| row.name.clone()).unwrap_or_default();
+    let selected = find(&rows, selected).map(|row| row.name.clone()).ok_or_else(|| no_preset(selected))?;
     let stored = (source.stored)(app, &selected);
     let detail = (source.detail)(app, &selected);
     let manager = PresetManager::new(source, rows, selected, stored, detail);
-    if let Some(dialogs) = app.dialogs() {
-        dialogs.with(|h| h.open(manager));
-    }
+    app.dialogs().ok_or("no window")?.with(|h| h.open(manager));
+    Ok(())
 }
 
 /// Runs `f` on the open manager `id`; `None` when it is not open.
@@ -240,6 +248,8 @@ pub struct PresetManager {
     /// The text of the Name field, for a saved preset of a manager that renames.
     pub name: Option<String>,
     events: Vec<ManagerEvent>,
+    /// The preset that was selected when the first of `events` was queued, which that event changes.
+    queued_on: String,
 }
 
 impl PresetManager {
@@ -256,6 +266,7 @@ impl PresetManager {
             stored: Value::Null,
             name: None,
             events: Vec::new(),
+            queued_on: String::new(),
         };
         manager.update(rows, selected, stored, Some(detail));
         manager
@@ -263,7 +274,26 @@ impl PresetManager {
 
     /// Queues `event` as if the user had caused it; the next [`pump`] carries it out.
     pub fn queue(&mut self, event: ManagerEvent) {
+        if self.events.is_empty() {
+            self.queued_on.clone_from(&self.selected);
+        }
         self.events.push(event);
+    }
+
+    /// Selects the preset `name`. The events queued before still change the preset that was selected then.
+    fn select(&mut self, name: String) {
+        if self.selected == name {
+            return;
+        }
+        if !self.events.is_empty() {
+            self.events.push(ManagerEvent::Select(name.clone()));
+        }
+        self.selected = name;
+    }
+
+    /// The preset that the first queued event changes: the selected one while no event is queued.
+    fn first_target(&self) -> String {
+        if self.events.is_empty() { self.selected.clone() } else { self.queued_on.clone() }
     }
 
     /// The events queued since the last call.
@@ -307,13 +337,15 @@ impl StackDialog for PresetManager {
 
     fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<()>> {
         let title = self.title.clone();
-        let PresetManager { source, rows, selected, detail, name, events, .. } = self;
+        let PresetManager { source, rows, selected, detail, name, .. } = self;
         let built_in = find(rows, selected).is_none_or(|row| row.built_in);
         let shown = Dialog::new(title)
             .buttons([FooterButton::new(tl!("Close").to_string(), DialogRole::Accept)])
             .show(ui, |ui, _| draw(ui, source, rows, selected, built_in, (detail.as_mut_slice(), name)));
         // The body can run twice in a pass (measure, then paint); `inner` is the last run's value.
-        events.extend(shown.inner.unwrap_or_default());
+        for event in shown.inner.unwrap_or_default() {
+            self.queue(event);
+        }
         match shown.output.closed? {
             CloseReason::Enter | CloseReason::Activated => Some(DialogResult::Ok(())),
             _ => Some(DialogResult::Cancel),
@@ -338,12 +370,13 @@ impl StackDialog for PresetManager {
         Some(Value::Object(fields))
     }
 
-    super::batch::sets_all_or_none!(selected, name, detail, events);
+    super::batch::sets_all_or_none!(selected, name, detail, events, queued_on);
 
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field == "selected" {
             let row = value.as_str().and_then(|name| find(&self.rows, name)).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
-            self.selected = row.name.clone();
+            let name = row.name.clone();
+            self.select(name);
             return Ok(());
         }
         if field == "name" {
@@ -356,16 +389,25 @@ impl StackDialog for PresetManager {
             return Ok(());
         }
         let rows = self.detail.iter_mut().find_map(|item| match item {
-            Detail::Rows(params, values, read_only) if params.iter().any(|param| param.key == field) => Some((params, values, *read_only)),
+            Detail::Rows(params, values, _) => params.iter().find(|param| param.key == field).map(|param| (params.as_slice(), param, values)),
             _ => None,
         });
-        let Some((params, values, read_only)) = rows else { return Err(FieldRefusal::Unknown.message(field)) };
-        if read_only {
+        let Some((params, param, values)) = rows else { return Err(FieldRefusal::Unknown.message(field)) };
+        if find(&self.rows, &self.selected).is_none_or(|row| row.built_in) {
             return Err(FieldRefusal::Inactive.message(field));
         }
+        // A selection can change before the pump rebuilds the rows. Keep the old preset's displayed values intact.
+        let mut scratch;
+        let values = if self.built_for == self.selected {
+            values
+        } else {
+            scratch = values.clone();
+            &mut scratch
+        };
         set_param_field(params, values, field, value)?;
-        let edited = ManagerEvent::Edited(values.clone());
-        self.queue(edited);
+        let checked = values.get(field).ok_or_else(|| FieldRefusal::Inactive.message(field))?;
+        let checked = form::json_value(Some(param), checked);
+        self.queue(ManagerEvent::SetOption(field.to_owned(), checked));
         Ok(())
     }
 }
@@ -499,18 +541,26 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 
 fn pump_source(app: &mut VectorcraftApp, ctx: &egui::Context, source: &'static Source) {
     let id = dialog_id(source.key);
-    let Some((events, mut selected)) = with_manager(app, id, |m| (m.take_events(), m.selected.clone())) else {
+    let Some((mut selected, events)) = with_manager(app, id, |m| (m.first_target(), m.take_events())) else {
         return;
     };
     // A refused event leaves the details as typed; rebuilding puts the stored values back.
     let mut refused = false;
+    // The names now of the presets renamed or deleted below, by the names the list had when the events were queued.
+    let mut names = HashMap::new();
     for event in events {
         if let ManagerEvent::Select(name) = event {
-            selected = name;
+            selected = names.get(&name).cloned().unwrap_or(name);
             continue;
         }
         match (source.run)(app, &event, &selected) {
             Ok(next) => {
+                match (&event, &next) {
+                    (ManagerEvent::Rename(_), Some(now)) => note_name(&mut names, &selected, now),
+                    // No preset has an empty name, so what follows for the deleted one is refused.
+                    (ManagerEvent::Action(ManagerAction::Delete), _) => note_name(&mut names, &selected, ""),
+                    _ => {}
+                }
                 selected = next.unwrap_or(selected);
                 if source.editor
                     && matches!(event, ManagerEvent::Action(ManagerAction::New | ManagerAction::Edit))
@@ -525,8 +575,40 @@ fn pump_source(app: &mut VectorcraftApp, ctx: &egui::Context, source: &'static S
             }
         }
     }
+    refresh(app, source, &selected, refused);
+}
+
+/// Notes in `names`, which gives the name now for a name in the list, that the preset `old` is called `now`.
+fn note_name(names: &mut HashMap<String, String>, old: &str, now: &str) {
+    if let Some(name) = names.values_mut().find(|name| name.as_str() == old) {
+        now.clone_into(name);
+        return;
+    }
+    names.entry(old.to_owned()).or_insert_with(|| now.to_owned());
+}
+
+/// Gives each open manager the presets as they are now, before a control request sets one of its fields. A manager with
+/// queued events takes the names only: its details hold edits that the store gets at the next [`pump`].
+pub fn sync(app: &VectorcraftApp) {
+    for source in [&pdf_presets::SOURCE, &print_presets::SOURCE, &flattener_presets::SOURCE] {
+        let id = dialog_id(source.key);
+        match with_manager(app, id, |m| (m.selected.clone(), m.events.is_empty())) {
+            Some((selected, true)) => refresh(app, source, &selected, false),
+            Some((_, false)) => {
+                let rows = (source.rows)(app);
+                with_manager(app, id, |m| m.rows = rows);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Shows what the store holds now in the open manager of `source`, on the preset `selected` (the first one when no
+/// preset has that name any more). The details are rebuilt when they differ from the store or an event was `refused`.
+fn refresh(app: &VectorcraftApp, source: &'static Source, selected: &str, refused: bool) {
+    let id = dialog_id(source.key);
     let rows = (source.rows)(app);
-    let selected = find(&rows, &selected).or(rows.first()).map(|row| row.name.clone()).unwrap_or_default();
+    let selected = find(&rows, selected).or(rows.first()).map(|row| row.name.clone()).unwrap_or_default();
     let stored = (source.stored)(app, &selected);
     let stale = refused || with_manager(app, id, |m| m.is_stale(&rows, &selected, &stored)).unwrap_or(false);
     let detail = stale.then(|| (source.detail)(app, &selected));

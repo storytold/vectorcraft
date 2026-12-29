@@ -51,13 +51,13 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 
-use super::{Char, Chars, Direct, MAX_PARAGRAPHS, Part, Reader, Run, boxes, each_prl, notes, run_at, u16_at, u32_at};
+use super::{Char, Chars, Direct, MAX_PARAGRAPHS, Part, Reader, Run, boxes, each_prl, limits, notes, past, run_at, u16_at, u32_at};
 
 /// The most cells a row can have.
 const MAX_CELLS: usize = 63;
 /// The deepest nesting of tables whose cells are merged.
 const MAX_NESTED: usize = 64;
-/// The most bytes of the marks' properties read for the cells' definitions. The marks of a document can
+/// The most bytes of the marks' properties read for the cells' definitions, for each chunk of the file. The marks of a document can
 /// share their properties, which are read for each mark.
 const MAX_READ: usize = 64 << 20;
 /// The size of a TC80.
@@ -458,11 +458,11 @@ impl Reader<'_> {
             }
             // No more marks are read than a document can have paragraphs.
             self.cells.marks += 1;
-            if self.cells.marks > MAX_PARAGRAPHS {
+            if past(self.cells.marks, MAX_PARAGRAPHS) {
                 break;
             }
             let mark = self.table_mark(ch, papx);
-            if self.cells.read > MAX_READ {
+            if limits::left_out(self.cells.read, MAX_READ) {
                 break;
             }
             let paragraph = start..at + 1;
@@ -624,5 +624,28 @@ mod tests {
         let most = MAX_PARAGRAPHS - 4;
         assert_eq!(covered(most, &[]), [(most + 2, most + 3)]);
         assert!(covered(most + 1, &[]).is_empty());
+    }
+
+    /// In a file of two chunks, more marks and more properties than one chunk has need free memory. Without it
+    /// the cells keep their text.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn more_marks_and_properties_than_one_chunk_has_need_free_memory() {
+        use vectorcraft_doc::source::with_free;
+
+        use crate::text::MAX_TEXT;
+
+        let read = |free: u64, before: usize, shared: &[u8]| {
+            with_free(Some(free), None, || limits::reading(MAX_TEXT as u64 + 1, || Ok(covered(before, shared)))).map_err(|e| e.to_string())
+        };
+        let marks = MAX_PARAGRAPHS - 3;
+        assert_eq!(read(1 << 40, marks, &[]), Ok(vec![(marks + 2, marks + 3)]));
+        assert_eq!(read(0, marks, &[]), Ok(vec![]));
+        // A sprmTDefTable without cells that fills 64 KB.
+        let mut shared = vec![0u8; 1 << 16];
+        shared[..4].copy_from_slice(&[0x08, 0xD6, 0xFD, 0xFF]);
+        let most = MAX_READ / shared.len();
+        assert_eq!(read(1 << 40, most, &shared), Ok(vec![(most + 2, most + 3)]));
+        assert_eq!(read(0, most, &shared), Ok(vec![]));
     }
 }

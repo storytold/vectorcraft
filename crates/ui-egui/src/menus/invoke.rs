@@ -6,7 +6,7 @@ use crate::panels::run_or_report;
 /// generic parameter dialog (fields = the defaults) instead of running immediately. A script of the
 /// Scripts folder runs, whatever its name ends with, and so does a proof setup saved in the Proof
 /// Setups folder. A plug-in command's item runs its command, which opens the plug-in's own dialog, and
-/// so does an Edit › Edit Colors › Recolor with Preset item.
+/// so does an Edit › Edit Colors › Recolor with Preset item. An Edit › Recorded Operations row plays its entry.
 pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
     let dialog = label.ends_with('…')
         && p.as_object().is_some_and(|o| !o.is_empty())
@@ -22,6 +22,7 @@ pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
                 | "ui.recolorDialog"
                 | crate::scripts_menu::COMMAND
                 | crate::dialogs::proof_setup::LOAD
+                | crate::panels::action_studio::PLAY_ENTRY
         );
     if dialog {
         return ("ui.paramDialog".into(), json!({"command": id, "label": label.trim_end_matches('…'), "params": p}));
@@ -56,6 +57,7 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
         return Some(Ok(Value::Null));
     }
     Some(match id {
+        crate::dialogs::paired_pdf::CMD => crate::dialogs::paired_pdf::open(app),
         crate::dialogs::halftone::CMD => crate::dialogs::halftone::open(app),
         crate::dialogs::rearrange_artboards::CMD => crate::dialogs::rearrange_artboards::open(app),
         crate::dialogs::rename_artboards::CMD => crate::dialogs::rename_artboards::open(app),

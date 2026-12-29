@@ -89,18 +89,20 @@ pub use adjust::{
     ADJUSTMENTS, CHANNELS, ColorMap, ImageHook, RecoloredImage, adjust, adjust_in_document, color_map, curve_at, curve_points, has_adjustment,
     is_adjustment, is_channel, with_recolored_images,
 };
+pub use bake::bake_art_for_export_within;
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
-    ART_LEFT_OUT, BLEND_STEPS_LEFT_OUT, BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt,
-    WrittenLayers, art_left_out, bake_appearance, bake_art, bake_art_within, bake_container_appearance, bake_copies_again, bake_document,
-    bake_document_leaving_files, bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks,
-    bake_isolated_document, bake_type_appearance, blend_steps_left_out, blends_left_out_since, builds_faces, drawn_container_before_raster,
-    drawn_patterns, draws_members, evaluating_before_raster, expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf,
-    expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out, hoists_blend, holds_distorted_repeater, in_faces,
-    incomplete_in_isolated_document, is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, needs_bake,
-    needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance,
-    with_copied_anchor_limit, written_anchors,
+    ART_LEFT_OUT, ArtAllowance, BLEND_STEPS_LEFT_OUT, BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, RasterStagingWork, StrokeArt,
+    UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art, bake_art_within, bake_container_appearance,
+    bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within, bake_document_placing_symbols,
+    bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance, blend_steps_left_out,
+    blends_left_out_since, builds_faces, copied_size, drawn_container_before_raster, drawn_patterns, draws_members, evaluating_before_raster,
+    expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
+    group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
+    is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, needs_bake, needs_reshaping,
+    preserving_shared_mask_ids, raster_staging_losses, raster_staging_work, replay_raster_staging_losses, separate_type_path, settle_object_pieces,
+    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
@@ -150,6 +152,7 @@ pub use raster::{
 pub use reshape::FittedGradients;
 pub use reshape::builds_solid;
 pub use reshape::clear_clipping_text_paint;
+pub use reshape::inline_graphics_held;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects, add_instance_row_effects_to_parts,
     art_stage_maps, canvas_art, clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects,

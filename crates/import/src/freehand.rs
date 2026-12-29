@@ -16,10 +16,10 @@ use vectorcraft_doc::geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::links::{MISSING_SIDE, PROXY_MIME, dropped_path_key, hash_bytes, on_windows_drive, see_through_placeholder};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, add_pattern};
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{Chunks, Source, SourceError, free_memory, need_memory};
 use vectorcraft_doc::swatches::colorizes_transparency;
 use vectorcraft_doc::text::{CHAR_SPACING, CharStyle, INLINE_MAX_SCALE, InlineArt, MAX_AKI, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, ImageBlob, ImageObject, Knockout, LayerColor, LinkInfo, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_doc::{Artboard, Document, ImageBlob, ImageObject, Knockout, LayerColor, LinkInfo, Node, NodeKind, PatternDef, Symbol, cancel};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, png_with_clip, raster_image_shared};
@@ -29,15 +29,28 @@ use crate::Result;
 use crate::blend_depth::{UNBLENDED, unblend_deep};
 use crate::load::{kept_unread, readable_and_kept};
 
-/// Bytes the images of one drawing may take together, decoded as RGBA. A small file can name
-/// many highly compressed images.
+/// Bytes the images of each chunk of a drawing ([`fh::CHUNK_BYTES`]) may take together, decoded as RGBA.
+/// A small file can name many highly compressed images.
 const IMAGE_BYTES: u64 = 2 * vectorcraft_doc::MAX_RASTER_ALLOC;
 
 /// Maximum width and horizontal offset of inline art, in multiples of the type size.
 const INLINE_MAX_HORIZONTAL_SCALE: f64 = 1000.0;
 
-/// Patterns the tile fills of one drawing may make. Each painted shape looks its pattern up by name.
+/// Patterns the tile fills of each chunk of a drawing may make. Each painted shape looks its pattern up by
+/// name.
 const MAX_PATTERNS: usize = 10_000;
+
+/// About the memory that an object of the document takes, without its path points.
+const NODE_BYTES: u64 = 2_000;
+
+/// About the memory that a segment of a path takes in the document.
+const SEGMENT_BYTES: u64 = 100;
+
+/// About the memory that a dash or a gradient stop takes in the document.
+const PAINT_BYTES: u64 = 100;
+
+/// Bytes for a document text run before its strings.
+const RUN_BYTES: u64 = size_of::<TextRun>() as u64;
 
 /// The drawing of a FreeHand file, with its warnings.
 pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
@@ -47,16 +60,45 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
 /// [`import`] of a file that can be on disk. Its compressed records are decompressed as they are
 /// read, so the file is not held beside them. The caller ends with [`Source::finish`], also after an
 /// error, which tells whether the file changed during the read.
+///
+/// The limits hold for each chunk of the file, so a file has no limit of its own. Where the free memory
+/// isn't known, as in the web app, every file is one chunk.
 pub fn import_source(file: Source<'_>) -> Result<(Document, Vec<String>)> {
+    import_within(file, fh::Limits::default(), fh::CHUNK_BYTES)
+}
+
+/// Whether the import goes on and `bytes` more fit in memory. Free memory that can no longer be read is
+/// a refusal.
+fn may_take(bytes: u64) -> bool {
+    !cancel::is_cancelled() && (bytes == 0 || need_memory(bytes).is_ok())
+}
+
+/// [`import_source`] with `limits` for each chunk of `chunk` bytes.
+fn import_within(file: Source<'_>, limits: fh::Limits, chunk: u64) -> Result<(Document, Vec<String>)> {
+    let known = free_memory().is_some();
+    let chunks = if known { Chunks::of(file.len(), chunk) } else { Chunks::default() };
+    // One chunk is read without its memory being asked for where that isn't known.
+    let more_memory: fn(u64) -> bool = if known { may_take } else { |_| !cancel::is_cancelled() };
+    // A file past the size of one chunk's limit asks for all its memory.
+    let unasked = if file.len() > limits.max_input as u64 { 0 } else { limits.unasked };
+    let limits = fh::Limits { unasked, more_memory, ..limits.for_chunks(chunks.count(1)) };
     let read = match file {
-        Source::File(_) => fh::read_parts(file.head(), file.len(), |at| file.reader(at), fh::Limits::default()),
-        Source::Borrowed(_) | Source::Shared(_) => fh::read(file.head(), fh::Limits::default()),
+        Source::File(_) => fh::read_parts(file.head(), file.len(), |at| file.reader(at), limits),
+        Source::Borrowed(_) | Source::Shared(_) => fh::read(file.head(), limits),
     };
     // A canceled read ends as a cancel and not as an error of the file.
-    vectorcraft_doc::cancel::check()?;
-    let drawn = read.map_err(|e| err(e.to_string()))?;
-    let mut b = Builder::new(Document::new(612.0, 792.0));
+    cancel::check()?;
+    let failed = |e: fh::Error| if e.is_memory() { SourceError::Memory.into() } else { err(e.to_string()) };
+    let drawn = read.map_err(failed)?;
+    let mut b = Builder {
+        image_bytes: chunks.most(IMAGE_BYTES),
+        max_patterns: chunks.count(MAX_PATTERNS),
+        room: fh::Room::new(&limits),
+        ..Builder::new(Document::new(612.0, 792.0))
+    };
     b.document(&drawn);
+    cancel::check()?;
+    b.room.check().map_err(failed)?;
     b.doc.limit_depth_noting(&mut b.warnings);
     let mut warnings: Vec<String> = drawn.warnings.iter().map(|w| format!("FreeHand: {w}.")).collect();
     warnings.extend(b.warnings.iter().map(|w| format!("FreeHand: {w}.")));
@@ -70,8 +112,12 @@ struct Builder {
     /// Stored images by the address of their file's bytes, or why one was left out. Each entry holds
     /// its file, so no other file can take the address.
     images: HashMap<usize, (Arc<Vec<u8>>, StoreResult)>,
-    /// What is left of [`IMAGE_BYTES`].
+    /// What is left of [`IMAGE_BYTES`] for each chunk.
     image_bytes: u64,
+    /// [`MAX_PATTERNS`] for each chunk.
+    max_patterns: usize,
+    /// The memory the document takes. After a refusal no more art is made, and the import fails.
+    room: fh::Room,
     /// What every linked image shows until its file is read, and the hash of it.
     placeholder: Option<(Arc<Vec<u8>>, String)>,
     /// The patterns made so far by the address of their tile. Each entry holds its tile, so no other
@@ -79,7 +125,7 @@ struct Builder {
     patterns: HashMap<usize, Pattern>,
     /// The most patterns nested in the art read since the last tile was started.
     pattern_levels: u32,
-    /// Tiles whose art is read now. Each one has a place in [`MAX_PATTERNS`].
+    /// Tiles whose art is read now. Each one has a place in `max_patterns`.
     open_patterns: usize,
     /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
     /// art, so no other art can take the address.
@@ -116,6 +162,36 @@ impl std::fmt::Write for Print {
         self.0.write(text.as_bytes());
         Ok(())
     }
+}
+
+/// About the memory that the document takes for the dashes and the gradient stops of `path`.
+fn paint_bytes(path: &FhPath) -> u64 {
+    let dashes = path.stroke.as_ref().map_or(0, |stroke| stroke.dash.len());
+    let stops = match &path.fill {
+        Fill::Linear { stops, .. } | Fill::Radial { stops, .. } => stops.len(),
+        Fill::None | Fill::Solid(_) | Fill::Tile { .. } => 0,
+    };
+    PAINT_BYTES * (dashes + stops) as u64
+}
+
+/// About the memory that the document takes for `item`, without the objects in it.
+fn node_bytes(item: &Item) -> u64 {
+    let (path, objects) = match item {
+        Item::Path(path) => (path, 1),
+        // Each part of a compound path is an object, and a clipping path is one in its group.
+        Item::Compound(path) | Item::ClipGroup { clip: path, .. } => (path, 1 + path.subpaths.len() as u64),
+        Item::Text(text) => {
+            let runs: u64 = text.runs.iter().map(|run| RUN_BYTES + run.text.len() as u64 + run.font.len() as u64).sum();
+            let segments = text.path.as_ref().map_or(0, |path| path.cubics.len() as u64);
+            return NODE_BYTES + runs + SEGMENT_BYTES * segments;
+        }
+        Item::Image(fh::Image { file: fh::ImageFile::Linked(file), .. }) => {
+            return NODE_BYTES + file.name.len() as u64 + file.path.as_ref().map_or(0, String::len) as u64;
+        }
+        _ => return NODE_BYTES,
+    };
+    let segments: u64 = path.subpaths.iter().map(|sub| sub.cubics.len() as u64).sum();
+    NODE_BYTES * objects + SEGMENT_BYTES * segments + paint_bytes(path)
 }
 
 /// What a tile became.
@@ -162,6 +238,8 @@ impl Builder {
             layer: 0,
             images: HashMap::new(),
             image_bytes: IMAGE_BYTES,
+            max_patterns: MAX_PATTERNS,
+            room: fh::Room::new(&fh::Limits::default()),
             placeholder: None,
             patterns: HashMap::new(),
             pattern_levels: 0,
@@ -179,6 +257,11 @@ impl Builder {
     }
 
     fn document(&mut self, drawn: &fh::Document) {
+        let names: u64 = drawn.layers.iter().map(|layer| layer.name.len() as u64).sum();
+        // A refusal ends the import, so nothing is made after it.
+        if self.room.take(NODE_BYTES * (drawn.pages.len() + drawn.layers.len()) as u64 + names).is_err() {
+            return;
+        }
         let pages = if drawn.pages.is_empty() { vec![fh::Page { x: 0.0, y: 0.0, width: 612.0, height: 792.0 }] } else { drawn.pages.clone() };
         // The allocator advances the document high-water mark on every call, even during collect.
         self.doc.artboards = pages
@@ -211,6 +294,9 @@ impl Builder {
                 self.layer_node(&layer.name, kids, layer.visible, layer.locked)
             })
             .collect();
+        if self.room.check().is_err() {
+            return;
+        }
         if self.doc.layers.is_empty() {
             let empty = self.layer_node("Layer 1", Vec::new(), true, false);
             self.doc.layers.push(empty);
@@ -239,6 +325,7 @@ impl Builder {
     }
 
     fn item(&mut self, item: &Item) -> Option<Arc<Node>> {
+        self.room.take(node_bytes(item)).ok()?;
         match item {
             Item::Group(kids) => {
                 let children: Vec<_> = kids.iter().filter_map(|k| self.item(k)).collect();
@@ -377,11 +464,18 @@ impl Builder {
         let left = self.image_bytes;
         // A GIF's first frame can be larger than the screen its header gives, and is decoded whole.
         let frame = gif_first_frame(file).map_or(0, |(w, h)| rgba(w, h));
-        let known = header_layout(file).map(|(_, w, h, _)| rgba(w, h).max(frame));
-        let declared = known.or_else(|| psdread::size(file).or_else(|| tgaread::size(file)).map(|(w, h)| rgba(w, h)));
+        let header = header_layout(file);
+        let known = header.map(|(_, w, h, _)| rgba(w, h).max(frame));
+        let own_size = || psdread::size(file).or_else(|| tgaread::size(file)).or_else(|| pxrread::size(file));
+        let declared = known.or_else(|| own_size().map(|(w, h)| rgba(w, h)));
         if left == 0 || declared.is_some_and(|bytes| bytes > left) {
             return Err(PAST_LIMIT);
         }
+        // The picture can be decoded, unless it is past the limit of one image, and stored as another
+        // file. Its samples can take more than one byte. A refusal ends the import.
+        let samples = header.map_or(0, |(_, w, h, per_pixel)| (u64::from(w) * u64::from(h)).saturating_mul(per_pixel));
+        let decoded = Some(samples.max(declared.unwrap_or(0))).filter(|bytes| *bytes <= vectorcraft_doc::raster_allowance(file));
+        self.room.take(decoded.unwrap_or(0)).map_err(|_| PAST_LIMIT)?;
         let read = raster_image_shared(file).and_then(|mut r| {
             r.blob = readable_and_kept(r.blob, kept_unread(file), false)?;
             Ok(r)
@@ -438,6 +532,7 @@ impl Builder {
             None if gray => PictureColor::UnavailableGray,
             None => PictureColor::Own,
         };
+        self.room.take(r.blob.bytes.len() as u64).map_err(|_| PAST_LIMIT)?;
         self.doc.images.entry(r.key.clone()).or_insert(r.blob);
         Ok(Stored { key: r.key, width: r.width, height: r.height, turn: stored_turn(file), color })
     }
@@ -512,7 +607,7 @@ impl Builder {
         }
         // This is checked before the art is read, so that a tile without a pattern takes nothing from
         // the images' allowance. A tile inside another one does not take the place of that one.
-        if self.doc.patterns.len() + self.open_patterns >= MAX_PATTERNS {
+        if self.doc.patterns.len() + self.open_patterns >= self.max_patterns {
             self.warn("tile fills past the safety limit were left unfilled");
             return None;
         }
@@ -569,6 +664,7 @@ impl Builder {
         if let Some((_, made)) = self.arrows.get(&address) {
             return made.clone();
         }
+        self.room.take(SEGMENT_BYTES * head.outline.cubics.len() as u64).ok()?;
         let made = custom_head(format!("Arrowhead {}", self.arrows.len() + 1), head);
         if made.is_none() {
             self.warn("an arrowhead that is too large or has too many points was left off");
@@ -971,6 +1067,109 @@ mod tests {
     use super::super::tests_psdread;
     use super::*;
 
+    /// 60 paths of three nodes. No limit for one chunk leaves room for all of them.
+    fn many_paths() -> (Vec<u8>, fh::Limits) {
+        let limits = fh::Limits { max_input: 2_000, max_records: 30, max_nodes: 60, max_items: 50, ..fh::Limits::default() };
+        (fh::synth::many_paths(60, 3), limits)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_drawing_of_several_chunks_opens_like_one_without_limits() {
+        use vectorcraft_doc::source::{OpenFile, with_free};
+        let (mut file, limits) = many_paths();
+        // Bytes after the drawing are not read, and give the file a length of seven chunks.
+        assert!(file.len() < 7_000);
+        file.resize(7_000, 0);
+        let whole = import(&file).unwrap();
+        assert_eq!(whole.0.layers[0].children().map(Vec::len), Some(60));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.fh11");
+        std::fs::write(&path, &file).unwrap();
+        let on_disk = OpenFile::open(&path).unwrap();
+        for source in [Source::Borrowed(&file), Source::File(&on_disk)] {
+            let of = |chunk| with_free(Some(8 << 30), None, || import_within(source, limits, chunk));
+            assert_eq!(of(1_000).unwrap(), whole, "seven chunks");
+            assert!(of(7_000).is_err(), "one chunk");
+            assert!(import_within(source, limits, 1_000).is_err(), "free memory that isn't known makes one chunk");
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_drawing_that_does_not_fit_in_memory_says_so() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+        let (file, _) = many_paths();
+        let limits = fh::Limits { unasked: 0, ..fh::Limits::default() };
+        let of = |free| with_free(Some(free), None, || import_within(Source::Borrowed(&file), limits, fh::CHUNK_BYTES));
+        assert_eq!(of(SPARE_MEMORY).unwrap_err().to_string(), SourceError::Memory.to_string());
+        assert!(of(8 << 30).is_ok());
+    }
+
+    #[test]
+    fn a_document_past_the_memory_ends_without_more_art() {
+        let (file, _) = many_paths();
+        let drawing = fh::read(&file, fh::Limits::default()).unwrap();
+        let with = |unasked| {
+            let limits = fh::Limits { unasked, more_memory: |_| false, ..fh::Limits::default() };
+            let mut builder = Builder { room: fh::Room::new(&limits), ..Builder::new(Document::new(100.0, 80.0)) };
+            builder.document(&drawing);
+            assert!(builder.room.check().unwrap_err().is_memory());
+            builder.doc
+        };
+        let names: usize = drawing.layers.iter().map(|layer| layer.name.len()).sum();
+        let bare = NODE_BYTES * (drawing.pages.len() + drawing.layers.len()) as u64 + names as u64;
+        assert_eq!(with(bare + 10 * (NODE_BYTES + SEGMENT_BYTES * 3)).layers[0].children().map(Vec::len), Some(10));
+        assert_eq!(with(bare - 1).layers, Document::new(100.0, 80.0).layers, "no layer is made");
+    }
+
+    /// Dashes and gradient stops are copied into the document for each path.
+    #[test]
+    fn the_paint_of_a_path_counts_for_its_memory() {
+        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let plain = FhPath { subpaths: vec![], even_odd: false, fill: Fill::None, stroke: None };
+        let stroke = Stroke { color: black, width: 1.0, dash: vec![2.0; 3], start_arrow: None, end_arrow: None };
+        let stops = vec![fh::Stop { offset: 0.0, color: black }; 2];
+        let painted = FhPath { fill: Fill::Radial { cx: 0.5, cy: 0.5, stops }, stroke: Some(stroke), ..plain.clone() };
+        assert_eq!(node_bytes(&Item::Path(plain)), NODE_BYTES);
+        assert_eq!(node_bytes(&Item::Path(painted)), NODE_BYTES + 5 * PAINT_BYTES);
+    }
+
+    /// A text node and a linked image pay for the data they copy into the document.
+    #[test]
+    fn text_and_linked_image_data_are_charged_before_building_nodes() {
+        let run = fh::TextRun { text: "Ink".into(), font: "Times".into(), size: 12.0, color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, shape: None };
+        let line = fh::Subpath { start: [0.0, 0.0], cubics: vec![[[10.0, 0.0]; 3]], closed: false };
+        let text_bytes = RUN_BYTES + run.text.len() as u64 + run.font.len() as u64 + SEGMENT_BYTES;
+        let text = Item::Text(fh::Text {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            axes: [1.0, 0.0, 0.0, 1.0],
+            runs: vec![run],
+            path: Some(line),
+            baseline: None,
+        });
+        let (name, path) = ("logo.tif", "/art/logo.tif");
+        let image = Item::Image(linked(name, Some(path)));
+        for (item, extra) in [(text, text_bytes), (image, (name.len() + path.len()) as u64)] {
+            let limits = fh::Limits { unasked: NODE_BYTES + extra - 1, more_memory: |_| false, ..fh::Limits::default() };
+            let mut builder = Builder { room: fh::Room::new(&limits), ..Builder::new(Document::new(100.0, 80.0)) };
+            assert!(builder.item(&item).is_none());
+            assert!(builder.room.check().unwrap_err().is_memory());
+        }
+    }
+
+    #[test]
+    fn a_canceled_read_takes_no_more_memory() {
+        let token = cancel::CancelToken::new();
+        let asked = |bytes| vectorcraft_doc::source::with_free(Some(8 << 30), None, || cancel::scope(&token, None, || may_take(bytes)));
+        assert!(asked(0) && asked(1));
+        token.cancel();
+        assert!(!asked(0) && !asked(1));
+    }
+
     #[test]
     fn imported_artboards_and_the_next_new_board_have_distinct_ids() {
         let page = fh::Page { x: 0.0, y: 0.0, width: 100.0, height: 80.0 };
@@ -1209,6 +1408,27 @@ mod tests {
         }
     }
 
+    /// A Pixar picture is charged by the size its header gives before it is decoded.
+    #[test]
+    fn a_pixar_picture_needs_the_memory_for_its_pixels() {
+        // One tile of 64 × 32 RGB pixels, which the file leaves out: they are black.
+        let mut file = vec![0x80, 0xe8, 0, 0];
+        file.resize(416, 0);
+        file.extend([32u16, 64, 32, 64, 14, 0, 0, 1].map(u16::to_le_bytes).concat());
+        file.resize(512 + 8, 0);
+        assert_eq!(pxrread::size(&file), Some((64, 32)));
+        assert_eq!((pxrread::size(&file[..419]), pxrread::size(b"8BPS")), (None, None));
+        let pixels = 64 * 32 * 4;
+        let read = |unasked| {
+            let limits = fh::Limits { unasked, more_memory: |_| false, ..fh::Limits::default() };
+            let mut builder = Builder { room: fh::Room::new(&limits), ..Builder::new(Document::new(100.0, 80.0)) };
+            let placed = builder.image(&placed(&file)).is_some();
+            (placed, builder.room.check().is_err_and(|e| e.is_memory()))
+        };
+        // The stored PNG of one color needs far less than its pixels do.
+        assert_eq!((read(2 * pixels), read(pixels - 1)), ((true, false), (false, true)));
+    }
+
     #[test]
     fn arrowheads_on_lines_too_thin_for_them_give_a_warning() {
         let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[4.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
@@ -1222,6 +1442,10 @@ mod tests {
             assert!(layer.start_arrow.is_none() && layer.end_arrow.is_some(), "{width}");
             assert_eq!(builder.warnings.iter().any(|w| w.contains("thinner than 0.25 pt")), warns, "{width}: {:?}", builder.warnings);
         }
+        let limits = fh::Limits { unasked: SEGMENT_BYTES, more_memory: |_| false, ..fh::Limits::default() };
+        let mut builder = Builder { room: fh::Room::new(&limits), ..Builder::new(Document::new(100.0, 80.0)) };
+        assert!(builder.arrowhead(&head).is_none());
+        assert!(builder.room.check().unwrap_err().is_memory());
     }
 
     /// The FreeHand reader leaves such a head off already. One that gets here is not put in the document.
@@ -1785,11 +2009,11 @@ mod tests {
         for (at, value) in [(416, 2), (418, 4), (420, 2), (422, 4), (424, 14)] {
             pixar[at] = value;
         }
-        // One decoded before its size is known counts even when it is then left out. A Targa file has
-        // no signature, and is told by its header.
-        for (name, file, sides, spent) in [("psd", psd(1, &[]), None, 0), ("targa", gray_targa(), Some((4, 2)), 0), ("pixar", pixar, None, 31)] {
+        // Their own headers give the size, so one past the allowance isn't decoded and takes nothing of
+        // it. A Targa file has no signature, and is told by its header.
+        for (name, file, sides) in [("psd", psd(1, &[]), None), ("targa", gray_targa(), Some((4, 2))), ("pixar", pixar, None)] {
             assert_eq!(header_layout(&file).map(|(_, w, h, _)| (w, h)), sides, "{name}");
-            for (allowance, kept, left) in [(31, false, 31 - spent), (32, true, 0), (40, true, 8)] {
+            for (allowance, kept, left) in [(31, false, 31), (32, true, 0), (40, true, 8)] {
                 let mut builder = Builder::new(Document::new(100.0, 80.0));
                 builder.image_bytes = allowance;
                 assert_eq!(builder.image(&placed(&file)).is_some(), kept, "{name} {allowance}");

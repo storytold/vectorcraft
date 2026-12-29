@@ -37,6 +37,8 @@ mod type_paint;
 
 use std::io::Read as _;
 
+use vectorcraft_doc::source::{Chunks, free_memory, need_memory};
+
 use super::lex::find;
 use crate::ps;
 
@@ -98,7 +100,8 @@ pub use read::read;
 #[cfg(test)]
 pub(crate) use read::with_image_limits;
 pub(crate) use read::{
-    APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD,
+    APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATH_EFFECTS_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT,
+    TYPE_STYLE_UNREAD,
 };
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
@@ -166,6 +169,87 @@ fn large_stream_limit(memory: Option<u64>) -> u64 {
         _ => data_limit(memory),
     }
 }
+
+/// The most editing data (bytes) that [`Room::grow`] may make room for: no limit where the free memory is
+/// known, which is then checked at each growth boundary, else [`large_stream_limit`].
+fn growth_ceiling() -> u64 {
+    if cfg!(target_pointer_width = "64") && free_memory().is_some() { u64::MAX } else { large_stream_limit(vectorcraft_render::installed_memory()) }
+}
+
+/// The most bytes read of the editing data before its room is checked: a buffer of [`READ_BUFFER`] and a
+/// marker.
+const PAST_ROOM: usize = 2 * READ_BUFFER;
+/// The buffer that the streams of the editing data are read through (bytes).
+const READ_BUFFER: usize = 64 << 10;
+
+/// The room for the editing data being read (bytes).
+struct Room {
+    max: u64,
+    /// The most that `max` may become.
+    ceiling: u64,
+}
+
+impl Room {
+    /// Makes room for more of the data, of which `out` holds all that has room now, read from `stored` bytes
+    /// of the file. Fails when that is more than 16 times those bytes, at the ceiling, and when the free
+    /// memory has no room.
+    fn grow(&mut self, out: &mut Vec<u8>, stored: u64) -> Result<(), String> {
+        // Compare the output at this boundary, not the space for the next read.
+        let next = self.ceiling.min(self.max.saturating_add(self.max / 2));
+        if next <= self.max || self.max > stored.saturating_mul(16) {
+            return Err(too_large_at(self.max));
+        }
+        if free_memory().is_some() {
+            need_memory(next).map_err(|_| no_memory())?;
+        }
+        let len = usize::try_from(next).map_err(|_| too_large_at(self.max))?;
+        out.try_reserve_exact(len.saturating_sub(out.len()).saturating_add(PAST_ROOM)).map_err(|_| no_memory())?;
+        self.max = next;
+        Ok(())
+    }
+
+    /// Reserves space in `out` for `more` bytes, at most [`PAST_ROOM`], which may go past the room there is.
+    /// Doubling the space stops there too.
+    fn reserve(&self, out: &mut Vec<u8>, more: usize) -> Result<(), String> {
+        if out.capacity().saturating_sub(out.len()) >= more {
+            return Ok(());
+        }
+        let most = usize::try_from(self.max).unwrap_or(usize::MAX).saturating_add(PAST_ROOM);
+        let space = out.len().min(most.saturating_sub(out.len())).max(more);
+        out.try_reserve_exact(space).map_err(|_| no_memory())
+    }
+
+    /// Makes room for the first `len` bytes of `out`, which the file holds as they are.
+    fn hold(&mut self, out: &mut Vec<u8>, len: usize) -> Result<(), String> {
+        while len as u64 > self.max {
+            self.grow(out, len as u64)?;
+        }
+        Ok(())
+    }
+
+    /// Appends to `out` what `src` decompresses to. `stored`: the compressed bytes that `src` has read so
+    /// far. `damaged`: the error when they can't be decompressed.
+    fn fill<R: std::io::Read>(
+        &mut self,
+        out: &mut Vec<u8>,
+        mut src: R,
+        stored: impl Fn(&R) -> u64,
+        damaged: impl Fn() -> String,
+    ) -> Result<(), String> {
+        loop {
+            let left = self.max.saturating_sub(out.len() as u64);
+            src.by_ref().take(left).read_to_end(out).map_err(|_| damaged())?;
+            // Probe separately so refusing one extra byte doesn't double a GiB-sized buffer.
+            let mut probe = [0];
+            if (out.len() as u64) < self.max || src.read(&mut probe).map_err(|_| damaged())? == 0 {
+                return Ok(());
+            }
+            self.grow(out, stored(&src))?;
+            out.push(probe[0]);
+        }
+    }
+}
+
 /// Largest Zstandard window accepted (a frame asking for more is damaged data).
 const MAX_ZSTD_WINDOW: u64 = 64 << 20;
 /// Most Zstandard frames read (the app writes one).
@@ -176,6 +260,8 @@ thread_local! {
     /// How many bytes [`Codec::decode`] has looked at on this thread to find whether another
     /// Zstandard frame follows or only zero padding is left.
     static PADDING_LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// What [`eps_ascii85`] takes in place of [`ps::MAX_ASCII85`] on this thread.
+    static TEST_MAX_ASCII85: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`PADDING_LOOKS`] of this thread.
@@ -201,8 +287,19 @@ pub fn has_eps_data(ps: &[u8]) -> bool {
     find(ps, EPS_BEGIN).is_some()
 }
 
-/// The editing data between the EPS markers: header comments, then the data (encoded or not).
+/// The editing data between the EPS markers: header comments, then the data (encoded or not). A section
+/// larger than [`max_data`] needs free memory for a copy of it and for what it decodes to.
 fn eps_section(section: &[u8]) -> Result<Vec<u8>, String> {
+    let ceiling = growth_ceiling();
+    let len = section.len() as u64;
+    if len > max_data() {
+        if len > ceiling {
+            return Err(too_large());
+        }
+        if free_memory().is_some() {
+            need_memory(len.saturating_mul(2)).map_err(|_| no_memory())?;
+        }
+    }
     let mut header = Vec::new();
     let mut lines = section.split(|b| matches!(b, b'\n' | b'\r')).filter(|l| !l.is_empty());
     let mut codec = None;
@@ -217,32 +314,49 @@ fn eps_section(section: &[u8]) -> Result<Vec<u8>, String> {
         }
         header.extend_from_slice(line);
         header.extend_from_slice(b"\n");
-        if header.len() as u64 > max_data() {
-            return Err(too_large());
-        }
     }
     let Some(codec) = codec else {
         // Not compressed: the section is the data, as it is (images' samples are binary).
-        if section.len() as u64 > max_data() {
-            return Err(too_large());
-        }
         return Ok(section.to_vec());
     };
     let mut text = String::new();
     for line in lines {
         let body = line.strip_prefix(b"%").unwrap_or(line);
         text.push_str(std::str::from_utf8(body).map_err(|_| damaged("its ASCII85 encoding"))?);
-        if text.len() as u64 > max_data() {
-            return Err(too_large());
-        }
     }
     if !text.contains("~>") {
         text.push_str("~>");
     }
-    let packed = ps::ascii85_decode(&text).ok_or_else(|| damaged("its ASCII85 encoding"))?;
-    let mut data = header;
-    data.extend(codec.decode(packed.as_slice(), max_data().saturating_sub(data.len() as u64))?);
-    Ok(data)
+    let packed = eps_ascii85(&text)?;
+    drop(text);
+    let mut room = Room { max: max_data(), ceiling };
+    let len = header.len();
+    room.hold(&mut header, len)?;
+    codec.decode_with_room(packed.as_slice(), header, room.max, ceiling)
+}
+
+/// Decodes the ASCII85 text of EPS editing data. Output past one chunk's limit needs free memory.
+fn eps_ascii85(text: &str) -> Result<Vec<u8>, String> {
+    let limit = ps::MAX_ASCII85;
+    #[cfg(test)]
+    let limit = TEST_MAX_ASCII85.get().unwrap_or(limit);
+    let most = Chunks::of_art(text.len() as u64).count(limit);
+    let bad_encoding = || damaged("its ASCII85 encoding");
+    if most == limit || text.len() <= limit / 4 {
+        return ps::ascii85_decode_within(text, limit).ok_or_else(bad_encoding);
+    }
+
+    // Measure the decoded data without keeping it while the encoded text is held.
+    let decoder = || craft_eps::ascii85::Decoder::new(text.as_bytes(), most);
+    let len = std::io::copy(&mut decoder(), &mut std::io::sink()).map_err(|_| bad_encoding())?;
+    if len > limit as u64 {
+        need_memory(len).map_err(|_| no_memory())?;
+    }
+    let mut packed = Vec::new();
+    packed.try_reserve_exact(len as usize).map_err(|_| no_memory())?;
+    packed.resize(len as usize, 0);
+    decoder().read_exact(&mut packed).map_err(|_| bad_encoding())?;
+    Ok(packed)
 }
 
 /// The markers the compressed editing data of a `.ai` file follows, with its compression.
@@ -258,10 +372,12 @@ pub fn decode_private(raw: &[u8]) -> Result<Vec<u8>, String> {
 /// (`raw`) and decompressed as it is read: the streams are never joined in memory. The compressed
 /// data follows the first [`PRIVATE_MARKERS`] marker, which may follow header comments that aren't
 /// compressed; without a marker the streams are the data itself. The data decompresses to at most
-/// [`max_data`] bytes unless reading layers from unfiltered streams, and at most
-/// [`max_encoded`] bytes are read from `raw`.
+/// [`max_data`] bytes, and at most [`max_encoded`] bytes are read from `raw`. Layers in distinct
+/// unfiltered streams (`unfiltered_layers`), which the file holds once each, may take more ([`Room::grow`]),
+/// and where the free memory is known all of those streams is read.
 pub fn decode_private_from(raw: impl std::io::Read, unfiltered_layers: bool) -> Result<Vec<u8>, String> {
-    decode_private_within(raw, max_encoded(), unfiltered_layers)
+    let most = if unfiltered_layers && growth_ceiling() == u64::MAX { u64::MAX } else { max_encoded() };
+    decode_private_within(raw, most, unfiltered_layers)
 }
 
 /// [`decode_private_from`], reading at most `most` bytes of `raw`.
@@ -269,11 +385,11 @@ fn decode_private_within(raw: impl std::io::Read, most: u64, unfiltered_layers: 
     #[cfg(any(test, feature = "work-count"))]
     crate::AI_DECODES.set(crate::ai_decodes().saturating_add(1));
     let ordinary = max_data();
-    let ceiling = if unfiltered_layers { large_stream_limit(vectorcraft_render::installed_memory()) } else { ordinary };
+    let ceiling = if unfiltered_layers { growth_ceiling() } else { ordinary };
     #[cfg(any(test, feature = "work-count"))]
     let (ordinary, ceiling) =
         crate::AI_LIMITS.get().map_or((ordinary, ceiling), |(small, large)| (small, if unfiltered_layers { large } else { small }));
-    let mut counted = Counted { inner: raw.take(most + 1), read: 0 };
+    let mut counted = Counted { inner: raw.take(most.saturating_add(1)), read: 0 };
     let data = private_from(&mut counted, ordinary, ceiling);
     if counted.read > most {
         return Err(too_large());
@@ -292,8 +408,9 @@ fn max_encoded() -> u64 {
 /// [`decode_private_from`] of `raw`, with no limit on what it reads of `raw`.
 fn private_from(raw: impl std::io::Read, ordinary: u64, ceiling: u64) -> Result<Vec<u8>, String> {
     use std::io::BufRead as _;
+    let mut room = Room { max: ordinary, ceiling };
     let longest = PRIVATE_MARKERS.iter().map(|(m, _)| m.len()).max().unwrap_or(0);
-    let mut src = std::io::BufReader::with_capacity(64 << 10, raw);
+    let mut src = std::io::BufReader::with_capacity(READ_BUFFER, raw);
     let mut data = Vec::new();
     loop {
         let buf = src.fill_buf().map_err(|e| e.to_string())?;
@@ -301,22 +418,20 @@ fn private_from(raw: impl std::io::Read, ordinary: u64, ceiling: u64) -> Result<
             return Ok(data);
         }
         let (read, from) = (buf.len(), data.len().saturating_sub(longest - 1));
+        room.reserve(&mut data, read)?;
         data.extend_from_slice(buf);
         src.consume(read);
         let tail = data.get(from..).unwrap_or_default();
         let marker = PRIVATE_MARKERS.iter().filter_map(|&(m, codec)| Some((from + find(tail, m)?, m.len(), codec))).min_by_key(|&(at, ..)| at);
         if let Some((at, len, codec)) = marker {
-            if at as u64 > ordinary {
-                return Err(too_large_at(ordinary));
-            }
+            room.hold(&mut data, at)?;
             let body = data.split_off(at + len);
             data.truncate(at);
             let input = std::io::Cursor::new(body).chain(src);
-            return codec.decode_with_room(input, data, ordinary, ceiling);
+            return codec.decode_with_room(input, data, room.max, ceiling);
         }
-        if data.len() as u64 > ordinary {
-            return Err(too_large_at(ordinary));
-        }
+        let len = data.len();
+        room.hold(&mut data, len)?;
     }
 }
 
@@ -342,20 +457,22 @@ enum Codec {
 
 impl Codec {
     /// `data` decompressed, at most `max` bytes.
+    #[cfg(test)]
     fn decode(self, data: impl std::io::Read, max: u64) -> Result<Vec<u8>, String> {
         self.decode_with_room(data, Vec::new(), max, max)
     }
 
-    /// Append to the uncompressed header in place. Both limits include the header.
-    fn decode_with_room(self, data: impl std::io::Read, mut out: Vec<u8>, mut max: u64, ceiling: u64) -> Result<Vec<u8>, String> {
+    /// Append to the uncompressed header in place: at most `max` bytes, and up to `ceiling` as
+    /// [`Room::grow`] allows. Both limits include the header.
+    fn decode_with_room(self, data: impl std::io::Read, mut out: Vec<u8>, max: u64, ceiling: u64) -> Result<Vec<u8>, String> {
         use std::io::BufRead as _;
-        let header = out.len() as u64;
-        if header > max {
-            return Err(too_large());
+        if out.len() as u64 > max {
+            return Err(too_large_at(max));
         }
+        let mut room = Room { max, ceiling };
         match self {
             Codec::Zlib => {
-                flate2::read::ZlibDecoder::new(data).take(max + 1 - header).read_to_end(&mut out).map_err(|_| damaged("its zlib compression"))?;
+                room.fill(&mut out, flate2::read::ZlibDecoder::new(data), |d| d.total_in(), || damaged("its zlib compression"))?;
             }
             Codec::Zstd => {
                 // The data may be several frames one after the other, padded with zeros. A frame
@@ -392,34 +509,12 @@ impl Codec {
                     if after_zeros {
                         return Err(zstd_damaged());
                     }
-                    let mut d =
-                        ruzstd::decoding::StreamingDecoder::new_with_max_window_size(&mut src, MAX_ZSTD_WINDOW).map_err(|_| zstd_damaged())?;
-                    loop {
-                        let left = max - out.len() as u64;
-                        d.by_ref().take(left).read_to_end(&mut out).map_err(|_| zstd_damaged())?;
-                        // Probe separately so refusing one extra byte doesn't double a GiB-sized buffer.
-                        let mut probe = [0];
-                        if (out.len() as u64) < max || d.read(&mut probe).map_err(|_| zstd_damaged())? == 0 {
-                            break;
-                        }
-                        // Count only compressed bytes consumed, excluding the reader's lookahead.
-                        let input = d.get_ref();
-                        let consumed = input.get_ref().read.saturating_sub(input.buffer().len() as u64);
-                        // Compare the output at this boundary, not the space for the next read.
-                        let next = ceiling.min(max.saturating_add(max / 2));
-                        if next <= max || max > consumed.saturating_mul(16) {
-                            return Err(too_large_at(max));
-                        }
-                        let extra = usize::try_from(next - max).map_err(|_| too_large())?;
-                        out.try_reserve_exact(extra).map_err(|_| too_large())?;
-                        out.push(probe[0]);
-                        max = next;
-                    }
+                    let d = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(&mut src, MAX_ZSTD_WINDOW).map_err(|_| zstd_damaged())?;
+                    // Count only compressed bytes consumed, excluding the reader's lookahead.
+                    let consumed = |input: &std::io::BufReader<Counted<_>>| input.get_ref().read.saturating_sub(input.buffer().len() as u64);
+                    room.fill(&mut out, d, |d| consumed(d.get_ref()), zstd_damaged)?;
                 }
             }
-        }
-        if out.len() as u64 > max {
-            return Err(too_large());
         }
         Ok(out)
     }
@@ -427,6 +522,10 @@ impl Codec {
 
 fn damaged(what: &str) -> String {
     format!("{what} is damaged")
+}
+
+fn no_memory() -> String {
+    "there is not enough memory to read it".into()
 }
 
 fn too_large() -> String {

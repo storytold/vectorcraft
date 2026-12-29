@@ -31,8 +31,9 @@ use vectorcraft_doc::source::Source as FileSource;
 use vectorcraft_engine::cmd::fileio::{self, FileBytes, OpenFile, PsdLayerComp, PsdSource};
 
 use super::host::open_held;
-use super::import_pdf::{DialogFile, PlaceSource, next_token, other_place_params, place_source, with_file};
-use crate::placing::ReadOrigin;
+use super::import_opens::Held;
+use super::import_pdf::{PlaceSource, next_token, other_place_params, place_source, with_file};
+use crate::placing::{ReadOrigin, on_disk_to_ask};
 use crate::{VectorcraftApp, io};
 
 pub const KIND: &str = "psdImport";
@@ -51,11 +52,11 @@ struct Source {
 /// What the dialog's OK does with its file.
 enum Target {
     /// Opens the bytes of the file.
-    Open(Arc<DialogFile>),
+    Open(Arc<Vec<u8>>),
     /// Opens the file that was left on disk.
     OpenOnDisk(Arc<OpenFile>),
-    /// Places the file with these `file.place` params.
-    Place(Value, Arc<DialogFile>),
+    /// Places the file, which was this when it was read or opened, with these `file.place` params.
+    Place(Value, Held, ReadOrigin),
 }
 
 /// The rows of the dialog, over the `summary` line of the file's size and layer count, with Layer
@@ -176,10 +177,9 @@ fn offer_read(
     place: Option<&Value>,
 ) -> bool {
     let Some(question) = question(FileSource::Borrowed(file.bytes())) else { return false };
-    let file = DialogFile::new(file.to_shared(), origin);
     let target = match place {
-        Some(params) => Target::Place(params.clone(), file),
-        None => Target::Open(file),
+        Some(params) => Target::Place(params.clone(), Held::Bytes(file.to_shared()), origin),
+        None => Target::Open(file.to_shared()),
     };
     ask(app, name, path, question, target)
 }
@@ -197,15 +197,15 @@ fn ask(app: &mut VectorcraftApp, name: &str, path: Option<String>, question: Que
     fields.set("hasSlices", FieldValue::Bool(has_slices));
     fields.set("layerComp", FieldValue::Text(String::new()));
     let summary = format!("{} × {} px · {} {}", info.width, info.height, crate::i18n::colon(tl!("Layers")), info.layers);
-    let (placing, drawing, token) = match &mut target {
-        Target::Place(params, file) => {
+    let (placing, drawing) = match &mut target {
+        Target::Place(params, ..) => {
             let drawing = crate::place::import_options_drawing(app, params);
             *params = other_place_params(params, &["layers", "hiddenLayers", "layerComp", "importSlices"]);
-            (true, drawing, file.token)
+            (true, drawing)
         }
-        Target::Open(file) => (false, None, file.token),
-        Target::OpenOnDisk(_) => (false, None, next_token()),
+        Target::Open(_) | Target::OpenOnDisk(_) => (false, None),
     };
+    let token = next_token();
     let source = Source { name: name.to_string(), path, target, has_slices };
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| build(fields, placing, &summary, &comps, comps_error, token)).held_ok();
@@ -217,13 +217,26 @@ fn ask(app: &mut VectorcraftApp, name: &str, path: Option<String>, question: Que
 }
 
 /// `file.place` with params `p` asks first (true) when they embed a PSD or PSB file (`link: false`,
-/// or the file's bytes) and give no `layers`.
+/// or the file's bytes) and give no `layers`. A large file stays on disk while the dialog asks.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     let embedded = p.get("path").is_none() || p.get("link").and_then(Value::as_bool) == Some(false);
     if !embedded || p.get("layers").is_some() {
         return false;
     }
-    let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, |ext| matches!(ext, "psd" | "pdd" | "psb")) else {
+    let wanted = |ext: &str| matches!(ext, "psd" | "pdd" | "psb");
+    if p.get("path").and_then(Value::as_str).is_some_and(|path| !wanted(&fileio::extension(path))) {
+        return false;
+    }
+    let is_psd = |name: &str, head: &[u8]| fileio::detect(name, head).is_some_and(|f| wanted(f.id));
+    if let Some((path, file, origin)) = on_disk_to_ask(app, p, is_psd) {
+        if let Some(question) = question(file.source()) {
+            return ask(app, &path, Some(path.clone()), question, Target::Place(p.clone(), file, origin));
+        }
+        if file.source().finish().is_ok() {
+            return false;
+        }
+    }
+    let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, wanted) else {
         return false;
     };
     offer_read(app, &name, (&bytes).into(), (path, origin), Some(p))
@@ -281,9 +294,20 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
     let has_slices = source.has_slices;
     let slices = if has_slices { fields.bool("importSlices").unwrap_or(true) } else { last_choices(app).2 };
     app.ui.psd_import = json!({ "layers": layers, "hiddenLayers": import_hidden, "importSlices": slices });
+    let open_params = || {
+        let mut p = json!({ "layers": layers, "hiddenLayers": hidden });
+        if let Some(comp) = comp {
+            p["layerComp"] = json!(comp);
+        }
+        if has_slices {
+            p["importSlices"] = json!(slices);
+        }
+        p
+    };
     match &source.target {
-        Target::Place(place, file) => {
-            let mut p = with_file(place, source.path.as_deref(), &source.name, file);
+        Target::Place(place, file, origin) => {
+            // A file on disk has a path.
+            let mut p = with_file(place, source.path.as_deref(), &source.name, file.source().head());
             p["layers"] = json!(layers);
             if layers || has_slices {
                 // Layers and slices are always embedded; a file from bytes may carry the Place dialog's
@@ -299,22 +323,10 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
             if has_slices {
                 p["importSlices"] = json!(slices);
             }
-            crate::place::run_from_dialog(app, &p, source.path.as_deref(), file)
+            crate::place::run_from_dialog(app, &p, source.path.as_deref(), file.clone(), origin)
         }
-        target @ (Target::Open(_) | Target::OpenOnDisk(_)) => {
-            let mut p = json!({ "layers": layers, "hiddenLayers": hidden });
-            if let Some(comp) = comp {
-                p["layerComp"] = json!(comp);
-            }
-            if has_slices {
-                p["importSlices"] = json!(slices);
-            }
-            match target {
-                Target::OpenOnDisk(file) => io::open_document_on_disk(app, &source.name, file, &p),
-                Target::Open(file) | Target::Place(_, file) => io::open_document(app, &source.name, &file.bytes, source.path.clone(), &p),
-            }
-            .map(|_| ())
-        }
+        Target::OpenOnDisk(file) => io::open_document_on_disk(app, &source.name, file, &open_params()).map(|_| ()),
+        Target::Open(bytes) => io::open_document(app, &source.name, bytes, source.path.clone(), &open_params()).map(|_| ()),
     }
 }
 
@@ -349,6 +361,61 @@ pub(super) mod tests {
         let st = app.session.doc().unwrap();
         let [id] = st.selection.objects[..] else { panic!("one object is placed") };
         assert_eq!(st.doc.node(id).unwrap().children().unwrap().len(), 2, "the two visible layers");
+    }
+
+    /// A file larger than the dialog holds in memory asks and is placed from disk, and is never read whole. One
+    /// that changes while its dialog is open is not placed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_large_file_is_placed_from_disk() {
+        let dir = vectorcraft_testkit::TempDir::new("psd-import-large");
+        // The reader stops at the end of the merged image, before the bytes that make the file large.
+        let mut large = layered();
+        large.resize(crate::placing::MAX_HELD as usize + 1, 0);
+        let path = dir.join("a.psd").to_string_lossy().into_owned();
+        std::fs::write(&path, &large).unwrap();
+        let mut app = host::app();
+        app.services.read = Some(Box::new(|_| panic!("the file is read in parts")));
+        app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let place = json!({"path": path, "link": false});
+        crate::place::run_for_user(&mut app, &place).unwrap();
+        host::confirm(&mut app, KIND).unwrap();
+        let st = app.session.doc().unwrap();
+        let [id] = st.selection.objects[..] else { panic!("one object is placed") };
+        assert_eq!(st.doc.node(id).unwrap().children().unwrap().len(), 2, "the two visible layers");
+        let placed = st.doc.node_count();
+
+        crate::place::run_for_user(&mut app, &place).unwrap();
+        std::fs::write(&path, layered()).unwrap();
+        let changed = vectorcraft_doc::source::SourceError::Changed.to_string();
+        let refused = host::confirm(&mut app, KIND).err();
+        assert!(refused.unwrap_or_else(|| app.ui.status.clone()).contains(&changed), "{}", app.ui.status);
+        assert_eq!(app.session.doc().unwrap().doc.node_count(), placed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn placing_a_large_psd_that_was_replaced_asks_about_the_replacement() {
+        let dir = vectorcraft_testkit::TempDir::new("psd-import-replaced-on-disk");
+        let path = dir.join("a.psd").to_string_lossy().into_owned();
+        let replacement = dir.join("replacement.psd");
+        let original = dir.join("original.psd");
+        let mut large = layered();
+        large.resize(crate::placing::MAX_HELD as usize + 1, 0);
+        std::fs::write(&path, &large).unwrap();
+        std::fs::write(&replacement, layered()).unwrap();
+        let mut app = host::app();
+        app.services.open_source = Some(Box::new(move |p| {
+            let file = OpenFile::open(std::path::Path::new(p)).unwrap();
+            std::fs::rename(p, &original).unwrap();
+            std::fs::rename(&replacement, p).unwrap();
+            Ok(file)
+        }));
+        app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        crate::place::run_for_user(&mut app, &json!({"path": path, "link": false})).unwrap();
+        assert!(host::is_open(&app, KIND));
     }
 
     #[test]

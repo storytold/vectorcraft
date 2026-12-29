@@ -261,6 +261,63 @@ fn a_batch_checks_default_on_art_before_running_its_first_step() {
     }
 }
 
+#[test]
+fn a_batch_checks_scribble_angle_before_saving() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-scribble-angle");
+    let path = dir.join("scribble.vectorcraft");
+    let (mut s, id) = session_with_rect();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.scribble", "ids": [id.0], "item": null}));
+    let batch = json!({"commands": [
+        {"command": "file.saveAs", "params": {"path": path, "modified": 2_000_000_100}},
+        {"command": "effect.setParams", "params": {"index": 0, "ids": [id.0], "item": null, "params": {"angle": 45}, "scribbleAngle": "left"}}
+    ]});
+    // Saved steps are checked before the first one runs too.
+    for saved in [false, true] {
+        let ran = if saved { s.replay("command.batch", &batch) } else { s.execute("command.batch", &batch) };
+        let err = ran.unwrap_err().to_string();
+        assert!(err.contains("effect.setParams") && err.contains("`scribbleAngle` must be counterclockwise or clockwise"), "{err}");
+        assert!(!path.exists(), "saved: {saved}");
+    }
+    let err = s.replay("action.batch", &batch).unwrap_err().to_string();
+    assert!(err.contains("action step 2 (`effect.setParams`) failed") && err.contains("`scribbleAngle`"), "{err}");
+    let preview = json!({"discard": true, "preview": batch["commands"][1], "commands": [batch["commands"][0]]});
+    let err = s.replay("command.batch", &preview).unwrap_err().to_string();
+    assert!(err.contains("`scribbleAngle` must be counterclockwise or clockwise"), "{err}");
+    assert!(!path.exists(), "the preview is checked before the save");
+}
+
+/// The steps of an `action.batch` inside a batch are checked before the outer batch saves a file.
+#[test]
+fn a_batch_checks_the_steps_of_an_action_batch_in_it_before_saving() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-nested-action");
+    let path = dir.join("nested.vectorcraft");
+    let (mut s, id) = session_with_rect();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.scribble", "ids": [id.0], "item": null}));
+    for (command, params, reason) in [
+        ("effect.setParams", json!({"index": 0, "params": {"angle": 45}, "scribbleAngle": "left"}), "`scribbleAngle` must be"),
+        ("effect.apply", json!({"effect": "path.outlineStroke", "params": {"width": "10 pt"}}), "`width` must be a number"),
+    ] {
+        let nested = json!({"source": "datasets", "commands": [{"command": command, "params": params}]});
+        let batch = json!({"commands": [
+            {"command": "file.saveAs", "params": {"path": path, "modified": 2_000_000_100}},
+            {"command": "action.batch", "params": nested}
+        ]});
+        let err = s.execute("command.batch", &batch).unwrap_err().to_string();
+        assert!(err.contains(&format!("action step 1 (`{command}`) failed")) && err.contains(reason), "{err}");
+        assert!(!path.exists(), "{command} is checked before the save");
+    }
+}
+
+/// A saved step with a known word plays with a key that its command does not read.
+#[test]
+fn a_saved_scribble_step_plays_with_a_key_no_command_reads() {
+    let (mut s, id) = session_with_rect();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.scribble", "ids": [id.0], "item": null}));
+    let step = json!({"index": 0, "ids": [id.0], "item": null, "params": {"angle": 45}, "scribbleAngle": "clockwise", "formerKey": 1});
+    s.replay("command.batch", &json!({"commands": [{"command": "effect.setParams", "params": step}]})).unwrap();
+    assert_eq!(node(&s, id).appearance.effects[0].params["angle"].as_f64(), Some(-45.0));
+}
+
 /// An effect with `onArt` on that moves or is copied to a fill or stroke loses the option there, and
 /// moving it back leaves it off. The original of a copy keeps it.
 #[test]

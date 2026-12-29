@@ -4539,6 +4539,7 @@ fn mutating_queries_are_refused_while_a_run_holds_the_documents() {
     FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
     for (command, params) in [
         ("document.find", json!({"intersects": [0, 0, 400, 400], "select": true})),
+        ("art.find", json!({"mode": "replace"})),
         ("prefs.set", json!({"key": "marqueeSelection", "value": "enclosed"})),
     ] {
         assert!(matches!(s.execute(command, &params), Err(EngineError::PluginBusy)), "{command}");
@@ -4548,6 +4549,7 @@ fn mutating_queries_are_refused_while_a_run_holds_the_documents() {
     }
     assert!(s.execute("prefs.get", &json!({})).is_ok());
     assert!(s.execute("document.find", &json!({"intersects": [0, 0, 400, 400]})).is_ok());
+    assert_eq!(run(&mut s, "art.find", json!({"mode": "preview"}))["count"], json!(2));
     s.end_plugin_calls();
     run(&mut s, "document.find", json!({"intersects": [0, 0, 400, 400], "select": true}));
     assert_eq!(s.doc().unwrap().selection.objects.len(), 2);

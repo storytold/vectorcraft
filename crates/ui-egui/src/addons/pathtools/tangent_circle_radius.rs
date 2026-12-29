@@ -205,7 +205,10 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     };
     let auto = app.session.tool_options_of(tangent_circle::ID).get("autoUpdateDefault").and_then(Value::as_bool) == Some(true);
     // A failed commit leaves the interaction running: the dialog keeps its preview, so Cancel still ends it.
-    if let Err(e) = open.preview.clone().commit(app, DRAW, params) {
+    let outer = app.session.set_drawn_by_hand(true);
+    let drawn = open.preview.clone().commit(app, DRAW, params);
+    app.session.set_drawn_by_hand(outer);
+    if let Err(e) = drawn {
         app.addon_dialogs.tangent_radius = Some(open);
         return Err(e);
     }
@@ -290,6 +293,7 @@ mod tests {
             app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": select_new})).unwrap();
             let before = app.session.doc().unwrap().selection.objects.clone();
             assert_eq!(before.len(), 1);
+            app.run("actionStudio.setRecording", json!({"paused": false})).unwrap();
             let steps = undo_steps(&app);
 
             click(&mut app, 150.0, 100.0, false);
@@ -305,6 +309,9 @@ mod tests {
             assert!(press_ok(&mut app), "{}", app.ui.status);
             assert_eq!((count(&app), undo_steps(&app)), (3, steps + 1));
             assert_eq!(app.session.doc().unwrap().selection.objects, after);
+            let list = app.run("actionStudio.list", json!({})).unwrap();
+            let entry = list["actionStudio"]["nodes"].as_array().unwrap().iter().find(|n| n["command"] == super::DRAW).unwrap();
+            assert_eq!(entry["params"].as_object().unwrap().get("select"), None, "Action Studio plays it selecting its art");
             app.run("edit.undo", json!({})).unwrap();
             assert_eq!(count(&app), 2);
             assert_eq!(app.session.doc().unwrap().selection.objects, before);

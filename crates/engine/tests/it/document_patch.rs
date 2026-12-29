@@ -1093,6 +1093,33 @@ fn a_repeater_keeps_a_path_as_its_boundary() {
     assert_eq!(children(&s, group), [a, b]);
 }
 
+/// An order may make type or an image the boundary of a Repeater, which then fills its letters or its frame.
+#[test]
+fn a_repeater_takes_text_and_an_image_as_its_boundary() {
+    let (mut s, [a, ..]) = {
+        let (s, _, ids) = three_rectangles();
+        (s, ids)
+    };
+    let text = id(&s.execute("text.create", &json!({"x": 10, "y": 90, "text": "HI", "size": 60, "font": "Inter"})).unwrap());
+    let mut png = Vec::new();
+    let pixels = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+    pixels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    s.execute("file.place", &json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [20, 20]})).unwrap();
+    let picture = s.active().unwrap().selection.objects[0].0;
+    let boundary = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
+    let params = json!({"ids": [a, text, picture, boundary], "boundary": boundary});
+    let repeater = id(&s.execute("object.repeater.make", &params).unwrap());
+    for order in [[a, boundary, picture, text], [a, boundary, text, picture]] {
+        patch(&mut s, &json!({"order": [{"parent": repeater, "children": order}]})).unwrap();
+        assert_eq!(children(&s, repeater), order);
+        let doc = &s.active().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Repeat(spec) = &doc.node(NodeId(repeater)).unwrap().kind else { panic!("a Repeat") };
+        let area = spec.boundary_area().unwrap().geometric_bounds().unwrap();
+        assert!(area.width() > 0.0 && area.height() > 0.0, "{area:?}");
+        assert_eq!(spec.boundary().unwrap().id, NodeId(order[3]));
+    }
+}
+
 /// Ruler guides stay above a layer's art, wherever an order lists them.
 #[test]
 fn ruler_guides_stay_above_the_art() {
@@ -1917,6 +1944,29 @@ fn a_replaced_blends_start_follows_the_member_an_order_moves() {
     assert_eq!(start_from(art, [art, mask]), Some(1), "back at the bottom");
     // The start has the number it had, for another member.
     assert_eq!(start_from(mask, [mask, art]), Some(1), "the clipping path's own");
+}
+
+/// A distortion of an image or matched points of a blend that can't be used refuse the whole patch.
+#[test]
+fn settings_that_cannot_be_used_are_refused() {
+    let (mut s, layer, [a, b, _]) = three_rectangles();
+    let blend = id(&s.execute("object.blend.make", &json!({"ids": [a, b], "steps": 1})).unwrap());
+    let mut sent = node(&mut s, blend);
+    sent["kind"]["spec"]["matches"] = json!([{"keys": "none"}]);
+    let before = document(&mut s);
+    let error = patch(&mut s, &json!({"replace": [sent]})).unwrap_err();
+    assert!(error.to_string().contains("replace: the matched points of a blend can't be used"), "{error}");
+    assert_eq!(document(&mut s), before);
+
+    let data = vectorcraft_format::base64_encode(&png([255, 0, 0, 255]));
+    let placed = s.execute("file.place", &json!({"name": "red.png", "dataBase64": data, "link": false})).unwrap();
+    let before = document(&mut s);
+    let mut sent = node(&mut s, placed["ids"][0].as_u64().unwrap());
+    // The sides cross.
+    sent["image_quad"] = json!([[0, 0], [10, 0], [0, 10], [10, 10]]);
+    let error = patch(&mut s, &json!({"insert": [{"parent": layer, "node": sent}]})).unwrap_err();
+    assert!(error.to_string().contains("insert: the distortion of an image can't be used"), "{error}");
+    assert_eq!(document(&mut s), before);
 }
 
 /// An empty thread list names no frame: a patch of only that changes nothing and records no step.

@@ -248,7 +248,7 @@ fn a_document_folder_face_does_not_discard_an_imported_subset() {
         let path = dir.join(format!("{name}.ttf"));
         std::fs::write(&path, build(name, &['x'])).unwrap();
         assert!(db.use_document_fonts(user, db.read_unloaded_file(&path, u64::MAX).faces), "{name}");
-        let page = super::pdfimport::import(&file, &opened, &opts, true);
+        let page = super::pdfimport::import(&file, &opened, &opts, true, None);
         let editing = load_with("carried.ai", &file, &opts);
         db.release_document_fonts(user);
 
@@ -276,7 +276,7 @@ fn an_unused_embedded_font_resource_leaves_the_first_editing_read_as_it_is() {
     assert!(first.editing_data);
     let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
     assert!(vectorcraft_eps::PageFonts::wanted_by(&first.doc, opened.page_widths().embedded()));
-    let page = super::pdfimport::import(&file, &opened, &opts, true).unwrap().document;
+    let page = super::pdfimport::import(&file, &opened, &opts, true, None).unwrap().document;
 
     let refitted = load::refit_ai_layers(&first.doc, &page, |_| panic!("the unused font must not trigger a second read"));
 
@@ -291,7 +291,7 @@ fn a_kept_subset_missing_a_glyph_leaves_the_first_editing_read_as_it_is() {
     assert!(first.editing_data);
     let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
     assert!(vectorcraft_eps::PageFonts::wanted_by(&first.doc, opened.page_widths().embedded()));
-    let page = super::pdfimport::import(&file, &opened, &opts, true).unwrap().document;
+    let page = super::pdfimport::import(&file, &opened, &opts, true, None).unwrap().document;
     let mut kept = false;
     page.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
@@ -927,6 +927,73 @@ fn a_document_folder_font_does_not_replace_a_threads_embedded_font() {
     assert_eq!(row["missingGlyphs"], 0, "{row}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_installed_thread_font_keeps_a_subset_with_the_composed_letter_as_a_fallback() {
+    use vectorcraft_text::{FontDb, test_fonts::limited_font};
+
+    // The font it adds stays installed for the whole process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_installed_thread_font_keeps_a_subset_with_the_composed_letter_as_a_fallback") {
+        return;
+    }
+    let family = "Thread Composed Fallback Fixture";
+    let (mut doc, a, _) = thread_with_named_carried_font("eé", family);
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let db = FontDb::global();
+    let carried = db.keep_file_font(&doc.images[&font.key]).unwrap();
+    assert!(carried.covers('é') && !carried.covers('\u{301}'));
+
+    let text = "e\u{301}";
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs = vec![vectorcraft_doc::TextRun::new(text, t.runs[0].style.clone())];
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], text)));
+
+    assert_eq!(db.add_font(limited_font(family, "ThreadComposedFallbackFixture-Installed", "eé").unwrap()), 1);
+    assert!(db.overrides_file_font(family, "Regular"));
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let frame = imported_frame(&doc, a);
+    assert_eq!(frame.plain_text(), text);
+    assert_eq!(frame.file_fonts_in_use(), &[font]);
+    assert_eq!(db.file_faces(frame).len(), 0, "the installed font draws the type");
+}
+
+/// A subset that has é only as a part of its éf ligature does not take a story with é alone from the
+/// subset that draws it.
+#[test]
+fn a_thread_is_not_measured_in_a_subset_with_an_empty_glyph_for_an_accented_letter() {
+    let (mut doc, a, b) = thread_with_carried_font("éf e");
+    let whole = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let ligature = vectorcraft_doc::FileFont { key: "ligature".into(), ..whole.clone() };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 950.0, 700.0), 0.1);
+    let info = vectorcraft_text::FileFontInfo {
+        family: whole.family.clone(),
+        style: whole.style.clone(),
+        postscript: "ZyxwvuCarried-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let glyphs = [' ', 'e'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 1000.0 });
+    let ligatures = [vectorcraft_text::FileLigature { text: "éf".into(), outline, advance: 1000.0 }];
+    let bytes = vectorcraft_text::build_merged_file_font(&info, &[], &glyphs, &ligatures).unwrap();
+    doc.images.insert(ligature.key.clone(), vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes));
+    let images = std::mem::take(&mut doc.images);
+    let db = vectorcraft_text::FontDb::global();
+    for (id, text, font) in [(a, "éf ", &ligature), (b, "e\u{301}", &whole)] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.runs = vec![vectorcraft_doc::TextRun::new(text, t.runs[0].style.clone())];
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], text)));
+        assert!(db.bind_file_fonts(t, |key| images.get(key)));
+    }
+    let mut doc = with_bound_images(doc, images, &[a, b]);
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    assert_eq!([a, b].map(|id| imported_frame(&doc, id).plain_text()).concat(), "éf e\u{301}");
+    assert_frame_in_carried_font(imported_frame(&doc, a));
+}
+
 /// A native save of an imported thread keeps its frame breaks and carried font on reopen.
 #[test]
 fn an_imported_thread_reopens_in_its_carried_font_after_a_native_save() {
@@ -1040,6 +1107,118 @@ fn an_unchanged_thread_in_a_carried_font_is_left_alone_by_reflow() {
         assert!(std::ptr::eq(before.node(id).unwrap(), doc.node(id).unwrap()), "frame {id:?} was rebuilt");
     }
     assert_eq!(doc.text_threads, before.text_threads);
+}
+
+/// A story whose accents are typed as combining marks stays in a carried font that has the composed
+/// letters and no glyph for the marks.
+#[test]
+fn a_thread_with_combining_marks_stays_in_a_carried_font_with_the_composed_letters() {
+    let composed = "wide létters fill thé frame long béfore the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&composed);
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        for r in &mut t.runs {
+            r.text = r.text.replace('é', "e\u{301}");
+        }
+        if id == a {
+            t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], &t.plain_text())));
+            assert!(db.bind_file_fonts(t, |key| images.get(key)));
+        }
+    }
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let frames = [a, b].map(|id| imported_frame(&doc, id));
+    assert_eq!(frames.map(|t| t.plain_text()).concat(), composed.replace('é', "e\u{301}"));
+    for t in frames {
+        assert_frame_in_carried_font(t);
+    }
+}
+
+#[test]
+fn a_combining_mark_across_frames_stays_in_the_carried_font() {
+    let composed = "wide létters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&composed);
+    let story = composed.replace('é', "e\u{301}");
+    let split = story.find('\u{301}').unwrap();
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let images = doc.images.clone();
+    for (id, part) in [(a, &story[..split]), (b, &story[split..])] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.runs.truncate(1);
+        t.runs[0].text = part.to_owned();
+        if id == a {
+            t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], part)));
+            assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
+        }
+    }
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let frames = [a, b].map(|id| imported_frame(&doc, id));
+    assert_eq!(frames.map(|t| t.plain_text()).concat(), story);
+    for t in frames {
+        assert_frame_in_carried_font(t);
+    }
+}
+
+/// A carried font that has `f` only as a part of its `fi` draws a story whose `f`s all stand before an
+/// `i`, even when the file ends the first frame between the two. A story with another `f` takes the
+/// substitute.
+#[test]
+fn a_thread_leaves_a_carried_font_that_has_a_letter_only_in_a_ligature() {
+    let db = vectorcraft_text::FontDb::global();
+    let (joined, lone) = ("fine letters fill all the lines there and then ", "fine letters fill all the frames there and then ");
+    for (words, split, carried) in [(joined, false, true), (joined, true, true), (lone, false, false)] {
+        let story = words.repeat(4);
+        let (mut doc, a, b) = thread_with_carried_font(&story);
+        let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+        let mut chars: Vec<char> = story.chars().filter(|&c| c != 'f').collect();
+        chars.sort_unstable();
+        chars.dedup();
+        let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 950.0, 700.0), 0.1);
+        let glyphs: Vec<_> = chars.iter().map(|&ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 1000.0 }).collect();
+        let ligature = vectorcraft_text::FileLigature { text: "fi".into(), outline, advance: 1500.0 };
+        let info = vectorcraft_text::FileFontInfo {
+            family: font.family.clone(),
+            style: font.style.clone(),
+            postscript: "LigatureCarried-Regular".into(),
+            ascent: 800.0,
+            descent: -200.0,
+            fs_type: None,
+        };
+        let bytes = vectorcraft_text::build_merged_file_font(&info, &[], &glyphs, &[ligature]).unwrap();
+        doc.images.insert("carried".into(), vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes));
+        let images = doc.images.clone();
+        if split {
+            for (id, part) in [(a, &story[..1]), (b, &story[1..])] {
+                let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+                t.runs.truncate(1);
+                t.runs[0].text = part.to_owned();
+            }
+        }
+        let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], &t.plain_text())));
+        assert!(db.bind_file_fonts(t, |key| images.get(key)));
+
+        load::initialize_file_threads(&mut doc, false, true);
+
+        let frames = [a, b].map(|id| imported_frame(&doc, id));
+        assert_eq!(frames.map(|t| t.plain_text()).concat(), story);
+        for t in frames.into_iter().filter(|t| !t.plain_text().is_empty()) {
+            if carried {
+                assert_frame_in_carried_font(t);
+            } else {
+                let laid = vectorcraft_text::layout(db, t);
+                assert!(!laid.glyphs.is_empty());
+                let in_file_font = laid.glyphs.iter().find(|g| db.is_file_font(g.font_id));
+                assert!(in_file_font.is_none(), "{:?} is drawn in the substitute", t.plain_text());
+            }
+        }
+    }
 }
 
 /// A session with a story opened in two frames in the wide font its file carries, the frames, and the

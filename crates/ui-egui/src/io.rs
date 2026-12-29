@@ -34,7 +34,7 @@ pub use open::{
 };
 #[cfg(test)]
 pub(crate) use open::{RECENT_NOTES, open_file, opened_with_notes, read_for_open};
-pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_on_disk, open_document_then, read_other, show_open};
+pub(crate) use open::{add_session_fonts, caller_notes_recent, read_other, show_open};
 pub(crate) use open::{
     being_opened, being_read, document_index_for_path, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice,
     report_opened, show_opened,
@@ -42,6 +42,7 @@ pub(crate) use open::{
 pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use open::{install_listed_archive, plugin_exts};
+pub(crate) use open::{open_document_on_disk, open_document_on_disk_then, open_document_then};
 #[cfg(test)]
 pub(crate) use save::FILE_TYPES;
 pub(crate) use save::save_current;
@@ -388,6 +389,13 @@ mod tests {
         let url = super::file_url("/tmp/My Art #1.pdf");
         assert!(url.starts_with("file:///") && url.ends_with("/tmp/My%20Art%20%231.pdf"), "{url}");
         assert!(!url.contains('\\'), "{url}");
+    }
+
+    /// Outside Windows a `\` is a character of a file's name, so the URL names that file.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_backslash_in_a_name_stays_in_the_file_url() {
+        assert_eq!(super::file_url("/tmp/a\\b.svg"), "file:///tmp/a%5Cb.svg");
     }
 
     /// Open Recent entries saved with no resolved paths (preferences from before they were kept) are
