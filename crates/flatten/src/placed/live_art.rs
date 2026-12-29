@@ -43,6 +43,7 @@ pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str)
     let mut doc = d.clone();
     let mut shown: BTreeMap<String, Shown> = BTreeMap::new();
     let mut nested = 0;
+    let mut remaining = vectorcraft_doc::live::max_generated();
     // Files are read in the order of how deep they are, so a file that is placed at several depths
     // is read for the least of them.
     while let Some((p, depth)) = waiting.pop_front() {
@@ -70,8 +71,8 @@ pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str)
                 entry.inner.push(q.key.clone());
                 waiting.push_back((q, depth + 1));
             }
-            let [mut art] = art;
-            detach(&mut doc, &mut art, own);
+            let [art] = art;
+            let art = detach(&mut doc, art, own, &mut remaining);
             entry.art = Some((file, art));
         } else if direct.contains(&p.key) {
             return Err(bad(cmd, format!("{} and its preview can't be read", p.link.name())));
@@ -132,14 +133,16 @@ fn files_below<'a>(
     if open.len() + 1 + depth > MAX_DEPTH { Err(too_deep()) } else { Ok(depth) }
 }
 
-/// Give the objects of `art` whose ids are in `own` new ids of `d`, and drop
-/// the references of connectors and dimensions to objects of the file, whose ids can name other
-/// objects in `d`. The objects with new ids keep the random values of their Transform effects. The other
-/// objects keep the ids of their file, which seed their random effects.
-fn detach(d: &mut Document, art: &mut Node, own: &HashSet<NodeId>) {
-    vectorcraft_doc::random_transform::settle_where(art, &|id| own.contains(&id));
-    vectorcraft_render::effects::fresh_ids_with(d, art, &mut own.clone(), Some(own), &mut |_, _| {});
-    each_mut(art, &mut |n| {
+/// Settle the file's random Transform effects before giving objects new ids. Blends with random keys
+/// become groups when the remaining budget and their appearance allow it. Drop the references of
+/// connectors and dimensions to objects of the file, whose ids can name other objects in `d`.
+fn detach(d: &mut Document, art: Node, own: &HashSet<NodeId>, remaining: &mut usize) -> Node {
+    let mut parts = [Arc::new(art)];
+    super::settle_random_parts(&mut parts, remaining);
+    let [art] = parts;
+    let mut art = Arc::unwrap_or_clone(art);
+    vectorcraft_render::effects::fresh_ids_with(d, &mut art, &mut own.clone(), Some(own), &mut |_, _| {});
+    each_mut(&mut art, &mut |n| {
         if let Some(e) = n.extras_if_any() {
             e.connector = None;
             if let Some(dimension) = &mut e.dimension {
@@ -147,6 +150,7 @@ fn detach(d: &mut Document, art: &mut Node, own: &HashSet<NodeId>) {
             }
         }
     });
+    art
 }
 
 /// `d` with the previews that `art` shows stored under the keys of their content, as other images
