@@ -1734,7 +1734,9 @@ fn measuring_without_template_layers_keeps_clipping_paths_for_the_instance_that_
                 let painting = if holder == "a clipping group" { &objects[0].children().unwrap()[1] } else { &objects[0] };
                 [painting, &objects[1]].map(|n| n.geometric_bounds_with(&symbols).unwrap())
             };
-            let ([painting, plain], page) = (boxes(&d.measuring_without_template_layers()), boxes(&d));
+            let measuring = d.measuring_without_template_layers();
+            assert_eq!(measuring.symbols.iter().filter(|s| s.name.starts_with("Art painted")).count(), 1, "one copy, of the first symbol");
+            let ([painting, plain], page) = (boxes(&measuring), boxes(&d));
             assert!(page[0].x1 > 500.0, "the box on the page holds the clipping paths: {:?}", page[0]);
             assert_eq!(painting, page[0], "the instance that paints, in {holder}, with guides: {sliced}");
             let width = if sliced { 10.0 } else { 20.0 };
@@ -1889,21 +1891,26 @@ fn measuring_without_template_layers_ignores_invalid_override_paths() {
     assert_eq!(measured.symbols.len(), 1);
 }
 
-/// The measuring document leaves a clipping path in symbol art as it is, wherever it is among the
-/// members of its group.
+/// The measuring document leaves a clipping path in symbol art as it is when it lies above other
+/// members of its group, and hides a member below it that draws nothing.
 #[test]
 fn measuring_without_template_layers_leaves_a_clipping_path_above_other_members() {
     let mut d = Document::new(100.0, 100.0);
-    let (clipped, mut clipping_path) = (unpainted_square(&mut d, 300.0), blend_of_clipping_paths(&mut d));
+    let (clipped, mut clipping_path) = (Arc::new(blend_of_clipping_paths(&mut d)), blend_of_clipping_paths(&mut d));
     clipping_path.set_clipping_path(true);
     let mut group = Node::group(d.alloc_id(), vec![clipped, Arc::new(clipping_path)]);
     if let NodeKind::Group { clip, .. } = &mut group.kind {
         *clip = true;
     }
     assert_eq!(group.clipping_path_index(), Some(1));
-    let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(group)]));
-    d.symbols.push(Symbol { name: "Art".into(), art: art.clone(), dynamic: false });
-    assert_eq!(d.measuring_without_template_layers().symbols[0].art, art);
+    let members = group.children().unwrap().clone();
+    let art = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+    let measuring = d.measuring_without_template_layers();
+    let measured = measuring.symbols[0].art.children().unwrap()[0].children().unwrap();
+    assert_eq!(measured[1], members[1], "the clipping path");
+    let below = measured[0].children().unwrap();
+    assert!(!below[0].visible, "the member below it: {:?}", below[0]);
 }
 
 /// A clipping group whose content is template art draws nothing, so those bounds leave it out, also in

@@ -1286,7 +1286,8 @@ impl<'s, 'a> ArtlessObjects<'s, 'a> {
     }
 
     /// `n` with each instance in it that paints a clipping path of its symbol showing the copy
-    /// ([`Self::showing_painted_symbol`]), or `None` when it holds none.
+    /// ([`Self::showing_painted_symbol`]), or `None` when nothing changes. Instances in a blend,
+    /// envelope or repeat stay as they are.
     fn with_painted_symbols_shown(&self, n: &Arc<Node>) -> Option<Arc<Node>> {
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             return self.showing_painted_symbol(n);
@@ -1387,7 +1388,7 @@ fn painted_clips<'n>(art: &'n Node, path: &[u32], at: &[&SymbolOverride], overri
     let (mut n, mut paints) = (art, false);
     for (depth, &i) in path.iter().enumerate() {
         let Some(c) = crate::symbol_overrides::part(n, &[i]) else { return vec![] };
-        if overrides.get(&path[..depth]).and_then(|at| SymbolOverride::overridden_opacity(at)).unwrap_or(n.opacity) == 0.0 {
+        if overrides.get(&path[..depth]).and_then(|at| SymbolOverride::overridden_opacity(at)).unwrap_or(n.opacity) <= 0.0 {
             return vec![];
         }
         if has_clipping_path(n) {
