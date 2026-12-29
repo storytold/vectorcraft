@@ -8582,3 +8582,62 @@ fn copies_in_omitted_instances_leave_room_for_visible_instances() {
     let visible = out.node(NodeId(902)).unwrap();
     assert!(matches!(visible.kind, NodeKind::Group { .. }), "the visible instance fits");
 }
+
+/// The strokes that a writer draws share the limit on what the effects in brush art make: art that no
+/// longer fits stays as it is and counts for the warning. Art without effects isn't touched.
+#[test]
+fn brush_art_of_all_strokes_shares_one_limit() {
+    let d = doc_with(copied_square(900, 1));
+    let baker = BrushArtBaker::default();
+    let square = |copies: usize| vec![copied_square(0, copies)];
+    let plain = || {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        vec![Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)]
+    };
+    let (before, lost) = (made::LIMIT.replace(80), art_left_out());
+    let counts = [50, 50].map(|copies| baker.bake(&d, square(copies)).iter().map(Node::count).sum::<usize>());
+    let untouched = baker.bake(&d, plain());
+    made::LIMIT.set(before);
+    assert!(counts[0] > 50, "{counts:?}");
+    assert_eq!((counts[1], art_left_out() - lost), (1, 1), "the copies of the second stroke don't fit");
+    assert_eq!(untouched, plain());
+}
+
+/// Baking an image with a color adjustment makes a new image, which the document of the writer doesn't
+/// have: the piece holds its pixels.
+#[test]
+fn a_recolored_image_in_brush_art_holds_its_pixels() {
+    let mut d = Document::new(100.0, 100.0);
+    let png = craft_image_codecs::Image::from_raw(
+        1,
+        1,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        vec![200, 40, 40, 255],
+    )
+    .unwrap();
+    let png = craft_image_codecs::encode(&png, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    d.images.insert("k".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
+    let mut n = Node::new(
+        NodeId(0),
+        NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::scale(20.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    n.appearance.effects.push(fx("adjust.hueSaturation", json!({"hue": 120})));
+    let baked = BrushArtBaker::default().bake(&d, vec![Node::group(NodeId(0), vec![Arc::new(n)])]);
+    let mut keys = vec![];
+    baked[0].walk(&mut |n| {
+        if let NodeKind::Image(im) = &n.kind {
+            assert!(d.image_blob(im).is_some(), "{}", im.key);
+            keys.push(im.key.clone());
+        }
+    });
+    assert!(keys.len() == 1 && keys[0] != "k", "{keys:?}");
+}

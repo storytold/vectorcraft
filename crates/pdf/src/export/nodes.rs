@@ -3447,6 +3447,7 @@ impl Exporter<'_> {
         let (mut art, blend_mode) =
             vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, drawn, self.brush_plate, (self.mounted_origin, source), &mut budget);
         let left_out = budget.left_out;
+        art = self.brush_effects.bake(doc, art);
         if let Some(colors) = self.brush_colors {
             art.iter_mut().for_each(|piece| colors.convert(piece));
         }

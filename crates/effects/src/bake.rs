@@ -18,9 +18,11 @@
 //! object of its own, a stroke a path stroked by it alone (brushed strokes their brush art, made by
 //! the caller).
 
+mod brush_art;
 mod copies;
 mod left_clips;
 mod made;
+pub use brush_art::BrushArtBaker;
 pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 

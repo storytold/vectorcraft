@@ -964,7 +964,7 @@ impl Writer<'_> {
         let bp = bp.get_or_insert_with(|| doc_path(paths));
         let doc = self.doc;
         match self.brushes.stroke(doc, st) {
-            Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, &b, bp, st) },
+            Some(b) => StrokePlan::Brush { art: self.brush_effects.bake(doc, vectorcraft_brush::stroke_pieces(doc, &b, bp, st)) },
             None => self.outline_plan(st, original, bp, rule),
         }
     }

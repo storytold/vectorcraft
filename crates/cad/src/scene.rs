@@ -578,6 +578,8 @@ pub(crate) struct Scene<'a> {
     /// What was left out because an option asked for it ([`DxfOutput::setting_notes`]).
     setting_notes: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     extents: Option<[f64; 4]>,
     /// How many points the entities written so far have placed: art that adds none wrote no entity.
     points: u64,
@@ -626,6 +628,7 @@ impl<'a> Scene<'a> {
             warnings: vec![],
             setting_notes: vec![],
             brushes: Default::default(),
+            brush_effects: vectorcraft_effects::BrushArtBaker::with_unclipped_slices(),
             extents: None,
             points: 0,
             cropped: 0,
@@ -1283,7 +1286,7 @@ impl<'a> Scene<'a> {
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
         let b = self.brushes.stroke(doc, st)?;
-        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
+        Some(self.brush_effects.bake(doc, vectorcraft_brush::stroke_pieces(doc, &b, bp, st)))
     }
 
     /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the

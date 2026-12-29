@@ -2914,6 +2914,43 @@ fn assert_holds_shapes_doc(golden: &str, version: DxfVersion) {
     }
 }
 
+/// The live effect in a brush's art is written as what it draws in each copy the brush makes: as in the
+/// document that holds those copies as objects.
+#[test]
+fn a_live_effect_in_a_brush_is_written_as_it_draws() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let zig_zag = vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: Default::default(), visible: true };
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut art = Node::path(vectorcraft_doc::NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(zig_zag);
+    let scatter = Scatter { art, size: (60.0, 60.0), rotation: (30.0, 30.0), ..Default::default() };
+    let brush = Brush { name: "Zig".into(), kind: BrushKind::Scatter(scatter) };
+    let bez = craft_geom::BezPath::from_svg("M20 50H80").unwrap();
+    let mut live = doc_with(|d| {
+        let mut n = path(d, PathData::from_bezpath(&bez), Paint::None, Paint::solid(Color::BLACK), 1.0);
+        n.appearance.stroke_mut().unwrap().brush = Some("Zig".into());
+        vec![n]
+    });
+    let stroke = live.layers[0].children().unwrap()[0].appearance.stroke().unwrap().clone();
+    let pieces = vectorcraft_brush::stroke_pieces(&live, &brush, &bez, &stroke);
+    assert!(pieces.len() > 1);
+    let plain = doc_with(|d| {
+        let with_id = |mut n: Node| {
+            n.id = d.alloc_id();
+            n
+        };
+        pieces.into_iter().map(with_id).collect()
+    });
+    vectorcraft_brush::store(&mut live, &[brush]);
+    let points = |d: &Document| -> Vec<(i32, String)> {
+        let out = export_baking_alone(d, &DxfOptions::default());
+        entities(&out).into_iter().flatten().filter(|(code, _)| matches!(code, 10 | 20 | 11 | 21 | 42)).map(|(code, v)| (code, v.clone())).collect()
+    };
+    let want = points(&plain);
+    assert!(!want.is_empty());
+    assert_eq!(points(&live), want);
+}
+
 /// One drawing written by applying the live effects for it alone and walking the result, as each
 /// drawing of a multi-drawing export was written before [`export_drawings`].
 fn export_baking_alone(doc: &Document, opts: &DxfOptions) -> DxfOutput {

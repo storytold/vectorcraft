@@ -1895,6 +1895,29 @@ fn a_live_effect_in_a_tile_is_written_as_it_draws() {
     assert!(emf(&live) == emf(&plain), "the tiles hold the zigzag");
 }
 
+/// The live effect in a brush's art is written in EMF and WMF as what it draws in each copy the brush
+/// makes: as in the document that holds those copies as objects.
+#[test]
+fn a_live_effect_in_a_brush_is_written_as_it_draws() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red(), Paint::None, 0.0);
+    art.appearance.effects.push(zig_zag());
+    let scatter = Scatter { art, size: (60.0, 60.0), rotation: (30.0, 30.0), ..Default::default() };
+    let brush = Brush { name: "Zig".into(), kind: BrushKind::Scatter(scatter) };
+    let bez = craft_geom::BezPath::from_svg("M20 50H80").unwrap();
+    let mut line = path(craft_geom::PathData::from_bezpath(&bez), Paint::None, blue(), 1.0);
+    line.appearance.stroke_mut().unwrap().brush = Some("Zig".into());
+    let pieces = vectorcraft_brush::stroke_pieces(&Document::new(100.0, 100.0), &brush, &bez, line.appearance.stroke().unwrap());
+    assert!(pieces.len() > 1);
+    let mut live = doc_with(100.0, 100.0, vec![line]);
+    vectorcraft_brush::store(&mut live, &[brush]);
+    let plain = doc_with(100.0, 100.0, pieces);
+    for kind in [Kind::Emf, Kind::Wmf] {
+        let bytes = |d: &Document| export(d, Rect::new(0.0, 0.0, 100.0, 100.0), kind).unwrap().bytes;
+        assert!(bytes(&live) == bytes(&plain), "{kind:?}");
+    }
+}
+
 /// `boards` 100 pt squares side by side, each holding `paths` rectangles with a live Zig Zag
 /// and a gradient-filled one, and every second one an instance of a symbol whose art has a Zig
 /// Zag too; `boards` regions, one over each square.

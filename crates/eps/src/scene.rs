@@ -594,6 +594,8 @@ pub(crate) struct Scene<'a> {
     device_n_inks: HashMap<String, (Vec<usize>, Vec<usize>)>,
     warnings: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// Objects left to look at for the raster effects warning.
     look_left: usize,
     /// Images, and whether their placements are marked `pixelated` → the index in `codes` of what
@@ -697,6 +699,7 @@ impl<'a> Scene<'a> {
             device_n_inks: HashMap::new(),
             warnings: vec![],
             brushes: Default::default(),
+            brush_effects: Default::default(),
             look_left: vectorcraft_effects::MAX_LOOKED_AT,
             images: HashMap::new(),
             colorized_images: HashMap::new(),
@@ -1870,7 +1873,7 @@ impl<'a> Scene<'a> {
         self.nest += 1;
         let overprints = self.brush_overprints;
         self.brush_overprints |= !self.plate && st.overprint;
-        for mut piece in art {
+        for mut piece in self.brush_effects.bake(doc, art) {
             if let Some(convert) = convert {
                 convert.convert(&mut piece);
             }

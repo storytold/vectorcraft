@@ -10053,6 +10053,7 @@ dependencies = [
  "kurbo 0.13.1",
  "proptest",
  "serde_json",
+ "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine",

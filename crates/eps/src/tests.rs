@@ -5493,6 +5493,20 @@ fn live_art_in_tiles_is_written_as_it_draws() {
     }
 }
 
+/// The live effects in a brush's art are written as what they draw in each copy the brush makes: as in
+/// the document that holds those copies as objects.
+#[test]
+fn live_art_in_brushes_is_written_as_it_draws() {
+    use vectorcraft_testkit::fixtures::{brushed, live_brush_art, path_lines};
+    for (what, art) in live_brush_art() {
+        for (kind, live, pieces) in brushed(&art) {
+            let (page, want) = (page_of(&live, &opts(&live)), page_of(&pieces, &opts(&pieces)));
+            assert!(!path_lines(&want).is_empty(), "{what} in a {kind} brush: {want}");
+            assert_eq!(path_lines(&page), path_lines(&want), "{what} in a {kind} brush");
+        }
+    }
+}
+
 #[test]
 fn eps_contour_retries_with_the_whole_image_when_the_page_image_exceeds_the_budget() {
     let bounds = Rect::new(100.0, -100.0, 51_300.0, 300.0);

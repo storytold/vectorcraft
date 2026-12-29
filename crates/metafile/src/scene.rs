@@ -237,6 +237,8 @@ pub(crate) struct Scene<'a> {
     /// decoded, left out).
     images: HashMap<(String, Option<String>, bool), Option<Arc<Image>>>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// The opacity of the containers around the current object.
     opacity: f32,
     /// Symbols, brush art and pattern tiles being written inside one another.
@@ -282,6 +284,7 @@ impl<'a> Scene<'a> {
             warnings: vec![],
             images: HashMap::new(),
             brushes: Default::default(),
+            brush_effects: if clips { Default::default() } else { vectorcraft_effects::BrushArtBaker::with_unclipped_slices() },
             opacity: 1.0,
             nest: 0,
             pattern_depth: 0,
@@ -1011,7 +1014,7 @@ impl<'a> Scene<'a> {
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
         let b = self.brushes.stroke(doc, st)?;
-        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
+        Some(self.brush_effects.bake(doc, vectorcraft_brush::stroke_pieces(doc, &b, bp, st)))
     }
 
     /// Image `im` of node `n`, decoded once for each color it is written in ([`ImageColor`]) and

@@ -307,6 +307,57 @@ pub fn masked(art: Node) -> Document {
     d
 }
 
+/// For a Scatter, an Art and a Pattern brush made of `art`, which draw it smaller, turned or stretched: a
+/// 200 × 200 pt document with a path drawn with the brush, and one with the pieces that the brush draws,
+/// their effects live, as objects in place of the path. Symbol "Zig" has art with a live Zig Zag.
+pub fn brushed(art: &Node) -> Vec<(&'static str, Document, Document)> {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
+    let scatter = Scatter { art: art.clone(), size: (60.0, 60.0), rotation: (30.0, 30.0), ..Default::default() };
+    let along = ArtBrush { art: art.clone(), colorization: Colorization::None, ..Default::default() };
+    let tiles = PatternBrush { side: art.clone(), scale: 50.0, colorization: Colorization::None, ..Default::default() };
+    let kinds = [("Scatter", BrushKind::Scatter(scatter)), ("Art", BrushKind::Art(along)), ("Pattern", BrushKind::Pattern(tiles))];
+    let line = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M30 100H170").unwrap());
+    let one = |(name, kind): (&'static str, BrushKind)| {
+        let brush = Brush { name: name.into(), kind };
+        let mut brushed = Document::new(200.0, 200.0);
+        brushed.raise_next_id(10_000);
+        let (_, zig_zag) = live_art().swap_remove(0);
+        brushed.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Zig".into(), art: Arc::new(zig_zag) });
+        vectorcraft_brush::store(&mut brushed, std::slice::from_ref(&brush));
+        let mut pieces = brushed.clone();
+        let layer = brushed.default_layer();
+        let mut n = Node::path(brushed.alloc_id(), line.clone(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.brush = Some(name.into());
+        let drawn = vectorcraft_brush::stroke_pieces(&brushed, &brush, &line.to_bezpath(), stroke);
+        assert!(!drawn.is_empty(), "{name} draws nothing");
+        for (at, mut piece) in drawn.into_iter().enumerate() {
+            piece.id = pieces.alloc_id();
+            pieces.insert(layer, at, piece).unwrap();
+        }
+        brushed.insert(layer, 0, n).unwrap();
+        (name, brushed, pieces)
+    };
+    kinds.into_iter().map(one).collect()
+}
+
+/// [`live_art`], and an instance of symbol "Zig" of [`brushed`] at half its size.
+pub fn live_brush_art() -> Vec<(&'static str, Node)> {
+    let instance = NodeKind::SymbolInstance { symbol: "Zig".into(), xf: craft_geom::Affine::scale(0.5) };
+    live_art().into_iter().chain([("a symbol", Node::new(NodeId(500), instance))]).collect()
+}
+
+/// The lines of `text`, a PDF or PostScript page, that draw a path: coordinates and an operator other
+/// than the ones that set a transform.
+pub fn path_lines(text: &str) -> Vec<&str> {
+    let draws = |line: &&str| {
+        let mut words: Vec<&str> = line.split_whitespace().collect();
+        let operator = words.pop().unwrap_or_default();
+        matches!(words.len(), 2 | 4 | 6) && !matches!(operator, "cm" | "concat") && words.iter().all(|w| w.parse::<f64>().is_ok())
+    };
+    text.lines().filter(draws).collect()
+}
+
 /// Put a 180 pt square into the layer of 200 × 200 pt document `d`.
 fn insert_square(d: &mut Document, appearance: Appearance, mask: Option<vectorcraft_doc::OpacityMask>) {
     let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 190.0, 190.0)), appearance);
