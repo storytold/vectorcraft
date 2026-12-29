@@ -12,7 +12,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use crate::DocState;
 
-use super::super::clipboard::resources::with_used_resources;
+use super::super::clipboard::resources::cut_to_layers;
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
@@ -216,7 +216,7 @@ pub fn export_doc<'a>(st: &'a DocState, f: &Format, p: &Value, cmd: &str) -> Res
 
 /// The document an export of `st` writes: the whole document, or with `selectedOnly` just the
 /// selected objects, each in its layers and groups (a clipping group keeps its clipping path), and
-/// the resources they use ([`with_used_resources`]).
+/// the resources they use ([`cut_to_layers`]).
 pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document>> {
     if !switch_or(p, "selectedOnly", false, "document.export")? {
         return Ok(Cow::Borrowed(&*st.doc));
@@ -225,9 +225,7 @@ pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document
     if keep.is_empty() {
         return Err(bad("document.export", "select something to export (or turn off selectedOnly)"));
     }
-    let mut d = Document::clone(&st.doc);
-    d.layers = enclosed(&st.doc, &keep, false);
-    Ok(Cow::Owned(with_used_resources(d)))
+    Ok(Cow::Owned(cut_to_layers(&st.doc, enclosed(&st.doc, &keep, false))))
 }
 
 /// The layers of `doc` with only the objects in `keep` (whole, with everything inside them), each
@@ -355,11 +353,12 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
         return Some(node.clone());
     }
     let children = node.children()?;
-    let leading = node.clips() || node.editing_children().len() < children.len();
+    let clip = node.clipping_path_index();
+    let source = !node.clips() && node.editing_children().len() < children.len();
     let kept: Vec<_> = children
         .iter()
         .enumerate()
-        .filter_map(|(i, child)| if leading && i == 0 { Some(child.clone()) } else { resource_reference_art(child, hidden) })
+        .filter_map(|(i, child)| if clip == Some(i) || (source && i == 0) { Some(child.clone()) } else { resource_reference_art(child, hidden) })
         .collect();
     if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
         return Some(node.clone());
@@ -818,12 +817,15 @@ fn holds_contour(doc: &Document, hidden: HiddenArtwork) -> bool {
 }
 
 /// `regions` followed by one box per region, grown until the art reaching that region and its
-/// box draws nothing outside the box. Measures whole objects with a 1 pt antialiasing margin;
+/// box draws nothing outside the box. Measures whole objects and their brush art with a 1 pt antialiasing margin;
 /// groups, and layers with their own appearance or transparency, count whole. Layers at the top of
 /// the document at 0% opacity are left out with `omits_clear`. Each area reaches one flattener pixel
 /// further at `ppi`, as the flattener's images do. An empty list means the whole document when any
 /// region does not settle after 16 rounds, or when `regions` is empty.
 fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, omits_clear: bool) -> Vec<craft_geom::Rect> {
+    if regions.is_empty() {
+        return vec![];
+    }
     // Matches the flattener's antialiasing margin.
     const ANTIALIASING_MARGIN: f64 = 1.0;
     let mut areas = regions.to_vec();
@@ -831,19 +833,22 @@ fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, 
     let bounds = doc.layers.iter().filter(|l| l.visible).filter_map(|l| vectorcraft_render::drawn_bounds_with(&symbols, l)).reduce(|a, b| a.union(b));
     let Some(bounds) = bounds else { return areas };
     let margin = 1.0 / crate::cmd::flatten::raster_scale(bounds, ppi);
-    let mut objects: Vec<_> = doc.layers.iter().filter(|l| !omits_clear || l.opacity > 0.0).map(AsRef::as_ref).collect();
-    let mut boxes = vec![];
-    while let Some(node) = objects.pop() {
-        if !node.visible {
-            continue;
+    let boxes = vectorcraft_render::drawn_bounds_with_brush_art_each(&symbols, |measure| {
+        let mut objects: Vec<_> = doc.layers.iter().filter(|l| !omits_clear || l.opacity > 0.0).map(AsRef::as_ref).collect();
+        let mut boxes = vec![];
+        while let Some(node) = objects.pop() {
+            if !node.visible {
+                continue;
+            }
+            let whole = vectorcraft_render::effects::has_container_appearance(node) || node.shows_own_transparency();
+            if matches!(node.kind, NodeKind::Layer { .. }) && !whole {
+                objects.extend(node.children().into_iter().flatten().map(AsRef::as_ref));
+            } else if let Some(bounds) = measure(node) {
+                boxes.push(bounds.inflate(ANTIALIASING_MARGIN, ANTIALIASING_MARGIN));
+            }
         }
-        let whole = vectorcraft_render::effects::has_container_appearance(node) || node.shows_own_transparency();
-        if matches!(node.kind, NodeKind::Layer { .. }) && !whole {
-            objects.extend(node.children().into_iter().flatten().map(AsRef::as_ref));
-        } else if let Some(bounds) = vectorcraft_render::drawn_bounds_with(&symbols, node) {
-            boxes.push(bounds.inflate(ANTIALIASING_MARGIN, ANTIALIASING_MARGIN));
-        }
-    }
+        boxes
+    });
     for region in regions {
         let mut grown = vec![region.inflate(margin, margin)];
         let mut settled = false;
@@ -928,6 +933,38 @@ fn flatten_warning_overlap_keeps_whole_groups_and_both_margins() {
         let areas = with_overlapping_art(&doc, &[region], 72.0, omits_clear);
         assert_eq!(areas, vec![region, Rect::new(9.75, 0.0, right, 10.0)], "{omits_clear}");
     }
+}
+
+#[test]
+fn flatten_warning_overlap_includes_brush_art_of_a_clipping_path() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut brushes = vectorcraft_brush::library(&doc);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(brush)) =
+        brushes.iter_mut().find(|brush| brush.name == "3 pt. Round").map(|brush| &mut brush.kind)
+    else {
+        panic!("missing round calligraphic brush");
+    };
+    brush.size = 20.0;
+    vectorcraft_brush::store(&mut doc, &brushes);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(16.0, 20.0, 30.0, 60.0)), appearance);
+    let member = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(8.0, 24.0, 28.0, 56.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(member)], clip: true });
+    doc.insert(doc.default_layer(), 0, group).unwrap();
+
+    let region = Rect::new(0.0, 0.0, 10.0, 100.0);
+    let areas = with_overlapping_art(&doc, &[region], 72.0, true);
+    let [_, grown] = areas.as_slice() else { panic!("one expanded region: {areas:?}") };
+    assert!(grown.x0 < region.x1 && grown.x1 > 35.0, "{grown:?}");
 }
 
 /// The source for a cropped export's preparation. When trimming can report a fallback, avoid
@@ -1097,9 +1134,8 @@ pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document
     let doc = &st.doc;
     let kind = CropKind::of(format);
     let isolated = match kind {
-        CropKind::Plot | CropKind::Drawing => crop_by(doc, &ids, kind).map(|b| (cut_out(doc, &ids, b, "Selection"), b)),
         CropKind::Art => isolated(doc, &ids, "Selection"),
-        CropKind::Whole => OutputCrops::of(doc, &ids).isolated_as(&ids, "Selection", kind),
+        CropKind::Plot | CropKind::Drawing | CropKind::Whole => OutputCrops::of(doc, &ids).isolated_as(&ids, "Selection", kind),
     };
     let (mut d, bounds) = isolated
         .or_else(|| {
@@ -1167,7 +1203,7 @@ pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::
 /// measured by the copy of its symbol that the file draws ([`Document::with_read_symbols_apart`]). The
 /// file holds only the objects [`alone`], so the objects that are left out decide nothing about the
 /// symbols that the exported ones show.
-fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<craft_geom::Rect> {
+pub(super) fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<craft_geom::Rect> {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let alone = alone(doc, ids);
     let apart = alone.with_read_symbols_apart();
@@ -1222,17 +1258,20 @@ fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<Node
 }
 
 /// `doc` with only objects `ids`, each in the layers and groups that hold it ([`enclosed`], made
-/// visible). A template layer that holds one of them shows it.
-fn alone(doc: &Document, ids: &[NodeId]) -> Document {
+/// visible), to measure them. A template layer that holds one of them shows it. It has all resources
+/// of `doc`: a file of the objects is a [`cut_out`].
+pub(super) fn alone(doc: &Document, ids: &[NodeId]) -> Document {
     let mut d = doc.clone();
     d.layers = enclosed(doc, &ids.iter().copied().collect(), true);
     d
 }
 
-/// The document written for objects `ids` of `doc` [`alone`]: one artboard `bounds` named `name`, with
-/// only the resources those objects use ([`with_used_resources`]) and the slices over the artboard.
+/// The document written for objects `ids` of `doc`, which are on the layers they have [`alone`]: one
+/// artboard `bounds` named `name`, with only the resources those objects use ([`cut_to_layers`]) and
+/// the slices over the artboard.
 fn cut_out(doc: &Document, ids: &[NodeId], bounds: craft_geom::Rect, name: &str) -> Document {
-    let mut d = with_single_artboard(with_used_resources(alone(doc, ids)), bounds, name);
+    let layers = enclosed(doc, &ids.iter().copied().collect(), true);
+    let mut d = with_single_artboard(cut_to_layers(doc, layers), bounds, name);
     d.slices.retain(|slice| slice.rect.overlaps(bounds));
     d
 }
@@ -1251,8 +1290,8 @@ fn all_crops(doc: &Document, ids: &[NodeId]) -> Document {
 }
 
 /// What the crop of exported objects holds, by what the file draws of them.
-#[derive(Clone, Copy)]
-enum CropKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CropKind {
     /// All they draw, brush art included, inside the clips around them.
     Art,
     /// The same without brush art: HP-GL draws a brushed stroke along its path, in live objects and
@@ -1267,7 +1306,7 @@ enum CropKind {
 
 impl CropKind {
     /// The crop of a `format` file.
-    fn of(format: &str) -> Self {
+    pub(super) fn of(format: &str) -> Self {
         match format {
             "hpgl" => Self::Plot,
             "dxf" | "dwg" => Self::Drawing,
@@ -1495,7 +1534,7 @@ impl OutputCrops {
     }
 
     /// [`Self::isolated`] with the crop of `kind`.
-    fn isolated_as(&self, ids: &[NodeId], name: &str, kind: CropKind) -> Option<(Document, craft_geom::Rect)> {
+    pub(super) fn isolated_as(&self, ids: &[NodeId], name: &str, kind: CropKind) -> Option<(Document, craft_geom::Rect)> {
         let bounds = self.crop_as(ids, kind)?;
         Some((cut_out(&self.doc, ids, bounds, name), bounds))
     }
@@ -1749,7 +1788,12 @@ mod tests {
             s.journal.push(("select.all".into(), json!({})));
         }
         let at = s.journal.len() - Journal::MIN_ENTRIES;
-        let live = LiveTakeBack { doc_uid: 0, reverts: 0, recorded: vectorcraft_doc::RecordedEntry { id: None, evicted: Vec::new() } };
+        let live = LiveTakeBack {
+            doc_uid: 0,
+            reverts: 0,
+            recorded: vectorcraft_doc::RecordedEntry { id: None, evicted: Vec::new() },
+            previous_stroke: None,
+        };
         s.journal.set_live(at, Some(live.clone()));
         let before = (s.journal.first_kept(), s.journal.len(), s.journal.held());
         let (reply, selection) = s.prepare_native_selection(&json!({"format": "vectorcraft"})).unwrap();

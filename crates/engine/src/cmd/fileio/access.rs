@@ -1,4 +1,5 @@
 use super::{EngineError, Result, Session, Value, bad, json};
+use vectorcraft_doc::source::SourceError;
 use vectorcraft_plugins::import::{self, Mode};
 
 // ---------- the file system (none on the web, where commands take and return bytes) ----------
@@ -441,6 +442,7 @@ fn decode_past(data: &str, limit: usize) -> Result<Option<Vec<u8>>> {
 }
 
 pub(super) fn check_document_data_for(name: &str, data: &str, limit: usize, mode: Option<Mode>) -> Result<()> {
+    check_document_data_memory(data, WHOLE_STEP)?;
     if let Some(max) = importer_probe(name, limit, mode)
         && decode_past(data, max)?.is_some_and(|prefix| past_importer_limit(name, &prefix, mode))
     {
@@ -462,6 +464,53 @@ pub fn read_document_stream(name: &str, stream: impl std::io::Read, limit: usize
     read_document_stream_for(name, stream, limit, None)
 }
 
+/// How much of a file can be read whole before checking free memory.
+const WHOLE_STEP: usize = 512 << 20;
+
+fn check_document_data_memory(data: &str, step: usize) -> Result<()> {
+    use vectorcraft_doc::source::{free_memory, need_memory};
+    if data.len() / 4 * 3 > step && free_memory().is_some() {
+        let decoded = vectorcraft_format::base64_decoded_len(data);
+        if decoded > step as u64 {
+            need_memory(decoded)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads up to `step` bytes before checking memory. Then grows by an eighth of the bytes held,
+/// with a minimum of `step / 8` and one byte. Checks the full new capacity while the old one is live.
+fn read_rest(mut stream: impl std::io::Read, bytes: &mut Vec<u8>, step: usize) -> std::io::Result<()> {
+    use std::io::Read;
+    use vectorcraft_doc::source::{SourceError, free_memory, need_memory};
+    let full = |e: String| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e);
+    // Free memory that can no longer be read during the read is an error too.
+    let known = free_memory().is_some();
+    loop {
+        let read = if bytes.len() < step {
+            step - bytes.len()
+        } else {
+            // A file that ends here needs no more memory.
+            let mut next = Vec::new();
+            if stream.by_ref().take(1).read_to_end(&mut next)? == 0 {
+                return Ok(());
+            }
+            let more = (bytes.len() / 8).max(step / 8).max(1);
+            if bytes.capacity() - bytes.len() < more {
+                if known {
+                    need_memory((bytes.len() as u64).saturating_add(more as u64)).map_err(|e| full(e.to_string()))?;
+                }
+                bytes.try_reserve_exact(more).map_err(|_| full(SourceError::Memory.to_string()))?;
+            }
+            bytes.append(&mut next);
+            more - 1
+        };
+        if stream.by_ref().take(read as u64).read_to_end(bytes)? < read {
+            return Ok(());
+        }
+    }
+}
+
 /// Use the same open stream for the probe and any bounded importer continuation.
 pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limit: usize, mode: Option<Mode>) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -472,7 +521,8 @@ pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limi
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
         }
     }
-    stream.by_ref().take((limit as u64).saturating_add(1).saturating_sub(bytes.len() as u64)).read_to_end(&mut bytes)?;
+    let left = (limit as u64).saturating_add(1).saturating_sub(bytes.len() as u64);
+    read_rest(stream.by_ref().take(left), &mut bytes, WHOLE_STEP)?;
     if bytes.len() > limit {
         let cap = document_prefix_limit(name, &bytes, mode)?;
         if let Some(max) = cap.or_else(|| importer_reach(name, limit, mode)) {
@@ -484,7 +534,7 @@ pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limi
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
             }
         }
-        stream.read_to_end(&mut bytes)?;
+        read_rest(stream, &mut bytes, WHOLE_STEP)?;
     }
     Ok(bytes)
 }
@@ -538,10 +588,15 @@ pub(super) fn read_file_with(path: &str, document: bool, mode: Option<Mode>) -> 
         return Err(e);
     }
     let mut stream = file.take(cap.map_or(u64::MAX, |n| (n as u64).saturating_add(1)));
-    let bytes = if document && cap.is_none_or(|n| n > super::freehand_input_limit()) {
-        read_document_stream_for(path, stream, super::freehand_input_limit(), mode).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
+    // A read that stops before the limits of FreeHand drawings and importers needs no probe for them.
+    let limit = super::freehand_input_limit();
+    let bytes = if document && cap.is_none_or(|n| n > limit.min(import::MAX_INPUT_BYTES)) {
+        read_document_stream_for(path, stream, limit, mode).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
     } else {
+        // One more than the file holds, so the read that finds its end doesn't grow the buffer.
         let mut bytes = Vec::new();
+        let space = usize::try_from(meta.len()).unwrap_or(usize::MAX).saturating_add(1);
+        bytes.try_reserve_exact(space).map_err(|_| EngineError::Other(format!("{path}: {}", vectorcraft_doc::source::SourceError::Memory)))?;
         stream.read_to_end(&mut bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         bytes
     };
@@ -573,6 +628,26 @@ pub(super) fn open_document_file(path: &str) -> Result<Option<super::reader::Ope
 /// No file: the browser hands the bytes of a file over.
 #[cfg(target_arch = "wasm32")]
 pub(super) fn open_document_file(_: &str) -> Result<Option<super::reader::OpenFile>> {
+    Ok(None)
+}
+
+/// The drawing at `path` that an external reference names, opened to be read in parts. `None` when it
+/// may not be read or can't be opened. A change during the read returns an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_xref(path: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
+    if may_read(path).is_err() {
+        return Ok(None);
+    }
+    match super::reader::OpenFile::open(std::path::Path::new(path)) {
+        Ok(file) => Ok(Some(file)),
+        Err(e @ SourceError::Changed) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// No file: the browser has no folder to find a drawing in.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn open_xref(_: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
     Ok(None)
 }
 
@@ -633,6 +708,103 @@ fn same_hash_source(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bo
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn hash_file(_: &str, _: u64) -> Option<String> {
     None
+}
+
+/// How many bytes [`file_sha256`] and [`same_contents`] hold of a file at a time.
+#[cfg(not(target_arch = "wasm32"))]
+const COMPARED_AT_ONCE: usize = 1 << 16;
+
+/// Whether the file at `path` can be opened, is still `size` bytes long and is within the command's read
+/// limit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn can_read(path: &str, size: u64) -> bool {
+    hash_read_allowed(size) && read_file_head(path, 0).is_ok() && file_stamp(path).is_some_and(|(now, _)| now == size)
+}
+
+/// No file: the browser has none on disk.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn can_read(_: &str, _: u64) -> bool {
+    false
+}
+
+/// Whether the open `file` and the one at `path` are still the file whose metadata was `before`.
+#[cfg(not(target_arch = "wasm32"))]
+fn still_the_file(before: &std::fs::Metadata, file: &std::fs::File, path: &str) -> bool {
+    [file.metadata().ok(), file_metadata(path)].iter().flatten().filter(|now| same_hash_source(before, now)).count() == 2
+}
+
+/// The SHA-256 of the file at `path`, which is not held whole. `None` when it isn't a regular file, is
+/// larger than the command's read limit, changes while it is read or can't be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_sha256(path: &str) -> Option<[u8; 32]> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+
+    may_read(path).ok()?;
+    let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+    let size = before.len();
+    if !hash_read_allowed(size) {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?.take(size.saturating_add(1));
+    let mut part = vec![0; COMPARED_AT_ONCE];
+    let mut sha = sha2::Sha256::new();
+    let mut read = 0;
+    loop {
+        match file.read(&mut part) {
+            Ok(0) => {
+                let same = read == size && still_the_file(&before, file.get_ref(), path);
+                return same.then(|| sha.finalize().into());
+            }
+            Ok(n) => {
+                sha.update(part.get(..n)?);
+                read += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// No file: the browser has none on disk.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn file_sha256(_: &str) -> Option<[u8; 32]> {
+    None
+}
+
+/// Whether the file at `path` is a regular file with the contents of `held`. Neither is held whole for
+/// it. `false` when the file at `path` can't be read or changes meanwhile. An error when `held` can't
+/// be read or changed, once a file of its size was found at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn same_contents(path: &str, held: vectorcraft_doc::source::Source<'_>) -> Result<bool> {
+    use std::io::Read as _;
+    use vectorcraft_doc::source::SourceError;
+
+    if may_read(path).is_err() {
+        return Ok(false);
+    }
+    let Some(before) = std::fs::metadata(path).ok().filter(|meta| meta.is_file() && meta.len() == held.len()) else { return Ok(false) };
+    let Ok(mut file) = std::fs::File::open(path) else { return Ok(false) };
+    let mut held_bytes = held.reader(0);
+    let (mut there, mut here) = (vec![0; COMPARED_AT_ONCE], vec![0; COMPARED_AT_ONCE]);
+    let (mut left, mut same) = (held.len(), true);
+    while same && left > 0 {
+        let n = usize::try_from(left).unwrap_or(usize::MAX).min(COMPARED_AT_ONCE);
+        there.truncate(n);
+        here.truncate(n);
+        held_bytes.read_exact(&mut here).map_err(SourceError::from)?;
+        same = file.read_exact(&mut there).is_ok() && there == here;
+        left -= n as u64;
+    }
+    // Contents compared while `held` was written to are those of neither of its versions.
+    held.finish()?;
+    Ok(same && still_the_file(&before, &file, path))
+}
+
+/// No file: the browser has none on disk.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn same_contents(_: &str, _: vectorcraft_doc::source::Source<'_>) -> Result<bool> {
+    Ok(false)
 }
 
 /// The first `max` bytes of the file at `path` (all of it when it is shorter). Anything but a
@@ -923,6 +1095,16 @@ pub(crate) fn create_dir(path: &str) -> Result<()> {
     std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
+/// [`create_dir`], and whether this call made the folder itself in an existing one. `false` for a
+/// folder that was there already or whose parent folder was missing too.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
+    may_write(path)?;
+    let made = std::fs::create_dir(path).is_ok();
+    create_dir(path)?;
+    Ok(made)
+}
+
 /// Write `bytes` to a new file at `path`. A file already at `path` is an error and is never
 /// replaced. When the write fails part way, the file it started is removed.
 #[cfg(not(target_arch = "wasm32"))]
@@ -978,16 +1160,20 @@ pub(crate) enum Placed {
     Kept(std::path::PathBuf),
 }
 
-/// Put a copy of the file `from` into the folder `dir`, never replacing a file there. It tries
-/// `Name.ext`, then `Name 2.ext` up to `Name 99.ext`, and stops at the first name that is free,
-/// where `create` makes the copy, or that is a file holding the same contents (`same`, given that
-/// file and its metadata), which is kept. When `create` fails with `AlreadyExists` (the name was
-/// taken meanwhile), it tries the next name. `None` when no name is free or holds the same
-/// contents; a name whose metadata can't be read counts as taken.
+/// Copies the file `from` into `dir` without replacing an existing file. It tries `Name.ext`,
+/// then `Name 2.ext` through `Name 99.ext`. When `may_look` allows a lookup, it keeps a file
+/// that `same` recognizes by its path and metadata. A metadata error other than `NotFound`
+/// counts as a taken name. It calls `create` when the lookup finds no entry or `may_look` is
+/// false. On `AlreadyExists` it tries the next name, and it returns any other creation error.
+/// It returns `None` when it runs out of names.
+///
+/// Because it can be called without a lookup, `create` must check that the path may be written
+/// and fail with `AlreadyExists` when an entry is already there.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn copy_new(
     from: &std::path::Path,
     dir: &std::path::Path,
+    may_look: impl Fn(&std::path::Path) -> bool,
     create: impl Fn(&std::path::Path) -> std::io::Result<()>,
     same: impl Fn(&std::path::Path, &std::fs::Metadata) -> bool,
 ) -> std::io::Result<Option<Placed>> {
@@ -996,15 +1182,17 @@ pub(crate) fn copy_new(
     let ext = from.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     for n in 1..=MAX_COPY_NUMBER {
         let to = if n == 1 { dir.join(name) } else { dir.join(format!("{} {n}{ext}", stem.to_string_lossy())) };
-        match std::fs::symlink_metadata(&to) {
-            Err(e) if e.kind() == ErrorKind::NotFound => match create(&to) {
-                Ok(()) => return Ok(Some(Placed::Copied(to))),
-                // Taken meanwhile: the next name.
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            },
-            Ok(m) if m.is_file() && same(&to, &m) => return Ok(Some(Placed::Kept(to))),
-            _ => {}
+        if may_look(&to) {
+            match std::fs::symlink_metadata(&to) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Ok(m) if m.is_file() && same(&to, &m) => return Ok(Some(Placed::Kept(to))),
+                _ => continue,
+            }
+        }
+        match create(&to) {
+            Ok(()) => return Ok(Some(Placed::Copied(to))),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(None)
@@ -1297,6 +1485,11 @@ pub(crate) fn create_dir(path: &str) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
+    Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
     Err(no_fs(path))
 }
@@ -1305,6 +1498,36 @@ pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
+
+    #[test]
+    fn inline_data_checks_free_memory_for_its_decoded_size() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+        let check = |free, step| with_free(Some(free), None, || check_document_data_memory("Y WJjZA==\n", step)).map_err(|e| e.to_string());
+        assert_eq!(check(SPARE_MEMORY + 4, 3), Ok(()));
+        assert_eq!(check(SPARE_MEMORY + 3, 3), Err(SourceError::Memory.to_string()));
+        assert_eq!(check(0, 4), Ok(()));
+    }
+
+    /// The first growth and subsequent growth both check the full new capacity.
+    #[test]
+    fn a_file_read_whole_stops_when_the_memory_is_full() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+        let read = |free, step, held, capacity, rest: &[u8]| {
+            with_free(Some(free), None, || {
+                let mut bytes = Vec::with_capacity(capacity);
+                bytes.resize(held, b'x');
+                read_rest(rest, &mut bytes, step).map(|()| bytes).map_err(|e| e.to_string())
+            })
+        };
+        assert_eq!(read(SPARE_MEMORY + 18, 16, 16, 16, b"ab").as_deref(), Ok(b"xxxxxxxxxxxxxxxxab".as_slice()));
+        assert_eq!(read(SPARE_MEMORY + 17, 16, 16, 16, b"a"), Err(SourceError::Memory.to_string()));
+        assert_eq!(read(SPARE_MEMORY + 36, 16, 32, 32, b"a").map(|bytes| bytes.len()), Ok(33));
+        assert_eq!(read(SPARE_MEMORY + 35, 16, 32, 32, b"a"), Err(SourceError::Memory.to_string()));
+        assert_eq!(read(SPARE_MEMORY + 5, 4, 4, 4, b"a").as_deref(), Ok(b"xxxxa".as_slice()));
+        assert_eq!(read(0, 16, 16, 18, b"ab").as_deref(), Ok(b"xxxxxxxxxxxxxxxxab".as_slice()));
+        assert_eq!(read(0, 16, 4, 16, b"abcdefghijkl").as_deref(), Ok(b"xxxxabcdefghijkl".as_slice()));
+        assert_eq!(read(0, 16, 16, 16, b"").as_deref(), Ok(b"xxxxxxxxxxxxxxxx".as_slice()));
+    }
 
     /// A file another app puts at the path as soon as a save is in place is not described as the
     /// file the save wrote.

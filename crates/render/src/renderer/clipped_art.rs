@@ -6,8 +6,8 @@ use vectorcraft_doc::OpacityMask;
 
 use super::paint::cut_tolerance;
 use super::{
-    Arc, BezPath, BlendMode, Compose, Composite, Document, FillRule, Frame, ISOLATION_DIM, Mix, Node, NodeId, NodeKind, Rect, RenderContext,
-    RenderOptions, Renderer, fill_rule, group,
+    Arc, BezPath, BlendMode, Compose, Composite, Document, FillRule, Frame, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions,
+    Renderer, fill_rule, group,
 };
 use crate::guard;
 
@@ -34,6 +34,8 @@ struct ClippedArt<'d> {
     knockout: bool,
     /// The least Dim Images of the layers among them, from 0 to 1.
     dim_images: Option<f32>,
+    /// The least Dim All Art template percentage of the layers among them, from 0 to 1.
+    template_dim: Option<f32>,
 }
 
 impl RenderOptions {
@@ -50,8 +52,9 @@ impl RenderOptions {
 }
 
 impl Renderer {
-    /// Draw the isolated art outside its clipping paths over the page, dimmed to [`ISOLATION_DIM`],
-    /// and, when requested, outline those paths in the color of the object's layer.
+    /// Draw the isolated art outside its clipping paths over the page, dimmed to
+    /// [`RenderOptions::isolation_dim`], and, when requested, outline those paths in the color of
+    /// the object's layer.
     pub(super) fn draw_art_outside_clips(&mut self, ctx: &mut RenderContext, f: &Frame) {
         let Some(found) = self.clipped_isolated_art(f) else { return };
         let regions: Vec<Region> = found.clips.iter().map(|clip| self.frame_clip_of(f, clip)).collect();
@@ -59,9 +62,10 @@ impl Renderer {
             std::mem::replace(&mut self.isolation_settled, true),
             std::mem::replace(&mut self.knockout, found.knockout),
             std::mem::replace(&mut self.dim_images, found.dim_images),
+            std::mem::replace(&mut self.template_dim, found.template_dim),
         );
         self.draw_outside(ctx, f, &found, &regions);
-        (self.isolation_settled, self.knockout, self.dim_images) = outer;
+        (self.isolation_settled, self.knockout, self.dim_images, self.template_dim) = outer;
         if !f.opts.clipped_art_outlines {
             return;
         }
@@ -75,6 +79,10 @@ impl Renderer {
     /// Draw the art of `found` outside `regions`, those of its clipping paths, through its opacity
     /// masks.
     fn draw_outside(&mut self, ctx: &mut RenderContext, f: &Frame, found: &ClippedArt, regions: &[Region]) {
+        let dim = f.opts.isolation_dim.clamp(0.0, 1.0);
+        if dim <= 0.0 {
+            return;
+        }
         let bounds = self.bounds_of_all(f, &found.art);
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return };
         let mut coverage = self.outside_coverage(&sub, r, regions);
@@ -87,7 +95,8 @@ impl Renderer {
                 *c = ((u16::from(*c) * u16::from(v) + 127) / 255) as u8;
             }
         }
-        let comp = Composite { opacity: ISOLATION_DIM * found.opacity, mask: Some(group::Mask::Scale(coverage)), bounds, ..Default::default() };
+        let tpl = found.template_dim.unwrap_or(1.0);
+        let comp = Composite { opacity: dim * found.opacity * tpl, mask: Some(group::Mask::Scale(coverage)), bounds, ..Default::default() };
         self.draw_blended(ctx, f, found, &found.blends, comp);
     }
 
@@ -126,8 +135,7 @@ impl Renderer {
             ctx.push_layer(Some(clip), Some(BlendMode::new(Mix::Normal, Compose::SrcOver)), None, None, None);
         }
         ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
-        ctx.set_fill_rule(fill_rule(*rule));
-        Self::fill_effect_path(&mut ctx, f, path);
+        self.fill_effect_path(&mut ctx, f, path, *rule);
         for _ in outer {
             ctx.pop_layer();
         }
@@ -170,6 +178,7 @@ impl Renderer {
             masks: vec![],
             knockout: doc.page_knockout,
             dim_images: None,
+            template_dim: None,
         };
         for id in doc.ancestry(isolated)? {
             let node = siblings.iter().find(|n| n.id == id)?;
@@ -194,12 +203,16 @@ impl Renderer {
             found.isolates_blending |= node.isolate;
             found.masks.extend(node.extras().mask.as_deref().filter(|m| !m.disabled));
             found.knockout = node.knocks_out(found.knockout);
-            if let NodeKind::Layer { dim_images: Some(p), .. } = &node.kind
+            if let NodeKind::Layer { dim_images: Some(p), dim_all_art, .. } = &node.kind
                 && f.opts.dim_templates
                 && !f.opts.skip_templates
             {
                 let dim = f32::from(*p).clamp(0.0, 100.0) / 100.0;
-                found.dim_images = Some(found.dim_images.map_or(dim, |o| o.min(dim)));
+                if node.is_template() && *dim_all_art {
+                    found.template_dim = Some(found.template_dim.map_or(dim, |o| o.min(dim)));
+                } else {
+                    found.dim_images = Some(found.dim_images.map_or(dim, |o| o.min(dim)));
+                }
             }
             siblings = children;
             if id == isolated {

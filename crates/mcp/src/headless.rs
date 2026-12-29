@@ -34,7 +34,8 @@ impl Default for Headless {
 
 /// Desktop UI commands that the app refuses for every control and MCP request, because each one
 /// opens another app (`refuse_automation` in `vectorcraft-ui-egui`). `--connect` does not run them.
-const KEYBOARD_ONLY: &[&str] = &["attributes.openUrl", "file.export.svg.browser", "file.saveForWeb.browser", "file.showPackage"];
+const KEYBOARD_ONLY: &[&str] =
+    &["attributes.openUrl", "file.export.svg.browser", "file.reveal", "file.saveForWeb.browser", "file.showPackage", "links.reveal"];
 
 /// Commands the desktop app adds on top of the engine; the headless backend implements them too so
 /// `run_command` behaves the same in both modes.
@@ -87,6 +88,10 @@ fn opt<T>(p: &Value, k: &str, read: impl Fn(&Value) -> Option<T>, what: &str) ->
 
 fn opt_bool(p: &Value, k: &str) -> Result<Option<bool>, String> {
     opt(p, k, Value::as_bool, "true or false")
+}
+
+fn opt_text(p: &Value, k: &str) -> Result<Option<String>, String> {
+    opt(p, k, |v| v.as_str().map(str::to_owned), "a string")
 }
 
 /// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
@@ -168,7 +173,9 @@ impl Headless {
     fn exec(&mut self, id: &str, params: &Value) -> Result<Value, String> {
         // A key the command's description doesn't name is an error, not a default (#1442).
         match HOST_COMMANDS.iter().find(|c| c.0 == id) {
-            Some((_, _, doc)) => vectorcraft_engine::check_keys(id, doc, params).map_err(|e| e.to_string())?,
+            Some(&(_, _, doc)) => vectorcraft_engine::check_keys(id, doc, params)
+                .and_then(|()| vectorcraft_engine::cmd::params::check_file_values(id, doc, params))
+                .map_err(|e| e.to_string())?,
             None if vectorcraft_engine::find_command(id).is_some() => {
                 self.session.check_params(id, params).map_err(|e| e.to_string())?;
             }
@@ -400,6 +407,7 @@ impl Headless {
         let scale = opt(p, "scale", Value::as_f64, "a number")?.unwrap_or(1.0).clamp(0.01, 16.0);
         let trace_views = opt_bool(p, "traceViews")? == Some(true);
         let data = opt_bool(p, "data")? == Some(true);
+        let path = opt_text(p, "path")?;
         let st = self.session.active().ok_or("no document")?;
         let doc = st.doc.clone();
         let r = doc.artboards.get(idx).map(|a| a.rect).ok_or("no such artboard")?;
@@ -424,7 +432,7 @@ impl Headless {
         if !warnings.is_empty() {
             out["warnings"] = json!(warnings);
         }
-        match s(p, "path") {
+        match path.as_deref() {
             Some(path) => {
                 file_access::check_write(path)?;
                 vectorcraft_format::write_atomic(std::path::Path::new(path), &png).map_err(|e| format!("write {path}: {e}"))?;
@@ -445,7 +453,8 @@ impl Headless {
     /// with its unsaved edits instead, as in the app; `importer` (File › Open With) always reads
     /// the file again.
     pub fn open(&mut self, p: &Value) -> Result<Value, String> {
-        let path = s(p, "path").ok_or("missing `path`")?;
+        let path = opt_text(p, "path")?.ok_or("missing `path`")?;
+        let path = path.as_str();
         let roots = self.roots.clone();
         if p.get("importer").is_none_or(Value::is_null)
             && let Some(r) = file_access::confine(roots.as_ref(), || self.activate_open(path, p))?
@@ -483,8 +492,9 @@ impl Headless {
     /// format); remembers the path and clears the dirty flag. A document opened from a library graphic
     /// or text item is saved to the library without a path.
     pub fn save(&mut self, p: &Value) -> Result<Value, String> {
+        let path = opt_text(p, "path")?;
         let st = self.session.active().ok_or("no document")?;
-        let needs_path = s(p, "path").is_none() && st.path.is_none();
+        let needs_path = path.is_none() && st.path.is_none();
         if needs_path && !saves_library_graphic(&self.session, SaveMode::Save, p) {
             return Err("missing `path` (document was never saved)".into());
         }

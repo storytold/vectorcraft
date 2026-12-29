@@ -5,10 +5,12 @@
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
+use vectorcraft_engine::file_access::{AutomationRoots, confine};
 
 use super::*;
 
 include!("../../../../engine/src/tests/support/cmd/fileio/tests_dxfxref.rs");
+include!("../../../../engine/src/tests/support/cmd/fileio/tests_dxfxref_read.rs");
 
 #[test]
 fn a_reference_is_found_from_the_drawings_folder_with_windows_separators() {
@@ -312,6 +314,35 @@ fn a_missing_reference_warns_and_a_given_path_reads_it() {
     assert_eq!(symbols(&s), ["Plan"], "{r}");
 }
 
+/// Under read roots, a reference whose given file is outside them is left out, with the warning a
+/// missing file gets, and one inside them is read.
+#[test]
+fn a_reference_outside_the_read_root_is_left_out() {
+    let dir = Folder::new("given-outside");
+    let outside = dir.write("moved.dxf", &plan());
+    let inside = dir.write("plans/moved.dxf", &plan());
+    let path = dir.write("plans/host.dxf", &host("plan.dxf"));
+    let roots = AutomationRoots::new(&[&PathBuf::from(dir.file("plans"))], &[]).unwrap();
+    let params = |given: &str| json!({"path": path, "dxf": {"xrefPaths": {"Plan": given}}});
+    let missing = |given: &str| format!("`Plan` ({given}) wasn't found");
+    let open = |given: &str| {
+        let mut s = Session::new();
+        let r = confine(roots.as_ref(), || s.execute("document.open", &params(given))).unwrap();
+        (symbols(&s), warnings(&r).iter().any(|w| w.contains(&missing(given))))
+    };
+    assert_eq!(open(&outside), (vec![], true));
+    assert_eq!(open(&inside), (vec!["Plan".to_string()], false));
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let e = confine(roots.as_ref(), || s.execute("file.place", &params(&outside))).unwrap_err().to_string();
+    assert!(e.contains("has no art to place") && e.contains(&missing(&outside)), "{e}");
+    assert!(symbols(&s).is_empty());
+    let r = confine(roots.as_ref(), || s.execute("file.place", &params(&inside))).unwrap();
+    assert_eq!(symbols(&s), ["Plan"], "{r}");
+    assert!(warnings(&r).iter().all(|w| !w.contains(&missing(&inside))), "{r}");
+}
+
 #[test]
 fn xref_paths_must_name_a_reference_and_a_file() {
     let dir = Folder::new("bad");
@@ -368,6 +399,11 @@ fn dxf_info_looks_for_as_many_references_as_an_import_and_lists_the_rest_uncheck
         assert_eq!(r["path"], json!("plan.dxf"));
         assert_eq!(r["found"].is_string(), r["checked"] == json!(true), "{r}");
     }
+    // Where the free memory is known, an import looks for all of them.
+    let info =
+        vectorcraft_doc::source::with_free(Some(u64::MAX), None, || Session::new().execute("document.dxfInfo", &json!({"path": path}))).unwrap();
+    let rows = info["xrefs"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|r| r["found"].is_string()).count(), count);
 }
 
 #[test]

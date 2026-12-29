@@ -285,7 +285,7 @@ type Remake<'a> = dyn Fn(&ImageBlob, bool) -> std::result::Result<Option<ImageBl
 /// canvas: a CMYK image's inks through the profile it embeds with `use_embedded_profile`, else through
 /// the document's. One whose inks can't be read has the colors its file decodes to. `None` when the
 /// image can't be decoded, [`TooLarge`] when there isn't enough memory for its inks.
-fn shown_rgba(blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<(u32, u32, Vec<u8>)>, TooLarge> {
+pub(crate) fn shown_rgba(blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<(u32, u32, Vec<u8>)>, TooLarge> {
     if blob.is_cmyk() {
         if let Some(shown) = vectorcraft_render::cmyk_rgba(blob, use_embedded_profile)? {
             return Ok(Some(shown));
@@ -388,6 +388,8 @@ pub(crate) struct Recolor<'a> {
     f: &'a dyn Fn(Color) -> Color,
     /// Maps solid colours and gradient stops with their link and tint in place of `f`.
     links: Option<&'a LinkMap<'a>>,
+    /// Refresh tint sources of gradients changed by a tint adjustment.
+    source_stops: bool,
     scope: Scope,
     /// Recolored images are stored with one gray channel ([`ImageBlob::map_gray`]).
     gray_images: bool,
@@ -423,6 +425,7 @@ impl<'a> Recolor<'a> {
         Self {
             f,
             links: None,
+            source_stops: false,
             scope,
             gray_images: false,
             to_cmyk: None,
@@ -443,7 +446,7 @@ impl<'a> Recolor<'a> {
     /// A pass that maps only solid colours and gradient stops, with their swatch link and tint
     /// (`links`); meshes and images keep their colours.
     pub(crate) fn links(scope: Scope, links: &'a LinkMap<'a>) -> Self {
-        Self { links: Some(links), ..Self::new(Scope { images: false, ..scope }, &same) }
+        Self { links: Some(links), source_stops: true, ..Self::new(Scope { images: false, ..scope }, &same) }
     }
 
     /// A pass that maps solid colours and gradient stops with their swatch link and tint
@@ -456,6 +459,7 @@ impl<'a> Recolor<'a> {
     fn again(&self) -> Self {
         Self {
             links: self.links,
+            source_stops: self.source_stops,
             gray_images: self.gray_images,
             to_cmyk: self.to_cmyk,
             remake: self.remake,
@@ -564,7 +568,16 @@ impl<'a> Recolor<'a> {
         match p {
             Paint::Pattern { pattern, .. } if self.scope.patterns => self.pattern(d, pattern).map(|new| *pattern = new).is_some(),
             _ => match self.links {
-                Some(f) => map_links(p, f),
+                Some(f) => {
+                    let changed = map_links(p, f);
+                    if changed
+                        && self.source_stops
+                        && let Paint::Gradient(g) = p
+                    {
+                        d.source_stops(&mut g.gradient);
+                    }
+                    changed
+                }
                 None => map_paint(p, self.f),
             },
         }
@@ -1248,7 +1261,7 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
         "global" => {
             // Each linked colour moves to the shifted tint of its global swatch's current colour.
             let d = &s.doc()?.doc;
-            let bases: HashMap<String, Color> = d.swatches_iter().filter_map(|w| Some((w.name.clone(), d.global_color(&w.name)?))).collect();
+            let bases: HashMap<String, swatch::InkColor> = d.swatches_iter().filter_map(|w| Some((w.name.clone(), d.ink_color(&w.name)?))).collect();
             let dt = g("tint");
             let shift = move |c: &mut Color, link: &mut Option<String>, tint: &mut f32| {
                 let Some(base) = link.as_ref().and_then(|l| bases.get(l)) else { return false };
@@ -2844,11 +2857,6 @@ struct Stack {
     art_rows_above: Vec<(Vec<u32>, usize)>,
 }
 
-/// Whether `n` is a group or layer that clips the art it holds with its first object.
-fn clips(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
-}
-
 /// What [`Stack::walk`] lists: an object, a container appearance row, or the stroke of a clipping
 /// path, drawn after the art its group clips.
 #[derive(PartialEq)]
@@ -2904,21 +2912,26 @@ impl Stack {
                     let target = if row < n.appearance.contents_at() { &mut out.art_rows_below } else { &mut out.art_rows_above };
                     target.push((sp.path[..k].to_vec(), row));
                 }
-                if clips(n) && at > 0 {
+                let clip_at = n.clipping_path_index().and_then(|index| u32::try_from(index).ok());
+                if let Some(clip_at) = clip_at.filter(|&clip_at| clip_at != at) {
                     let mut path = sp.path[..k].to_vec();
-                    path.push(0);
+                    path.push(clip_at);
                     out.art_clip_strokes.push(path);
                 }
-                let clip_stroke = stroke && clips(n) && at == 0 && children.first().is_some_and(|c| c.clip_paint().stroke.is_some());
+                let picked_clip = clip_at == Some(at);
+                let clip_stroke = stroke && picked_clip && n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some());
                 for j in 0..children.len() {
                     let Ok(j32) = u32::try_from(j) else { break };
+                    if j32 == at {
+                        continue;
+                    }
                     let mut path = sp.path[..k].to_vec();
                     path.push(j32);
-                    match j32.cmp(&at) {
-                        std::cmp::Ordering::Less => out.art_below.push(path),
-                        std::cmp::Ordering::Greater if clip_stroke => out.art_below.push(path),
-                        std::cmp::Ordering::Greater => out.art_above.push(path),
-                        std::cmp::Ordering::Equal => {}
+                    let below = if picked_clip { clip_stroke } else { clip_at == Some(j32) || j32 < at };
+                    if below {
+                        out.art_below.push(path);
+                    } else {
+                        out.art_above.push(path);
                     }
                 }
                 let Some(c) = usize::try_from(at).ok().and_then(|i| children.get(i)) else { break };
@@ -2949,19 +2962,18 @@ impl Stack {
                         out.push((n.id, *seen + usize::from(i > row.index), Drawing::Row(i)));
                     }
                     if let Some(children) = n.children() {
-                        let contents = if let Some((path, rest)) = children.split_first().filter(|_| clips(n)) {
+                        let path = n.clipping_path();
+                        if let Some(path) = path {
                             // A clipping path paints its fill before all layer rows and its stroke after them.
                             out.push((path.id, *seen, Drawing::Object));
                             if path.clip_paint().stroke.is_some() {
                                 out.push((path.id, *seen + 1, Drawing::ClipStroke));
                             }
-                            rest
-                        } else {
-                            children.as_slice()
-                        };
+                        }
                         // Contents is rendered before the row at its insertion index.
                         let before = *seen + usize::from(n.appearance.contents_at() > row.index);
-                        out.extend(contents.iter().map(|child| (child.id, before, Drawing::Object)));
+                        let contents = children.iter().filter(|c| path.is_none_or(|p| p.id != c.id));
+                        out.extend(contents.map(|child| (child.id, before, Drawing::Object)));
                     }
                 }
                 *seen += 1;
@@ -2970,22 +2982,29 @@ impl Stack {
                     for row in 0..n.appearance.contents_at() {
                         out.push((n.id, *seen, Drawing::Row(row)));
                     }
-                    if stroke
-                        && clips(n)
-                        && children.first().is_some_and(|c| (targets.contains(&c.id) || around.contains(&c.id)) && c.clip_paint().stroke.is_some())
+                    if let Some(mask) = n.clipping_path()
+                        && let Some(index) = n.clipping_path_index()
                     {
+                        let clip = std::slice::from_ref(mask);
+                        let (before, after) = (children.get(..index).unwrap_or_default(), children.get(index + 1..).unwrap_or_default());
                         // A measured clipping stroke draws after the clipped art; a fill draws before it.
-                        Self::walk(&children[1..], targets, around, stroke, layer_row, seen, out);
-                        Self::walk(&children[..1], targets, around, stroke, layer_row, seen, out);
+                        let measured_stroke =
+                            stroke && (targets.contains(&mask.id) || around.contains(&mask.id)) && mask.clip_paint().stroke.is_some();
+                        if !measured_stroke {
+                            Self::walk(clip, targets, around, stroke, layer_row, seen, out);
+                        }
+                        Self::walk(before, targets, around, stroke, layer_row, seen, out);
+                        Self::walk(after, targets, around, stroke, layer_row, seen, out);
+                        if measured_stroke {
+                            Self::walk(clip, targets, around, stroke, layer_row, seen, out);
+                        }
                     } else {
                         Self::walk(children, targets, around, stroke, layer_row, seen, out);
                     }
                     for row in n.appearance.contents_at()..n.appearance.items.len() {
                         out.push((n.id, *seen, Drawing::Row(row)));
                     }
-                    if clips(n)
-                        && let Some(path) = children.first().filter(|c| !targets.contains(&c.id))
-                    {
+                    if let Some(path) = n.clipping_path().filter(|c| !targets.contains(&c.id)) {
                         out.push((path.id, *seen, Drawing::ClipStroke));
                     }
                 }

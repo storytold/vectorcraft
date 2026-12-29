@@ -46,8 +46,8 @@ use self::paints::{FileInks, PaintStyle, SeriesStyles};
 use super::directives::holds_text_slot;
 use super::legacy_object::only_kept;
 use super::ops::FilePatterns;
-use super::types::{GRAPH_OPS, GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
-use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
+use super::types::{APPEARANCE_LEFT_OUT, GRAPH_OPS, GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, Kind};
+use super::{Affine, AppearanceItem, BlendMode, Global, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
     CATEGORIES, Edges, LEGEND, Line, MAX_CUSTOMIZATIONS, NEAR_DEFAULT, PerKind, Plot, SeriesInks, UNCLIPPED, VALUES, axis_edges, axis_rows,
     axis_stroke, band_outline, cmyk_default, columns_per_series, copies_in_own_paint, default_strokes, design_of, drawn_line_style, drawn_styles,
@@ -1038,7 +1038,7 @@ struct Drawn<'a> {
 /// each copy of it, which gives no paint, beside its lines and bands or its [`flat`] columns; with copies
 /// alone it keeps no paint but such an empty line. `None` when the strokes differ otherwise, a band has
 /// another outline or line style, such a series has another mark, the group, its own appearance or a member is
-/// drawn otherwise than [`as_drawn`], or a series a customization paints (`painted`) has copies of a design and no paint
+/// drawn otherwise than [`as_drawn`], a path has an effect, or a series a customization paints (`painted`) has copies of a design and no paint
 /// style the graph can keep under it (`under`), or copies in another paint than the design's own ([`copies_in_own_paint`]).
 /// `cmyk`: the file says it is a CMYK document's.
 fn series_paints<'a>(
@@ -1068,10 +1068,10 @@ fn series_paints<'a>(
         let inks = SeriesInks::of(paths.iter().map(|p| &***p), file_unit);
         let (mut fills, mut lines, mut marks, mut banded) = (vec![], vec![], vec![], false);
         for p in &paths {
-            // A series' paint holds no Warp, on a hidden fill or stroke either, and the graph would draw
+            // A series' paint holds no effect, on a hidden fill or stroke either, and the graph would draw
             // the mark again without it.
-            let mut effects = p.appearance.effects.iter().chain(p.appearance.items.iter().flat_map(AppearanceItem::effects));
-            (as_drawn(p) && !effects.any(|e| e.id.starts_with("warp."))).then_some(())?;
+            let plain = p.appearance.effects.is_empty() && p.appearance.items.iter().all(|i| i.effects().is_empty());
+            (as_drawn(p) && plain).then_some(())?;
             let filled = shown(p, true).ok()?.map(|(paint, width, style)| (inks.fill(p, paint), width, style));
             let outline = shown(p, false).ok()?.map(|(paint, width, style)| (inks.stroke(paint), width, style));
             if bands && filled.is_some() && band_outline(outline.as_ref(), cmyk) {
@@ -1353,6 +1353,10 @@ impl<'a> Reader<'a> {
                     self.warn(GRAPH_PATTERN_UNREAD);
                 }
                 for (file_name, d, objects) in designs {
+                    // The design keeps this definition's art when a later one replaces the pattern.
+                    if self.pattern_appearance_left_out.contains(self.global_names.get(Global::Pattern, &file_name)) {
+                        self.warn(APPEARANCE_LEFT_OUT);
+                    }
                     self.graph_designs.insert(file_name, (d.name.clone(), objects));
                     self.doc.graph_designs.push(d);
                 }
@@ -1436,7 +1440,7 @@ impl<'a> Reader<'a> {
 
     /// Graph design art made from a pattern definition's art `art` and its tile `tile` (y down), which is
     /// the design's frame: the art's one object, or a group of its objects. Art drawn around another
-    /// frame gets the tile as an unpainted rectangle behind it. `None` past the object limits.
+    /// frame gets the tile as an unpainted rectangle behind it. Returns `None` when the design does not fit.
     fn design_from(&mut self, art: &[Arc<Node>], tile: Rect) -> Option<Node> {
         let objects = art.iter().map(|n| n.count_with_masks()).fold(0, usize::saturating_add);
         // A group around several objects is one more.
@@ -1463,11 +1467,22 @@ impl<'a> Reader<'a> {
         Some(whole(members, id)).filter(|design| framed_by(design, tile))
     }
 
-    /// `None` when `objects` are more than a graph design may have, or the file with them.
+    /// Returns `None` when the design exceeds its object limit or the file has no room for its objects.
     fn design_room(&mut self, objects: usize) -> Option<()> {
-        let room = self.nodes.saturating_add(objects) <= MAX_NODES;
-        self.design_past_limit |= !room;
-        (room && objects <= GraphDesign::MAX_NODES).then_some(())
+        let nodes = self.nodes.saturating_add(objects);
+        if nodes > self.node_room.most {
+            self.design_past_limit = true;
+            return None;
+        }
+        (objects <= GraphDesign::MAX_NODES).then_some(())?;
+        let mut room = self.node_room;
+        if let Err(why) = room.check(nodes) {
+            self.design_past_limit = true;
+            self.warn(&format!("a graph keeps its drawn art because {why} with its design"));
+            return None;
+        }
+        self.node_room = room;
+        Some(())
     }
 }
 
@@ -1524,33 +1539,41 @@ mod tests {
         assert!(series_paints(&art(two, |_| {}), &tags, false, false).is_none());
     }
 
-    /// A series whose mark has a Warp, on the object or on a fill, shown or hidden, isn't drawn again so.
+    /// A series whose mark has an effect, on the object or on a fill, shown or hidden, isn't drawn again so.
     #[test]
-    fn a_series_mark_with_a_warp_has_no_series_paint() {
-        let warp = || vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true };
+    fn a_series_mark_with_an_effect_has_no_series_paint() {
         let plain = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
-        let (mut object, mut fill) = (plain.clone(), plain.clone());
-        object.effects.push(warp());
-        for item in fill.items.iter_mut().filter(|i| i.is_fill()) {
-            item.effects_mut().push(warp());
-        }
         // A hidden fill beside the mark's own.
-        let mut hidden = plain.clone();
         let mut unseen = plain.items.iter().find(|i| i.is_fill()).cloned().expect("a fill");
         if let AppearanceItem::Fill(f) = &mut unseen {
             f.visible = false;
         }
-        hidden.items.push(unseen.clone());
-        let unwarped = hidden.clone();
-        unseen.effects_mut().push(warp());
-        hidden.items.pop();
-        hidden.items.push(unseen);
+        let beside = |hidden: AppearanceItem| {
+            let mut mark = plain.clone();
+            mark.items.push(hidden);
+            mark
+        };
         let tags = HashMap::from([(NodeId(2), 0)]);
-        assert!(series_paints(&art(plain, |_| {}), &tags, false, false).is_some());
-        assert!(series_paints(&art(unwarped, |_| {}), &tags, false, false).is_some(), "a hidden fill without a Warp");
-        assert!(series_paints(&art(object, |_| {}), &tags, false, false).is_none(), "on the object");
-        assert!(series_paints(&art(fill, |_| {}), &tags, false, false).is_none(), "on the fill");
-        assert!(series_paints(&art(hidden, |_| {}), &tags, false, false).is_none(), "on a hidden fill");
+        assert!(series_paints(&art(plain.clone(), |_| {}), &tags, false, false).is_some());
+        assert!(series_paints(&art(beside(unseen.clone()), |_| {}), &tags, false, false).is_some(), "a hidden fill without an effect");
+        for (id, params) in [
+            ("warp.arc", serde_json::json!({"bend": 40.0})),
+            ("path.offsetPath", serde_json::json!({"offset": 3.0})),
+            ("distort.zigZag", serde_json::json!({"size": 3.0})),
+            ("stylize.dropShadow", serde_json::json!({})),
+        ] {
+            let effect = vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            let (mut object, mut fill) = (plain.clone(), plain.clone());
+            object.effects.push(effect.clone());
+            for item in fill.items.iter_mut().filter(|i| i.is_fill()) {
+                item.effects_mut().push(effect.clone());
+            }
+            assert!(series_paints(&art(object, |_| {}), &tags, false, false).is_none(), "{id} on the object");
+            assert!(series_paints(&art(fill, |_| {}), &tags, false, false).is_none(), "{id} on the fill");
+            let mut hidden = unseen.clone();
+            hidden.effects_mut().push(effect);
+            assert!(series_paints(&art(beside(hidden), |_| {}), &tags, false, false).is_none(), "{id} on a hidden fill");
+        }
     }
 
     /// With filled lines, a band's thin black outline is not the series' stroke: its markers' stroke

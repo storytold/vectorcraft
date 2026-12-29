@@ -199,7 +199,7 @@ fn lengths_of(id: &str) -> Lengths {
     }
 }
 
-const WARP_DOC: &str = "{bend: % (-100..100, 50; with a bend or a distortion, placed gradients move and scale from the object's bounds to its warped bounds, and images bend as 10 × 10 cells of two triangles unless the pieces would make the art pass 2,000,000 objects or the image's frame keeps its shape past the anchor budget), horizontal: % distortion (0), vertical: % distortion (0), orientation: \"horizontal\"|\"vertical\", version: 0|1 (the map: 1 bends each style as one Bézier patch over the bounds, which new and imported warps get; 0, or none, is VectorCraft's earlier map, which warps saved without a version keep)}";
+const WARP_DOC: &str = "{bend: % (-100..100, 50; with a bend or a distortion, placed gradients move and scale from the object's bounds to its warped bounds, and images bend as 10 × 10 cells of two triangles unless the pieces would make the art pass 2,000,000 objects or the image's frame keeps its shape past the anchor budget), horizontal: % distortion (0), vertical: % distortion (0), orientation: \"horizontal\"|\"vertical\", version: 0|1 (the map: 1 bends each style as one Bézier patch over the bounds, which new and imported warps get; 0, or none, is VectorCraft's earlier map, which warps saved without a version keep), strokeBounds: bool (false; true: the bounds of a path or compound path take in its strokes, as in stroked paths whose warp .ai import reads that way)}";
 
 const DT: &[&str] = &["Effect", "Distort & Transform"];
 
@@ -312,21 +312,21 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "convertToShape.rectangle",
             "Rectangle…",
             SHAPE,
-            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width: pt (absolute, 100), height: pt (absolute, 100)}",
+            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width: pt (absolute, 100), height: pt (absolute, 100), onArt?: bool (as an effect of a path: the shape is sized from the area its fills and strokes cover and painted by the topmost of them alone; a stroke with a brush counts at its weight; a new effect of a path has it on, and an effect saved without it has it off)}",
             json!({"relative": true, "extraW": 18.0, "extraH": 18.0, "width": 100.0, "height": 100.0}),
         ),
         g(
             "convertToShape.roundedRectangle",
             "Rounded Rectangle…",
             SHAPE,
-            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width, height (absolute), radius: pt (9)}",
+            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width: pt (absolute, 100), height: pt (absolute, 100), radius: pt (9), onArt?: bool (as for Rectangle)}",
             json!({"relative": true, "extraW": 18.0, "extraH": 18.0, "width": 100.0, "height": 100.0, "radius": 9.0}),
         ),
         g(
             "convertToShape.ellipse",
             "Ellipse…",
             SHAPE,
-            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width, height (absolute)}",
+            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width: pt (absolute, 100), height: pt (absolute, 100), onArt?: bool (as for Rectangle)}",
             json!({"relative": true, "extraW": 18.0, "extraH": 18.0, "width": 100.0, "height": 100.0}),
         ),
         g(
@@ -368,7 +368,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "distort.twist",
             "Twist…",
             DT,
-            "{angle: deg (-3600..3600, 10)} Outer-circle anchors stay fixed; their handles follow the inward tangent.",
+            "{angle: deg (-3600..3600, 10), strokeBounds: bool (false; true: the bounds of a path or compound path, whose center and size the twist takes, take in its strokes)} Outer-circle anchors stay fixed; their handles follow the inward tangent.",
             json!({"angle": 10.0}),
         ),
         g(
@@ -396,7 +396,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "path.outlineStroke",
             "Outline Stroke",
             PATH,
-            "{width?: pt (defaults to the stroke's weight)} the outline of the stroke the effect is on (on a fill or the object: the top stroke), with its caps, joins, dashes, alignment, width profile and arrowheads",
+            "{width?: pt (defaults to the stroke's weight), onArt?: bool (as an effect of a path: its fills stay and each stroke becomes its outline, filled with the stroke's paint; a stroke with a brush or with a gradient along or across it stays as it is; a new effect of a path has it on, and an effect saved without it has it off)} the outline of the stroke the effect is on (on a fill or the object: the top stroke), with its caps, joins, dashes, alignment, width profile and arrowheads",
             json!({}),
         ),
         g("stylize.roundCorners", "Round Corners…", STYLIZE, "{radius: pt (10)}", json!({"radius": 10.0})),
@@ -405,7 +405,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "stylize.scribble",
             "Scribble…",
             STYLIZE,
-            "{angle: deg (30; stored above -180 and up to 180: 270 becomes -90, -180 becomes 180), overlap: pt (0; Path Overlap: a positive value extends each line beyond the path, a negative one ends it inside), overlapVariation: pt (0..100, 0.5; how far each line's ends move along it), strokeWidth: pt (3), curviness: % (5), curvinessVariation: % (0..100, 0; how far each turn's curviness moves from curviness), spacing: pt (5), spacingVariation: pt (0..100, 0.5; how far each line's ends move across it), variation: pt (the earlier form, read as overlapVariation and spacingVariation unless those are given), seed: int (0)} (simplified: a single hatching scribble outlined to a filled shape)",
+            "{angle: deg (30; counterclockwise from level, so the lines rise to the right at 30; stored above -180 and up to 180: 270 becomes -90, -180 becomes 180), overlap: pt (0; Path Overlap: a positive value extends each line beyond the path, a negative one ends it inside), overlapVariation: pt (0..100, 0.5; how far each line's ends move along it), strokeWidth: pt (3), curviness: % (5), curvinessVariation: % (0..100, 0; how far each turn's curviness moves from curviness), spacing: pt (5), spacingVariation: pt (0..100, 0.5; how far each line's ends move across it), variation: pt (the earlier form, read as overlapVariation and spacingVariation unless those are given), seed: int (0), onArt?: bool (as an effect of a path: each fill and the area of each stroke is scribbled in its own paint, and the lines have no stroke; a stroke with a brush or with a gradient along or across it stays as it is; a new effect of a path has it on, and an effect saved without it has it off)} (simplified: a single hatching scribble outlined to a filled shape)",
             json!({"angle": 30.0, "overlap": 0.0, "overlapVariation": 0.5, "strokeWidth": 3.0, "curviness": 5.0, "curvinessVariation": 0.0, "spacing": 5.0, "spacingVariation": 0.5, "seed": 0}),
         ),
         r(
@@ -429,7 +429,13 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "{mode: blend mode (\"screen\"; one of Drop Shadow's modes), opacity: % (75), blur: pt (5), color: \"#rrggbb\" (\"#ffff00\")}",
             json!({"mode": "screen", "opacity": 75.0, "blur": 5.0, "color": "#ffff00"}),
         ),
-        r("stylize.feather", "Feather…", STYLIZE, "{radius: pt (5)}", json!({"radius": 5.0})),
+        r(
+            "stylize.feather",
+            "Feather…",
+            STYLIZE,
+            "{radius: pt (5), wide?: bool (false; keeps art with an outline sharp and fades its corners and narrow parts more than straight sides, as the Feather of an opened .ai file does; art without an outline blurs either way)}",
+            json!({"radius": 5.0}),
+        ),
         r(
             "blur.gaussian",
             "Gaussian Blur…",
@@ -441,14 +447,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.coloredPencil",
             "Colored Pencil…",
             ARTISTIC,
-            "{pencilWidth: pt 1..24 (4; wider bands of pencil along the edges), strokePressure: 0..15 (8; how much paper the lines hide, all of it from 9 up), paperBrightness: 0..50 (25; black paper to white)} redraws the object in crossed diagonal pencil lines of its own colors over its edges and busy areas; its flat areas stay plain gray paper. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{pencilWidth: pt 1..24 (4; wider bands of pencil along the edges), strokePressure: 0..15 (8; how much paper the lines hide: most of it from 8 up in busy areas, all of it from 12 up along edges), paperBrightness: 0..50 (25; black paper to white)} redraws the object in crossed diagonal pencil lines of its own colors over its edges and busy areas; its flat areas stay plain gray paper, which also shows on colors lighter than those around them. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"pencilWidth": 4.0, "strokePressure": 8.0, "paperBrightness": 25.0}),
         ),
         r(
             "artistic.cutout",
             "Cutout…",
             ARTISTIC,
-            "{levels: 2..8 (4; steps per colour channel: more levels, more flat colours), edgeSimplicity: 0..10 (4; simpler, smoother edges), edgeFidelity: 1..3 (2; keeps more of the edges' detail)} redraws the object as flat pieces of coloured paper, each piece painted in the average colour that falls into it, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{levels: 2..8 (4; how many steps of tone the object is cut into), edgeSimplicity: 0..10 (4; simpler outlines, and small pieces join their neighbors), edgeFidelity: 1..3 (2; outlines closer to the art)} redraws the object as flat, straight-sided pieces of colored paper, one for each area of one tone (the mean of red, green and blue) in the average color of that area, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
             json!({"levels": 4.0, "edgeSimplicity": 4.0, "edgeFidelity": 2.0}),
         ),
         r(
@@ -462,14 +468,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.filmGrain",
             "Film Grain…",
             ARTISTIC,
-            "{grain: 0..20 (4; monochrome noise in shadows and midtones), highlightArea: 0..20 (0; widens the bright highlight area), intensity: 0..10 (10; highlight strength and quieter highlight grain)}. Smooth document-space grain follows translations; minification uses approximate footprint filtering. Coverage and pure white are preserved; black takes light speckles, and saturated colour channels may clip. Grain 0 with either highlightArea 0 or intensity 0 leaves the art unchanged. Original visual approximation; chosen VectorCraft defaults.",
+            "{grain: 0..20 (4; how strongly each point is mixed with a random tone), highlightArea: 0..20 (0; widens the range of tones that are lightened), intensity: 0..10 (10; how far the lightest tones of the object are lightened)} covers the object with fine grain in its own hues, as strong in the shadows as in the lights, and lightens its lightest tones to full brightness. The transparent part of the object's bounds counts as white among its tones. The grain is a point wide and moves with the object. Coverage is kept. Grain 0 with intensity 0 leaves the art unchanged. Original visual approximation; chosen VectorCraft defaults.",
             json!({"grain": 4.0, "highlightArea": 0.0, "intensity": 10.0}),
         ),
         r(
             "artistic.fresco",
             "Fresco…",
             ARTISTIC,
-            "{brushSize: 1..10 (2; wider brush dabs), brushDetail: 0..10 (8; more detail paints narrower dabs), texture: 1..3 (1; busy areas darken more)} repaints the object in short, coarse dabs on dark plaster: the darkest fifth of its tones turns black, the lightest fifth white, and busy areas darken; a tone that fills over four fifths of the object stays. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushSize: 1..10 (2; wider brush dabs and rims), brushDetail: 0..10 (8; more detail paints narrower dabs), texture: 1..3 (1; busy areas and rims darken more)} repaints the object in short, coarse dabs on dark plaster: the darkest fifth of its tones turns black, the lightest fifth white, and busy areas darken. A shape gets a dark rim where it meets a lighter one, and a thin dark line on white spreads into a gray band, which a brush of 8 or more drops. The transparent part of the object's bounds counts as white among its tones. A tone that fills over four fifths of the object turns black in RGB unless its red, green or blue is at full strength, as in white and pure red. In a CMYK document that tone stays. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushSize": 2.0, "brushDetail": 8.0, "texture": 1.0}),
         ),
         r(
@@ -497,7 +503,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.plasticWrap",
             "Plastic Wrap…",
             ARTISTIC,
-            "{highlightStrength: 0..20 (15; brighter highlights), detail: 0..15 (9; fainter edges shape the plastic too), smoothness: 1..15 (7; wider, softer folds)} wraps the object in a shiny film that bulges between its edges and folds along its fine detail, keeping its coverage. highlightStrength 0 leaves the art unchanged. Original visual approximation; chosen VectorCraft defaults.",
+            "{highlightStrength: 0..20 (15; brighter highlights), detail: 0..15 (9; fainter edges fold the plastic too), smoothness: 1..15 (7; wider, softer folds)} wraps the object in a shiny film that bulges over its middle and folds along its edges, white where it shines, keeping its coverage. highlightStrength 0 leaves the art unchanged. Original visual approximation; chosen VectorCraft defaults.",
             json!({"highlightStrength": 15.0, "detail": 9.0, "smoothness": 7.0}),
         ),
         r(
@@ -526,21 +532,21 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.smudgeStick",
             "Smudge Stick…",
             ARTISTIC,
-            "{strokeLength: 0..10 (2; length of the short diagonal strokes), highlightArea: 0..20 (12; widens the area counted as light), intensity: 0..10 (10; how far the light areas are lightened)} smudges the dark areas along short diagonal strokes; the lighter areas become brighter and lose detail. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
-            json!({"strokeLength": 2.0, "highlightArea": 12.0, "intensity": 10.0}),
+            "{strokeLength: 0..10 (2; length of the short diagonal strokes), highlightArea: 0..20 (0; widens the range of tones that are lightened), intensity: 0..10 (10; how far the lightest tones of the object are lightened)} smudges the darker tones into the lighter ones along short strokes that fall to the right, each pixel in its own hue; the lightest areas become brighter and lose detail. The transparent part of the object's bounds counts as white among its tones. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"strokeLength": 2.0, "highlightArea": 0.0, "intensity": 10.0}),
         ),
         r(
             "artistic.sponge",
             "Sponge…",
             ARTISTIC,
-            "{brushSize: 0..10 (2; larger blobs and less detail), definition: 0..25 (12; how strongly lighter and darker blobs contrast), smoothness: 1..15 (5; simpler blobs and less detail)} paints the object as if dabbed with a sponge, in flat, crisp-edged blobs of lighter and darker colour. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushSize: 0..10 (2; larger blobs and less detail), definition: 0..25 (12; how strongly lighter and darker blobs contrast), smoothness: 1..15 (5; simpler blobs and less detail)} paints the object as if dabbed with a sponge, in flat, crisp-edged blobs of two tones, one lighter and one darker than its colours, which a small brush evens out towards the middle first. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushSize": 2.0, "definition": 12.0, "smoothness": 5.0}),
         ),
         r(
             "artistic.underpainting",
             "Underpainting…",
             ARTISTIC,
-            "{brushSize: 0..40 (6; a wider brush, which leaves out more detail), textureCoverage: 0..40 (16; more of the surface shows), texture: \"brick\"|\"burlap\"|\"canvas\"|\"sandstone\" (\"canvas\"; surfaces made in code), scaling: % 50..200 (100), relief: 0..50 (4), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\"), invert: bool (false; turns the surface's heights over)} lays the object in with a broad, soft brush that leaves out thin marks, over a textured ground that shows where one color runs into another and not in flat areas, keeping its coverage. Slider ranges follow the documented controls; numeric defaults are chosen for VectorCraft and are not verified against proprietary defaults. Original visual approximation.",
+            "{brushSize: 0..40 (6; a wider brush, which leaves out more detail), textureCoverage: 0..40 (16; more of the surface shows), texture: \"brick\"|\"burlap\"|\"canvas\"|\"sandstone\" (\"canvas\"; surfaces made in code), scaling: % 50..200 (100), relief: 0..50 (4), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\"), invert: bool (false; turns the surface's heights over)} lays the object in with a broad, soft brush that leaves out thin marks, over a textured ground that shows within the brush's reach of an edge between two tones and not in flat areas or between hues as light as each other, keeping its coverage. Slider ranges follow the documented controls; numeric defaults are chosen for VectorCraft and are not verified against proprietary defaults. Original visual approximation.",
             json!({
                 "brushSize": 6.0,
                 "textureCoverage": 16.0,
@@ -555,7 +561,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.watercolor",
             "Watercolor…",
             ARTISTIC,
-            "{brushDetail: 1..14 (9; the larger, the more detail stays), shadowIntensity: 0..10 (1; turns more of the dark tones black), texture: 1..3 (1; whole numbers; above 1, tide lines beside the edges and brighter paper)} paints the object in flat, round washes with darker borders, its tones spread from black to white; an object of a single color keeps it. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushDetail: 1..14 (9; the larger, the more detail stays), shadowIntensity: 0..10 (1; turns more of the dark tones black), texture: 1..3 (1; whole numbers; above 1, tide lines beside the edges, brighter paper, and patches in uneven light paint)} paints the object in flat, round washes with darker borders, and dark flecks in the dark ones, its tones spread from black to white; an object of a single color that fills its bounds keeps it, and otherwise the transparent part of them counts as white. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushDetail": 9.0, "shadowIntensity": 1.0, "texture": 1.0}),
         ),
         r(
@@ -590,21 +596,21 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "brushStrokes.crosshatch",
             "Crosshatch…",
             BRUSH_STROKES,
-            "{strokeLength: pt 3..50 (9), sharpness: 0..20 (6), strength: 1..3 (1; passes of hatching, each stronger), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in strokes along both diagonals at once: its detail turns into hatching, flat color stays flat and the object keeps its shape. A later Transform effect carries both directions when it moves the art once",
+            "{strokeLength: pt 3..50 (9), sharpness: 0..20 (6), strength: 1..3 (1; passes of hatching, each stronger), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in strokes along both diagonals at once: its detail turns into hatching, lines thinner than the strokes are long can go, flat color stays flat and the object keeps its shape. A later Transform effect carries both directions when it moves the art once",
             json!({"strokeLength": 9.0, "sharpness": 6.0, "strength": 1.0}),
         ),
         r(
             "brushStrokes.darkStrokes",
             "Dark Strokes…",
             BRUSH_STROKES,
-            "{balance: 0..10 (5; the higher, the more of the object counts as dark), blackIntensity: 0..10 (6; the darkest 5% of the object per step turn black), whiteIntensity: 0..10 (2; the lightest 5% per step turn as light as their hue allows)} paints the dark areas in short strokes and the light areas in long ones, and stretches the tones to black and white. A flat fill turns as a whole, and one lighter than mid gray darkens without turning fully black. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
+            "{balance: 0..10 (5; the higher, the more of the object counts as dark), blackIntensity: 0..10 (6; the darkest 5% of the object's bounds per step turn black), whiteIntensity: 0..10 (2; the lightest 5% per step turn as light as their hue allows)} paints the dark areas in short strokes that thicken their dark lines and the light areas in long ones, and stretches the tones to black and white. What the object leaves clear of its bounds counts as white. A flat fill turns as a whole, a light one too when the share reaches into it, and white stays white. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
             json!({"balance": 5.0, "blackIntensity": 6.0, "whiteIntensity": 2.0}),
         ),
         r(
             "brushStrokes.inkOutlines",
             "Ink Outlines…",
             BRUSH_STROKES,
-            "{strokeLength: pt 1..50 (4), darkIntensity: 0..50 (20; the darkest percent of the object that turn black), lightIntensity: 0..50 (10; the lightest percent that turn as light as their hue allows)} redraws the object in pen and ink: fine strokes over its detail, and its strong edges, where the brightest channel changes, as a black line with a finer one beside it. A flat fill turns as a whole, and one lighter than mid gray darkens without turning fully black. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
+            "{strokeLength: pt 1..50 (4), darkIntensity: 0..50 (20; the darkest percent of the object's bounds that turn black), lightIntensity: 0..50 (10; the lightest percent that turn as light as their hue allows)} redraws the object in pen and ink: its strong edges, where the brightest channel changes, as a black line on each side, the one on white only along soft edges, and its dark detail as fine gray lines. What the object leaves clear of its bounds counts as white. A flat fill turns as a whole, a light one too when the share reaches into it, and white stays white. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
             json!({"strokeLength": 4.0, "darkIntensity": 20.0, "lightIntensity": 10.0}),
         ),
         r(
@@ -625,7 +631,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "brushStrokes.sumiE",
             "Sumi-e…",
             BRUSH_STROKES,
-            "{strokeWidth: pt 3..15 (10; wider outlines), strokePressure: 0..15 (2; wider and darker outlines), contrast: 0..40 (16; more of the object turns black, and more as light as its hue allows)} paints the object in the Japanese style, as if with a wet brush full of black ink on rice paper: soft diagonal strokes and black outlines on the dark side of its edges, where the brightest channel changes, the colors keeping their hue and the object its shape. Lines thinner than the strokes are long can go. At contrast 0 the tones stay as they are, and an object of a single tone keeps its color",
+            "{strokeWidth: pt 3..15 (10; wider outlines), strokePressure: 0..15 (2; wider and darker outlines), contrast: 0..40 (16; more of the object turns black, and more as light as its hue allows)} paints the object in the Japanese style, as if with a wet brush full of black ink on rice paper: soft diagonal strokes and black outlines on the dark side of its edges, where the brightest channel changes, the colors running a little into each other and the object keeping its shape. What the object leaves clear of its bounds counts as white. Lines thinner than the strokes are long can go. At contrast 0 no share of the object turns black or lighter, and an object of a single tone keeps its color",
             json!({"strokeWidth": 10.0, "strokePressure": 2.0, "contrast": 16.0}),
         ),
         r(

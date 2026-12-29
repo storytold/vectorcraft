@@ -1469,6 +1469,35 @@ fn read_args(args: Vec<std::ffi::OsString>) -> (Result<CommandLine, std::process
     (read_command_line(args.into_iter(), &mut control, &mut roots, &mut presentation), roots)
 }
 
+/// A window started with `--control <port>` alone makes a token of its own: a connection that does not send it first is
+/// answered with a refusal, and its request does not reach the window.
+#[test]
+fn a_control_port_without_a_token_given_still_asks_every_connection_for_one() {
+    use std::io::{BufRead as _, Write as _};
+    let mut control = automation_args::ControlArg::default();
+    assert_eq!(control.consume("--control=0", &mut std::iter::empty()), Ok(true));
+    // Not `control_channel`, which also reads the environment of the test run.
+    let (port, token) = token_of(&control.options()).unwrap();
+    let (_, token) = token.expect("a token");
+    assert!(craft::automation::security::validate_token(&token).is_ok(), "the token is one a connection has to know");
+    let host = craft::ui::runtime::windows::WindowHost::of(&egui::Context::default());
+    let (requests, listening) = server::listen(port.unwrap(), token, host).unwrap();
+    let mut stream = std::net::TcpStream::connect(listening.addr).unwrap();
+    // Only stops a hung test.
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    writeln!(stream, r#"{{"id": 1, "method": "app.quit", "params": {{}}}}"#).unwrap();
+    let mut reply = String::new();
+    std::io::BufReader::new(&stream).read_line(&mut reply).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!((&reply["ok"], &reply["error"]), (&serde_json::json!(false), &serde_json::json!("authentication required")));
+    assert!(requests.try_recv().is_err(), "the request did not reach the window");
+
+    // A token that is no token is an error, so the window does not open with a port anyone could use.
+    assert_eq!(control.consume("--control-token=short", &mut std::iter::empty()), Ok(true));
+    let refusal = craft::automation::security::validate_token("short").unwrap_err().to_string();
+    assert_eq!(token_of(&control.options()), Err(refusal));
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn a_file_name_that_is_not_unicode_is_set_aside_and_the_other_files_still_open() {
@@ -1498,6 +1527,56 @@ fn an_option_or_option_value_that_is_not_unicode_is_refused() {
     let (result, roots) = read_args(vec!["--automation-read-root".into(), "/r.svg".into()]);
     assert!(result.is_ok());
     assert_eq!(roots.read_roots, [std::path::PathBuf::from("/r.svg")]);
+}
+
+/// A start on other graphics than the last one keeps the notice about a saved preference that could not be read.
+#[cfg(feature = "wgpu")]
+#[test]
+fn a_graphics_notice_keeps_the_notice_about_saved_preferences() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    app.ui.engine_prefs = serde_json::json!({"lockGuidesByDefault": "yes"});
+    vectorcraft_ui_egui::prefs_dialog::restore(&mut app);
+    let preferences = app.ui.status.clone();
+    assert!(!preferences.is_empty());
+
+    tell_graphics_start(&mut app, "Second GPU", false, &[], false, None);
+    assert_eq!(app.ui.status, preferences, "a start on the graphics it tries first adds nothing");
+
+    let skipped = ["first".to_owned()];
+    let adapter = gpu::Crash::Adapter { key: "first".into(), name: "First GPU".into() };
+    let starts: [(bool, &[String], bool, Option<&gpu::Crash>); _] = [
+        (true, &skipped, false, Some(&adapter)),
+        (false, &skipped, false, Some(&adapter)),
+        (false, &skipped, true, None),
+        (false, &[], false, Some(&adapter)),
+        (false, &[], false, Some(&gpu::Crash::Listing)),
+    ];
+    let mut told = Vec::new();
+    for (software, skipped, chosen_gpu, crash) in starts {
+        app.status(preferences.clone());
+        tell_graphics_start(&mut app, "Second GPU", software, skipped, chosen_gpu, crash);
+        let graphics = app.ui.status.strip_suffix(&format!("; {preferences}")).unwrap_or_else(|| panic!("{}", app.ui.status));
+        assert!(graphics.contains("Second GPU"), "{graphics}");
+        told.push(graphics.to_owned());
+    }
+    // A start that draws on the CPU says so, whatever else was left out; then come the skipped processors.
+    let [software, tried, tried_chosen, crashed, listing] = told.as_slice() else { panic!("{told:?}") };
+    assert!(software.contains(gpu::NEEDS), "{software}");
+    assert!(!tried.contains("First GPU") && !tried.contains("Automatic"), "{tried}");
+    assert!(tried_chosen.contains("Automatic"), "{tried_chosen}");
+    assert!(crashed.contains("First GPU"), "{crashed}");
+    assert!(listing.contains("with OpenGL alone"), "{listing}");
+}
+
+/// The files an earlier start could not hand over are named as lost before the start's other notices.
+#[test]
+fn lost_files_are_told_before_the_other_notices() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    app.status("Another notice");
+    tell_lost_files(&mut app, None);
+    assert_eq!(app.ui.status, "Another notice");
+    tell_lost_files(&mut app, Some("disk full"));
+    assert!(app.ui.status.contains("(disk full)") && app.ui.status.ends_with("; Another notice"), "{}", app.ui.status);
 }
 
 #[test]

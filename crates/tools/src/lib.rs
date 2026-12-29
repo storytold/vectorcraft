@@ -32,6 +32,7 @@ pub mod marks;
 pub mod meshblend;
 pub mod meshedit;
 pub mod mirror;
+pub mod mockupwidget;
 pub mod nineslice;
 pub mod objects_on_path;
 pub mod option_check;
@@ -78,12 +79,13 @@ pub mod connector;
 mod context;
 mod cursor;
 mod input;
+mod join_ends;
 mod kept_patterns;
 mod readout;
 mod swatch_place;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, anchor_size_delta,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, RulerTicks, ScreenFrame, ToolContext, anchor_size_delta,
     box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
 pub use cursor::{Cursor, TipRing};
@@ -212,6 +214,11 @@ pub trait Tool: Send {
     }
     /// Does the tool draw the measured page bounds during a deferred transform?
     fn draws_deferred_square_box(&self) -> bool {
+        false
+    }
+    /// Does the drag in progress ask the host to show the outlines of the art as it was before the
+    /// drag, beside the tool's own overlays?
+    fn shows_original(&self) -> bool {
         false
     }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
@@ -545,10 +552,21 @@ pub trait Tool: Send {
     fn finish_edit(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Drops the edit [`Tool::editing`] reports without applying it (Escape), and tells whether
+    /// there was one to drop. A tool that cannot drop its edit returns false.
+    fn cancel_edit(&mut self) -> bool {
+        false
+    }
     /// The Shape Builder's planar map of the selection, with the outline edges, and the gap it
     /// closes, when the tool has one. `shapeBuilder.merge` uses it in place of a map of its own
     /// when the map's inputs are the merge's inputs.
     fn shape_builder_map(&self) -> Option<(std::sync::Arc<builder::BuilderMap>, f64)> {
+        None
+    }
+    /// The inputs of [`Tool::shape_builder_map`] with the art they were read from.
+    /// `shapeBuilder.merge` uses them in place of reading the same art again
+    /// ([`builder::ReadArt::leaves_in`]).
+    fn shape_builder_art(&self) -> Option<builder::ReadArt> {
         None
     }
     /// The Shape Builder merge the tool computed on another thread for its last gesture, which
@@ -1083,7 +1101,10 @@ pub(crate) mod testutil {
         ToolContext {
             doc: d,
             ruler_origin: d.ruler_origin_for(0),
+            ruler_ticks: None,
             revision: (0, 0),
+            undo_step: 0,
+            step_undone: None,
             deferred_text_preview: false,
             selection: s,
             cancel_selection: None,
@@ -1102,6 +1123,7 @@ pub(crate) mod testutil {
             snap_to_slices: false,
             guides: true,
             guides_visible: true,
+            allow_snapping: true,
             hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
@@ -1140,6 +1162,7 @@ pub(crate) mod testutil {
             slices_hidden: false,
             slices_locked: false,
             auto_add_delete: true,
+            ease_arc_ends: false,
             select_new_art: true,
             select_width_edited_paths: false,
             width_start_arrow: false,
@@ -1160,9 +1183,11 @@ pub(crate) mod testutil {
             snap_tolerance: 2.0,
             handles_multiple: true,
             cmd_drag_scales_handles: false,
+            arrow_keys_move_handles: false,
             alt_drag_keeps_copy: false,
             // The engine has shown each preview a tool asked for, copies included.
             copy_shown: true,
+            reflect_drag_draws_axis: false,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,

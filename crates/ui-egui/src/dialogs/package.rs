@@ -589,6 +589,6 @@ pub fn show_package(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String
     if !std::path::Path::new(&folder).is_dir() || folder.to_ascii_lowercase().ends_with(".app") {
         return Err(format!("{folder} is not a package folder"));
     }
-    io::open_in_app(app, &folder)?;
+    io::open_in_app(app, "file.showPackage", &folder)?;
     Ok(json!({ "folder": folder }))
 }

@@ -47,7 +47,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showHomeScreen", "Shows the Home screen when no document is open; off, the window stays empty until you click Home."),
     (
         "usePreviewBounds",
-        "Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.",
+        "Includes strokes and visible effects such as shadows, glows and blurs when measuring objects for size, position and alignment. Text measured by glyph bounds excludes raster effects.",
     ),
     ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
     (
@@ -64,6 +64,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("doubleClickToIsolate", "Double-clicking a group, path or image with the Selection tool opens it in isolation mode."),
     ("showClippedArtInIsolation", "In isolation mode, the art that a clipping mask hides shows dimmed around the mask."),
+    (
+        "isolateActiveLayerWhenNothingSelected",
+        "Enter Isolation Mode with nothing selected isolates the active layer, when the document has more than one layer and no isolation mode is active. When off, it asks for a selection instead.",
+    ),
     ("ungroupKeepsClippingMasks", "Ungroup leaves clipping masks whole. Object › Clipping Mask › Release still removes the mask."),
     (
         "transformPatternTiles",
@@ -287,8 +291,16 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.",
     ),
     (
+        "arrowKeysMoveHandles",
+        "The arrow keys move direction handles picked with the Direct Selection or Shared Points tool by the Keyboard Increment. Shift moves ten times as far and Cmd/Ctrl moves a tenth as far. With this preference off, with no handle picked, or with Alt/Option held, the arrow keys work on the selection.",
+    ),
+    (
         "altDragKeepsCopy",
         "Once an Alt/Option-drag on the canvas shows a copy, letting go of Alt/Option before the mouse button keeps the copy; Escape still cancels the drag. When off, the drag copies only if Alt/Option is down when you release the mouse button. On or off, an Alt/Option-drag that starts on one of several selected width points stays a copy.",
+    ),
+    (
+        "reflectDragDrawsAxis",
+        "With the Reflect tool, a drag draws the mirror line from the point where you press to the pointer, and an outline shows where moved art was. Hold Alt/Option as you release to keep the original and add a copy. When off, a drag turns the mirror line about the reference point.",
     ),
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
@@ -474,6 +486,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
     (
+        "panelDividers",
+        "The lines between the sections of panels. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
+    ),
+    (
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
@@ -504,6 +520,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "The size of the tool buttons and their icons in the Tools panel, its flyouts and the toolbars you made. The rest of the window keeps its size; UI Scaling changes everything.",
     ),
     ("menuToggleCheckmarks", "Menu toggles such as Show Rulers keep a fixed label and show a checkmark when enabled."),
+    ("windowPanelsInOneList", "Show grouped panels, bars, and library menus directly in the Window menu, including Fonts and Retype from Type."),
     (
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",

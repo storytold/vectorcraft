@@ -32,14 +32,18 @@ fn font_fields(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang) 
     let baseline = studio.baseline.unwrap_or(800) as i16;
     let vertical = &mut studio.features.vertical_writing;
     let mut changed = captioned_check(ui, tr("Preview vertical lines"), true, &mut vertical.preview);
-    ui.horizontal_wrapped(|ui| changed |= captioned_number(ui, tr("Vertical advance"), &mut vertical.advance, 1..=16000));
-    ui.horizontal_wrapped(|ui| changed |= optional_number(ui, tr("Vertical origin"), &mut vertical.origin, baseline, -16000..=16000));
-    ui.horizontal_wrapped(|ui| {
-        changed |= captioned_number(ui, tr("Vertical line gap"), &mut vertical.line_gap, VerticalWriting::MIN_LINE_GAP..=16000)
+    field_pair(ui, "vertical-metrics", |ui| {
+        list_row(ui, "advance", |ui| changed |= captioned_number(ui, tr("Vertical advance"), &mut vertical.advance, 1..=16000));
+        list_row(ui, "origin", |ui| changed |= optional_number(ui, tr("Vertical origin"), &mut vertical.origin, baseline, -16000..=16000));
+        list_row(ui, "line-gap", |ui| {
+            changed |= captioned_number(ui, tr("Vertical line gap"), &mut vertical.line_gap, VerticalWriting::MIN_LINE_GAP..=16000);
+        });
+        let advance = vertical.advance;
+        list_row(ui, "space-advance", |ui| {
+            changed |= optional_number(ui, tr("Vertical space advance"), &mut vertical.space_advance, advance, 0..=16000);
+        });
     });
-    let advance = vertical.advance;
-    ui.horizontal_wrapped(|ui| changed |= optional_number(ui, tr("Vertical space advance"), &mut vertical.space_advance, advance, 0..=16000));
-    changed | captioned_text(ui, tr("Vertical forms (A=B)"), &mut vertical.substitutes)
+    changed | wide_text(ui, tr("Vertical forms (A=B)"), 1, &mut vertical.substitutes).1
 }
 
 /// A check box named `caption` that sets `value`, and its number while it is set. A new number is `initial`.
@@ -68,8 +72,13 @@ fn glyph_fields(ui: &mut egui::Ui, studio: &mut Studio, doc: &Document, lang: cr
     let mut changed = false;
     let caption = tr("Character for vertical metrics");
     Text::new(caption).show(ui);
-    let character = TextField::new(caption, Bind::bound(&mut studio.vertical_writing.character)).limit(None).escape_keeps().show(ui).response.id;
-    if Button::new(tr("Set vertical metrics")).show(ui).clicked() {
+    let (mut character, mut set) = (egui::Id::NULL, false);
+    list_row(ui, "vertical-character", |ui| {
+        let field = TextField::new(caption, Bind::bound(&mut studio.vertical_writing.character)).limit(None).escape_keeps();
+        character = field.show(ui).response.id;
+        set |= Button::new(tr("Set vertical metrics")).show(ui).clicked();
+    });
+    if set {
         match set_metrics(studio, doc) {
             Ok(()) => changed = true,
             Err(error) => studio.fail(error),
@@ -84,8 +93,10 @@ fn glyph_fields(ui: &mut egui::Ui, studio: &mut Studio, doc: &Document, lang: cr
         for (ch, metric) in metrics.iter_mut() {
             list_row(ui, *ch, |ui| {
                 Text::new(ch.to_string()).show(ui);
-                changed |= listed_number(ui, view, &format!("{} {ch}", tr("Vertical advance")), &mut metric.advance, 0..=16000);
-                changed |= listed_number(ui, view, &format!("{} {ch}", tr("Top bearing")), &mut metric.top_bearing, -16000..=16000);
+                let label = format!("{} {ch}", tr("Vertical advance"));
+                changed |= listed_number(ui, view, [&label; 2], &mut metric.advance, 0..=16000);
+                let label = format!("{} {ch}", tr("Top bearing"));
+                changed |= listed_number(ui, view, [&label; 2], &mut metric.top_bearing, -16000..=16000);
                 let reset = Button::new(format!("{} {ch}", tr("Reset vertical metrics"))).show(ui);
                 reveal_in_list(&reset, view);
                 if reset.clicked() {
@@ -180,6 +191,37 @@ mod tests {
         panel.click_role("Vertical origin", Role::CHECK_BOX);
         panel.frame();
         assert_eq!(vertical(&panel).origin, None);
+    }
+
+    #[test]
+    fn the_vertical_metrics_stand_in_pairs_where_they_fit() {
+        let mut panel = turned_on();
+        panel.click_role("Vertical origin", Role::CHECK_BOX);
+        panel.frame();
+        panel.click_role("Vertical space advance", Role::CHECK_BOX);
+        panel.frame();
+
+        let fields = |panel: &Panel| {
+            ["Vertical advance", "Vertical origin", "Vertical line gap", "Vertical space advance"]
+                .map(|name| panel.rect_role(name, Role::SPIN_BUTTON))
+        };
+        let [advance, origin, gap, space] = fields(&panel);
+        for (left, right) in [(advance, origin), (gap, space)] {
+            assert!((left.center().y - right.center().y).abs() < 1. && left.right() < right.left(), "{left:?} {right:?}");
+        }
+        assert!(advance.bottom().max(origin.bottom()) < gap.top().min(space.top()), "{advance:?} {origin:?} {gap:?} {space:?}");
+
+        panel.exact_window(egui::vec2(360., 1600.)).frame();
+        panel.advance(1.);
+        panel.frame();
+        let stacked = fields(&panel);
+        for pair in stacked.windows(2) {
+            assert!(pair[0].bottom() < pair[1].top(), "{pair:?}");
+        }
+        let edge = panel.rect("Sample").right();
+        for field in stacked {
+            assert!(field.right() < edge + 0.5, "{field:?}, the dialog ends at {edge}");
+        }
     }
 
     #[test]

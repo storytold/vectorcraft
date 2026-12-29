@@ -72,7 +72,7 @@ pub use face::{DecorationMetrics, FALLBACK_FAMILY, FontFace, IcfMargins, Outline
 #[cfg(test)]
 pub(crate) use face::{MAX_LIVE_INSTANCES, MAX_OUTLINE_VISITS, outline_glyphs_read};
 pub(crate) use glyph_pen::FlipPen;
-pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, Substitution, SubstitutionKind};
+pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, LigatureText, Substitution, SubstitutionKind};
 pub use host::{FaceRequest, HostIndexError, Refusal, Settled};
 pub use installed::{InstalledFace, UnloadedFile};
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,10 +82,11 @@ pub use names::THAI_FAMILIES;
 #[cfg(test)]
 use names::{family_names, norm, pick_native_label};
 pub use opened::OpenedFont;
+pub(crate) use scan::MAX_FACES;
+#[cfg(test)]
+use scan::enumerate_faces;
 #[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) use scan::file_face_names_within;
-#[cfg(test)]
-use scan::{MAX_FACES, enumerate_faces};
 pub use scan::{is_font_file, is_suitcase};
 pub use stylistic_sets::StylisticSet;
 #[cfg(test)]
@@ -650,17 +651,14 @@ mod bundled_catalog_tests {
         assert!(!db.read_faces().is_empty(), "the first drawing lookup sees the bundled faces");
         let added = bundled_in_catalog(&db.catalog);
         assert!(added > 0, "the drawing lookup also registers the bundled faces for font pickers");
-        // The catalog reads each bundled face from the bytes in the binary, not from a copy.
-        let embedded: Vec<*const u8> = super::face::BUNDLED.iter().map(|b| b.as_ptr()).collect();
+        // The catalog reads each bundled face from the file's one copy in memory, not from a copy of its own.
+        let craft = crate::craft_fonts::document_fonts().into_iter().map(crate::craft_fonts::font_of);
+        let files = super::face::BUNDLED.iter().copied().chain(craft);
+        let embedded: Vec<*const u8> = files.map(|font| font.bytes().expect("the font unpacks").as_ptr()).collect();
         for face in db.catalog.faces().iter().filter(|f| f.source == craft::font_catalog::Source::Bundled) {
             let data = db.catalog.face_data(face).expect("a bundled face's bytes");
             let ptr = data.bytes().as_ptr();
-            assert!(
-                embedded.contains(&ptr) || crate::craft_fonts::document_fonts().iter().any(|f| f.bytes.as_ptr() == ptr),
-                "{} {} is read from a copy of its font file",
-                face.family,
-                face.style
-            );
+            assert!(embedded.contains(&ptr), "{} {} is read from a copy of its font file", face.family, face.style);
         }
         // A lookup that only the catalog answers finds a bundled face.
         assert_eq!(db.by_postscript_name("SourceSans3-Bold"), Some(("Source Sans 3".to_string(), "Bold".to_string())));

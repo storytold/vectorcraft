@@ -106,8 +106,8 @@ fn refit_tolerance(size: f64, level: f64) -> f64 {
     size * (0.0008 + 0.0022 * t + 0.0050 * t * t)
 }
 
-/// Unit vector, or `None` for zero or non-finite vectors.
-fn unit(v: Vec2) -> Option<Vec2> {
+/// Unit vector, or `None` for a vector no longer than `1e-12` or a non-finite one.
+pub(super) fn unit(v: Vec2) -> Option<Vec2> {
     let len = v.hypot();
     if len > 1e-12 && len.is_finite() { Some(v / len) } else { None }
 }

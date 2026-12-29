@@ -7,7 +7,7 @@ use super::shared_process::{Scope, type_head};
 use super::{
     File, angle_end, annotation_start, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start,
     closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end,
-    matching, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
+    matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -220,12 +220,28 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
 }
 
 /// The `Kit` of the head `impl<T> Case for a::Kit<T>`, `impl a::Kit` or `trait Kit`.
-pub(super) fn type_name(m: &[u8], (from, open): Span) -> String {
+pub(super) fn type_name(m: &[u8], head: Span) -> String {
+    type_path(m, head).rsplit(':').next().unwrap_or_default().to_owned()
+}
+
+/// The type of [`type_name`] with the modules that the head gives it: `a::Kit`.
+pub(super) fn type_path(m: &[u8], (from, open): Span) -> String {
     let end = |word: &[u8]| words(m, word, from, open).last().map(|&at| at + word.len());
     let after = end(b"for").or_else(|| end(b"impl")).or_else(|| end(b"trait")).map_or(open, |at| skip_ws(m, at));
     let start = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
-    let path = m[start.min(open)..open].split(|&c| !is_ident(c) && c != b':').next().unwrap_or_default();
-    String::from_utf8_lossy(path.rsplit(|&c| c == b':').next().unwrap_or_default()).into_owned()
+    let mut path = String::new();
+    let mut at = start.min(open);
+    loop {
+        let separator = if m[at..open].starts_with(b"::") { "::" } else { "" };
+        let (from, to) = name_at(&m[..open], at + separator.len());
+        if from == to || separator.is_empty() && !path.is_empty() {
+            return path;
+        }
+        path.push_str(separator);
+        path.push_str(&String::from_utf8_lossy(&m[from..to]));
+        // The `::` can have whitespace around it.
+        at = skip_ws(m, to).min(open);
+    }
 }
 
 /// The lines of the `use` statements that lead a name in `code` to the function it stands for, among the names
@@ -602,7 +618,7 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
 }
 
 /// The innermost closure around `at`: its text, and its index in `all` when a `let` names it.
-fn closure_around(m: &[u8], all: &[Callable], at: usize) -> Option<(Span, Option<usize>)> {
+pub(super) fn closure_around(m: &[u8], all: &[Callable], at: usize) -> Option<(Span, Option<usize>)> {
     let named = || holder(all, at).filter(|&own| all[own].scope.is_some()).map(|own| (all[own].span, Some(own)));
     unnamed(m, all, at).map(|span| (span, None)).or_else(named)
 }
@@ -762,7 +778,7 @@ pub(super) fn locals(m: &[u8], (from, to): Span) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::super::{File, mask};
-    use super::{Source, arguments, callables, called, calls_of, holder, locals, receiver, source, value_of, whole_call};
+    use super::{Source, arguments, callables, called, calls_of, holder, locals, receiver, source, type_name, type_path, value_of, whole_call};
 
     const SRC: &str = "fn helper(first: u8, key: &str) {\n    use_it(key);\n}\n\
          fn test() {\n    let own = \"a\";\n    let make = move |key: &str| place(key);\n    make(own);\n    \
@@ -1040,6 +1056,23 @@ mod tests {
         let m = mask(src);
         let at = src.find("use_it(").unwrap() + "use_it(".len();
         assert_eq!(source(&m, &callables(&m), "key", at), Some(Source::Param(0, 2)));
+    }
+
+    #[test]
+    fn the_type_of_a_head_keeps_its_modules() {
+        for (head, path, name) in [
+            ("impl Kit ", "Kit", "Kit"),
+            ("impl a::Kit<T> ", "a::Kit", "Kit"),
+            ("impl a :: Kit ", "a::Kit", "Kit"),
+            ("impl<T> Case for a::\n    b ::Kit<T> ", "a::b::Kit", "Kit"),
+            ("impl Case for ::a::Kit ", "::a::Kit", "Kit"),
+            ("impl Kit::<T> ", "Kit", "Kit"),
+            ("trait Kit: Case ", "Kit", "Kit"),
+        ] {
+            let m = format!("{head}{{}}").into_bytes();
+            let span = (0, head.len());
+            assert_eq!((type_path(&m, span).as_str(), type_name(&m, span).as_str()), (path, name), "{head}");
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, Patte
 use super::folds::{Fold, NestedForm, TileForm};
 use super::texts::TextMark;
 use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
-use crate::ai_ops::{self, average, tile_flip, unit, written_places};
+use crate::ai_ops::{self, average, tile_flip, unit, written_inverts, written_placement};
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_runs};
 use crate::ps;
@@ -956,7 +956,8 @@ impl Writer<'_> {
     /// A stop's color, in the document's color model ([`ai_ops::in_mode`]), and its style: gray
     /// `lightness 0`, CMYK `c m y k 1`, RGB (and Lab, as RGB) in an RGB document
     /// `c m y k r g b 2` with its CMYK equivalent; a spot color its full color's CMYK equivalent,
-    /// then its RGB values when it isn't CMYK, its name and how much lighter than the full color,
+    /// then its RGB values when it isn't CMYK or the stop's tints are mixed from an RGB color
+    /// ([`GradientStop::tint_source`]), its name and how much lighter than the full color,
     /// then `3` (CMYK), or `1 4` (RGB, and Lab as RGB). RGB values are in the working RGB space: an
     /// RGB color's own and a Lab color's converted ([`ai_ops::rgb_values`]). An RGB color's CMYK
     /// equivalent is converted from its values as written ([`ai_ops::as_written`]), a Lab color's
@@ -973,9 +974,10 @@ impl Writer<'_> {
                 let full = ai_ops::as_written(full);
                 let cmyk = self.cms.to_cmyk(&doc.linked_color(full, true), intent).map(unit);
                 ps::push_nums(s, &cmyk.map(f64::from));
-                let rgb = !matches!(full, Color::Cmyk { .. });
+                let mixed_from = stop.tint_source().filter(|_| doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).unwrap_or(full);
+                let rgb = !matches!(mixed_from, Color::Cmyk { .. });
                 if rgb {
-                    ps::push_nums(s, &ai_ops::rgb_values(full).map(f64::from));
+                    ps::push_nums(s, &ai_ops::rgb_values(mixed_from).map(f64::from));
                 }
                 s.push_str(&ps::bytes(name.as_bytes()));
                 s.push(' ');
@@ -1233,7 +1235,7 @@ impl Writer<'_> {
             .filter(|p| p.used)
             .take(crate::import::MAX_PATTERNS)
             .find(|p| p.name == name)
-            .is_some_and(|p| written_places(self.to_art * xf * tile_flip(p.tile.height())))
+            .is_some_and(|p| written_placement(xf, self.to_art, p.tile.height()).is_some())
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
@@ -1266,15 +1268,15 @@ impl Writer<'_> {
 
     /// The matrix of pattern `name` placed by `xf` ([`Self::pattern_line`]), from the pattern's space
     /// (y up, the lower left corner of its definition's box its origin) to the art's. `None` for a
-    /// pattern that no definition holds, and for a matrix that is flat, or not finite, as it is written.
+    /// pattern that no definition holds, and for a matrix that is not finite, or that writing it makes
+    /// flat. One that is flat already is written: the pattern paints nothing.
     /// The reader takes the box's height from the definition's header, so the height as written places
     /// it. Before the definition is written, the height its box will have takes its place.
     pub(super) fn pattern_matrix(&self, name: &str, xf: Affine) -> Option<Affine> {
         let h = self.patterns.tile(name).or_else(|| self.pattern_cell(name))?.height();
-        let m = self.to_art * xf * tile_flip(h);
-        // Keep a definition's reference readable after serialization; a singular or rounded-flat
-        // paint must not make the reader discard the entire symbol that contains it.
-        written_places(m).then_some(m)
+        // Keep a definition's reference readable after serialization; a rounded-flat paint must not
+        // make the reader discard the entire symbol that contains it.
+        written_placement(xf, self.to_art, h)
     }
 
     /// The box of pattern `name`'s definition as its header holds it ([`written_tile`]): its tile or one
@@ -1289,14 +1291,14 @@ impl Writer<'_> {
     }
 
     /// Can the patterns of `ap`'s fills and strokes paint those of an art style: each can be defined
-    /// ([`Self::pattern_writable`]) and placed ([`Self::pattern_matrix`]), and the definitions fit
+    /// ([`Self::pattern_writable`]) and placed ([`Self::pattern_matrix`], not flat), and the definitions fit
     /// ([`PatternDefs::fit`]), none having fallen short with no more room now ([`Self::stays_short`])?
     /// Defines nothing.
     pub(super) fn style_patterns_fit(&self, ap: &vectorcraft_doc::Appearance) -> bool {
         let mut names = BTreeSet::new();
         for item in &ap.items {
             if let Paint::Pattern { pattern, xf } = item.paint() {
-                if !self.pattern_writable(pattern) || self.pattern_matrix(pattern, *xf).is_none() {
+                if !self.pattern_writable(pattern) || !self.pattern_matrix(pattern, *xf).is_some_and(written_inverts) {
                     return false;
                 }
                 names.insert(pattern.as_str());
@@ -1358,9 +1360,9 @@ impl Writer<'_> {
 
     /// The instance of a gradient `g` without a placement of its own, at `angle` degrees, naming its
     /// definition ([`unplaced_gradient`]; the swatch `swatch` names, when it holds the same
-    /// gradient): `Bb`, a radial gradient's `0 0 0 0 Bh`, `2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`,
+    /// gradient): `Bb` for a fill or `1 Bb` for a stroke, a radial gradient's `0 0 0 0 Bh`, `2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`,
     /// `0 BB`. `None` when the data can't hold it as a gradient.
-    pub(super) fn unplaced_instance(&mut self, g: &Gradient, angle: f64, swatch: Option<&str>) -> Option<String> {
+    pub(super) fn unplaced_instance(&mut self, g: &Gradient, angle: f64, swatch: Option<&str>, stroke: bool) -> Option<String> {
         let held = unplaced_gradient(g, self.doc)?;
         if !g.method.is_classic() {
             self.warn_curve(g);
@@ -1372,7 +1374,8 @@ impl Writer<'_> {
         let held = self.without_mixed_inks(&held).unwrap_or(held);
         let name = self.define_gradient(&held, swatch);
         let focal = if written_radial(g.kind) { "0 0 0 0 Bh\n" } else { "" };
-        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), ai_ops::precise(angle)))
+        let begin = if stroke { "1 Bb" } else { "Bb" };
+        Some(format!("{begin}\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), ai_ops::precise(angle)))
     }
 
     /// A gradient swatch's or pattern swatch's paint in the palette: a gradient's instance
@@ -1384,14 +1387,14 @@ impl Writer<'_> {
     pub(super) fn swatch_paint(&mut self, s: &mut String, sw: &vectorcraft_color::swatch::Swatch) -> bool {
         match &sw.paint {
             Paint::Gradient(g) => {
-                let instance = self.unplaced_instance(&g.gradient, 0.0, Some(&sw.name));
+                let instance = self.unplaced_instance(&g.gradient, 0.0, Some(&sw.name), false);
                 s.push_str(instance.as_deref().unwrap_or_default());
                 instance.is_some()
             }
             Paint::Pattern { pattern, xf } if self.define_pattern(pattern).is_ok() => {
                 let flip = tile_flip(self.patterns.tile(pattern).map_or(0.0, |t| t.height()));
                 let mut placed = flip * *xf * flip;
-                if !written_places(placed) {
+                if !written_inverts(placed) {
                     self.warn(SWATCH_PLACEMENT);
                     placed = Affine::IDENTITY;
                 }

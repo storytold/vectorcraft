@@ -13,8 +13,17 @@ use super::super::colormgmt::Grays;
 use super::super::place::document;
 use super::super::{Result, Session, bad, check_numbers, number_or, parse_range, text_param};
 use super::load::FileBytes;
+use super::reader::{Reading, Source};
 use super::{err, source};
 use crate::EngineError;
+
+/// The parts of a PDF, `.ai` or `.ait` file that a read of the pages its options pick needs
+/// ([`vectorcraft_pdf::excerpt`]). `None`, for the whole file, when they pick none.
+pub(super) fn excerpt(file: Source<'_>, reading: &Reading<'_>) -> Result<Option<Vec<u8>>> {
+    let Some(range) = &reading.options.pages else { return Ok(None) };
+    // The read of the whole file reports a range that is wrong.
+    Ok(vectorcraft_pdf::excerpt(file, |count| parse_range(range, count).ok())?)
+}
 
 /// The `document.open` options besides the file. The PDF ones (pages, box, password, text,
 /// layers) and the DXF and SVG options are ignored by other formats.
@@ -53,6 +62,9 @@ pub struct LoadOptions {
     pub import_slices: bool,
     /// How a DXF drawing comes in (the `dxf` param, see [`super::dxfimport`]).
     pub dxf: vectorcraft_cad::ImportOptions,
+    /// How a text file is decoded (the `text` param). [`Self::from_params`] leaves it at its default:
+    /// the param is checked only for a text file.
+    pub text: vectorcraft_text_import::text::TextOptions,
     /// Sizing of SVG art read through the standard SVG parser.
     pub svg_sizing: vectorcraft_svg::ImportSizing,
     /// An Illustrator EPS or `.ai` that carries the editing copy of its art opens from it (its
@@ -104,6 +116,7 @@ impl Default for LoadOptions {
             layer_comp: None,
             import_slices: true,
             dxf: Default::default(),
+            text: Default::default(),
             svg_sizing: Default::default(),
             editing_data: true,
             trust_editing_data: false,
@@ -223,6 +236,7 @@ impl LoadOptions {
             layer_comp,
             import_slices,
             dxf,
+            text: Default::default(),
             svg_sizing,
             editing_data,
             trust_editing_data,
@@ -323,8 +337,10 @@ pub(super) fn import(
     opened: &vectorcraft_pdf::Opened,
     o: &LoadOptions,
     editor_document: bool,
+    original_len: Option<u64>,
 ) -> Result<vectorcraft_pdf::ImportReport> {
-    let options = o.import_options(opened, editor_document)?;
+    let mut options = o.import_options(opened, editor_document)?;
+    options.original_len = original_len;
     vectorcraft_pdf::import_opened(bytes, opened, &options).map_err(import_error)
 }
 
@@ -372,11 +388,11 @@ fn page_options(page: usize, o: &LoadOptions) -> ImportOptions {
     }
 }
 
-/// Whether `document.open`'s `linkPages` takes the file `name` holding `bytes`: a PDF or a
+/// Whether `document.open`'s `linkPages` takes the file `name` (`file`): a PDF or a
 /// PDF-compatible `.ai` or `.ait` of at most [`document::MAX_FILE`] bytes. Its path, a password
 /// and `textAs` are checked apart ([`linked_pages`]).
-pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
-    bytes.len() <= document::MAX_FILE && document::is_pdf(name, bytes)
+pub fn pages_can_link(name: &str, file: Source<'_>) -> bool {
+    file.len() <= document::MAX_FILE as u64 && document::is_pdf(name, file.head())
 }
 
 /// Whether each of the `pages` (0-based; `None`: every page) of the PDF `bytes`, read as `opened`, holds
@@ -524,6 +540,7 @@ pub(super) fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>,
         doc.artboards.push(Artboard { id: i as u32 + 1, name: format!("Artboard {}", i + 1), rect, ..board.clone() });
         x = rect.x1 + doc_right.max(right) + gap;
     }
+    doc.recenter_canvas();
     // Pages painted mostly in CMYK read as CMYK documents, as opening them as art does: the
     // document opens in CMYK (with the CMYK default swatches) when most of its pages do.
     if cmyk_pages * 2 > picked.len() {

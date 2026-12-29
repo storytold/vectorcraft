@@ -575,6 +575,8 @@ fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads:
     spread_to_edges(&mut px, filled, w, h);
     let pm = Arc::new(vello_cpu::Pixmap::from_parts(px, w as u16, h as u16));
     ctx.set_transform(Affine::translate((x0, y0)));
+    // The last paint set can leave one: that of a pattern, or of a gradient drawn as pixels.
+    ctx.reset_paint_transform();
     ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler: peniko::ImageSampler::default() });
     ctx.fill_path(&grown_outline(&(Affine::translate((-x0, -y0)) * f.view * outline), 0.5));
     ctx.set_transform(Affine::IDENTITY);
@@ -586,52 +588,10 @@ fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads:
 /// around it once: filling the outline and stroking it as well would paint a translucent mesh's
 /// edge twice, a darker line.
 fn grown_outline(path: &BezPath, grow: f64) -> BezPath {
-    let mut rings: Vec<Vec<Point>> = Vec::new();
-    craft_geom::kurbo::flatten(path, 0.1, |el| match el {
-        craft_geom::PathEl::MoveTo(p) => rings.push(vec![p]),
-        craft_geom::PathEl::LineTo(p) => {
-            if let Some(r) = rings.last_mut()
-                && r.last().is_none_or(|q| (*q - p).hypot() > 1e-9)
-            {
-                r.push(p);
-            }
-        }
-        _ => {}
-    });
     let mut out = BezPath::new();
-    for mut r in rings {
-        if r.len() > 1 && r.first().zip(r.last()).is_some_and(|(a, b)| (*a - *b).hypot() <= 1e-9) {
-            r.pop();
-        }
-        let n = r.len();
-        if n < 3 {
-            continue;
-        }
-        // (d.y, -d.x) points out of a ring with a positive shoelace sum (clockwise on a y-down screen).
-        let area: f64 = (0..n).map(|i| r[i].to_vec2().cross(r[(i + 1) % n].to_vec2())).sum();
-        let side = if area > 0.0 { 1.0 } else { -1.0 };
-        let normal = |a: Point, b: Point| {
-            let d = b - a;
-            let l = d.hypot();
-            if l > 1e-12 { Vec2::new(d.y, -d.x) * (side / l) } else { Vec2::ZERO }
-        };
-        for i in 0..n {
-            let (prev, p, next) = (r[(i + n - 1) % n], r[i], r[(i + 1) % n]);
-            let (a, b) = (normal(prev, p), normal(p, next));
-            let sum = a + b;
-            let k = 1.0 + a.dot(b);
-            let mut d = if k > 1e-6 { sum * (grow / k) } else { a * grow };
-            if d.hypot() > 2.0 * grow {
-                d = d * (2.0 * grow / d.hypot());
-            }
-            let q = p + d;
-            if i == 0 {
-                out.move_to(q);
-            } else {
-                out.line_to(q);
-            }
-        }
-        out.close_path();
+    for r in crate::thin::polygons(path.iter(), 0.1) {
+        let (area, _) = crate::thin::measured(&r);
+        crate::thin::push_grown(&mut out, &r, if area > 0.0 { 1.0 } else { -1.0 }, grow);
     }
     out
 }
@@ -1096,14 +1056,22 @@ impl Renderer {
                 let outer = self.made_again;
                 self.made_again = outer || !kept;
                 self.with_placed_resources(f, a, |r, f| {
-                    // The flag holds while this blend is drawn (see `draw_live`).
-                    if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
-                        r.draw_knockout(ctx, f, &items);
-                    } else {
-                        for c in items.iter() {
-                            r.draw_arc(ctx, f, c);
+                    r.drawing_made_art(|r| {
+                        // The flag holds while this blend is drawn (see `draw_live`).
+                        if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
+                            r.draw_knockout(ctx, f, &items);
+                            if !kept {
+                                items.iter().for_each(|c| r.forget_made(c));
+                            }
+                        } else {
+                            for c in items.iter() {
+                                r.draw_arc(ctx, f, c);
+                                if !kept {
+                                    r.forget_made(c);
+                                }
+                            }
                         }
-                    }
+                    });
                 });
                 self.made_again = outer;
                 self.ask_for_placed_files(f, a, &items);
@@ -1135,6 +1103,7 @@ impl Renderer {
         });
         let m = normalized.as_ref().unwrap_or(m);
         let quads = self.mesh_quads(f, a, m, level, cache);
+        self.count_drawn(quads.len() as u64);
         ctx.set_fill_rule(peniko::Fill::NonZero);
         let alpha = self.alpha;
         if draw_mesh_raster(ctx, f, m, &quads, alpha) {
@@ -1233,6 +1202,57 @@ mod tests {
         vectorcraft_brush::scope_placed_brushes(&mut scoped);
         let n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placement)));
         assert_ne!(resources_key(&doc.symbol_boxes(), 0, 0, &n).0, resources_key(&scoped.symbol_boxes(), 0, 0, &n).0);
+    }
+
+    /// A mesh is drawn whole above art whose paint has a transform of its own, which the drawing context
+    /// keeps after that art.
+    #[test]
+    fn a_mesh_is_whole_above_a_pattern_and_gradients_drawn_as_pixels() {
+        use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+        use vectorcraft_doc::{Appearance, NodeId, PatternDef};
+
+        let square = |r: Rect, paint: Paint| Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
+        let gradient = |kind: GradientKind, dither: bool| {
+            let stops = vec![GradientStop::new(0.0, Color::rgb(0.0, 0.0, 1.0)), GradientStop::new(1.0, Color::rgb(0.0, 1.0, 0.0))];
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient { dither, ..Gradient::new(kind, stops) })))
+        };
+        let below = [
+            ("a pattern", Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }),
+            ("a diamond gradient", gradient(GradientKind::Diamond, false)),
+            ("a conic gradient", gradient(GradientKind::Conic, false)),
+            ("a dithered gradient", gradient(GradientKind::Linear, true)),
+        ];
+        let mut wrong = vec![];
+        for (what, paint) in below {
+            for opacity in [1.0, 0.5] {
+                let mut d = Document::new(100.0, 100.0);
+                let tile = square(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+                let mut mesh =
+                    GradientMesh::from_surface(2, 2, &|u, v| Point::new(50.0 + 40.0 * u, 50.0 + 40.0 * v), &|_, _| Color::rgb(1.0, 0.0, 0.0));
+                mesh.points.iter_mut().for_each(|p| p.opacity = opacity);
+                let mesh = Node::new(NodeId(0), NodeKind::Mesh(mesh));
+                for (i, mut n) in [square(Rect::new(5.0, 5.0, 45.0, 45.0), paint.clone()), mesh].into_iter().enumerate() {
+                    n.id = d.alloc_id();
+                    d.insert(d.default_layer(), i, n).unwrap();
+                }
+                for scale in [1.0, 4.0] {
+                    let drawn = Renderer::new().render_region(&d, Rect::new(0.0, 0.0, 100.0, 100.0), scale, true);
+                    let pixel = |x: f64, y: f64| {
+                        let at = ((y * scale) as usize * drawn.width as usize + (x * scale) as usize) * 4;
+                        [drawn.pixels[at], drawn.pixels[at + 1], drawn.pixels[at + 2]]
+                    };
+                    let other = (255.0 * (1.0 - opacity)).round() as i32;
+                    for (x, y) in [(52.5, 52.5), (70.5, 70.5), (87.5, 52.5), (52.5, 87.5), (87.5, 87.5)] {
+                        let [r, g, b] = pixel(x, y).map(i32::from);
+                        if r < 253 || (g - other).abs() > 2 || (b - other).abs() > 2 {
+                            wrong.push(format!("above {what}, opacity {opacity}, scale {scale}: {:?} at ({x}, {y})", [r, g, b]));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

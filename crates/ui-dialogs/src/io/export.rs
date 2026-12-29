@@ -3,11 +3,16 @@
 use crate::VectorcraftApp;
 use serde_json::Value;
 
+/// `path` with `/` between its names. Only Windows writes `\` between them: on other systems it is a
+/// character of a name.
+pub(crate) fn with_slashes(path: String) -> String {
+    if cfg!(windows) { path.replace('\\', "/") } else { path }
+}
+
 /// `path` as an absolute `file://` URL for the system opener (bytes other than letters, digits and
 /// `/-._~:` percent-encoded).
 pub fn file_url(path: &str) -> String {
-    let abs = std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
-    let abs = abs.replace('\\', "/");
+    let abs = with_slashes(std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned()));
     let mut url = String::from(if abs.starts_with('/') { "file://" } else { "file:///" });
     for b in abs.bytes() {
         if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) {

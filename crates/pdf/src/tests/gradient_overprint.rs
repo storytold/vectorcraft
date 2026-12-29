@@ -736,6 +736,40 @@ fn the_pieces_of_a_see_through_mesh_set_the_plates_of_the_whole_mesh() {
     }
 }
 
+/// A gray piece of a mesh in all four process inks sets their plates too: as black ink alone it would keep the
+/// inks below it, which the mesh knocks out.
+#[test]
+fn the_gray_pieces_of_a_see_through_mesh_in_every_ink_set_every_plate() {
+    let rich = Paint::solid(Color::Cmyk { c: 0.4, m: 0.3, y: 0.2, k: 0.9 });
+    let d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &rich, 0.5), |st| st.overprint = true);
+    let pdf = text(&export_with_report(&d, &options()).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
+    assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
+    // Grays alone in an RGB document stay gray, which sets every plate: black ink would show lighter.
+    let mut d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &Paint::solid(Color::gray(0.3)), 0.5), |st| st.overprint = true);
+    d.color_mode = ColorMode::Rgb;
+    let pdf = text(&export_with_report(&d, &options()).unwrap());
+    assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
+}
+
+/// A 0% gray shape in the brush art of an overprinting stroke knocks out with Discard White Overprint on, as in
+/// printed separations: it stays DeviceGray, which sets every process plate. With the setting off it leaves the
+/// inks below it as they are, as a white in CMYK does.
+#[test]
+fn a_white_gray_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
+    for discard in [true, false] {
+        let mut art = square(0.0, 10.0, Paint::solid(Color::gray(0.4)));
+        let white = square(2.0, 6.0, Paint::solid(Color::gray(0.0)));
+        art = Node::group(NodeId(0), vec![Arc::new(art), Arc::new(white)]);
+        let mut d = brushed(art, |st| st.overprint = true);
+        d.setup.discard_white_overprint = discard;
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        let written = |op: &str| pdf.contains(&format!(" {op} "));
+        assert!(pdf.contains("/OP true") && written("0 0 0 0.4 k"), "discard: {discard}: {pdf}");
+        assert_eq!((written("1 g"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
+    }
+}
+
 /// The yellow points of a patch at 0% opacity, next to one that fades out, print nothing.
 #[test]
 fn an_invisible_patch_of_a_mesh_adds_no_plate() {
@@ -856,6 +890,21 @@ fn a_blended_mesh_in_overprinting_brush_art_keeps_its_cmyk_colors() {
     }
 }
 
+/// Overprinting brush art of one Multiply object with a gradient fill over a yellow one: the gradient
+/// covers the yellow in the object's isolated group, so it sets every process plate.
+#[test]
+fn a_gradient_over_another_fill_of_a_blended_object_in_overprinting_brush_art_covers_it() {
+    let mut art = square(0.0, 10.0, Paint::solid(YELLOW));
+    art.appearance.items.push(AppearanceItem::Fill(FillLayer::new(paint(ramp(CYAN, TINT)))));
+    art.blend = BlendMode::Multiply;
+    let pdf = text(&export_with_report(&brushed(art, |st| st.overprint = true), &options()).unwrap());
+    assert!(pdf.contains("/Multiply") && pdf.contains("/OP true/op true/OPM 1"), "{pdf}");
+    let grouped = |object: &str| ["/Subtype/Form", "/Itrue", "0010k", "scn"].iter().all(|part| object.contains(part));
+    assert!(pdf.replace(' ', "").split("endobj").any(grouped), "both fills are in one isolated group: {pdf}");
+    assert!(pdf.contains("/ShadingType 2") && pdf.contains("/ColorSpace/DeviceCMYK"), "{pdf}");
+    assert!(!pdf.contains(CYAN_ALONE), "{pdf}");
+}
+
 #[test]
 fn translucent_brush_art_knocks_out_process_gradients_and_meshes() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
@@ -888,6 +937,21 @@ fn translucent_brush_art_knocks_out_process_gradients_and_meshes() {
         }
         assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), warnings, "{resource}: {:?}", r.warnings);
     }
+}
+
+/// A gray over other art of the same brush leaves the inks of that art, as CMYK black does there: printed
+/// separations make each paint of the art of an overprinting stroke overprint by itself.
+#[test]
+fn a_gray_over_other_brush_art_leaves_its_inks_as_cmyk_black_does() {
+    let brushed_with = |top: Color| {
+        let art = vec![Arc::new(square(0.0, 10.0, Paint::solid(CYAN))), Arc::new(square(2.0, 6.0, Paint::solid(top)))];
+        let d = brushed(Node::group(NodeId(0), art), |st| st.overprint = true);
+        text(&export_with_report(&d, &options()).unwrap())
+    };
+    let gray = brushed_with(Color::gray(0.5));
+    assert!(gray.contains("/OP true") && gray.contains("1 0 0 0 k") && gray.contains("0 0 0 0.5 k"), "{gray}");
+    assert!(!gray.contains("0.5 g"), "{gray}");
+    assert_eq!(gray, brushed_with(Color::cmyk(0.0, 0.0, 0.0, 0.5)));
 }
 
 /// The pieces of a brush stroke, and tiles written one by one, are drawn in one overprinting form. A

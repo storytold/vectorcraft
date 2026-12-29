@@ -1,10 +1,12 @@
 use super::paint::Ends;
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY,
-    FillLayer, FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES,
-    NEAR_CMAP, Node, NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH,
-    UNMAPPED_CMAP, Unsure, Vec2, coarse,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn, ELEMENT_MEMORY,
+    FAR_AWAY, FillLayer, FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST,
+    MAX_NODES, NEAR_CMAP, NO_MEMORY_FOR_ART, NODE_MEMORY, Node, NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Rc, Rect, STROKED_FILL,
+    Shared, Spare, StrokeLayer, TOO_MUCH, UNMAPPED_CMAP, Unsure, Vec2, coarse,
 };
+use vectorcraft_doc::source::{Chunks, Room};
+use vectorcraft_doc::stroke_geometry::stretched::{MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
 
 /// The maximum number of clips whose character uncertainty is tracked.
 const MAX_UNSURE_CLIPS: usize = 4096;
@@ -258,7 +260,7 @@ pub(crate) struct Out {
     /// How many of them are in the cells of the pattern swatches.
     in_swatches: usize,
     /// Path elements of the outlines made of lines so far (see [`MAX_OUTLINED`](super::MAX_OUTLINED)).
-    pub(super) outlined: usize,
+    pub(in super::super) outlined: usize,
     /// How many times larger than it is drawn what is drawn is shown: more than 1 in the cell of a
     /// pattern that its matrix enlarges.
     pub(super) enlarged: f64,
@@ -308,6 +310,10 @@ pub(crate) struct Out {
     /// The glyphs of fonts the file carries for families that aren't available, gathered for the
     /// fonts kept with the document (see `file_fonts`).
     pub file_glyphs: super::super::file_fonts::FileFontGlyphs,
+    /// The chunks of the file, each with the limits of its own.
+    chunks: Chunks,
+    /// The memory for the objects, their path elements and the outlines of lines past one chunk's.
+    room: [Room; 3],
 }
 
 /// How much was drawn and listed at one time ([`Out::mark`]).
@@ -338,7 +344,7 @@ fn plus_since(now: (usize, usize), from: (usize, usize), to: (usize, usize)) -> 
     (now.0 + to.0.saturating_sub(from.0), now.1 + to.1.saturating_sub(from.1))
 }
 
-fn sane(r: Rect) -> bool {
+pub(super) fn sane(r: Rect) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= LIMIT)
 }
 
@@ -521,7 +527,36 @@ impl Out {
             images: Images::default(),
             gstates_made: 0,
             file_glyphs: Default::default(),
+            chunks: Chunks::default(),
+            room: [Room::new(MAX_NODES, NODE_MEMORY), Room::new(MAX_DRAWN, ELEMENT_MEMORY), Room::new(super::MAX_OUTLINED, ELEMENT_MEMORY)],
         }
+    }
+
+    /// `self` for a file of `chunks`.
+    pub(in super::super) fn in_chunks(self, chunks: Chunks) -> Self {
+        Self { chunks, ..self }
+    }
+
+    /// The note for an object that is past what the file may draw, or that there is no memory for.
+    fn past_room(&mut self) -> Option<&'static str> {
+        if self.drawn.len() >= self.chunks.count(MAX_NODES) || self.elements > self.chunks.count(MAX_DRAWN) {
+            return Some(TOO_MUCH);
+        }
+        let [nodes, elements, _] = &mut self.room;
+        let fits = nodes.check(self.drawn.len() + 1).and_then(|()| elements.check(self.elements));
+        fits.is_err().then_some(NO_MEMORY_FOR_ART)
+    }
+
+    /// Checks whether another outline may be made and whether there is memory for its `points`.
+    pub(super) fn outlines_fit(&mut self, points: usize) -> Result<(), &'static str> {
+        if self.outlined >= self.chunks.count(super::MAX_OUTLINED) {
+            return Err(MEAN_WEIGHTS);
+        }
+        if self.chunks != Chunks::default() {
+            let [.., outlines] = &mut self.room;
+            outlines.check(self.outlined.saturating_add(points)).map_err(|_| MEAN_WEIGHTS_MEMORY)?;
+        }
+        Ok(())
     }
 
     /// List `tiling`, whose hash is `hash`, in [`Self::tilings`].
@@ -615,7 +650,7 @@ impl Out {
 
     /// Is more than half of what the file may draw drawn?
     pub(super) fn half_drawn(&self) -> bool {
-        self.elements > MAX_DRAWN / 2
+        self.elements > self.chunks.count(MAX_DRAWN) / 2
     }
 
     /// Note an image that is coarse or not by its size, whose samples `samples` maps into the space
@@ -713,8 +748,8 @@ impl Out {
         let chain = self.chain(clips);
         let size = node.path_data().map_or(1, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum()) + chain.len();
         self.elements = self.elements.saturating_add(size);
-        if self.drawn.len() >= MAX_NODES || self.elements > MAX_DRAWN {
-            self.warn(TOO_MUCH);
+        if let Some(note) = self.past_room() {
+            self.warn(note);
             return None;
         }
         if !node.visual_bounds().is_none_or(sane) {

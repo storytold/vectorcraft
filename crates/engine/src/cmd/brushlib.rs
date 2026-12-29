@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Brush Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the brushes of any document VectorCraft opens (see document.formats; one without brushes of its own has the default ones), a saved brush library included, for the library panel (Window → Brush Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count, warnings: [the document's import notes, those of what was left out first; path finds the files an SVG, DXF or DWG links to]}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the brushes of any document VectorCraft opens (see document.formats; one without brushes of its own has the default ones), a saved brush library included, for the library panel (Window → Brush Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count, warnings: [import notes for the document and brush art, those of what was left out first; path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -137,9 +137,9 @@ impl BrushLibrary {
 
 impl LibraryFile for BrushLibrary {
     const EXTS: &'static [&'static str] = &[BRUSHES_EXT];
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        let doc = vectorcraft_format::load(bytes).map_err(|e| e.to_string())?;
-        BrushLibrary::from_document(&doc, &[], stem.to_string())
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
+        let file = vectorcraft_format::load_file(bytes).map_err(|e| e.to_string())?;
+        Ok((BrushLibrary::from_document(&file.doc, &[], stem.to_string())?, file.depth_notes))
     }
     fn name(&self) -> &str {
         &self.name
@@ -1391,6 +1391,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let (added, existing): (Vec<&String>, Vec<&String>) = doc_names.iter().partition(|n| !before.contains(*n));
     let applied: Vec<u64> = paths.iter().map(|id| id.0).collect();
     let mut out = json!({"library": shown_library_id(s, &info.id), "names": doc_names, "added": added, "existing": existing, "applied": applied});
+    if imported.added > 0 {
+        Imported::warn(s.brush_libraries.notes(&info.id), &mut out);
+    }
     Imported::warn(&imported.warnings, &mut out);
     Ok(out)
 }
@@ -1404,7 +1407,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the document has no brushes to save"));
     }
     let mut out = json!({ "count": lib.len() });
-    let bytes = vectorcraft_format::save_file(&lib.doc);
+    let bytes = vectorcraft_format::save_with(&lib.doc, &vectorcraft_format::SaveOptions::for_doc(&lib.doc)).map_err(|e| bad(C, e.to_string()))?;
     s.brush_libraries.write(p, &lib.name, BRUSHES_EXT, FileData::Binary(bytes), &mut out, C)?;
     Ok(out)
 }
@@ -1412,8 +1415,8 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.loadLibrary";
     let mut warnings = vec![];
-    let (info, lib) = s.brush_libraries.load(p, C, |bytes, file| {
-        let mut loaded = super::fileio::load_library_document(file, bytes, p).map_err(|e| bad(C, e.to_string()))?;
+    let (info, lib) = s.brush_libraries.load(p, C, |held, file| {
+        let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }

@@ -690,7 +690,12 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Nothing to set them on: the options new blends start with (easing is per blend).
         let d = s.prefs.blend_options.unwrap_or_default();
-        let spacing = spacing_param(p, C, d.spacing)?;
+        // Keep the stored spacing when the command edits other defaults.
+        let spacing = if ["spacing", "value", "steps", "distance", "smooth"].iter().any(|key| p.get(*key).is_some()) {
+            spacing_param(p, C, d.spacing)?
+        } else {
+            d.spacing
+        };
         let orientation = orientation_param(p, C, d.orientation)?;
         let rings = switch_or(p, "rings", d.rings, C)?;
         let stroke_edges = switch_or(p, "strokeEdges", d.stroke_edges, C)?;
@@ -961,9 +966,14 @@ fn drawn_blend(d: &Document, id: NodeId) -> Option<(Node, Option<Node>)> {
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
 /// ([`Node::take_effects_as_group`]), and without the fills and strokes of its own that it does not draw
 /// and a group would ([`drop_unused_paint`]). With a visible 3D effect the group's Knockout Group is Off,
-/// so its solids draw as the blend's do ([`builds_solid`]).
+/// so its solids draw as the blend's do ([`builds_solid`]). The steps are new objects, so each clip in them
+/// has its clipping path on top; the keys keep theirs where it is.
 fn blend_group(d: &Document, n: &Node) -> Node {
-    let children = vectorcraft_render::expand_live(n).into_iter().map(Arc::new).collect();
+    let mut art = vectorcraft_render::expand_live(n);
+    for step in art.iter_mut().filter(|object| object.id == NodeId(0)) {
+        step.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    }
+    let children = art.into_iter().map(Arc::new).collect();
     let mut g = n.clone();
     drop_unused_paint(d, &mut g);
     g.kind = NodeKind::Group { children, clip: false };
@@ -1032,7 +1042,7 @@ pub(crate) fn expand_blends(
 /// Don't Fill Open Paths changes none of them. The blends in `n` share one limit on the objects they
 /// make; one that would pass it stays a blend.
 pub(crate) fn with_baked_blends(d: &mut Document, n: &Node, around: bool, bakes: &dyn Fn(&Effect) -> bool, left: &HashSet<NodeId>) -> Option<Node> {
-    let mut room = live::MAX_GENERATED;
+    let mut room = live::max_generated();
     let scope = PaintScope::of(d, n.id);
     bake_blends(d, n, (around, scope), bakes, left, &mut room)
 }
@@ -1064,8 +1074,9 @@ fn bake_blends(
         fix_ids(d, &mut drawn);
         return Some(drawn);
     }
+    let clip_at = n.clipping_path_index();
     let members = n.children()?.iter().enumerate();
-    let made: Vec<Option<Node>> = members.map(|(i, c)| bake_blends(d, c, (baked, scope.child(n, i)), bakes, left, room)).collect();
+    let made: Vec<Option<Node>> = members.map(|(i, c)| bake_blends(d, c, (baked, scope.member(n, clip_at == Some(i))), bakes, left, room)).collect();
     if made.iter().all(Option::is_none) {
         return None;
     }
@@ -1110,13 +1121,14 @@ fn expand_blend_tree(
         }
     }
     let _marks = vectorcraft_render::effects::holds_pathfinder(n).then(vectorcraft_doc::intertwine::MarkRaised::enter);
-    let (first, rest) = (scope.child(n, 0), scope.child(n, 1));
+    let clip_at = n.clipping_path_index();
+    let (clip, rest) = (scope.member(n, true), scope.member(n, false));
     let Some(children) = n.children_mut() else { return Ok(()) };
     let mut stored = stored.and_then(Node::children_mut).filter(|s| s.len() == children.len());
     for (i, child) in children.iter_mut().enumerate() {
         if !kept.is_some_and(|kept| kept.contains(&child.id)) {
             let stored = stored.as_mut().and_then(|s| s.get_mut(i)).map(Arc::make_mut);
-            expand_blend_tree(d, Arc::make_mut(child), left, (kept, stored), if i == 0 { first } else { rest })?;
+            expand_blend_tree(d, Arc::make_mut(child), left, (kept, stored), if clip_at == Some(i) { clip } else { rest })?;
         }
     }
     Ok(())
@@ -1206,6 +1218,7 @@ pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
             spec.spine = Some(spine);
             spec.key_anchors.clear();
             spec.renumber_spine();
+            spec.even_along_curves = false;
             keys_to_spine(children, spec);
         }
         sel.set([b]);

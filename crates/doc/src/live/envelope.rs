@@ -1,5 +1,5 @@
 use super::expand::{Hooks, Outliner, Tiles, Warper, map_node, placement_size, reserve_placement_work};
-use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
+use super::mesh::{Coons, GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
 use crate::pattern::MaskScope;
 use crate::symbols::SymbolBoxes;
@@ -50,7 +50,57 @@ pub enum EnvelopeKind {
         /// the outline.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         corners: Option<[u32; 4]>,
+        /// The axes the corners are found in where `corners` doesn't name them, so that the content
+        /// goes with an envelope that turns. `None` finds them along the page, which keeps the content
+        /// upright however the envelope turns, as envelopes saved before this existed draw. Such an
+        /// envelope gets axes when it is next turned ([`crate::Scaling::start_corner_axes`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axes: Option<CornerAxes>,
     },
+}
+
+impl EnvelopeKind {
+    /// The kind of a new envelope whose content maps onto the outline of `path` and turns with it.
+    /// Corners found on anchors are stored, so that no rounding can move them to others.
+    pub fn top_object(path: PathData) -> Self {
+        let corners = Coons::top_object_corners(&path, None, None);
+        Self::TopObject { path, corners, axes: Some(CornerAxes::PAGE) }
+    }
+}
+
+/// The axes in which the corners of a top object are found ([`EnvelopeKind::TopObject`]): the turns,
+/// reflections and slants of the envelope since they were first found, as the coefficients of a linear
+/// map to the document.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CornerAxes([f64; 4]);
+
+impl CornerAxes {
+    /// Along the page.
+    pub const PAGE: Self = Self([1.0, 0.0, 0.0, 1.0]);
+
+    /// The axes as a map to the document, `None` for those of the page and those of a damaged file.
+    pub fn frame(self) -> Option<Affine> {
+        let [a, b, c, d] = self.0;
+        Some(Affine::new([a, b, c, d, 0.0, 0.0])).filter(|m| self != Self::PAGE && usable_frame(*m))
+    }
+
+    /// The axes after transform `a` of the envelope. They keep their scale, so rounding can't shrink
+    /// them away. A stretch along the page leaves axes along the page as they are, and an envelope
+    /// flattened to a line keeps the axes it had.
+    pub(crate) fn turned(self, a: Affine) -> Self {
+        if self == Self::PAGE && envelope_frame(a) == Affine::IDENTITY {
+            return self;
+        }
+        let [p, q, r, s] = self.0;
+        let [ma, mb, mc, md, _, _] = (a * Affine::new([p, q, r, s, 0.0, 0.0])).as_coeffs();
+        let scale = (ma * md - mb * mc).abs().sqrt();
+        let axes = [ma, mb, mc, md].map(|v| v / scale);
+        if !axes.iter().all(|v| v.is_finite()) {
+            return self;
+        }
+        let turned_back = axes.iter().zip(Self::PAGE.0).all(|(v, w)| (v - w).abs() < 1e-12);
+        if turned_back { Self::PAGE } else { Self(axes) }
+    }
 }
 
 /// Envelope Options → Preserve Shape Using: how a distorted raster keeps the envelope's shape.
@@ -105,6 +155,11 @@ pub struct EnvelopeOptions {
     /// have none. Leaving Edit Contents measures them again when the strokes reach differently.
     #[serde(skip_serializing_if = "crate::skip::is_default")]
     pub bounds_margin: [f32; 4],
+    /// With Distort Appearance, the strokes of paths paint along the distorted paths at their own
+    /// weight, as type's do, and geometry effects still bend. The `.ai` reader sets it for an
+    /// envelope whose file draws its strokes so. New envelopes have it off.
+    #[serde(skip_serializing_if = "crate::skip::is_default")]
+    pub keep_stroke_weight: bool,
 }
 
 impl Default for EnvelopeOptions {
@@ -116,6 +171,7 @@ impl Default for EnvelopeOptions {
             distort_linear_gradients: false,
             distort_pattern_fills: false,
             bounds_margin: [0.0; 4],
+            keep_stroke_weight: false,
         }
     }
 }
@@ -129,6 +185,7 @@ impl EnvelopeOptions {
         distort_linear_gradients: false,
         distort_pattern_fills: false,
         bounds_margin: [0.0; 4],
+        keep_stroke_weight: false,
     };
     /// Do gradients bend with the art?
     pub fn gradients(&self) -> bool {
@@ -380,8 +437,8 @@ fn type_ink(n: &Arc<Node>, t: &crate::TextObject, m: Affine, projection: Option<
 fn find_type(n: &Node, typed: &mut std::collections::HashSet<usize>) -> bool {
     let holds = match &n.kind {
         NodeKind::Text(_) => true,
-        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
-            let by_shapes = children.first().filter(|c| *clip && !c.clips_by_overlap() && !c.extras().clip_pieces);
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+            let by_shapes = n.clipping_path().filter(|c| !c.clips_by_overlap() && !c.extras().clip_pieces);
             let in_part = by_shapes.is_some_and(|c| c.holds_clip_in_part());
             children.iter().fold(in_part, |holds, c| find_type(c, typed) | holds)
         }
@@ -1168,7 +1225,7 @@ mod tests {
     fn review_top_object_bounds_include_lone_anchors() {
         let mut path = craft_geom::shapes::rectangle(Rect::new(10.0, 15.0, 150.0, 55.0));
         path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(350.0, 225.0)], false));
-        let kind = EnvelopeKind::TopObject { path: path.clone(), corners: None };
+        let kind = EnvelopeKind::TopObject { path: path.clone(), corners: None, axes: None };
         for to in [Affine::IDENTITY, Affine::rotate(0.3)] {
             let actual = envelope_bounds_with(&[], &kind, Affine::IDENTITY, EnvelopeOptions::default(), to, |_, _| None).unwrap();
             let point = to * Point::new(350.0, 225.0);
@@ -1423,7 +1480,7 @@ mod tests {
         let path = PathData { subpaths: vec![craft_geom::SubPath::polyline(&outline, true)] };
         let mut envelope = mesh_node(1, vec![], vec![Arc::new(art_instance())]);
         let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
-        **kind = EnvelopeKind::TopObject { path, corners: Some([0, 1, 2, 6]) };
+        **kind = EnvelopeKind::TopObject { path, corners: Some([0, 1, 2, 6]), axes: None };
         let doc = doc_with_symbol(Rect::new(-10.0, -10.0, 10.0, 20.0));
         let got = envelope.visual_bounds_with(&doc.symbol_boxes()).unwrap();
         assert!((got.y1 - 90.0).abs() < 1e-6, "{got:?}");

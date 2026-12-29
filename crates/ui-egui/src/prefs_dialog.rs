@@ -36,6 +36,12 @@ pub use runtime::*;
 
 use model::Live;
 
+/// The folder preferences, each shown as a path with Browse… where the host can pick a folder.
+const FOLDER_ROWS: [&str; 4] = ["fontsFolder", "pluginsFolder", "recoveryFolder", "templatesFolder"];
+
+/// The values of [`FOLDER_ROWS`], in its order.
+type FolderValues = [Option<String>; FOLDER_ROWS.len()];
+
 /// UI-only fields shown in the dialog (backed by `UiState`, not engine prefs).
 pub const UI_FIELDS: &[(&str, &str, &str)] = &[
     ("__smartGuides", "Smart Guides", "Smart Guides (View → Smart Guides)"),
@@ -78,11 +84,7 @@ pub(crate) fn setting_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> im
         let shown = crate::i18n::tr(lang, english);
         (crate::language_packs::PAGE, english.to_string(), shown.to_string())
     });
-    let artcraft = crate::artcraft_account::setting_names(app).iter().map(move |english| {
-        let shown = crate::i18n::tr(lang, english);
-        (crate::artcraft_account::PAGE, english.to_string(), shown.to_string())
-    });
-    placed.chain(packs).chain(artcraft).chain(agent_names(app, lang))
+    placed.chain(packs).chain(agent_names(app, lang))
 }
 
 /// The settings of the AI Integrations page as it shows them now ([`launcher_decides`]), for [`setting_names`]: the
@@ -134,9 +136,6 @@ pub(crate) struct SettingsHost {
     prints: bool,
     mac_modifiers: bool,
     language_packs: bool,
-    artcraft_account: bool,
-    /// Whether Image Trace offers AI Enlarge.
-    ai_enlarge: bool,
     export_for_screens_extended: bool,
     /// Whether text panels offer East Asian settings.
     show_east_asian_options: bool,
@@ -156,8 +155,6 @@ pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
         prints: app.services.print.is_some(),
         mac_modifiers: crate::keymap::platform().is_mac(),
         language_packs: !crate::language_packs::setting_names().is_empty(),
-        artcraft_account: crate::artcraft_account::available(app),
-        ai_enlarge: crate::ai_enlarge::offered(app),
         export_for_screens_extended: app.session.prefs.export_for_screens_extended,
         show_east_asian_options: app.session.prefs.show_east_asian_options,
         show_indic_options: app.session.prefs.show_indic_options,
@@ -207,11 +204,15 @@ pub struct PrefsWindow {
     /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
     /// changed in it until the window closes ([`model::Live`]'s `apply`).
     automated: bool,
+    /// Folder values supplied by automation while this window is open. A folder row the person sets loses its own.
+    given_folders: std::collections::BTreeMap<&'static str, std::collections::BTreeSet<String>>,
+    /// The folder values before an automated pass, also used when that pass applies the draft.
+    folders_before_pass: Option<FolderValues>,
+    /// Text that injected input typed and a folder row may still commit.
+    typed: crate::app::TypedText,
     /// The folder New from Template… and Save as Template… use while `templatesFolder` is empty, read when the window
     /// opens; `None` where there is no home folder (the web).
     templates_default: Option<String>,
-    /// The page a link on another page goes to, once the running pass has given the page state back.
-    go_to: Option<&'static str>,
     /// Whether the search field held text when the running pass began: the pages then list the preferences whose control
     /// is elsewhere ([`moved`]) and those kept in the tools' own options ([`model::MOVED`]).
     searching: bool,
@@ -225,6 +226,51 @@ pub struct PrefsWindow {
 }
 
 impl PrefsWindow {
+    /// The folder rows as the draft holds them.
+    fn folder_values(&self) -> FolderValues {
+        FOLDER_ROWS.map(|key| self.draft.get(key))
+    }
+
+    /// Notes that automation gave the folder row `key` the folder `value`.
+    fn remember_folder(&mut self, key: &'static str, value: &str) {
+        if !value.is_empty() {
+            self.given_folders.entry(key).or_default().insert(value.to_owned());
+        }
+    }
+
+    /// [`PrefsWindow::remember_folder`] for any field `key`; one that is no folder row is left out.
+    fn remember_folder_field(&mut self, key: &str, value: &Value) {
+        if let Some(folder) = FOLDER_ROWS.into_iter().find(|&row| row == key)
+            && let Some(path) = value.as_str()
+        {
+            self.remember_folder(folder, path);
+        }
+    }
+
+    /// Notes who set the folder row `key` in the running pass, in its field or with Browse… (`picked`). What injected
+    /// input typed is automation's also when the field commits it in the person's pass. A folder the person sets is
+    /// theirs, and so is each one they set in the row after it, also one that automation gave before.
+    fn note_folder_edit(&mut self, key: &str, picked: bool) {
+        if self.typed.pending() && !picked {
+            let folder = self.draft.get::<Value>(key).unwrap_or_default();
+            self.remember_folder_field(key, &folder);
+        } else if self.folders_before_pass.is_none() {
+            self.given_folders.remove(key);
+        }
+    }
+
+    /// Notes the folder rows that changed since the pass that automation drives began.
+    fn remember_folder_edits(&mut self) {
+        let Some(before) = self.folders_before_pass.take() else { return };
+        for ((key, old), new) in FOLDER_ROWS.into_iter().zip(before).zip(self.folder_values()) {
+            if new != old
+                && let Some(value) = new
+            {
+                self.remember_folder(key, &value);
+            }
+        }
+    }
+
     /// The id of the options dialog a row opened, while it is open over the window.
     fn options_id(&self) -> Option<DialogId> {
         let id = self.options_asked.as_ref()?.id;
@@ -362,10 +408,9 @@ impl PrefsWindow {
     }
 }
 
-/// The English names of the window's pages: the preference categories, then ArtCraft Account where the host keeps a
-/// sign-in and AI Integrations where agents may use the window (the desktop app with preferences).
+/// The English names of the window's pages: the preference categories, then AI Integrations where agents may use the
+/// window (the desktop app with preferences).
 fn categories(app: &VectorcraftApp) -> impl Iterator<Item = &'static str> {
-    let artcraft = crate::artcraft_account::available(app).then_some(crate::artcraft_account::PAGE);
     #[cfg(not(target_arch = "wasm32"))]
     let agents = app.agents.is_some().then_some(crate::agents::PAGE_TITLE);
     #[cfg(target_arch = "wasm32")]
@@ -373,7 +418,7 @@ fn categories(app: &VectorcraftApp) -> impl Iterator<Item = &'static str> {
         let _ = app;
         None
     };
-    PREF_CATEGORIES.iter().copied().chain([crate::language_packs::PAGE]).chain(artcraft).chain(agents)
+    PREF_CATEGORIES.iter().copied().chain([crate::language_packs::PAGE]).chain(agents)
 }
 
 /// The agent settings as the AI Integrations page edits them; `None` where the window has no such page.
@@ -463,8 +508,10 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         #[cfg(not(target_arch = "wasm32"))]
         agent_setup_copied: None,
         automated: false,
+        given_folders: Default::default(),
+        folders_before_pass: None,
+        typed: Default::default(),
         templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
-        go_to: None,
         searching: false,
         leave_for: None,
         searched: false,
@@ -475,19 +522,12 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     app.prefs = Some(Box::new(w));
 }
 
-/// Opens the window on `page`, or turns the open one to it.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn go_to(app: &mut VectorcraftApp, page: &'static str) {
-    match &mut app.prefs {
-        Some(window) => window.go_to = Some(page),
-        None => open(app, Some(page)),
-    }
-}
-
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(mut w) = app.prefs.take() else { return };
-    w.automated |= app.automation_is_acting();
+    let automated = app.automation_is_acting();
+    w.automated |= automated;
+    w.folders_before_pass = automated.then(|| w.folder_values());
     // Length fields parse bare numbers using this row. Keep it current unless it was edited here.
     let key = "numbersWithoutUnitsArePoints";
     let points = app.session.prefs.numbers_without_units_are_points;
@@ -507,13 +547,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             .remember(SaveKey::new("vectorcraft.preferences"))
             .show(ui, &mut live)
     };
+    w.remember_folder_edits();
+    w.typed.end_pass(ui.ctx(), automated);
     w.state = state;
-    if let Some(page) = w.go_to.take() {
-        w.state.selected = page.to_string();
-        // A search would keep the page it found in view.
-        w.state.search.clear();
-        ui.ctx().request_repaint();
-    }
     // The pass built its pages before the search field took its first letter or lost its last.
     if w.searching == w.state.search.trim().is_empty() {
         ui.ctx().request_repaint();
@@ -577,15 +613,6 @@ pub(crate) fn show_saved(app: &mut VectorcraftApp, key: &str, value: &Value) {
 /// Whether the window is open.
 pub(crate) fn is_open(app: &VectorcraftApp) -> bool {
     app.prefs.is_some()
-}
-
-/// Runs `work` with the app and the dialogs of the open window; `None` in their place while it is closed. The window
-/// leaves `app` meanwhile.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_nested(app: &mut VectorcraftApp, work: impl FnOnce(&mut VectorcraftApp, Option<&mut DialogHost>)) {
-    let mut window = app.prefs.take();
-    work(app, window.as_mut().map(|w| &mut w.nested));
-    app.prefs = window;
 }
 
 /// The viewport the open window drew in last pass; `None` while it is closed or before its first pass.
@@ -681,12 +708,18 @@ pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -
         };
         checked.push((text, parsed));
     }
+    let automated = app.automation_is_acting();
     let w = app.prefs.as_mut().ok_or("no dialog open")?;
     for ((key, value), (text, parsed)) in fields.iter().zip(checked) {
         match (key.as_str(), text) {
             ("__category", Some(category)) => w.state.selected = category.to_string(),
             ("__search", Some(search)) => w.state.search = search.to_string(),
-            _ => w.put_validated(key, parsed.as_ref().unwrap_or(value)),
+            _ => {
+                w.put_validated(key, parsed.as_ref().unwrap_or(value));
+                if automated {
+                    w.remember_folder_field(key, value);
+                }
+            }
         }
     }
     Ok(())

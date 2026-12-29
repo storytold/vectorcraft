@@ -40,11 +40,14 @@ mod links;
 mod long_stroke;
 mod nodes;
 pub(super) mod paint;
+mod parts;
 mod text;
 mod tile_inks;
 mod transparency;
 mod writer;
 
+#[cfg(test)]
+pub(crate) use entry::too_many_resources;
 pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, page_art_areas, writes_hidden_layers};
 pub(crate) use entry::{RgbInCmyk, grouping_masked_pages, leaving_out_undecodable};
 #[cfg(test)]
@@ -246,6 +249,8 @@ pub(crate) struct Exporter<'a> {
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
     /// draws its objects in a knockout group, or in an isolated transparency group.
     inkless_covers: bool,
+    /// Whether this export is retrying with separate forms for streams with too many resources.
+    split_resources: bool,
     /// Whether what is drawn is brush art or pattern tiles in the group of an opacity: the group knocks out
     /// what is below it, so gradients and meshes there warn and are not written in their inks alone.
     gradients_in_group: bool,

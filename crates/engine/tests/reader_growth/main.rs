@@ -6,7 +6,9 @@
 //!
 //! A time says nothing in a test run beside others, so the test here compares only what doesn't
 //! depend on the machine: the bytes each reader allocates for a file and for one four times as
-//! large. The memory a native export to a file holds is checked here too, where bytes are counted.
+//! large, once it has read all of both. The memory a native export to a file holds is checked here
+//! too, where bytes are counted, and so are the objects and memory that every writer takes for art that
+//! multiplies (`writers.rs`).
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -15,8 +17,12 @@ mod affinity_docs;
 mod cases;
 mod counting;
 mod files;
+mod pictures;
+mod presets;
 #[path = "../../../affinity/tests/support/text_fixture.rs"]
 mod text_fixture;
+mod word;
+mod writers;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -26,6 +32,7 @@ use counting::Counts;
 use craft_geom::Affine;
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::text::Justify;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 
 /// The time the process has spent on the processor, all its threads together. Other programs that
@@ -106,15 +113,89 @@ fn row() {
         println!("reader-growth-row {}", json!({"tooLarge": file_bytes}));
         return;
     }
-    // What the process makes once (tables, fonts, the thread pool) isn't part of a read. No size
-    // compared has two parts, so nothing kept from this file serves the next one.
-    drop(read(case, 2));
+    let few = read_few(case);
     let reader = case.reader.prepare(bytes);
     // The time limit of the read counts from this line.
     println!("reader-growth-ready");
     let r = measure(file_bytes, reader);
-    let line = json!({"ms": r.ms, "bytes": r.file_bytes, "peak": r.peak, "total": r.total, "error": r.output.err()});
+    let error = not_read(parts, r.output.map(|o| o.size()), few);
+    let line = json!({"ms": r.ms, "bytes": r.file_bytes, "peak": r.peak, "total": r.total, "error": error});
     println!("reader-growth-row {line}");
+}
+
+/// The part counts used to estimate how much each part adds to the output. No case compares files of
+/// these counts. Both are even: an SVG repeats a list of an odd number of dashes.
+const FEW: [usize; 2] = [2, 6];
+
+/// Warms up the reader and records the output sizes for [`FEW`].
+fn read_few(case: &Case) -> Result<[usize; 2], String> {
+    let mut sizes = [0; 2];
+    for (size, parts) in sizes.iter_mut().zip(FEW) {
+        let output = read(case, parts).output.map_err(|e| format!("baseline read with {parts} parts failed: {e}"))?;
+        *size = output.size();
+    }
+    Ok(sizes)
+}
+
+/// Reports read errors and outputs below half the size estimated from `few`.
+/// A measured read error takes priority over a baseline error.
+/// The estimate applies to files with more parts than either baseline file. There is none for a
+/// command that returns only a count: each part then adds less than one byte.
+fn not_read(parts: usize, output: Result<usize, String>, few: Result<[usize; 2], String>) -> Option<String> {
+    let (size, few) = match (output, few) {
+        (Err(e), _) | (_, Err(e)) => return Some(e),
+        (Ok(size), Ok(few)) => (size, few),
+    };
+    let (added, added_parts) = (few[1].saturating_sub(few[0]), FEW[1] - FEW[0]);
+    let expected = few[0] + parts.saturating_sub(FEW[0]) * added / added_parts;
+    (parts > FEW[1] && added >= added_parts && size < expected.div_ceil(2))
+        .then(|| format!("parts of the file were left out: it gave a size of {size}, not about {expected}"))
+}
+
+#[test]
+fn a_file_that_gives_less_than_its_parts_is_not_read() {
+    let _one = measuring();
+    let open = |parts: usize| Reader::Open("a.svg").prepare(files::svg_paths(parts))().map(|o| o.size());
+    let few = FEW.map(|parts| open(parts).unwrap());
+    assert_eq!(not_read(500, open(500), Ok(few)), None);
+    let left_out = not_read(500, open(200), Ok(few)).unwrap();
+    assert!(left_out.starts_with("parts of the file were left out: it gave "), "{left_out}");
+    assert_eq!(not_read(500, Err("not a drawing".into()), Ok(few)).as_deref(), Some("not a drawing"));
+    // A count, whose length changes by a digit.
+    assert_eq!(not_read(128_000, Ok(105), Ok([100, 101])), None);
+}
+
+/// A document without a picture, and a picture whose pixels are damaged, give no pixels to measure.
+#[test]
+fn a_file_without_pixels_to_decode_counts_as_refused() {
+    let _one = measuring();
+    let pixels = |name: &'static str, file: Vec<u8>| Reader::Pixels(name).prepare(file)().map(|o| o.size());
+    assert_eq!(pixels("a.png", pictures::png_rows(4)), Ok(256 * 4 * 4));
+    assert_eq!(pixels("a.svg", files::svg_paths(3)), Err("the document has no picture".into()));
+    let mut damaged = pictures::png_rows(4);
+    // The compressed pixels start 8 bytes after the header chunk, which ends at byte 33.
+    damaged[41..61].fill(0xff);
+    assert_eq!(pixels("a.png", damaged), Err("the picture's pixels weren't decoded".into()));
+}
+
+#[test]
+fn a_failed_baseline_read_fails_the_case() {
+    let _one = measuring();
+    let case = Case {
+        name: "svg: unreadable baseline",
+        reader: Reader::Open("a.svg"),
+        file: |parts| if parts == FEW[1] { Vec::new() } else { files::svg_paths(parts) },
+        start: 7,
+        most: 28,
+        memory: 1_000,
+        limit: None,
+    };
+    let error = read(&case, FEW[1]).output.err().unwrap();
+    let baseline = format!("baseline read with {} parts failed: {error}", FEW[1]);
+    assert_eq!(problem(&case).as_deref(), Some(baseline.as_str()));
+    let output = read(&case, case.start).output.map(|o| o.size());
+    assert_eq!(not_read(case.start, output, read_few(&case)), Some(baseline));
+    assert_eq!(not_read(case.start, Err("not a drawing".into()), read_few(&case)).as_deref(), Some("not a drawing"));
 }
 
 /// How many times as large `large` is as `small`, each less `once`: what a file of one part takes.
@@ -122,17 +203,23 @@ fn growth(once: usize, small: usize, large: usize) -> f64 {
     large.saturating_sub(once) as f64 / small.saturating_sub(once).max(1) as f64
 }
 
-/// Reads `case` at its smallest size and at four times that: why it fails, if it does. The larger
-/// file must give more, or its parts weren't read, may ask for at most 8 times the bytes (in
-/// proportion is 4, a square 16), and may hold at once what the case allows.
+/// Reads `case` at its smallest size and at four times that: why it fails, if it does. Both files
+/// must be read whole, the larger one must give more and may ask for at most 8 times the bytes (in
+/// proportion is 4, a square 16), and it may hold at once what the case allows.
 fn problem(case: &Case) -> Option<String> {
-    // What the process makes once isn't part of a read.
-    drop(read(case, 2));
-    let (one, small, large) = (read(case, 1), read(case, case.start), read(case, case.start * 4));
+    let few = match read_few(case) {
+        Ok(few) => few,
+        Err(e) => return Some(e),
+    };
+    let (small_parts, large_parts) = (case.start, case.start * 4);
+    let (one, small, large) = (read(case, 1), read(case, small_parts), read(case, large_parts));
     let (less, more) = match (&one.output, &small.output, &large.output) {
         (Ok(_), Ok(a), Ok(b)) => (a.size(), b.size()),
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Some(format!("not read: {e}")),
     };
+    if let Some(why) = not_read(small_parts, Ok(less), Ok(few)).or_else(|| not_read(large_parts, Ok(more), Ok(few))) {
+        return Some(format!("not read: {why}"));
+    }
     if more <= less {
         return Some(format!("the smaller file gave {less} bytes and the larger one {more}"));
     }
@@ -167,8 +254,14 @@ fn an_ai_file_that_opens_as_its_page_counts_as_refused() {
     let _one = measuring();
     let open = |file: Vec<u8>| Reader::Open("a.ai").prepare(file)().err();
     assert_eq!(open(files::ai_paths(3)), None);
-    let refused = open(files::pdf_paths(3)).unwrap();
-    assert!(refused.starts_with("a.ai opened from another part of the file"), "{refused}");
+    // The program of the second one runs, with an operator of its own that the layers can't be read with.
+    assert_eq!(open(files::legacy_ai_run(3)), None);
+    let program = String::from_utf8(files::legacy_ai_run(3)).unwrap();
+    let program = program.replace("%%EndProlog\n", "/frobnicate {} def\n%%EndProlog\n").replace("\nLB\n", "\nfrobnicate\nLB\n");
+    for page in [files::pdf_paths(3), program.into_bytes()] {
+        let refused = open(page).unwrap();
+        assert!(refused.starts_with("a.ai opened from another part of the file"), "{refused}");
+    }
 }
 
 /// A PSD file that opens as its merged image says nothing about the reader of its layers.
@@ -180,6 +273,77 @@ fn a_psd_file_that_opens_as_its_merged_image_counts_as_refused() {
     let flat = vectorcraft_engine::cmd::fileio::encode(&files::layered(3), "psd", &json!({"layers": false})).unwrap();
     let refused = open(flat).unwrap();
     assert!(refused.starts_with("a.psd opened from another part of the file"), "{refused}");
+}
+
+/// A reader that stops partway keeps what it has read, and the time that took says nothing about the
+/// parts it left.
+#[test]
+fn a_file_that_opens_in_part_counts_as_refused() {
+    let _one = measuring();
+    let files: [(&str, Vec<u8>); 3] = [("a.pict", files::pict_rects(30)), ("a.emf", files::emf_rects(30)), ("a.wmf", files::wmf_rects(30))];
+    for (name, mut file) in files {
+        assert_eq!(Reader::Open(name).prepare(file.clone())().err(), None);
+        file.truncate(file.len() - 20);
+        let refused = Reader::Open(name).prepare(file)().err().unwrap();
+        assert!(refused.starts_with(&format!("{name} opened in part: ")), "{refused}");
+    }
+}
+
+/// A font collection of which some faces aren't added isn't read.
+#[test]
+fn a_font_whose_faces_are_not_all_read_counts_as_refused() {
+    let _one = measuring();
+    let mut file = pictures::font_faces(3);
+    // The last byte of the number of faces.
+    file[11] = 4;
+    assert_eq!(Reader::Font.prepare(file)().err().as_deref(), Some("3 of 4 faces were added"));
+}
+
+/// A legacy `.ai` file opens with the layers and the rectangles of its program, whether the program
+/// runs to its end or not.
+#[test]
+fn the_legacy_ai_files_open_with_all_their_layers_and_paths() {
+    let _one = measuring();
+    let layers = |file: Vec<u8>| {
+        let Ok(Output::Document(doc)) = Reader::Open("a.ai").prepare(file)() else { panic!("not read") };
+        let layer = |l: &std::sync::Arc<Node>| (l.name.clone().unwrap_or_default(), l.children().map_or(0, Vec::len));
+        doc.layers.iter().map(layer).collect::<Vec<_>>()
+    };
+    let named: Vec<(String, usize)> = (0..30).map(|i| (format!("Layer {i}"), 1)).collect();
+    assert_eq!(layers(files::legacy_ai_layers(30)), named);
+    assert_eq!(layers(files::legacy_ai_paths(300)), [("Art".to_string(), 300)]);
+    assert_eq!(layers(files::legacy_ai_run(300)), [("Art".to_string(), 300)]);
+    assert_eq!(layers(files::legacy_ai_written(300)), [("Layer 1".to_string(), 300)]);
+}
+
+/// The text of the `.doc` cases is placed with the size of each part, over several pages of
+/// properties and to the last one, and with the alignment of each paragraph.
+#[test]
+fn the_word_documents_of_many_parts_are_read_to_the_last_one() {
+    let _one = measuring();
+    set_up();
+    let place = Reader::Command("file.place", r#"{"name": "a.doc"}"#);
+    let read = |file: Vec<u8>| {
+        let Ok(Output::Result(s, _)) = place.prepare(file)() else { panic!("not read") };
+        let (mut sizes, mut aligned) = (vec![], vec![]);
+        s.doc().unwrap().doc.walk(|n| {
+            let NodeKind::Text(text) = &n.kind else { return };
+            for run in &text.runs {
+                // Each part has one "w".
+                sizes.extend(run.text.matches('w').map(|_| run.style.size));
+            }
+            aligned.extend(text.paragraph_styles().iter().map(|p| p.justify));
+        });
+        (sizes, aligned)
+    };
+    let written: Vec<f64> = (0..130).map(|i| word::size(i) as f64).collect();
+    let (sizes, aligned) = read(word::paragraphs(130));
+    assert_eq!(sizes, written);
+    let turns = [Justify::Left, Justify::Center, Justify::Right];
+    assert_eq!(aligned, turns.into_iter().cycle().take(130).collect::<Vec<_>>());
+    let (sizes, aligned) = read(word::runs(130));
+    assert_eq!(sizes, written);
+    assert_eq!(aligned, [Justify::Left]);
 }
 
 /// The rectangles of the style rule case alone make its document grow, so this checks that they open
@@ -223,6 +387,81 @@ fn the_svg_of_many_gradients_opens_with_all_of_them() {
     assert_eq!(fills, 2000);
 }
 
+/// The pictures written here byte by byte open at their full size, and their last row or tile has the
+/// pixels the file gives it.
+#[test]
+fn the_pictures_of_many_parts_open_with_all_of_them() {
+    let _one = measuring();
+    set_up();
+    let opened = |name: &'static str, file: Vec<u8>| {
+        let Ok(Output::Document(doc)) = Reader::Open(name).prepare(file)() else { panic!("{name} is not read") };
+        let (w, h, pixels) = doc.images.values().next().unwrap().rgba().unwrap();
+        ((w, h), pixels.as_chunks::<4>().0.to_vec())
+    };
+    let written = pictures::noise(256 * 300 * 3);
+    let last_row = written.as_chunks::<768>().0[299];
+
+    let (size, pixels) = opened("a.pcx", pictures::pcx_rows(300));
+    let planes: Vec<[u8; 4]> = (0..256).map(|x| [last_row[x], last_row[256 + x], last_row[512 + x], 255]).collect();
+    assert_eq!((size, &pixels[299 * 256..]), ((256, 300), &planes[..]));
+
+    let (size, pixels) = opened("a.pxr", pictures::pxr_rows(300));
+    let rgb: Vec<[u8; 4]> = last_row.as_chunks::<3>().0.iter().map(|[r, g, b]| [*r, *g, *b, 255]).collect();
+    assert_eq!((size, &pixels[299 * 256..]), ((256, 300), &rgb[..]));
+
+    // A row of the wide picture has a color for each of its runs. This one has more than 32 MiB of
+    // samples, so it is stored a band of rows at a time.
+    const ROWS: usize = 1400;
+    let row = pictures::WIDE / pictures::RUN;
+    let colors = pictures::noise(row * ROWS * 3);
+    let last: Vec<[u8; 4]> = colors.as_chunks::<3>().0[row * (ROWS - 1)..].iter().flat_map(|[b, g, r]| [[*r, *g, *b, 255]; pictures::RUN]).collect();
+    let (size, pixels) = opened("a.tga", pictures::tga_wide_rows(ROWS));
+    assert_eq!((size, &pixels[(ROWS - 1) * pictures::WIDE..]), ((pictures::WIDE as u32, ROWS as u32), &last[..]));
+
+    let (size, pixels) = opened("a.pcraft", pictures::pcraft_tiles(3));
+    assert_eq!((size, pixels.last()), ((256, 768), Some(&[128; 4])));
+
+    // The 64 × 64 pixels at the right end of the bottom row of tiles.
+    let last_tile = |(w, h): (u32, u32), pixels: &[[u8; 4]]| {
+        let (w, h) = (w as usize, h as usize);
+        (h - 64..h).flat_map(|y| pixels[(y + 1) * w - 64..(y + 1) * w].to_vec()).collect::<Vec<_>>()
+    };
+    // The bytes of each of these tiles decode to many grays.
+    let (size, pixels) = opened("a.j2k", pictures::jp2_tiles(3));
+    let tile = last_tile(size, &pixels);
+    assert_eq!((size, tile.iter().any(|p| *p != tile[0])), ((256, 192), true));
+
+    // The tile centers show red at the start and green at the end.
+    type MakeFile = fn(usize) -> Vec<u8>;
+    let grids: [(&str, bool, MakeFile); 2] =
+        [("a.heic", cfg!(feature = "heif"), pictures::heif_tiles), ("a.avif", cfg!(feature = "avif"), pictures::avif_tiles)];
+    let close = |got: [u8; 4], want: [u8; 4]| got.into_iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 8);
+    for (name, _, file) in grids.into_iter().filter(|(_, decodes, _)| *decodes) {
+        for rows in [1, 3] {
+            let (size, pixels) = opened(name, file(rows));
+            assert_eq!(size, (512, rows as u32 * 64), "{name}, {rows} rows");
+            let (w, h) = (size.0 as usize, size.1 as usize);
+            let first = pixels[32 * w + 32];
+            let last = pixels[(h - 32) * w + w - 32];
+            assert!(close(first, [255, 0, 0, 255]), "{name}, {rows} rows: first tile pixel {first:?}");
+            assert!(close(last, [0, 255, 0, 255]), "{name}, {rows} rows: last tile pixel {last:?}");
+        }
+    }
+}
+
+/// Each face of the collection is added under its own style.
+#[test]
+fn the_font_of_many_faces_is_read_to_its_last_one() {
+    let _one = measuring();
+    let Ok(Output::Faces(added, fonts)) = Reader::Font.prepare(pictures::font_faces(20))() else { panic!("not read") };
+    assert_eq!(added, 20);
+    let mut styles = fonts.styles(pictures::FACES);
+    styles.sort();
+    let mut written: Vec<String> = (0..20).map(pictures::face_style).collect();
+    written.sort();
+    assert_eq!(styles, written);
+}
+
 /// Exporting a native file to a path writes the document's images into it as they are held, without
 /// a copy of the file in memory.
 #[test]
@@ -230,7 +469,7 @@ fn a_native_export_to_a_file_holds_no_copy_of_it() {
     const IMAGE: usize = 32 << 20;
     let _one = measuring();
     set_up();
-    let mut png = files::png_rows(1);
+    let mut png = pictures::png_rows(1);
     // Bytes after a PNG's end are left alone, and are saved with it.
     png.resize(IMAGE, 0);
     let mut doc = Document::new(100.0, 100.0);
@@ -293,7 +532,7 @@ fn one_large_image_opens_without_a_second_copy_of_its_png() {
     const SIDE: u32 = 5000;
     let _one = measuring();
     set_up();
-    let samples = files::noise(SIDE);
+    let samples = pictures::noise(SIDE as usize * SIDE as usize * 3);
     let files: [(&str, MakeFile, f64); 2] = [("a.tif", files::tiff_image, 3.0), ("a.pdf", files::pdf_image, 3.75)];
     for (name, file, most) in files {
         // What the process makes once isn't part of a read.

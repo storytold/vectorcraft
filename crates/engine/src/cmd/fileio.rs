@@ -23,6 +23,7 @@
 //! - `hpgl`: HP-GL export options and plots.
 //! - `importer`: files that importer plug-ins open (`document.open {importer}`, and extensions no
 //!   built-in format reads).
+//! - `in_order`: BMP, Targa, PCX and Pixar files, read a part at a time.
 //! - `mesh3d`: 3D assets as OBJ, glTF, USDA and USDZ mesh files (`assets.export3D`).
 //!
 //! `vectorcraft-import` decodes the files that need no session: images, PSD layers, `.pcraft`,
@@ -33,6 +34,7 @@
 
 mod action_batch;
 mod batch;
+mod bundles;
 mod cmx;
 mod crop;
 pub mod dxf;
@@ -42,15 +44,22 @@ pub mod eps;
 mod export;
 pub(crate) use freehand::{freehand_font, seat_shape};
 
-/// Maximum input accepted by the FreeHand reader, in bytes.
+/// The bytes after which a file that is read whole is refused when it is a FreeHand drawing. Where the
+/// free memory is known, a drawing may have any number of chunks, so this is `usize::MAX`. Elsewhere, as
+/// in the web app, a drawing is one chunk, and this is the limit of its reader.
 pub fn freehand_input_limit() -> usize {
-    vectorcraft_freehand::Limits::default().max_input
+    match vectorcraft_doc::source::free_memory() {
+        Some(_) if !cfg!(target_family = "wasm") => usize::MAX,
+        _ => vectorcraft_freehand::Limits::default().max_input,
+    }
 }
 pub(crate) mod imagemap;
 mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
 pub(crate) use imagepolicy::{keep_policy_note, rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
+pub use importer::MAX_HELD_DRAWING;
+mod in_order;
 mod legacy_ai;
 mod load;
 mod losses;
@@ -72,8 +81,10 @@ mod psdinfo;
 mod reader;
 mod save;
 mod screens;
+mod screens_last;
 mod svg;
 mod text;
+mod tiffread;
 pub use vectorcraft_zip as zip;
 
 use serde_json::{Value, json};
@@ -90,8 +101,8 @@ pub use action_batch::batch_overwrites_one_file;
 pub(crate) use action_batch::normalized_absolute_path;
 pub(crate) use batch::{
     DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REMEMBERS_EACH_PAINT,
-    REPEAT_COMMITTED_TRANSFORM, RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection,
-    save_without_file, skipped_restoration,
+    REPEAT_COMMITTED_TRANSFORM, RESTORED_SELECTION, can_switch_document, checked_shape_trail_steps, draw_shape_trail, is_shape_trail,
+    restores_selection, save_without_file, skipped_restoration,
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
@@ -117,6 +128,8 @@ pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
 pub(crate) use load::load_library_document;
 pub(crate) use load::load_shared_with;
+pub(crate) use load::load_source;
+pub(crate) use load::load_source_with;
 pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
@@ -126,11 +139,12 @@ pub use load::{
     FileBytes, KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, ReadFrom, TemplatePrefs, check_opens_placeholder,
     check_opens_without_pdf_part, detect, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
     raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open, read_input_for_template,
-    read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file, texture_image, trimmed,
+    read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file, texture_image, trimmed,
 };
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
+pub(crate) use load::{image_to_place, page_to_place, psd_image, recognized};
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 pub use losses::{FileLosses, LossySource, MAX_OTHER_FILES, OtherLosses};
 #[cfg(test)]
@@ -154,19 +168,21 @@ pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_
 pub(crate) use psdread::SpotError;
 pub(crate) use psdread::uses_cmyk_context as psd_uses_cmyk_context;
 pub(crate) use psdslices::over as psd_slices;
-pub use reader::{FileInput, OpenFile, Read, ReadSource, Reader, Reading, opens_in_parts};
-pub(crate) use save::job_for;
-pub(crate) use save::save as save_document;
+pub(crate) use reader::read_library_file;
+pub use reader::{FileInput, OpenFile, Read, ReadImage, ReadSource, Reader, Reading, file_opens_in_parts, imports_in_parts, opens_in_parts};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use save::COPY_INCOMPLETE;
 pub use save::{
     SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder,
     file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job,
     save_plan, save_with, saves_library_graphic, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
 };
+pub(crate) use save::{job_for, save_to_new_names};
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
-    UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS, check_settings as check_screen_settings, export as export_screens,
-    file_names_of as screen_file_names_of, fold, safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings,
-    with_export_preset as with_screen_export_preset,
+    check_settings as check_screen_settings, export as export_screens, file_names_of as screen_file_names_of, fold, is_row_key as is_screen_row_key,
+    safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings, with_export_preset as with_screen_export_preset,
+    writes as writes_for_screens,
 };
 pub use screens::{
     PRESET_FILE_EXTS as SCREEN_EXPORT_PRESET_EXTS, PRESET_FILE_FORMAT as SCREEN_EXPORT_PRESET_FORMAT, PRESET_KEYS as SCREEN_EXPORT_PRESET_KEYS,
@@ -175,9 +191,11 @@ pub use screens::{
     first_file_at as screen_first_file_at, naming_time as screen_naming_time, preset_list as screen_export_preset_list,
     preset_rows as screen_preset_rows, validate_naming as validate_screen_naming,
 };
+pub(crate) use screens_last::first_folders as first_screen_folders;
 pub(crate) use svg::{
     art_page_bounds as svg_art_page_bounds, lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing,
 };
+pub use vectorcraft_import::psdsource::PsdSource;
 
 /// Does a save in `format` (a format id) with options `p` write a legacy version 7 `.ai` file,
 /// which holds the artboards its own options pick? An unknown version counts as one.
@@ -192,6 +210,13 @@ pub use vectorcraft_format::write_atomic;
 
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, has_selection};
 use crate::EngineError;
+
+/// Converts a cancellation message of the PSD reader's layer comps or slices to the engine's
+/// cancellation error.
+pub(super) fn psd_comp_cancelled(error: &str) -> Option<EngineError> {
+    let cancelled = vectorcraft_doc::cancel::Cancelled;
+    (error == cancelled.to_string()).then_some(cancelled.into())
+}
 
 mod access;
 mod commands;
@@ -224,12 +249,13 @@ pub(crate) use access::naming_refused;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{FOLDERS_SILENT, WRITES_LEAVE};
 pub(crate) use access::{
-    Left, UNNAMED, WriteFailed, absolute_path, create_dir, document_path, file_created, file_stamp, folder_flushed, hash_file, naming_as,
-    naming_in_error, read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving,
+    Left, UNNAMED, WriteFailed, absolute_path, create_dir, create_dir_noted, document_path, file_created, file_stamp, folder_flushed, hash_file,
+    naming_as, naming_in_error, read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving,
     write_new_file,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
+pub(crate) use access::{can_read, file_sha256, same_contents};
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};
 #[cfg(test)]
@@ -268,6 +294,9 @@ mod tests;
 mod tests_artboard_fill;
 #[cfg(test)]
 mod tests_brushpage;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_bundles;
 #[cfg(test)]
 mod tests_cdr;
 #[cfg(test)]

@@ -2022,6 +2022,56 @@ fn a_joined_stroke_on_slanted_type_draws_as_on_its_outlines() {
     assert_similar(&typed, &outlined, 4.0, 0.005);
 }
 
+#[test]
+fn opaque_strokes_on_slanted_type_keep_the_file_pen() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    for mode in [1, 2] {
+        let content = format!("0 0 1 RG 1 0 0 rg 4 w BT /F1 40 Tf {mode} Tr 1 0 0.6 1 10 30 Tm (A) Tj ET");
+        let bytes = crate::tests::reader_compat::text_pdf_with("/ca 1 /CA 1", &content);
+        let read = |text_as| import_with_report(&bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document;
+        let (typed, outlined) = (read(TextAs::Text), read(TextAs::Outlines));
+        let looks = type_looks(&typed);
+        assert_eq!(looks.len(), 1, "rendering mode {mode}");
+        assert_eq!(looks[0].2, (mode == 2, false), "the stroke is no longer on the characters");
+        assert_eq!(looks[0].3, [("stroke", 1.0)]);
+        let (typed, outlined) = (render_artboard(&typed), render_artboard(&outlined));
+        assert!(outlined.ink() > 100, "the type is drawn");
+        assert_similar(&typed, &outlined, 4.0, 0.005);
+    }
+}
+
+#[test]
+fn a_shifted_glyph_keeps_the_same_round_stroke_on_slanted_type() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let content = "0 0 1 RG 1 0 0 rg 3 w BT /F1 28 Tf 2 Tr 1 0 0.6 1 10 25 Tm [(A) -250] TJ 4 Ts (A) Tj ET";
+    // The outlines keep the file's widths and type takes the font's, so both have to be the same here.
+    let bytes = crate::tests::reader_compat::text_pdf_with_widths("/ca 1 /CA 1", [690, 654, 730], content);
+    let read = |text_as| import_with_report(&bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document;
+    let (typed, outlined) = (read(TextAs::Text), read(TextAs::Outlines));
+    let looks = type_looks(&typed);
+    assert_eq!(looks.len(), 1);
+    assert_eq!(looks[0].3, [("stroke", 1.0)]);
+    assert_similar(&render_artboard(&typed), &render_artboard(&outlined), 4.0, 0.005);
+}
+
+#[test]
+fn a_stroke_stays_with_the_fill_of_its_show_over_an_earlier_opaque_word() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let content = "1 0 0 rg 0 0 1 RG 4 w BT /F1 40 Tf 0 Tr 1 0 0 1 10 30 Tm (A) Tj /G gs 0 1 0 rg 2 Tr 1 0 0 1 10 30 Tm (A) Tj ET";
+    for knockout in [true, false] {
+        let bytes = crate::tests::reader_compat::text_pdf_with(&format!("/ca 0.5 /CA 1 /TK {knockout}"), content);
+        let read = |text_as| import_with_report(&bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document;
+        let (typed, outlined) = (read(TextAs::Text), read(TextAs::Outlines));
+        let looks = type_looks(&typed);
+        assert_eq!(looks.len(), 2);
+        assert_eq!(looks[0].2, (true, false));
+        assert_eq!(looks[1].3, [("fill", 128.0 / 255.0), ("stroke", 1.0)]);
+        let (typed, outlined) = (render_artboard(&typed), render_artboard(&outlined));
+        assert!(outlined.ink() > 100, "the type is drawn");
+        assert_similar(&typed, &outlined, 4.0, 0.005);
+    }
+}
+
 /// A stroke goes only over a glyph filled with the same text: "AB" filled, its "A" stroked, then
 /// an "X" stroked where the "B" stands is type of its own, and the "B" stays unstroked (#8015).
 #[test]

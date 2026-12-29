@@ -10,6 +10,7 @@ use crate::{Color, ContourGradient};
 
 mod image;
 pub use image::{image_area, shown_area};
+mod inks;
 mod midpoints;
 pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
 mod spot;
@@ -449,18 +450,40 @@ pub struct GradientStop {
     /// looks; separations print the spot ink at `tint` and these plates. `None`: the ink alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plates: Option<[f32; 4]>,
+    /// What the tints of the linked spot ink are mixed from, when that isn't the ink's color
+    /// ([`Self::tint_source`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tints: Option<TintSource>,
+}
+
+/// The RGB color of a spot ink that a CMYK document shows in other CMYK values at 100%, as `.ai` files
+/// define one. Its tints are the RGB color mixed with white. A gradient stop keeps one
+/// ([`GradientStop::tints`]), and so does the document for each such spot swatch.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TintSource {
+    /// The color of the stop or swatch that the source goes with. One given another color has no source.
+    pub shown: Color,
+    /// The RGB color of the ink at 100%.
+    pub ink: Color,
 }
 
 impl GradientStop {
     /// An opaque, unlinked stop of `color` at `offset` with a centred midpoint.
     pub fn new(offset: f32, color: Color) -> Self {
-        Self { offset, color, opacity: 1.0, midpoint: 0.5, swatch: None, tint: 1.0, plates: None }
+        Self { offset, color, opacity: 1.0, midpoint: 0.5, swatch: None, tint: 1.0, plates: None, tints: None }
+    }
+    /// The color at 100% that the tints of the linked spot ink are mixed from, for a linked stop that
+    /// still has the color it was given one with ([`TintSource`]). A change of [`Self::swatch`] alone
+    /// keeps the source: [`Self::set_color`] takes it off.
+    pub fn tint_source(&self) -> Option<Color> {
+        self.tints.filter(|t| self.swatch.is_some() && t.shown == self.color && matches!(t.ink, Color::Rgb { .. })).map(|t| t.ink)
     }
     /// Give the stop `color`, linked to `link` (a global swatch and tint) or unlinked, without
-    /// process plates.
+    /// process plates or a [`TintSource`].
     pub fn set_color(&mut self, color: Color, link: Option<(String, f32)>) {
         self.color = color;
         self.plates = None;
+        self.tints = None;
         (self.swatch, self.tint) = match link {
             Some((n, t)) => (Some(n), t),
             None => (None, 1.0),
@@ -1522,8 +1545,24 @@ impl GradientGeom {
         self.keep_focal_from(&before);
     }
 
+    /// The shorter turn from gradient angle `from` to `to`, with angles in counterclockwise degrees.
+    /// Within a thousandth of a degree of a half turn, it takes the way whose halfway direction
+    /// points upward, or rightward when both halfway directions are level (a sine of at most 1e-4),
+    /// even if that way is slightly longer.
+    pub fn shorter_turn(from: f64, to: f64) -> f64 {
+        const HALF_TURN: f64 = 180.0 - 1e-3;
+        let turn = (to - from + 180.0).rem_euclid(360.0) - 180.0;
+        if turn.abs() < HALF_TURN {
+            return turn;
+        }
+        // The direction halfway. The other way round passes through the opposite one.
+        let (rise, run) = (from + turn / 2.0).to_radians().sin_cos();
+        let keep = if rise.abs() > 1e-4 { rise > 0.0 } else { run > 0.0 };
+        if keep { turn } else { turn - 360.0_f64.copysign(turn) }
+    }
+
     /// The placement of a `kind` gradient at `t` between this one (0) and `other` (1): the middle,
-    /// length and aspect between theirs, the vector turned the shorter way round, and the focal
+    /// length and aspect between theirs, the vector turned by [`Self::shorter_turn`], and the focal
     /// point between their places in the extent ellipses. A vector without length takes the other's
     /// direction. Between a conic and a mirrored one, the sweep turns over halfway.
     pub fn lerp(&self, other: &Self, kind: GradientKind, t: f64) -> Self {
@@ -1537,8 +1576,8 @@ impl GradientGeom {
             (false, true) => (v.atan2(), v.atan2()),
             _ => (u.atan2(), v.atan2()),
         };
-        let half = std::f64::consts::PI;
-        let turn = (to - from + half).rem_euclid(2.0 * half) - half;
+        // Vector angles run clockwise on the page, gradient angles counterclockwise.
+        let turn = -Self::shorter_turn(-from.to_degrees(), -to.to_degrees()).to_radians();
         let vector = Vec2::from_angle(from + turn * t) * mix(u.hypot(), v.hypot());
         let mut out = self.with_vector(kind, self.middle(kind).lerp(other.middle(kind), t), vector);
         out.aspect = mix(self.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { self.aspect } else { other.aspect });

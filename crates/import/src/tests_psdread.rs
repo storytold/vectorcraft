@@ -3,6 +3,7 @@
 
 use super::load::raster_image;
 use super::psdread::decode;
+use super::psdsource::{Part, PsdSource};
 use super::*;
 use vectorcraft_doc::ImageBlob;
 
@@ -13,9 +14,10 @@ include!("../../engine/src/tests/support/cmd/fileio/tests_psdread_import.rs");
 #[test]
 fn layered_tiff_resource_scan_respects_allocation_allowance() {
     let bytes = layered_tiff(&[240, 32, 16, 128], &[255, 255, 255, 255, 247, 143, 135, 255]);
-    let ((flat, _), tags) = vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(&bytes, 1 << 30).unwrap();
-    let flat = flat.to_rgb8();
-    let tags = tags.unwrap();
+    let tiff = vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(&bytes, 1 << 30).unwrap();
+    assert!(!tiff.cut_short);
+    let flat = tiff.image.0.to_rgb8();
+    let tags = tiff.photoshop.unwrap();
     let resources = tiff_resource(true, 2000, b"Path", &[1, 2, 3]);
     let recover = |layers: &[u8], resources: Option<&[u8]>, allowance| psdread::tiff_layer_transparency(&flat, layers, resources, allowance);
     let recovered = recover(&tags.layers, Some(&resources), 1 << 30).unwrap();
@@ -27,10 +29,61 @@ fn layered_tiff_resource_scan_respects_allocation_allowance() {
     assert!(recover(b"cut short", Some(&resources), 1 << 30).is_none());
 }
 
+/// The count of a compressed row says how far the next one is, not how much of it is read.
+#[test]
+fn a_row_count_of_many_bytes_reads_what_the_row_needs() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::{OpenFile, Source};
+    let count = 8usize << 20;
+    let dir = tempfile::tempdir().unwrap();
+    // Bytes that give no pixels may also come first, and are read then.
+    for (before, few) in [(0, true), (3 << 20, false)] {
+        let mut image = [&[0, 1][..], &(count as u32).to_be_bytes()].concat();
+        image.resize(6 + before, 0x80);
+        image.extend([3, 10, 20, 30, 40]);
+        image.resize(6 + count, 0x80);
+        let bytes = psd(2, 1, (4, 1), 8, 1, &[], &[], &[], &image);
+        let path = dir.path().join(format!("{before}.psb"));
+        std::fs::write(&path, &bytes).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&read);
+        let sink: ProgressSink = std::rc::Rc::new(move |done, _, _| seen.set(done));
+        let shown = scope(&CancelToken::new(), Some(sink), || decode(Source::File(&open), 1 << 30, naive)).unwrap();
+        let pixels: Vec<_> = shown.pixels().map(|p| p.0).collect();
+        assert_eq!(pixels, [10, 20, 30, 40].map(|v| [v, v, v, 255]), "{before} bytes first");
+        assert_eq!(read.get() < 3 << 20, few, "{} bytes read, {before} bytes first", read.get());
+    }
+}
+
+/// A profile too large to use is not held whole, and the file opens as it does from memory.
+#[test]
+fn a_profile_too_large_to_use_stays_on_disk() {
+    use vectorcraft_doc::cmyk::MAX_ICC;
+    use vectorcraft_doc::source::{OpenFile, Source};
+    let dir = tempfile::tempdir().unwrap();
+    for extra in [1, 2, 3, (8 << 20) + 1] {
+        // The block after the profile is still found.
+        let resources = [icc_resource(&vec![0; MAX_ICC + extra]), resource(1077, b"", &[7; 6])].concat();
+        let bytes = red_psd(&resources);
+        let path = dir.path().join(format!("{extra}.psd"));
+        std::fs::write(&path, &bytes).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        let file = PsdSource::from(Source::File(&open));
+        let (id, _, after) = super::psdread::resources(&file.header().unwrap().resources, false).nth(1).unwrap();
+        assert_eq!((id, after), (1077, &[7; 6][..]), "{extra} bytes past the limit");
+        let small = [icc_resource(&[]), resource(1077, b"", &[7; 6])].concat().len();
+        assert_eq!(file.header().unwrap().resources.len(), small + MAX_ICC + 2, "{extra} bytes past the limit");
+
+        let shown = |file: &PsdSource<'_>| super::psdread::decode_tagged(file, 1 << 30).map(|img| img.note);
+        assert_eq!(shown(&file), shown(&PsdSource::from(&bytes)), "{extra} bytes past the limit");
+    }
+}
+
 #[test]
 fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     let bytes = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));
-    assert!(super::psdread::decode_cmyk(&bytes, 24).unwrap().is_none());
+    assert!(super::psdread::decode_cmyk(&PsdSource::from(&bytes), 24).unwrap().is_none());
     assert_eq!(decode(&bytes, 24, naive).unwrap().into_raw(), [0, 0, 0, 255, 0, 0, 0, 255]);
     assert!(decode(&bytes, 1, naive).is_err());
 }
@@ -43,8 +96,9 @@ fn a_cmyk_psd_keeps_its_inks_within_the_current_limit() {
     let inks = |max: u64| vectorcraft_doc::with_max_raster_alloc(max, || raster_image(&file)).unwrap().blob.is_cmyk();
     assert!(inks(32));
     assert!(!inks(31));
-    assert!(super::psdread::opaque_cmyk(&file));
-    assert!(!super::psdread::opaque_cmyk(&psd(1, 1, (2, 1), 8, 1, &[], &[], &[], &raw(&[&[10, 200]]))));
+    assert!(super::psdread::opaque_cmyk(&PsdSource::from(&file)));
+    let gray = psd(1, 1, (2, 1), 8, 1, &[], &[], &[], &raw(&[&[10, 200]]));
+    assert!(!super::psdread::opaque_cmyk(&PsdSource::from(&gray)));
 }
 
 /// PSD files and their layers are refused as too large when there isn't enough memory for their
@@ -69,12 +123,12 @@ fn a_psd_without_the_memory_for_its_samples_is_refused() {
         assert_eq!(e.to_string(), "the image is too large to read", "compression {method}");
         let read = with_image_room(8, || raster_image(&file)).unwrap();
         assert_eq!(read.blob.cmyk().unwrap().data, [64, 128, 192, 32, 0, 255, 128, 255], "compression {method}");
-        let layer = |room| with_image_room(room, || super::psdread::layer_channel(&data, 8, 1, false, 8));
+        let layer = |room| with_image_room(room, || super::psdread::layer_channel(&Part::from(&data[..]), 8, 1, false, 8));
         assert_eq!(layer(7), Err("the image is too large to read".to_string()), "layer, compression {method}");
         assert_eq!(layer(8), Ok(samples.to_vec()), "layer, compression {method}");
         // The layer reader tries a plane again after a lack of memory, not after damaged data.
         assert!(super::psdread::no_memory(&layer(7).unwrap_err()), "compression {method}");
-        let cut = super::psdread::layer_channel(&data[..6], 8, 1, false, 8);
+        let cut = super::psdread::layer_channel(&Part::from(&data[..6]), 8, 1, false, 8);
         assert!(cut.is_err_and(|e| !super::psdread::no_memory(&e)), "compression {method}");
     }
     // Two gray pixels take 2 bytes, their RGBA pixels 8.
@@ -120,8 +174,9 @@ fn cmyk_psd_depth_and_compression_preserve_exact_samples() {
                 let expected: Vec<u8> =
                     values.iter().flat_map(|v| if depth == 8 { vec![255 - *v as u8] } else { (65535 - v).to_ne_bytes().to_vec() }).collect();
                 assert_eq!(decoded.data(), expected);
-                assert!(super::psdread::decode_cmyk(&bytes, 1).unwrap().is_none());
-                assert!(super::psdread::decode_cmyk(&bytes[..bytes.len() - data.len() + 2], 1 << 30).is_err());
+                assert!(super::psdread::decode_cmyk(&PsdSource::from(&bytes), 1).unwrap().is_none());
+                let cut = &bytes[..bytes.len() - data.len() + 2];
+                assert!(super::psdread::decode_cmyk(&PsdSource::from(cut), 1 << 30).is_err());
             }
         }
     }
@@ -331,7 +386,7 @@ fn unusable_profiles_leave_the_merged_image_untagged() {
 fn a_cmyk_file_with_tagged_transparency_is_not_read_as_opaque_inks() {
     let planes: [&[u8]; 5] = [&[255], &[255], &[255], &[255], &[128]];
     let file = |layers: &[u8]| psd(1, 5, (1, 1), 8, 4, &[], &[], layers, &raw(&planes));
-    let read = |f: &[u8]| super::psdread::decode_cmyk(f, 1 << 30).unwrap();
+    let read = |f: &[u8]| super::psdread::decode_cmyk(&PsdSource::from(f), 1 << 30).unwrap();
     assert!(read(&file(&tagged_layers(1, &[(b"8BIM", b"Mt32", &[])], false))).is_none());
     // The fifth channel of a file without the tag is a saved selection.
     assert!(read(&file(&tagged_layers(1, &[], false))).is_some());
@@ -419,7 +474,7 @@ fn a_cmyk_profile_that_cannot_convert_the_inks_is_noted() {
     let twice = "its tag table lists the `A2B0` tag more than once";
     for (icc, why) in [(b"\0\0\0\0not a profile".to_vec(), not), (repeated_tag_ink_profile(), twice), (large_and_repeated, twice)] {
         let bad = opaque(&icc);
-        let native = psdread::decode_cmyk(&bad, 1 << 30).unwrap().unwrap();
+        let native = psdread::decode_cmyk(&PsdSource::from(&bad), 1 << 30).unwrap().unwrap();
         let img = raster_image(&bad).unwrap();
         assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some()), (true, false));
         assert!(img.blob.bytes == plain.blob.bytes, "the image without a profile");

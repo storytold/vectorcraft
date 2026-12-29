@@ -1,5 +1,6 @@
 use crate::{
     VectorcraftApp,
+    field_grid::{LINE, button_row, field_pair, wide_field, wide_select, wide_text},
     file_asks::{self, Owner},
 };
 use craft::behavior::{ColumnKey, ColumnWidth, keyed};
@@ -8,21 +9,21 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, WrapWidth,
-    announce,
+    ActivateOn, Bind, CollectionEvent, ColumnSpec, Entry, FieldLayout, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _,
+    ShowContainer as _, Sizing, SpaceAction, TooltipSpec, WrapWidth, announce,
 };
 use craft::ui::dialog::Dialog;
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
-use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row, Stack};
-use craft::ui::list::ListRow;
+use craft::ui::list::{ListRow, ThumbPoints, ThumbSize};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::focus::{self, FocusTarget, Initial};
 use craft::ui::sections::Section;
 use craft::ui::table::Table;
 use craft::ui::text::{NumberField, TextField};
+use craft::ui::tile_grid::{Tile, TileGrid};
 use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_collection, face_detail};
 use vectorcraft_engine::font_export::GlyphFilter;
 #[cfg(test)]
@@ -30,8 +31,9 @@ use vectorcraft_engine::font_export::GlyphMetrics;
 use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
     MAX_FONT_FEATURE_FILE_BYTES, MAX_IMPORT_GLYPHS, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set,
-    character_set_coverage, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, proof_font,
-    require_saved_artboard_name_mapping, spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
+    character_set_coverage, check_saved_settings, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage,
+    kerning_pairs, proof_font, read_saved_settings, require_saved_artboard_name_mapping, spacing_csv, validate_character_set, validate_png_sample,
+    validate_web_sample, web_package,
 };
 use vectorcraft_engine::font_metric_guides::GuideSettings;
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
@@ -209,10 +211,9 @@ pub(crate) struct Studio {
     /// Whether the next frame announces the assignment result, also when the notice already shows the same text.
     #[serde(skip)]
     assigned_announce: bool,
+    /// Why the saved settings could not be read, with the cause on a second line, until these are saved.
     #[serde(skip)]
-    coverage_page: usize,
-    #[serde(skip)]
-    missing_page: usize,
+    unread: Option<String>,
     #[serde(skip)]
     pair: Option<(char, char)>,
     #[serde(skip)]
@@ -298,9 +299,11 @@ fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcr
     let mut changed = false;
     section(ui, tr("Unicode variation sequences"), |ui| {
         Text::new(tr("Name an alternate artboard glyph:A.alt. Leave the target name empty for the original glyph.")).show(ui);
-        TextField::new(tr("Variation base character (U+0041)"), Bind::bound(&mut studio.variation_base)).show(ui);
-        TextField::new(tr("Variation selector (U+FE00)"), Bind::bound(&mut studio.variation_selector)).show(ui);
-        TextField::new(tr("Alternate glyph name"), Bind::bound(&mut studio.variation_target)).show(ui);
+        field_pair(ui, "variation-sequence", |ui| {
+            pending_text(ui, tr("Variation base character (U+0041)"), &mut studio.variation_base);
+            pending_text(ui, tr("Variation selector (U+FE00)"), &mut studio.variation_selector);
+        });
+        pending_text(ui, tr("Alternate glyph name"), &mut studio.variation_target);
         if Button::new(tr("Set variation sequence")).show(ui).clicked() {
             let result = vectorcraft_engine::font_export::parse_variation_sequence(
                 &studio.variation_base,
@@ -328,10 +331,10 @@ fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcr
         }
         let mut remove = None;
         for (index, sequence) in studio.features.variation_sequences.iter().enumerate() {
-            ui.horizontal_wrapped(|ui| {
-                let pair = format!("U+{:04X} U+{:04X}", u32::from(sequence.base), u32::from(sequence.selector));
-                Text::new(format!("{pair}  {}", sequence.glyph.as_deref().unwrap_or_else(|| tr("Original glyph")))).show(ui);
-                if Button::new(format!("{} {pair}", tr("Remove"))).show(ui).clicked() {
+            let pair = format!("U+{:04X} U+{:04X}", u32::from(sequence.base), u32::from(sequence.selector));
+            let text = format!("{pair}  {}", sequence.glyph.as_deref().unwrap_or_else(|| tr("Original glyph")));
+            button_row(ui, ("variation-sequence", &pair), &text, |ui| {
+                if Button::new(format!("{} {pair}", tr("Remove"))).painted(tr("Remove")).show(ui).clicked() {
                     remove = Some(index);
                 }
             });
@@ -463,7 +466,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                         let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
                         for (component, name) in color.iter_mut().zip([tl_later!("Red"), tl_later!("Green"), tl_later!("Blue")]) {
-                            updated |= listed_number(ui, view, &format!("{} #{key}", tr(name)), component, 0..=255);
+                            updated |= listed_number(ui, view, [tr(name), &format!("{} #{key}", tr(name))], component, 0..=255);
                         }
                         if updated {
                             palette.retain(|code, _| !code.eq_ignore_ascii_case(key));
@@ -516,46 +519,52 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
     let mut changed = false;
     section(ui, tr("Linked glyph metrics"), |ui| {
         Text::new(tr("Linked values update when you set a link or select Update linked metrics.")).show(ui);
-        let target_label = tr("Target character");
-        Text::new(target_label).show(ui);
-        let target_field = TextField::new(target_label, Bind::bound(&mut studio.metric_character)).limit(None).escape_keeps().show(ui).response.id;
-        let target = studio.metric_link_target.unwrap_or(Metric::Advance);
-        let source = studio.metric_link_source_kind.unwrap_or(Metric::Advance);
+        let mut target_field = egui::Id::NULL;
         let entries = [Metric::Advance, Metric::Left, Metric::Right].map(|metric| Entry::new(metric, tr(metric_label(metric))));
-        studio.metric_link_target =
-            Some(Select::new(tr("Target metric"), Bind::given(target), &entries).show(ui).events.committed().copied().unwrap_or(target));
-        captioned_text(ui, tr("Source character"), &mut studio.metric_link_source);
-        studio.metric_link_source_kind =
-            Some(Select::new(tr("Source metric"), Bind::given(source), &entries).show(ui).events.committed().copied().unwrap_or(source));
-        ui.horizontal_wrapped(|ui| {
-            let label = tr("Scale");
-            Text::new(label).show(ui);
-            let mut scale = Some(studio.metric_link_scale.unwrap_or(1.0));
-            // A step is a twentieth; a typed scale keeps its decimals.
-            NumberField::new(label, Bind::bound(&mut scale)).range(-100.0..=100.0).step(0.05).typing_decimals(12).id_salt(("number", label)).show(ui);
-            // An emptied field keeps the scale.
-            studio.metric_link_scale = scale.or(studio.metric_link_scale);
-            captioned_number(ui, tr("Offset"), &mut studio.metric_link_offset, -16000..=16000);
+        field_pair(ui, "metric-link-target", |ui| {
+            target_field = wide_text(ui, tr("Target character"), 1, &mut studio.metric_character).0;
+            let target = studio.metric_link_target.unwrap_or(Metric::Advance);
+            studio.metric_link_target = Some(wide_select(ui, tr("Target metric"), &target, &entries).unwrap_or(target));
         });
-        if Button::new(tr("Set metric link")).show(ui).clicked() {
-            *action = Some("metric-link-set");
-        }
-        if Button::new(tr("Update linked metrics")).enabled(!studio.features.glyph_metric_links.is_empty()).show(ui).clicked() {
-            *action = Some("metric-link-update");
-        }
+        field_pair(ui, "metric-link-source", |ui| {
+            wide_text(ui, tr("Source character"), 1, &mut studio.metric_link_source);
+            let source = studio.metric_link_source_kind.unwrap_or(Metric::Advance);
+            studio.metric_link_source_kind = Some(wide_select(ui, tr("Source metric"), &source, &entries).unwrap_or(source));
+        });
+        field_pair(ui, "metric-link-amounts", |ui| {
+            let label = tr("Scale");
+            Field::new(label).layout(FieldLayout::Above).show(ui, |ui, _| {
+                let mut scale = Some(studio.metric_link_scale.unwrap_or(1.0));
+                // A step is a twentieth; a typed scale keeps its decimals.
+                let field = NumberField::new(label, Bind::bound(&mut scale)).range(-100.0..=100.0).step(0.05);
+                field.typing_decimals(12).id_salt(("number", label)).show(ui);
+                // An emptied field keeps the scale.
+                studio.metric_link_scale = scale.or(studio.metric_link_scale);
+            });
+            let label = tr("Offset");
+            Field::new(label).layout(FieldLayout::Above).show(ui, |ui, _| {
+                number_field(ui, label, &mut studio.metric_link_offset, -16000..=16000);
+            });
+        });
+        list_row(ui, "metric-link-buttons", |ui| {
+            if Button::new(tr("Set metric link")).show(ui).clicked() {
+                *action = Some("metric-link-set");
+            }
+            if Button::new(tr("Update linked metrics")).enabled(!studio.features.glyph_metric_links.is_empty()).show(ui).clicked() {
+                *action = Some("metric-link-update");
+            }
+        });
         let mut remove = None;
         for (&ch, links) in &studio.features.glyph_metric_links {
             for (metric, link) in [(Metric::Advance, &links.advance), (Metric::Left, &links.left), (Metric::Right, &links.right)] {
                 if let Some(link) = link {
-                    ui.push_id((ch, metric as u8), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let link_name = format!("{ch} {} = {} {}", tr(metric_label(metric)), link.glyph, tr(metric_label(link.metric)));
-                            Text::new(format!("{link_name} × {} + {}", link.scale, link.offset)).show(ui);
-                            let button = Button::new(format!("{} {link_name}", tr("Remove link"))).painted(tr("Remove link")).show(ui);
-                            if button.clicked() {
-                                remove = Some((ch, metric, button.has_focus()));
-                            }
-                        });
+                    let link_name = format!("{ch} {} = {} {}", tr(metric_label(metric)), link.glyph, tr(metric_label(link.metric)));
+                    let text = format!("{link_name} × {} + {}", link.scale, link.offset);
+                    button_row(ui, ("metric-link", ch, metric as u8), &text, |ui| {
+                        let button = Button::new(format!("{} {link_name}", tr("Remove link"))).painted(tr("Remove link")).show(ui);
+                        if button.clicked() {
+                            remove = Some((ch, metric, button.has_focus()));
+                        }
                     });
                 }
             }
@@ -748,6 +757,7 @@ impl Studio {
             other => other.to_string(),
         })?;
         self.saved = session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned();
+        self.unread = None;
         self.assign_use_names = false;
         Ok(())
     }
@@ -786,6 +796,47 @@ impl Studio {
         self.audit = None;
         self.master_view.clear();
         self.clear_specimen_notice();
+    }
+
+    /// The font settings of a drawing whose settings are `saved`, or the defaults when it has none. Settings that cannot be
+    /// read are the defaults too, with the reason in [`Self::unread`].
+    fn read(saved: Option<&serde_json::Value>) -> Studio {
+        let defaults = |unread| Studio { margin: 50, unread, ..Default::default() };
+        let Some(saved) = saved else { return defaults(None) };
+        read_saved_settings(saved).unwrap_or_else(|error| defaults(Some(error)))
+    }
+
+    /// Reads the settings `saved` in the drawing `uid` again after they changed there. A change of the glyph assignment
+    /// alone keeps the other settings of the window, saved or not.
+    fn follow_saved(&mut self, uid: Option<u64>, saved: Option<&serde_json::Value>) {
+        let read = Studio::read(saved);
+        let assigned = self.uid == uid && self.unread.is_none() && read.unread.is_none();
+        let before = self.saved.as_ref().and_then(serde_json::Value::as_object);
+        let after = saved.and_then(serde_json::Value::as_object);
+        let unaffected = |(key, _): &(&String, &serde_json::Value)| !matches!(key.as_str(), "sequence" | "autoSpace");
+        let same =
+            |(before, after): (&serde_json::Map<_, _>, &serde_json::Map<_, _>)| before.iter().filter(unaffected).eq(after.iter().filter(unaffected));
+        if assigned && before.zip(after).is_some_and(same) {
+            let setting = |settings: Option<&serde_json::Map<String, serde_json::Value>>, key: &str| settings.and_then(|s| s.get(key)).cloned();
+            if self.sequence == setting(before, "sequence").as_ref().and_then(serde_json::Value::as_str).unwrap_or("") {
+                self.sequence = read.sequence;
+            }
+            if self.auto_space == setting(before, "autoSpace").as_ref().and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                self.auto_space = read.auto_space;
+            }
+            self.suggestion = None;
+            self.assign_use_names = false;
+            self.live.restart();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.install.changed();
+        } else {
+            let before = std::mem::replace(self, read);
+            if before.uid == uid {
+                self.keep_window_state(before);
+            }
+        }
+        self.uid = uid;
+        self.saved = saved.cloned();
     }
 
     /// Settings read again from the drawing keep the window state, including its picture, pending preview job, letters,
@@ -919,6 +970,7 @@ impl Studio {
         // A field that took a value back removes only its own error, also when another one has the same text.
         self.kerning_classes.refused.clear();
         self.optical_masters.refused.clear();
+        self.localized_names.set_error = None;
         self.show_message = Some(Message::Error);
     }
 
@@ -1222,10 +1274,12 @@ impl Studio {
         Ok(())
     }
 
-    /// Whether the drawing holds all settings of the editor, the sample included: Save Settings has nothing to do.
+    /// Whether the drawing holds all settings of the editor, the sample included, in a form that a family collection can
+    /// use: Save Settings has nothing to do.
     fn settings_saved(&self) -> bool {
-        let sample = self.saved.as_ref().map(|saved| saved.get("sample").and_then(serde_json::Value::as_str).unwrap_or_default());
-        self.draft_saved() && sample == Some(self.sample.as_str())
+        let Some(saved) = &self.saved else { return false };
+        let sample = saved.get("sample").and_then(serde_json::Value::as_str).unwrap_or_default();
+        sample == self.sample && self.draft_saved() && check_saved_settings(saved).is_ok()
     }
 
     /// Whether the editor's settings that the exported faces use match the settings saved in the
@@ -1239,7 +1293,7 @@ impl Studio {
             })
         };
         let saved = self.saved.clone().and_then(|value| serde_json::from_value::<Studio>(value).ok());
-        saved.is_some_and(|saved| normalized(&saved) == normalized(self))
+        self.unread.is_none() && saved.is_some_and(|saved| normalized(&saved) == normalized(self))
     }
 
     /// Exports the open drawings of this family, with their saved settings, as one TTC or OTC file.
@@ -1490,33 +1544,14 @@ fn section_from<R>(ui: &mut egui::Ui, title: &str, open: bool, mut body: impl Fn
     Section::new(title.to_owned()).initially_open(open).id_salt(("section", title)).show(ui, |ui, _| body(ui));
 }
 
-/// A text field under its caption, which also names it. → whether the text changed.
-fn captioned_text(ui: &mut egui::Ui, caption: &str, value: &mut String) -> bool {
-    let before = value.clone();
-    Text::new(caption.to_owned()).show(ui);
-    TextField::new(caption.to_owned(), Bind::bound(&mut *value)).limit(None).escape_keeps().id_salt(("text", caption)).show(ui);
-    *value != before
+/// A text field like [`wide_text`] whose text a button applies: Escape puts back the text from before the edit.
+fn pending_text(ui: &mut egui::Ui, caption: &str, value: &mut String) {
+    wide_field(ui, caption, value, |field| field);
 }
 
-/// Two fields beside each other, each at least this wide in points.
-const FIELD_PAIR: [ColumnWidth; 2] = [ColumnWidth::fill_at_least(1., 170.), ColumnWidth::fill_at_least(1., 170.)];
-
-/// The two fields that `fields` shows, beside each other, or one under the other where the dialog is too narrow for both.
-fn field_pair(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut fields: impl FnMut(&mut egui::Ui)) {
-    Grid::new(&FIELD_PAIR).fill_width().cells(CellAlign::Top).id_salt(key).show(ui, |ui, _| fields(ui));
-}
-
-/// A text field of `lines` lines under its caption, as wide as its place. → its id, and whether the text changed.
-fn wide_text(ui: &mut egui::Ui, caption: &str, lines: usize, value: &mut String) -> (egui::Id, bool) {
-    let before = value.clone();
-    let mut id = egui::Id::NULL;
-    Stack::new().fill_width().id_salt(("wide-text", caption)).show(ui, |ui, _| {
-        Text::new(caption.to_owned()).show(ui);
-        let field = TextField::new(caption.to_owned(), Bind::bound(&mut *value)).limit(None).escape_keeps().sizing(Sizing::FillWidth);
-        let field = if lines > 1 { field.lines(lines).tab_inserts(false) } else { field };
-        id = field.show(ui).response.id;
-    });
-    (id, *value != before)
+/// One place of a [`field_pair`]: what `add` shows, one control under another.
+fn field_cell(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut add: impl FnMut(&mut egui::Ui)) {
+    Stack::new().fill_width().id_salt(("field-cell", key)).show(ui, |ui, _| add(ui));
 }
 
 /// A check box with its caption. → whether the value changed.
@@ -1580,16 +1615,17 @@ fn reveal_in_list(control: &egui::Response, view: egui::Rect) {
     }
 }
 
-/// A [`captioned_number`] in a [`control_list`] that shows its rows in `view`. → whether the value changed.
+/// A [`number_field`] named `label` after its `caption`, in a [`control_list`] that shows its rows in `view`. `label` also
+/// says what the row is for. → whether the value changed.
 fn listed_number<N: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     view: egui::Rect,
-    caption: &str,
+    [caption, label]: [&str; 2],
     value: &mut N,
     range: std::ops::RangeInclusive<N>,
 ) -> bool {
     Text::new(caption.to_owned()).show(ui);
-    let (field, changed) = number_field(ui, caption, value, range);
+    let (field, changed) = number_field(ui, label, value, range);
     reveal_in_list(&field, view);
     changed
 }
@@ -1599,13 +1635,8 @@ fn listed_number<N: egui::emath::Numeric>(
 /// below its bottom edge.
 const LEAST_DIALOG_WIDTH: f32 = 400.;
 
-/// The width under which a select with long entries takes the width of its dialog and cuts a longer face.
+/// The width under which a form shows its labels above its fields.
 const NARROW_SELECT: f32 = 360.;
-
-/// `select`, as wide as its widest entry, or as the dialog in a narrow dialog: an entry can hold a font's or a set's name.
-fn fitted_select<'a, T: craft::behavior::Value>(ui: &egui::Ui, select: Select<'a, T>) -> Select<'a, T> {
-    if ui.available_width() < NARROW_SELECT { select.sizing(Sizing::FillWidth) } else { select }
-}
 
 /// A slider with its number field under `caption`, which names both. → whether the value changed: a step past an end of
 /// the range leaves the value and is no change.
@@ -1630,7 +1661,8 @@ fn show_error_text(ui: &mut egui::Ui, text: String) -> egui::Response {
     Notice::new(Tone::Bad, text).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui).response
 }
 
-/// Scrolls the Create Font body `ui` to the control that took the focus, starting the frame after the focus moved.
+/// Scrolls the Create Font body `ui` to the control that took the focus, starting the frame after the focus moved. While
+/// a pointer button is down the scroll waits, so the control under the pointer stays there until the release.
 /// `pending` tracks the control until its full bounds are visible, including when an inner list scrolls it into view. A control on the
 /// body's layer belongs to the body when its visible bounds lie inside the body's clip or it is fully clipped. The
 /// body stops after one scroll if the control exceeds the viewport on either axis, or after an animation ends with
@@ -1656,6 +1688,13 @@ fn reveal_focused(ui: &mut egui::Ui, pending: &mut Option<FocusReveal>) {
         *pending = None;
         return;
     };
+    if pointer_in_use(ui) {
+        // The release of the button draws a frame, and the scroll starts in the one after it.
+        if ctx.input(|input| input.pointer.any_released()) {
+            ctx.request_repaint();
+        }
+        return;
+    }
     let (rect, visible) = (control.rect, control.interact_rect);
     if visible.contains_rect(rect.shrink(0.5)) {
         *pending = None;
@@ -1681,6 +1720,20 @@ fn reveal_focused(ui: &mut egui::Ui, pending: &mut Option<FocusReveal>) {
         reveal.last_attempt = Some(RevealAttempt { rect, visible, settles_at });
         ctx.request_repaint();
     }
+}
+
+/// Whether a pointer button is down or was released in this frame.
+fn pointer_in_use(ui: &egui::Ui) -> bool {
+    ui.input(|input| input.pointer.any_down() || input.pointer.any_released())
+}
+
+/// Whether `id` is a command that reads, checks or makes a font of a drawing. The errors of these commands have a detail
+/// line that [`error_text`] keeps as it is.
+pub(crate) fn is_font_command(id: &str) -> bool {
+    id.strip_prefix("document.").is_some_and(|name| {
+        let name = name.to_ascii_lowercase();
+        ["font", "glyph", "kern"].iter().any(|word| name.contains(word)) || id == vectorcraft_engine::cmd::fontfromart::ADD
+    })
 }
 
 /// The text of a panel error or notice in `lang`: its first line, by its message row or its plain row, then its detail
@@ -1722,13 +1775,9 @@ fn coverage_ui(
     let mut jump = None;
     let mut add = None;
     section(ui, tr("Glyph coverage"), |ui| {
-        let label = tr("Characters to check");
-        Text::new(label).show(ui);
-        let before = studio.coverage.clone();
-        let coverage_input = TextField::new(label, Bind::bound(&mut studio.coverage)).limit(None).escape_keeps().show(ui).response.id;
-        if studio.coverage != before {
+        let (coverage_input, edited) = wide_text(ui, tr("Characters to check"), 1, &mut studio.coverage);
+        if edited {
             studio.character_set = 0;
-            studio.missing_page = 0;
         }
         character_sets_ui(ui, studio, ui_language, coverage_input);
         let glyphs = match mapping.get_or_init(|| glyph_artboards(doc, &studio.sequence)) {
@@ -1755,51 +1804,110 @@ fn coverage_ui(
             if let Some(reason) = unavailable {
                 Notice::new(Tone::Neutral, error_text(ui_language, reason)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             }
-            let mut too_many = missing.len() > MAX_ADDED_GLYPH_ARTBOARDS;
-            if too_many {
-                Text::new(tr("Check at most 1,000 missing characters to add them all at once.")).show(ui);
+            let too_many = if missing.len() > MAX_ADDED_GLYPH_ARTBOARDS {
+                Some(tr("Check at most 1,000 missing characters to add them all at once."))
             } else if unavailable.is_none() && glyphs.len() + missing.len() > MAX_MAPPED_GLYPHS {
-                too_many = true;
-                Text::new(tr("Adding all missing characters would map more than 65,000 glyphs.")).show(ui);
+                Some(tr("Adding all missing characters would map more than 65,000 glyphs."))
+            } else {
+                None
+            };
+            if let Some(reason) = too_many {
+                Text::new(reason).show(ui);
             }
-            if Button::new(tr("Add all missing artboards")).enabled(unavailable.is_none() && !too_many).show(ui).clicked() {
+            let refusal = unavailable.map(|reason| error_text(ui_language, reason));
+            let dimmed = refusal.clone().or_else(|| too_many.map(str::to_owned));
+            if button_unless(tr("Add all missing artboards"), dimmed).show(ui).clicked() {
                 studio.add_all_missing = true;
                 // The button goes away once nothing is missing.
                 focus::request(ui.ctx(), FocusTarget::Id(coverage_input));
             }
-            ui.push_id("missing-glyphs", |ui| {
-                let page = glyph_page(ui, missing.len(), &mut studio.missing_page, ui_language);
-                ui.horizontal_wrapped(|ui| {
-                    for &ch in &missing[page] {
-                        if glyph_button(ui, ch, tr("Add glyph artboard"), unavailable.is_none()).clicked() {
-                            add = Some(ch);
-                            focus::request(ui.ctx(), FocusTarget::Id(coverage_input));
-                        }
-                    }
-                });
-            });
+            let list = GlyphList { name: tr("Missing glyphs"), action: tr("Add glyph artboard"), glyphs: &missing, refusal };
+            // Each list of characters keeps its own scroll position, and a new one starts at its first row.
+            add = ui.push_id(("missing-glyphs", required), |ui| list.show(ui, &mut studio.reveal)).inner;
+            if add.is_some() && missing.len() == 1 {
+                // The list goes away once nothing is missing.
+                focus::request(ui.ctx(), FocusTarget::Id(coverage_input));
+            }
         }
-        let matching = filtered_glyphs_ui(ui, studio, glyphs, ui_language);
-        ui.push_id("font-glyphs", |ui| {
-            let page = glyph_page(ui, matching.len(), &mut studio.coverage_page, ui_language);
-            ui.horizontal_wrapped(|ui| {
-                for &(ch, index) in &matching[page] {
-                    if glyph_button(ui, ch, tr("Go to glyph artboard"), true).clicked() {
-                        jump = Some(index);
-                    }
-                }
-            });
-        });
+        let (matching, boards): (Vec<_>, Vec<_>) = filtered_glyphs_ui(ui, studio, glyphs, ui_language).into_iter().unzip();
+        if !matching.is_empty() {
+            let list = GlyphList { name: tr("Glyph artboards"), action: tr("Go to glyph artboard"), glyphs: &matching, refusal: None };
+            let shown = ("font-glyphs", &studio.coverage_filter, studio.glyph_filter);
+            let picked = ui.push_id(shown, |ui| list.show(ui, &mut studio.reveal)).inner;
+            jump = picked.and_then(|picked| matching.iter().position(|&ch| ch == picked)).map(|at| boards[at]);
+        }
         show_set_coverage(ui, glyphs, &studio.character_sets, ui_language);
     });
     (jump, add)
 }
 
+/// The rows of a [`GlyphList`] in sight before it scrolls.
+const GLYPH_ROWS: u16 = 4;
+
+/// The side of the picture of a tile in a [`GlyphList`], in points, which has room for a code point of six digits below it.
+const GLYPH_SIDE: u16 = 52;
+
+/// A list of characters as tiles, which scrolls past [`GLYPH_ROWS`] rows. A click on a tile, Enter or Space does the action.
+struct GlyphList<'a> {
+    /// What a screen reader calls the list.
+    name: &'a str,
+    /// What a click on a tile does.
+    action: &'a str,
+    glyphs: &'a [char],
+    /// Why the action cannot be done, which dims the tiles.
+    refusal: Option<String>,
+}
+
+impl craft::behavior::DisplayOrder<char> for GlyphList<'_> {
+    fn len(&self) -> usize {
+        self.glyphs.len()
+    }
+
+    fn key(&self, at: usize) -> char {
+        self.glyphs[at]
+    }
+
+    fn text(&self, at: usize) -> Option<std::borrow::Cow<'_, str>> {
+        Some(self.glyphs[at].to_string().into())
+    }
+
+    fn enabled(&self, _: usize) -> bool {
+        self.refusal.is_none()
+    }
+}
+
+impl craft::behavior::ItemSource<char> for GlyphList<'_> {}
+
+impl GlyphList<'_> {
+    /// Shows the list. `reveal` is the control the body scrolls to: a click that gives the list the focus does not scroll
+    /// it, so a second click lands on the same tile. → the character whose tile was activated.
+    fn show(&self, ui: &mut egui::Ui, reveal: &mut Option<FocusReveal>) -> Option<char> {
+        let grid = TileGrid::<char>::new(self.name.to_owned()).activate(ActivateOn::Click).space(SpaceAction::ActivateLead);
+        let grid = grid.thumb_size(ThumbSize::Custom(ThumbPoints::new(GLYPH_SIDE))).max_rows(GLYPH_ROWS);
+        let out = grid.show_items(ui, self, &mut |&ch, _| {
+            let tip = TooltipSpec::new(self.action.to_owned());
+            let tip = if let Some(reason) = &self.refusal { tip.disabled_text(reason.clone()) } else { tip };
+            let tile = Tile::new(format!("U+{:04X}", u32::from(ch))).glyph(ch.to_string());
+            tile.accessible_name(format!("{} {}", glyph_label(ch), self.action)).tooltip(tip).enabled(self.refusal.is_none())
+        });
+        if pointer_in_use(ui) && reveal.as_ref().is_some_and(|reveal| reveal.id == out.response.response.id) {
+            *reveal = None;
+        }
+        out.response.events.into_iter().find_map(|event| match event {
+            CollectionEvent::Activate(ch) => Some(ch),
+            _ => None,
+        })
+    }
+}
+
+/// The button `label`, dimmed when there is a `refusal`, which its tooltip shows.
+fn button_unless(label: &str, refusal: Option<String>) -> Button<'static> {
+    let button = Button::new(label.to_owned()).enabled(refusal.is_none());
+    if let Some(reason) = refusal { button.tooltip(TooltipSpec::new(reason.clone()).disabled_text(reason)) } else { button }
+}
+
 fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, usize)], ui_language: crate::i18n::Lang) -> Vec<(char, usize)> {
     let tr = |message: &'static str| crate::i18n::tr(ui_language, message);
-    if captioned_text(ui, tr("Find a glyph by character or code point"), &mut studio.coverage_filter) {
-        studio.coverage_page = 0;
-    }
     let entries = [
         (GlyphFilter::All, tl_later!("All glyph artboards")),
         (GlyphFilter::EmptyOutline, tl_later!("Empty outlines")),
@@ -1813,12 +1921,10 @@ fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, u
         (GlyphFilter::WeightMastersClear, tl_later!("Weight master families without findings")),
     ]
     .map(|(filter, label)| Entry::new(filter, tr(label)));
-    let filters = Select::new(tr("Filter glyph artboards"), Bind::given(studio.glyph_filter), &entries);
-    if let Some(&picked) = fitted_select(ui, filters).show(ui).events.committed()
-        && picked != studio.glyph_filter
-    {
+    wide_text(ui, tr("Find a glyph by character or code point"), 1, &mut studio.coverage_filter);
+    // Two of the entries differ only after half of the dialog's width, so the select takes all of it.
+    if let Some(picked) = wide_select(ui, tr("Filter glyph artboards"), &studio.glyph_filter, &entries) {
         studio.glyph_filter = picked;
-        studio.coverage_page = 0;
     }
     let audit = studio.audit.as_ref().map(|(_, audit)| audit);
     let characters = match studio.glyph_filter.characters(glyphs, &studio.features, audit) {
@@ -1860,7 +1966,6 @@ fn pick_character_set(studio: &mut Studio, picked: usize) {
         picked.checked_sub(CHARACTER_SETS.len() + 1).and_then(|index| studio.character_sets.keys().nth(index)).cloned().unwrap_or_default();
     if let Some(characters) = characters {
         studio.coverage = characters;
-        studio.missing_page = 0;
     }
 }
 
@@ -1901,27 +2006,33 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
     if studio.character_set >= entries.len() {
         studio.character_set = 0;
     }
-    let sets = Select::new(tr("Character set"), Bind::given(studio.character_set), &entries);
-    if let Some(&picked) = fitted_select(ui, sets).show(ui).events.committed() {
+    if let Some(picked) = wide_select(ui, tr("Character set"), &studio.character_set, &entries) {
         pick_character_set(studio, picked);
     }
-    let label = tr("Character set name");
-    Text::new(label).show(ui);
-    TextField::new(label, Bind::bound(&mut studio.character_set_name)).show(ui);
+    pending_text(ui, tr("Character set name"), &mut studio.character_set_name);
     let name = studio.character_set_name.trim();
     let exists = studio.character_sets.contains_key(name);
     let checked = validate_character_set(name, &studio.coverage);
     if let (Err(error), false) = (&checked, name.is_empty()) {
         Text::new(error_text(lang, error)).show(ui);
     }
-    let valid = (exists || studio.character_sets.len() < MAX_CUSTOM_CHARACTER_SETS) && checked.is_ok();
+    let refusal = if name.is_empty() {
+        Some(tr("Enter a name for the character set.").to_owned())
+    } else if let Err(error) = &checked {
+        Some(error_text(lang, error))
+    } else if !exists && studio.character_sets.len() >= MAX_CUSTOM_CHARACTER_SETS {
+        Some(error_text(lang, "Save at most 32 custom character sets."))
+    } else {
+        None
+    };
     let custom = studio.character_set > CHARACTER_SETS.len();
+    let not_custom = (!custom).then(|| tr("Select a custom character set to remove.").to_owned());
     ui.horizontal_wrapped(|ui| {
         let save = if exists { tr("Replace character set") } else { tr("Save as character set") };
-        if Button::new(save).enabled(valid).show(ui).clicked() {
+        if button_unless(save, refusal).show(ui).clicked() {
             save_character_set(studio);
         }
-        if Button::new(tr("Remove character set")).enabled(custom).show(ui).clicked() {
+        if button_unless(tr("Remove character set"), not_custom).show(ui).clicked() {
             remove_character_set(studio);
             // The button is disabled once Typed characters is selected.
             focus::request(ui.ctx(), FocusTarget::Id(characters_field));
@@ -2040,25 +2151,30 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
             studio.pair = choices.first().copied();
         }
         let entries: Vec<_> = choices.into_iter().map(|(a, b)| Entry::new(Some((a, b)), format!("{a}{b}"))).collect();
-        if let Some(picked) = Select::new(tr("Kerning pair"), Bind::given(studio.pair), &entries).show(ui).events.committed().copied() {
-            studio.pair = picked;
-        }
-        let Some((left, right)) = studio.pair else { return };
-        let index = pairs.iter().position(|&(a, b, _)| a == left && b == right);
-        // A pair without an adjustment of its own has that of its classes.
-        let by_class = || studio.features.kerning_classes.adjustment(left, right);
-        let mut delta = index.map(|i| pairs[i].2).or_else(by_class).unwrap_or(0);
-        // Each pair has a field of its own, so a number being typed is not carried to another pair.
-        let edited = ui.push_id((left, right), |ui| captioned_number(ui, tr("Kerning adjustment in font units"), &mut delta, i16::MIN..=i16::MAX));
-        if edited.inner {
-            if let Some(index) = index {
-                pairs[index].2 = delta;
-            } else {
-                pairs.push((left, right, delta));
+        field_pair(ui, "kerning-pair", |ui| {
+            if let Some(picked) = wide_select(ui, tr("Kerning pair"), &studio.pair, &entries) {
+                studio.pair = picked;
             }
-            studio.pairs = pairs.iter().map(|(a, b, value)| format!("{a}{b} {value}")).collect::<Vec<_>>().join(", ");
-            changed = true;
-        }
+            let Some((left, right)) = studio.pair else { return };
+            let index = pairs.iter().position(|&(a, b, _)| a == left && b == right);
+            // A pair without an adjustment of its own has that of its classes.
+            let by_class = || studio.features.kerning_classes.adjustment(left, right);
+            let mut delta = index.map(|i| pairs[i].2).or_else(by_class).unwrap_or(0);
+            let mut edited = false;
+            // Each pair has a field of its own, so a number being typed is not carried to another pair.
+            field_cell(ui, (left, right), |ui| {
+                edited |= captioned_number(ui, tr("Kerning adjustment in font units"), &mut delta, i16::MIN..=i16::MAX);
+            });
+            if edited {
+                if let Some(index) = index {
+                    pairs[index].2 = delta;
+                } else {
+                    pairs.push((left, right, delta));
+                }
+                studio.pairs = pairs.iter().map(|(a, b, value)| format!("{a}{b} {value}")).collect::<Vec<_>>().join(", ");
+                changed = true;
+            }
+        });
     });
     changed
 }
@@ -2130,36 +2246,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     let saved = st.and_then(|st| st.doc.unknown.get(KEY));
     if s.uid != uid || saved != s.saved.as_ref() {
-        let before = s.saved.as_ref().and_then(serde_json::Value::as_object);
-        let after = saved.and_then(serde_json::Value::as_object);
-        let unaffected = |(key, _): &(&String, &serde_json::Value)| !matches!(key.as_str(), "sequence" | "autoSpace");
-        let only_assignment_settings =
-            s.uid == uid && before.zip(after).is_some_and(|(before, after)| before.iter().filter(unaffected).eq(after.iter().filter(unaffected)));
-        if only_assignment_settings {
-            let previous = before.and_then(|settings| settings.get("sequence")).and_then(serde_json::Value::as_str).unwrap_or("");
-            if s.sequence == previous {
-                s.sequence = after.and_then(|settings| settings.get("sequence")).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
-            }
-            let fitted_spacing = |settings: Option<&serde_json::Map<String, serde_json::Value>>| {
-                settings.and_then(|settings| settings.get("autoSpace")).and_then(serde_json::Value::as_bool).unwrap_or(false)
-            };
-            if s.auto_space == fitted_spacing(before) {
-                s.auto_space = fitted_spacing(after);
-            }
-            s.suggestion = None;
-            s.assign_use_names = false;
-            s.live.restart();
-            #[cfg(not(target_arch = "wasm32"))]
-            s.install.changed();
-        } else {
-            let read = saved.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| Studio { margin: 50, ..Default::default() });
-            let before = std::mem::replace(&mut s, read);
-            if before.uid == uid {
-                s.keep_window_state(before);
-            }
-        }
-        s.uid = uid;
-        s.saved = saved.cloned();
+        s.follow_saved(uid, saved);
         // The canvas is drawn before this window, with the metric guides of the settings it had until now.
         ctx.request_repaint();
     }
@@ -3582,9 +3669,154 @@ mod tests {
                 doc.unknown.insert(KEY.into(), serde_json::json!({"sequence": "A"}));
             }
             let (panel, _) = coverage_panel(app, Studio { coverage: "AB".into(), ..Default::default() });
-            assert!(panel.enabled_role("A  U+0041 Go to glyph artboard", Role::BUTTON));
-            assert_eq!(panel.enabled_role("B  U+0042 Add glyph artboard", Role::BUTTON), !disabled);
+            assert!(panel.enabled_role("A  U+0041 Go to glyph artboard", Role::LIST_ITEM));
+            assert_eq!(panel.enabled_role("B  U+0042 Add glyph artboard", Role::LIST_ITEM), !disabled);
+            assert!(!panel.painted("U+0042").is_empty(), "the tile shows its code point");
         }
+    }
+
+    /// A long list of glyphs scrolls in place of showing pages, and a click on a tile does its action.
+    #[test]
+    fn glyph_coverage_lists_scroll_and_take_clicks() -> Result<(), String> {
+        let (mut panel, action) = coverage_panel(app_with_artboards(&[]), Studio { sample: ('B'..='z').collect(), ..Default::default() });
+        assert!(!panel.shows("Next page") && !panel.shows("Previous page"));
+        let (first, last) = ("B  U+0042 Add glyph artboard", "z  U+007A Add glyph artboard");
+        assert!(!panel.shows(last), "the list shows its first rows");
+        let at = panel.rect(first).center();
+        panel.click(first);
+        assert_eq!(action.take(), (None, Some('B')));
+        panel.scroll_at(at, -4000.);
+        panel.end_wheel();
+        panel.frame();
+        panel.click(last);
+        assert_eq!(action.take(), (None, Some('z')));
+        panel.click("A  U+0041 Go to glyph artboard");
+        assert_eq!(action.take(), (Some(0), None));
+        assert!(!panel.shows(first), "the list stays where it was scrolled to");
+        panel.app().ui.font_studio.as_mut().ok_or("Font Studio is closed")?.sample = ('B'..='y').collect();
+        panel.frame();
+        panel.frame();
+        assert!(panel.shows(first), "the list of other characters starts at its first row");
+        Ok(())
+    }
+
+    #[test]
+    fn too_many_missing_glyphs_disable_only_the_bulk_button() {
+        let coverage = std::iter::once('B').chain(('\u{4e00}'..).take(MAX_ADDED_GLYPH_ARTBOARDS)).collect();
+        let (mut panel, action) = coverage_panel(app_with_artboards(&[]), Studio { coverage, ..Default::default() });
+        assert!(!panel.enabled("Add all missing artboards"));
+        let tile = "B  U+0042 Add glyph artboard";
+        assert!(panel.enabled_role(tile, craft::ui::contract::Role::LIST_ITEM));
+        panel.click(tile);
+        assert_eq!(action.take(), (None, Some('B')));
+    }
+
+    /// Saved settings that the window can read but a family collection cannot use can be saved again unchanged.
+    #[test]
+    fn settings_a_collection_cannot_use_can_be_saved() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        app.run("document.setFontSettings", serde_json::json!({"family": "Kept"}))?;
+        let saved = app.session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned().ok_or("no settings")?;
+        let studio = |saved: serde_json::Value| {
+            let mut studio = Studio::default();
+            studio.follow_saved(None, Some(&saved));
+            studio
+        };
+        assert!(studio(saved.clone()).settings_saved());
+        for (key, value) in [("baseline", serde_json::Value::Null), ("other", true.into())] {
+            let mut changed = saved.clone();
+            changed[key] = value;
+            assert!(!studio(changed).settings_saved(), "{key}");
+        }
+        Ok(())
+    }
+
+    /// A click on a glyph that the settings show only in part goes to its artboard, though the list takes the focus.
+    #[test]
+    fn a_click_on_a_partly_visible_glyph_list_is_not_lost() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[]);
+        app.ui.font_studio = Some(Studio::default());
+        let picked = std::rc::Rc::new(std::cell::Cell::new(None));
+        let asked = picked.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            let Some(studio) = app.ui.font_studio.as_mut() else { return };
+            let glyphs: Vec<char> = ('A'..='z').collect();
+            egui::ScrollArea::vertical().max_height(160.).animated(false).show(ui, |ui| {
+                ui.add_space(100.);
+                let list = GlyphList { name: "Glyph artboards", action: "Go to glyph artboard", glyphs: &glyphs, refusal: None };
+                if let Some(ch) = list.show(ui, &mut studio.reveal) {
+                    asked.set(Some(ch));
+                }
+                reveal_focused(ui, &mut studio.reveal);
+            });
+        });
+        panel.room(egui::vec2(640., 600.)).frame();
+        let tile = panel.rect("A  U+0041 Go to glyph artboard");
+        let at = egui::pos2(tile.center().x, tile.top() + 10.);
+        panel.drag_hold_between(at, at);
+        for _ in 0..3 {
+            panel.frame();
+        }
+        assert_eq!(panel.rect("A  U+0041 Go to glyph artboard"), tile, "the tile stays under the pressed pointer");
+        panel.release();
+        panel.frame();
+        assert_eq!(picked.get(), Some('A'));
+        assert_eq!(panel.rect("A  U+0041 Go to glyph artboard"), tile, "a second click lands on the same tile");
+    }
+
+    /// Saved settings that cannot be read show why. The window has the defaults then, and a save replaces the saved ones.
+    #[test]
+    fn unreadable_saved_settings_show_the_reason_until_a_save() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        use vectorcraft_engine::font_export::UNREADABLE_SETTINGS;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[]);
+        app.run("document.setFontSettings", serde_json::json!({"family": "Kept", "margin": 70}))?;
+        app.run("type.createFont", serde_json::json!({}))?;
+        let set = |panel: &Panel, value: serde_json::Value| {
+            if let Some(state) = panel.app().session.active_mut() {
+                std::sync::Arc::make_mut(&mut state.doc).unknown.insert(KEY.into(), value);
+            }
+        };
+        let unread = |panel: &Panel| panel.app().ui.font_studio.as_ref().and_then(|studio| studio.unread.clone());
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        assert_eq!(unread(&panel), None);
+        let cases = [
+            serde_json::json!({"family": "Kept", "margin": "wide"}),
+            // Only the sequence differs from the settings before it.
+            serde_json::json!({"family": "Kept", "margin": "wide", "sequence": 5}),
+            serde_json::json!(["Kept"]),
+            serde_json::json!({"family": "Kept", "features": []}),
+        ];
+        for value in cases {
+            set(&panel, value);
+            panel.frame();
+            panel.frame();
+            let reason = unread(&panel).ok_or("the settings were read")?;
+            assert!(reason.starts_with(UNREADABLE_SETTINGS), "{reason}");
+            assert!(panel.shows(&error_text(crate::i18n::Lang::EN, &reason)));
+            assert_eq!(panel.app().ui.font_studio.as_ref().map(|studio| studio.margin), Some(50));
+        }
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.family = "New".into();
+        }
+        panel.frame();
+        font_action(&mut panel, "Save Settings");
+        panel.frame();
+        assert_eq!(unread(&panel), None);
+        assert_eq!(
+            panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).map(|saved| saved["family"].clone()),
+            Some("New".into())
+        );
+        panel.app().run("edit.undo", serde_json::json!({}))?;
+        panel.frame();
+        assert!(unread(&panel).is_some(), "undo brings back the settings that cannot be read");
+        Ok(())
     }
 
     #[test]
@@ -3650,10 +3882,9 @@ mod tests {
 
     #[test]
     fn character_set_picker_checks_built_in_and_custom_sets() {
-        let mut studio = Studio { coverage: "xyz".into(), missing_page: 3, ..Default::default() };
+        let mut studio = Studio { coverage: "xyz".into(), ..Default::default() };
         pick_character_set(&mut studio, 6);
         assert_eq!(studio.coverage, "0123456789");
-        assert_eq!(studio.missing_page, 0);
         studio.character_sets.insert("Mine".into(), ".,".into());
         pick_character_set(&mut studio, CHARACTER_SETS.len() + 1);
         assert_eq!(studio.coverage, ".,");
@@ -3772,6 +4003,7 @@ mod tests {
         panel.advance(1.);
         panel.frame();
         assert!(!panel.enabled("Assign characters"), "no characters entered");
+        assert!(panel.shows("Selected artboards: 2. Characters entered: 0."));
         let notice = "Assigning checks fitted advances with the saved margin and baseline. Save Settings to check with the values shown.";
         assert!(!panel.shows(notice));
         if let Some(studio) = panel.app().ui.font_studio.as_mut() {
@@ -3868,26 +4100,40 @@ mod tests {
         let d = add_glyph_artboard(&mut app, 'D', false)?;
         let (mut panel, action) = coverage_panel(app, Studio { coverage: "ABCD".into(), ..Default::default() });
 
-        let add_b = "B  U+0042 Add glyph artboard";
-        panel.focus(add_b);
-        assert!(panel.focused(add_b));
-        add_glyph_artboard(&mut panel.app(), 'B', false)?;
-        panel.frame();
-        let c_inherited_focus = panel.focused("C  U+0043 Add glyph artboard");
-        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-        let after_addition = action.take();
-
         let go_to_d = "D  U+0044 Go to glyph artboard";
         panel.focus(go_to_d);
         assert!(panel.focused(go_to_d));
         add_glyph_artboard(&mut panel.app(), 'C', false)?;
         panel.frame();
-        let d_kept_focus = panel.focused(go_to_d);
+        assert!(panel.focused(go_to_d), "Go to D lost focus when C entered the list before it");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-        assert!(!c_inherited_focus, "C inherited focus from the removed Add B button");
-        assert_eq!(after_addition, (None, None));
-        assert!(d_kept_focus, "Go to D lost focus when C entered the list before it");
-        assert_eq!(action.get(), (Some(d), None));
+        assert_eq!(action.take(), (Some(d), None));
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        assert_eq!(action.take(), (Some(d), None));
+
+        // Adding the last missing character removes the list, so the focus goes to the characters.
+        let add_b = "B  U+0042 Add glyph artboard";
+        panel.focus(add_b);
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(action.take(), (None, Some('B')));
+        add_glyph_artboard(&mut panel.app(), 'B', false)?;
+        panel.frame();
+        assert_eq!(panel.focus_name().as_deref(), Some("Characters to check"));
+        Ok(())
+    }
+
+    /// Enter adds one missing character after another: the focus goes on to the one that takes the place of the added one.
+    #[test]
+    fn adding_a_missing_glyph_keeps_the_focus_in_the_list() -> Result<(), String> {
+        let (mut panel, action) = coverage_panel(app_with_artboards(&[]), Studio { coverage: "ABCD".into(), ..Default::default() });
+        panel.focus("B  U+0042 Add glyph artboard");
+        for ch in ['B', 'C'] {
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert_eq!(action.take(), (None, Some(ch)));
+            add_glyph_artboard(&mut panel.app(), ch, false)?;
+            panel.frame();
+        }
+        assert!(panel.focused("D  U+0044 Add glyph artboard"));
         Ok(())
     }
 
@@ -4135,12 +4381,22 @@ mod tests {
         let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
         assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 });
         assert_eq!(studio.features.glyph_metric_links.len(), 1);
+        for (field, value) in [("Scale", "1.5"), ("Offset", "20")] {
+            panel.click_role(field, craft::ui::contract::Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(value);
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        }
+        panel.click("Set metric link");
+        panel.frame();
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
+        assert_eq!(studio.features.glyph_metrics[&'B'].advance, 920, "1.5 times the advance of A, plus 20");
         panel.click("Update linked metrics");
         panel.frame();
         font_action(&mut panel, "Save Settings");
         let saved = panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned().ok_or("Missing saved settings")?;
         let reopened: Studio = serde_json::from_value(saved).map_err(|error| error.to_string())?;
-        assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 600);
+        assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 920);
         assert_eq!(reopened.features.glyph_metric_links, studio.features.glyph_metric_links);
         Ok(())
     }
@@ -5547,8 +5803,7 @@ mod tests {
         panel.frame();
 
         for (first, last) in [("Move A layer 1 up", "Move A layer 1 down"), ("Red #FF0000", "Blue #FF0000")] {
-            let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
-            assert!(top(last) > top(first), "{last} wraps below {first}");
+            assert!(panel.rect(last).top() > panel.rect(first).top(), "{last} wraps below {first}");
         }
 
         // The last field is in the last line. The section around the list has no scroll that could show the rest of it.
@@ -5561,8 +5816,7 @@ mod tests {
         // A new color's row goes above the focused field's row.
         panel.app().ui.font_studio.as_mut().unwrap().features.layers = "A=B#FF0000+B#0066FF".into();
         panel.frame();
-        let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
-        assert!(top("Red #0066FF") < top("Red #FF0000"), "the new color's row is above");
+        assert!(panel.rect("Red #0066FF").top() < panel.rect("Red #FF0000").top(), "the new color's row is above");
         assert!(panel.focused(blue), "{blue} keeps the focus when a row is added above its row");
     }
 

@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::Brush;
-use vectorcraft_color::swatch::{REGISTRATION, registration};
+use vectorcraft_color::swatch::{InkColor, REGISTRATION, registration};
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::swatches::walk_with_masks;
@@ -51,7 +51,7 @@ use crate::session::{each_text_where, remeasure_tree};
 
 mod cut_out;
 
-pub(in crate::cmd) use cut_out::with_used_resources;
+pub(in crate::cmd) use cut_out::cut_to_layers;
 
 /// A resource kind objects refer to (graphic styles by id, the others by name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,6 +88,8 @@ enum Ref<'a> {
     Name(Res, &'a str),
     /// Text in a plug-in effect setting.
     Setting(&'a str),
+    /// The art of a plug-in effect that paints, which can name any swatch or pattern of the document.
+    PaintedOutput,
     ImagePlates(&'a str, &'a vectorcraft_doc::LinkInfo),
     /// A colour linked to a swatch, at a tint.
     Swatch(&'a str, f32),
@@ -135,7 +137,10 @@ fn appearance_refs(a: &Appearance, f: Visit) {
             f(Ref::Name(Res::Swatch, name));
         }
     }
-    // Plug-in settings can name swatches and patterns.
+    // Plug-in settings and what a plug-in paints can name swatches and patterns.
+    if effects.clone().filter_map(|e| vectorcraft_plugins::effect::plugin_id(&e.id)).any(vectorcraft_plugins::effect::paints_output) {
+        f(Ref::PaintedOutput);
+    }
     let mut settings: Vec<_> = effects.filter(|e| e.id.starts_with(vectorcraft_plugins::PREFIX)).map(|e| &e.params).collect();
     while let Some(value) = settings.pop() {
         match value {
@@ -327,6 +332,12 @@ fn is_base(w: &Swatch) -> bool {
     (w.global || w.spot) && matches!(w.paint, Paint::Solid { swatch: None, .. })
 }
 
+/// Are the tints of `w`, a swatch of `d`, mixed from the RGB color `source`, or from none when that is
+/// `None`? Only a CMYK document mixes them from one ([`Document::own_ink`]).
+fn tints_alike(d: &Document, w: &Swatch, source: Option<Color>) -> bool {
+    d.color_mode != ColorMode::Cmyk || d.own_ink(w).and_then(|ink| ink.tints) == source
+}
+
 /// The definitions references lead to: a document's, or the clipboard's own.
 struct Defs<'a> {
     images: &'a BTreeMap<String, vectorcraft_doc::ImageBlob>,
@@ -435,7 +446,10 @@ enum Source<'a> {
 #[derive(Default)]
 pub(super) struct Used {
     names: BTreeMap<Res, BTreeSet<String>>,
+    /// Whether what plug-in effects can name counts as used ([`Ref::Setting`], [`Ref::PaintedOutput`]).
     follow_settings: bool,
+    /// Whether every swatch and pattern was noted for a [`Ref::PaintedOutput`].
+    all_paints: bool,
     image_plates: BTreeSet<String>,
     mapped_images: BTreeMap<String, BTreeSet<PlateMapping>>,
     /// The tints (below 100 %) of each swatch used, as [`tint_key`] gives them.
@@ -581,6 +595,13 @@ impl Used {
                 }
                 return;
             }
+            Ref::PaintedOutput => {
+                if self.follow_settings && !std::mem::replace(&mut self.all_paints, true) {
+                    defs.swatches.iter().for_each(|w| self.note_name(defs, Res::Swatch, &w.name, todo));
+                    defs.patterns.iter().for_each(|p| self.note_name(defs, Res::Pattern, &p.name, todo));
+                }
+                return;
+            }
             Ref::Name(res, name) => (res, name),
         };
         self.note_name(defs, res, name, todo);
@@ -716,6 +737,10 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
     }
     if used.names.contains_key(&Res::Swatch) {
         doc.spot_use_lab.hash(&mut h);
+        for (name, source) in doc.tint_sources.iter().filter(|(name, _)| used.has(Res::Swatch, name)) {
+            name.hash(&mut h);
+            saved(&mut h, source);
+        }
     }
     // Decides whether the art's open paths show their fills.
     doc.setup.dont_fill_open_paths.hash(&mut h);
@@ -1043,7 +1068,7 @@ struct Relink {
     /// Graphic style id on the clipboard → its id in the document. Links to other ids are dropped.
     styles: BTreeMap<u32, u32>,
     /// Swatch (its name in the document) → the colour linked colours show at 100 %.
-    colors: BTreeMap<String, Color>,
+    colors: BTreeMap<String, InkColor>,
     /// A custom Kinsoku set the pasted paragraphs and paragraph styles hold → the document's set
     /// they take, or none (Hard) when the document has no room for it ([`Clipboard::import_kinsoku_sets`]).
     kinsoku: HashMap<KinsokuSet, Option<Arc<KinsokuSet>>>,
@@ -1110,6 +1135,14 @@ impl Relink {
             }
             false
         });
+        // A stop mixes its tints as the document's swatch does.
+        if let Paint::Gradient(g) = p {
+            for stop in &mut g.gradient.stops {
+                if let Some(base) = stop.swatch.as_ref().and_then(|l| self.colors.get(l)) {
+                    stop.tints = base.stop_source(stop);
+                }
+            }
+        }
     }
     fn appearance(&self, a: &mut Appearance) {
         a.map_material_texture_keys(|key| self.name(Res::Image, key));
@@ -1479,8 +1512,14 @@ impl<'c> Def<'c> {
         let mut g = |r: Ref<'_>| match r {
             Ref::Name(res, n) => f(res, n),
             Ref::PlacedBrush(_, n) => f(Res::Brush, n),
-            Ref::Setting(_) | Ref::ImagePlates(..) | Ref::Swatch(..) | Ref::Style(_) | Ref::Family(_) | Ref::DimensionFamily(_) | Ref::Placed(..) => {
-            }
+            Ref::Setting(_)
+            | Ref::PaintedOutput
+            | Ref::ImagePlates(..)
+            | Ref::Swatch(..)
+            | Ref::Style(_)
+            | Ref::Family(_)
+            | Ref::DimensionFamily(_)
+            | Ref::Placed(..) => {}
         };
         match self {
             Def::Style(_, s) => {
@@ -2079,6 +2118,7 @@ impl Clipboard {
             symbol_variants: src.symbol_variants().into_iter().filter(|(name, _)| used.has(Res::Symbol, name)).collect(),
             patterns: src.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).cloned().collect(),
             swatches: src.swatches_iter().filter(|w| used.carries(w)).cloned().collect(),
+            tint_sources: src.tint_sources.iter().filter(|(name, _)| used.has(Res::Swatch, name)).map(|(name, s)| (name.clone(), *s)).collect(),
             graphic_styles: src.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)).cloned().collect(),
             char_styles: pick(Res::CharStyle, &src.char_styles),
             para_styles: pick(Res::ParaStyle, &src.para_styles),
@@ -2159,8 +2199,14 @@ impl Clipboard {
         bases
             .into_iter()
             .filter_map(|w| Some((w, *ours.get(w.name.as_str())?)))
-            .filter(|(w, t)| is_base(t) && (t.paint != w.paint || t.spot != w.spot))
+            .filter(|(w, t)| is_base(t) && (t.paint != w.paint || t.spot != w.spot || !tints_alike(d, t, self.tint_source_of(w))))
             .collect()
+    }
+
+    /// The RGB color that the tints of `w`, a swatch here, are mixed from ([`Document::own_ink`]).
+    fn tint_source_of(&self, w: &Swatch) -> Option<Color> {
+        let source = self.tint_sources.get(&w.name).filter(|_| w.spot && self.source_settings.color_mode == ColorMode::Cmyk)?;
+        (w.paint.color() == Some(source.shown)).then_some(source.ink)
     }
 
     /// Add the resources the objects use to `d` (inside the paste's undo step) and work out how
@@ -2194,11 +2240,11 @@ impl Clipboard {
             return;
         }
         let used = self.used(d);
-        let colors: BTreeMap<String, Color> = self
+        let colors: BTreeMap<String, InkColor> = self
             .conflicts(d, &used)
             .into_iter()
             .filter(|(w, _)| choices.of(&w.name) == SwatchChoice::Merge)
-            .filter_map(|(w, t)| d.own_color(t).map(|c| (w.name.clone(), c)))
+            .filter_map(|(w, t)| d.own_ink(t).map(|c| (w.name.clone(), c)))
             .collect();
         if colors.is_empty() {
             return;
@@ -2811,7 +2857,8 @@ impl Clipboard {
         for swatch in self.swatches.iter().filter(|w| used.carries(w)) {
             occupied.insert(swatch.name.clone());
         }
-        let namespace = SwatchNames { plates: plate_names, occupied, orphaned, reserved: &choices.reserved };
+        let tints = bases.iter().filter_map(|w| Some((w.name.clone(), self.tint_source_of(w)?))).collect();
+        let namespace = SwatchNames { plates: plate_names, occupied, orphaned, reserved: &choices.reserved, tints };
         let conflicts: BTreeSet<String> =
             if same_doc { BTreeSet::new() } else { self.conflicts(d, used).into_iter().map(|(w, _)| w.name.clone()).collect() };
         // What links to a name that several swatches have follows the first of them. The others come in
@@ -2840,12 +2887,24 @@ impl Clipboard {
                 out.reserved_named |= reserved_named;
                 p
             };
+            // A swatch the paste adds brings the source of its tints.
+            if let Some(name) = p.new_name(&w.name) {
+                match self.tint_sources.get(&w.name) {
+                    Some(source) => {
+                        d.tint_sources.insert(name, *source);
+                    }
+                    None if d.tint_sources.contains_key(&name) => {
+                        d.tint_sources.remove(&name);
+                    }
+                    None => {}
+                }
+            }
             place(out, w, &p);
         }
         // Linked colours show the document's swatch of their link.
         for w in &bases {
             let name = out.relink.renamed(Res::Swatch, &w.name);
-            if let Some(c) = index.get(d, &name).and_then(|w| d.own_color(w)) {
+            if let Some(c) = index.get(d, &name).and_then(|w| d.own_ink(w)) {
                 out.relink.colors.insert(name, c);
             }
         }
@@ -3303,6 +3362,9 @@ struct SwatchNames<'a> {
     orphaned: BTreeSet<String>,
     /// [`SwatchChoices::reserved`].
     reserved: &'a BTreeMap<String, Swatch>,
+    /// The RGB colors that the tints of the pasted spot swatches are mixed from, by the swatches' names
+    /// ([`Clipboard::tint_source_of`]).
+    tints: BTreeMap<String, Color>,
 }
 
 /// Where a swatch is in a document: the color group it is in, counted from 1 (0: none), and its place
@@ -3431,7 +3493,10 @@ fn add_swatch(
     let plate = namespace.plates.contains(&w.name);
     let copy = |n: &str| swatch_copy(&w.name, n, plate);
     let permitted = |n: &str| n == w.name || (!namespace.occupied.contains(n) && (!plate || n.len() <= vectorcraft_doc::separated::MAX_NAME));
-    let same = |n: &str| index.get(d, n).is_some_and(|t| *t == Swatch { name: n.to_string(), ..w.clone() });
+    let tints = namespace.tints.get(&source.name).copied();
+    let same = |n: &str| {
+        index.get(d, n).is_some_and(|t| *t == Swatch { name: n.to_string(), ..w.clone() } && (!is_base(source) || tints_alike(d, t, tints)))
+    };
     let kept = (!same_doc && numbered_name(&w.name) && !index.taken(&w.name)).then(|| reserved.get(&w.name)).flatten();
     let (owns, held) = (kept.is_some_and(|o| o == source), kept.is_some_and(|o| o != source));
     let is_owner = |t: &Swatch, o: &Swatch| {

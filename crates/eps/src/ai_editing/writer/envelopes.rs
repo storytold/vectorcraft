@@ -1,8 +1,9 @@
 //! Envelopes (see [`crate::ai_editing`] for the form), written in the form VectorCraft's `.ai`
 //! reader opens as live envelopes again: on `%_` lines a group holding the grid that shapes the
 //! envelope (while its contents are edited, the contents), then that group's `/ArtDictionary` with
-//! Envelope Options as a bit word (`AIDeformOptionsKey`), Fidelity (`AIDeformFidelityKey`), Edit
-//! Contents (`AIDeformEditModeKey`), a warp's style, bend, distortions and orientation
+//! Envelope Options as a bit word (`AIDeformOptionsKey`), Keep Stroke Weight when on
+//! (`VectorCraftKeepStrokeWeight`), Fidelity (`AIDeformFidelityKey`), Edit Contents
+//! (`AIDeformEditModeKey`), a warp's style, bend, distortions and orientation
 //! (`DeformStyle`, `DeformValue`, `DeformHoriz`, `DeformVert`, `Rotate`), with Distort Appearance
 //! the size of the box the contents map from (`AIDeformArtWidthKey`, `AIDeformArtHeightKey`), the
 //! contents in an `X=` … `X+` block (in a symbol's art, in the canvas's space with y down; while
@@ -19,17 +20,19 @@ use std::sync::Arc;
 use craft_geom::{Affine, PathData};
 use kurbo::{CubicBez, ParamCurve, Point, Vec2};
 use vectorcraft_doc::live::{
-    Coons, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET, envelope_content_boxes,
-    envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
+    Coons, CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET,
+    envelope_content_boxes, envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
 };
 use vectorcraft_doc::{Node, NodeKind};
 
 use super::styles::{StyledMap, styled_contents};
 use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
-use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, holds_type, warp_number};
+use crate::import::{
+    DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, KEEP_STROKE_WEIGHT_KEY, envelope_outline, envelope_upright, holds_type, warp_number,
+};
 use crate::ps;
 
-pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp and objects of type with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
 
 /// The most rows or columns of an envelope's grid written (Make with Mesh's own limit, and the
 /// reader's).
@@ -55,17 +58,21 @@ pub(super) fn plugin_line() -> String {
     format!("{} 1 0 0 XP", ps::bytes(DEFORM_PLUGIN.as_bytes()))
 }
 
-/// Is `n` an envelope whose contents hold type that is written on its own ([`Writer::text`]): among
-/// them or in a group? Type in a nested envelope or another live object is part of that object's art.
-pub(super) fn of_type(n: &Node) -> bool {
-    fn written(n: &Node) -> bool {
+/// Is `n` an envelope whose contents hold type that is written as its outlines ([`Writer::text`]), so
+/// that the envelope is written as its art? In a symbol's definition (`in_symbol`), type among them or
+/// in a group is; anywhere, type in a blend, a repeat or an Intertwine is, whose drawn art keeps it as
+/// type ([`Writer::drawn_art`]). Type in a nested envelope is part of that envelope's art.
+pub(super) fn outlines_type(n: &Node, in_symbol: bool) -> bool {
+    fn outlined(n: &Node, drawn: bool) -> bool {
+        let any = |drawn: bool| n.children().is_some_and(|c| c.iter().any(|c| outlined(c, drawn)));
         match &n.kind {
-            NodeKind::Text(_) => true,
-            NodeKind::Group { children, .. } => children.iter().any(|c| written(c)),
+            NodeKind::Text(_) => drawn,
+            NodeKind::Group { .. } => any(drawn),
+            NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => any(true),
             _ => false,
         }
     }
-    matches!(&n.kind, NodeKind::Envelope { content, .. } if content.iter().any(|c| written(c)))
+    matches!(&n.kind, NodeKind::Envelope { content, .. } if content.iter().any(|c| outlined(c, in_symbol)))
 }
 
 /// The record of envelope `n` (its parts given), or `None` where the reader would open it in
@@ -94,6 +101,9 @@ fn record(
         | bit(!options.anti_alias, 16)
         | bit(options.preserve_shape == PreserveShape::ClippingMask, 17);
     let _ = writeln!(keys, "{word} /Int (AIDeformOptionsKey) ,");
+    if options.distort_appearance && options.keep_stroke_weight {
+        let _ = writeln!(keys, "1 /Bool ({KEEP_STROKE_WEIGHT_KEY}) ,");
+    }
     let _ = writeln!(keys, "{} /Int (AIDeformFidelityKey) ,", fidelity as i64);
     let _ = writeln!(keys, "{} /Bool (AIDeformEditModeKey) ,", u8::from(editing));
     let real = |keys: &mut String, v: f64, key: &str| {
@@ -126,7 +136,7 @@ fn record(
             }
             (2, Some((r, c, pts)))
         }
-        EnvelopeKind::TopObject { path, corners } => (3, Some(top_object_grid(path, *corners)?)),
+        EnvelopeKind::TopObject { path, corners, axes } => (3, Some(top_object_grid(path, *corners, axes.and_then(CornerAxes::frame))?)),
     };
     if options.distort_appearance {
         let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY)?;
@@ -214,15 +224,16 @@ fn split_to(pieces: &[CubicBez], n: usize) -> Option<Vec<CubicBez>> {
     Some(out)
 }
 
-/// The grid a top object with outline `path` and corners `corners` is written with: its edge runs
+/// The grid a top object with outline `path` and corners `corners` (found in the axes `corner_frame`)
+/// is written with: its edge runs
 /// through the outline's anchors in corner order from the top left corner, one grid edge to a segment,
 /// the points inside blending the sides. The top and bottom sides need as many grid edges as each
 /// other, as do the left and right sides, so where one side of a pair has fewer segments than the
 /// other, its segments are split ([`split_to`]) without changing its shape. `None` where that
 /// grid's edge, read back as the top object's outline, doesn't give the same patch
 /// ([`Coons::from_top_object`]) at every place checked.
-fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>) -> Option<(usize, usize, Vec<GridPoint>)> {
-    let coons = Coons::from_top_object(path, corners)?;
+fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>, corner_frame: Option<Affine>) -> Option<(usize, usize, Vec<GridPoint>)> {
+    let coons = Coons::from_top_object_in(path, corners, corner_frame)?;
     // The outline, as the patch takes it: the largest subpath.
     let mut sp = path.subpaths.get(top_object_subpath(path)?)?.clone();
     let count = sp.anchors.len();
@@ -591,7 +602,7 @@ mod tests {
     #[test]
     fn a_top_object_with_two_segments_a_side_gets_its_middle_point_from_the_sides() {
         let path = outline(&[(30.0, 10.0), (100.0, 0.0), (170.0, 10.0), (180.0, 50.0), (170.0, 90.0), (100.0, 90.0), (30.0, 90.0), (30.0, 50.0)]);
-        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 2, 4, 6])) else { panic!("the outline is written as a grid") };
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 2, 4, 6]), None) else { panic!("the outline is written as a grid") };
         assert_eq!((rows, cols), (2, 2));
         // (100, 0) and (100, 90) halved, (30, 50) and (180, 50) halved, less the corners' mean.
         assert_near(pts.get(4).map(|q| q.0), (105.0, 45.0));
@@ -613,7 +624,7 @@ mod tests {
             (0.0, 80.0),
             (-4.0, 40.0),
         ]);
-        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 3, 5, 8])) else { panic!("the outline is written as a grid") };
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 3, 5, 8]), None) else { panic!("the outline is written as a grid") };
         assert_eq!((rows, cols), (2, 3));
         assert_near(pts.get(5).map(|q| q.0), (39.0 + 1.0 / 3.0, 39.0));
         assert_near(pts.get(6).map(|q| q.0), (82.0 + 2.0 / 3.0, 45.0));

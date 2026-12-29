@@ -26,6 +26,7 @@ mod fitted;
 #[cfg(not(target_arch = "wasm32"))]
 mod font_folder;
 mod fontdb;
+mod glyph_needs;
 mod harakat;
 pub mod hyphen;
 mod justify;
@@ -36,9 +37,11 @@ pub mod letter_shapes;
 pub mod retype;
 mod sfnt;
 mod shape;
+mod shaper_rules;
 #[cfg(not(target_arch = "wasm32"))]
 mod suitcase;
 mod svg_glyph;
+mod table_order;
 #[cfg(any(test, feature = "test-fonts"))]
 pub mod test_fonts;
 pub mod thread;
@@ -46,9 +49,10 @@ pub mod thread;
 pub use bitmap::GlyphImage;
 pub use by_run::ByRun;
 pub use context_alternates::{
-    ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, is_alternate_feature, shaped_features,
+    ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, glyph_drawn_at, is_alternate_feature,
+    shaped_features,
 };
-pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, LANGUAGE_NAME_FACES, WEB_FONTS, WebFont};
+pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, FOLDER_FONTS, INTERFACE_FACES, LANGUAGE_NAME_FACES, PACKED_FONTS, PackedFace, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
 /// The shared craft-fonts manifest reader, also used by the web font loader.
@@ -59,20 +63,21 @@ pub use features::{
 };
 pub use file_font::{
     FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
-    build_merged_file_font, can_write_file_glyph, separate_file_font_names,
+    build_merged_file_font, can_write_file_advance, can_write_file_glyph, separate_file_font_names,
 };
 pub use fitted::{FitAt, Side, fit_to_path, side_of};
 pub use fontdb::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, CssFace, CssFaceGap, DecorationMetrics, DocumentFont, DocumentFontFile,
     FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES,
     GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE,
-    LentCompositeFonts, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
+    LentCompositeFonts, LigatureText, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
     PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution, SubstitutionKind,
     TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file,
     is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
     set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
     user_font_dirs, with_deep_stack,
 };
+pub use glyph_needs::GlyphNeeds;
 pub use hyphen::{
     hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
 };
@@ -85,11 +90,12 @@ pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{
     decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
-    take_source_composer,
+    take_source_composer, uses_shaped_frame,
 };
 pub use shape::{
-    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_mark, kinsoku_set_from,
-    line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs, upright_spacing_scale,
+    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_east_asian_character,
+    is_mark, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs,
+    upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 
@@ -229,12 +235,14 @@ pub struct PositionedGlyph {
     /// the path ([`GlyphBend`]) so it meets its neighbours, and `xf` is only the straight glyph
     /// nearest it (for the caret, hit testing and tools). `None`: the glyph is drawn through `xf`.
     pub bend: Option<GlyphBend>,
-    /// Font units → font units: `xf * unturned` places the glyph as it would be placed without
-    /// its Character Rotation. The identity for a glyph without one.
+    /// In font units, `xf * unturned` places the glyph without Character Rotation, centered
+    /// in its cell. The identity when the glyph has no rotation.
     pub unturned: Affine,
-    /// Font units: `xf * pivot` is the point its Character Rotation turns it about, its pen
-    /// position after composition spacing adjustments, moved by its baseline shift.
+    /// In font units, `xf * pivot` is the drawn pen before the font's glyph offsets.
+    /// A horizontal cluster carries that pen around its cell center when it turns.
     pub pivot: Point,
+    /// Character Rotation center in font units, including the prospective center at zero rotation.
+    pub turn_center: Point,
     /// A ligature (one glyph that alone stands for several characters, grapheme clusters, of the
     /// text): the caret stop between each two of them, in logical order, as the byte offset of the
     /// later character and how far the caret stands along the glyph's own width ([`Self::width`])
@@ -248,6 +256,7 @@ pub struct PositionedGlyph {
     /// kashida that [`Self::advance`] includes after it (to its right in horizontal type). For a
     /// glyph standing upright in vertical type ([`Self::upright`]), the length of its cell down the
     /// column with the Proportional Metrics change to it, and for a tate-chu-yoko glyph its advance.
+    /// A turned horizontal glyph takes its share of the rotated cell.
     pub width: f64,
     /// How far right of the left end of its advance the glyph's own width ([`Self::width`]) starts,
     /// in text space: the font's placement of the glyph (`GPOS` x placement), less a leading space
@@ -753,16 +762,39 @@ fn cluster_extent(layout: &TextLayout, glyphs: &[PositionedGlyph], i: usize) -> 
     (left.is_finite() && right.is_finite()).then_some((left, right))
 }
 
+/// One end of the cluster of `glyphs[i]` in horizontal type on a path: the point on the glyphs'
+/// baseline and its direction there, at the end nearer the path's end when `far`, else at the one
+/// nearer its start. Glyphs without an advance (marks) don't measure the cluster while another one
+/// does. An end can lie past the path's: a glyph is set by its middle.
+fn path_cluster_end(glyphs: &[PositionedGlyph], i: usize, far: bool) -> Option<(Point, f64)> {
+    let g = glyphs.get(i)?;
+    let same = |o: &&PositionedGlyph| o.byte == g.byte && o.len == g.len;
+    let before = glyphs.get(..i)?.iter().rev().take_while(same).count();
+    let after = glyphs.get(i..)?.iter().take_while(same).count();
+    let mut wide = glyphs.get(i - before..i + after)?.iter().filter(|o| o.advance > 1e-9);
+    let end = if far { wide.next_back() } else { wide.next() }.unwrap_or(g);
+    Some((end.origin + dir(end.angle) * if far { end.advance } else { 0.0 }, end.angle))
+}
+
 /// Caret for byte offset `byte`, as a (top, bottom) segment in text space. In horizontal type, a
-/// cluster drawn with several glyphs is measured whole ([`cluster_extent`]). Inside a ligature the
-/// caret stands at its caret stops ([`PositionedGlyph::carets`]). Next to a character of a warichu
+/// cluster drawn with several glyphs is measured whole ([`cluster_extent`], [`path_cluster_end`]).
+/// Inside a ligature the caret stands at its caret stops ([`PositionedGlyph::carets`]). Next to a character of a warichu
 /// block the caret spans the band of its block line, as its highlight does.
 pub fn caret_position(layout: &TextLayout, byte: usize) -> (Point, Point) {
     let Some(line) = layout.lines.get(layout.line_of(byte)) else {
         return (Point::ZERO, Point::ZERO);
     };
     let glyphs = &layout.glyphs[line.glyph_start..line.glyph_end];
-    let (pos, angle, glyph) = if let Some(i) = glyphs.iter().position(|g| g.byte <= byte && g.byte + g.len > byte) {
+    // On a path, the leading end of a character's whole cluster.
+    let leading = |i: usize| {
+        let g = glyphs.get(i).filter(|g| layout.on_path && !layout.vertical && g.byte == byte && g.carets.is_empty())?;
+        let (pos, angle) = path_cluster_end(glyphs, i, g.rtl)?;
+        Some((pos, angle, Some(g)))
+    };
+    let at = glyphs.iter().position(|g| g.byte <= byte && g.byte + g.len > byte);
+    let (pos, angle, glyph) = if let Some(found) = at.and_then(leading) {
+        found
+    } else if let Some(i) = at {
         let g = &glyphs[i];
         let (origin, advance) = match cluster_extent(layout, glyphs, i) {
             Some((left, right)) => (Point::new(left, g.origin.y), right - left),
@@ -787,12 +819,15 @@ pub fn caret_position(layout: &TextLayout, byte: usize) -> (Point, Point) {
     (pos + up * line.ascent, pos - up * line.descent)
 }
 
-/// At a horizontal bidirectional run boundary, the logical insertion offset has two physical positions.
+/// At a bidirectional run boundary in horizontal type, on a path too, the logical insertion offset has two
+/// physical positions.
 /// Returns the alternate segment at the preceding cluster's trailing edge, and the direction of the
 /// primary caret (the following cluster). Ordinary caret hit testing and navigation keep using
-/// [`caret_position`]. A wrap, a ligature interior, or two coincident edges has no alternate caret.
+/// [`caret_position`]. A wrap, a ligature interior, or two coincident edges has no alternate caret,
+/// nor has a boundary next to a letter hidden before the start of its path.
+/// On a path the segment is turned along the path at the preceding cluster.
 pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Point, Point, bool)> {
-    if layout.vertical || layout.on_path {
+    if layout.vertical {
         return None;
     }
     let line = layout.lines.get(layout.line_of(byte))?;
@@ -803,14 +838,24 @@ pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Poi
     if after.rtl == before.rtl || after.warichu.is_some() || before.warichu.is_some() {
         return None;
     }
-    let (left, right) = cluster_extent(layout, glyphs, before_index)?;
-    let d = dir(before.angle);
+    // A letter hidden before the start of an open path has no edge to stand at.
+    let shown = |of: &PositionedGlyph| glyphs.iter().any(|g| g.byte == of.byte && g.len == of.len && !g.off_path);
+    if !shown(after) || !shown(before) {
+        return None;
+    }
+    let (pos, angle) = if layout.on_path {
+        path_cluster_end(glyphs, before_index, !before.rtl)?
+    } else {
+        let (left, right) = cluster_extent(layout, glyphs, before_index)?;
+        (Point::new(left, before.origin.y) + dir(before.angle) * if before.rtl { 0.0 } else { right - left }, before.angle)
+    };
+    let d = dir(angle);
     let up = Vec2::new(d.y, -d.x);
-    let pos = Point::new(left, before.origin.y) + d * if before.rtl { 0.0 } else { right - left };
     let top = pos + up * line.ascent;
     let bottom = pos - up * line.descent;
-    let (primary, _) = caret_position(layout, byte);
-    if (primary - top).hypot2() < 1e-12 {
+    let primary = caret_position(layout, byte);
+    // On a path, marks at different angles can share one end only.
+    if (primary.0 - top).hypot2() < 1e-12 && (primary.1 - bottom).hypot2() < 1e-12 {
         return None;
     }
     Some((top, bottom, after.rtl))

@@ -26,7 +26,7 @@ use std::sync::Arc;
 use craft_geom::{PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
-use vectorcraft_color::Swatch;
+use vectorcraft_color::{Color, Swatch};
 use vectorcraft_doc::{
     ColorMode, ColorProfiles, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef,
     RasterEffectsSettings, Selection, Symbol, TextObject, TextStyleDef, TypeFragment, name_template_sources, name_template_sources_in,
@@ -94,16 +94,51 @@ pub fn looks_like_svg(text: &str) -> bool {
     (t.starts_with("<svg") || t.starts_with("<?xml") || t.starts_with("<!--") || t.starts_with("<!DOCTYPE svg")) && t.contains("<svg")
 }
 
-/// Tells this process's copies from another's: document ids ([`Clipboard::source_doc`]) are only
-/// unique within a process.
-fn process_tag() -> u64 {
-    static TAG: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-        use std::hash::{BuildHasher, Hasher};
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u32(std::process::id());
-        h.finish()
+/// Tells this process, or this load of the web app, from another: document ids
+/// ([`Clipboard::source_doc`]) are only unique within one. `None` when the system gives no random
+/// numbers: a copy then names no source document, and SVG Source edits and patches are refused.
+pub(super) fn process_tag() -> Option<u64> {
+    if process_tag_disabled_for_test() {
+        return None;
+    }
+    static TAG: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        getrandom::u64()
+            .inspect_err(|e| log::warn!("copies name no source document, and SVG Source edits and patches are refused: no random numbers ({e})"))
+            .ok()
     });
     *TAG
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_TEST_PROCESS_TAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn process_tag_disabled_for_test() -> bool {
+    NO_TEST_PROCESS_TAG.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+const fn process_tag_disabled_for_test() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(super) struct WithoutProcessTag(bool);
+
+#[cfg(test)]
+impl WithoutProcessTag {
+    pub(super) fn new() -> Self {
+        Self(NO_TEST_PROCESS_TAG.replace(true))
+    }
+}
+
+#[cfg(test)]
+impl Drop for WithoutProcessTag {
+    fn drop(&mut self) {
+        NO_TEST_PROCESS_TAG.set(self.0);
+    }
 }
 
 /// Whether `layer` changes how its art draws: hidden, or with a look of its own ([`layer_has_look`]).
@@ -189,6 +224,8 @@ pub struct Clipboard {
     /// use and the gradient swatches their gradients came from. Never the built-in [Registration]
     /// swatch, which every document has.
     pub swatches: Vec<Swatch>,
+    /// The sources of the tints of [`Self::swatches`], by swatch name ([`Document::tint_sources`]).
+    pub tint_sources: BTreeMap<String, vectorcraft_color::gradient::TintSource>,
     /// Graphic styles the objects are linked to.
     pub graphic_styles: Vec<GraphicStyle>,
     pub char_styles: Vec<TextStyleDef>,
@@ -881,6 +918,7 @@ impl Clipboard {
         d.symbols = self.symbols.clone();
         d.patterns = self.patterns.clone();
         d.swatches.extend(self.swatches.iter().cloned());
+        d.tint_sources = self.tint_sources.clone().into();
         d.graphic_styles.extend(self.graphic_styles.iter().cloned());
         d.char_styles = self.char_styles.clone().into();
         d.para_styles = self.para_styles.clone().into();
@@ -1017,6 +1055,7 @@ impl Clipboard {
             symbols: d.symbols.clone(),
             patterns: d.patterns.clone(),
             swatches: d.swatches.to_vec(),
+            tint_sources: (*d.tint_sources).clone(),
             graphic_styles: d.graphic_styles.to_vec(),
             char_styles: d.char_styles.to_vec(),
             para_styles: d.para_styles.to_vec(),
@@ -1066,12 +1105,14 @@ impl Clipboard {
     /// symbols, patterns, graphic styles, brushes, character and paragraph styles, the background
     /// colors of copied artboards) mapped by `conv`, as Document Color Mode maps a document's
     /// ([`super::colormgmt::convert_art_and_style_colors`]).
-    /// Images keep their pixels.
-    pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color, initialize_dimension_inks: bool) -> Self {
+    /// Tint sources use `tint_rgb`, and images keep their pixels.
+    pub(crate) fn with_colors(&self, conv: &dyn Fn(&Color) -> Color, tint_rgb: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) -> Self {
         let mut d = self.own_document();
+        // Only a CMYK document's spot inks mix their tints from an RGB color.
+        d.color_mode = self.source_settings.color_mode;
         // Not the stand-in document's own artboard and Document Setup colors: only what the
         // clipboard carries is mapped.
-        super::colormgmt::convert_art_and_style_colors(&mut d, conv, initialize_dimension_inks);
+        super::colormgmt::convert_art_and_style_colors(&mut d, conv, tint_rgb, initialize_dimension_inks);
         let mut clip = self.with_document(&d);
         // The background colors of copied artboards map too.
         for a in &mut clip.artboards {

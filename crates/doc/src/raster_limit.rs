@@ -66,6 +66,17 @@ fn file_allowance(bytes: &[u8]) -> u64 {
     allowance_for_len(bytes.len().saturating_mul(pixels_per_byte(bytes)))
 }
 
+/// Checks that the build is outside the web app and that the file is long enough for `pixels` pixels.
+pub fn reads_in_parts(bytes: &[u8], pixels: u64) -> bool {
+    length_reads_in_parts((bytes.len() as u64).saturating_mul(pixels_per_byte(bytes) as u64), pixels)
+}
+
+/// [`reads_in_parts`] of a file of `len` bytes whose format has at least a byte for each pixel before
+/// it is compressed.
+pub fn length_reads_in_parts(len: u64, pixels: u64) -> bool {
+    !cfg!(target_family = "wasm") && pixels <= len.saturating_mul(MAX_EXPANSION / 4)
+}
+
 /// How many pixels a byte of the samples of image `bytes` holds: 8, 4 or 2 in a PNG, TIFF or PSD of
 /// 1, 2 or 4 bits a sample, otherwise 1.
 fn pixels_per_byte(bytes: &[u8]) -> usize {
@@ -100,7 +111,12 @@ pub fn drawn_whole_limit(allowance: u64, w: u32, h: u32) -> u64 {
 /// The most memory decoding `len` bytes of image data may take: [`max_raster_alloc`], and past
 /// [`MAX_RASTER_ALLOC`] no more than data of that length can stand for.
 pub fn allowance_for_len(len: usize) -> u64 {
-    max_raster_alloc().min((len as u64).saturating_mul(MAX_EXPANSION).max(MAX_RASTER_ALLOC))
+    max_raster_alloc().min(most_decoded(len as u64).max(MAX_RASTER_ALLOC))
+}
+
+/// The most RGBA bytes that `len` bytes of image data can stand for.
+pub fn most_decoded(len: u64) -> u64 {
+    len.saturating_mul(MAX_EXPANSION)
 }
 
 /// Whether the reader that keeps the inks or the alpha of image `bytes` can take its samples within
@@ -222,6 +238,17 @@ mod tests {
             assert_eq!(raster_allowance(&tiff_of(1, 1, 1, None, 1 << 20)), 16 * GB, "eight pixels a byte");
         });
         with_max_raster_alloc(1000, || assert_eq!(raster_allowance(&tiff(2, 3, 8 << 20)), 1000, "a lower limit holds for every file"));
+    }
+
+    /// Flate gives at most 1,032 bytes for a byte, each a pixel of 8-bit gray or eight 1-bit pixels.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn an_image_is_read_in_parts_when_its_file_can_hold_the_pixels() {
+        for (bits, per_byte) in [(8, 1), (1, 8)] {
+            let file = tiff_of(bits, 1, 1, None, 1000);
+            let most = file.len() as u64 * 1032 * per_byte;
+            assert_eq!([most, most + 1].map(|pixels| reads_in_parts(&file, pixels)), [true, false], "{bits} bits");
+        }
     }
 
     /// A TIFF of any colors gets the larger limit, whichever extra channels it has. One whose

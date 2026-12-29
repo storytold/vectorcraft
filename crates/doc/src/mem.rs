@@ -406,6 +406,7 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut Counted) -> usize {
         b += ALLOC + size_of::<NodeExtras>();
         b += boxed(&e.mask) + boxed(&e.graph) + boxed(&e.shaper) + boxed(&e.attrs) + boxed(&e.slice) + boxed(&e.perspective);
         b += e.attrs.as_deref().map_or(0, attrs_bytes);
+        b += boxed(&e.mockup) + e.mockup.as_deref().map_or(0, crate::mockup::MockupSpec::heap_bytes);
         b += boxed(&e.dimension) + boxed(&e.live_paint_gaps) + boxed(&e.colorize) + boxed(&e.placed_around);
         b += e
             .color_mask
@@ -680,7 +681,7 @@ mod tests {
         let grid = |n: usize| envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![at; n], handles: vec![[kurbo::Vec2::ZERO; 4]; n] });
         let outline = |n: usize| {
             let path = PathData::single(SubPath::new(vec![Anchor::corner(at); n], true));
-            envelope(EnvelopeKind::TopObject { path, corners: None })
+            envelope(EnvelopeKind::TopObject { path, corners: None, axes: None })
         };
         let bytes = |kind| Node::new(crate::NodeId(1), kind).held_bytes();
         for (what, few, many, each) in [
@@ -701,7 +702,7 @@ mod tests {
         let path = PathData::single(SubPath::new(vec![Anchor::corner(kurbo::Point::ZERO); POINTS], true));
         let kind = NodeKind::Envelope {
             content: vec![],
-            kind: Box::new(EnvelopeKind::TopObject { path, corners: None }),
+            kind: Box::new(EnvelopeKind::TopObject { path, corners: None, axes: None }),
             fidelity: 50.0,
             editing: false,
             options: Default::default(),
@@ -728,7 +729,7 @@ mod tests {
         let path = PathData::single(SubPath::new(vec![Anchor::corner(kurbo::Point::ZERO); POINTS], true));
         let kind = NodeKind::Envelope {
             content: vec![],
-            kind: Box::new(EnvelopeKind::TopObject { path: path.clone(), corners: None }),
+            kind: Box::new(EnvelopeKind::TopObject { path: path.clone(), corners: None, axes: None }),
             fidelity: 50.0,
             editing: false,
             options: Default::default(),

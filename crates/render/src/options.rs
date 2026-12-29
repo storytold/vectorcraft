@@ -199,10 +199,13 @@ pub struct RenderOptions {
     /// representations consistently.
     pub hard_image_masks: bool,
     /// Screen view in isolation mode: the isolated group, layer or single object. Everything around
-    /// it draws dimmed ([`ISOLATION_DIM`]), except while an opacity mask is edited.
+    /// it draws dimmed ([`Self::isolation_dim`]), except while an opacity mask is edited.
     pub isolated: Option<NodeId>,
+    /// Opacity (`0.0..=1.0`) for artwork outside the isolated container when [`Self::isolated`] is
+    /// `Some`. Defaults to [`ISOLATION_DIM`] (`0.5`). Applies in both Preview and Outline modes.
+    pub isolation_dim: f32,
     /// Screen view with [`Self::isolated`]: the art that clipping paths hide of the isolated object
-    /// draws dimmed ([`ISOLATION_DIM`]) over the page.
+    /// draws dimmed ([`Self::isolation_dim`]) over the page.
     pub clipped_art_in_isolation: bool,
     /// Outline the clipping paths when [`Self::clipped_art_in_isolation`] shows the art they hide.
     pub clipped_art_outlines: bool,
@@ -212,8 +215,9 @@ pub struct RenderOptions {
     pub precise: bool,
     /// Exports: Art Optimized edges are supersampled ([`supersample_factor`]): the art is drawn
     /// with hard edges at several times the size and averaged down, so shapes that meet edge to
-    /// edge leave no seam of the background between them (#983). Off, edges are smoothed shape by
-    /// shape (the canvas).
+    /// edge leave no seam of the background between them (#983). Paths and strokes thinner than a
+    /// pixel of the larger drawing are drawn a pixel thick there, so none is lost. Off, edges are
+    /// smoothed shape by shape (the canvas).
     pub supersample: bool,
     /// With [`Self::supersample`]: the art is drawn as finely as its images need, as a frame drawn
     /// by ink planes is, also when this one isn't. Parts of one picture that are drawn apart and
@@ -292,6 +296,13 @@ pub struct RenderOptions {
     /// pattern tile painted both inside and outside a transparent Bitmap is drawn and charged for each,
     /// and a transparent Bitmap that uses the drawing's resolution draws and charges its art twice.
     pub coverage_bands: bool,
+    /// The most art that live objects and effects make that a frame draws, in path elements and with
+    /// 16 for each object. The frame leaves out such art past it, and counts what it left out
+    /// ([`crate::made_art_left_out`]). The object that reaches the limit is drawn whole, and
+    /// so are the pieces of a mesh-warped image that are drawn as one; pieces with a blend mode or
+    /// opacity of their own are left out one by one. Each pattern tile has a limit of its own, and one
+    /// kept from an earlier frame counts nothing. `None` draws all of the art.
+    pub made_art: Option<u64>,
 }
 
 impl RenderOptions {
@@ -420,6 +431,7 @@ impl Default for RenderOptions {
             isolated: None,
             clipped_art_in_isolation: false,
             clipped_art_outlines: false,
+            isolation_dim: ISOLATION_DIM,
             precise: false,
             supersample: false,
             fine_images: false,
@@ -436,6 +448,7 @@ impl Default for RenderOptions {
             rasterize_bands: false,
             coverage_opacity: false,
             coverage_bands: false,
+            made_art: None,
         }
     }
 }

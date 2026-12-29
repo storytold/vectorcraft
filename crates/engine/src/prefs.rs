@@ -96,6 +96,11 @@ pub struct Prefs {
     /// copies fit, and Fixed Tile Count fits the steps to the new boundary
     /// ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater scales, copies included.
     pub repeater_resize_changes_count: bool,
+    /// The Repeater panel menu's Create Mode: what `object.repeater.make` fills when the call names no `boundary` and
+    /// no `createMode`. `largest` (the default) fills the path, compound path, type or image with the largest bounds,
+    /// `first` the object selected first, and `all` repeats every object without a boundary shape. Saved steps
+    /// and calls from a running filter plug-in do not read it.
+    pub repeater_create_mode: String,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -169,6 +174,12 @@ pub struct Prefs {
     /// General › Show Clipped Art in Isolation Mode (off by default): on the canvas, the art that
     /// clipping paths hide of the isolated object shows dimmed, with the outlines of those paths.
     pub show_clipped_art_in_isolation: bool,
+    /// General › Enter Isolation Mode Isolates the Active Layer When Nothing Is Selected (off by
+    /// default): with this on, `object.isolate` with no `id` and no selection isolates the active
+    /// (current) layer instead of failing, but only when the document has more than one top-level
+    /// layer and no isolation mode is active. Off, it fails as before. An explicit `id` or a
+    /// selection always wins.
+    pub isolate_active_layer_when_nothing_selected: bool,
     /// General › Ungroup Keeps Clipping Masks (off by default): the default of `object.ungroup`'s
     /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups, and selected groups used as
     /// clipping paths, whole and selected;
@@ -312,10 +323,18 @@ pub struct Prefs {
     /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
     /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display › Arrow Keys Move Selected Handles: on, an arrow key nudges the
+    /// direction handles picked with Direct Selection or Shared Points. Off (the default), it
+    /// moves the selected anchors or objects.
+    pub arrow_keys_move_handles: bool,
     /// Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First: on, a drag
     /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
     /// default), Alt at the release of the button decides between a copy and a move.
     pub alt_drag_keeps_copy: bool,
+    /// Selection & Anchor Display › Draw the Reflect Axis with One Drag: on, a Reflect tool drag draws
+    /// the axis from the point it starts on to the pointer. Off (the default), it draws the axis from
+    /// the reference point.
+    pub reflect_drag_draws_axis: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -494,6 +513,9 @@ pub struct Prefs {
     /// User Interface › Contrast: "standard" (the default) or "high" contrast for interface chrome, or "system" for the
     /// contrast the system's settings ask for.
     pub ui_contrast: String,
+    /// User Interface › Panel Dividers: the lines between the sections of panels, "gray" (the default), "tint" (toned
+    /// with the accent color) or "glow" (a soft glow in the accent color).
+    pub panel_dividers: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
@@ -535,8 +557,14 @@ pub struct Prefs {
     pub regular_width_tab_titles: bool,
     /// Use fixed labels with checkmarks for menu rows that toggle a state.
     pub menu_toggle_checkmarks: bool,
+    /// User Interface › Menus › Show All Panels in One List. Moves items from Color Tools, Object Tools, Images,
+    /// Output, Web and Scripting, and Artwork Libraries to the top level of Window, along with the bars in Toolbars
+    /// and Fonts and Retype in Type. Off by default.
+    pub window_panels_in_one_list: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
+    /// Opacity percentage (`0.0..=100.0`) for non-isolated artwork in isolation mode (default `50.0`).
+    pub isolation_dim_opacity: f64,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
     /// The list of languages belongs to the shell (`ui-egui` i18n); an unknown code reads as `auto`.
     pub interface_language: String,
@@ -770,6 +798,12 @@ pub struct Prefs {
     /// Not a Preferences dialog field.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub last_print_paper: serde_json::Map<String, serde_json::Value>,
+    /// The choices the Export for Screens window was last accepted with
+    /// ([`crate::Session::keep_screen_export`]): the window opens on them in a document that has no
+    /// export settings of its own. `tab`, `view` and `documentFolder` (Export to the Document's
+    /// Folder) hold for every document. Not a Preferences dialog field.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub last_screen_export: serde_json::Map<String, serde_json::Value>,
     /// Constrain Width and Height Proportions: the link between W and H in the Transform panel,
     /// the Properties panel and the Control bar (their size fields pass `proportional` to
     /// `object.setBounds`), and in the Pattern Options panel (to `pattern.options`).
@@ -958,8 +992,9 @@ pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
 pub const TOOL_SETTINGS_VERSION: u32 = 1;
 
 /// The version of the defaults these preferences are saved with ([`Prefs::defaults_version`]).
-/// Version 1 turns Display Bitmaps as Anti-aliased Images off.
-pub const DEFAULTS_VERSION: u32 = 1;
+/// Version 1 turns Display Bitmaps as Anti-aliased Images off. Version 2 sets both rows of
+/// Appearance of Black to rich black.
+pub const DEFAULTS_VERSION: u32 = 2;
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
@@ -985,7 +1020,7 @@ impl Prefs {
     /// A version ([`Self::tool_settings_version`], [`Self::defaults_version`]) that can't be read
     /// is the current one, so no saved value is updated as if it were older.
     pub fn from_saved(saved: &serde_json::Map<String, Value>) -> (Self, Vec<UnreadPreference>) {
-        if let Ok(prefs) = serde_json::from_value(Value::Object(saved.clone())) {
+        if let Some(prefs) = Self::read_whole(saved.clone()) {
             return (prefs, vec![]);
         }
         let mut unread = vec![];
@@ -1008,9 +1043,34 @@ impl Prefs {
         (serde_json::from_value(Value::Object(read)).unwrap_or_default(), unread)
     }
 
-    /// Whether the preference `key` can hold `value`.
+    /// The preferences saved as `saved`, if each can hold its value. A group of options does not hold a
+    /// list of its fields in order, nor a choice an object of one key, though both deserialize: they are
+    /// saved as another kind of value. The entries of a list or a map are checked the same way.
+    fn read_whole(saved: serde_json::Map<String, Value>) -> Option<Self> {
+        let other_kind =
+            |saved: &Value, written: &Value| matches!((saved, written), (Value::Array(_), Value::Object(_)) | (Value::Object(_), Value::String(_)));
+        let nested: Vec<(String, Value)> =
+            saved.iter().filter(|(_, v)| v.is_array() || v.is_object()).map(|(key, v)| (key.clone(), v.clone())).collect();
+        let prefs: Self = serde_json::from_value(Value::Object(saved)).ok()?;
+        if nested.is_empty() {
+            return Some(prefs);
+        }
+        let written = prefs.to_json();
+        let holds = |(key, value): &(String, Value)| {
+            let Some(own) = written.get(key) else { return true };
+            let entries_hold = match (value, own) {
+                (Value::Array(saved), Value::Array(own)) => !saved.iter().zip(own).any(|(s, o)| other_kind(s, o)),
+                (Value::Object(saved), Value::Object(own)) => !saved.iter().any(|(k, s)| own.get(k).is_some_and(|o| other_kind(s, o))),
+                _ => true,
+            };
+            entries_hold && !other_kind(value, own)
+        };
+        nested.iter().all(holds).then_some(prefs)
+    }
+
+    /// Whether the preference `key` can hold `value` ([`Self::read_whole`]).
     fn can_read(key: &str, value: Value) -> bool {
-        serde_json::from_value::<Self>(Value::Object(serde_json::Map::from_iter([(key.to_string(), value)]))).is_ok()
+        Self::read_whole(serde_json::Map::from_iter([(key.to_string(), value)])).is_some()
     }
 
     /// The entries of `saved` that the preference `key` can hold, and the names of the others
@@ -1018,8 +1078,7 @@ impl Prefs {
     /// `key` holds or if the remaining entries still can't be read. An empty container of the
     /// kind `key` holds returns `Some`.
     fn readable_entries(key: &str, saved: &Value) -> Option<(Value, Vec<String>)> {
-        // An options group would also take a list, as its fields in order, and a choice would take an
-        // object of one key: neither holds such entries.
+        // Only an options group or a map can be an empty object, and neither holds a list's entries.
         let takes_object = Self::can_read(key, serde_json::json!({}));
         let mut left_out = vec![];
         let kept = match saved {
@@ -1090,11 +1149,16 @@ impl Prefs {
 
     /// Update preferences saved with an earlier version's defaults to [`DEFAULTS_VERSION`], once.
     /// Every preference is saved with its value, changed or not, so before version 1 a saved
-    /// `smoothBitmaps` was the old default unless it was off: it becomes off. A version newer than
-    /// this one is kept.
+    /// `smoothBitmaps` was the old default unless it was off: it becomes off. Before version 2 a
+    /// saved `blackOnScreen` or `blackOutput` was the old default, `accurate`, unless it was
+    /// `rich`: both become `rich`. A version newer than this one is kept.
     pub fn migrate_defaults(&mut self) {
         if self.defaults_version < 1 {
             self.smooth_bitmaps = false;
+        }
+        if self.defaults_version < 2 {
+            self.black_on_screen = "rich".into();
+            self.black_output = "rich".into();
         }
         self.defaults_version = self.defaults_version.max(DEFAULTS_VERSION);
     }
@@ -1161,6 +1225,7 @@ impl Default for Prefs {
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeater_resize_changes_count: false,
+            repeater_create_mode: s("largest"),
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -1191,6 +1256,7 @@ impl Default for Prefs {
             display_print_size: true,
             double_click_to_isolate: true,
             show_clipped_art_in_isolation: false,
+            isolate_active_layer_when_nothing_selected: false,
             ungroup_keeps_clipping_masks: false,
             transform_pattern_tiles: false,
             scale_corners: false,
@@ -1235,7 +1301,9 @@ impl Default for Prefs {
             reshape_keeps_handle_angles: false,
             reshape_bends_near_pointer: false,
             cmd_drag_scales_handles: false,
+            arrow_keys_move_handles: false,
             alt_drag_keeps_copy: false,
+            reflect_drag_draws_axis: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -1331,6 +1399,7 @@ impl Default for Prefs {
             ui_accent: s("coral"),
             ui_color_scheme: s("classic"),
             ui_contrast: s("standard"),
+            panel_dividers: s("gray"),
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
@@ -1348,8 +1417,10 @@ impl Default for Prefs {
             compact_tabs: false,
             regular_width_tab_titles: false,
             menu_toggle_checkmarks: false,
+            window_panels_in_one_list: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
+            isolation_dim_opacity: 50.0,
             interface_language: s("auto"),
             ui_direction: s("language"),
             system_title_bar: false,
@@ -1389,8 +1460,8 @@ impl Default for Prefs {
             copy_aicb: false,
             aicb_mode: s("preserveAppearance"),
             paste_text_formatting: s("keep"),
-            black_on_screen: s("accurate"),
-            black_output: s("accurate"),
+            black_on_screen: s("rich"),
+            black_output: s("rich"),
             touch_workspace: true,
             touch_gestures: true,
             override_char_color: true,
@@ -1426,6 +1497,7 @@ impl Default for Prefs {
             print_presets: vec![],
             repeater_presets: Default::default(),
             last_print_paper: serde_json::Map::new(),
+            last_screen_export: serde_json::Map::new(),
             constrain_proportions: false,
             single_corner_radius: true,
             transform_panel_patterns: "default".to_string(),

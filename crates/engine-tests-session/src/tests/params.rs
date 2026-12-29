@@ -1,6 +1,6 @@
 //! The params descriptions name the keys their commands accept (#1442).
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::cmd::params::{UNCHECKED, check_effect_params, check_keys, check_params, doc_keys};
 use crate::{EngineError, Session, command_specs, find_command};
@@ -51,7 +51,7 @@ fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
     assert_eq!(refusal("select.none", json!({"zzz": 1})), "unknown parameter `zzz`; the command takes no parameters");
     assert_eq!(
         refusal("shape.line", json!({"x1": 0, "y1": 0, "x2": 5, "y2": 5, "colour": "red"})),
-        "unknown parameter `colour`; the command takes: x1, y1, x2, y2, fill, select"
+        "unknown parameter `colour`; the command takes: x1, y1, x2, y2, fill, join, joinStart, joinEnd, select"
     );
     for (id, ok) in [
         ("file.new", json!({"width": 300, "title": "a", "artboardLayout": {"anything": 1}})),
@@ -111,6 +111,119 @@ fn a_command_does_not_run_with_params_that_are_not_an_object() {
     // Null params are none given: every category is reset.
     s.execute("command.batch", &json!({"commands": [{"command": "prefs.reset", "params": null}]})).unwrap();
     assert_eq!(s.execute("prefs.get", &json!({"key": "usePreviewBounds"})).unwrap(), json!(false));
+}
+
+/// Check the file and folder parameters declared by built-in commands. A key that names part of the document keeps
+/// its own type.
+#[test]
+fn every_command_refuses_a_file_of_the_wrong_type() {
+    let mut checked = 0;
+    let mut taken = vec![];
+    for spec in command_specs() {
+        for (key, _) in vectorcraft_engine::cmd::location_keys(spec) {
+            checked += 1;
+            for wrong in [json!(5), json!({"path": "a.svg"})] {
+                if check_params(spec.id, &json!({key: wrong})).is_ok() {
+                    taken.push(format!("{} {key}: {wrong}", spec.id));
+                }
+            }
+        }
+    }
+    assert!(checked > 0);
+    assert!(taken.is_empty(), "{taken:?}");
+    let list = json!(["a.svg"]);
+    for (id, params, says) in [
+        ("document.save", json!({"path": list}), "`path` must be a string"),
+        ("document.exportPdf", json!({"path": list}), "`path` must be a string"),
+        ("file.print", json!({"path": list}), "`path` must be a string"),
+        ("document.exportForWeb", json!({"path": list}), "`path` must be a string"),
+        ("document.open", json!({"path": 5, "dataBase64": "AAAA"}), "`path` must be a string"),
+        ("document.open", json!({"name": 5, "dataBase64": "AAAA"}), "`name` must be a string"),
+        ("document.psdInfo", json!({"dataBase64": list}), "`dataBase64` must be a string"),
+        ("swatch.library.load", json!({"data": list}), "`data` must be a string"),
+        ("dataset.import", json!({"path": "a.csv", "csv": 5}), "`csv` must be a string"),
+        ("clipboard.importSvg", json!({"svg": 5, "dataBase64": "AAAA"}), "`svg` must be a string"),
+        ("variable.loadLibrary", json!({"path": "a.xml", "xml": 5}), "`xml` must be a string"),
+        ("file.place.queue", json!({"paths": "a.svg", "files": []}), "`paths` must be a list"),
+    ] {
+        assert_eq!(refusal(id, params), says, "{id}");
+    }
+    for (id, params) in [
+        ("symbol.instance.selectPart", json!({"path": [0]})),
+        ("document.open", json!({"path": null, "name": "a.svg", "dataBase64": "AAAA"})),
+        ("file.place.queue", json!({"paths": list, "files": null})),
+        ("object.setProps", json!({"data": {"pivot": "1,2"}})),
+        ("plugin.run", json!({"id": "test.plugin", "path": [1, 2], "file": []})),
+    ] {
+        assert!(check_params(id, &params).is_ok(), "{id} {params}");
+    }
+}
+
+/// `document.open` reads a null `path` as left out.
+#[test]
+fn a_null_path_opens_inline_svg() {
+    let mut s = Session::new();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#;
+    let params = json!({"path": null, "name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    let opened = s.execute("document.open", &params).unwrap();
+    assert_eq!(opened["format"], "svg");
+    assert_eq!(s.documents().len(), 1);
+}
+
+/// A plug-in command takes a number as its `path` when its manifest says so.
+#[test]
+fn a_plugin_command_uses_its_manifest_type_for_path() {
+    let mut s = Session::new();
+    let id = "test.engine.params.path";
+    let manifest = json!({
+        "id": id, "name": "Path Parameter Test", "version": "1", "kind": "filter",
+        "commands": [{"id": "count", "label": "Count", "params": {"path": {"type": "number", "min": 0, "max": 10, "default": 0}}}],
+    });
+    let wasm = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest.to_string(), r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    let command = find_command(&crate::cmd::plugin::command_id(id, "count")).unwrap();
+    assert!(check_params(command.id, &json!({"path": 5})).is_ok());
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
+/// Save with a list as its path writes no file, returns no bytes and leaves the document modified, and a batch with such a
+/// step runs none of its steps.
+#[test]
+fn a_save_does_not_run_with_a_path_that_is_a_list() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let rectangle = json!({"x": 0, "y": 0, "width": 10, "height": 10});
+    s.execute("shape.rectangle", &rectangle).unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let save = json!({"path": ["/x/a.svg"]});
+    let steps = json!([{"command": "shape.rectangle", "params": rectangle}, {"command": "document.save", "params": save}]);
+    for (id, params) in [("document.save", save), ("command.batch", json!({"commands": steps}))] {
+        // The check that runs before a batch's first step refuses it.
+        assert!(check_params(id, &params).is_err(), "{id}");
+        let error = s.execute(id, &params).unwrap_err().to_string();
+        assert!(error.contains("`path` must be a string"), "{id}: {error}");
+        let st = s.active().unwrap();
+        assert!(st.is_dirty(), "{id}");
+        assert_eq!(st.doc, before, "{id}: no step ran");
+    }
+}
+
+/// A saved Save step with a list as its path is an error and leaves the document's own file as it was.
+#[test]
+fn a_replayed_save_with_a_path_that_is_a_list_preserves_the_file() {
+    let dir = vectorcraft_testkit::TempDir::new("replay-save-path-type");
+    let path = dir.join("own.vectorcraft");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("document.save", &json!({"path": path})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+
+    let error = s.replay("document.save", &json!({"path": [dir.join("x.vectorcraft")]})).unwrap_err().to_string();
+    assert!(error.contains("`path` must be a string"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // A key the command doesn't read still passes.
+    s.replay("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10, "path": []})).unwrap();
 }
 
 /// An export's options: a key no format reads is refused, at the top level and in the PDF objects,
@@ -256,7 +369,7 @@ fn export_for_screens_refuses_a_key_no_format_reads() {
         ),
         (json!({"formats": [{"format": "jpg", "sufix": "@2x"}]}), "unknown parameter `formats[0].sufix`; did you mean `formats[0].suffix`?".into()),
         (json!({"settings": {"pnj": {}}}), "unknown parameter `settings.pnj`; did you mean `settings.png`?".into()),
-        (json!({"settings": {"dxf": {}}}), "unknown parameter `settings.dxf`; `settings` takes: ".into()),
+        (json!({"settings": {"template": {}}}), "unknown parameter `settings.template`; `settings` takes: ".into()),
         (
             json!({"settings": {"png": {"bckground": "white"}}}),
             "unknown parameter `settings.png.bckground`; did you mean `settings.png.background`?".into(),
@@ -663,6 +776,35 @@ fn a_batch_checks_its_steps() {
     );
 }
 
+/// A texture file named by anything but text is refused before a batch's first step runs. The file itself is not read
+/// then: an earlier step may write it.
+#[test]
+fn a_batch_checks_the_texture_files_of_its_effects() {
+    let check = |command: &str, texture: Value| {
+        let mut params = json!({"params": {"textureImage": texture}});
+        params[if command == "effect.setParams" { "index" } else { "effect" }] =
+            if command == "effect.setParams" { json!(0) } else { json!("distort.glass") };
+        check_params("command.batch", &json!({"commands": [{"command": "select.all"}, {"command": command, "params": params}]}))
+    };
+    for command in ["effect.apply", "appearance.addEffect", "effect.setParams"] {
+        for (texture, says) in [
+            (json!({"path": 5}), "`path` must be a string"),
+            (json!({"name": 5, "dataBase64": "AAAA"}), "`name` must be a string"),
+            (json!({"name": "a.png", "dataBase64": []}), "`dataBase64` must be a string"),
+        ] {
+            match check(command, texture.clone()) {
+                Err(EngineError::BadParams { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), (command, says), "{texture}"),
+                other => panic!("{command} {texture}: {other:?}"),
+            }
+        }
+        for texture in [json!({"path": "not-written-yet.png"}), json!({"path": null, "dataBase64": "AAAA"})] {
+            assert!(check(command, texture.clone()).is_ok(), "{command} {texture}");
+        }
+    }
+    let number = check("effect.apply", json!(5)).unwrap_err().to_string();
+    assert!(number.contains("textureImage: give {path}"), "{number}");
+}
+
 /// #1592: the `params` of an effect are held to the effect's own keys and types, where the effect
 /// is named (`effect.apply`) and where the document says which it is (`effect.setParams`).
 #[test]
@@ -821,6 +963,7 @@ fn effect_commands_refuse_an_undefaulted_parameter_of_the_wrong_type() {
     for (id, params, why) in [
         ("effect.apply", apply("path.outlineStroke", json!({"width": "10 pt"})), "`width` must be a number"),
         ("appearance.addEffect", apply("blur.gaussian", json!({"linear": 1})), "`linear` must be true or false"),
+        ("effect.apply", apply("convertToShape.ellipse", json!({"onArt": 1})), "`onArt` must be true or false"),
         ("effect.apply", apply("threeD.revolve", json!({"perspective": "50"})), "`perspective` must be a number"),
     ] {
         let e = s.execute(id, &params).unwrap_err().to_string();
@@ -845,6 +988,97 @@ fn effect_commands_refuse_an_undefaulted_parameter_of_the_wrong_type() {
     s.replay("effect.setParams", &json!({"index": 0, "params": {"retired": "x", "width": "10 pt"}})).unwrap();
     let st = s.doc().unwrap();
     assert_eq!(st.doc.layers[0].children().unwrap()[0].appearance.effects[0].params["width"], json!("10 pt"));
+}
+
+#[test]
+fn on_art_effects_require_a_whole_path() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let path = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.group", &json!({"ids": [path]})).unwrap()["id"].as_u64().unwrap();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.history.undo.len(), st.doc.clone())
+    };
+    let why = "`onArt` requires an effect on a whole path or compound path";
+    for (id, item) in [(group, Value::Null), (path, json!(0))] {
+        let before = state(&s);
+        let on = json!({"onArt": true});
+        let apply = |params: Value| json!({"id": id, "item": item, "effect": "stylize.scribble", "params": params});
+        let e = s.execute("effect.apply", &apply(on.clone())).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(state(&s), before);
+
+        s.execute("effect.apply", &apply(json!({}))).unwrap();
+        let applied = state(&s);
+        let e = s.execute("effect.setParams", &json!({"id": id, "item": item, "index": 0, "params": on})).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(state(&s), applied);
+    }
+}
+
+#[test]
+fn on_art_effects_refuse_guides_and_clipping_paths() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    for (is_guide, is_clip) in [(true, false), (false, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Set path flags", |d, _| {
+            let NodeKind::Path { guide, clipping, .. } = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("a path") };
+            *guide = is_guide;
+            *clipping = is_clip;
+            Ok(())
+        })
+        .unwrap();
+        let apply = |params| json!({"id": id, "item": null, "effect": "stylize.scribble", "params": params});
+        let on = json!({"onArt": true});
+        let why = "`onArt` requires an effect on a whole path or compound path";
+        let e = s.execute("effect.apply", &apply(on.clone())).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+
+        s.execute("effect.apply", &apply(json!({}))).unwrap();
+        let e = s.execute("effect.setParams", &json!({"id": id, "item": null, "index": 0, "params": on})).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+}
+
+/// A compound path takes `onArt`, and not while it is a clipping path: one marked apart from its
+/// kind, or the first member of a clip group without a mark, as a file keeps it.
+#[test]
+fn on_art_effects_refuse_a_compound_clipping_path() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    for marked in [true, false] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let [a, b] = [10, 100].map(|x| {
+            let rect = json!({"x": x, "y": 10, "width": 50, "height": 40});
+            s.execute("shape.rectangle", &rect).unwrap()["id"].as_u64().unwrap()
+        });
+        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        let id = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let group = s.execute("object.group", &json!({"ids": [id, art]})).unwrap()["id"].as_u64().unwrap();
+        let apply = json!({"id": id, "item": null, "effect": "stylize.scribble", "params": {"onArt": true}});
+        let set = json!({"id": id, "item": null, "index": 0, "params": {"onArt": true}});
+        s.execute("effect.apply", &apply).unwrap();
+        s.edit("Clip the group", |d, _| {
+            d.node_mut(NodeId(id)).unwrap().set_clipping_path(marked);
+            let NodeKind::Group { clip, .. } = &mut d.node_mut(NodeId(group)).unwrap().kind else { panic!("a group") };
+            *clip = true;
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        assert_eq!(before.node(NodeId(group)).unwrap().clipping_path().map(|path| path.id), Some(NodeId(id)));
+        for (command, params) in [("effect.apply", apply), ("effect.setParams", set)] {
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains("`onArt` requires an effect on a whole path or compound path"), "{command}: {e}");
+            assert_eq!(s.doc().unwrap().doc, before, "{command}");
+        }
+    }
 }
 
 /// The Transform effect (`distort.transform`) is held to its params description: `effect.apply`

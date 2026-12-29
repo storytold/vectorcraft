@@ -54,7 +54,7 @@ const ROWS: &[Row] = &[
     (&["symbolSprayer", "symbolStyler"], Some(SYMBOLISM_STYLE), &["style"]),
     (&["mirrorCut"], None, &["axis", "keep"]),
     (&["puppetWarp"], None, &["showMesh", "expand"]),
-    (&["arc"], None, &["closed", "lengthX", "lengthY", "reference", "baseAlong", "slope", "fillArc"]),
+    (&["arc"], None, &["closed", "lengthX", "lengthY", "reference", "baseAlong", "slope", "fillArc", "join"]),
     (&[crate::select_by_path::ID], None, &[crate::select_by_path::IGNORE_FILL_AREAS]),
     (&[crate::three_point_arc::ID], None, &["direction", "join", "tangentSnap"]),
     (&["spiral"], None, &["decay", "segments", "clockwise"]),
@@ -62,9 +62,10 @@ const ROWS: &[Row] = &[
     // Reference Point a click's dialog opens with.
     (&["rectangularGrid"], None, &["rows", "columns", "rowSkew", "columnSkew", "frame", "fill", "width", "height", "reference"]),
     (&["polarGrid"], None, &["concentric", "radial", "concentricSkew", "radialSkew", "compound", "fill", "width", "height", "reference"]),
-    // Line Segment Tool Options: the Length and Angle a click's dialog opens with, Fill Line.
-    (&["lineSegment"], None, &["length", "angle", "fillLine"]),
-    (&["pencil", "paintbrush"], None, &["fidelity", "fill", "keepSelected", "editWithin", "closeWithin"]),
+    // Line Segment Tool Options: the Length and Angle a click's dialog opens with, Fill Line, Join to
+    // Open Path Ends.
+    (&["lineSegment"], None, &["length", "angle", "fillLine", "join"]),
+    (&["pencil", "paintbrush"], None, &["fidelity", "fill", "keepSelected", "editWithin", "closeWithin", "join"]),
     // Pencil Tool Options' Alt key toggles to Smooth Tool, Live preview and Live curve fitting (the
     // Paintbrush has none of them).
     (&["pencil"], None, &["altSmooth", "livePreview", "liveFit"]),
@@ -123,6 +124,7 @@ const ROWS: &[Row] = &[
         None,
         &["radius", "addPoints", "center", "radii", "color", "snapTolerance", "snapWithoutGuides", "askRadius", "autoUpdateDefault"],
     ),
+    (&[crate::addons::parallel_offset::ID], None, &["distance", "step", "count", "side", "joins", "miterLimit", "deleteOriginal"]),
     (&[crate::addons::smart_pen::ID], None, &["next"]),
     (&[crate::addons::trim::ID], None, &["join"]),
     // The kind first: a new kind resets the values after it.

@@ -21,6 +21,7 @@ pub mod concept_vector;
 pub mod css_properties;
 pub mod discover;
 pub mod doc_info;
+pub mod find_replace_art;
 pub mod flattener_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fonts;
@@ -38,6 +39,7 @@ pub mod links;
 pub mod magic_wand;
 pub(crate) use vectorcraft_ui_dialogs::panels::memo;
 pub(crate) mod menu_options;
+pub mod mockup;
 pub mod navigator;
 pub mod opentype;
 pub(crate) mod option_rows;
@@ -739,9 +741,6 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Fonts panel. The web build has no font store, so it has no such panel.
 pub(crate) const FONTS_ID: &str = "fonts";
 
-/// The ArtCraft Library panel. The web build keeps no ArtCraft sign-in, so it has no such panel.
-pub(crate) const ARTCRAFT_LIBRARY_ID: &str = "artcraftLibrary";
-
 /// Number of selected objects.
 pub(crate) fn selection_len(app: &VectorcraftApp) -> usize {
     app.session.active().map(|d| d.selection.len()).unwrap_or(0)
@@ -789,13 +788,12 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "glyphs" => glyphs::show(app, ui),
         #[cfg(not(target_arch = "wasm32"))]
         FONTS_ID => fonts::show(app, ui),
-        #[cfg(not(target_arch = "wasm32"))]
-        ARTCRAFT_LIBRARY_ID => crate::artcraft_account::show_library(app, ui),
         "navigator" => navigator::show(app, ui),
         "brushes" => brushes::show(app, ui),
         "symbols" => symbols::show(app, ui),
         "patternOptions" => pattern_options::show(app, ui),
         repeater::ID => repeater::show(app, ui),
+        mockup::ID => mockup::show(app, ui),
         "imageTrace" => image_trace::show(app, ui),
         "openType" => opentype::show(app, ui),
         "docInfo" => doc_info::show(app, ui),
@@ -803,6 +801,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "paraStyles" => text_styles::show(app, ui, text_styles::Kind::Para),
         "magicWand" => magic_wand::show(app, ui),
         "tabs" => tabs::show(app, ui),
+        find_replace_art::ID => find_replace_art::show(app, ui),
         flattener_preview::ID => flattener_preview::show(app, ui),
         "attributes" => attributes::show(app, ui),
         svg_interactivity::ID => svg_interactivity::show(app, ui),
@@ -811,7 +810,6 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "colorThemes" => color_themes::show(app, ui),
         color_wheel::ID => color_wheel::show(app, ui),
         concept_vector::ID => concept_vector::show(app, ui),
-        crate::artcraft_generate::ID => crate::artcraft_generate::show(app, ui),
         links::ID => links::show(app, ui),
         preflight::ID => preflight::show(app, ui),
         asset_export::ID => asset_export::show(app, ui),
@@ -827,6 +825,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         crate::addons::packaging::preview::ID => crate::addons::packaging::preview::show(app, ui),
         crate::addons::pathtools::ID => crate::addons::pathtools::show(app, ui),
         crate::addons::pathtools::shape::ID => crate::addons::pathtools::shape::show(app, ui),
+        crate::addons::pathtools::parallel_offset::ID => crate::addons::pathtools::parallel_offset::show(app, ui),
         crate::addons::pen::ID => crate::addons::pen::show(app, ui),
         crate::addons::units::ID => crate::addons::units::show(app, ui),
         id if library_panel::parse(id).is_some() => library_panel::show(app, ui, id),
@@ -907,6 +906,8 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("character", character),
     menu!("paragraph", paragraph),
     menu!("glyphs", glyphs, run: |app, id, p| id.starts_with("ui.glyphs.").then(|| glyphs::run(app, id, p).map(|()| Value::Null))),
+    #[cfg(not(target_arch = "wasm32"))]
+    menu!(FONTS_ID, fonts),
     menu!("navigator", navigator, run: runs_none),
     menu!("brushes", brushes),
     menu!("symbols", symbols),
@@ -2034,6 +2035,9 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
         }
         let commit = if phase == Live::Released { app.session.commit_interaction().map_err(|e| e.to_string()) } else { Ok(()) };
         if let Err(e) = &commit {
+            if e.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+                crate::dialogs::confirm::tell(app, e, "");
+            }
             app.ui.status.clone_from(e);
         }
         app.sync_views();

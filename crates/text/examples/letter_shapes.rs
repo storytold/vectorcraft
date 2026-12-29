@@ -1,21 +1,24 @@
 //! Writes `crates/engine/data/letter-shapes.bin.gz`, the table `type.retypeSimilar` finds similar fonts in:
 //! `cargo run -p vectorcraft-text --example letter_shapes -- INDEX_DIR FONTS_DIR OUT`.
-//! INDEX_DIR holds the built-in font list's `google-fonts.json.gz` and `noto.json.gz` (`crates/font-store/index/indexes`
-//! in craft-libs), and FONTS_DIR the fonts' files, each named by its sha256 with its own extension. A file that isn't
-//! there is left out, and so is a file over 20 MB. The same input writes the same bytes.
+//! INDEX_DIR holds the built-in font list's `google-fonts.json.gz`, `noto.json.gz` and `artcraft-fonts.json.gz`
+//! (`crates/font-store/index/indexes` in craft-libs), and FONTS_DIR the fonts' files, each named by its sha256 with its
+//! own extension. A file that isn't there is left out, and so is a file over 20 MB. The same input writes the same
+//! bytes. `letter_shapes --files INDEX_DIR` lists the files FONTS_DIR needs and where they are downloaded from.
 // Example (dev tool): unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use craft_font_store::{Family, FontFile, Index};
+use craft_font_store::{Family, FontFile, Index, parse_style};
 use kurbo::BezPath;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, MetadataProvider as _};
 use vectorcraft_text::letter_shapes::{CHARS, LetterShape, LetterShapes, ShapedFace};
 
+/// The Craft Fonts source's ID.
+const CRAFT_FONTS: &str = "artcraft-fonts";
 /// Larger files (most are Chinese, Japanese and Korean fonts) are left out.
 const MAX_FILE: u64 = 20_000_000;
 /// The faces measured of a family: the ones nearest these weights, upright and italic.
@@ -70,10 +73,29 @@ fn style_name(weight: u16, italic: bool) -> String {
     }
 }
 
+/// Letters and digits only, in lowercase.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
 /// The style of `family`'s static `file` as the app finds it in the font list: the end of its PostScript name after the
-/// family's name (`Geo-Oblique`), and the name of its weight where it has none.
-fn static_style(family: &Family, file: &FontFile) -> String {
-    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+/// family's name (`Geo-Oblique`), and the name of its weight where it has none. `None` when the weight has no name
+/// either (250): the app would not find the file.
+fn static_style(family: &Family, file: &FontFile) -> Option<String> {
+    // A slant or weight between the family and the hyphen belongs to the style: `FiraSansOTLight-Italic` is Light Italic.
+    let own = plain(&family.family);
+    let qualified = file.postscript.iter().find_map(|name| {
+        let (start, end) = name.split_once('-')?;
+        let (start, end) = (plain(start), plain(end));
+        let qualifier = start.strip_prefix(&own)?;
+        let qualifier = ["normal", "regular", "roman"].iter().find_map(|upright| qualifier.strip_prefix(upright)).unwrap_or(qualifier);
+        let (weight, italic) = parse_style(qualifier).filter(|style| *style != (400, false) && !end.contains(qualifier))?;
+        let (end_weight, end_italic) = parse_style(&end)?;
+        Some(style_name(if end_weight == 400 { weight } else { end_weight }, italic || end_italic))
+    });
+    if qualified.is_some() {
+        return qualified;
+    }
     let usual = style_name(file.weight, file.is_italic());
     let mut ends = file.postscript.iter().filter_map(|name| {
         let (start, end) = name.split_once('-')?;
@@ -87,13 +109,15 @@ fn static_style(family: &Family, file: &FontFile) -> String {
         });
         Some(end).filter(|end| !end.is_empty())
     });
-    let first = ends.next();
-    if first.is_none() || first.into_iter().chain(ends).any(|end| plain(end) == plain(&usual)) {
-        return usual;
+    let Some(first) = ends.next() else {
+        return ((100..=900).contains(&file.weight) && file.weight.is_multiple_of(100)).then_some(usual);
+    };
+    if std::iter::once(first).chain(ends).any(|end| plain(end) == plain(&usual)) {
+        return Some(usual);
     }
     // `BoldOblique` is Bold Oblique.
     let mut spaced = String::new();
-    for c in first.unwrap().chars() {
+    for c in first.chars() {
         if c == '-' || c.is_uppercase() && spaced.ends_with(char::is_lowercase) {
             spaced.push(' ');
         }
@@ -101,23 +125,31 @@ fn static_style(family: &Family, file: &FontFile) -> String {
             spaced.push(c);
         }
     }
-    spaced
+    Some(spaced)
 }
 
-/// The faces of `family` nearest [`WEIGHTS`], upright and italic, at normal width where it has one.
+/// The faces of `family` nearest [`WEIGHTS`], upright and italic, at normal width where it has one, each from the file
+/// the app downloads for its style.
 fn wanted(family: &Family) -> Vec<Wanted<'_>> {
     let mut out: Vec<Wanted> = vec![];
     for italic in [false, true] {
         for weight in WEIGHTS {
             let far = |w: f32| (w - f32::from(weight)).abs();
             let mut faces: Vec<(f32, f32, Wanted)> = vec![];
-            for file in family.files.iter().filter(|f| f.size <= MAX_FILE && f.is_italic() == italic) {
-                if !file.is_variable() {
-                    let style = static_style(family, file);
+            for file in family.files.iter().filter(|f| f.size <= MAX_FILE) {
+                if !file.is_variable()
+                    && file.is_italic() == italic
+                    && let Some(style) = static_style(family, file)
+                {
                     faces.push(((file.width - 100.0).abs(), far(f32::from(file.weight)), Wanted { file, style, at: vec![] }));
                 }
                 for i in &file.instances {
                     let at = |tag: &str| i.coordinates.get(tag).copied();
+                    // An upright file can have italic instances.
+                    let slanted = at("ital").is_some_and(|v| v >= 0.5) || parse_style(&i.name).is_some_and(|(_, italic)| italic);
+                    if (file.is_italic() || slanted) != italic {
+                        continue;
+                    }
                     let coordinates = i.coordinates.iter().map(|(tag, v)| (tag.clone(), *v)).collect();
                     faces.push((
                         (at("wdth").unwrap_or(file.width) - 100.0).abs(),
@@ -127,7 +159,12 @@ fn wanted(family: &Family) -> Vec<Wanted<'_>> {
                 }
             }
             // The first of equal ones, in the list's order.
-            let Some((_, _, face)) = faces.into_iter().min_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap()) else { continue };
+            let Some((_, _, mut face)) = faces.into_iter().min_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap()) else { continue };
+            // The app downloads the first static file of that style, also in place of a variable one.
+            let is_face = |file: &FontFile| static_style(family, file).is_some_and(|style| plain(&style) == plain(&face.style));
+            if let Some(file) = family.files.iter().find(|file| file.size <= MAX_FILE && !file.is_variable() && is_face(file)) {
+                (face.file, face.at) = (file, vec![]);
+            }
             if !out.iter().any(|o| o.file.sha256 == face.file.sha256 && o.style == face.style) {
                 out.push(face);
             }
@@ -150,23 +187,57 @@ fn letters(data: &[u8], face: &Wanted) -> Option<Vec<Option<LetterShape>>> {
     Some(CHARS.chars().map(shape).collect())
 }
 
-fn path_of(dir: &Path, file: &FontFile) -> PathBuf {
-    dir.join(format!("{}.{}", file.sha256, file.file_name().rsplit('.').next().unwrap()))
+/// The name of `file` in FONTS_DIR.
+fn name_of(file: &FontFile) -> String {
+    format!("{}.{}", file.sha256, file.file_name().rsplit('.').next().unwrap())
+}
+
+/// The families measured, in the order the table lists them. A family that an earlier source has under the same name is
+/// left out: a download takes the earlier one's.
+fn families(index: &Index) -> Vec<&Family> {
+    let craft = |f: &Family| f.source == CRAFT_FONTS;
+    let is_first = |f: &Family| index.families_named(&f.family).next().is_some_and(|first| first.source == f.source);
+    let mut families: Vec<&Family> = index.families().iter().filter(|f| is_first(f)).collect();
+    // Many families borrow the Latin letters of another one, and the table keeps the first. Google Fonts and Noto come
+    // before Craft Fonts. Then the family made for Latin text comes first, then the one with the shortest name: Noto
+    // Sans before the families of other scripts that share its letters.
+    families.sort_by_key(|f| (craft(f), f.sample_script.as_deref() != Some("Latn"), f.family.chars().count(), &f.family, &f.source));
+    families
+}
+
+/// Prints the files FONTS_DIR needs, one to a line: name, size, URLs split by spaces, and for a file in an archive the
+/// archive's URL, its sha256 and the file's path in it.
+fn print_files(index: &Index) {
+    let mut seen = std::collections::HashSet::new();
+    for family in families(index) {
+        for Wanted { file, .. } in wanted(family) {
+            if !seen.insert(&file.sha256) {
+                continue;
+            }
+            let archive = file.archive.as_ref().map_or_else(String::new, |a| format!("{}\t{}\t{}", a.url, a.sha256, a.member));
+            println!("{}\t{}\t{}\t{archive}", name_of(file), file.size, index.file_urls(family, file).join(" "));
+        }
+    }
 }
 
 fn main() {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    let [indexes, fonts, out] = args.as_slice() else { panic!("usage: letter_shapes INDEX_DIR FONTS_DIR OUT") };
-    let read = |name: &str| Index::from_gzip(&std::fs::read(indexes.join(name)).unwrap()).unwrap();
-    let index = Index::merge(["google-fonts.json.gz", "noto.json.gz"].map(read));
-    // Many families borrow the Latin letters of another one. The family made for Latin text comes first, then the one
-    // with the shortest name: Noto Sans before the families of other scripts that share its letters.
-    let mut families: Vec<&Family> = index.families().iter().collect();
-    families.sort_by_key(|f| (f.sample_script.as_deref() != Some("Latn"), f.family.chars().count(), &f.family, &f.source));
+    let read = |dir: &Path| {
+        Index::merge(
+            ["google-fonts.json.gz", "noto.json.gz", "artcraft-fonts.json.gz"]
+                .map(|name| Index::from_gzip(&std::fs::read(dir.join(name)).unwrap()).unwrap()),
+        )
+    };
+    let (indexes, fonts, out) = match args.as_slice() {
+        [files, indexes] if files.as_os_str() == "--files" => return print_files(&read(indexes)),
+        [indexes, fonts, out] if indexes.as_os_str() != "--files" => (indexes, fonts, out),
+        _ => panic!("usage: letter_shapes INDEX_DIR FONTS_DIR OUT, or letter_shapes --files INDEX_DIR"),
+    };
+    let index = read(indexes);
     let (mut table, mut measured, mut absent) = (LetterShapes::default(), 0, 0);
-    for family in families {
+    for family in families(&index) {
         for face in wanted(family) {
-            let Ok(data) = std::fs::read(path_of(fonts, face.file)) else {
+            let Ok(data) = std::fs::read(fonts.join(name_of(face.file))) else {
                 absent += 1;
                 continue;
             };

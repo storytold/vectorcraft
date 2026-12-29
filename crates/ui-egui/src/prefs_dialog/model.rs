@@ -21,7 +21,7 @@ use vectorcraft_engine::Prefs;
 use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, spec};
 use vectorcraft_engine::units::{Measure, named_type_unit};
 
-use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, moved, placement, script_access};
+use super::{APP_TITLE_BAR_SHOWN, FOLDER_ROWS, PrefsWindow, UI_FIELDS, controls, descriptions, moved, placement, script_access};
 use crate::VectorcraftApp;
 use crate::dialogs::{form, host::HeldOk};
 use crate::i18n::{Lang, LangExt as _};
@@ -43,9 +43,6 @@ pub(super) fn language_choice(pref: &str, languages: Vec<Lang>) -> RowKind<'_> {
     }
     RowKind::choice(value, options)
 }
-
-/// The folder preferences, each shown as a path with Browse… where the host can pick a folder.
-const FOLDER_ROWS: [&str; 4] = ["fontsFolder", "pluginsFolder", "recoveryFolder", "templatesFolder"];
 
 /// The preferences that give every open document their grid when `prefs.set` names them. A reset that leaves one at its
 /// value is not applied, so documents keep the grid they were saved with.
@@ -880,12 +877,6 @@ impl PreferencesModel for Live<'_> {
             .keywords(tl!("spelling dictionary hyphenation language download install remove"));
         let at = pages.iter().position(|p| p.id == "Hyphenation").map_or(pages.len(), |i| i + 1);
         pages.insert(at, packs);
-        // The ArtCraft account, a page of its own too: signing in and out and its one setting happen at once.
-        if crate::artcraft_account::available(self.app) {
-            use crate::artcraft_account::PAGE;
-            let keywords = tl!("sign in out account credits balance buy website online");
-            pages.push(PageSpec::custom(PAGE, tl!(PAGE)).keywords(keywords).resettable(false));
-        }
         // The agent settings, drawn whole by the framework's Agents page, on the desktop.
         #[cfg(not(target_arch = "wasm32"))]
         if self.app.agents.is_some() {
@@ -1025,6 +1016,7 @@ impl PreferencesModel for Live<'_> {
                 let output = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).placeholder(hint).show(ui);
                 let touched = output.changed || output.picked.is_some();
                 if touched {
+                    self.w.note_folder_edit(key, output.picked.is_some());
                     // OK saves the folder set in the window, even if Browse picks the folder the field already shows.
                     self.w.touched.insert(key.to_string());
                 }
@@ -1042,11 +1034,7 @@ impl PreferencesModel for Live<'_> {
         if page == crate::language_packs::PAGE {
             crate::language_packs::page(self.app, ui);
         }
-        if page == crate::artcraft_account::PAGE {
-            let go_to = crate::artcraft_account::page(self.app, &mut self.w.nested, ui);
-            self.w.go_to = go_to.or(self.w.go_to);
-        }
-        // Nothing of the draft changes: these pages do what they are asked at once.
+        // Nothing of the draft changes: a pack installs or is removed at once.
         false
     }
 
@@ -1080,12 +1068,39 @@ impl PreferencesModel for Live<'_> {
         {
             crate::dialogs::tool_options::announce_move(ui.ctx(), asked.group, dialog);
         }
-        crate::artcraft_account::answers(self.app, &mut self.w.nested, ui.ctx());
         self.take_answers();
     }
 
     fn nested_open(&self) -> bool {
         !self.w.nested.is_empty()
+    }
+}
+
+impl Live<'_> {
+    /// Saves the edited rows with one `prefs.set`. A folder that automation gave has to lie inside the window's
+    /// automation roots; one that the person gave does not.
+    fn save_values(&mut self, values: Map<String, Value>, document_units: bool) -> Result<Value, String> {
+        use vectorcraft_engine::{cmd::prefscmds::with_folder_roots, file_access};
+        let folders = FOLDER_ROWS.into_iter().filter_map(|key| {
+            let path = values.get(key)?.as_str()?;
+            let given = self.w.given_folders.get(key).is_some_and(|paths| paths.contains(path));
+            (!path.is_empty()).then_some((key, given))
+        });
+        let (given, personal): (Vec<_>, Vec<_>) = folders.partition(|(_, given)| *given);
+        let roots = self.app.automation_roots.clone().filter(|_| !given.is_empty());
+        let params = json!({ "values": values, "documentUnits": document_units });
+        let run = || self.app.run("prefs.set", params);
+        if let Some(roots) = roots.as_ref()
+            && !personal.is_empty()
+        {
+            // Keep both kinds of edits in one save.
+            return with_folder_roots(roots.clone(), given.into_iter().map(|(key, _)| key).collect(), run);
+        }
+        let roots = roots.map(|roots| match file_access::current() {
+            Some(current) if !std::sync::Arc::ptr_eq(&current, &roots) => current.intersect(&roots),
+            _ => roots,
+        });
+        file_access::confine(roots.as_ref(), run)
     }
 }
 
@@ -1097,6 +1112,7 @@ impl PreferencesDraft for Live<'_> {
     }
 
     fn apply(&mut self) -> Result<(), String> {
+        self.w.remember_folder_edits();
         // A `prefs.reset` run since the last frame shows in the draft before OK reads it.
         super::apply_prefs_resets_to(self.app, Some(&mut *self.w));
         // Only the rows changed in the window: a setting changed outside it while it is open keeps its new value.
@@ -1154,7 +1170,7 @@ impl PreferencesDraft for Live<'_> {
         }
         // A refused folder, typed or picked, comes back here as the engine's message.
         if !values.is_empty()
-            && let Err(e) = self.app.run("prefs.set", json!({ "values": values, "documentUnits": document_units }))
+            && let Err(e) = self.save_values(values, document_units)
         {
             // The agent settings were saved: the window shows them as saved (its own edits among them, a change made
             // outside it kept), and Apply doesn't send them again.

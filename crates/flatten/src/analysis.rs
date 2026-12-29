@@ -126,7 +126,7 @@ fn effects_change_reach(n: &Node) -> bool {
 /// that can depend on other members use the enclosing painted bounds as a conservative estimate.
 /// With `unmeasured_shows`, `bounds` stay when a parent has none.
 fn outline_bounds_in(doc: &Document, parent: &Node, child: NodeId, bounds: Vec<Rect>, unmeasured_shows: bool) -> Vec<Rect> {
-    let clipped = parent.clips() && parent.children().and_then(|c| c.first()).is_some_and(|c| c.id != child);
+    let clipped = parent.clipping_path().is_some_and(|c| c.id != child);
     member_bounds_in(doc, parent, clipped, bounds, unmeasured_shows)
 }
 
@@ -155,7 +155,7 @@ fn member_bounds_in(doc: &Document, parent: &Node, clipped: bool, mut bounds: Ve
     let Some(translations) = translations else {
         return parent_bounds(bounds);
     };
-    if clipped && let Some(clip) = parent.children().and_then(|c| c.first()) {
+    if clipped && let Some(clip) = parent.clipping_path() {
         let Some((path, _)) = effects::clip_outline(clip) else { return vec![] };
         let clip = path.bounding_box();
         bounds.retain_mut(|b| {
@@ -595,7 +595,7 @@ impl Scratch {
     /// ([`effects::expand_clipping`]) when one of the strokes it paints has a brush: brush art can
     /// reach past the path's own bounds and have transparency of its own. `None` for any other.
     fn separate_brushed_clip(&self, n: &Node) -> Option<Node> {
-        let clip = n.children().filter(|_| n.clips())?.first().filter(|c| c.visible)?;
+        let clip = n.clipping_path().filter(|c| c.visible)?;
         let mut brushed = false;
         clip.walk(&mut |c| {
             brushed |= c.appearance.items.iter().any(|i| {
@@ -1068,19 +1068,18 @@ impl Scratch {
         }
         // The members that the clipping path clips go through the clip and the effects of `n` together:
         // each pass can measure all of `n`.
-        let (clip, clipped) = members.split_at(usize::from(n.clips()).min(members.len()));
         let paints = |c: &Node| {
             let paint = c.clip_paint();
             paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
         };
         // A clipping path without paint gives only its region.
-        if let Some(c) = clip.first().filter(|c| paints(c)) {
+        if let Some(c) = n.clipping_path().filter(|c| paints(c)) {
             let (inner, held) = self.shown_in(sought, c, knockout);
             holds |= held;
             bounds.extend(member_bounds_in(&self.doc, n, false, inner, false));
         }
         let mut shown = vec![];
-        for c in clipped {
+        for c in members_beside_clip(n) {
             let (inner, held) = self.shown_in(sought, c, knockout);
             holds |= held;
             shown.extend(inner);
@@ -1216,16 +1215,18 @@ impl Scratch {
             Some(m) => m,
             None => n.clone(),
         };
+        // What a clipping path becomes (type's outlines, outlined strokes, expanded art) stays its
+        // clip's clipping path, wherever it lies among the members.
+        if n.is_clipping_path() {
+            m.set_clipping_path(true);
+        }
         let previous = self.preserve_strokes;
         let outer_faces = self.faces;
         self.faces = outer_faces.inside_made(n, &m);
         let _shapes = effects::TypeOnOnePath::in_members_of(&m);
         let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
-        // A Repeater does not paint its boundary, its last source node.
-        let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
-        // Its opacity, mask and effects draw nothing either, unless it clips or distorts the copies.
-        let undrawn_boundary = matches!(&m.kind, NodeKind::Repeat(r) if !r.expands_to_one_group());
-        let clips = m.clips();
+        let (boundary, undrawn_boundary) = repeater_boundary(&m);
+        let clip_at = m.clipping_path_index();
         let clipping = self.clipping;
         if !matches!(m.kind, NodeKind::Compound { .. })
             && let Some(ch) = m.children()
@@ -1236,7 +1237,7 @@ impl Scratch {
             // A live clipping path paints nothing itself, so without other art that can show its work
             // takes nothing from the art that shows, and its refusal is no error.
             let knockout = m.knocks_out(parent_knockout);
-            let clips_nothing = clips && !clipping && !self.painted_clips.contains(&n.id) && !region_shows(&m, parent_knockout);
+            let clips_nothing = clip_at.is_some() && !clipping && !self.painted_clips.contains(&n.id) && !region_shows(&m, parent_knockout);
             // A clip container with nothing visible in it does not need its region, unless it is in a
             // clipping path itself or paints in the region.
             let region_used = !clips_nothing || ch.iter().any(|c| c.visible);
@@ -1247,8 +1248,9 @@ impl Scratch {
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    // Only the first child of a nested clip group gives its region: the others do not show.
-                    if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && i > 0 {
+                    let is_clip = clip_at == Some(i);
+                    // Only the clipping path of a nested clip group gives its region: the others do not show.
+                    if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && !is_clip {
                         return c.clone();
                     }
                     if self.inspecting && boundary && i + 1 == ch.len() {
@@ -1264,19 +1266,19 @@ impl Scratch {
                         self.ancestor_opacity *= m.opacity;
                     }
                     (self.parent_knockout, self.in_shapes) = (knockout, shapes);
-                    self.preserve_strokes = preserve_strokes || (clips && i == 0) || (boundary && i + 1 == ch.len());
-                    self.clipping = clipping || (clips && i == 0);
+                    self.preserve_strokes = preserve_strokes || is_clip || (boundary && i + 1 == ch.len());
+                    self.clipping = clipping || is_clip;
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };
                     let output_here = output.map(|o| OutlineOutput { parent: Some(&parent), ..o });
-                    if clips && i == 0 && !clipping {
+                    if is_clip && !clipping {
                         // What the clipping path paints, as a path or in pieces, shows through its mask.
                         let (failed, paint) = (self.failed_mask_bounds(c), c.clip_paint());
                         if !failed.is_empty() && (paint.fill.is_some() || paint.stroke.is_some()) {
                             self.report_in(c, Some(failed), output_here, EngineError::Other(crate::outline::OUTLINE_TOO_COMPLEX.into()));
                         }
                     }
-                    let apart = self.set_apart(self.apart || (clips_nothing && i == 0));
-                    let child = if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                    let apart = self.set_apart(self.apart || (clips_nothing && is_clip));
+                    let child = if is_clip && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
                         // The clipping path stays intact. The region that its effects leave is only
                         // looked at to find one that can't be applied in full, where the region shows
                         // or something around it takes its shape.
@@ -1284,28 +1286,8 @@ impl Scratch {
                             effects::clip_outline(c);
                         }
                         (**c).clone()
-                    } else if clips && i == 0 && !c.visible && vectorcraft_doc::live::subtree_has_live(c) {
-                        // A hidden clipping path supplies only the geometry it clips by. Unused, it is an
-                        // empty path, so nothing evaluates it later either.
-                        let outline = if region_used {
-                            clip_outline_path(c, &mut self.symbol_nodes_left)
-                        } else {
-                            Ok(Some(Arc::new(Node::path(c.id, PathData::default(), Appearance::default()))))
-                        };
-                        match outline {
-                            Ok(Some(path)) => {
-                                let mut path = Arc::unwrap_or_clone(path);
-                                path.visible = false;
-                                path.name = c.name.clone();
-                                path.set_clipping_path(c.is_clipping_path());
-                                path
-                            }
-                            Ok(None) => (**c).clone(),
-                            Err(TooManyLiveObjects) => {
-                                self.clip_refused = true;
-                                (**c).clone()
-                            }
-                        }
+                    } else if is_clip && !c.visible && vectorcraft_doc::live::subtree_has_live(c) {
+                        self.hidden_clip(c, region_used)
                     } else {
                         self.plain_in(c, output_here)
                     };
@@ -1323,13 +1305,8 @@ impl Scratch {
                     Arc::new(child)
                 })
                 .collect();
-            if unused_refused && let Some((clip, art)) = children.split_first_mut() {
-                // Any region serves art that cannot show. A path around it is not evaluated again.
-                let around = art.iter().filter_map(|c| reach(c)).reduce(|a, b| a.union(b));
-                let mut path = Node::path(clip.id, around.map(super::shapes::rectangle).unwrap_or_default(), Appearance::default());
-                (path.visible, path.name) = (clip.visible, clip.name.clone());
-                path.set_clipping_path(clip.is_clipping_path());
-                *clip = Arc::new(path);
+            if unused_refused && let Some(at) = clip_at {
+                clip_around_art(&mut children, at);
             }
             if let Some(previous) = previous_failed_bakes {
                 self.failed_bakes = previous;
@@ -1342,6 +1319,30 @@ impl Scratch {
         self.faces = outer_faces;
         self.clipping = clipping;
         m
+    }
+
+    /// Hidden live clipping path `c` as plain art. It supplies only the geometry it clips by. Without
+    /// `region_used` it is an empty path, so nothing evaluates it later either.
+    fn hidden_clip(&mut self, c: &Node, region_used: bool) -> Node {
+        let outline = if region_used {
+            clip_outline_path(c, &mut self.symbol_nodes_left)
+        } else {
+            Ok(Some(Arc::new(Node::path(c.id, PathData::default(), Appearance::default()))))
+        };
+        match outline {
+            Ok(Some(path)) => {
+                let mut path = Arc::unwrap_or_clone(path);
+                path.visible = false;
+                path.name = c.name.clone();
+                path.set_clipping_path(c.is_clipping_path());
+                path
+            }
+            Ok(None) => c.clone(),
+            Err(TooManyLiveObjects) => {
+                self.clip_refused = true;
+                c.clone()
+            }
+        }
     }
 
     /// The art placed document `n` (`p`) shows as plain art in one group with `n`'s transparency,
@@ -1956,7 +1957,7 @@ pub(super) fn clips_nothing_shown(d: &Document, id: NodeId) -> bool {
     let ancestry = d.ancestry(id).unwrap_or_default();
     let holder = ancestry.windows(2).find_map(|pair| {
         let above = d.node(pair[0]).filter(|n| n.clips())?;
-        (above.children()?.first()?.id == pair[1]).then_some(above)
+        (above.clipping_path()?.id == pair[1]).then_some(above)
     });
     holder.is_some_and(|holder| !paint_around(d, holder.id) && !region_shows(holder, enclosing_transparency(d, holder.id).1))
 }
@@ -2002,7 +2003,7 @@ pub(super) fn clear_shape(d: &Document, id: NodeId) -> ClearShape {
     let mut clipped = false;
     for pair in ancestry.windows(2).rev() {
         let Some(holder) = d.node(pair[0]) else { continue };
-        clipped |= holder.clips() && holder.children().and_then(|c| c.first()).is_some_and(|clip| clip.id != pair[1]);
+        clipped |= holder.clipping_path().is_some_and(|clip| clip.id != pair[1]);
         let (painted, effects) = (!clipped && holder.appearance.paints_members(), effects_use_shapes(holder));
         if (painted || effects) && !draws_nothing_at_opacity(d, holder.id) {
             clear.painted |= painted;
@@ -2044,11 +2045,37 @@ pub(super) fn painted_clips(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
 }
 
 /// Whether clip group or clipping layer `n` can show something in the region of its clipping path:
-/// paint or effects of its own, or a member after the clipping path ([`can_show`]) that has something to
-/// draw ([`has_nothing_to_draw`]).
+/// paint or effects of its own, or a member other than the clipping path ([`can_show`]) that has something
+/// to draw ([`has_nothing_to_draw`]).
 fn region_shows(n: &Node, parent_knockout: bool) -> bool {
     let knockout = n.knocks_out(parent_knockout);
-    has_own_look(n) || n.children().into_iter().flatten().skip(1).any(|c| can_show(c, knockout) && !has_nothing_to_draw(c, knockout))
+    has_own_look(n) || members_beside_clip(n).any(|c| can_show(c, knockout) && !has_nothing_to_draw(c, knockout))
+}
+
+/// Whether `n` is a Repeater with a boundary, its last source node, which it does not paint, and
+/// whether the opacity, mask and effects of that boundary draw nothing either: they do when it clips
+/// or distorts the copies.
+fn repeater_boundary(n: &Node) -> (bool, bool) {
+    let NodeKind::Repeat(r) = &n.kind else { return (false, false) };
+    (r.boundary().is_some(), !r.expands_to_one_group())
+}
+
+/// Put a path around the other `children` of a clip in place of its clipping path at `at`. Any region
+/// serves art that cannot show, and such a path is not evaluated again.
+fn clip_around_art(children: &mut [Arc<Node>], at: usize) {
+    let art = children.iter().enumerate().filter(|(i, _)| *i != at);
+    let around = art.filter_map(|(_, c)| reach(c)).reduce(|a, b| a.union(b));
+    let clip = &mut children[at];
+    let mut path = Node::path(clip.id, around.map(super::shapes::rectangle).unwrap_or_default(), Appearance::default());
+    (path.visible, path.name) = (clip.visible, clip.name.clone());
+    path.set_clipping_path(clip.is_clipping_path());
+    *clip = Arc::new(path);
+}
+
+/// The members of `n` without its clipping path, or all of them when it does not clip.
+pub(super) fn members_beside_clip(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let clip_at = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().filter(move |(i, _)| clip_at != Some(*i)).map(|(_, c)| c)
 }
 
 /// Whether `n` is a path that paints nothing, or a group or layer without a look of its own
@@ -2061,12 +2088,12 @@ fn has_nothing_to_draw(n: &Node, parent_knockout: bool) -> bool {
     let row_effects = n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
     let plain = n.extras().trace.is_none() && !uses_hidden_members(n) && !has_own_look(n) && !row_effects;
     let group = plain && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    let knockout = n.knocks_out(parent_knockout);
+    let (clip_at, knockout) = (n.clipping_path_index(), n.knocks_out(parent_knockout));
     let paints_nothing = if parent_knockout { effects::is_unpainted_path } else { effects::is_clear_path };
     paints_nothing(n)
         || (group
             && n.children().into_iter().flatten().enumerate().all(|(i, c)| {
-                if i == 0 && n.clips() {
+                if clip_at == Some(i) {
                     let paint = c.clip_paint();
                     !c.visible || [paint.background, paint.fill, paint.stroke].iter().flatten().all(|part| has_nothing_to_draw(part, knockout))
                 } else {
@@ -2078,7 +2105,7 @@ fn has_nothing_to_draw(n: &Node, parent_knockout: bool) -> bool {
 /// Whether group or layer `n` draws paint of its own, or has visible effects and visible art under
 /// them: an effect such as Rasterize can paint behind art at 0% opacity. Crop Marks go around hidden art too.
 fn has_own_look(n: &Node) -> bool {
-    let art = || n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| c.visible || effects::has_crop_marks(n));
+    let art = || members_beside_clip(n).any(|c| c.visible || effects::has_crop_marks(n));
     n.appearance.paints_members() || (n.appearance.effects.iter().any(|e| e.visible) && art())
 }
 
@@ -2094,9 +2121,9 @@ fn can_show(n: &Node, parent_knockout: bool) -> bool {
     if !group || has_own_look(n) {
         return true;
     }
-    let (clips, knockout) = (n.clips(), n.knocks_out(parent_knockout));
+    let (clip_at, knockout) = (n.clipping_path_index(), n.knocks_out(parent_knockout));
     n.children().into_iter().flatten().enumerate().any(|(i, c)| {
-        if clips && i == 0 {
+        if clip_at == Some(i) {
             let paint = c.clip_paint();
             [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| can_show(part, knockout))
         } else {
@@ -2110,7 +2137,7 @@ fn can_show(n: &Node, parent_knockout: bool) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooManyLiveObjects;
 
-/// The unpainted clipping path, evaluated against the shared live-object budget.
+/// The unpainted clipping path, marked as one and evaluated against the shared live-object budget.
 pub(super) fn clip_outline_path(clip: &Node, left: &mut u64) -> std::result::Result<Option<Arc<Node>>, TooManyLiveObjects> {
     use vectorcraft_doc::live::{generation_refusals, with_placement_work};
 
@@ -2128,6 +2155,7 @@ pub(super) fn clip_outline_path(clip: &Node, left: &mut u64) -> std::result::Res
         if let NodeKind::Path { rule: r, .. } = &mut path.kind {
             *r = rule;
         }
+        path.set_clipping_path(true);
         Arc::new(path)
     }))
 }
@@ -2542,8 +2570,8 @@ fn clear_nonpainting_row_effects(n: &mut Node, keep_clips: bool) {
     for row in n.appearance.items.iter_mut().filter(|row| !row.visible() || (!symbol && row.paint().is_none())) {
         row.effects_mut().clear();
     }
-    let kept = usize::from(keep_clips && n.clips());
-    for child in n.children_mut().into_iter().flatten().skip(kept) {
+    let kept = n.clipping_path_index().filter(|_| keep_clips);
+    for (_, child) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| kept != Some(*i)) {
         clear_nonpainting_row_effects(Arc::make_mut(child), keep_clips);
     }
     if n.extras().mask.is_some()
@@ -2639,19 +2667,19 @@ pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
         if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || uses_hidden_members(n) {
             return;
         }
-        let clips = n.clips();
+        let clip_at = n.clipping_path_index();
         let drawn = drawn && (n.opacity > 0.0 || (clear.knockout && !n.knockout_shape));
         let clear = ClearShape {
             knockout: n.knocks_out(clear.knockout),
-            painted: !clips && (clear.painted || n.appearance.paints_members()),
+            painted: clip_at.is_none() && (clear.painted || n.appearance.paints_members()),
             effects: clear.effects || effects_use_shapes(n),
         };
         let measured = measured || effects_mix_members(n);
         let Some(children) = n.children_mut() else { return };
-        let mut first = clips;
+        let mut places = 0..;
         children.retain_mut(|c| {
             // What is in a clipping path clips at any opacity.
-            if std::mem::take(&mut first) {
+            if clip_at.is_some() && clip_at == places.next() {
                 return true;
             }
             // A knockout shape that follows the opacity removes nothing at 0%.
@@ -2807,6 +2835,8 @@ pub fn separate_clipping_pieces(
         let paint = separated.children().into_iter().flatten().map(|c| c.id).filter(|id| out.art.contains(id)).collect();
         separated.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip: inner, paint }));
     }
+    // The region is made under the art; an open document keeps clipping paths on top of theirs.
+    separated.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     let Some(node) = staged.node_mut(holder) else { return Ok(None) };
     *node = separated;
     *d = staged;
@@ -2994,7 +3024,8 @@ fn separate_in_place(
     finish: &dyn Fn(&mut Node),
 ) -> Option<OutlinedInPlace> {
     let mut shown = d.node(holder)?.clone();
-    let first = Arc::make_mut(shown.children_mut()?.first_mut()?);
+    let at = shown.clipping_path_index()?;
+    let first = Arc::make_mut(shown.children_mut()?.get_mut(at)?);
     // Hidden type gives its frame only while it is shown: the pieces are hidden again below.
     first.visible = true;
     // Retrying without effects always gives a glyph region, empty when there are no letters.
@@ -3011,6 +3042,8 @@ fn separate_in_place(
     let mut out = OutlinedInPlace { wrap_dropped: false, id: text.id, painted: vec![], moved: None };
     outline_parts(d, &mut separated, text, outline, finish, &mut out);
     effects::settle_object_pieces(d, &mut separated, in_clipping_path(d, holder));
+    // The region is made under the art; an open document keeps clipping paths on top of theirs.
+    separated.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     *d.node_mut(holder)? = separated;
     Some(out)
 }
@@ -3018,14 +3051,14 @@ fn separate_in_place(
 /// Empty the region in `n`, the group or layer that `text` clipped, put in pieces without its
 /// effects, and give the pieces that paint those effects: `frame` is the type's frame with them.
 fn clip_all_away(n: &mut Node, text: &Node, frame: Option<&Node>) {
-    let (holder, clips) = (n.id, n.clips());
+    let (holder, clip_at) = (n.id, n.clipping_path_index());
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if c.id == holder {
             clip_all_away(Arc::make_mut(c), text, frame);
         } else if c.id == text.id {
             let c = Arc::make_mut(c);
             match (&mut c.kind, frame) {
-                (NodeKind::Path { path, .. }, _) if clips && i == 0 => *path = Default::default(),
+                (NodeKind::Path { path, .. }, _) if clip_at == Some(i) => *path = Default::default(),
                 (NodeKind::Text(_), _) => c.appearance.effects = text.appearance.effects.clone(),
                 (_, Some(frame)) => *c = frame.clone(),
                 _ => {}
@@ -3060,7 +3093,7 @@ fn outline_parts(
     finish: &dyn Fn(&mut Node),
     out: &mut OutlinedInPlace,
 ) {
-    let (holder, clips) = (n.id, n.clips());
+    let (holder, clip_at) = (n.id, n.clipping_path_index());
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if c.id == holder {
             let inner = Arc::make_mut(c);
@@ -3068,7 +3101,7 @@ fn outline_parts(
             inner.id = d.alloc_id();
             out.moved = Some((holder, inner.id));
         } else if c.id == text.id {
-            let region = clips && i == 0;
+            let region = clip_at == Some(i);
             let outlines = if region { None } else { outline(d, c) };
             let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid(outlines.as_ref().unwrap_or(c)) };
             // Lay out the text piece as part of the original paragraph.
@@ -3152,25 +3185,28 @@ pub(super) fn draws_nothing_at_opacity(d: &Document, id: NodeId) -> bool {
 /// What object `id` of `d` clips as the clipping path of a clip group or clipping layer, or in it.
 pub fn clips_by(d: &Document, id: NodeId) -> Clips {
     let mut nodes = &d.layers;
+    // The clip whose member the next object on the way down is, and the index of its clipping path.
+    let mut holder: Option<(NodeId, usize)> = None;
     // `part` is the group or layer whose clipping path holds the objects reached.
-    let (mut holder, mut part, mut live) = (None, None, None);
+    let (mut part, mut live) = (None, None);
     for i in d.index_path(id).unwrap_or_default() {
         let Some(n) = nodes.get(i) else { break };
-        let first = holder.filter(|_| i == 0);
+        // The clip whose clipping path `n` is.
+        let clipped = holder.filter(|(_, at)| *at == i).map(|(id, _)| id);
         // A clip group clips by its clipping path alone: its other art is no part of a region.
-        part = part.filter(|_| live.is_some() || holder.is_none() || first.is_some());
+        part = part.filter(|_| live.is_some() || holder.is_none() || clipped.is_some());
         if n.id == id {
-            return match (part, first) {
+            return match (part, clipped) {
                 (Some(holder), _) => Clips::Part { holder, live },
                 (None, Some(holder)) => Clips::Holder(holder),
                 (None, None) => Clips::Nothing,
             };
         }
-        part = part.or(first);
+        part = part.or(clipped);
         if part.is_some() && live.is_none() && vectorcraft_doc::live::is_live(n) {
             live = Some(n.id);
         }
-        holder = n.clips().then_some(n.id);
+        holder = n.clipping_path_index().map(|at| (n.id, at));
         let Some(children) = n.children() else { break };
         nodes = children;
     }
@@ -3316,7 +3352,7 @@ pub fn painted(n: &Node) -> Option<Rect> {
             let b = n.visual_bounds()?;
             // The box of a clip group leaves out the effects of its clipping path, whose frame and
             // strokes paint outside the clip with them.
-            let clip = n.children().filter(|_| n.clips()).and_then(|ch| ch.first()).filter(|clip| effects::clip_has_effects(clip));
+            let clip = n.clipping_path().filter(|clip| effects::clip_has_effects(clip));
             let paint = clip.map(|clip| clip.clip_paint()).unwrap_or_default();
             [paint.background, paint.stroke].iter().flatten().filter_map(painted).fold(b, |a, b| a.union(b))
         }
@@ -3333,8 +3369,8 @@ pub fn painted(n: &Node) -> Option<Rect> {
     let no_symbols = Document::new(0.0, 0.0);
     let symbols = no_symbols.symbol_boxes();
     let brushed = vectorcraft_brush::reach_within(&symbols, n) > 0.0;
-    let reshaped = if brushed { vectorcraft_render::painted_bounds_with(&symbols, n) } else { vectorcraft_render::effect_bounds(&symbols, n) };
-    craft_geom::union_opt(Some(b), reshaped)
+    let measure = if brushed { vectorcraft_render::painted_bounds_with } else { vectorcraft_render::effect_bounds };
+    craft_geom::union_opt(Some(b), vectorcraft_render::bounds_within_limit(&symbols, n, measure))
 }
 
 /// Where the effects `fx` on art over `bounds` paint: each around what the ones before it painted.
@@ -3404,7 +3440,7 @@ pub(super) fn container_carry(symbols: &SymbolBoxes, n: &Node, grid: effects::Pi
 /// effects of its members and those of its fills and strokes paint past them. Those of a fill or
 /// stroke run on `bounds`.
 pub(super) fn effects_bounds(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, bounds: Rect) -> Rect {
-    vectorcraft_render::effect_source_bounds(symbols, n).filter(finite).map_or(bounds, |b| bounds.union(b))
+    vectorcraft_render::bounds_within_limit(symbols, n, vectorcraft_render::effect_source_bounds).filter(finite).map_or(bounds, |b| bounds.union(b))
 }
 
 /// Where art in `n` can lie that `n` or its effects and those of its fills and strokes paint on
@@ -5799,7 +5835,7 @@ mod tests {
         let mut sc = Scratch::new(d, FlattenOptions { strokes_to_outlines: false, ..Default::default() });
         // A shadow has nothing to draw under hidden art.
         let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true };
-        for (art, visible, effects) in [
+        let cases = [
             (&hidden, true, vec![]),
             (&hidden, true, vec![shadow.clone()]),
             (&hidden, false, vec![shadow]),
@@ -5809,15 +5845,21 @@ mod tests {
             (&grouped, false, vec![]),
             (&nested, true, vec![]),
             (&nested, false, vec![]),
-        ] {
-            let clip = Node { visible, ..live.clone() };
-            let mut n = Node::new(group, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art.clone())], clip: true });
+        ];
+        // The clipping path below the art, then on top of it.
+        for (clip_at, (art, visible, effects)) in [0, 1].into_iter().flat_map(|at| cases.iter().map(move |case| (at, case.clone()))) {
+            let mut clip = Node { visible, ..live.clone() };
+            clip.set_clipping_path(true);
+            let mut children = vec![Arc::new(art.clone())];
+            children.insert(clip_at, Arc::new(clip));
+            let mut n = Node::new(group, NodeKind::Group { children, clip: true });
             n.appearance.effects = effects;
             (sc.symbol_nodes_left, sc.unshown_nodes_left) = (MAX_SYMBOL_NODES, 1);
             let plain = sc.plain(&n);
             assert!(!sc.live_refused && sc.outline_error.is_none());
             assert_eq!(sc.symbol_nodes_left, MAX_SYMBOL_NODES, "it takes nothing from the art that shows");
-            let [clip, art] = plain.children().unwrap().as_slice() else { panic!("a clip group of two") };
+            assert_eq!((plain.children().unwrap().len(), plain.clipping_path_index()), (2, Some(clip_at)));
+            let (clip, art) = (&plain.children().unwrap()[clip_at], &plain.children().unwrap()[1 - clip_at]);
             assert_eq!(clip.visible, visible);
             let region = clip.path_data().expect("nothing evaluates the live object later").bounds();
             assert_eq!(region, reach(art), "the art stays inside its clipping path");

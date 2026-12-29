@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+
 use super::{
-    Deserialize, FlattenOptions, FlattenerPreset, PRESET_FORMAT, Result, Serialize, Session, Value, bad, bool_or, json, str_param, unique_name,
+    Deserialize, FlattenOptions, FlattenerPreset, PRESET_FORMAT, Result, Serialize, Session, Value, bad, json, str_param, switch_or, unique_name_from,
 };
 
 /// What `flattener.presets.export` writes and `flattener.presets.import` reads.
@@ -151,13 +153,19 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     for q in &file.presets {
         FlattenOptions::from_params(&json!({ "options": q.options })).map_err(|m| bad(C, format!("`{}`: {m}", q.name)))?;
     }
-    let replace = bool_or(p, "replace", false);
+    let replace = switch_or(p, "replace", false, C)?;
+    // Where each saved preset is, by its name, and the number that the next of a repeated name gets.
+    let mut places: HashMap<String, usize> = HashMap::new();
+    for (i, q) in s.prefs.flattener_presets.iter().enumerate() {
+        places.entry(q.name.to_ascii_lowercase()).or_insert(i);
+    }
+    let mut next = HashMap::new();
     let mut imported = vec![];
     // Compared one preset at a time: a file can name a preset twice and leave it as it was.
     let mut changed = false;
     for mut preset in file.presets {
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Flattener Preset").to_string();
-        match s.saved_index(&base) {
+        match places.get(&base.to_ascii_lowercase()).copied() {
             Some(i) if replace => {
                 preset.name = s.prefs.flattener_presets[i].name.clone();
                 imported.push(preset.name.clone());
@@ -165,7 +173,9 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
                 s.prefs.flattener_presets[i] = preset;
             }
             _ => {
-                preset.name = unique_name(&base, |n| s.preset_taken(n, None));
+                let taken = |n: &str| FlattenOptions::preset(n).is_some() || places.contains_key(&n.to_ascii_lowercase());
+                preset.name = unique_name_from(&base, &mut next, str::to_ascii_lowercase, taken);
+                places.insert(preset.name.to_ascii_lowercase(), s.prefs.flattener_presets.len());
                 imported.push(preset.name.clone());
                 s.prefs.flattener_presets.push(preset);
                 changed = true;

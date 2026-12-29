@@ -191,14 +191,15 @@ impl Node {
     /// Is this type with a visible Pathfinder effect that combines its letters? With a 3D effect it
     /// combines the faces of the type instead ([`Node::has_faces`]), and a clipping path clips by all
     /// its letters. The outlines of the type are then the shapes the effect leaves, so the group of
-    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]).
+    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]). An effect that leaves the
+    /// letters as they are does not combine them ([`crate::Effect::leaves_members`]).
     pub fn combines_letters(&self) -> bool {
         self.would_combine_letters() && !self.is_clipping_path()
     }
 
     /// [`Node::combines_letters`], whether or not this is a clipping path.
     pub(crate) fn would_combine_letters(&self) -> bool {
-        matches!(self.kind, NodeKind::Text(_)) && self.appearance.effects.iter().any(|e| !e.goes_on_art()) && !self.has_faces()
+        matches!(self.kind, NodeKind::Text(_)) && self.appearance.effects.iter().any(|e| !e.goes_on_art() && !e.leaves_members()) && !self.has_faces()
     }
 
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
@@ -237,7 +238,16 @@ impl Node {
     pub fn layer(id: NodeId, name: &str, color: LayerColor) -> Self {
         let mut n = Self::new(
             id,
-            NodeKind::Layer { color, template: false, printable: true, children: vec![], clip: false, preview: true, dim_images: None },
+            NodeKind::Layer {
+                color,
+                template: false,
+                printable: true,
+                children: vec![],
+                clip: false,
+                preview: true,
+                dim_images: None,
+                dim_all_art: false,
+            },
         );
         n.name = Some(name.to_string());
         n
@@ -387,6 +397,7 @@ impl Node {
             NodeKind::Group { clip: true, .. } => "Clip Group",
             NodeKind::Group { .. } if self.extras().objects_on_path.is_some() => "Objects on Path",
             NodeKind::Group { .. } if self.extras().compound_shape => "Compound Shape",
+            NodeKind::Group { .. } if crate::mockup::parts(self).is_some() => "Mockup",
             NodeKind::Group { .. } => "Group",
             NodeKind::Path { live: Some(l), .. } => l.label(),
             NodeKind::Path { guide: true, .. } => "Guide",
@@ -463,9 +474,7 @@ impl Node {
                 EnvelopeKind::Warp { .. } => 0,
             },
             NodeKind::Repeat(r) => match &r.kind {
-                crate::RepeatKind::Repeater(g) => {
-                    g.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()).map_or(0, |(path, _)| path.anchor_count())
-                }
+                crate::RepeatKind::Repeater(g) => g.boundary_outline_anchors(),
                 _ => 0,
             },
             _ => 0,
@@ -1281,7 +1290,17 @@ impl Node {
                             *h = (lin * h.to_point()).to_vec2();
                         }
                     }
-                    EnvelopeKind::TopObject { path, .. } => path.transform(a),
+                    EnvelopeKind::TopObject { path, corners, axes } => {
+                        // A move or a stretch along the page leaves the content as upright as it was: axes would
+                        // only turn it in the turned copies of a Repeat around the envelope.
+                        let turns = crate::live::envelope_frame(a) != Affine::IDENTITY;
+                        if sc.start_corner_axes && turns && axes.is_none() && corners.is_none() {
+                            *corners = crate::live::Coons::top_object_corners(path, None, None);
+                            *axes = Some(crate::live::CornerAxes::PAGE);
+                        }
+                        *axes = axes.map(|x| x.turned(a));
+                        path.transform(a);
+                    }
                     EnvelopeKind::Warp { .. } => {}
                 }
             }
@@ -1599,6 +1618,13 @@ impl Node {
         matches!(self.kind, NodeKind::Path { clipping: true, .. }) || self.extras().clipping
     }
 
+    /// Can an effect in the list `item` names (a fill's or stroke's, or the object's own for `None`)
+    /// have [`ON_ART`](crate::appearance::ON_ART) on? Those of a whole path or compound path can, and
+    /// a guide's or clipping path's can't.
+    pub fn accepts_on_art(&self, item: Option<usize>) -> bool {
+        item.is_none() && !self.is_clipping_path() && matches!(self.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+    }
+
     /// Mark this object as a clipping path, or take the mark off ([`Self::is_clipping_path`]).
     pub fn set_clipping_path(&mut self, on: bool) {
         let in_kind = if let NodeKind::Path { clipping, .. } = &mut self.kind {
@@ -1627,6 +1653,13 @@ impl Node {
     /// This clip group's or clipping layer's clipping path ([`Self::clipping_path_index`]).
     pub fn clipping_path(&self) -> Option<&Arc<Node>> {
         self.children()?.get(self.clipping_path_index()?)
+    }
+
+    /// Whether its child `child` is this object's clipping path ([`Self::clipping_path`]), by id. It
+    /// looks through the children only for a child that can be one: the first or a marked one.
+    pub fn clips_by(&self, child: &Node) -> bool {
+        let is_first = || self.children().and_then(|c| c.first()).is_some_and(|c| c.id == child.id);
+        (child.is_clipping_path() || is_first()) && self.clipping_path().is_some_and(|c| c.id == child.id)
     }
 
     /// This object's children, bottom to top, with its clipping path ([`Self::clipping_path`]) below

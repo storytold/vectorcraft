@@ -3,6 +3,7 @@
 use crate::design::{Letters, compile};
 
 use craft_geom::{BezPath, PathEl, Point, Rect, Shape, kurbo::QuadBez};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use write_fonts::tables::glyf::Bbox;
 
@@ -10,8 +11,8 @@ impl Letters {
     /// Checks that the known `format` keeps the features of this font. It does not check the name of the format.
     pub fn check_format(&self, format: &str) -> Result<(), String> {
         self.plan.anchors.validate_export()?;
-        if matches!(format, "svg" | "ufoz") && !self.named_glyphs.is_empty() {
-            return Err("Use a binary font format to preserve named glyphs.".into());
+        if format == "svg" && !self.named_glyphs.is_empty() {
+            return Err("Choose a font format other than SVG to preserve named glyphs.".into());
         }
         match format {
             "svg" | "ufoz" if self.plan.anchors.positions_marks() => Err("Use a binary font format to preserve mark positioning.".into()),
@@ -40,13 +41,17 @@ pub fn proof_font(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8
     crate::design::compile_proof(letters, family.trim(), pairs)
 }
 
-/// Checks that `format` keeps the features of this font and that every character has a filled glyph.
+/// Checks that `format` keeps the features of this font and that every glyph is filled.
 fn check_glyphs(letters: &Letters, format: &str) -> Result<(), String> {
     letters.check_format(format)?;
-    for (&ch, (path, _)) in letters.iter() {
-        if !path.is_finite() || (path.area() == 0. && !crate::design::has_fill(path).map_err(|error| format!("{error}\n{ch}"))?) {
-            return Err(crate::design::empty_glyph(ch));
-        }
+    letters.iter().try_for_each(|(ch, (path, _))| check_filled(ch, path))?;
+    letters.named_glyphs.iter().try_for_each(|(name, (path, _))| check_filled(name, path))
+}
+
+/// Checks that the outline `path` of the glyph `name` is filled.
+fn check_filled(name: impl std::fmt::Display, path: &BezPath) -> Result<(), String> {
+    if !path.is_finite() || (path.area() == 0. && !crate::design::has_fill(path).map_err(|error| format!("{error}\n{name}"))?) {
+        return Err(crate::design::empty_glyph(name));
     }
     Ok(())
 }
@@ -439,10 +444,51 @@ fn glif(path: &BezPath) -> String {
 }
 
 fn ufo_windows_extents(letters: &Letters, ascent: i16, descent: i16) -> (f64, f64) {
-    letters.iter().fold((f64::from(ascent), -f64::from(descent)), |(above, below), (_, (path, _))| {
+    let outlines = letters.values().chain(letters.named_glyphs.values());
+    outlines.fold((f64::from(ascent), -f64::from(descent)), |(above, below), (path, _)| {
         let bounds = cubic_path(path).control_box();
         (above.max(bounds.y1.ceil()), below.max(-bounds.y0.floor()))
     })
+}
+
+/// Taken UFO filenames and the next suffix to try per stem, keyed in lower case.
+#[derive(Default)]
+struct UfoGlyphFiles {
+    taken: HashSet<String>,
+    next_suffix: HashMap<String, usize>,
+}
+
+/// The file of the glyph `name` by the UFO 3 naming convention.
+fn ufo_glyph_file(name: &str, files: &mut UfoGlyphFiles) -> String {
+    let mut base = String::with_capacity(name.len() + 1);
+    for (index, ch) in name.chars().enumerate() {
+        match ch {
+            '.' if index == 0 => base.push('_'),
+            'A'..='Z' => base.extend([ch, '_']),
+            'a'..='z' | '0'..='9' | '.' | '_' | '-' => base.push(ch),
+            _ => base.push('_'),
+        }
+    }
+    let base = base.split('.').map(|part| if is_device_name(part) { format!("_{part}") } else { part.to_owned() }).collect::<Vec<_>>().join(".");
+    let file = format!("{base}.glif");
+    if files.taken.insert(file.to_ascii_lowercase()) {
+        return file;
+    }
+    let next = files.next_suffix.entry(base.to_ascii_lowercase()).or_insert(1);
+    loop {
+        let file = format!("{base}{:015}.glif", *next);
+        *next += 1;
+        if files.taken.insert(file.to_ascii_lowercase()) {
+            return file;
+        }
+    }
+}
+
+/// Whether Windows keeps the file name `part` for a device.
+fn is_device_name(part: &str) -> bool {
+    let part = part.to_ascii_lowercase();
+    let port = |start: &str| part.strip_prefix(start).is_some_and(|number: &str| matches!(number.as_bytes(), [b'1'..=b'9']));
+    matches!(part.as_str(), "con" | "prn" | "aux" | "nul" | "clock$") || port("com") || port("lpt")
 }
 
 /// The localized names as `openTypeNameRecords` of a UFO, which has a number for each language and no language tags.
@@ -486,15 +532,15 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
     let style_map = style.to_ascii_lowercase();
     let metadata = &letters.plan.metadata;
     let (major, minor) = metadata.version_parts()?;
-    // The vertical advance and origin of a character, when the font has vertical metrics.
-    let vertical = |ch: char, width: u16, path: Option<&BezPath>| -> Result<Option<(u16, i16)>, String> {
+    // The vertical advance and origin of a character or of a glyph without one, when the font has vertical metrics.
+    let vertical = |character: Option<char>, width: u16, path: Option<&BezPath>| -> Result<Option<(u16, i16)>, String> {
         let Some(settings) = &letters.plan.vertical_writing else { return Ok(None) };
-        let top = path.map_or(Ok(None), |path| settings.own_top(ch, path))?;
-        settings.place(letters.baseline, crate::vertical::Measured { character: Some(ch), width, bounds: None, top }).map(Some)
+        let top = character.zip(path).map_or(Ok(None), |(ch, path)| settings.own_top(ch, path))?;
+        settings.place(letters.baseline, crate::vertical::Measured { character, width, bounds: None, top }).map(Some)
     };
     if format == "svg" {
         let vertical = |ch: char, width: u16, path: Option<&BezPath>| -> Result<String, String> {
-            Ok(vertical(ch, width, path)?.map_or_else(String::new, |(advance, origin)| {
+            Ok(vertical(Some(ch), width, path)?.map_or_else(String::new, |(advance, origin)| {
                 format!(r#" vert-origin-x="{}" vert-origin-y="{origin}" vert-adv-y="{advance}""#, f64::from(width) / 2.)
             }))
         };
@@ -588,8 +634,8 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
         }
     }
     // A glyph's vertical advance is an attribute of its advance element, and its origin is in its own property list.
-    let vertical = |ch: char, width: u16, path: Option<&BezPath>| -> Result<(String, String), String> {
-        Ok(vertical(ch, width, path)?.map_or_else(Default::default, |(advance, origin)| {
+    let vertical = |character: Option<char>, width: u16, path: Option<&BezPath>| -> Result<(String, String), String> {
+        Ok(vertical(character, width, path)?.map_or_else(Default::default, |(advance, origin)| {
             let origin = format!("<lib><dict><key>public.verticalOrigin</key><integer>{origin}</integer></dict></lib>");
             (format!(r#" height="{advance}""#), origin)
         }))
@@ -606,14 +652,19 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
             "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>{style}</string><key>styleMapFamilyName</key><string>{family}</string><key>styleMapStyleName</key><string>{style_map}</string><key>openTypeOS2WeightClass</key><integer>{weight}</integer><key>italicAngle</key><integer>{angle}</integer><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer>{vertical_info}{properties}</dict>"
         )),
     );
-    let (height, origin) = vertical(' ', space, None)?;
+    let (height, origin) = vertical(Some(' '), space, None)?;
     put("glyphs/space.glif", format!(r#"<glyph name="space" format="2"><advance width="{space}"{height}/><unicode hex="0020"/>{origin}</glyph>"#));
     let mut contents = String::from("<dict><key>space</key><string>space.glif</string>");
+    let mut order = String::from("<string>space</string>");
+    let mut glyph_files = UfoGlyphFiles::default();
+    glyph_files.taken.insert("space.glif".to_owned());
     for (&ch, (path, width)) in letters.iter() {
         let path = position_outline(path, letters.plan.bearing_offset(ch))?;
         let name = glyph_name(ch);
         let _ = write!(contents, "<key>{name}</key><string>{name}.glif</string>");
-        let (height, origin) = vertical(ch, *width, Some(&path))?;
+        let _ = write!(order, "<string>{name}</string>");
+        glyph_files.taken.insert(format!("{name}.glif").to_ascii_lowercase());
+        let (height, origin) = vertical(Some(ch), *width, Some(&path))?;
         put(
             &format!("glyphs/{name}.glif"),
             format!(
@@ -623,8 +674,20 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
             ),
         );
     }
+    for (name, (path, width)) in &letters.named_glyphs {
+        let file = ufo_glyph_file(name, &mut glyph_files);
+        let name = vectorcraft_svg::xml_escape(name);
+        let _ = write!(contents, "<key>{name}</key><string>{file}</string>");
+        let _ = write!(order, "<string>{name}</string>");
+        let (height, origin) = vertical(None, *width, Some(path))?;
+        put(
+            &format!("glyphs/{file}"),
+            format!(r#"<glyph name="{name}" format="2"><advance width="{width}"{height}/><outline>{}</outline>{origin}</glyph>"#, glif(path)),
+        );
+    }
     contents.push_str("</dict>");
     put("glyphs/contents.plist", plist(&contents));
+    put("lib.plist", plist(&format!("<dict><key>public.glyphOrder</key><array>{order}</array></dict>")));
     let mut values = String::from("<dict>");
     for (left, entries) in kern {
         let _ = write!(values, "<key>{}</key><dict>", glyph_name(left));
@@ -633,12 +696,26 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
         }
         values.push_str("</dict>");
     }
-    // A group with one of these prefixes is a kerning class, and a pair of two glyphs comes before a pair of groups.
+    // A pair of two glyphs comes before a pair of groups.
+    let (class_pairs, groups) = ufo_kerning_classes(classes);
+    values.push_str(&class_pairs);
+    values.push_str("</dict>");
+    put("kerning.plist", plist(&values));
+    if !classes.is_empty() {
+        put("groups.plist", plist(&groups));
+    }
+    vectorcraft_zip::store(&files)
+}
+
+/// The entries of `classes` for the kerning of a UFO, and the dictionary of its groups. The prefix of a group makes it a
+/// kerning class.
+fn ufo_kerning_classes(classes: &crate::kerning::KerningClasses) -> (String, String) {
     let group = |side: u8, name: &str| format!("public.kern{side}.{}", vectorcraft_svg::xml_escape(name));
     let mut class_pairs = std::collections::BTreeMap::<&str, Vec<(&str, i16)>>::new();
     for pair in &classes.pairs {
         class_pairs.entry(pair.left.as_str()).or_default().push((pair.right.as_str(), pair.amount));
     }
+    let mut values = String::new();
     for (left, entries) in class_pairs {
         let _ = write!(values, "<key>{}</key><dict>", group(1, left));
         for (right, value) in entries {
@@ -646,23 +723,18 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
         }
         values.push_str("</dict>");
     }
-    values.push_str("</dict>");
-    put("kerning.plist", plist(&values));
-    if !classes.is_empty() {
-        let mut groups = String::from("<dict>");
-        for (side, classes) in [(1, &classes.left), (2, &classes.right)] {
-            for class in classes {
-                let _ = write!(groups, "<key>{}</key><array>", group(side, &class.name));
-                for ch in class.glyphs.iter().flat_map(|glyph| glyph.chars()) {
-                    let _ = write!(groups, "<string>{}</string>", glyph_name(ch));
-                }
-                groups.push_str("</array>");
+    let mut groups = String::from("<dict>");
+    for (side, classes) in [(1, &classes.left), (2, &classes.right)] {
+        for class in classes {
+            let _ = write!(groups, "<key>{}</key><array>", group(side, &class.name));
+            for ch in class.glyphs.iter().flat_map(|glyph| glyph.chars()) {
+                let _ = write!(groups, "<string>{}</string>", glyph_name(ch));
             }
+            groups.push_str("</array>");
         }
-        groups.push_str("</dict>");
-        put("groups.plist", plist(&groups));
     }
-    vectorcraft_zip::store(&files)
+    groups.push_str("</dict>");
+    (values, groups)
 }
 
 #[cfg(test)]
@@ -1215,6 +1287,62 @@ mod tests {
         let files = vectorcraft_zip::Archive::open(&data, 20).map_err(|e| format!("{e:?}"))?;
         assert!(files.contains("Proof.ufo/glyphs/uni0041.glif"));
         assert!(bytes("bogus").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ufo_glyphs_with_one_lowercase_stem_get_distinct_files() {
+        let mut files = UfoGlyphFiles::default();
+        assert_eq!(ufo_glyph_file(".A", &mut files), "_A_.glif");
+        assert_eq!(ufo_glyph_file("_A", &mut files), "_A_000000000000001.glif");
+        assert_eq!(ufo_glyph_file("_a_", &mut files), "_a_000000000000002.glif");
+    }
+
+    #[test]
+    fn ufoz_writes_vertical_metrics_for_a_named_glyph() -> Result<(), String> {
+        let mut letters = sample();
+        letters.named_glyphs.insert("a.alt".into(), (Rect::new(0., 0., 200., 100.).to_path(0.1), 600));
+        letters.plan.vertical_writing =
+            Some(crate::vertical::VerticalWriting { enabled: true, advance: 1200, origin: Some(900), ..Default::default() });
+        let ufoz = export(&letters, "Proof", "", "ufoz")?;
+        let files = vectorcraft_zip::Archive::open(&ufoz, 20).map_err(|error| format!("{error:?}"))?;
+        let bytes = files.read("Proof.ufo/glyphs/a.alt.glif", 65_536).map_err(|error| format!("{error:?}"))?.ok_or("Missing a.alt")?;
+        let glyph = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+        assert!(glyph.contains(r#"<advance width="600" height="1200"/>"#), "{glyph}");
+        assert!(glyph.contains("<key>public.verticalOrigin</key><integer>900</integer>"), "{glyph}");
+        Ok(())
+    }
+
+    /// Each glyph without a character has a file of its own on a disk that ignores case, a place in the glyph order after the
+    /// characters, and no code point.
+    #[test]
+    fn a_source_font_keeps_glyphs_without_a_character() -> Result<(), String> {
+        let mut letters = sample();
+        for (name, advance) in [("A.alt", 700), ("a.alt", 300), ("uni00e9", 400), ("aux", 500)] {
+            letters.named_glyphs.insert(name.into(), (Rect::new(0., -900., 200., 100.).to_path(0.1), advance));
+        }
+        letters.glyphs.insert('\u{E9}', (Rect::new(0., 0., 200., 100.).to_path(0.1), 600));
+        assert!(export(&letters, "Proof", "", "svg").is_err());
+        let ufoz = export(&letters, "Proof", "", "ufoz")?;
+        let files = vectorcraft_zip::Archive::open(&ufoz, 20).map_err(|error| format!("{error:?}"))?;
+        let text = |name: &str| {
+            let bytes = files.read(&format!("Proof.ufo/{name}"), 65_536).map_err(|error| format!("{error:?}"))?.ok_or("Missing file")?;
+            String::from_utf8(bytes).map_err(|error| error.to_string())
+        };
+        let contents = text("glyphs/contents.plist")?;
+        for (name, file, advance) in
+            [("A.alt", "A_.alt.glif", 700), ("a.alt", "a.alt.glif", 300), ("uni00e9", "uni00e9000000000000001.glif", 400), ("aux", "_aux.glif", 500)]
+        {
+            assert!(contents.contains(&format!("<key>{name}</key><string>{file}</string>")), "{contents}");
+            let glyph = text(&format!("glyphs/{file}"))?;
+            assert!(glyph.contains(&format!(r#"<glyph name="{name}" format="2"><advance width="{advance}"/><outline><contour>"#)), "{glyph}");
+        }
+        let order = ["space", "uni0041", "uni00E9", "A.alt", "a.alt", "aux", "uni00e9"].map(|name| format!("<string>{name}</string>")).concat();
+        assert!(text("lib.plist")?.contains(&format!("<key>public.glyphOrder</key><array>{order}</array>")));
+        assert!(text("fontinfo.plist")?.contains("<key>openTypeOS2WinDescent</key><integer>900</integer>"));
+
+        letters.named_glyphs.insert("empty".into(), (BezPath::new(), 100));
+        assert_eq!(export(&letters, "Proof", "", "ufoz"), Err(crate::design::empty_glyph("empty")));
         Ok(())
     }
 }

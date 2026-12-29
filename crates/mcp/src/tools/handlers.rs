@@ -10,6 +10,15 @@ pub(super) fn req_str<'a>(a: &'a Args, k: &str) -> Result<&'a str, String> {
     a.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| format!("missing string argument `{k}`"))
 }
 
+/// A file tool's optional `path`, made absolute ([`absolute_path`]): none when it is omitted or null, and an error for
+/// any other value that is not a string.
+pub(super) fn opt_path(b: &dyn Backend, a: &Args) -> Result<Option<String>, String> {
+    match a.get("path") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => absolute_path(b, v.as_str().ok_or("`path` must be a string")?).map(Some),
+    }
+}
+
 /// A file tool's path made absolute against this process's working directory when it goes to the app
 /// (the open window). Headless, and for an empty path, it is returned as given. A window that could
 /// not be reached is an error: the call might reach it and use the path from another folder.
@@ -609,7 +618,7 @@ pub(super) fn answer_dialog(b: &mut dyn Backend, a: &Args) -> Result<Value, Stri
 }
 
 pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
-    let path = a.get("path").and_then(Value::as_str).map(|p| absolute_path(b, p)).transpose()?;
+    let path = opt_path(b, a)?;
     let path = path.as_deref();
     let window = a.get("window").and_then(Value::as_bool) == Some(true);
     let max = max_side(a)?;
