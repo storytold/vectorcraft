@@ -43,9 +43,7 @@ fn transparency_grid_toggle_follows_the_default_while_properties_is_open() {
         h.nodes
             .iter()
             .map(|(_, node)| node)
-            .find(|node| {
-                node.role() == Role::Button && matches!(node.label(), Some("Show Transparency Grid" | "Hide Transparency Grid"))
-            })
+            .find(|node| node.role() == Role::Button && matches!(node.label(), Some("Show Transparency Grid" | "Hide Transparency Grid")))
             .expect("the open Properties panel has a transparency grid button")
             .toggled()
     };

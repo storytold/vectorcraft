@@ -138,7 +138,7 @@ mod tests {
             let st = s.doc().unwrap();
             let doc = (st.doc.views.clone(), st.history.undo.len(), st.is_dirty());
             let grid_state = |st: &vectorcraft_engine::DocState| [false, true].map(|default| st.transparency_grid_enabled(default));
-    let (grid, caps, snap, pixel) = (grid_state(st), s.caps_lock, s.prefs.glyph_snap, s.prefs.pixel_snap);
+            let (grid, caps, snap, pixel) = (grid_state(st), s.caps_lock, s.prefs.glyph_snap, s.prefs.pixel_snap);
             let e = s.execute(id, &params).unwrap_err().to_string();
             assert!(e.contains(id) && e.contains(named), "{id} {params}: {e}");
             let st = s.doc().unwrap();
