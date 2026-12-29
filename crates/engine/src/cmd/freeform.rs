@@ -2,10 +2,10 @@
 //! Gradient panel's freeform section, the Color panel and the Gradient tool edit them through
 //! these). Points are given in document coordinates; type runs keep them in text space.
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
-use vectorcraft_color::{Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
+use vectorcraft_color::{Color, Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
 use vectorcraft_doc::appearance::stroke_paint_bounds;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, TextObject};
 
@@ -259,27 +259,39 @@ fn fraction(v: &Value, key: &str) -> std::result::Result<f32, String> {
     Ok((if x > 1.0 { x / 100.0 } else { x }).clamp(0.0, 1.0) as f32)
 }
 
-/// Apply the `at` (mapped by `to_paint`), `color`, `opacity` and `spread` fields of `v` to `pt`.
-fn point_fields(v: &Value, pt: &mut FreeformPoint, to_paint: Affine) -> std::result::Result<(), String> {
-    if v.get("at").is_some() {
-        pt.at = to_paint * point_param(v, "at").ok_or("`at` must be [x, y]")?;
-    }
-    if let Some(c) = v.get("color") {
-        pt.color = color_value(c).ok_or("`color` must be a colour")?;
-    }
-    if let Some(o) = v.get("opacity") {
-        pt.opacity = fraction(o, "opacity")?;
-    }
-    if let Some(s) = v.get("spread") {
-        pt.spread = fraction(s, "spread")?;
-    }
-    Ok(())
+/// The fields of a freeform point that a command was given.
+struct PointFields {
+    at: Option<Point>,
+    color: Option<Color>,
+    opacity: Option<f32>,
+    spread: Option<f32>,
 }
 
-/// The `color` of `p` as the document stores it: an RGB color in a CMYK document becomes CMYK
-/// through the color settings ([`super::paint::new_color`]). `None` without a valid one.
-fn given_color(s: &Session, p: &Value) -> Option<vectorcraft_color::Color> {
-    p.get("color").and_then(color_value).map(|c| super::paint::new_color(s, p, c))
+impl PointFields {
+    /// The `at`, `color`, `opacity` and `spread` of `v`, each checked.
+    fn read(v: &Value) -> std::result::Result<Self, String> {
+        let at = v.get("at").map(|_| point_param(v, "at").ok_or("`at` must be [x, y]")).transpose()?;
+        let color = v.get("color").map(|c| color_value(c).ok_or("`color` must be a colour")).transpose()?;
+        let opacity = v.get("opacity").map(|o| fraction(o, "opacity")).transpose()?;
+        let spread = v.get("spread").map(|s| fraction(s, "spread")).transpose()?;
+        Ok(Self { at, color, opacity, spread })
+    }
+
+    /// Write the given fields to `pt`, with `at` mapped by `to_paint`.
+    fn write(&self, pt: &mut FreeformPoint, to_paint: Affine) {
+        pt.at = self.at.map_or(pt.at, |at| to_paint * at);
+        pt.color = self.color.unwrap_or(pt.color);
+        pt.opacity = self.opacity.unwrap_or(pt.opacity);
+        pt.spread = self.spread.unwrap_or(pt.spread);
+    }
+}
+
+/// The [`PointFields`] of a command, read before its edit, which ends typing in progress. The color is as
+/// the document stores it: an RGB color in a CMYK document becomes CMYK through the color settings
+/// ([`super::paint::new_color`]).
+fn point_fields(s: &Session, p: &Value, cmd: &str) -> Result<PointFields> {
+    let fields = PointFields::read(p).map_err(|e| bad(cmd, e))?;
+    Ok(PointFields { color: fields.color.map(|c| super::paint::new_color(s, p, c)), ..fields })
 }
 
 /// Parse the `freeform` param of a gradient paint (`{points: [{at, color, opacity?, spread?}],
@@ -293,7 +305,7 @@ pub(crate) fn parse_freeform(v: &Value) -> std::result::Result<Freeform, String>
             return Err(format!("freeform point {i} needs `at` [x, y] and a valid `color`"));
         };
         let mut pt = FreeformPoint::new(at, color);
-        point_fields(pv, &mut pt, Affine::IDENTITY).map_err(|e| format!("freeform point {i}: {e}"))?;
+        PointFields::read(pv).map_err(|e| format!("freeform point {i}: {e}"))?.write(&mut pt, Affine::IDENTITY);
         f.points.push(pt);
     }
     if let Some(lines) = v.get("lines") {
@@ -461,15 +473,12 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(C, "`line` must be true or false")),
     };
     super::paint::check_keep_model(p, C)?;
-    let given = given_color(s, p);
+    let fields = point_fields(s, p, C)?;
     let index = edit(s, p, C, |f, sp| {
         let q = sp.to_paint * at;
         let (color, opacity) = f.sample(q, sp.scale);
         let mut pt = FreeformPoint { opacity, ..FreeformPoint::new(q, color) };
-        point_fields(p, &mut pt, sp.to_paint)?;
-        if let Some(c) = given {
-            pt.color = c;
-        }
+        fields.write(&mut pt, sp.to_paint);
         let i = f.add_point(pt);
         if let Some(from) = join {
             f.connect(from, i);
@@ -533,13 +542,10 @@ fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
     if mode.is_some() && p.get("color").is_some() {
         return Err(bad(C, "`colorMode` cannot be combined with color"));
     }
-    let given = given_color(s, p);
+    let fields = point_fields(s, p, C)?;
     edit(s, p, C, |f, sp| {
         check_index(f, i)?;
-        point_fields(p, &mut f.points[i], sp.to_paint)?;
-        if let Some(c) = given {
-            f.points[i].color = c;
-        }
+        fields.write(&mut f.points[i], sp.to_paint);
         if let Some(mode) = mode {
             f.points[i].color = super::gradient::convert_color_mode(f.points[i].color, mode);
         }

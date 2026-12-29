@@ -839,6 +839,12 @@ A method row matches the name on every type, and so does a field assignment row:
 
 The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports a statement that drops the result (`.ok();`, `let _ = …;`) of a `run` with a literal id that starts with `ui.` or that `OPENERS` in `xtask/src/test_lint/dropped_refusal.rs` lists. It also reports a call whose result is dropped of a function in `LIVE_EDITS` of that file, such as `try_live_run`, which returns why an edit is refused. The rule does not report the other commands of the app, such as `view.setZoom`, or a `run` whose id is not a literal. When the refusal needs no message, write `// test-lint: allow dropped-refusal <reason>` above the statement.
 
+### Params read inside an edit
+
+`Session::edit` ends typing in progress before it runs its closure. When `number_or(p, "rows", 1.0, C)?` inside the closure refuses the command, the typing has already become an undo step of its own. Read and check the params before the edit, and use the values inside it.
+
+`param-in-edit` reads the code of `crates/engine` that ships. It reports a call that gets the params as an argument, or a chain that starts with `p.get(…)`, whose error leaves the closure of an edit through a `?`, a `return` or the end of the closure. The edits are the methods named `edit` or `edit_…`, without those in `NO_EDIT` of `xtask/src/test_lint/param_in_edit.rs`, and the functions in `EDITS` of that file. Add a new function that calls its closure inside an edit to `EDITS`. Functions that call `edit_counted`, such as `appearance::edit_items`, run their closure before the typing ends and are not listed. The rule does not follow a value that a local or a pattern takes from the params inside the closure. When the params are needed there, write `// test-lint: allow param-in-edit <reason>` on the line above.
+
 ## Tests
 
 Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.

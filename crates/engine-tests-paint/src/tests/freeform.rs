@@ -760,6 +760,33 @@ fn point_commands_without_a_target_leave_the_selection_alone_under_the_bucket() 
     assert_ne!(points(&s, id), before, "with ids the object's point changes");
 }
 
+/// A point field of the wrong kind is refused before an edit of the selected characters ends the typing
+/// in progress, which stays as it is with the undo steps.
+#[test]
+fn a_refused_point_field_leaves_the_typing_in_progress() {
+    let mut s = session();
+    let text = run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Free", "size": 40}))["id"].clone();
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
+    s.tool_text("form", view).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    assert!(s.typing_in_progress());
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    for (cmd, p) in [
+        ("paint.freeform.addPoint", json!({"at": [150, 190], "color": "no color"})),
+        ("paint.freeform.addPoint", json!({"at": [150, 190], "opacity": "half"})),
+        ("paint.freeform.setPoint", json!({"index": 0, "at": [150]})),
+        ("paint.freeform.setPoint", json!({"index": 0, "spread": "wide"})),
+    ] {
+        let r = s.execute(cmd, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { .. })), "{cmd} {p}: {r:?}");
+        assert!(s.typing_in_progress(), "{cmd} {p}");
+        assert!((s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len()) == before, "{cmd} {p}");
+    }
+}
+
 /// The point and line commands refuse a point, line or segment of 2^32 + k, where k names one that
 /// exists, and the points and the selected point stay as they were. A 32-bit build read the number
 /// as k.
