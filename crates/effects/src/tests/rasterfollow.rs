@@ -795,8 +795,8 @@ fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
     }
 }
 
-/// The room of several raster effects is what Use Preview Bounds measures: a shadow or glow paints
-/// around the ones before it, and a blur spreads the art alone.
+/// The room of several raster effects is what Use Preview Bounds measures: each paints around or
+/// spreads what the ones before it paint, so a blur before a shadow leaves other room than after it.
 #[test]
 fn the_room_of_several_raster_effects_is_their_visual_bounds() {
     let glow = || fx("stylize.outerGlow", json!({"blur": 5}));
@@ -1581,6 +1581,21 @@ fn the_last_image_that_fits_in_the_places_of_an_instance_is_placed() {
     let [piece] = &group.children().unwrap()[..] else { panic!("one fill") };
     assert_eq!(crate::rasterize_stage(piece), Some(vec![3]));
     assert_eq!(crate::rasterize_stage(&crate::staged(piece, &[3])), None);
+}
+
+/// The image of a fill is not placed apart from the object when a Warp on the object measures its
+/// strokes: a piece with the fill alone would be bent in a smaller box.
+#[test]
+fn a_fills_image_is_not_placed_apart_under_a_stroke_measured_warp() {
+    for (measured, stroked, apart) in [(false, true, true), (true, true, false), (true, false, true)] {
+        let warp = fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+        let moved = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 10}))];
+        let mut n = filled(vec![moved], vec![warp]);
+        if stroked {
+            n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 20.0)));
+        }
+        assert_eq!(crate::item_image_group(&n).is_some(), apart, "measured with the strokes: {measured}, stroked: {stroked}");
+    }
 }
 
 /// Images in the opacity mask of an inline graphic share the limit with the images around the type, its
@@ -2438,7 +2453,7 @@ fn glows_blurs_and_feathers_scale_with_the_transform_after_them() {
         .iter()
         .map(|r| match r {
             RasterFx::OuterGlow { blur, .. } | RasterFx::InnerGlow { blur, .. } => *blur,
-            RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => *radius,
+            RasterFx::Feather { radius, .. } | RasterFx::GaussianBlur { radius, .. } => *radius,
             other => panic!("unexpected {other:?}"),
         })
         .collect();

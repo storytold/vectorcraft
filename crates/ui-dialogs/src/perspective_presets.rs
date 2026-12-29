@@ -1,7 +1,7 @@
 //! Edit → Perspective Grid Presets…: every preset in a list (the built-in views, protected, then
-//! the saved ones) with the selected one's settings beside it; New… (a preset starting from the
-//! selected one), Edit… (saved presets), Delete, Import… and Export… (the selected preset) under
-//! the list. New… and Edit… open the preset editor (the Define Grid dialog in its editor mode),
+//! the saved ones) with the selected one's settings beside it, or under it in a narrow window; New…
+//! (a preset starting from the selected one), Edit… (saved presets), Delete, Import… and Export…
+//! (the selected preset) under the list. New… and Edit… open the preset editor (the Define Grid dialog in its editor mode),
 //! whose OK comes back here.
 //!
 //! Also View → Perspective Grid → One/Two/Three Point Perspective: the built-in views of the type
@@ -14,11 +14,12 @@ use std::sync::Arc;
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
 use craft::host::PickRequest;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, FieldLayout, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, WrapWidth, clicked};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::style::TypeRole;
@@ -30,6 +31,7 @@ use vectorcraft_tools::distort::perspective::GridDefinition;
 use vectorcraft_tools::distort::perspective::define::{BUILTINS, first_artboard, is_builtin, place_of_name};
 
 use super::perspective_grid::word;
+use super::preset_manager::{MANAGER_COLUMNS, no_preset};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::menus::{Node, c, cp};
@@ -133,10 +135,11 @@ pub(crate) struct PresetsDialog {
 }
 
 impl PresetsDialog {
-    fn new(selected: &str, app: &VectorcraftApp) -> Self {
+    /// The manager on the preset `selected`; a name that no preset has is an error.
+    fn new(selected: &str, app: &VectorcraftApp) -> Result<Self, String> {
         let mut dialog = PresetsDialog {
             id: dialog_id(KIND),
-            selected: selected.to_owned(),
+            selected: BUILTINS[0].0.to_owned(),
             presets: Vec::new(),
             names: Vec::new(),
             inputs: None,
@@ -145,10 +148,12 @@ impl PresetsDialog {
             open: true,
         };
         dialog.refresh_presets(app);
-        dialog
+        dialog.selected = dialog.named(selected).ok_or_else(|| no_preset(selected))?;
+        Ok(dialog)
     }
 
-    /// The presets as the document and the preferences have them now. Built-in views fit the first artboard.
+    /// The presets as the document and the preferences have them now. Built-in views fit the first artboard. The first
+    /// preset is selected when none has the selected name any more.
     fn refresh_presets(&mut self, app: &VectorcraftApp) {
         let artboard = app.session().active().map(|st| first_artboard(&st.doc));
         let language = crate::i18n::current();
@@ -159,6 +164,14 @@ impl PresetsDialog {
         self.presets = app.session().perspective_presets();
         self.names = self.presets.iter().map(|p| label_or_name(&p.name, is_builtin(&p.name)).to_owned()).collect();
         self.inputs = Some((artboard, language, saved.clone()));
+        if self.index_of(&self.selected).is_none() {
+            BUILTINS[0].0.clone_into(&mut self.selected);
+        }
+    }
+
+    /// The name of the preset that `name` names, as the preset spells it.
+    fn named(&self, name: &str) -> Option<String> {
+        self.index_of(name).and_then(|at| self.presets.get(at)).map(|p| p.name.clone())
     }
 
     /// The place of the preset named `name`, trimmed: an exact match first, then one in any case.
@@ -172,25 +185,26 @@ impl PresetsDialog {
     }
 }
 
-/// The list of presets with its buttons, and the settings of the preset at `index`. A button sets `action`; the
-/// built-in views take neither Edit… nor Delete.
+/// The list of presets with its buttons, and the settings of the preset at `index` beside them, or under them in a
+/// narrow window. A button sets `action`; the built-in views take neither Edit… nor Delete.
 fn body(ui: &mut egui::Ui, presets: &[GridDefinition], names: &[String], index: usize, action: &mut Option<Action>) {
     let Some(preset) = presets.get(index) else { return };
     let builtin = is_builtin(&preset.name);
-    Row::new().id_salt("presets-body").show(ui, |ui, _| {
+    Grid::new(&MANAGER_COLUMNS).cells(CellAlign::Top).id_salt("presets-body").show(ui, |ui, _| {
         Stack::new().id_salt("presets-list").show(ui, |ui, _| {
-            Text::new(word("Presets:")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
             let mut chosen = Selection::single(index);
-            let _ = List::<usize>::new(word("Presets:"))
-                .header(false)
-                .select(SelectMode::Single)
-                .selection(Bind::bound(&mut chosen))
-                .max_rows(LIST_ROWS)
-                .show_items(ui, &Names(names), &mut |key, _| ListRow::new(names.get(*key).cloned().unwrap_or_default()));
+            Field::new(word("Presets:")).layout(FieldLayout::Above).show(ui, |ui, _| {
+                let _ = List::<usize>::new(word("Presets:"))
+                    .header(false)
+                    .select(SelectMode::Single)
+                    .selection(Bind::bound(&mut chosen))
+                    .max_rows(LIST_ROWS)
+                    .show_items(ui, &Names(names), &mut |key, _| ListRow::new(names.get(*key).cloned().unwrap_or_default()));
+            });
             if let Some(picked) = chosen.items.first().filter(|k| **k != index).and_then(|k| presets.get(*k)) {
                 *action = Some(Action::Select(picked.name.clone()));
             }
-            Row::new().id_salt("presets-actions").show(ui, |ui, _| {
+            Row::new().wrap(true).wrap_width(WrapWidth::Room).id_salt("presets-actions").show(ui, |ui, _| {
                 for (act, label, tip, enabled) in [
                     (Action::New, "New…", Some("A new preset starting from the selected one"), true),
                     (Action::Edit, "Edit…", None, !builtin),
@@ -235,8 +249,7 @@ impl StackDialog for PresetsDialog {
         if field != "selected" {
             return Err(FieldRefusal::Unknown.message(field));
         }
-        let at = value.as_str().and_then(|name| self.index_of(name)).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
-        self.selected = self.presets.get(at).map(|p| p.name.clone()).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
+        self.selected = value.as_str().and_then(|name| self.named(name)).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
         Ok(())
     }
 
@@ -263,15 +276,17 @@ impl StackDialog for PresetsDialog {
     }
 }
 
-/// Open the presets manager on `selected` (default: the first preset).
-pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
-    let dialog = PresetsDialog::new(selected.unwrap_or(BUILTINS[0].0), app);
-    match app.dialogs() {
-        Some(dialogs) => {
-            dialogs.with(|host| host.open(dialog));
-        }
-        None => app.status("no window"),
-    }
+/// Open the presets manager on `selected` (default: the first preset). A name that no preset has is an error, and
+/// nothing opens.
+pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) -> Result<(), String> {
+    let dialog = PresetsDialog::new(selected.unwrap_or(BUILTINS[0].0), app)?;
+    app.dialogs().ok_or("no window")?.with(|host| host.open(dialog));
+    Ok(())
+}
+
+/// Gives the open manager the presets as they are now, before a control request sets its field.
+pub fn sync(app: &VectorcraftApp) {
+    with_dialog(app, |d| d.refresh_presets(app));
 }
 
 /// Runs `f` on the open presets manager.

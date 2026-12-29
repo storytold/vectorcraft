@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use vectorcraft_ui_egui::testing::steps::AppSteps;
 
+use craft::host::PickKind;
 use craft::ui::dialog::{DialogId, StackDialog};
 use craft::ui::patterns::form_dialogs::HostedSaveForWeb;
 use craft::ui::shell::WindowDialogs;
@@ -322,6 +323,194 @@ fn html_output_with_slices_saves_the_page_and_images() {
     assert!(std::fs::read_to_string(dir.join("Untitled-1.html")).unwrap().contains("images/Untitled-1_01.gif"));
     assert!(dir.join("images/Untitled-1_01.gif").exists());
     assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), n);
+}
+
+/// A document with slices opens on All Slices, whichever of all slices and one image is remembered, and saves a file
+/// for each slice. All User Slices saves the slices that were made and leaves out the ones that fill the rest of the
+/// artboard.
+#[test]
+fn a_document_with_slices_saves_a_file_for_each_slice() {
+    for (tag, remembered, picked) in [
+        ("all", None, Some("all")),
+        ("opened", None, None),
+        ("one-image", Some("none"), None),
+        ("user", None, Some("user")),
+        ("user-remembered", Some("user"), None),
+    ] {
+        let dir = vectorcraft_testkit::TempDir::new(&format!("sfw-slices-{tag}"));
+        let (mut app, _) = app(dir.as_ref(), false);
+        app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
+        if let Some(slices) = remembered {
+            app.run("webExport.settings", json!({"slices": slices})).unwrap();
+        }
+        app.run("file.saveForWeb", json!({})).unwrap();
+        let user = remembered == Some("user") || picked == Some("user");
+        if let Some(slices) = picked {
+            set(&mut app, "slices", json!(slices));
+        }
+        assert_eq!(fields(&app)["slices"], json!(if user { "user" } else { "all" }), "{tag}");
+        frame(&mut app);
+        save(&mut app);
+
+        let listed = app.session.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().clone();
+        assert!(listed.iter().any(|slice| slice["source"] == "auto"), "{tag}: {listed:?}");
+        let mut wanted: Vec<String> = listed
+            .iter()
+            .filter(|slice| !user || slice["source"] == "user")
+            .map(|slice| format!("{}.gif", slice["name"].as_str().unwrap()))
+            .collect();
+        wanted.sort();
+        let mut written: Vec<String> =
+            std::fs::read_dir(dir.join("images")).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        written.sort();
+        assert_eq!(written, wanted, "{tag}");
+        assert!(!dir.join("Untitled-1.gif").exists(), "{tag}: no image of the whole artboard");
+        if user {
+            assert!(app.ui.status.ends_with(&format!("images/{}", wanted[0])), "the status names the file written: {}", app.ui.status);
+        }
+    }
+}
+
+/// The save panel's answer in a Flatpak sandbox: the document portal keeps only this name in its folder.
+const PORTAL: &str = "/run/user/1000/doc/a1b2c3d4";
+
+/// Makes `app`'s save panel answer the suggested name in [`PORTAL`] and its folder panel `folder` (`None`: Cancel).
+/// Returns the kinds of the panels asked for.
+fn portal_panels(app: &mut VectorcraftApp, folder: Option<&std::path::Path>) -> Rc<RefCell<Vec<PickKind>>> {
+    let kinds = Rc::new(RefCell::new(vec![]));
+    let (asked, folder) = (kinds.clone(), folder.map(|folder| folder.to_string_lossy().into_owned()));
+    save_panel(app, move |request| {
+        asked.borrow_mut().push(request.kind);
+        if request.kind == PickKind::Folder { folder.clone() } else { Some(format!("{PORTAL}/{}", request.file_name.as_deref().unwrap())) }
+    });
+    kinds
+}
+
+/// A save panel's answer in the document portal gives access to one file. An export that writes others asks for a folder
+/// and writes all its files there, from the dialog and from `file.saveForWeb` with settings.
+#[test]
+fn an_export_of_several_files_into_the_document_portal_asks_for_a_folder() {
+    for (dialog, html) in [(true, false), (true, true), (false, false)] {
+        let dir = vectorcraft_testkit::TempDir::new(&format!("sfw-portal-{dialog}-{html}"));
+        let (mut app, _) = app(dir.as_ref(), false);
+        app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
+        let kinds = portal_panels(&mut app, Some(dir.as_ref()));
+        if dialog {
+            app.run("file.saveForWeb", json!({})).unwrap();
+            set(&mut app, "html", json!(html));
+            frame(&mut app);
+            save(&mut app);
+        } else {
+            app.run("file.saveForWeb", json!({"format": "gif"})).unwrap();
+            answer_saves(&mut app);
+        }
+        assert!(app.ui.status.contains("choose a folder"), "{dialog} {html}: {}", app.ui.status);
+        assert!(!dir.join("images").exists(), "{dialog} {html}: nothing is written before the folder is picked");
+        // The folder panel waits: it is listed once it answers.
+        assert_eq!(*kinds.borrow(), [PickKind::Save], "{dialog} {html}");
+        answer_saves(&mut app);
+        assert_eq!(*kinds.borrow(), [PickKind::Save, PickKind::Folder], "{dialog} {html}");
+        settle(&mut app);
+
+        let slices = app.session.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().len();
+        assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), slices, "{dialog} {html}: {}", app.ui.status);
+        assert_eq!(dir.join("Untitled-1.html").exists(), html, "{dialog} {html}");
+    }
+}
+
+/// Cancel in the folder panel writes nothing. A path the request names in the document portal is refused without a panel,
+/// and an export of one file is written at the save panel's answer without a folder panel.
+#[test]
+fn the_document_portal_asks_for_a_folder_only_after_a_save_panel_and_for_several_files() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-portal-one");
+    let (mut app, _) = app(dir.as_ref(), false);
+    let written = Rc::new(RefCell::new(vec![]));
+    let log = written.clone();
+    app.services.write = Some(Box::new(move |path: &str, _: &[u8]| {
+        log.borrow_mut().push(path.to_string());
+        Ok(())
+    }));
+    let kinds = portal_panels(&mut app, None);
+    app.run("file.saveForWeb", json!({"format": "gif"})).unwrap();
+    answer_saves(&mut app);
+    assert_eq!(*kinds.borrow(), [PickKind::Save]);
+    assert_eq!(*written.borrow(), [format!("{PORTAL}/Untitled-1.gif")]);
+
+    written.borrow_mut().clear();
+    app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
+    app.run("file.saveForWeb", json!({"format": "gif"})).unwrap();
+    answer_saves(&mut app);
+    answer_saves(&mut app);
+    assert_eq!(*kinds.borrow(), [PickKind::Save, PickKind::Save, PickKind::Folder]);
+    assert!(written.borrow().is_empty(), "Cancel writes nothing: {:?}", written.borrow());
+
+    let error = app.run("file.saveForWeb", json!({"path": format!("{PORTAL}/art.gif"), "format": "gif"})).unwrap_err();
+    assert!(error.contains("only “art.gif”"), "{error}");
+    assert_eq!(kinds.borrow().len(), 3, "a named path opens no panel");
+    assert!(written.borrow().is_empty(), "{:?}", written.borrow());
+}
+
+#[test]
+fn a_portal_export_asks_before_replacing_an_image_in_the_picked_folder() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-portal-replace");
+    let (mut app, _) = app(&dir, false);
+    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    let image = dir.join("images/Untitled-1.gif");
+    std::fs::create_dir(dir.join("images")).unwrap();
+    std::fs::write(&image, b"other art").unwrap();
+    let kinds = portal_panels(&mut app, Some(dir.as_ref()));
+    app.run("file.saveForWeb", json!({"output": "html", "format": "gif"})).unwrap();
+    answer_saves(&mut app);
+    answer_saves(&mut app);
+    assert_eq!(*kinds.borrow(), [PickKind::Save, PickKind::Folder]);
+    let asked = crate::dialogs::confirm::open_replace_files(&app).unwrap();
+    assert_eq!(asked.iter().map(std::path::Path::new).collect::<Vec<_>>(), [image.as_path()]);
+    assert!(!dir.join("Untitled-1.html").exists());
+    assert_eq!(std::fs::read(&image).unwrap(), b"other art");
+    crate::tests::picks::answer_replace(&mut app, false);
+    settle(&mut app);
+    assert!(!dir.join("Untitled-1.html").exists());
+    assert_eq!(std::fs::read(&image).unwrap(), b"other art");
+}
+
+#[test]
+fn a_failed_portal_folder_pick_reports_its_error_without_writing() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-portal-pick-failed");
+    let (mut app, _) = app(&dir, false);
+    let picker = crate::tests::picks::scripted(&mut app);
+    let ctx = app.ui_ctx().clone().unwrap();
+    app.run("file.saveForWeb", json!({"output": "html", "format": "gif"})).unwrap();
+    picker.answer_saved(&format!("{PORTAL}/art.html"), None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert_eq!(picker.requests().iter().map(|request| request.kind).collect::<Vec<_>>(), [PickKind::Save, PickKind::Folder]);
+    picker.fail("folder picker refused");
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert_eq!(app.ui.status, "folder picker refused");
+    assert_eq!(picker.written(), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_portal_save_from_the_dialog_keeps_a_backslash_in_the_page_name() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-portal-backslash");
+    let (mut app, _) = app(&dir, false);
+    let folder = dir.to_str().unwrap().to_owned();
+    let name = r"art\proof.html";
+    save_panel(&mut app, move |request| match request.kind {
+        PickKind::Save => Some(format!("{PORTAL}/{name}")),
+        PickKind::Folder => Some(folder.clone()),
+        _ => None,
+    });
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "html", json!(true));
+    frame(&mut app);
+    save(&mut app);
+    assert_eq!(app.ui.status, format!("The file chooser can only save “{name}”: choose a folder for all the files of this export"));
+    assert_eq!(std::fs::read_dir(dir.as_ref()).unwrap().count(), 0);
+    answer_saves(&mut app);
+    settle(&mut app);
+    assert!(std::fs::read_to_string(dir.join(name)).unwrap().contains("images/art%5Cproof.gif"));
+    assert!(std::fs::read(dir.join(r"images/art\proof.gif")).unwrap().starts_with(b"GIF89a"));
 }
 
 /// A page's image that is there already, which the save panel did not ask about, is asked about

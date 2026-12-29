@@ -10,7 +10,7 @@ use unicode_bidi::{BidiInfo, Level};
 use vectorcraft_doc::text::{Kashida, ListAlign};
 use vectorcraft_doc::{
     Burasagari, CharStyle, HyphenationOptions, InlineArt, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection, ParaStyle,
-    PathAlign, PathEffect, RubyAlign, RubyPosition, SingleWordJustify, TextKind, TextObject,
+    PathAlign, PathEffect, RubyAlign, RubyPosition, SingleWordJustify, SourceSpacing, TextKind, TextObject,
 };
 
 use crate::GlyphBend;
@@ -51,6 +51,7 @@ pub use driver::{
 pub(crate) use driver::{fit_passes, layout_faces_per_call, line_pitch};
 #[cfg(test)]
 pub(crate) use on_path::{layout_trying_each_start, path_arrangements};
+pub use region::uses_shaped_frame;
 use vertical::{TcyStyle, stands_upright, tate_chu_yoko, upright_across, upright_cell, upright_centre, upright_extent, whole_character_widths};
 
 pub use driver::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
@@ -148,6 +149,38 @@ fn hyphen_glyph(g: &SGlyph) -> SGlyph {
     h
 }
 
+/// Glyph `g`'s pivot, the point it turns about and the transform that takes its Character Rotation off,
+/// all in its glyph space. `placed` scales and moves its outline, `shift` moves it along and off the
+/// line, and `local` is its whole transform.
+fn turn_points(g: &SGlyph, shift: Affine, placed: Affine, local: Affine) -> (Point, Point, Affine) {
+    let det = local.determinant();
+    let flat = det == 0.0 || !det.is_finite();
+    let pivot = if flat {
+        Point::ZERO
+    } else if g.turn.is_some() {
+        placed.inverse() * Point::ZERO
+    } else {
+        local.inverse() * (shift * Point::ZERO)
+    };
+    let center = if flat {
+        pivot
+    } else if let Some(t) = g.turn {
+        placed.inverse() * Point::new(t.own, -t.up)
+    } else if let Some(center) = g.flat_turn_center {
+        placed.inverse() * center
+    } else {
+        pivot
+    };
+    let unturned = if g.inline.is_none() && g.rotation != 0.0 && g.sx != 0.0 && g.sy != 0.0 {
+        let about = g.turn.map_or(Vec2::ZERO, |t| Vec2::new(t.own, -t.up));
+        let undo = Affine::translate(about) * craft_geom::rotate_deg(g.rotation) * Affine::translate(-about);
+        placed.inverse() * undo * placed
+    } else {
+        Affine::IDENTITY
+    };
+    (pivot, center, unturned)
+}
+
 /// Vertical type on a path: the turn that takes upright glyph `g` (of size `em`, its glyph space
 /// mapped onto the path by `pre`) from its local transform `local` (`unturned` takes its Character
 /// Rotation off) to the path, and where the next glyph of its cluster goes in its glyph space.
@@ -224,6 +257,8 @@ struct Ctx<'a> {
     /// System Layout on or Fractional Widths off (Character panel menu): what positive advances are
     /// multiples of ([`TextObject::whole_widths`]).
     whole_widths: Option<f64>,
+    /// The spacing the type's file set its characters with, while it is in use.
+    source_spacing: Option<&'a SourceSpacing>,
     /// Vertical type: the upright glyph [`Self::emit`] placed last, as (its byte, the index the
     /// next glyph of its cluster would take, the turn it got, the line-space x that next glyph is
     /// set after), so that a combining mark shaped into the same cluster turns with it.
@@ -330,8 +365,9 @@ impl Ctx<'_> {
         let mut v = Vec::with_capacity(r.len());
         let levels = bidi.map_or(&[][..], |b| &b.levels);
         let standard = !self.opts.composer.unwrap_or(para.composer).shapes_complex_scripts();
-        let feats = OtFeatures { unshaped_complex: standard, ..self.opts.features };
-        shape_runs(self.db, self.text, r, &self.runs, &self.inlines, &self.faces, &feats, levels, &mut v);
+        let separate = self.opts.features.separate || self.source_spacing.is_some_and(|s| s.separate);
+        let feats = OtFeatures { unshaped_complex: standard, separate, warichu_in_line: self.on_path, ..self.opts.features };
+        shape_runs(self.db, self.text, r, &self.runs, &self.inlines, &self.faces, &feats, self.source_spacing, levels, &mut v);
         self.finish_shaping(&mut v, |g| self.style_at(g.byte));
         v
     }
@@ -490,6 +526,8 @@ impl Ctx<'_> {
         let mut tab = last.clone();
         tab.ch = '\t';
         tab.gid = 0;
+        tab.turn = None;
+        tab.flat_turn_center = None;
         tab.dx = 0.0;
         tab.dy = 0.0;
         tab.kern_shift = 0.0;
@@ -516,11 +554,9 @@ impl Ctx<'_> {
         n
     }
 
-    /// Does glyph `g`'s own width start where its placement sets it ([`PositionedGlyph::width_start`])?
-    /// Not for an inline graphic, nor in vertical type for an upright or tate-chu-yoko glyph, which
-    /// start their cell at the start of their advance.
+    /// Whether the font's glyph placement moves the start of its caret width.
     fn places_own_width(&self, g: &SGlyph) -> bool {
-        g.inline.is_none() && !(self.vertical && (g.tcy.is_some() || (takes_cell(g) && stands_upright(g))))
+        g.turn.is_none() && g.inline.is_none() && !(self.vertical && (g.tcy.is_some() || (takes_cell(g) && stands_upright(g))))
     }
 
     /// How far glyph `g`'s own width moves when the glyph is drawn `shift` further along its
@@ -564,31 +600,15 @@ impl Ctx<'_> {
         // upright one in vertical type by moving it along the column once it stands upright.
         let upright = self.vertical && g.tcy.is_none() && stands_upright(g) && !(self.on_path && g.inline.is_some());
         let (lead, kern_shift) = if upright { (0.0, 0.0) } else { (g.lead, g.kern_shift) };
-        let local = match &g.inline {
-            // Inline graphics: art space to glyph space (no font outline), moved along the line by
-            // right-to-left manual kerning as a glyph is.
-            Some(ib) => Affine::translate((kern_shift - lead, -g.bshift)) * ib.xf,
-            // Baseline shift moves the glyph across its line, and Character Rotation then turns it
-            // about its shifted pen position, so the shift is across the line at any rotation.
-            // Manual kerning and composition trim move that pen position along the line.
-            None => {
-                Affine::translate((kern_shift - lead, -g.bshift))
-                    * Affine::rotate(-g.rotation.to_radians())
-                    * Affine::translate((g.dx, g.dy))
-                    * Affine::scale_non_uniform(g.sx, g.sy)
-            }
+        let shift = Affine::translate((kern_shift - lead, -g.bshift));
+        let spin = craft_geom::rotate_deg(-g.rotation);
+        let placed = Affine::translate((g.dx, g.dy)) * Affine::scale_non_uniform(g.sx, g.sy);
+        let pen = match g.turn {
+            Some(t) => shift * Affine::translate((t.cell, -t.up - t.rise)) * spin * Affine::translate((-t.own, t.up)),
+            None => shift * spin,
         };
-        // The turning point in font units, which later moves of the glyph's transform keep.
-        let pivot = match local.determinant() {
-            det if det != 0.0 && det.is_finite() => local.inverse() * Point::new(kern_shift - lead, -g.bshift),
-            _ => Point::ZERO,
-        };
-        let unturned = if g.inline.is_none() && g.rotation != 0.0 && g.sx != 0.0 && g.sy != 0.0 {
-            let placed = Affine::translate((g.dx, g.dy)) * Affine::scale_non_uniform(g.sx, g.sy);
-            placed.inverse() * Affine::rotate(g.rotation.to_radians()) * placed
-        } else {
-            Affine::IDENTITY
-        };
+        let local = g.inline.as_ref().map_or(pen * placed, |ib| shift * ib.xf);
+        let (pivot, turn_center, unturned) = turn_points(g, shift, placed, local);
         let mut m = pre * local;
         // Vertical type: this glyph shares the cell of the upright glyph before it (a combining mark).
         let mut in_cell_before = false;
@@ -730,7 +750,8 @@ impl Ctx<'_> {
             Some(upright_cell(g) + proportional).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(advance)
         } else {
             let [a, b, ..] = pre.as_coeffs();
-            Some(g.face.advance(g.gid) * g.sx * a.hypot(b)).filter(|w| w.is_finite()).unwrap_or(advance)
+            let width = g.turn.map_or_else(|| g.face.advance(g.gid) * g.sx, |t| t.width);
+            Some(width * a.hypot(b)).filter(|w| w.is_finite()).unwrap_or(advance)
         };
         // Where its own width starts along its advance: the shaper's placement, a leading space
         // taken off and right-to-left manual kerning move the glyph along the line. An upright or
@@ -742,8 +763,8 @@ impl Ctx<'_> {
         };
         let width_start = if self.places_own_width(g) {
             Some((g.kern_shift + g.dx - g.lead) * along).filter(|s| s.is_finite()).unwrap_or(0.0)
-        } else if upright {
-            Some(g.kern_shift * along).filter(|s| s.is_finite()).unwrap_or(0.0)
+        } else if upright || g.turn.is_some() {
+            Some((g.kern_shift - if upright { 0.0 } else { g.lead }) * along).filter(|s| s.is_finite()).unwrap_or(0.0)
         } else {
             0.0
         };
@@ -783,6 +804,7 @@ impl Ctx<'_> {
             bend: None,
             unturned,
             pivot,
+            turn_center,
             // On a path its carets divide the cell its width runs along, with the Proportional
             // Metrics change to it.
             carets: if g.inline.is_some() {
@@ -820,6 +842,8 @@ impl Ctx<'_> {
         let mut k = g.clone();
         k.gid = gid;
         k.adv = t;
+        k.turn = None;
+        k.flat_turn_center = None;
         k.dx = 0.0;
         k.dy = 0.0;
         k.kern_shift = 0.0;
@@ -895,6 +919,9 @@ mod emit_kashida_mark_last {
             spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
+            turns_in_cell: false,
+            turn: None,
+            flat_turn_center: None,
             ascent: 40.0,
             descent: 10.0,
             leading: 0.0,
@@ -942,6 +969,7 @@ mod emit_kashida_mark_last {
             opts: &opts,
             vertical: false,
             whole_widths: None,
+            source_spacing: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),
@@ -968,6 +996,9 @@ mod emit_kashida_mark_last {
             spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
+            turns_in_cell: false,
+            turn: None,
+            flat_turn_center: None,
             ascent: 40.0,
             descent: 10.0,
             leading: 0.0,
@@ -1019,6 +1050,7 @@ mod emit_kashida_mark_last {
             opts: &opts,
             vertical: false,
             whole_widths: None,
+            source_spacing: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),

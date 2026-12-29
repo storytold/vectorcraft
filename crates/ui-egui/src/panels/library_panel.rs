@@ -888,9 +888,15 @@ fn footer<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, names
 fn missing<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     let Some(file) = missing_file(app, kind_of::<K>(), id) else { return };
     let text = crate::i18n::fmt(tl!("Missing: {path}"), &[("path", &file)]);
-    let locate = NoticeAction::new(tl!("Locate Library…")).enabled(file_asks::can(app, PickKind::Open));
-    let out = Notice::new(Tone::Neutral, text).layout(NoticeLayout::Centred).action(locate).show(ui);
-    if out.action == Some(0)
+    let name = missing_name(app, kind_of::<K>(), id).unwrap_or_else(|| file.clone());
+    let can_locate = file_asks::can(app, PickKind::Open);
+    let mut picked = None;
+    // The frame scrolls, so the button can be reached in a short panel.
+    Panel::new(name).show(ui, |ui, _| {
+        let locate = NoticeAction::new(tl!("Locate Library…")).enabled(can_locate);
+        picked = Notice::new(Tone::Neutral, text.clone()).layout(NoticeLayout::Centred).action(locate).show(ui).action;
+    });
+    if picked == Some(0)
         && let Err(e) = app.run("ui.libraryPanel.locate", json!({ "panel": panel_id(K::KIND, id) }))
     {
         app.status(e);

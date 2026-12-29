@@ -37,8 +37,7 @@
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
-//!   without saving; `app.quit` returns `{"pending": "generateImageQuit"}` while a picture of the
-//!   Generate Image panel is being made or not private yet, and only the person quits then)
+//!   without saving)
 //! - `app.export {path?, format?, …document.export options}`: encoded by the engine, written through
 //!   the host; the document keeps its path. No path → `{dataBase64, format, bytes}` (as headless)
 //! - `wait: true` on `app.save` and `app.export`: the file is written before the reply, even with
@@ -157,7 +156,20 @@ fn shown_dialogs(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost) -> 
     let mut open = craft::automation::dialogs::inspect(host);
     crate::dialogs::javascript_files::show_selected(app, &mut open);
     crate::dialogs::save_for_web::output_settings::show_background(&mut open);
+    show_export_folder(&mut open);
     open
+}
+
+/// Empties the folder of an open Export for Screens in the list of open `dialogs` a reply shows when the request may not
+/// read it: the window opens on a folder the document or the last export kept.
+fn show_export_folder(dialogs: &mut Value) {
+    for dialog in dialogs.as_array_mut().into_iter().flatten().filter(|d| d["key"] == crate::dialogs::export_for_screens::KIND) {
+        if let Some(Value::String(folder)) = dialog.pointer_mut("/fields/folder")
+            && !readable(folder.trim())
+        {
+            folder.clear();
+        }
+    }
 }
 
 /// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
@@ -1038,8 +1050,8 @@ fn steps_mut(set: &mut Value) -> impl Iterator<Item = (String, &mut serde_json::
 
 /// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
 /// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
-/// an open Preferences dialog), the page background images of Save for Web's settings and presets, and
-/// paths in recorded action steps. The filter edits only the copy.
+/// an open Preferences dialog), the page background images of Save for Web's settings and presets, the
+/// folders of the export presets and of the last Export for Screens, and paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
@@ -1060,6 +1072,7 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Object(prefs)) = ui.get_mut("engine_prefs") {
         leave_out_unreadable_folders(prefs);
         vectorcraft_engine::cmd::webexport::leave_out_hidden_backgrounds(prefs);
+        vectorcraft_engine::cmd::prefscmds::leave_out_hidden_export_folders(prefs);
     }
     if let Some(Value::Object(dialog)) = ui.get_mut("dialog")
         && dialog.get("kind").and_then(Value::as_str) == Some("preferences")
@@ -1486,105 +1499,9 @@ fn find_control(ctx: &egui::Context, method: &str, p: &Value) -> Reply {
 }
 
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
-    #[cfg(not(target_arch = "wasm32"))]
-    if (method == "ui.find" || INPUT_METHODS.contains(&method))
-        && let Some(answer) = without_hidden_controls(app, ctx, method, p)
-    {
-        return answer;
+    if let Err(e) = crate::menus::check_request_path(method, p) {
+        return err(e);
     }
-    dispatch_known(app, ctx, method, p)
-}
-
-/// What a request for a hidden control asks for instead: a name, or the number of an id, that no control has.
-#[cfg(not(target_arch = "wasm32"))]
-struct NoSuchControl {
-    name: String,
-    id: String,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl NoSuchControl {
-    /// One for a window whose controls have the names, keys and ids `taken`, and for a request that holds the text
-    /// `request`. Its name and id stand in none of them in any case, so the lookup finds nothing, and an answer holds them
-    /// only where it says what was asked for.
-    fn beside(taken: &[String], request: &str) -> Self {
-        let taken: Vec<String> = taken.iter().map(String::as_str).chain([request]).map(str::to_lowercase).collect();
-        let free = |of: &dyn Fn(u64) -> String| {
-            let mut number = 0;
-            while taken.iter().any(|text| text.contains(&of(number))) {
-                number += 1;
-            }
-            of(number)
-        };
-        Self { name: free(&|number| format!("no-such-control-{number}")), id: free(&|number| (7_310_552_904_416_623_981 + number).to_string()) }
-    }
-
-    /// One for the main window of `ctx` and for `request`.
-    fn in_window(ctx: &egui::Context, request: &Value) -> Self {
-        use craft::ui::runtime::egui::access::name;
-        let mut taken = vec![];
-        // A lookup reads the last settled pass, and a click the last kept one.
-        let host = WindowHost::of(ctx);
-        let (settled, kept) = (host.access_tree(egui::ViewportId::ROOT), host.access_tree_view(egui::ViewportId::ROOT));
-        for tree in settled.as_deref().into_iter().chain(&kept) {
-            for key in tree.keys() {
-                taken.extend([name(tree, key), tree.name_of(key), tree.key_of(key)].into_iter().flatten().map(str::to_owned));
-                taken.push(key.raw().to_string());
-            }
-        }
-        Self::beside(&taken, &request.to_string())
-    }
-
-    /// Puts this in place of the control that `target` names, and gives what it named.
-    fn replace_in(&self, target: &mut Value) -> String {
-        let mut named = None;
-        for field in ["name", "label", "id"] {
-            let Some(asked) = target.get_mut(field).filter(|asked| asked.is_string() || asked.is_u64()) else { continue };
-            let text = asked.as_str().map_or_else(|| asked.to_string(), str::to_owned);
-            let numbered = field == "id" && text.parse::<u64>().is_ok();
-            *asked = json!(if numbered { &self.id } else { &self.name });
-            named.get_or_insert(text);
-        }
-        named.unwrap_or_default()
-    }
-
-    /// `reply` with `asked` in its error where the name, quoted or not, or the id of this stands.
-    fn named_again(&self, mut reply: Reply, asked: &str) -> Reply {
-        if let Reply::Done(done) = &mut reply
-            && let Some(Value::String(error)) = done.get_mut("error")
-        {
-            let named = error.replace(&format!("{:?}", self.name), &format!("{asked:?}")).replace(&self.name, asked);
-            *error = named.replace(&self.id, asked);
-        }
-        reply
-    }
-}
-
-/// The answer to a request whose control matches a hidden one ([`crate::artcraft_account::library_reach`]), as if the
-/// hidden ones were not there. A control that is not hidden is reached. For no control, the request runs with a
-/// [`NoSuchControl`] in place of the one it names, so that it gets the error of that. `None` when no hidden control
-/// matches.
-#[cfg(not(target_arch = "wasm32"))]
-fn without_hidden_controls(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Option<Reply> {
-    use crate::artcraft_account::Reach;
-    let nested = method != "ui.find" && p.get("control").is_some_and(Value::is_object);
-    let target = if nested { &p["control"] } else { p };
-    let mut request = p.clone();
-    match crate::artcraft_account::library_reach(app, ctx, target, method)? {
-        Reach::Found(found) => return Some(ok(found)),
-        Reach::Refused(error) => return Some(err(error)),
-        Reach::Outside(outside) if nested => request["control"] = outside,
-        Reach::Outside(outside) => request = outside,
-        Reach::Missing => {
-            let none = NoSuchControl::in_window(ctx, p);
-            let asked = none.replace_in(if nested { &mut request["control"] } else { &mut request });
-            return Some(none.named_again(dispatch_known(app, ctx, method, &request), &asked));
-        }
-    }
-    Some(dispatch_known(app, ctx, method, &request))
-}
-
-fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
@@ -1933,9 +1850,8 @@ fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p
             }
             wrap(if wait { crate::background::in_foreground(app, |app| save_or_export(app, method, &p)) } else { save_or_export(app, method, &p) })
         }
-        // As the menu's Quit: `{"pending": "generateImageQuit"}` while a picture being made is asked
-        // about, `{"pending": "saveChanges"}` while a modified document is; otherwise null, and the
-        // host closes the window (#830).
+        // As the menu's Quit: `{"pending": "saveChanges"}` while a modified document is asked
+        // about; otherwise null, and the host closes the window (#830).
         "app.quit" => wrap(app.run("app.quit", json!({}))),
         other => err(format!("unknown method `{other}`")),
     }

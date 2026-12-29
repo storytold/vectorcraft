@@ -622,7 +622,7 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             | "cut.export" => path,
             // Override Export gives a folder export a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
-            // The asset exports take no preset and write only into a `folder` the step gives.
+            // Asset exports use the step's folder. Paired PDFs refuse to replace existing files.
             "assets.export" | "assets.export3D" => !export && names(params.get("folder")),
             _ => false,
         }
@@ -1664,7 +1664,7 @@ struct DatasetOutput {
     step_number: usize,
     artboards: bool,
     joiner: &'static str,
-    /// An Export for Screens or Export Assets step writes into the folder `{stem}` instead.
+    /// A folder export writes into the folder `{stem}`.
     folder: bool,
     /// The artboard name suffixes of the artboards an export picks, in the order it writes them.
     picked: Vec<String>,
@@ -1680,7 +1680,7 @@ struct DatasetOutput {
 /// artboards whatever `separateArtboards` says ([`writes_legacy_ai`]). A JPEG export whose `imageMap`
 /// is `client` or `server` also reserves the `.html` or `.map` file beside each image, when the
 /// export shows an object with a URL and an Image Map shape ([`image_map`]), or, for an export after
-/// a step or data set that can change the art, when the document has one anywhere. An Export for Screens or Export Assets step reserves the folder `{stem}` ([`rewrite_paths`]). The
+/// a step or data set that can change the art, when the document has one anywhere. A folder export reserves the folder `{stem}` ([`rewrite_paths`]). The
 /// Folder destination writes `default_ext` (`vectorcraft` when it is empty), with the artboard files
 /// [`destination_writes_artboards`] counts; `saved` holds the options the document remembers.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1740,7 +1740,7 @@ fn is_save(step: &Value) -> bool {
 /// Whether `id` is an export that writes its files into a folder.
 #[cfg(not(target_arch = "wasm32"))]
 fn exports_folder(id: &str) -> bool {
-    matches!(id, "document.exportForScreens" | "assets.export" | "assets.export3D")
+    matches!(id, "document.exportForScreens" | "assets.export" | "assets.export3D" | super::super::paired_pdf::CMD)
 }
 
 /// The Folder destination's final output in extension `ext`.
@@ -1810,7 +1810,7 @@ fn destination_writes_artboards(steps: &[Value], doc: &vectorcraft_doc::Document
     let mut switched = false;
     for step in steps {
         let id = step.get("command").and_then(Value::as_str).unwrap_or("");
-        switched |= super::batch::opens_or_activates(id) || matches!(id, "file.close" | "file.closeAll");
+        switched |= super::batch::can_switch_document(id);
         if in_format(step) && gives_options(step) {
             artboards = selects(&|k: &str| step_value(step, k).cloned()) || (switched && artboards);
         }
@@ -2110,8 +2110,7 @@ fn output_path(folder: &str, stem: &str, ext: &str) -> Option<std::path::PathBuf
     (path.parent() == Some(Path::new(folder))).then_some(path)
 }
 
-/// Returns the folder `stem` directly inside the destination folder, where an Export for Screens or
-/// Export Assets step writes, for a safe stem.
+/// Returns the folder `stem` directly inside the destination folder for a folder export.
 #[cfg(not(target_arch = "wasm32"))]
 fn output_folder(folder: &str, stem: &str) -> Option<std::path::PathBuf> {
     use std::path::Path;
@@ -2827,6 +2826,40 @@ mod tests {
                 assert_eq!(r["warning"], ONE_FILE_WARNING, "{r}");
             }
         }
+    }
+
+    /// Override Export gives each source drawing its own folder for the paired PDFs.
+    #[test]
+    fn batch_override_export_gives_paired_pdfs_a_folder_per_drawing() {
+        let source = vectorcraft_testkit::TempDir::new("batch-paired-pdf-source");
+        let own = vectorcraft_testkit::TempDir::new("batch-paired-pdf-own");
+        let dest = vectorcraft_testkit::TempDir::new("batch-paired-pdf-out");
+        for stem in ["a", "b"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+            s.execute("layer.new", &json!({"name": "Knife", "top": true})).unwrap();
+            let line = s.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 50, "height": 50})).unwrap()["id"].clone();
+            s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
+            s.execute("file.saveAs", &json!({"path": source.join(format!("{stem}.vectorcraft"))})).unwrap();
+        }
+        let result = Session::new()
+            .execute(
+                "action.batch",
+                &json!({
+                    "folder": source.to_string_lossy(),
+                    "destinationFolder": dest.to_string_lossy(),
+                    "overrideExport": true,
+                    "commands": [{"command": "cut.exportPdfs", "params": {"folder": own.to_string_lossy(), "name": "Panel"}}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert_eq!(file_names(&dest), ["a", "b"], "{result}");
+        for stem in ["a", "b"] {
+            assert_eq!(file_names(&dest.join(stem)), ["Panel_cut.pdf", "Panel_print.pdf"], "{result}");
+        }
+        assert!(file_names(&own).is_empty(), "{result}");
     }
 
     #[test]

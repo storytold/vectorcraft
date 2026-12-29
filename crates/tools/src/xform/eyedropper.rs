@@ -1338,9 +1338,10 @@ fn placed_by_id(n: &Node, hide_templates: bool, alone: bool) -> bool {
     let plain = alone && group && n.extras().shaper.is_none() && !has_live_effect(n, |_| true);
     // Hidden members still shape the steps of a blend and the outline of a compound path.
     let takes_hidden = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Compound { .. });
+    let clip_at = n.clipping_path_index();
     own || n.children().into_iter().flatten().enumerate().any(|(i, c)| {
         // A hidden clipping path still clips.
-        let clip = i == 0 && n.clips();
+        let clip = clip_at == Some(i);
         let shown = c.visible && c.opacity > 0.0 && !(hide_templates && c.is_template());
         (clip || takes_hidden || shown) && placed_by_id(c, hide_templates, plain && !clip)
     })
@@ -1586,6 +1587,7 @@ impl Tool for EyedropperTool {
                 if self.point.is_some() {
                     self.stop = None;
                     self.paint = None;
+                    self.disarm_dialog_picks();
                 }
             }
             "paint" => {
@@ -1593,6 +1595,7 @@ impl Tool for EyedropperTool {
                 if self.paint.is_some() {
                     self.stop = None;
                     self.point = None;
+                    self.disarm_dialog_picks();
                 }
             }
             "brushKeyColor" => self.brush_key_color = value.as_bool().unwrap_or(false),
@@ -1723,6 +1726,13 @@ impl EyedropperTool {
     /// Is a gradient stop, freeform point, active paint, Brush Key Color or Image Trace Ignore Color pick armed?
     fn picking(&self) -> bool {
         self.stop.is_some() || self.point.is_some() || self.paint.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
+    }
+
+    /// Disarms the Brush Key Color and Image Trace Ignore Color picks, which would take the click before a `paint` pick
+    /// armed after them. A `stop` leaves them armed: it names the tool they switch back to.
+    fn disarm_dialog_picks(&mut self) {
+        self.brush_key_color = false;
+        self.image_trace_ignore_color = None;
     }
 
     /// Disarms a `stop` or `paint` pick and gives the tool to switch back to, the Selection tool when none was named.
@@ -2228,6 +2238,17 @@ mod tests {
             t.set_option(last, &json!("rectangle"));
             assert_eq!(t.returns_to(), Some("rectangle"), "{first} then {last}");
             assert_eq!(t.options()[first].as_str(), None, "{first} then {last}");
+        }
+        // Also after a pick for Brush Options or Image Trace, whose `stop` names the tool they switch back to.
+        for (first, armed) in [("brushKeyColor", json!(true)), ("imageTraceIgnoreColor", json!({"doc": 7}))] {
+            for last in ["paint", "freeformPoint"] {
+                let mut t = EyedropperTool::default();
+                t.set_option(first, &armed);
+                t.set_option("stop", &json!("pen"));
+                t.set_option(last, &json!("rectangle"));
+                assert_eq!(t.returns_to(), Some("rectangle"), "{first} then {last}");
+                assert_eq!(t.options(), json!({"stop": null, "brushKeyColor": false, last: "rectangle"}), "{first} then {last}");
+            }
         }
     }
 

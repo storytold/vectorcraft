@@ -36,6 +36,7 @@ pub(super) mod menucmds;
 mod packs;
 mod panelcmds;
 mod params;
+mod path_roots;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_archives;
 mod plugin_events;

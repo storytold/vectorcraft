@@ -4,9 +4,8 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_graph::{is_series_group, paint_targets};
 
 /// Add to `out` `n` when it is a filled path, compound path or live compound shape that is shown and unlocked, or the
-/// ones inside it when it is a group or a layer. A clipping path (the first object of a clipping
-/// group or clipped layer, a compound path included), a guide, type, images, symbol instances,
-/// blends and envelopes are left as they are.
+/// ones inside it when it is a group or a layer. Clipping paths (compound paths included), guides,
+/// type, images, symbol instances, blends and envelopes are left as they are.
 pub fn filled(n: &Node, out: &mut Vec<NodeId>) {
     if !n.visible || n.locked {
         return;
@@ -19,7 +18,8 @@ pub fn filled(n: &Node, out: &mut Vec<NodeId>) {
     }
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            for c in children.iter().skip(usize::from(n.clips())) {
+            let clip_at = n.clipping_path_index();
+            for (_, c) in children.iter().enumerate().filter(|(i, _)| clip_at != Some(*i)) {
                 filled(c, out);
             }
         }

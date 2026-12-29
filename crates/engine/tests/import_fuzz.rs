@@ -1166,6 +1166,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "preserveAspectRatio",
         "overflow",
         "data-vc-blend",
+        "data-vc-glow-gain",
         "data-vc-face",
         // SVG Interactivity: event attributes, kept as text.
         "onclick",
@@ -1398,6 +1399,11 @@ fn handmade_pdf_with(content: &str, resources: &str, media: &str, more: &[Vec<u8
 
 /// The PDF of the objects `objs` (numbered from 1, the catalog first).
 fn pdf_of(objs: &[Vec<u8>]) -> Vec<u8> {
+    pdf_of_with_xref(objs, false)
+}
+
+/// Writes the given objects with a classic cross-reference table or a cross-reference stream.
+fn pdf_of_with_xref(objs: &[Vec<u8>], stream: bool) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = vec![];
     for (i, o) in objs.iter().enumerate() {
@@ -1407,12 +1413,80 @@ fn pdf_of(objs: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
+    if stream {
+        let own = offsets.len() + 1;
+        let size = own + 1;
+        out.extend_from_slice(
+            format!("{own} 0 obj\n<< /Type /XRef /Size {size} /Root 1 0 R /W [1 4 2] /Length {} >>\nstream\n", size * 7).as_bytes(),
+        );
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 255, 255]);
+        for offset in offsets.into_iter().chain([xref]) {
+            out.push(1);
+            out.extend_from_slice(&u32::try_from(offset).unwrap().to_be_bytes());
+            out.extend_from_slice(&[0, 0]);
+        }
+        out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        return out;
+    }
     out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
     for off in offsets {
         out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
     out
+}
+
+/// A two-page PDF with an uncompressed image of more than 1 MiB drawn only on the second page.
+fn pdf_for_picked_page(stream: bool) -> Vec<u8> {
+    let body = |dict: &str, data: &[u8]| [format!("<< {dict} /Length {} >>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat();
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+        body("", b"0 0 5 5 re f"),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 6 0 R /Resources << /XObject << /Im 7 0 R >> >> >>".to_vec(),
+        body("", b"q 50 0 0 50 0 0 cm /Im Do Q"),
+        body("/Type /XObject /Subtype /Image /Width 1100 /Height 1000 /ColorSpace /DeviceGray /BitsPerComponent 8", &vec![b'a'; 1_100_000]),
+    ];
+    pdf_of_with_xref(&objects, stream)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: config().cases.min(32), ..config() })]
+
+    /// Mutates the structure and image bytes of both types of on-disk PDF.
+    #[test]
+    fn pdf_mutated_picked_page_never_panics(
+        cut in prop::sample::select(vec![0usize, 0, 0, 1, 12, 64, 128]),
+        flips in prop::collection::vec((0usize..1536, any::<u8>()), 0..10),
+    ) {
+        use vectorcraft_engine::cmd::fileio::{OpenFile, ReadFrom, open_read, read_input_for_open};
+
+        let dir = vectorcraft_testkit::TempDir::new("pdf-picked-page-fuzz");
+        let path = dir.join("picked.pdf");
+        for stream in [false, true] {
+            let mut bytes = pdf_for_picked_page(stream);
+            let len = bytes.len();
+            for &(i, c) in &flips {
+                let at = match i {
+                    0..512 => i,
+                    512..1024 => len - 1024 + i,
+                    _ => len / 2 + i,
+                };
+                bytes[at] = c;
+            }
+            bytes.truncate(len - cut);
+            std::fs::write(&path, &bytes).unwrap();
+            let file = OpenFile::open(&path).unwrap();
+            let from = ReadFrom { path: Some(path.to_string_lossy().into_owned()), stamp: None };
+            survive(if stream { "mutated xref stream" } else { "mutated xref table" }, || {
+                let read = read_input_for_open("picked.pdf", file.into(), from, &json!({"page": 1}), false, false, false).ok()?;
+                let mut session = vectorcraft_engine::Session::new();
+                open_read(&mut session, read).ok()?;
+                Some((*session.doc().ok()?.doc).clone())
+            })?;
+        }
+    }
 }
 
 /// A file filling thousands of paths with function-based shadings, each a long PostScript

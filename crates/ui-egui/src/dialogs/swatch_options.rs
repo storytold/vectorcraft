@@ -573,7 +573,9 @@ fn edit_freeform_swatch(
             if let Some(value) = gradient_number(ui, tl!("Opacity"), f64::from(point.opacity) * 100.0, 0.0..=100.0, "%") {
                 point.opacity = (value / 100.0) as f32;
             }
-            if let Some(value) = gradient_number(ui, tl!("Spread"), f64::from(point.spread) * 100.0, 0.0..=100.0, "%") {
+            if let Some(value) =
+                gradient_number(ui, crate::panels::gradient::named(tl!("Spread:")), f64::from(point.spread) * 100.0, 0.0..=100.0, "%")
+            {
                 point.spread = (value / 100.0) as f32;
             }
             if let Some(value) = gradient_number(ui, tl!("X"), point.at.x, -coord_limit..=coord_limit, "pt") {

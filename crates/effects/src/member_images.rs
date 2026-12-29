@@ -474,7 +474,8 @@ pub(crate) fn place_type_members(doc: Option<&Document>, n: &mut Node) {
 fn members_with_placed_type(doc: Option<&Document>, n: &Node) -> Option<Vec<Arc<Node>>> {
     let children = n.children()?;
     let mut members = None;
-    for (i, c) in children.iter().enumerate().skip(usize::from(n.clips())) {
+    let clip_at = n.clipping_path_index();
+    for (i, c) in children.iter().enumerate().filter(|(i, _)| clip_at != Some(*i)) {
         if let Some(art) = with_placed_type(doc, c) {
             members.get_or_insert_with(|| children.clone())[i] = Arc::new(art);
         }

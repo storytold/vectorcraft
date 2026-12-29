@@ -233,9 +233,16 @@ fn recorded_tally(app: &mut VectorcraftApp, start: usize) -> (usize, usize) {
         _ => (start, 0, 0),
     };
     let recorded = journal.since(from).iter().filter(|(command, params)| vectorcraft_engine::Session::action_records(command, params));
-    let (steps, bytes) = recorded.fold((steps, bytes), |(steps, bytes), (c, p)| (steps + 1, bytes + files::step_bytes(c, p)));
+    let (steps, bytes) = recorded.fold((steps, bytes), |(steps, bytes), (c, p)| (steps + 1, bytes + most_step_bytes(c, p)));
     app.ui.recording_tail = Some((rewrites, start, len, steps, bytes));
     (steps, bytes)
+}
+
+/// The most bytes that recording the step `(command, params)` adds to an action set file after a step:
+/// [`files::step_bytes`] and what a step that names art of earlier steps adds to itself and to them
+/// ([`vectorcraft_engine::Session::action_reference_bytes`]).
+fn most_step_bytes(command: &str, params: &Value) -> usize {
+    files::step_bytes(command, params) + vectorcraft_engine::Session::action_reference_bytes(command, params)
 }
 
 /// The number of steps the journal entries from `start` on record ([`recorded_tally`]).
@@ -291,7 +298,7 @@ pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &V
         return Err("the action already has 10,000 steps".into());
     }
     let first = if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };
-    let added = recorded_bytes(app, start) + proposed.iter().map(|(command, params)| files::step_bytes(command, params)).sum::<usize>() + first;
+    let added = recorded_bytes(app, start) + proposed.iter().map(|(command, params)| most_step_bytes(command, params)).sum::<usize>() + first;
     if recording_base(app) + added + files::VERSION_GROWTH_BYTES <= files::MAX_SET_FILE {
         return Ok(());
     }

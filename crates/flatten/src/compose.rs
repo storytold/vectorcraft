@@ -9,7 +9,7 @@ use vectorcraft_doc::inks::{spot_color, swatch_ink};
 use crate::spots::stops_need_color_mix;
 
 use super::analysis::{container_carry, draws_image, has_effects, has_outward_contour, masked, reach};
-use super::replaced::ReplacedArt;
+use super::replaced::{ClipArea, ReplacedArt};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, blends_inks, cmyk_planes, composite, effects, node_path,
     planes_cmyk, po, shapes,
@@ -336,11 +336,16 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<(PathData, FillRule
     // Symbol instances are placed as art already.
     let effects = has_effects(n).then(|| container_carry(&super::Document::new(0.0, 0.0).symbol_boxes(), n, grid)).flatten();
     let (from, grid) = effects.unwrap_or((0.0, grid));
-    let mut paths: Vec<_> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c, grid)).collect();
-    if n.clips() {
-        let Some(first) = children.first() else { return vec![] };
-        let Some((clip, rule)) = effects::clip_outline(first) else { return vec![] };
-        let paint = first.clip_paint();
+    let (mask, members) = if n.clips() {
+        let Some((mask, members)) = vectorcraft_doc::split_clipping_path(children) else { return vec![] };
+        (Some(mask), members)
+    } else {
+        (None, children.iter().chain(&[]))
+    };
+    let mut paths: Vec<_> = members.flat_map(|c| gradient_paths(c, grid)).collect();
+    if let Some(mask) = mask {
+        let Some((clip, rule)) = effects::clip_outline(mask) else { return vec![] };
+        let paint = mask.clip_paint();
         // The clipping path's fill paints behind the children inside the clip. Its stroke
         // paints over them outside the clip too; an enclosing clip still constrains both.
         if let Some(fill) = paint.fill {
@@ -591,8 +596,7 @@ impl Builder<'_> {
             let mut art = ReplacedArt::filling(shape.path.clone(), shape.rule)?;
             let mut clip = self.clip_of[i];
             while let Some(c) = clip {
-                let outline = clips.entry(c).or_insert_with(|| Arc::new(self.shapes[c].path.clone()));
-                art = art.inside(outline, self.shapes[c].rule)?;
+                art = art.inside(clips.entry(c).or_insert_with(|| ClipArea::new(self.shapes[c].path.clone(), self.shapes[c].rule)))?;
                 clip = self.clip_of[c];
             }
             Some(art)
@@ -797,8 +801,8 @@ impl Builder<'_> {
         if !over_art.contains(&true) {
             return vec![];
         }
-        let silhouette = Arc::new(silhouette.cloned().unwrap_or_else(|| self.silhouette(elems).0));
-        self.replaced(&over_art).into_iter().filter_map(|art| art.inside(&silhouette, FillRule::NonZero)).collect()
+        let silhouette = silhouette.cloned().unwrap_or_else(|| self.silhouette(elems).0);
+        ClipArea::new(silhouette, FillRule::NonZero).cut(self.replaced(&over_art))
     }
 
     /// Whether each shape can leave parts of its area open, including when knockout art erases it.
@@ -900,11 +904,10 @@ impl Builder<'_> {
         // The compositor models the clipping outline, but not its fill behind the children
         // or its unclipped stroke above them. Render painted clips as a whole so both paints
         // keep their ordering, effects and transparency. Unpainted clips still fit gradients.
-        let painted_clip = n.clips()
-            && n.children().and_then(|ch| ch.first()).is_some_and(|first| {
-                let paint = first.clip_paint();
-                paint.fill.is_some() || paint.stroke.is_some()
-            });
+        let painted_clip = n.clipping_path().is_some_and(|mask| {
+            let paint = mask.clip_paint();
+            paint.fill.is_some() || paint.stroke.is_some()
+        });
         // An outward contour contributes past the original path used by the vector arrangement.
         let body = if masked(n) || has_effects(n) || painted_clip || has_outward_contour(n) {
             let shape = self.bounds_shape(n, Kind::Other)?;
@@ -916,7 +919,7 @@ impl Builder<'_> {
             match &n.kind {
                 NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                     let (clip, rest) = if n.clips() {
-                        let (first, rest) = children.split_first()?;
+                        let (first, rest) = vectorcraft_doc::split_clipping_path(children)?;
                         // Nothing to clip by hides the clipped art.
                         let (bp, rule) = effects::clip_outline(first)?;
                         let clip = self.shape(PathData::from_bezpath(&bp), rule, Kind::Vector)?;
@@ -925,11 +928,11 @@ impl Builder<'_> {
                         self.in_wrap = self.in_wrap.or((self.counts_wraps && wraps_clip_region(first)).then_some(clip));
                         (Some(clip), rest)
                     } else {
-                        (None, &children[..])
+                        (None, children.iter().chain(&[]))
                     };
                     let outer = self.clip;
                     self.clip = clip.or(outer);
-                    let children = rest.iter().filter_map(|c| self.elem(c)).collect();
+                    let children = rest.filter_map(|c| self.elem(c)).collect();
                     self.clip = outer;
                     Body::Group { clip, children }
                 }
@@ -1306,18 +1309,21 @@ fn clear_inside(n: &Node) -> Option<bool> {
 /// other art. `around` is whether `n` is in a knockout group. Only the order of the members counts,
 /// not where they lie.
 fn erases_inside(n: &Node, around: bool) -> bool {
-    let Some(children) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) else { return false };
-    let (clip, members) = children.split_at(usize::from(n.clips()).min(children.len()));
+    if n.children().is_none() || matches!(n.kind, NodeKind::Compound { .. }) {
+        return false;
+    }
+    let clip = n.clipping_path();
+    let members: Vec<Arc<Node>> = super::analysis::members_beside_clip(n).cloned().collect();
     if !n.knockout.resolve(around) {
         return members.iter().any(|c| c.visible && c.opacity > 0.0 && erases_inside(c, false));
     }
     // The paint of the container, and copies of the members that a Repeat, a blend or an envelope makes,
     // can lie under each member.
     let copies = !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    let painted = copies || n.appearance.paints_members() || clip.iter().any(|c| c.clip_paint().fill.is_some());
+    let painted = copies || n.appearance.paints_members() || clip.is_some_and(|c| c.clip_paint().fill.is_some());
     let mut art_below = painted;
     let mut below = PieceBackdrop { other_art: painted, image: None };
-    Node::knockout_elements(members).into_iter().any(|c| {
+    Node::knockout_elements(&members).into_iter().any(|c| {
         let piece = warp_piece_key(c);
         let gives_gaps = c.opacity <= 0.0 || (piece.is_none() && masked(c));
         let erases = below.erased_by(piece) || (gives_gaps && art_below);

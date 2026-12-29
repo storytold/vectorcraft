@@ -14,7 +14,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, ParaStyle, TextKind, TextObject, TextRun,
 };
 
-use super::super::Clipboard;
+use super::super::{Clipboard, WithoutProcessTag};
 use super::{Requirement, from_objects, requirement, to_objects};
 
 const ARTBOARD: Rect = Rect::new(100.0, 50.0, 700.0, 850.0);
@@ -96,7 +96,7 @@ fn sample() -> Clipboard {
     let mut clip_path = clip_path;
     clip_path.set_clipping_path(true);
     let painted = path(7, shapes::rectangle(Rect::new(280.0, 280.0, 420.0, 420.0)), vec![fill(linear), fill(radial)]);
-    let mut clip_group = Node::group(NodeId(5), vec![Arc::new(clip_path), Arc::new(painted)]);
+    let mut clip_group = Node::group(NodeId(5), vec![Arc::new(painted), Arc::new(clip_path)]);
     if let NodeKind::Group { clip, .. } = &mut clip_group.kind {
         *clip = true;
     }
@@ -119,6 +119,16 @@ fn sample() -> Clipboard {
         source_artboard: Some(ARTBOARD),
         ..Clipboard::default()
     }
+}
+
+#[test]
+fn copied_objects_have_no_source_without_random_numbers() {
+    let clip = Clipboard { source_doc: Some(1), ..sample() };
+    assert!(to_objects(&clip).source.is_some());
+    let _no_tag = WithoutProcessTag::new();
+    let payload = to_objects(&clip);
+    assert!(payload.source.is_none());
+    assert_eq!(payload.nodes.len(), clip.nodes.len());
 }
 
 /// Every anchor of `n` and what it holds, in paint order.
@@ -161,10 +171,10 @@ fn objects_round_trip_through_craft_objects() {
     assert_eq!(back.swatches.iter().find(|s| s.name == "Spot Orange").map(|s| s.paint.clone()), Some(Paint::solid(Color::lab(70.0, 40.0, 70.0))));
     // The compound path is one even-odd path.
     assert!(matches!(back.nodes[1].kind, NodeKind::Path { rule: FillRule::EvenOdd, .. }), "{:?}", back.nodes[1].kind);
-    // The clip group clips by its first member; its gradients keep their stops and places.
+    // The clip group clips by its topmost member; its gradients keep their stops and places.
     let NodeKind::Group { children, clip: true } = &back.nodes[2].kind else { panic!("{:?}", back.nodes[2].kind) };
-    assert!(children[0].is_clipping_path());
-    let gradients: Vec<_> = children[1]
+    assert!(children[1].is_clipping_path());
+    let gradients: Vec<_> = children[0]
         .appearance
         .items
         .iter()
@@ -175,7 +185,7 @@ fn objects_round_trip_through_craft_objects() {
         .collect();
     let NodeKind::Group { children: was, .. } = &clip.nodes[2].kind else { panic!("{:?}", clip.nodes[2].kind) };
     for (i, (stops, geom)) in gradients.into_iter().enumerate() {
-        let Paint::Gradient(g) = was[1].appearance.items[i].paint() else { panic!("item {i} is not a gradient") };
+        let Paint::Gradient(g) = was[0].appearance.items[i].paint() else { panic!("item {i} is not a gradient") };
         let mut want = g.geom.unwrap();
         want.transform(page, g.gradient.kind);
         assert_eq!(stops, g.gradient.stops);
@@ -628,6 +638,30 @@ fn a_thread_onto_a_path_stays_linked_and_converts_its_colors() {
         let Paint::Solid { color: Color::Rgb { r, g, b }, .. } = &run.style.fill else { panic!("{:?}", run.style.fill) };
         assert!([*r, *g, *b].iter().zip(converted).all(|(got, want)| (got - want).abs() < 1e-4), "{:?}", run.style.fill);
     }
+}
+
+/// Type in a round frame pastes as type whose lines are measured by their cap height. Type from an
+/// older document isn't measured so, and carries its outlines for a paste to keep its lines.
+#[test]
+fn type_in_a_round_frame_needs_its_outlines_only_when_its_lines_would_move() {
+    let mut new = TextObject::point(Point::ZERO, "In a circle", styled(10.0, Color::rgb(0.0, 0.0, 1.0)));
+    new.set_new_frame(shapes::ellipse(Rect::new(0.0, 0.0, 150.0, 150.0)));
+    let mut old = new.clone();
+    old.cap_height_lines = false;
+    let mut old_rect = old.clone();
+    let anchors = [(0.0, 0.0), (75.0, 0.0), (150.0, 0.0), (150.0, 150.0), (0.0, 150.0)].map(|(x, y)| Anchor::corner(Point::new(x, y)));
+    old_rect.kind = TextKind::Area { frame: SubPath::to_geom(&[SubPath::new(anchors.to_vec(), true)]) };
+    let clip = Clipboard {
+        nodes: vec![text_node(1, new), text_node(2, old), text_node(3, old_rect)],
+        source_artboard: Some(ARTBOARD),
+        ..Clipboard::default()
+    };
+    let payload = to_objects(&clip);
+    let needs: Vec<bool> = payload.nodes.iter().map(|n| !n.requires.is_empty()).collect();
+    assert_eq!(needs, [false, true, false]);
+    let (back, _) = round_trip(&clip);
+    assert!(text_of(&back.nodes[0]).cap_height_lines);
+    assert!(!matches!(back.nodes[1].kind, NodeKind::Text(_)), "{:?}", back.nodes[1].kind);
 }
 
 /// An image placed by a transform, with an effect, pastes as its fallback where it was.
@@ -2574,12 +2608,9 @@ fn type_in_perspective_that_clips_copies_flat() {
         }
         let (back, report) = round_trip(&Clipboard::gather(doc, vec![group]));
         assert_eq!(back.nodes.len(), 1);
-        let NodeKind::Group { children, clip: true } = &back.nodes[0].kind else {
-            panic!("expected a clip group");
-        };
+        let mask = back.nodes[0].clipping_path().expect("a clip group");
         // The type in the clipping path is written without its perspective.
         assert!(!report.dropped().contains(&Feature::Other("vectorcraft_perspective".into())), "grouped {grouped}: {:?}", report.dropped());
-        let mask = &children[0];
         if grouped {
             assert!(matches!(&mask.kind, NodeKind::Group { children, clip: false } if children.len() == 1), "{:?}", mask.kind);
         }
@@ -2766,15 +2797,15 @@ fn large_square(id: u64) -> Node {
 /// The bounds and the area of the region clip group `group`, with one clipped object, clips to.
 fn clip_region(group: &Node) -> (Rect, f64) {
     use craft_geom::kurbo::Shape;
-    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("expected a clip group: {:?}", group.kind) };
-    assert_eq!(children.len(), 2);
-    vectorcraft_render::effects::clip_outline(&children[0]).map_or((Rect::ZERO, 0.0), |(outline, _)| (outline.bounding_box(), outline.area().abs()))
+    let mask = group.clipping_path().expect("a clip group");
+    assert_eq!(group.children().unwrap().len(), 2);
+    vectorcraft_render::effects::clip_outline(mask).map_or((Rect::ZERO, 0.0), |(outline, _)| (outline.bounding_box(), outline.area().abs()))
 }
 
 /// Is `p` in the region clip group `group` clips to?
 fn clips_at(group: &Node, p: Point) -> bool {
     use craft_geom::kurbo::Shape;
-    vectorcraft_render::effects::clip_outline(&group.children().unwrap()[0]).is_some_and(|(outline, rule)| match rule {
+    vectorcraft_render::effects::clip_outline(group.clipping_path().unwrap()).is_some_and(|(outline, rule)| match rule {
         FillRule::NonZero => outline.winding(p) != 0,
         FillRule::EvenOdd => outline.winding(p) % 2 != 0,
     })
@@ -2892,9 +2923,10 @@ fn the_art_of_a_nested_clip_group_keeps_its_fallback() {
     let want = clip_region(&group);
     let (back, _) = round_trip(&Clipboard { nodes: vec![group], ..Clipboard::default() });
     assert_region_near("nested clip group", clip_region(&back.nodes[0]), want);
-    let mask = &back.nodes[0].children().unwrap()[0];
+    let mask = back.nodes[0].clipping_path().unwrap();
+    let (_, mut clipped) = vectorcraft_doc::split_clipping_path(mask.children().unwrap()).unwrap();
     let mut painted = 0;
-    mask.children().unwrap()[1].walk(&mut |c| painted += usize::from(c.appearance.items.iter().any(|i| !i.paint().is_none())));
+    clipped.next().unwrap().walk(&mut |c| painted += usize::from(c.appearance.items.iter().any(|i| !i.paint().is_none())));
     assert!(painted > 0, "the clipped art lost its paint: {mask:?}");
 }
 

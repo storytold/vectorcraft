@@ -3,7 +3,9 @@ use super::{
     Affine, Arc, BlendMode, ColorMode, Dash, FillRule, HAIRLINE, HashMap, HashSet, Knockout, LayerColor, LineCap, LineJoin, Named, Node, NodeId, Obj,
     PageBox, Paint, Rect, V,
 };
+use crate::import::ai::no_memory;
 use vectorcraft_color::Color;
+use vectorcraft_doc::source::{Chunks, Room};
 
 #[cfg(test)]
 thread_local! {
@@ -26,8 +28,39 @@ pub(super) const MAX_SUBREADERS: usize = 32;
 /// Most operands on the stack.
 pub(super) const MAX_STACK: usize = 1 << 20;
 
-/// Most objects read. The `.ai` editing data writer writes no more ([`crate::import::MAX_EDITING_OBJECTS`]).
+/// Most objects read for each chunk of the editing data ([`NodeRoom`]). The `.ai` editing data writer writes
+/// no more in a file ([`crate::import::MAX_EDITING_OBJECTS`]).
 pub const MAX_NODES: usize = 4_000_000;
+
+/// About the memory an object takes with its path, in bytes.
+const NODE_MEMORY: u64 = 1 << 10;
+
+/// The room for the objects of the editing data.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NodeRoom {
+    /// The chunks of the data ([`Chunks::of_art`]).
+    pub(super) chunks: Chunks,
+    /// The most objects read: [`MAX_NODES`] for each chunk.
+    pub(super) most: usize,
+    /// The memory for those past one chunk's.
+    memory: Room,
+}
+
+impl NodeRoom {
+    /// The room for `len` bytes of data.
+    pub(super) fn of(len: usize) -> Self {
+        let chunks = Chunks::of_art(len as u64);
+        Self { chunks, most: chunks.count(MAX_NODES), memory: Room::new(MAX_NODES, NODE_MEMORY) }
+    }
+
+    /// Fails when `nodes` objects are too many, or when the memory for them ran out.
+    pub(super) fn check(&mut self, nodes: usize) -> Result<(), String> {
+        if nodes > self.most {
+            return Err(format!("it has more than {} objects", self.most));
+        }
+        self.memory.check(nodes).map_err(|_| no_memory())
+    }
+}
 
 /// The most objects all the blends of one import may lay out to be checked (each twice) and made
 /// live; past it, blends keep their drawn steps. In a blend of type an object counts as more than one
@@ -167,6 +200,42 @@ impl SetFor {
     }
 }
 
+/// Consecutively created locked nodes that inherited the same directive, as inclusive ranges.
+#[derive(Default)]
+pub(super) struct LockOrigins {
+    ranges: Vec<(NodeId, NodeId, u64)>,
+    replacements: HashMap<NodeId, Option<u64>>,
+}
+
+impl LockOrigins {
+    pub(super) fn insert(&mut self, id: NodeId, origin: u64) {
+        if let Some((_, end, previous)) = self.ranges.last_mut()
+            && *previous == origin
+            && end.0.checked_add(1) == Some(id.0)
+        {
+            *end = id;
+        } else {
+            self.ranges.push((id, id, origin));
+        }
+    }
+
+    pub(super) fn origin(&self, id: NodeId) -> Option<u64> {
+        if let Some(origin) = self.replacements.get(&id) {
+            return *origin;
+        }
+        let after = self.ranges.partition_point(|(start, _, _)| *start <= id);
+        let (_, end, origin) = self.ranges.get(after.checked_sub(1)?)?;
+        (id <= *end).then_some(*origin)
+    }
+
+    pub(super) fn replace(&mut self, retained: NodeId, object: &Node) {
+        let source = object.locked.then(|| self.origin(object.id)).flatten();
+        if source != self.origin(retained) {
+            self.replacements.insert(retained, source);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct GState {
     pub(crate) fill: Paint,
@@ -191,6 +260,8 @@ pub(crate) struct GState {
     pub(crate) overprint_fill: bool,
     pub(crate) overprint_stroke: bool,
     pub(super) locked: bool,
+    /// The lock directive that set this state, shared by art that inherits that lock.
+    pub(super) lock_origin: Option<u64>,
     pub(super) hidden: bool,
     /// The note (`%AI3_Note:`) the paths that follow get, until another replaces it (`None`: no
     /// note comment yet; empty: none).
@@ -240,6 +311,7 @@ impl Default for GState {
             overprint_fill: false,
             overprint_stroke: false,
             locked: false,
+            lock_origin: None,
             hidden: false,
             note: None,
             show_center: None,
@@ -307,6 +379,7 @@ pub(super) struct LayerAttrs {
     pub(super) printable: bool,
     pub(super) template: bool,
     pub(super) dim: Option<u8>,
+    pub(super) dim_all_art: bool,
     pub(super) color: Option<LayerColor>,
     /// The layer's name (`Ln`) was read and nothing else started since: a dictionary that comes
     /// next is the layer's.
@@ -369,6 +442,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::after_unread_object`] when it opened.
+    pub(super) after_unread_object: bool,
     /// [`Reader::plugin_ended`] when it opened.
     pub(super) plugin_ended: Option<(NodeId, PluginEnded)>,
     /// [`Reader::group_ended`] when it opened.
@@ -393,6 +468,8 @@ pub(super) struct Frame {
     pub(super) base: usize,
     /// Where what it holds starts in the data.
     pub(super) start: usize,
+    /// Whether a child with an incomplete opacity mask was removed.
+    pub(super) mask_owner_left_out: bool,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
     /// Its wrap objects, those of wraparound text that ended in it included ([`Reader::end_wraparound`]).
@@ -527,8 +604,9 @@ pub(super) enum LayerMark {
     /// All the art of a layer, whose opacity mask the group has ([`crate::ai_editing::LAYER_MASK_KEY`]).
     Art,
     /// A sublayer in such a group ([`crate::ai_editing::SUBLAYER_KEY`]): its color, whether it is a
-    /// template, prints and shows in Preview, and the percentage its images are dimmed to.
-    Sublayer((LayerColor, bool, bool, bool, Option<u8>)),
+    /// template, prints and shows in Preview, the percentage its images are dimmed to, and whether
+    /// Dim All Art is enabled for a template layer.
+    Sublayer((LayerColor, bool, bool, bool, Option<u8>, bool)),
 }
 
 /// The marks of the objects that hold something unread, in reading order, each object marked once,
@@ -600,6 +678,11 @@ impl UnreadMarks {
                 self.within.remove(&n.id);
             });
         }
+    }
+
+    /// What the marked objects hold that isn't read, in reading order.
+    pub(super) fn kinds(&self) -> impl Iterator<Item = &String> {
+        self.marks.iter().flat_map(|(_, kinds)| kinds)
     }
 
     /// The marks, in reading order.
@@ -739,6 +822,9 @@ pub(super) struct PatternHead {
 /// What a reader of a symbol's definition has read of the symbol besides its art.
 #[derive(Debug, Default)]
 pub(super) struct SymbolHead {
+    /// Its art is written in art space (y up), as `%AI10_BeginSymbol` starts it, not in the
+    /// symbol's own space ([`super::Reader::space`]).
+    pub(super) art_space: bool,
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
     /// Its export type is Graphic ([`crate::symbol_guides`]).
@@ -842,6 +928,10 @@ pub(super) struct Place {
     /// The file's bytes, when the data includes them between `%%BeginDocument:` and
     /// `%%EndDocument` (at most [`MAX_PLACED_DOCUMENT`]).
     pub(super) document: Option<Vec<u8>>,
+    /// The data names the file for its page to include (`%%IncludeFile:`).
+    pub(super) named: bool,
+    /// It is a raster file (`%%FileType: 1`), whose matrix takes its rows from a space with y down.
+    pub(super) raster: bool,
     /// Its `` ` `` was read.
     pub(super) ticked: bool,
     /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
@@ -867,6 +957,8 @@ pub(super) struct PlacedTail {
     pub(super) id: NodeId,
     /// Its image's key in the document's images.
     pub(super) key: String,
+    /// The key before the page suffix, when the stored key already has one.
+    pub(super) preview_key: Option<String>,
     /// The size of its box.
     pub(super) size: (f64, f64),
     /// Its image's blob was stored for it, not shared with an earlier image.
@@ -1001,6 +1093,11 @@ pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn'
 /// The note for type whose art style isn't taken as its appearance when its drawn look is copies of
 /// the type, which the import doesn't keep: the type comes in with its characters' own paint alone.
 pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be kept came in with only its characters' own fill and stroke: its other fills, strokes and effects were left out";
+
+/// The note for an object with no drawn look in the file whose style isn't read whole: it comes in without
+/// the effects that aren't read, or without the style where more of it isn't.
+pub(crate) const APPEARANCE_LEFT_OUT: &str =
+    "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
 
 /// The note for an instance of a dynamic symbol with a change of its own that isn't read
 /// ([`super::dynamic`]).

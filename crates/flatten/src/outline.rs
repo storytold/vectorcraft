@@ -593,6 +593,7 @@ fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush]
 /// it has the data that tools read from a path itself ([`ObjectAttributes::tool_data`]).
 pub fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
     let mut f = d.reid(l);
+    f.set_clipping_path(false);
     f.appearance = Appearance { items, ..Default::default() }.into();
     f.opacity = 1.0;
     f.blend = BlendMode::Normal;
@@ -612,7 +613,8 @@ pub fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> No
 /// slice options, mode in a compound shape, and hidden, locked and knockout-shape states. What `root`
 /// and the objects in it have of these as copies of `l` goes ([`drop_copies`]), and a `root` with
 /// attributes of its own goes in a group for those of `l`. It keeps its own effects, and isolated
-/// blending when it has it.
+/// blending when it has it. It is a clipping path when `l` is one, and
+/// [`Document::clipping_replacements`] records that it replaces `l`.
 pub fn stand_in(d: &mut Document, l: &Node, mut root: Node) -> Node {
     drop_copies(&mut root, l);
     if l.extras().attrs.is_some() && root.extras().attrs.is_some() && root.extras().attrs != tool_data(l) {
@@ -627,6 +629,8 @@ pub fn stand_in(d: &mut Document, l: &Node, mut root: Node) -> Node {
         root.extras_mut().slice = l.extras().slice.clone();
     }
     take_place(&mut root, l);
+    root.set_clipping_path(l.is_clipping_path());
+    d.clipping_replacements.push((l.id, root.id));
     root
 }
 

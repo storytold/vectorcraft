@@ -23,7 +23,8 @@
 //! before; on a layer that doesn't show it is left out of that layer, with a warning. The page is
 //! also the safety net: when the layers' art looks different from it (one draws an object the
 //! other doesn't, or much of it differs; an EPS whose page is its art's box has nothing printed
-//! outside it), the page is used. A `.ai` whose text document makes all of its type, with no
+//! outside it), the page is used. Type of the page that layers read completely have only as
+//! outlines isn't such a difference: the page is then another version of the art. A `.ai` whose text document makes all of its type, with no
 //! object unread and nothing else that the page would decide, opens from its layers without its
 //! PDF part being imported, so nothing is compared ([`ai_layers_alone`]).
 //!
@@ -45,6 +46,7 @@ mod build;
 pub(super) mod compare;
 pub(super) mod layers;
 mod mask_type;
+mod page_on_layers;
 mod page_pictures;
 mod plan;
 mod slots;
@@ -58,7 +60,7 @@ pub(super) use build::placed_documents;
 use build::{Frame, MADE, prune_unseen};
 pub use build::{MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 #[cfg(test)]
-pub(crate) use build::{READ_AFRESH, StepsRead, ready_blends, waiting_art};
+pub(crate) use build::{PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, READ_AFRESH, StepsRead, ready_blends, waiting_art};
 pub(crate) use build::{data_effect_scaling, keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
 #[cfg(test)]
 use compare::{
@@ -67,16 +69,18 @@ use compare::{
 pub use layers::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch,
+    decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch, put_back_on_layers,
 };
-pub(super) use layers::{layered, program_alone};
+#[cfg(test)]
+pub(crate) use layers::{EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART};
+pub(super) use layers::{layered, on_header_artboard, program_alone};
 #[cfg(test)]
 pub(crate) use page_pictures::PICTURE_PIXELS;
 pub use page_pictures::{is_page_picture, page_picture_key};
 #[cfg(test)]
 use slots::join_pieces;
 #[cfg(test)]
-pub(crate) use slots::{LAYERS_UNREAD, SYMBOLS_LEFT_OUT, with_mask_copies};
+pub(crate) use slots::{LAYERS_UNREAD, SHOWN_ART_LEFT_OUT, SYMBOLS_LEFT_OUT, with_mask_copies};
 pub use slots::{MAX_TEXT, is_loss};
 #[cfg(test)]
 pub(crate) use symbols_left_out::SYMBOL_TYPE_UNREAD;

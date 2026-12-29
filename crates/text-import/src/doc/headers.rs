@@ -15,7 +15,7 @@
 use super::boxes::{anchor_places, clipped};
 use super::notes::places;
 use super::sections::{self, Section, Sections};
-use super::{Char, Fib, Piece, Result, main_text, text, too_long, u32_at};
+use super::{Char, Fib, Piece, Result, main_text, past, text, too_long, u32_at};
 
 /// The FibRgFcLcb97 pairs of the header document's stories and the document's properties.
 const PLCF_HDD: usize = 11;
@@ -44,7 +44,8 @@ pub(super) struct Headers {
 /// each one where its own text is stored. The WordDocument stream is `wd`, and the tables are in the
 /// stream `table`. None, and `text` as it was, when the headers and footers are damaged or the
 /// `sections` can't all be read. The characters of the header document, also of headers and footers
-/// that are not placed, are added to `stored`, which may be [`text::MAX_TEXT`].
+/// that are not placed, are added to `stored`, which may be [`text::MAX_TEXT`] for each chunk of the
+/// file.
 pub(super) fn append(
     text: &mut Vec<Char>,
     (wd, table): (&[u8], &[u8]),
@@ -73,7 +74,7 @@ pub(super) fn append(
     let start = fib.ccp_text.checked_add(footnotes).filter(|s| s.checked_add(len).is_some_and(|e| pieces.last().is_some_and(|p| p.end >= e)));
     let Some(start) = start else { return Ok(None) };
     *stored = stored.saturating_add(end as usize);
-    if *stored > text::MAX_TEXT {
+    if past(*stored, text::MAX_TEXT) {
         return Err(too_long(cmd));
     }
     let Ok(chars) = main_text(wd, &clipped(pieces, &(start..start + end)), end, cmd) else { return Ok(None) };

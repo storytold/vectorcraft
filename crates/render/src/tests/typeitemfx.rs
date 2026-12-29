@@ -649,7 +649,7 @@ fn a_moved_rasterize_image_keeps_the_blend_mode_of_its_fill() {
         (vec![raster(), cast(), moved()], vec![]),
         (vec![raster(), moved(), cast()], vec![]),
         (vec![raster(), cast()], vec![moved()]),
-        (vec![raster(), moved(), cast(), strokes_only(), blur()], vec![]),
+        (vec![raster(), moved(), blur(), cast(), strokes_only()], vec![]),
     ] {
         let what = format!("{on_fill:?}, {own:?}");
         let drawn = red_over_green(true, on_fill, own);
@@ -657,10 +657,12 @@ fn a_moved_rasterize_image_keeps_the_blend_mode_of_its_fill() {
         assert_near(drawn.pixel(190, 100), [0, 0, 255, 255], &format!("{what}: the Normal shadow covers the green"));
     }
     // A blur after the Transform effect makes one image of the shadow and the fill.
-    let on_fill = vec![raster(), cast(), moved(), blur()];
-    let drawn = red_over_green(true, on_fill.clone(), vec![]);
-    assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], "red multiplies with green under the blur");
-    assert!(worst(&drawn, &red_over_green(false, on_fill, vec![])) <= 2, "the blurred image multiplies as one object");
+    for on_fill in [vec![raster(), cast(), moved(), blur()], vec![raster(), moved(), cast(), strokes_only(), blur()]] {
+        let what = format!("{on_fill:?}");
+        let drawn = red_over_green(true, on_fill.clone(), vec![]);
+        assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], &format!("{what}: red multiplies with green under the blur"));
+        assert!(worst(&drawn, &red_over_green(false, on_fill, vec![])) <= 2, "{what}: the blurred image multiplies as one object");
+    }
 }
 
 /// The area of a compound shape takes no effect from the fills of the type in it.

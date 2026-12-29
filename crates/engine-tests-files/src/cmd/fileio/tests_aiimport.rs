@@ -87,7 +87,10 @@ fn check_sample(s: &Session) {
     assert_eq!(names(pair), ["Red", ""]);
     assert!(pair[0].visible && !pair[1].visible, "the hidden member stays hidden");
     assert!(matches!(art[1].kind, NodeKind::Compound { .. }));
-    assert!(matches!(&art[2].kind, NodeKind::Group { clip: true, children } if matches!(children[0].kind, NodeKind::Path { clipping: true, .. })));
+    // The clipping path on top, as opening puts it.
+    assert!(
+        matches!(&art[2].kind, NodeKind::Group { clip: true, children } if matches!(children.last().map(|c| &c.kind), Some(NodeKind::Path { clipping: true, .. })))
+    );
     let hidden = &doc.layers[1];
     assert!(!hidden.visible);
     let kids = hidden.children().unwrap();
@@ -1072,9 +1075,10 @@ fn a_mixed_ai_graphic_style_library_reports_unsupported_tile_art_before_loading(
     let d = &s.doc().unwrap().doc;
     assert!(d.graphic_style("Vector Tile").is_some() && d.graphic_style("Placed Tile").is_some());
     let tile = d.pattern("Placed Artwork").expect("opening the document keeps its tile artwork");
-    // The file lies partly outside the tile: it is in a group clipped to it, after the clipping path.
+    // The file lies partly outside the tile: it is in a group clipped to it, under the clipping path.
     let [group] = tile.art.as_slice() else { panic!("expected one clipping group in the tile") };
-    let Some([_, node]) = group.children().map(Vec::as_slice) else { panic!("expected the placed EPS in the tile") };
+    assert_eq!(group.clipping_path_index(), Some(1));
+    let Some([node, _]) = group.children().map(Vec::as_slice) else { panic!("expected the placed EPS in the tile") };
     let vectorcraft_doc::NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
     assert_eq!(&*d.images[&p.key].bytes, placed.as_bytes());
 
@@ -1388,6 +1392,41 @@ fn an_image_trace_object_in_a_ai_file_is_released_expanded_and_traced_again() {
     let record = again[0].extras().trace.as_deref().unwrap();
     assert_eq!((&record["preset"], &record["params"]), (&json!("Custom"), &params));
     assert!(matches!(again[0].children().unwrap()[0].kind, NodeKind::Image(_)), "{again:#?}");
+}
+
+/// A Live Paint group in the editing data is one the Live Paint commands take: a face without
+/// paint is filled, and Release gives the original paths back.
+#[test]
+fn a_live_paint_group_in_a_ai_file_is_painted_and_released() {
+    let hidden = |path: String| path.lines().map(|l| format!("%_{l}\n")).collect::<String>() + "%_s\n";
+    let overlap = ai::rect(40.0, 40.0, 60.0, 60.0);
+    let art = format!(
+        "%_0 Ae\n%_u\n%_0 0 0 1 0 0 0 XA\n%_0.5 w\n{}{}%_U\n%_/ArtDictionary :\n%_/Array :\n%_; (Adobe Planar Map Input 2) ,\n%_;\n%_9 () XW\n\
+         0 Ae\nu\nu\n0 0 0 0 0 0 1 Xa\n{overlap}f\nU\n0 0 Xd\n6 () XW\nU\n9 () XW\n0 Ae\n(Adobe Planar Group) 1 0 0 XP\n9 () XW\n",
+        hidden(ai::rect(20.0, 20.0, 60.0, 60.0)),
+        hidden(ai::rect(40.0, 40.0, 80.0, 80.0))
+    );
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &art));
+    let file = ai::ai(&compressed(data.as_bytes()), "0 0 1 rg 40 40 20 20 re f");
+    let mut s = Session::new();
+    let r = open(&mut s, "paint.ai", &file, json!({})).unwrap();
+    let art = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().clone();
+    let opened = art(&s);
+    assert_eq!(names(&opened), ["Live Paint Group"], "{r}");
+    let id = opened[0].id.0;
+
+    let info = s.execute("livePaint.info", &json!({"group": id})).unwrap();
+    assert_eq!((info["faces"].as_array().map(Vec::len), &info["sources"]), (Some(3), &json!(2)), "{info}");
+    // In the first square, outside the second; the page is 100 pt high.
+    s.execute("livePaint.fill", &json!({"group": id, "point": [30, 70], "color": "#00ff00"})).unwrap();
+    let info = s.execute("livePaint.info", &json!({"group": id})).unwrap();
+    let painted = info["faces"].as_array().unwrap().iter().filter(|f| f["appearance"][0]["drawn"] == json!(true)).count();
+    assert_eq!(painted, 2, "{info}");
+
+    s.execute("livePaint.release", &json!({"ids": [id]})).unwrap();
+    let released = art(&s);
+    let bounds: Vec<_> = released.iter().filter_map(|n| n.geometric_bounds()).map(|b| (b.x0.round(), b.y0.round())).collect();
+    assert_eq!(bounds, [(20.0, 40.0), (40.0, 20.0)], "{released:#?}");
 }
 
 /// A 1-bit RGB image opens from the editing data in the colors its PDF part shows.
@@ -1808,6 +1847,34 @@ fn a_file_whose_pdf_part_cant_be_read_notes_an_image_left_out() {
     assert_eq!(r["warnings"], json!([unread_pdf_part(&e), "an image whose data is cut short was left out"]), "{r}");
 }
 
+/// Recovery keeps the layers, reports both warnings, and guards the source file.
+#[test]
+fn a_file_recovered_with_unread_art_is_not_written_over_unasked() {
+    let path_art = format!("0 g\n{}f\n", ai::rect(20.0, 20.0, 60.0, 50.0));
+    let layers = ai::layer("Live", &path_art) + &ai::layer("Mixed", &format!("u\n{path_art}ZZ\nU\n"));
+    let data = ai::editing_data(200.0, 100.0, &layers);
+    let [(name, file), _] = refused_files(&compressed(data.as_bytes()), ai::page_pdf());
+    let mut s = Session::new();
+    let pdf_error = open(&mut s, name, &file, json!({"editingData": false})).unwrap_err().to_string();
+    let path = std::env::temp_dir().join(format!("vc-ai-recovered-art-{}.ai", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let path = path.to_string_lossy().to_string();
+    let r = s.execute("document.open", &json!({"path": path})).unwrap();
+    let loss = "art VectorCraft can't read from the file yet is left out (`ZZ`)";
+    assert_eq!(r["warnings"], json!([unread_pdf_part(&pdf_error), loss]), "{r}");
+    let layers = &s.doc().unwrap().doc.layers;
+    assert_eq!(names(layers), ["Live", "Mixed"]);
+    let [group] = layers[1].children().unwrap().as_slice() else { panic!("one group in the mixed layer") };
+    assert!(matches!(&group.kind, NodeKind::Group { children, clip: false } if children.len() == 1));
+
+    let error = s.execute("document.export", &json!({"path": path})).unwrap_err().to_string();
+    assert!(error.contains("left things out") && error.contains(loss), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), file);
+    s.execute("document.export", &json!({"path": path, "acknowledgeLoss": true})).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), file);
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// A copied file whose PDF part can't be read pastes the objects of its editing data when asked
 /// for them, with the note; without `editingData` its page can't be read.
 #[test]
@@ -1838,7 +1905,8 @@ fn a_file_whose_pdf_part_cant_be_read_places_from_its_editing_data() {
         assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(200.0), Some(100.0)), "{name}: {r}");
         assert!(r["warnings"][0].as_str().unwrap().starts_with("the PDF part couldn't be read ("), "{name}: {r}");
         let placed = s.doc().unwrap().doc.layers[0].children().unwrap().last().unwrap().clone();
-        assert_eq!(names(&placed.children().unwrap()[1..]), ["Pair", "Ring", "Window"], "{name}: after the clipping path");
+        assert_eq!(names(&placed.children().unwrap()[..3]), ["Pair", "Ring", "Window"], "{name}: under the clipping path");
+        assert_eq!(placed.clipping_path_index(), Some(3), "{name}");
         for off in [json!({"editingData": false}), json!({"layers": false})] {
             let mut p = json!({"name": name, "dataBase64": data, "link": false});
             p.as_object_mut().unwrap().extend(off.as_object().unwrap().clone());
@@ -1904,6 +1972,31 @@ fn what_the_reader_doesnt_read_opens_as_before_with_a_warning() {
     assert_eq!(names(&s.doc().unwrap().doc.layers), ["Layer 1"]);
     let r = open(&mut s, "symbols.ai", &ai::ai(&compressed(symbols.as_bytes()), ai::page_pdf()), json!({})).unwrap();
     assert!(r["warnings"].to_string().contains("symbols") && r["warnings"].to_string().contains("PDF part"), "{r}");
+}
+
+/// A `.ai` whose PDF part's art goes on the layers of its editing data keeps those layers when its type
+/// comes in as the outlines that the default for a `.ai` asks for.
+#[test]
+fn the_layers_keep_the_pdf_parts_art_when_its_type_opens_as_outlines() {
+    // The page has the type in the box on the second layer, and nothing of the look of the group on the
+    // first layer.
+    let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n0 0 0 1 k\n{}f\n%AI10_EndSymbol\n", ai::rect(0.0, 0.0, 10.0, 10.0));
+    let group = "0 Ae\nu\n/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 10 10] /Matrix ,\n;\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n";
+    let boxed = format!("0 0 0 0.1 k\n{}f\n", ai::rect(100.0, 10.0, 190.0, 60.0));
+    let data = ai::editing_data(200.0, 100.0, &(symbol + &ai::layer("Dots", group) + &ai::layer("Label", &boxed)));
+    let page = "0 g 10 10 10 10 re f 0.9 g 100 10 90 50 re f 0 g BT /F1 14 Tf 110 30 Td (Hi) Tj ET";
+    let file = ai::ai(&compressed(data.as_bytes()), page);
+    for (params, texts) in [(json!({}), 1), (json!({"textAsDefault": "outlines", "textAsDefaultForAi": true}), 0)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "label.ai", &file, params.clone()).unwrap();
+        assert!(r["warnings"].to_string().contains("they hold the art of its PDF part"), "{params}: {r}");
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(names(&doc.layers), ["Dots", "Label"], "{params}: {r}");
+        let mut found = 0;
+        doc.walk(|n| found += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        assert_eq!(found, texts, "{params}: {r}");
+        assert!(doc.layers.iter().all(|l| !l.children().unwrap().is_empty()), "{params}: each layer has its art");
+    }
 }
 
 /// Type with Crop Marks and a Transform that copies it opens from a `.ai` save's editing copy as its
@@ -1986,6 +2079,114 @@ fn an_ai_file_saved_without_its_pdf_part_opens_from_its_editing_data() {
     assert!(e.contains("placeholder"), "{e}");
 }
 
+/// A 200 × 100 pt `.ai` with 10 pt of bleed whose page states its art, trim and bleed boxes and draws one form
+/// of type in two columns of four, each placed by `turn` (the first four numbers of its matrix). `resources` and
+/// `form` are more entries of the page's resources and the form.
+fn repeated_form_ai(data: &[u8], turn: &str, resources: &str, form: &str) -> Vec<u8> {
+    let draws: String = (0..8).map(|i| format!("q {turn} {} {} cm 0 TL/Fm0 Do Q\n", 50 + 100 * (i / 4), 14 + 24 * (i % 4))).collect();
+    drawn_form_ai(data, &draws, resources, form)
+}
+
+/// [`repeated_form_ai`] with `draws` as the operators that draw the form, `/Fm0`.
+fn drawn_form_ai(data: &[u8], draws: &str, resources: &str, form: &str) -> Vec<u8> {
+    let first = first_extra(1);
+    let page = PdfPage {
+        media: [-10.0, -10.0, 210.0, 110.0],
+        bleed: Some([-10.0, -10.0, 210.0, 110.0]),
+        trim: Some([0.0, 0.0, 200.0, 100.0]),
+        art: Some([10.0, 10.0, 190.0, 90.0]),
+        resources: format!("/XObject << /Fm0 {} 0 R >> {resources}", first + 1),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {first} 0 R /NumBlock 1 >> >> >>"),
+        content: format!("q 0 0 200 100 re W n\n{draws}Q"),
+        ..Default::default()
+    };
+    // The data can be binary: it takes the place of as many `#` once the file is written.
+    let room = "#".repeat(data.len());
+    let private = format!("<< /Length {} >>\nstream\n{room}\nendstream", data.len());
+    let text = "BT /F1 6 Tf 1 0 0 -1 -12 2 Tm (Notice) Tj ET";
+    let form = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [-30 8 30 -8] {form} /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 \
+         /BaseFont /Helvetica >> >> >> /Length {} >>\nstream\n{text}\nendstream",
+        text.len()
+    );
+    let mut file = pdf_with(&[page], &[&private, &form], None);
+    let at = file.windows(room.len()).position(|w| w == room.as_bytes()).unwrap();
+    file[at..at + data.len()].copy_from_slice(data);
+    file
+}
+
+/// The first four numbers of the matrix that places a notice's form ([`repeated_form_ai`]).
+const NOTICE_TURN: &str = "1 0 0 -1";
+
+/// The notice of a `.ai` saved without its PDF part can have the boxes of the art it stands in for: one form of
+/// type repeated over the page is the notice all the same, and is never opened as the art.
+#[test]
+fn a_notice_repeated_over_a_page_with_art_boxes_is_not_the_art() {
+    let mut s = Session::new();
+    let file = repeated_form_ai(&compressed(&ai::sample_data()), NOTICE_TURN, "", "");
+    for options in [json!({}), json!({"pages": "1"})] {
+        let r = open(&mut s, "art.ai", &file, options).unwrap();
+        check_sample(&s);
+        assert_eq!(s.doc().unwrap().doc.setup.bleed, [10.0; 4], "{r}");
+    }
+    let e = open(&mut s, "art.ai", &file, json!({"editingData": false})).unwrap_err().to_string();
+    assert!(e.contains("placeholder"), "{e}");
+    // Editing data that can't be read is an error that says why.
+    let damaged = b"%AI12_CompressedData not zlib";
+    let e = open(&mut s, "damaged.ai", &repeated_form_ai(damaged, NOTICE_TURN, "", ""), json!({})).unwrap_err().to_string();
+    assert!(e.contains("without PDF compatibility") && e.contains("zlib"), "{e}");
+}
+
+/// Checks that the open document holds the eight labels of a page of [`drawn_form_ai`], as type (or its outlines,
+/// without the font) at any depth, and that the leftmost starts near `x`, wherever its font's ink does.
+fn check_labels(s: &Session, x: f64, what: &str) {
+    let (mut count, mut left) = (0, f64::INFINITY);
+    s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Text(_)) || n.name.as_deref() == Some("<Text Outlines>") {
+            count += 1;
+            left = left.min(n.geometric_bounds().unwrap().x0);
+        }
+    });
+    assert_eq!(count, 8, "{what}");
+    assert!((left - x).abs() < 3.0, "{what}: {left}");
+}
+
+/// The matrices of a form's draws add up without `q` and `Q` between them: numbers that would place a notice's
+/// form one by one place every second label upright, and the page is art. So is one that turns its whole page
+/// over, then places each label, and one with several labels in one place.
+#[test]
+fn a_form_of_type_drawn_by_matrices_that_add_up_opens_as_the_page() {
+    let steps = [(30, 50), (20, 10), (20, 20), (20, 30), (20, 10), (20, 20), (20, 30), (20, 10)];
+    let added: String = steps.iter().map(|(x, y)| format!("{NOTICE_TURN} {x} {y} cm 0 TL/Fm0 Do\n")).collect();
+    let placed: String = (0..8).map(|i| format!("q 1 0 0 1 {} {} cm 0 TL/Fm0 Do Q\n", 50 + 100 * (i / 4), 14 + 24 * (i % 4))).collect();
+    // Four labels in one place and one in each of four others: two columns and four rows, not all of them filled.
+    let places = [(50, 14), (50, 14), (50, 14), (50, 14), (50, 38), (50, 62), (50, 86), (150, 14)];
+    let piled: String = places.iter().map(|(x, y)| format!("q {NOTICE_TURN} {x} {y} cm 0 TL/Fm0 Do Q\n")).collect();
+    for (draws, x) in [(added, 18.0), (format!("{NOTICE_TURN} 0 100 cm\n{placed}"), 38.0), (piled, 38.0)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "text.ai", &drawn_form_ai(b"%AI12_CompressedData not zlib", &draws, "", ""), json!({})).unwrap();
+        check_labels(&s, x, &format!("{draws}: {r}"));
+    }
+}
+
+/// A page with art boxes whose form of type stands as it is drawn (a sheet of eight labels), is a transparency
+/// group, or comes with other resources is art: it opens when the editing data can't be read.
+#[test]
+fn a_form_of_type_that_is_no_notice_opens_as_the_page() {
+    let layers = "/Properties << /MC0 << /Type /OCG /Name (Art) >> >>";
+    for (turn, resources, form) in [
+        ("1 0 0 1", "", ""),
+        (NOTICE_TURN, "", "/Matrix [1 0 0 -1 0 0]"),
+        (NOTICE_TURN, layers, ""),
+        (NOTICE_TURN, "", "/Group << /S /Transparency >>"),
+    ] {
+        let file = repeated_form_ai(b"%AI12_CompressedData not zlib", turn, resources, form);
+        let mut s = Session::new();
+        let r = open(&mut s, "text.ai", &file, json!({})).unwrap();
+        check_labels(&s, 38.0, &format!("{turn} {resources} {form}: {r}"));
+    }
+}
+
 #[test]
 fn an_ai_file_saved_without_its_pdf_part_opens_with_pages_naming_every_page() {
     let file = ai::ai(&compressed(&ai::sample_data()), PLACEHOLDER);
@@ -2037,7 +2238,8 @@ fn an_ai_file_saved_without_its_pdf_part_places_in_the_encoding_picked() {
     s.execute("file.new", &json!({})).unwrap();
     let r = s.execute("file.place", &json!({"name": "art.ai", "dataBase64": file, "link": false, "legacyNameEncoding": "windows-949"})).unwrap();
     let placed = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
-    assert_eq!(names(&placed.children().unwrap()[1..]), ["빨강", "Ring", "Window"], "{r}");
+    assert_eq!(names(&placed.children().unwrap()[..3]), ["빨강", "Ring", "Window"], "{r}");
+    assert_eq!(placed.clipping_path_index(), Some(3), "{r}");
 }
 
 #[test]
@@ -2050,7 +2252,8 @@ fn an_ai_file_saved_without_its_pdf_part_places_from_its_editing_data() {
     assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(200.0), Some(100.0)), "{r}");
     let placed = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
     let kids = placed.children().unwrap();
-    assert_eq!(names(&kids[1..]), ["Pair", "Ring", "Window"], "after the clipping path");
+    assert_eq!(names(&kids[..3]), ["Pair", "Ring", "Window"], "under the clipping path");
+    assert_eq!(placed.clipping_path_index(), Some(3));
     // With `crop: "bounding"` the size is the bounds of the art that shows. They run from the red
     // square's left edge to the window's right one; the pair's hidden square, stroked 2 pt wide,
     // is left out.
@@ -2303,6 +2506,27 @@ fn an_ai_file_whose_pdf_part_draws_nothing_opens_from_its_editing_data() {
     let mut s = Session::new();
     open(&mut s, "blank.ai", &ai::ai(b"%AI24_ZStandard_Data\0\0\0\0\0\0\0\0", ""), json!({})).unwrap();
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art", "Hidden"]);
+}
+
+/// Editing data with an operator the reader doesn't know in one group opens with the rest of its art,
+/// and a note that names the operator, where the PDF part is a notice or an empty page. A PDF part of
+/// text is the art instead.
+#[test]
+fn editing_data_with_art_that_cant_be_read_opens_without_it_where_no_page_has_it() {
+    let mut data = ai::sample_data();
+    let group = b"0 Ae\nu\n";
+    let at = data.windows(group.len()).position(|w| w == group).unwrap() + group.len();
+    data.splice(at..at, *b"ZZ\n");
+    for page in [PLACEHOLDER, ""] {
+        let mut s = Session::new();
+        let r = open(&mut s, "art.ai", &ai::ai(&compressed(&data), page), json!({})).unwrap();
+        check_sample(&s);
+        let told = r["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("(`ZZ`)")).count();
+        assert_eq!(told, 1, "{page:?}: {r}");
+    }
+    let mut s = Session::new();
+    open(&mut s, "text.ai", &ai::ai_with(&compressed(&data), TEXT_ART, "/ArtBox [0 0 200 100]"), json!({})).unwrap();
+    assert_eq!(text_and_others(&s), (1, 0));
 }
 
 /// A page that draws nothing only because what it holds couldn't be read (an image that can't be

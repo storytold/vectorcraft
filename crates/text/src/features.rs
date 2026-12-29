@@ -22,6 +22,11 @@ pub const LIGATURE_TRACKING_LIMITS: (f64, f64) = (-20.0, 55.0);
 pub struct OtFeatures {
     /// Vertical glyph alternates (`vert`), set by the writing direction.
     pub vertical: bool,
+    /// Turn glyphs about their pens without resizing their cells.
+    pub pen_rotation: bool,
+    /// Warichu characters are set in the line at their own size, as other characters are: set by
+    /// layout for type on a path, which stacks no blocks.
+    pub warichu_in_line: bool,
     /// Standard ligatures (`liga`, `clig`). Suppressed automatically when tracking is outside
     /// [`LIGATURE_TRACKING_LIMITS`], unless the character turns them on explicitly.
     pub ligatures: bool,
@@ -56,6 +61,10 @@ pub struct OtFeatures {
     /// characters, with none of its layout tables: the Standard composers. Set per paragraph by
     /// layout from the paragraph's composer, not by a style.
     pub unshaped_complex: bool,
+    /// Suppress optional ligatures (`liga`, `clig`, `dlig`), whatever a style's
+    /// own features ask for. Set by layout for type whose file sets it so
+    /// ([`vectorcraft_doc::SourceSpacing::separate`]).
+    pub separate: bool,
 }
 
 /// The largest value a `tag=N` feature takes: a font's glyph ids are 16 bits, so is an alternate's
@@ -93,6 +102,8 @@ impl Default for OtFeatures {
     fn default() -> Self {
         Self {
             vertical: false,
+            pen_rotation: false,
+            warichu_in_line: false,
             ligatures: true,
             contextual: true,
             discretionary_ligatures: false,
@@ -106,6 +117,7 @@ impl Default for OtFeatures {
             extra_values: [0; EXTRA_FEATURES.len()],
             swash_value: 0,
             unshaped_complex: false,
+            separate: false,
         }
     }
 }
@@ -167,6 +179,8 @@ impl OtFeatures {
         let mut off = Self { ligatures: false, contextual: false, ..Self::default() };
         let mut on = Self {
             vertical: false,
+            pen_rotation: false,
+            warichu_in_line: false,
             ligatures: true,
             contextual: true,
             discretionary_ligatures: true,
@@ -180,6 +194,7 @@ impl OtFeatures {
             extra_values: [0; EXTRA_FEATURES.len()],
             swash_value: 0,
             unshaped_complex: false,
+            separate: false,
         };
         change(&mut off);
         change(&mut on);
@@ -328,8 +343,8 @@ impl OtFeatures {
         let listed = st.features.get(..MAX_STYLE_FEATURES).unwrap_or(&st.features);
         let mut own = self.with_tags(listed.iter().map(String::as_str));
         let (standard, discretionary) = if retained { Self::file_ligature_settings(listed) } else { (None, None) };
-        own.ligatures = standard.unwrap_or(own.ligatures);
-        own.discretionary_ligatures = discretionary.unwrap_or(own.discretionary_ligatures);
+        own.ligatures = !self.separate && standard.unwrap_or(own.ligatures);
+        own.discretionary_ligatures = !self.separate && discretionary.unwrap_or(own.discretionary_ligatures);
         let explicit = explicit_ligatures(listed) || standard == Some(true);
         (own, explicit)
     }

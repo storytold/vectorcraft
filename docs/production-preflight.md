@@ -1,6 +1,7 @@
 # Production Preflight
 
-Open **Window > Production Preflight** before delivering artwork. Choose **PDF**, **Print** or
+Open **Window > Output > Production Preflight** (**Window > Production Preflight** with Window > Show All
+Panels in One List on) before delivering artwork. Choose **PDF**, **Print** or
 **Screen**, set the minimum image resolution, and optionally check only the active artboard.
 The default minimum is 300 ppi for PDF/Print and 96 ppi for Screen. These are editable workflow
 defaults, not a guarantee of suitability for a particular printer or display. Confirming another

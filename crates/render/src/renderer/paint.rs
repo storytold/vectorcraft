@@ -4,7 +4,9 @@ use super::{
     rects_overlap,
 };
 use crate::frame::{EffectStrokeKey, MovedKey, MovedSliceKey, StrokeKey};
+use crate::thin::Outline;
 use crate::{guard, paint};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 
 /// The fill or stroke to paint, with positive opacity normalized for a coverage draw.
@@ -33,22 +35,46 @@ impl Renderer {
         screen.apply_affine(f.view);
         ctx.set_stroke(kurbo::Stroke::new(self.hairline));
         ctx.set_paint(f.editor_paint(rgba));
+        self.count_painted(ctx, Affine::IDENTITY, &screen, false);
         ctx.stroke_path(&screen);
     }
 
     /// Fill effected geometry within the existing visible band when its valid device bounds
-    /// extend far beyond the view. The caller has already set paint and fill rule from the
-    /// original geometry.
-    pub(crate) fn fill_effect_path(ctx: &mut RenderContext, f: &Frame, bp: &BezPath) {
+    /// extend far beyond the view. The caller has already set paint from the original geometry.
+    pub(crate) fn fill_effect_path(&self, ctx: &mut RenderContext, f: &Frame, bp: &BezPath, rule: FillRule) {
         let control = bp.control_box();
-        if crate::node_checks::device_bounds(f.view.transform_rect_bbox(control)) && guard::needs_cut(control, f.view) {
+        let path = if crate::node_checks::device_bounds(f.view.transform_rect_bbox(control)) && guard::needs_cut(control, f.view) {
             #[cfg(test)]
             SHAPES_CUT.with(|count| count.set(count.get() + 1));
-            let clipped = guard::clip_fill(bp, guard::band(f.visible, 0.0), cut_tolerance(f));
-            ctx.fill_path(&clipped);
+            Cow::Owned(guard::clip_fill(bp, guard::band(f.visible, 0.0), cut_tolerance(f)))
         } else {
-            ctx.fill_path(bp);
-        }
+            Cow::Borrowed(bp)
+        };
+        self.fill_shown(ctx, f, path, Outline::Fill(rule));
+    }
+
+    /// Does frame `f` draw its thin shapes a pixel thick? The larger frame of a supersampled render does:
+    /// its edges are hard, and a thinner shape could fall between two of its pixels ([`crate::thin`]).
+    pub(crate) fn widens(&self, f: &Frame) -> bool {
+        self.hairline > 1.0 && f.opts.anti_alias == crate::AntiAlias::None
+    }
+
+    /// `path` as it is filled with the transform of `ctx` ([`Self::widens`]). Sets the rule that fills it.
+    pub(crate) fn shown<'p>(&self, ctx: &mut RenderContext, f: &Frame, path: Cow<'p, BezPath>, outline: Outline) -> Cow<'p, BezPath> {
+        let (path, rule) = self.shown_under(*ctx.transform(), f, path, outline);
+        ctx.set_fill_rule(fill_rule(rule));
+        path
+    }
+
+    /// `path` as frame `f` fills it under the transform `view` ([`Self::widens`]), and the rule that fills it.
+    pub(crate) fn shown_under<'p>(&self, view: Affine, f: &Frame, path: Cow<'p, BezPath>, outline: Outline) -> (Cow<'p, BezPath>, FillRule) {
+        if self.widens(f) { crate::thin::shown(view, path, outline) } else { (path, outline.rule()) }
+    }
+
+    /// Fill `path` with the paint of `ctx`, as [`Self::shown`].
+    pub(crate) fn fill_shown(&self, ctx: &mut RenderContext, f: &Frame, path: Cow<'_, BezPath>, outline: Outline) {
+        let path = self.shown(ctx, f, path, outline);
+        ctx.fill_path(&path);
     }
 
     /// Path `bp` in Outline view: its black hairline, over its area filled black when it is a
@@ -166,10 +192,10 @@ impl Renderer {
                         if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                             && g.contour().is_some()
                         {
-                            r.draw_contour(ctx, f, g, bp, rule, true);
+                            r.draw_contour(ctx, f, g, bp, rule, (true, false));
                         } else if r.set_shape_fill_paint(ctx, f, &fl.paint, paint_bounds(&fl.paint), p.bands.is_none()) {
-                            ctx.set_fill_rule(fill_rule(rule));
-                            ctx.fill_path(p.fill());
+                            let path = r.shown(ctx, f, Cow::Borrowed(p.fill()), Outline::Fill(rule));
+                            r.fill_counted(ctx, &path, false);
                         }
                     });
                 }
@@ -213,6 +239,18 @@ impl Renderer {
         }
     }
 
+    /// Fill and count the part of `path` in the band ([`Self::banded`]), as [`Self::shown`].
+    fn fill_banded(&mut self, ctx: &mut RenderContext, f: &Frame, path: &BezPath, outline: Outline, made: bool) {
+        let path = self.shown(ctx, f, self.banded(path), outline);
+        self.fill_counted(ctx, &path, made);
+    }
+
+    /// Count a path in the space it is drawn in.
+    pub(crate) fn fill_counted(&mut self, ctx: &mut RenderContext, path: &BezPath, made: bool) {
+        self.count_painted(ctx, *ctx.transform(), path, made);
+        ctx.fill_path(path);
+    }
+
     /// The box of the control points of shape `bp` of `n`: kept with its path when `bp` is the
     /// path kept for `n`'s id ([`crate::kept_paths::KeptPath::control_box`]), else measured.
     fn control_box(&self, n: &Node, bp: &BezPath) -> Rect {
@@ -231,7 +269,7 @@ impl Renderer {
     fn set_shape_fill_paint(&mut self, ctx: &mut RenderContext, f: &Frame, fill: &vectorcraft_color::Paint, bounds: Rect, uncut: bool) -> bool {
         if self.alpha < 1.0
             && uncut
-            && f.ink == Ink::Display
+            && matches!(f.ink, Ink::Display | Ink::RichBlack)
             && let vectorcraft_color::Paint::Solid { color: color @ vectorcraft_color::Color::Rgb { .. }, .. } = fill
         {
             ctx.set_paint(f.ink.color(color, self.alpha));
@@ -270,11 +308,12 @@ impl Renderer {
         chars: Option<(&Arc<TextGeom>, usize)>,
         bounds: Rect,
     ) {
-        self.draw_stroke_with_geometry(ctx, f, xf, bp, rule, st, chars, bounds, None);
+        self.draw_stroke_with_geometry(ctx, f, xf, bp, rule, st, chars, bounds, None, false);
     }
 
     /// Draw a stroke on the geometry of a live effect. Reuse an immutable path's exact outline
     /// when available, or use the visible band when the effected path reaches far past the view.
+    /// `made`: the stroke counts as made art.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_effect_stroke(
         &mut self,
@@ -285,10 +324,11 @@ impl Renderer {
         st: &StrokeLayer,
         bounds: Rect,
         geometry: Option<&Arc<BezPath>>,
+        made: bool,
     ) {
         let contour = matches!(&st.paint, vectorcraft_color::Paint::Gradient(g) if g.contour().is_some());
         if contour || !guard::needs_cut(bp.control_box(), f.view) {
-            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry);
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry, made);
             return;
         }
         #[cfg(test)]
@@ -300,10 +340,10 @@ impl Renderer {
             let stroke_band = guard::band(f.visible, crop_reach(st, width * 2.0, 0.0, 0.0));
             let cut = guard::clip_stroke(bp, stroke_band, tol);
             let cur = self.cur.take();
-            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, &cut, rule, st, None, bounds, None);
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, &cut, rule, st, None, bounds, None, made);
             self.cur = cur;
         } else {
-            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry);
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry, made);
         }
         self.band = kept;
     }
@@ -320,16 +360,17 @@ impl Renderer {
         chars: Option<(&Arc<TextGeom>, usize)>,
         bounds: Rect,
         geometry: Option<&Arc<BezPath>>,
+        made: bool,
     ) {
         if f.probes_paint(&st.paint, st.blend) {
             let reach = stroke_probe_reach(st, f.px, xf);
             let area = xf.transform_rect_bbox(bp.bounding_box().inflate(reach, reach));
             return self.paint_probe(ctx, f, (st.opacity, st.blend), area, &mut |r, ctx, f| {
                 let plain = (1.0, vectorcraft_color::BlendMode::Normal);
-                r.draw_composited_stroke(ctx, f, xf, bp, rule, st, plain, chars, bounds, geometry);
+                r.draw_composited_stroke(ctx, f, xf, bp, rule, st, plain, chars, bounds, geometry, made);
             });
         }
-        self.draw_composited_stroke(ctx, f, xf, bp, rule, st, (st.opacity, st.blend), chars, bounds, geometry);
+        self.draw_composited_stroke(ctx, f, xf, bp, rule, st, (st.opacity, st.blend), chars, bounds, geometry, made);
     }
 
     /// Draw stroke `st` with `opacity` and `blend` in place of its own. `st` stays the document's
@@ -348,6 +389,7 @@ impl Renderer {
         chars: Option<(&Arc<TextGeom>, usize)>,
         bounds: Rect,
         geometry: Option<&Arc<BezPath>>,
+        made: bool,
     ) {
         // A stroke drawn without its dashes is a copy, not the document's stroke: its outline is
         // made here and not kept with the document's outlines.
@@ -356,7 +398,7 @@ impl Renderer {
             std::borrow::Cow::Owned(solid) => (solid, None),
             std::borrow::Cow::Borrowed(st) => (*st, chars),
         };
-        if self.draw_contour_stroke(ctx, f, (xf, bp, rule), st, (chars, bounds)) {
+        if self.draw_contour_stroke(ctx, f, (xf, bp, rule), st, (chars, bounds), made) {
             return;
         }
         let pieces = effects::stroke::stroke_pieces(bp, st);
@@ -379,8 +421,9 @@ impl Renderer {
         let width = effects::stroke::aligned_width(st, closed).max(min_display_width(st, f.px, xf));
         let inside = st.align == StrokeAlign::Inside && closed;
         if inside {
-            ctx.set_fill_rule(fill_rule(rule));
-            ctx.push_clip_layer(&self.banded(bp));
+            let clip = self.shown(ctx, f, self.banded(bp), Outline::Fill(rule));
+            self.count_painted(ctx, *ctx.transform(), &clip, made);
+            ctx.push_clip_layer(&clip);
         }
         // One paint box for the line and the heads, so a gradient runs on into the heads.
         let paint_bounds = bounds.inflate(st.width / 2.0, st.width / 2.0);
@@ -388,7 +431,7 @@ impl Renderer {
         // it is outlined near the view only: its curves are drawn as they are.
         let fine = st.profile.is_none() && crate::stroke::fine(f.view * xf, f.px);
         if let Some(g) = st.path_gradient() {
-            self.fill_path_gradient(ctx, f, bp, rule, st, chars, &pieces, width, fine, &g.gradient);
+            self.fill_path_gradient(ctx, f, bp, rule, st, chars, &pieces, width, fine, &g.gradient, made);
         } else {
             let line = match self
                 .cached_stroke(f, chars, bp, &pieces.line, st, width, fine)
@@ -412,10 +455,9 @@ impl Renderer {
             };
             if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f, self) {
                 self.fold_alpha(ctx, f.ink, &st.paint);
-                ctx.set_fill_rule(peniko::Fill::NonZero);
-                ctx.fill_path(&self.banded(&line));
+                self.fill_banded(ctx, f, &line, Outline::Stroke { half: shows_half(st, closed) }, made);
                 for head in &pieces.heads {
-                    ctx.fill_path(&self.banded(&head.outline));
+                    self.fill_banded(ctx, f, &head.outline, Outline::Fill(FillRule::NonZero), made);
                 }
             }
         }
@@ -426,8 +468,7 @@ impl Renderer {
             // Punch out the interior.
             ctx.set_blend_mode(BlendMode::new(Mix::Normal, Compose::DestOut));
             ctx.set_paint(peniko::Color::BLACK);
-            ctx.set_fill_rule(fill_rule(rule));
-            ctx.fill_path(&self.banded(bp));
+            self.fill_banded(ctx, f, bp, Outline::Fill(rule), made);
             ctx.set_blend_mode(BlendMode::default());
         }
         if layered {
@@ -488,6 +529,7 @@ impl Renderer {
         (xf, bp, rule): (Affine, &BezPath, FillRule),
         st: &StrokeLayer,
         (chars, bounds): (Option<(&Arc<TextGeom>, usize)>, Rect),
+        made: bool,
     ) -> bool {
         let vectorcraft_color::Paint::Gradient(g) = &st.paint else { return false };
         if g.contour().is_none() {
@@ -503,7 +545,7 @@ impl Renderer {
                 fallback.paint = vectorcraft_color::Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
                 fallback.opacity *= stop.opacity;
                 self.stats.add_contours(crate::contour::ContourCounts::FALLBACK);
-                self.draw_stroke(ctx, f, xf, bp, rule, &fallback, chars, bounds);
+                self.draw_stroke_with_geometry(ctx, f, xf, bp, rule, &fallback, chars, bounds, None, made);
             }
             return true;
         };
@@ -514,7 +556,7 @@ impl Renderer {
             ctx.push_layer(None, Some(blend_mode(st.blend)), Some(opacity), None, None);
         }
         ctx.set_transform(f.view * xf);
-        self.draw_contour(ctx, f, g, &region, FillRule::NonZero, false);
+        self.draw_contour(ctx, f, g, &region, FillRule::NonZero, (false, made));
         if layered {
             ctx.pop_layer();
         }
@@ -541,6 +583,7 @@ impl Renderer {
         width: f64,
         fine: bool,
         g: &vectorcraft_color::Gradient,
+        made: bool,
     ) {
         let level = (f.px * 0.25).log2().floor() as i32;
         // The cache keys include a hash of the mixed stops and of how they are cut, because the
@@ -612,14 +655,17 @@ impl Renderer {
             Some(o) => o,
             None => Arc::new(uncached_outline(&pieces.line, st, width, f.px * 0.25, fine)),
         };
-        ctx.set_fill_rule(peniko::Fill::NonZero);
-        for clip in std::iter::once(&*line).chain(pieces.heads.iter().map(|h| &h.outline)) {
-            let clip = self.banded(clip);
+        let stroke = Outline::Stroke { half: shows_half(st, effects::stroke::is_closed(bp)) };
+        let heads = pieces.heads.iter().map(|h| (&h.outline, Outline::Fill(FillRule::NonZero)));
+        for (clip, outline) in std::iter::once((&*line, stroke)).chain(heads) {
+            let clip = self.shown(ctx, f, self.banded(clip), outline);
             let clip = &*clip;
             let cb = clip.bounding_box();
             if clip.elements().is_empty() || !cb.is_finite() {
                 continue;
             }
+            ctx.set_fill_rule(peniko::Fill::NonZero);
+            self.count_painted(ctx, *ctx.transform(), clip, made);
             ctx.push_clip_layer(clip);
             ctx.set_blend_mode(BlendMode::new(Mix::Normal, Compose::Copy));
             for (shape, paint, b) in slices.iter() {
@@ -629,12 +675,12 @@ impl Renderer {
                 }
                 if by == kurbo::Vec2::ZERO {
                     if paint::set_paint(ctx, paint, b, f, self) {
-                        ctx.fill_path(&self.banded(shape));
+                        self.fill_banded(ctx, f, shape, Outline::Fill(FillRule::NonZero), made);
                     }
                 } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f, self) {
                     let mut shape = shape.clone();
                     shape.apply_affine(Affine::translate(by));
-                    ctx.fill_path(&self.banded(&shape));
+                    self.fill_banded(ctx, f, &shape, Outline::Fill(FillRule::NonZero), made);
                 }
             }
             ctx.set_blend_mode(BlendMode::default());
@@ -753,6 +799,7 @@ impl Renderer {
     /// `moved` ([`MovedKey`]).
     fn keep_stroke(&mut self, key: StrokeKey, e: StrokeEntry, moved: Option<MovedKey>) {
         self.strokes.insert(key, e);
+        self.made_strokes += usize::from(self.made_again);
         if let Some(mk) = moved {
             self.moved_strokes.insert(mk, key);
         }
@@ -1083,6 +1130,11 @@ fn crops() -> bool {
     return CROP_STROKES.with(std::cell::Cell::get);
     #[cfg(not(test))]
     true
+}
+
+/// Is stroke `st` of a path drawn on both sides of it and then cut to one? `closed`: the path ends closed.
+fn shows_half(st: &StrokeLayer, closed: bool) -> bool {
+    closed && matches!(st.align, StrokeAlign::Inside | StrokeAlign::Outside)
 }
 
 /// Keep the widest part of a stroke visible at small scales, including width profiles.

@@ -13,6 +13,9 @@ for name in ("ai.storyteller.vectorcraft.yml", "ai.storyteller.vectorcraft.bundl
     manifests.append(manifest)
 for key in ("runtime", "runtime-version", "sdk", "finish-args"):
     assert manifests[0][key] == manifests[1][key], f"Flatpak manifests disagree on {key}"
+# `vectorcraft-cli mcp` opens the closed app through the host, then reaches its loopback port from its own sandbox.
+for permission in ("--talk-name=org.freedesktop.Flatpak", "--share=network"):
+    assert permission in manifests[0]["finish-args"], f"Flatpak manifests lack {permission}"
 print("VectorCraft package identity ok")
 
 # The macOS bundle's AppleScript dictionary. scripting.sh checks it in the bundle against the system's DTD.

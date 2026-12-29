@@ -213,9 +213,12 @@ fn commit_writes(writes: Vec<(&str, &[u8], bool)>, lossy: Option<(&super::LossyS
 /// this read, holding them. A file of another size is not read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn holds_bytes(path: &str, bytes: &[u8]) -> bool {
+    if super::may_read(path).is_err() {
+        return false;
+    }
     let same_size =
         std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.permissions().readonly() && meta.len() == bytes.len() as u64);
-    same_size && super::may_read(path).is_ok() && std::fs::read(path).is_ok_and(|held| held == bytes)
+    same_size && std::fs::read(path).is_ok_and(|held| held == bytes)
 }
 
 /// Whether the file at `path` holds `bytes` already: never on the web, which writes no files.
@@ -235,11 +238,12 @@ pub(super) fn note_image(path: &str, bytes: &[u8]) {
 #[cfg(target_arch = "wasm32")]
 pub(super) fn note_image(_: &str, _: &[u8]) {}
 
-/// Runs `f` with the write-again flag set when the file at `path` has the size of `bytes`,
-/// cannot be read, and the batch's last noted write to it is of `bytes`.
+/// Runs `f` with the write-again flag set when the file at `path` can be written, has the size of
+/// `bytes`, cannot be read, and the batch's last noted write to it is of `bytes`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn write_image_again<T>(path: &str, bytes: &[u8], f: impl FnOnce() -> T) -> T {
-    let again = std::fs::metadata(path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+    let again = crate::file_access::check_write_unguarded(path).is_ok()
+        && std::fs::metadata(path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
         && (super::may_read(path).is_err() || std::fs::File::open(path).is_err())
         && crate::file_access::wrote_contents(path, bytes);
     crate::file_access::writing_again(again, f)
@@ -447,6 +451,9 @@ mod tests {
         let (path, never_noted) = (file.to_str().unwrap(), other.to_str().unwrap());
         let bytes = b"image";
         let roots = AutomationRoots::new(&[], &[file.parent().unwrap()]).unwrap();
+        let other_root = dir.join("allowed");
+        std::fs::create_dir(&other_root).unwrap();
+        let other_roots = AutomationRoots::new(&[], &[&other_root]).unwrap();
         with_written_contents(|| {
             std::fs::write(path, bytes).unwrap();
             std::fs::write(never_noted, bytes).unwrap();
@@ -457,6 +464,9 @@ mod tests {
                 assert!(!write_image_again(never_noted, bytes, is_writing_again), "a file the batch did not note");
             });
             assert!(!write_image_again(path, bytes, is_writing_again), "a file it can read");
+            confine(other_roots.as_ref(), || {
+                assert!(!write_image_again(path, bytes, is_writing_again), "a file outside the write root");
+            });
             std::fs::write(path, b"different length").unwrap();
             confine(roots.as_ref(), || assert!(!write_image_again(path, bytes, is_writing_again), "a file of another length"));
         });

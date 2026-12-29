@@ -2029,7 +2029,7 @@ fn mask_image_clips_it_to_its_outline_and_selects_the_clipping_path() {
     let (g, p) = (id_of(&r), NodeId(r["path"].as_u64().unwrap()));
     let group = node(&s, g);
     assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }));
-    assert_eq!(group.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [p, img]);
+    assert_eq!(group.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [img, p]);
     // The clipping path follows the rotated image's outline, so nothing is cut off yet.
     assert!(matches!(node(&s, p).kind, NodeKind::Path { clipping: true, .. }));
     let pb = bounds(&s, p);
@@ -3820,6 +3820,121 @@ fn object_isolate_without_id_uses_the_selection() {
     assert_eq!(s.doc().unwrap().isolation, Some(a));
 }
 
+/// With the default-off `isolateActiveLayerWhenNothingSelected` preference on, `object.isolate`
+/// with no id and no selection isolates the active layer, but only with more than one layer.
+#[test]
+fn object_isolate_without_id_isolates_the_active_layer_only_when_the_preference_is_on() {
+    let two_layers = |s: &mut Session| {
+        let first = s.doc().unwrap().doc.layers[0].id;
+        let _second = id_of(&s.execute("layer.new", &json!({})).unwrap());
+        s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        first
+    };
+
+    // Off by default: nothing selected still fails, even with two layers.
+    let mut s = session();
+    assert!(!s.prefs.isolate_active_layer_when_nothing_selected);
+    assert_eq!(s.execute("prefs.get", &json!({"key": "isolateActiveLayerWhenNothingSelected"})).unwrap(), json!(false));
+    let _first = two_layers(&mut s);
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+
+    // On, with two layers: the active layer is isolated.
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "isolateActiveLayerWhenNothingSelected", "value": true})).unwrap();
+    assert!(s.prefs.isolate_active_layer_when_nothing_selected);
+    let first = two_layers(&mut s);
+    assert_eq!(s.doc().unwrap().current_layer(), Some(first));
+    s.execute("object.isolate", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(first));
+
+    // On, with a single layer: nothing to isolate against, so it still fails.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+
+    // On, but a selection exists: the selected object wins over the active layer.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let _first = two_layers(&mut s);
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a]);
+    s.execute("object.isolate", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(a));
+
+    // On, but already in isolation mode: the active layer is not isolated, isolation stays put.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let _first = two_layers(&mut s);
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    let b = rect(&mut s, 100.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, Some(g));
+
+    // On, but only a ruler guide is selected: that is still a selection, so it fails and the
+    // guide stays selected.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let _first = two_layers(&mut s);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 120})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    assert!(s.doc().unwrap().selection.objects.is_empty() && s.doc().unwrap().selection.guides.len() == 1);
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+    assert_eq!(s.doc().unwrap().selection.guides.len(), 1);
+
+    // On, but the active layer is hidden: isolating it is refused as for an explicit id.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let first = two_layers(&mut s);
+    s.execute("layer.setProps", &json!({"ids": [first.0], "visible": false})).unwrap();
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+}
+
+/// Entering isolation mode on a layer queues a toast naming it; isolating anything else, or the
+/// same layer again, queues none.
+#[test]
+fn isolating_a_layer_toasts_its_name() {
+    use vectorcraft_engine::cmd::toast::{Level, Toast};
+
+    // An explicitly isolated layer.
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("object.isolate", &json!({"id": layer.0})).unwrap();
+    assert_eq!(s.take_toasts(), vec![Toast::new("Layer [Layer 1] entered isolation mode.", Level::Info)]);
+    // The layer that is already isolated is not entered again.
+    s.execute("object.isolate", &json!({"id": layer.0})).unwrap();
+    assert_eq!(s.take_toasts(), vec![]);
+
+    // A group is not a layer: no toast.
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    let b = rect(&mut s, 100.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    assert_eq!(s.take_toasts(), vec![]);
+
+    // The active layer isolated by the nothing-selected preference toasts too.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let first = s.doc().unwrap().doc.layers[0].id;
+    let _second = id_of(&s.execute("layer.new", &json!({})).unwrap());
+    s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let _ = s.take_toasts();
+    s.execute("object.isolate", &json!({})).unwrap();
+    assert_eq!(s.take_toasts(), vec![Toast::new("Layer [Layer 1] entered isolation mode.", Level::Info)]);
+}
+
 /// In isolation mode Select › Same and Select › Object select only objects in the isolated group.
 #[test]
 fn select_menu_commands_stay_inside_the_isolated_group() {
@@ -5139,7 +5254,7 @@ fn line_ends(s: &Session, id: NodeId) -> (Vec<(f64, f64)>, bool) {
 
 /// Release Guides turns ruler guides into paths with no fill or stroke, each in one undo step. An
 /// artboard guide becomes a line across its artboard, and a canvas guide becomes a line across the
-/// bounds of all the artboards.
+/// document's 16,383 pt drawing area.
 #[test]
 fn release_guides_turns_ruler_guides_into_paths() {
     let mut s = session();
@@ -5150,8 +5265,8 @@ fn release_guides_turns_ruler_guides_into_paths() {
     s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
     s.execute("guide.add", &json!({"vertical": false, "pos": 50, "artboard": 0})).unwrap();
     let d = &s.doc().unwrap().doc;
-    let (ab, all) = (d.artboards[0].rect, d.artboards[0].rect.union(d.artboards[1].rect));
-    assert!(all.x1 > ab.x1);
+    let (ab, da) = (d.artboards[0].rect, d.drawing_area());
+    assert!(da.x1 > ab.x1);
     let layer = s.doc().unwrap().current_layer();
     // The selected artboard guide goes, and a selected path across its artboard takes its place.
     s.execute("guide.select", &json!({"indexes": [1]})).unwrap();
@@ -5167,11 +5282,13 @@ fn release_guides_turns_ruler_guides_into_paths() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(guides(&s), vec![(false, 300.0), (false, 50.0)]);
     assert!(s.doc().unwrap().doc.node(line).is_none());
-    // index releases the canvas guide as a line across the artboards.
+    // index releases the canvas guide as a 16,383 pt line across the drawing area.
     assert_eq!(s.execute("view.guides.release", &json!({"index": 0})).unwrap()["count"], 1);
     assert_eq!(guides(&s), vec![(false, 50.0)]);
     let [line] = selected(&s)[..] else { panic!("one path selected") };
-    assert_eq!(line_ends(&s, line), (vec![(all.x0, 300.0), (all.x1, 300.0)], false));
+    let (ends, is_guide) = line_ends(&s, line);
+    assert_eq!((ends.clone(), is_guide), (vec![(da.x0, 300.0), (da.x1, 300.0)], false));
+    assert!((ends[1].0 - ends[0].0 - vectorcraft_doc::DRAWING_AREA_SIDE).abs() < 1e-6);
     // ids releases those guide paths.
     assert_eq!(s.execute("view.guides.release", &json!({"ids": [g.0]})).unwrap()["count"], 1);
     assert!(matches!(node(&s, g).kind, NodeKind::Path { guide: false, .. }));

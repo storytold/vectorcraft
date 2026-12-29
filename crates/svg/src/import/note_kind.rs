@@ -22,6 +22,7 @@ const LOSSES: &[&str] = &[
     "paint-order on ",
     "on vertical text spaces the characters out instead",
     ": textPath has no usable path",
+    ": rotated text on this textPath may shift from its original positions",
     "unicode-bidi",
     "the rest show their text without the properties the <use> passes on",
     "doesn't take the properties the <use> passes on",

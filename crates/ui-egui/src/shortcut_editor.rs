@@ -26,7 +26,7 @@ use self::params_doc::{names_a_required_field, outside_marks};
 use crate::file_asks::{self, Owner};
 use crate::i18n::LangExt as _;
 use crate::keymap::{command_of, entry_key, read_entries, stored, stored_key, usable_bindings};
-use crate::menus::Node;
+use crate::menus::{Node, opt_text};
 use crate::shortcut_sheet::PageSize;
 use crate::shortcuts::switches;
 use crate::type_editing::{TypeEditorCommand, copied_command};
@@ -454,10 +454,11 @@ fn item_rows() -> &'static ItemRows {
 }
 
 /// [`item_rows`] with the menus of the platform `target`: the application menu, with the Settings pages, Language and
-/// Appearance, is on macOS alone.
+/// Appearance, is on macOS alone. A group is the item's path with all panels in one list, whichever layout the Window
+/// menu has, so the rows of a panel or a library stay under Window and its name.
 fn item_rows_on(target: Target) -> ItemRows {
     let mut rows = ItemRows::default();
-    for (name, items) in menus::menu_tree() {
+    for (name, items) in menus::menu_tree_with_panels(true) {
         rows.add(&items, &mut vec![name.to_string()], target.platforms());
     }
     rows
@@ -881,7 +882,7 @@ fn command_doc(id: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// The (menu path, params) of each item of the menu bar that [`menu_bar_items`] reads, by command
-/// id: "Window › Swatch Libraries" for Window › Swatch Libraries › Other Library….
+/// id, with the Window menu's panels in one list: "Window › Swatch Libraries" for Other Library… of the swatch libraries.
 fn menu_bar_paths() -> &'static HashMap<String, Vec<(String, Value)>> {
     fn walk(items: &[Node], path: &mut Vec<String>, out: &mut HashMap<String, Vec<(String, Value)>>) {
         for node in items {
@@ -901,7 +902,7 @@ fn menu_bar_paths() -> &'static HashMap<String, Vec<(String, Value)>> {
     static PATHS: OnceLock<HashMap<String, Vec<(String, Value)>>> = OnceLock::new();
     PATHS.get_or_init(|| {
         let mut out = HashMap::new();
-        for (name, items) in menus::menu_tree() {
+        for (name, items) in menus::menu_tree_with_panels(true) {
             walk(&items, &mut vec![name.to_string()], &mut out);
         }
         out
@@ -986,8 +987,8 @@ fn read_keyed_value_commands(keymap: &Keymap) -> bool {
 /// menu items open the save dialog through a UI command instead; Export for Screens run with no
 /// params writes no file and replaces the document's remembered export settings with empty ones.
 /// File › Export › Export for Screens… opens its dialog. The commands after them have no menu
-/// path: the setters of panels and dialogs (Fill, Stroke Options, Character, Set Bounds, Set New
-/// Art Appearance), the exports and saves that give the file back without a `path` (Save Document
+/// path: the setters of panels and dialogs (Fill, Stroke Options, Character, Set Bounds, Edit
+/// Mockup, Set New Art Appearance), the exports and saves that give the file back without a `path` (Save Document
 /// gives the file back when the document has no file yet; File › Save takes a key instead; Save
 /// Color Table does the same, as does Save Metadata Template without a `path` or `name`, and Export
 /// Cut File, whose File › Cut… dialog asks where to save), the
@@ -997,7 +998,7 @@ fn read_keyed_value_commands(keymap: &Keymap) -> bool {
 /// Repeater Geometry, which fails without a `name` or `data`, and Select Slices and Highlight
 /// Variable, which clear the choice without one). New Symbol is left out because the Symbols panel
 /// runs it through the Symbol Options dialog.
-const NEEDS_A_PARAM: [&str; 90] = [
+const NEEDS_A_PARAM: [&str; 91] = [
     "transparency.set",
     "transparency.setOpacityMask",
     "stroke.set",
@@ -1058,6 +1059,7 @@ const NEEDS_A_PARAM: [&str; 90] = [
     "object.blend.createSpine",
     "object.blend.setEasing",
     "object.intertwine.arrange",
+    "object.mockup.set",
     "object.objectsOnPath.options",
     "object.puppetWarp.pins",
     "object.repeater.geometry.apply",
@@ -1147,10 +1149,10 @@ pub(crate) const UI_ANSWERS: [&str; 15] = [
 /// Colors, Adjust Color Balance… and Export Cut File (Cut…) open their dialogs; Symbol Options…
 /// opens on the Symbols panel's current symbol; Export Document, Export DXF and Export EPS open
 /// Export As, the last two on their format; Export CSS asks where to write the CSS; Save Document
-/// runs File › Save; and Eyedropper Options opens the Eyedropper tool's options. The rest can't be
-/// given a shortcut, and stand in on a saved toolbar button: Set Workspace Units opens Workspace
-/// Options; Toolbar: Show Controls opens the All Tools drawer, whose Show section has the controls;
-/// and the settings of the Layers, Color, Color Wheel and Retype panels show their panel.
+/// runs File › Save; Edit Mockup shows the Mockup panel, which has its values; and Eyedropper
+/// Options opens the Eyedropper tool's options. The rest can't be given a shortcut, and stand in
+/// on a saved toolbar button: Set Workspace Units opens Workspace Options; Toolbar: Show Controls
+/// opens the All Tools drawer, whose Show section has the controls; and the settings of the Layers, Color, Color Wheel and Retype panels show their panel.
 pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
     let (command, params) = match id {
         "swatch.library.save" => ("ui.saveSwatchLibrary", Value::Null),
@@ -1188,6 +1190,7 @@ pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
         "document.exportEps" => ("file.exportAs", json!({"format": "eps"})),
         "css.export" => ("css.exportFile", Value::Null),
         "document.save" => ("file.save", Value::Null),
+        "object.mockup.set" => ("window.panel", json!({"panel": crate::panels::mockup::ID})),
         "eyedropper.setOptions" => ("tool.options", json!({"tool": "eyedropper"})),
         "window.workspace.setUnits" => ("window.workspace.options", Value::Null),
         "toolbar.show" => ("window.editToolbar", Value::Null),
@@ -1853,14 +1856,9 @@ fn import_into_dialog(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Res
 
 // ---------- commands ----------
 
-/// The string `p` gives for `key`, or `None` when `p` leaves it out or gives null. Any other
-/// value, such as `5`, is an error: "`{key}` must be a string".
+/// The string `p` gives for `key` ([`opt_text`]), as text of its own.
 fn text_param(p: &Value, key: &str) -> Result<Option<String>, String> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(v)) => Ok(Some(v.clone())),
-        Some(_) => Err(format!("`{key}` must be a string")),
-    }
+    opt_text(p, key).map(|text| text.map(str::to_owned))
 }
 
 /// The commands that change the sets wait while Keyboard Shortcuts is open: it edits them.
@@ -3727,6 +3725,8 @@ mod tests {
             assert!(entry(id).is_none(), "{id}");
             assert!(stand_in(id).is_some(), "{id}");
         }
+        let panel = stand_in("object.mockup.set").expect("Edit Mockup shows its panel");
+        assert_eq!((panel.id.as_str(), panel.params), ("window.panel", json!({"panel": "mockup"})));
         let saved = keymap_with(overrides(json!({"transparency.set": "Cmd+Alt+Shift+F10"})));
         assert!(entry("transparency.set").is_some_and(|e| listed(&saved, &e)));
         let (mut app, _ctx) = app();

@@ -5,13 +5,16 @@
 //! QuickDraw pictures (PICT) are written (`format: pict`) and open and place the same way. Binary
 //! Computer Graphics Metafiles (CGM) open and place the same way; they are never written.
 
+use craft_geom::Rect;
 use serde_json::Value;
 use vectorcraft_doc::Document;
-use vectorcraft_metafile::Kind;
+use vectorcraft_metafile::{Kind, Picture, ReadError};
 
 use super::super::rasterfx::{LostImages, flatten_raster_effects_in_rgb};
 use super::super::{Result, bad};
+use super::reader::{Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption};
+use crate::EngineError;
 
 const C: &str = "document.export";
 
@@ -22,6 +25,11 @@ pub(super) const OPTIONS: &[FormatOption] = &[super::ARTBOARD, super::ARTBOARDS,
 /// picture per chosen artboard (default all).
 pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, kind: Kind) -> Result<Encoded> {
     encode_flattening(doc, p, use_artboards, kind, flatten_raster_effects_in_rgb)
+}
+
+/// Checks whether the writer for `kind` accepts each region.
+pub(super) fn check_regions(cmd: &str, regions: &[Rect], kind: Kind) -> Result<()> {
+    vectorcraft_metafile::check_regions_for(regions, kind).map_err(|e| bad(cmd, e))
 }
 
 /// [`encode`] with `flatten` turning raster effects into images, with the images that failed to
@@ -48,7 +56,7 @@ pub(super) fn encode_flattening(
         .iter()
         .map(|&b| doc.artboards.get(b).map(|a| a.rect).ok_or_else(|| bad(C, format!("no artboard {}", b + 1))))
         .collect::<Result<Vec<_>>>()?;
-    vectorcraft_metafile::check_regions_for(&rects, kind).map_err(|e| bad(C, e))?;
+    check_regions(C, &rects, kind)?;
     use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_raster_lobe_fallbacks};
 
     // Keep the writer's own region and clipping rules, and carry any raster fallback with
@@ -88,7 +96,7 @@ pub(super) fn encode_flattening(
     if enc.files.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
-    let regions: Vec<craft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
+    let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
     // The writer finds only the finished pixels of raster effects.
     lost.note_over(doc, Some(&rects), hidden, true, &mut enc.warnings);
     // Only an EMF clips the art to its artboard; a WMF or PICT writes it whole, past the edge too.
@@ -102,20 +110,40 @@ pub(super) fn encode_flattening(
     Ok(enc)
 }
 
-/// A metafile's document and the import's warnings.
-pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let i = vectorcraft_metafile::import(bytes).map_err(super::err)?;
-    Ok((i.document, i.warnings))
+/// Reads an EMF or WMF file record by record.
+pub(super) fn read(file: Source<'_>, _: &Reading<'_>) -> Result<Read> {
+    let i = vectorcraft_metafile::import_from(file).map_err(failed)?;
+    Ok(Read::of(i.document, i.warnings))
 }
 
-/// A QuickDraw picture's document and the import's warnings.
-pub(super) fn import_pict(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let p = vectorcraft_metafile::import_pict(bytes).map_err(super::err)?;
-    Ok((p.document, p.warnings))
+/// Reads a QuickDraw picture opcode by opcode.
+pub(super) fn read_pict(file: Source<'_>, _: &Reading<'_>) -> Result<Read> {
+    vectorcraft_metafile::import_pict_from(file).map(picture).map_err(failed)
 }
 
-/// A binary CGM's first picture as a document, and the import's warnings.
-pub(super) fn import_cgm(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let p = vectorcraft_metafile::import_cgm(bytes).map_err(super::err)?;
-    Ok((p.document, p.warnings))
+/// Reads a binary CGM's first picture element by element.
+pub(super) fn read_cgm(file: Source<'_>, _: &Reading<'_>) -> Result<Read> {
+    vectorcraft_metafile::import_cgm_from(file).map(picture).map_err(failed)
+}
+
+fn picture(p: Picture) -> Read {
+    Read::of(p.document, p.warnings)
+}
+
+/// The error of an import: a canceled or failed read of the file stays one.
+fn failed(e: ReadError) -> EngineError {
+    match e {
+        ReadError::Source(e) => e.into(),
+        ReadError::Metafile(e) => super::err(e),
+    }
+}
+
+/// The QuickDraw picture `bytes`, `None` when they aren't one that can be read. An error when the memory
+/// runs out or the read is canceled.
+pub(super) fn pict_in(bytes: &[u8]) -> Result<Option<Read>> {
+    match vectorcraft_metafile::import_pict_from(Source::Borrowed(bytes)) {
+        Ok(p) => Ok(Some(picture(p))),
+        Err(ReadError::Metafile(_)) => Ok(None),
+        Err(ReadError::Source(e)) => Err(e.into()),
+    }
 }

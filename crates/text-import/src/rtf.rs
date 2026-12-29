@@ -62,19 +62,23 @@
 //! Groups nested deeper than [`MAX_GROUPS`] share the formatting of the deepest one read, hidden and
 //! deleted text included, but a destination that starts in one of them ends with it. A file whose
 //! text, notes, headers and footers together have more than [`MAX_PARAGRAPHS`] paragraphs, more than
-//! [`MAX_RUNS`] runs of one formatting or more than [`text::MAX_TEXT`] bytes of note numbers is
-//! refused.
+//! [`MAX_RUNS`] runs of one formatting or more than [`text::MAX_TEXT`] bytes of note numbers for each
+//! chunk of the file ([`limits`]) is refused.
 
 use std::collections::HashMap;
+use std::io::{BufReader, Read as _};
 use std::ops::Range;
 use std::rc::Rc;
 
 use craft_codepage::{MAC_ROMAN_CODE_PAGE, SYMBOL_CODE_PAGE, charset_code_page, is_text_code_page};
 use craft_rtf::TextDecoder;
+use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::text::ParaList;
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
 use super::docx::{marker_stop, settle};
+use super::files::whole;
+use super::limits::{self, past};
 use super::stories::{NOTE_NAMES, note_number, story_end};
 use super::text::{self, Story};
 use super::{Format, Paint, RTF_EXTS, Result, bad};
@@ -104,15 +108,43 @@ const MAX_GROUPS: usize = 512;
 const MAX_TABLE: usize = 4096;
 /// The reader adds no more characters to a font name once it holds this many bytes.
 const MAX_NAME: usize = 256;
-/// The most paragraphs placed type takes from one RTF file.
+/// The most paragraphs placed type takes from one chunk of an RTF file.
 const MAX_PARAGRAPHS: usize = 100_000;
-/// The most runs of one character formatting placed type takes from one RTF file.
+/// The most runs of one character formatting placed type takes from one chunk of an RTF file.
 const MAX_RUNS: usize = 100_000;
 
-/// Does `bytes` hold an RTF file (`{\rtf` after any white space)?
-pub fn is_rtf(bytes: &[u8]) -> bool {
-    let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
-    bytes.get(start..).is_some_and(|b| b.starts_with(b"{\\rtf"))
+/// What an RTF file starts with, after any white space.
+const START: &[u8] = b"{\\rtf";
+
+/// Can a file that starts with `head` be an RTF file: does `{\rtf` follow any white space, or as much
+/// of it as fits in `head`?
+pub fn may_be_rtf(head: &[u8]) -> bool {
+    let start = head.trim_ascii_start();
+    start.starts_with(START) || START.starts_with(start)
+}
+
+/// Does `{\rtf` follow any leading white space?
+pub fn is_rtf(file: Source<'_>) -> std::result::Result<bool, SourceError> {
+    let head = file.head();
+    let start = head.trim_ascii_start();
+    if start.len() >= START.len() || !START.starts_with(start) || head.len() as u64 == file.len() {
+        return Ok(start.starts_with(START));
+    }
+    let reader = BufReader::new(file.reader((head.len() - start.len()) as u64));
+    let mut bytes = reader.bytes().skip_while(|byte| matches!(byte, Ok(b) if b.is_ascii_whitespace()));
+    for &expected in START {
+        if bytes.next().transpose()? != Some(expected) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// All the bytes of the RTF file `file`. A file of more than [`text::MAX_TEXT`] bytes that doesn't fit in
+/// the free memory is an error, and so is any file of more than that in the web app. Neither one is
+/// read.
+pub fn bytes<'a>(file: Source<'a>, cmd: &str) -> Result<&'a [u8]> {
+    whole(file, "RTF", cmd)
 }
 
 /// Does the RTF file `bytes` close every group it opens? A control symbol's escaped brace (`\{`,
@@ -159,16 +191,19 @@ fn group_end(bytes: &[u8], at: usize, mut depth: usize) -> Option<usize> {
 /// footers, with their character and paragraph formatting and their lists, and a warning for each
 /// kind of content that is left out or placed in another way than the document shows it.
 pub fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
-    if bytes.len() > text::MAX_TEXT {
-        return Err(bad(cmd, format!("the RTF file is too large to place as type (at most {} MB)", text::MAX_TEXT >> 20)));
-    }
-    if !is_rtf(bytes) {
-        return Err(bad(cmd, "not an RTF file: it doesn't start with {\\rtf"));
-    }
-    let bytes = bytes.trim_ascii_start();
-    let mut r = Reader { cells: merged::covered_cells(bytes, Reader::default), ..Reader::default() };
-    r.read(bytes);
-    r.finish(bytes, cmd)
+    let bytes = whole(Source::Borrowed(bytes), "RTF", cmd)?;
+    limits::reading(bytes.len() as u64, || {
+        if bytes.len() > text::MAX_TEXT {
+            limits::room((bytes.len() as u64).saturating_mul(text::COPIES))?;
+        }
+        let bytes = bytes.trim_ascii_start();
+        if !bytes.starts_with(START) {
+            return Err(bad(cmd, "not an RTF file: it doesn't start with {\\rtf"));
+        }
+        let mut r = Reader { cells: merged::covered_cells(bytes, Reader::default), ..Reader::default() };
+        r.read(bytes);
+        r.finish(bytes, cmd)
+    })
 }
 
 /// The control word whose letters start at `bytes[at]`: its name (at most 32 letters), its numeric
@@ -879,11 +914,11 @@ impl Reader {
     }
 
     /// The last run of the text being read, a new one when the formatting has changed. None past
-    /// [`MAX_RUNS`].
+    /// [`MAX_RUNS`] for each chunk.
     fn span(&mut self) -> Option<&mut String> {
         let chars = self.group.chars;
         if self.flow.spans.last().is_none_or(|(_, f)| *f != chars) {
-            if self.total(|f| f.spans.len()) >= MAX_RUNS {
+            if past(self.total(|f| f.spans.len()) + 1, MAX_RUNS) {
                 self.full = true;
                 return None;
             }
@@ -927,7 +962,7 @@ impl Reader {
             return;
         }
         self.reference = None;
-        if self.total(|f| f.paras.len()) >= MAX_PARAGRAPHS {
+        if past(self.total(|f| f.paras.len()) + 1, MAX_PARAGRAPHS) {
             self.full = true;
             return;
         }
@@ -1030,7 +1065,7 @@ impl Reader {
     /// Counts the bytes of `number`, written once, toward the most.
     fn count_bytes(&mut self, number: &str) {
         self.numbers += number.len();
-        self.full |= self.numbers > text::MAX_TEXT;
+        self.full |= past(self.numbers, text::MAX_TEXT);
     }
 
     /// Ends the note being read, if any, and goes on with the document's text. A blank note places
@@ -1052,7 +1087,7 @@ impl Reader {
         if let Some(notes) = self.notes.get_mut(note.kind) {
             notes.append(text);
         }
-        self.full |= self.total(|f| f.paras.len()) > MAX_PARAGRAPHS;
+        self.full |= past(self.total(|f| f.paras.len()), MAX_PARAGRAPHS);
     }
 
     /// Unicode character (or UTF-16 code unit) `n`, a negative `n` standing for `n + 65536`.
@@ -1330,17 +1365,19 @@ impl Reader {
             bad(
                 cmd,
                 format!(
-                    "the RTF file has too many paragraphs or formatting changes to place as type (at most {MAX_PARAGRAPHS} paragraphs and {MAX_RUNS} runs)"
+                    "the RTF file has too many paragraphs or formatting changes to place as type (at most {} paragraphs and {} runs)",
+                    limits::count(MAX_PARAGRAPHS),
+                    limits::count(MAX_RUNS)
                 ),
             )
         };
         self.end_reading();
         let headers = if self.full { Flow::default() } else { self.place_headers(bytes) };
-        let most = text::MAX_TEXT >> 20;
+        let most = limits::count(text::MAX_TEXT) >> 20;
         if self.lists.too_long {
             return Err(bad(cmd, format!("the RTF file's list numbers and bullets are too much text to place as type (at most {most} MB)")));
         }
-        if self.numbers > text::MAX_TEXT {
+        if past(self.numbers, text::MAX_TEXT) {
             return Err(bad(cmd, format!("the RTF file has too many note numbers to place as type (at most {most} MB)")));
         }
         if self.full {
@@ -1357,7 +1394,7 @@ impl Reader {
                 story.append(next);
             }
         }
-        if story.paras.len() > MAX_PARAGRAPHS || story.spans.len() > MAX_RUNS {
+        if past(story.paras.len(), MAX_PARAGRAPHS) || past(story.spans.len(), MAX_RUNS) {
             return Err(too_many());
         }
         let all: String = story.spans.iter().map(|(s, _)| s.as_str()).collect();
@@ -1427,7 +1464,7 @@ impl Reader {
                 warnings.push(format!("the RTF file's {warning}"));
             }
         }
-        Ok((Story { runs, paras, right_markers, pictures: Default::default() }, warnings))
+        Ok((Story { runs, paras, right_markers, pictures: Default::default(), one_chunk: limits::count(1) == 1 }, warnings))
     }
 }
 
@@ -1448,6 +1485,26 @@ mod tests {
 
     fn text_of(s: &Story) -> String {
         s.runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// A file of two chunks may have twice the paragraphs of one, when there is the memory for them.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_longer_file_may_have_more_paragraphs() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+
+        let body = "a\\par ".repeat(MAX_PARAGRAPHS + 1);
+        let read = |skipped: usize, free: u64| {
+            let rtf = format!("{{\\rtf1{{\\*\\skipped {}}}{body}end}}", "x".repeat(skipped));
+            with_free(Some(free), None, || import(rtf.as_bytes(), "test")).map(|(story, _)| story.paras.len()).map_err(|e| e.to_string())
+        };
+        let refused = read(0, 1 << 40).unwrap_err();
+        assert!(refused.contains("at most 100000 paragraphs"), "{refused}");
+        assert_eq!(read(text::MAX_TEXT, 1 << 40), Ok(MAX_PARAGRAPHS + 2));
+        // The second is enough for the file, but not for the paragraphs of its second chunk.
+        for free in [0, SPARE_MEMORY + (64 << 20)] {
+            assert_eq!(read(text::MAX_TEXT, free), Err(SourceError::Memory.to_string()), "{free}");
+        }
     }
 
     #[test]

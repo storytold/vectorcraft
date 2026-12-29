@@ -11,11 +11,13 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 
-use super::fountain;
+use super::portion::MemoryCheck;
+use super::{as_written, fountain};
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData};
+use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::swatches::FreeSwatchNames;
-use vectorcraft_doc::{Document, Guide, Knockout, LiveShape, Node, NodeKind};
+use vectorcraft_doc::{Document, Guide, Knockout, LiveShape, Node, NodeId, NodeKind};
 
 /// The most nested groups mapped; the reader holds nesting well below it.
 const MAX_DEPTH: usize = 256;
@@ -24,7 +26,7 @@ const MAX_DEPTH: usize = 256;
 const HAIRLINE: f64 = 0.25;
 /// The widest outline the CDR importer draws, in points.
 pub(super) const MAX_OUTLINE_WIDTH: f64 = 1000.0;
-/// Stops of editable gradients placed during a CDR import, master copies included.
+/// Stops of editable gradients placed for each chunk of a drawing, master copies included.
 const MAX_FOUNTAIN_STOPS: usize = 262_144;
 
 #[cfg(test)]
@@ -39,7 +41,18 @@ fn count_name() {
     NAMES.with(|n| n.set(n.get() + 1));
 }
 
+/// Maps the objects of a drawing. The totals it allows hold for each of the drawing's chunks.
 pub(super) struct Builder {
+    /// How many chunks the drawing has.
+    pub(super) chunks: Chunks,
+    /// Whether mapping the drawing checks the free memory.
+    pub(super) checks_memory: bool,
+    /// How often the free memory was checked ([`Self::take_room`]).
+    pub(super) memory_checks: usize,
+    /// Checks the free memory for the bitmaps stored ([`Self::has_memory_for_pixels`]).
+    pub(super) pixel_memory: MemoryCheck,
+    /// The memory ran out, so what follows is left out and the import fails.
+    pub(super) no_memory: bool,
     pub(super) doc: Document,
     /// What mapping left out, as the reader's warning kinds.
     pub(super) notes: Vec<Warning>,
@@ -48,14 +61,15 @@ pub(super) struct Builder {
     /// What copies of master art onto the pages may still take ([`super::MAX_MASTER_COPIES`] at
     /// the start).
     pub(super) copies_left: usize,
-    /// How many anchors and objects the document may still get ([`super::room::Room::FULL`] at the
-    /// start).
+    /// How many anchors and objects the document may still get ([`super::room::Room::in_chunks`] at
+    /// the start).
     pub(super) room: super::room::Room,
     /// Horizontal and vertical guidelines, as guides of the pages' artboards.
     pub(super) guide_list: Vec<Guide>,
     /// Guidelines at other angles, as guide paths.
     pub(super) guide_paths: Vec<Arc<Node>>,
-    /// Hidden guidelines, as guides and guide paths of a hidden layer of their own.
+    /// Hidden guidelines, as guides and guide paths of a hidden layer of their own. They take room
+    /// ([`Self::room`]) once that layer is made.
     pub(super) hidden_guides: Vec<Guide>,
     pub(super) hidden_paths: Vec<Arc<Node>>,
     /// CMYK color uses read for the document's color mode.
@@ -75,6 +89,8 @@ pub(super) struct Builder {
     /// How many pixels of 1-bit bitmaps may still be stored again in other colors
     /// ([`super::bitmaps::MAX_RECOLORED_PIXELS`] at the start).
     pub(super) recolored_left: u64,
+    /// A bitmap in new colors was left out because its pixels did not fit in `recolored_left`.
+    pub(super) recolored_cut: bool,
     /// The pattern swatches already made for fills of tiles.
     pub(super) patterns: super::tiles::Made,
     /// The pattern swatches already made for vector pattern fills.
@@ -121,6 +137,33 @@ pub(super) struct Builder {
     pub(super) line_heights: HashMap<(String, String), f64>,
     /// An editable fountain was kept without applying an unverified placement field.
     pub(super) fountain_approximated: bool,
+    /// The chains of blends between objects of the drawing.
+    pub(super) blends: super::blends::Chains,
+    /// The subpath and segment counts of shared blend paths.
+    pub(super) blend_path_costs: HashMap<*const cd::BlendPath, usize>,
+    /// Work left for key copies, searches along blend paths, and flattened spine points.
+    pub(super) blend_copies_left: usize,
+    /// A blend went without what [`Self::blend_copies_left`] had no room for.
+    pub(super) blend_copies_cut: bool,
+    /// A blend has settings that a live blend does not have or only comes near to.
+    pub(super) blends_approximated: bool,
+    /// The hidden copies of the objects that two live blends of one chain share.
+    pub(super) shared_copies: HashSet<NodeId>,
+    /// A lock on blend steps was dropped to keep a key editable.
+    pub(super) blend_step_locks_lost: bool,
+    /// A key object of a live blend has a drop shadow, which its steps take too.
+    pub(super) blend_shadows: bool,
+    /// The steps of a blend were left out.
+    pub(super) blend_steps_lost: bool,
+    /// The live shadows of the drawing's objects.
+    pub(super) shadows: super::effects::Shadows,
+    /// A live shadow that the Drop Shadow effect can't draw, or that did not fit [`Self::room`], was
+    /// left out.
+    pub(super) shadows_left_out: bool,
+    /// A kept shadow's Registration or spot color became process color.
+    pub(super) shadow_inks_lost: bool,
+    /// The pictures of opacity masks already made.
+    pub(super) opacity_pictures: super::effects::OpacityPictures,
     /// The arrowheads made for outlines.
     pub(super) arrows: super::arrows::Made,
     /// An arrowhead is on a stroke thinner than the least weight arrowheads are drawn at.
@@ -130,15 +173,27 @@ pub(super) struct Builder {
 }
 
 impl Builder {
+    /// A builder with the limits of one chunk.
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::in_chunks(Chunks::default())
+    }
+
+    /// A builder with the import limits for each of a drawing's `chunks`.
+    pub(super) fn in_chunks(chunks: Chunks) -> Self {
         let doc = Document::new(1.0, 1.0);
         Builder {
+            chunks,
+            checks_memory: chunks != Chunks::default(),
+            memory_checks: 0,
+            pixel_memory: MemoryCheck::default(),
+            no_memory: false,
             names: doc.free_swatch_names(),
             doc,
             notes: Vec::new(),
             pages_cut: false,
-            copies_left: super::MAX_MASTER_COPIES,
-            room: super::room::Room::FULL,
+            copies_left: chunks.count(super::MAX_MASTER_COPIES),
+            room: super::room::Room::in_chunks(chunks),
             guide_list: Vec::new(),
             guide_paths: Vec::new(),
             hidden_guides: Vec::new(),
@@ -150,13 +205,14 @@ impl Builder {
             spots_cut: false,
             bitmaps: HashMap::new(),
             bitmaps_seen: HashSet::new(),
-            recolored_left: super::bitmaps::MAX_RECOLORED_PIXELS,
+            recolored_left: chunks.most(super::bitmaps::MAX_RECOLORED_PIXELS),
+            recolored_cut: false,
             patterns: HashMap::new(),
             vector_patterns: HashMap::new(),
             pattern_drawings: HashMap::new(),
-            pattern_art_left: super::vector_tiles::MAX_PATTERN_ART,
+            pattern_art_left: chunks.count(super::vector_tiles::MAX_PATTERN_ART),
             pattern_scale: 1.0,
-            cells_left: super::tiles::MAX_ALL_CELLS,
+            cells_left: chunks.count(super::tiles::MAX_ALL_CELLS),
             pattern_inks_lost: false,
             bitmaps_left_out: 0,
             text_left_out: 0,
@@ -165,13 +221,26 @@ impl Builder {
             text_strokes_approximated: false,
             text_repaired: false,
             text_straightened: false,
-            text_paths_left: super::text::MAX_TEXT_PATHS,
+            text_paths_left: chunks.count(super::text::MAX_TEXT_PATHS),
             text_path_costs: HashMap::new(),
             line_heights: HashMap::new(),
             fountain_approximated: false,
-            arrows: super::arrows::Made::new(),
+            blends: super::blends::Chains::new(),
+            blend_path_costs: HashMap::new(),
+            blend_copies_left: chunks.count(super::blends::MAX_COPIES),
+            blend_copies_cut: false,
+            blends_approximated: false,
+            shared_copies: HashSet::new(),
+            blend_step_locks_lost: false,
+            blend_shadows: false,
+            blend_steps_lost: false,
+            shadows: super::effects::Shadows::new(),
+            shadows_left_out: false,
+            shadow_inks_lost: false,
+            opacity_pictures: super::effects::OpacityPictures::new(),
+            arrows: super::arrows::Made::in_chunks(chunks),
             thin_heads: false,
-            fountain_stops_left: MAX_FOUNTAIN_STOPS,
+            fountain_stops_left: chunks.count(MAX_FOUNTAIN_STOPS),
         }
     }
 
@@ -252,74 +321,101 @@ impl Builder {
     }
 
     fn objects_at(&mut self, objects: &[cd::Object], to_doc: Affine, depth: usize) -> Vec<Arc<Node>> {
+        if self.no_memory {
+            return Vec::new();
+        }
         if depth > MAX_DEPTH {
             self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
             return Vec::new();
         }
         let mut out = Vec::with_capacity(objects.len());
-        for o in objects.iter().rev() {
-            match o {
-                cd::Object::Shape(s) => out.extend(self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags))),
-                cd::Object::Image(img) => out.extend(self.image(img, to_doc).map(|n| with_flags(n, img.flags))),
-                cd::Object::Text(t) => out.extend(self.text(t, to_doc).map(|n| with_flags(n, t.flags))),
-                cd::Object::Group { objects: kids, flags } => {
-                    out.extend(self.group(kids, to_doc, depth).map(|n| with_flags(n, *flags)));
-                }
-                // A clipping group whose clipping path keeps the container's paint: its fill
-                // behind the clipped objects and its outline over them.
-                cd::Object::Clip { container, objects } => {
-                    // A clipping path's stroke paints over the clipped objects, so an outline
-                    // behind the fill becomes a shape of its own below the clipping group, the
-                    // two in a group of their own.
-                    let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
-                    let clip = if behind {
-                        self.grouped(|b| b.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
-                    } else {
-                        self.grouped(|b| b.shape(container, to_doc, true))
-                    };
-                    let Some(clip) = clip else { continue };
-                    let mut children = vec![clip];
-                    let dropped = (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out);
-                    children.extend(self.objects_at(objects, to_doc, depth + 1));
-                    if children.len() == 1 && dropped != (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out) {
-                        self.frames_emptied = true;
-                    }
-                    // The outline takes its room after the clipped objects. The clipping path takes
-                    // no graded transparency, so its outline takes none.
-                    let outline = if behind {
-                        let only =
-                            cd::Shape { fill: None, fountain: None, tiles: None, vector_tiles: None, opacity_mask: None, ..(**container).clone() };
-                        self.grouped(|b| b.shape(&only, to_doc, false))
-                    } else {
-                        None
-                    };
-                    let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
-                    // A see-through container's fill knocks out the outline behind it, so the two
-                    // parts do not add up their transparency where they overlap; the clipped
-                    // objects inside still combine as usual.
-                    let knock = outline.is_some() && (container.opacity < 1.0 || container.blend != cd::Blend::Normal);
-                    if knock {
-                        group.knockout = Knockout::Off;
-                    }
-                    let group = Arc::new(group);
-                    // The container's flags hide or lock the whole clipping group.
-                    let whole = match outline {
-                        Some(outline) => {
-                            let children = vec![outline, group];
-                            let mut pair = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false });
-                            if knock {
-                                pair.knockout = Knockout::On;
-                            }
-                            Arc::new(pair)
-                        }
-                        None => group,
-                    };
-                    out.push(with_flags(whole, container.flags));
-                }
+        // How many nodes `out` had before each object was mapped.
+        let mut starts = vec![0; objects.len()];
+        for (i, o) in objects.iter().enumerate().rev() {
+            // The import fails, so what is made from here on is not used.
+            if self.no_memory {
+                break;
             }
+            if let Some(start) = starts.get_mut(i) {
+                *start = out.len();
+            }
+            if let Some(node) = self.object(o, to_doc, depth) {
+                out.push(self.cast_shadows(o, node, to_doc));
+            }
+            self.join_blend(objects.get(i..).unwrap_or_default(), starts.get(i..).unwrap_or_default(), &mut out, to_doc);
         }
         out
+    }
+
+    /// Object `o` of a list nested `depth` deep, mapped by `to_doc`; `None` when it is left out.
+    pub(super) fn object(&mut self, o: &cd::Object, to_doc: Affine, depth: usize) -> Option<Arc<Node>> {
+        match o {
+            cd::Object::Shape(s) => self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags)),
+            cd::Object::Image(img) => self.image(img, to_doc).map(|n| with_flags(n, img.flags)),
+            cd::Object::Text(t) => self.text(t, to_doc).map(|n| with_flags(n, t.flags)),
+            cd::Object::Group { objects: kids, flags } => self.group(kids, to_doc, depth).map(|n| with_flags(n, *flags)),
+            cd::Object::Clip { container, objects } => self.clip(container, objects, to_doc, depth),
+        }
+    }
+
+    /// A clipping group of `objects` whose clipping path keeps the paint of `container`: its fill
+    /// behind the clipped objects and its outline over them, unless the outline is behind the fill.
+    /// Dropping graded transparency leaves both opaque with Normal blending.
+    fn clip(&mut self, container: &cd::Shape, objects: &[cd::Object], to_doc: Affine, depth: usize) -> Option<Arc<Node>> {
+        let opaque;
+        let container = if container.opacity_mask.is_some() || container.opacity_picture.is_some() {
+            self.note(Warning::Lenses);
+            opaque = cd::Shape { opacity_mask: None, opacity_picture: None, opacity: 1.0, blend: cd::Blend::Normal, ..container.clone() };
+            &opaque
+        } else {
+            container
+        };
+        // A clipping path's stroke paints over the clipped objects, so an outline
+        // behind the fill becomes a shape of its own below the clipping group, the
+        // two in a group of their own.
+        let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
+        let clip = if behind {
+            self.grouped(|b| b.shape(&cd::Shape { outline: None, ..container.clone() }, to_doc, true))
+        } else {
+            self.grouped(|b| b.shape(container, to_doc, true))
+        };
+        let mut children = vec![clip?];
+        let dropped = (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out);
+        children.extend(self.objects_at(objects, to_doc, depth + 1));
+        if children.len() == 1 && dropped != (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out) {
+            self.frames_emptied = true;
+        }
+        // The outline takes its room after the clipped objects. `container` has no graded
+        // transparency here, so its outline takes none.
+        let outline = if behind {
+            let only = cd::Shape { fill: None, fountain: None, tiles: None, vector_tiles: None, ..container.clone() };
+            self.grouped(|b| b.shape(&only, to_doc, false))
+        } else {
+            None
+        };
+        let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
+        // A see-through container's fill knocks out the outline behind it, so the two
+        // parts do not add up their transparency where they overlap; the clipped
+        // objects inside still combine as usual.
+        let knock = outline.is_some() && (container.opacity < 1.0 || container.blend != cd::Blend::Normal);
+        if knock {
+            group.knockout = Knockout::Off;
+        }
+        let group = Arc::new(group);
+        // The container's flags hide or lock the whole clipping group.
+        let whole = match outline {
+            Some(outline) => {
+                let children = vec![outline, group];
+                let mut pair = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false });
+                if knock {
+                    pair.knockout = Knockout::On;
+                }
+                Arc::new(pair)
+            }
+            None => group,
+        };
+        Some(with_flags(whole, container.flags))
     }
 
     /// Makes a group if it has children and fits in the document.
@@ -385,46 +481,45 @@ impl Builder {
         // Without the winding flag, a curve of several subpaths is filled with holes where they
         // overlap: VectorCraft's own choice of rule for it.
         let rule = if s.nonzero { FillRule::NonZero } else { FillRule::EvenOdd };
-        // A graded object transparency becomes an editable opacity mask covering the object's
-        // painted area. A clipping container's own loda fades only its own fill and outline, so do
-        // not attach a mask to the clip path or to the objects it clips (R93).
-        let mask_path = if s.opacity_mask.is_some() && !clipping {
-            let bounds = path.control_bounds();
-            // The reach of the stroke as drawn: an outline of width 0 is a hairline.
-            let reach = items.iter().fold(0.0, |farthest: f64, item| match item {
-                AppearanceItem::Stroke(stroke) => farthest.max(stroke.reach()),
-                AppearanceItem::Fill(_) => farthest,
-            });
-            let margin = reach + 1.0;
-            bounds
-                .map(|b| b.inflate(margin, margin))
-                .filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
-                .map(|b| PathData::from_bezpath(&b.to_path(0.1)))
-        } else {
-            None
-        };
-        let mask = if s.opacity_mask.is_some() {
-            if clipping {
-                self.note(Warning::Lenses);
-                None
-            } else {
-                let art = mask_path.as_ref().and_then(|mask_path| s.opacity_mask.as_ref().and_then(|mask| self.opacity_mask_art(mask, mask_path, m)));
-                if art.is_none() {
-                    self.note(Warning::Lenses);
-                }
-                art
-            }
-        } else {
-            None
-        };
+        // A clipping container's own loda fades only its own fill and outline, so do not attach a
+        // mask to the clip path or to the objects it clips (R93).
+        let graded = s.opacity_mask.is_some() || s.opacity_picture.is_some();
+        let mask = if graded && !clipping { self.graded_transparency(s, &path, &items, m) } else { None };
+        let dropped_mask = graded && mask.is_none();
+        if dropped_mask {
+            self.note(Warning::Lenses);
+        }
         let mut n = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule, live: live.map(Box::new), clipping, guide: false });
         n.appearance = Appearance { items, ..Appearance::default() }.into();
         if let Some(art) = mask {
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         }
-        n.opacity = if s.opacity.is_finite() { s.opacity.clamp(0.0, 1.0) } else { 1.0 };
-        n.blend = blend(s.blend);
+        if !dropped_mask {
+            n.opacity = if s.opacity.is_finite() { s.opacity.clamp(0.0, 1.0) } else { 1.0 };
+            n.blend = blend(s.blend);
+        }
         Some(Arc::new(n))
+    }
+
+    /// The art of the editable opacity mask for the graded transparency of `s`, covering what `items`
+    /// paint on `path`. `None` when it can't be made.
+    fn graded_transparency(&mut self, s: &cd::Shape, path: &PathData, items: &[AppearanceItem], m: Affine) -> Option<Node> {
+        // The reach of the stroke as drawn: an outline of width 0 is a hairline.
+        let reach = items.iter().fold(0.0, |farthest: f64, item| match item {
+            AppearanceItem::Stroke(stroke) => farthest.max(stroke.reach()),
+            AppearanceItem::Fill(_) => farthest,
+        });
+        let margin = reach + 1.0;
+        let b = path.control_bounds()?.inflate(margin, margin);
+        if ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD) {
+            return None;
+        }
+        let mask_path = PathData::from_bezpath(&b.to_path(0.1));
+        match (&s.opacity_mask, &s.opacity_picture) {
+            (Some(mask), _) => self.opacity_mask_art(mask, &mask_path, m),
+            (None, Some(picture)) => self.opacity_picture_art(picture, &mask_path, m),
+            (None, None) => None,
+        }
     }
 
     /// A version 13–15 graded transparency as editable mask art (R93, R94): a grayscale mask in the
@@ -621,7 +716,7 @@ impl Builder {
     /// A guideline through `at` (document space) at `angle` degrees counterclockwise, as a guide
     /// path from edge to edge of the page `rect`, so it moves with the page's artboard. A
     /// guideline that misses the page runs through `at` for the page's diagonal each way. A
-    /// `hidden` one goes with the hidden guides.
+    /// `hidden` one goes with the hidden guides, without taking room yet.
     pub(super) fn angled_guide(&mut self, at: Point, angle: f64, rect: Rect, hidden: bool) {
         let (s, c) = angle.to_radians().sin_cos();
         // The document's y axis points down.
@@ -641,7 +736,7 @@ impl Builder {
             self.note(Warning::TooDeep);
             return;
         }
-        if !self.take_room(path.anchor_count(), 1) {
+        if !hidden && !self.take_room(path.anchor_count(), 1) {
             return;
         }
         let n = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: true });
@@ -790,7 +885,26 @@ fn live_rect(w: f64, h: f64, radii: [f64; 4], m: Affine) -> Option<(PathData, Op
 
 /// Whether every control point of `path` is finite and within `MAX_COORD` of the origin.
 pub(super) fn in_range(path: &PathData) -> bool {
-    path.control_bounds().is_some_and(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
+    path.control_bounds().is_some_and(bounds_in_range)
+}
+
+/// Whether every edge of `r` is finite and within `MAX_COORD` of the origin.
+fn bounds_in_range(r: Rect) -> bool {
+    [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD)
+}
+
+/// Whether every one of `objects`, the curves and groups of curves a `.cmx` file is written with, is
+/// [`in_range`] where `to_doc`, the place of their page, maps what the file holds of it, as
+/// [`Builder::objects`] needs it to keep them.
+pub(super) fn all_written_in_range(objects: &[cd::Object], to_doc: Affine) -> bool {
+    objects.iter().all(|o| match o {
+        cd::Object::Shape(s) => outline_of(&s.geometry, affine(&s.matrix)).and_then(|(path, _)| path.control_bounds()).is_none_or(|r| {
+            let written = Rect::new(as_written(r.x0), as_written(r.y0), as_written(r.x1), as_written(r.y1));
+            bounds_in_range(to_doc.transform_rect_bbox(written))
+        }),
+        cd::Object::Group { objects, .. } | cd::Object::Clip { objects, .. } => all_written_in_range(objects, to_doc),
+        cd::Object::Image(_) | cd::Object::Text(_) => true,
+    })
 }
 
 #[cfg(test)]
@@ -820,6 +934,7 @@ mod tests {
                 guides: vec![],
                 warnings: vec![],
                 left_out: Default::default(),
+                open_curves_filled: None,
             };
             let doc = Builder::new().document(&d);
             let swatch = doc.swatches.iter().find(|s| s.name == "Red ink").unwrap();
@@ -863,6 +978,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         assert!(Document::new(612.0, 792.0).swatches.iter().any(|s| s.name == "Black" && !s.spot));
         let doc = Builder::new().document(&d);
@@ -900,6 +1016,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         }
     }
 
@@ -926,7 +1043,16 @@ mod tests {
         let max = super::super::MAX_SPOTS;
         let links = |spots: usize| {
             let d = filled((0..spots).map(|i| ink(i, 0.5)));
-            let (doc, warnings, _) = super::super::build(&d, super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT, None);
+            let (doc, warnings, _) = super::super::build(
+                &d,
+                (&[], &[]),
+                super::super::Portion::default(),
+                super::super::note,
+                super::super::PAGES_CUT,
+                super::super::BITMAPS_CUT,
+                None,
+            )
+            .unwrap();
             let names: HashSet<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
             let layer = doc.layers.first().unwrap().children().unwrap();
             let mut plain = 0;
@@ -989,6 +1115,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let mut b = Builder::new();
         b.copies_left = 1000;
@@ -1026,6 +1153,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let mut b = Builder::new();
         b.copies_left = 1000;
@@ -1100,6 +1228,7 @@ mod tests {
                 guides: vec![cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 90.0, hidden }],
                 warnings: vec![],
                 left_out: Default::default(),
+                open_curves_filled: None,
             };
             let doc = Builder::new().document(&d);
             doc.layers
@@ -1128,6 +1257,7 @@ mod tests {
             guides: vec![cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 45.0, hidden: false }],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let mut b = Builder::new();
         let doc = b.document(&d);
@@ -1202,6 +1332,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let doc = Builder::new().document(&drawing(vec![vec![layer(cd::Flags::default(), objects)]]));
         let kids = doc.layers[0].children().unwrap();

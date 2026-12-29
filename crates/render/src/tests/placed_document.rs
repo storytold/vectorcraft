@@ -2479,6 +2479,40 @@ fn separations_preview_proofs_the_pattern_fills_of_placed_art_made_by_an_effect(
     }
 }
 
+/// A Warp on a placed document separates the geometry it draws in the same inks as the original.
+#[test]
+fn separations_preview_proofs_the_inks_in_warped_placed_art() {
+    let _serial = serial();
+    let mut file = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    file.layers.clear();
+    let path = |id, rect, color| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::basic(Paint::solid(color), Paint::None, 0.0)));
+    let art = vec![
+        path(1, Rect::new(0.0, 0.0, 18.0, 20.0), Color::cmyk(1.0, 0.0, 0.0, 0.0)),
+        path(2, Rect::new(22.0, 0.0, 40.0, 20.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)),
+    ];
+    let process = cmyk_host("warped-process-inks", (file, Node::group(NodeId(0), art), Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let spot = cmyk_host("warped-spot-ink", spot_page("Brand Ink"));
+    for (original, plates) in [(&process, &["Cyan", "Magenta", "Black"][..]), (&spot, &["Brand Ink", "Black"][..])] {
+        let mut d = original.clone();
+        d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+            id: "warp.arc".into(),
+            params: serde_json::json!({"bend": 10}),
+            visible: true,
+        });
+        let (mut warped, mut plain) = (Renderer::new(), Renderer::new());
+        for &plate in plates {
+            let _reads = original.use_prepared_placed_reads();
+            let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+            let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+            let expected = plain.render(original, 100, 100, Affine::IDENTITY, &opts);
+            let drawn = warped.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            for x in [30, 70] {
+                assert_eq!(drawn.pixel(x, 30), expected.pixel(x, 30), "sample {x} on the {plate} plate");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_pathfinder_groups_bounds_contain_the_placed_box_before_its_file_is_read() {
     let _serial = serial();
@@ -3635,6 +3669,29 @@ fn a_bitmap_smooths_its_images_when_the_frame_does() {
     assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
     assert_eq!(greys(false), 0, "not smoothed again: the smoothed bitmap is not shown");
     assert_eq!(placed_document::scheduled("checker-1"), 2, "one for each");
+}
+
+/// A placed file's bitmap shows pure CMYK black as the frame does (Appearance of Black › On
+/// Screen): as RGB black with rich black, else through the CMYK profile. Frames with and without
+/// rich black ask for bitmaps of their own.
+#[test]
+fn a_bitmap_shows_pure_black_as_the_frame_does() {
+    let _serial = serial();
+    let d = doc_with("rich-black-1", b"black-plate");
+    let black = |rich_black: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, rich_black, ..Default::default() };
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        settle();
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30)
+    };
+    let accurate = Color::cmyk(0.0, 0.0, 0.0, 1.0).to_rgba8(1.0);
+    assert!(accurate[0] > 10, "the profile's black is a dark gray: {accurate:?}");
+    for (rich_black, want) in [(true, [0, 0, 0, 255]), (false, accurate), (true, [0, 0, 0, 255])] {
+        let got = black(rich_black);
+        let off = got.iter().zip(want).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(off <= Some(1), "rich black {rich_black}: {got:?} for {want:?}");
+    }
+    assert_eq!(placed_document::scheduled("rich-black-1"), 2, "one for each");
 }
 
 /// On screen, a placed document whose file uses a plug-in shows a bitmap made again once that

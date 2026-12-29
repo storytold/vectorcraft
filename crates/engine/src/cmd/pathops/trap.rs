@@ -52,7 +52,7 @@ impl Step {
             clear: n.opacity <= 0.0,
             closed: group && stay_outside(n),
             fixed: !group,
-            clip: n.children().filter(|_| n.clips()).and_then(|c| c.first()).cloned(),
+            clip: n.clipping_path().cloned(),
             clip_paint: n.clip_paint_bounds().is_some(),
             combined: false,
         }
@@ -83,7 +83,7 @@ fn trap_source(d: &Document, n: &Node, (path, rule): (&PathData, FillRule)) -> T
             g.pin(t.local_bounds());
             g.transform(t.xf);
         }
-        (NodeKind::Text(t), Paint::Pattern { xf, .. }) => *xf = t.xf * *xf,
+        (NodeKind::Text(t), Paint::Pattern { xf, .. }) => *xf = vectorcraft_doc::pattern::moved_placement(t.xf, *xf),
         (_, Paint::Gradient(g)) => {
             if let Some(bounds) = path.bounds() {
                 g.pin(bounds);

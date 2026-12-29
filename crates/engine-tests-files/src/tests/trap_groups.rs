@@ -49,7 +49,7 @@ fn the_traps_of_a_clip_group_are_clipped_and_as_see_through_as_the_group() {
 
     let new = trap(&mut s, &[group]);
     assert_eq!(top(&s), [group], "nothing is added outside the clip group");
-    assert_eq!(members(&s, group), [mask, yellow, blue, new[0]], "above the topmost member");
+    assert_eq!(members(&s, group), [yellow, blue, new[0], mask], "above the topmost member, under the clipping path");
     let strip = traps(&s, new[0]);
     assert_eq!(strip.len(), 1);
     assert_eq!(strip[0].opacity, 1.0, "the group's opacity applies once");
@@ -61,7 +61,7 @@ fn the_traps_of_a_clip_group_are_clipped_and_as_see_through_as_the_group() {
     assert_ne!(after.pixel(52, 50), before.pixel(52, 50));
 
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(members(&s, group), [mask, yellow, blue]);
+    assert_eq!(members(&s, group), [yellow, blue, mask]);
 }
 
 /// Members selected on their own get their traps in the clip group too, and above the see-through
@@ -77,7 +77,7 @@ fn traps_of_selected_members_go_in_the_clip_group_around_them() {
 
     let new = trap(&mut s, &[yellow, blue]);
     assert_eq!(top(&s), [group]);
-    assert_eq!(members(&s, group), [mask, blue, faint, new[0]]);
+    assert_eq!(members(&s, group), [blue, faint, new[0], mask]);
     assert_eq!(members(&s, faint), [yellow]);
     assert_eq!(traps(&s, new[0])[0].opacity, 0.25);
 }
@@ -95,7 +95,7 @@ fn traps_across_the_edge_of_a_clip_group_follow_its_clipping_path() {
 
     let new = trap(&mut s, &[ground, group]);
     assert_eq!(new.len(), 2, "one group of traps inside the clip group and one above it");
-    assert_eq!(members(&s, group), [mask, yellow, red, new[0]]);
+    assert_eq!(members(&s, group), [yellow, red, new[0], mask]);
     assert_eq!(top(&s), [ground, group, new[1]]);
     assert_eq!(history(&s).0, undo + 1);
     let inner = traps(&s, new[0]);
@@ -147,7 +147,7 @@ fn art_in_front_of_a_clip_group_leaves_the_traps_inside_it_whole() {
     let front = rect(&mut s, Rect::new(10.0, 50.0, 90.0, 90.0), RED);
 
     let new = trap(&mut s, &[group, front]);
-    assert_eq!(members(&s, group), [mask, art[0], art[1], new[0]]);
+    assert_eq!(members(&s, group), [art[0], art[1], new[0], mask]);
     let inner = traps(&s, new[0]);
     assert_eq!(inner.len(), 1);
     assert_whole(&inner[0]);
@@ -167,8 +167,8 @@ fn traps_in_nested_clip_groups_are_cut_by_the_clipping_paths_they_are_outside_of
     let new = trap(&mut s, &[outer]);
     assert_eq!(new.len(), 2);
     assert_eq!(top(&s), [outer]);
-    assert_eq!(members(&s, inner), [mask, art[0], art[1], new[0]]);
-    assert_eq!(members(&s, outer), [window, ground, inner, new[1]]);
+    assert_eq!(members(&s, inner), [art[0], art[1], new[0], mask]);
+    assert_eq!(members(&s, outer), [ground, inner, new[1], window]);
     let strip = traps(&s, new[0]);
     assert_eq!(strip.len(), 1);
     assert_whole(&strip[0]);

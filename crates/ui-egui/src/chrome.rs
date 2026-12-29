@@ -130,13 +130,9 @@ impl Trailing {
     }
 }
 
-/// The start of the bar: the brand mark (the OS draws its own icon in a native frame), the ArtCraft mark, Home and the
-/// menus.
+/// The start of the bar in every window frame: the brand mark, the ArtCraft mark, Home and the menus.
 fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
-    if !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native) {
-        let image = || (*brand::image()).clone();
-        Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, image).show(ui);
-    }
+    Picture::sized(tl!("VectorCraft"), brand::BRAND_KEY, brand::image_at).show(ui);
     // A `Picture` takes no click, so the mark is the icon of a button.
     let about = tl!("About VectorCraft");
     let mark = IconButton::new(IconSpec::glyph(&brand::ARTCRAFT_MARK)).label(about).tooltip(about).glyphs(GlyphRole::ToolRail).show(ui);
@@ -412,6 +408,7 @@ mod slot_tests {
     /// version, so the bar is drawn again.
     #[test]
     fn the_control_slot_reads_the_selection_options() {
+        let _steady = crate::testing::steady_inputs();
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.select_tool("selection");
@@ -440,6 +437,7 @@ mod slot_tests {
     fn the_control_slot_reads_the_interface_language() {
         use crate::i18n::{Lang, LangExt as _, in_language};
 
+        let _steady = crate::testing::steady_inputs();
         let german = Lang::from_code("de").expect("German is bundled");
         for document in [false, true] {
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());

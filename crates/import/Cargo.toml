@@ -39,7 +39,6 @@ vectorcraft-engine-base = { workspace = true }
 vectorcraft-freehand = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
-vectorcraft-zip = { workspace = true }
 flate2 = { workspace = true }
 image = { workspace = true }
 jxl-color = { workspace = true }
@@ -72,7 +71,10 @@ vectorcraft-zip = { workspace = true, features = ["test-access"] }
 craft-cdr = { workspace = true, features = ["synth"] }
 # The PNG files of the FreeHand tests.
 crc32fast = { workspace = true }
-# JPEG XL files for the `.jxl` tests.
+# Files on disk for the tests of the readers that take parts of them.
+tempfile = "3"
+# JPEG XL files for the `.jxl` tests. craft-jxl writes the ones with an ICC profile.
+craft-jxl = { workspace = true }
 zune-core = { workspace = true }
 zune-jpegxl = { workspace = true }
 

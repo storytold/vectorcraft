@@ -1,6 +1,6 @@
 //! Edit → Transparency Flattener Presets: every preset in a list (built-in ones in brackets, read
-//! only) with the selected one's name and options beside it, edited in place on saved presets
-//! (`flattener.presets.save`); New (a copy of the selected preset), Delete, Import… and Export…
+//! only) with the selected one's name and options beside it, or under it where the window is too
+//! narrow, edited in place on saved presets (`flattener.presets.save`); New (a copy of the selected preset), Delete, Import… and Export…
 //! (the selected preset) under the list. Close keeps everything: each change is saved at once.
 //!
 //! Fields: `selected` (a preset's name), then the selected preset's `name` and option keys
@@ -31,10 +31,11 @@ pub(crate) static SOURCE: Source = Source {
     run,
 };
 
-/// Open the presets manager on `selected` (default: the first preset), showing its name and options.
-pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
-    let first = FlattenOptions::preset_label(FlattenOptions::PRESETS[0]).unwrap_or_default();
-    preset_manager::open(app, &SOURCE, selected.unwrap_or(first));
+/// Open on a preset name or built-in ID in `selected`. An omitted selection opens the first preset.
+pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) -> Result<(), String> {
+    let selected = selected.unwrap_or(FlattenOptions::PRESETS[0]);
+    let preset = app.session().flattener_preset(selected).ok_or_else(|| preset_manager::no_preset(selected))?;
+    preset_manager::open(app, &SOURCE, &preset.name)
 }
 
 /// The presets, the built-in ones first.
@@ -98,6 +99,13 @@ fn run(app: &mut VectorcraftApp, event: &ManagerEvent, current: &str) -> Result<
         // A new name that is taken or a built-in one is refused by the command.
         ManagerEvent::Rename(name) if name.trim() == current => Ok(None),
         ManagerEvent::Rename(name) => Ok(select(app.run("flattener.presets.save", json!({ "name": current, "newName": name }))?)),
+        ManagerEvent::SetOption(key, value) => {
+            if !app.session().prefs.flattener_presets.iter().any(|preset| preset.name == current) {
+                return Err(preset_manager::no_preset(current));
+            }
+            app.run("flattener.presets.save", json!({ "name": current, "options": { (key): value } }))?;
+            Ok(None)
+        }
         ManagerEvent::Edited(fields) => {
             let Some((preset, false)) = find(app, current) else { return Ok(None) };
             let params = flatten::option_params(&[], "");

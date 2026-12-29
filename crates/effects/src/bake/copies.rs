@@ -20,8 +20,8 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::{
-    BLEND_STEPS_LOST, DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT,
-    blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
+    ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES,
+    REPEATER_LEFT, blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
 use crate::adjust::{adjust_noting_images, forget_shared_copies};
 use crate::group::{draws, has_plain_group_paint, member_shapes};
@@ -180,22 +180,27 @@ fn holds_members(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
         && !n.is_compound_shape()
         && !needs_own_bake(n)
-        && !(n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| copies_art(clip)))
+        && n.clipping_path().is_none_or(|clip| !copies_art(clip))
 }
 
 /// What the bakes of one document have spent of their limits so far, how many groups lost their
-/// effects in them ([`super::group_effects_left_out`]), and which blends were baked key by key
-/// ([`super::blend_steps_left_out`]): how many, and the ids of those after an earlier count.
+/// effects in them ([`super::group_effects_left_out`]) and how many symbol instances and live objects were
+/// left as they are ([`super::art_left_out`]), and which blends were baked key by key
+/// ([`super::blend_steps_left_out`]): how many, and the ids of those after an earlier count. Also whether
+/// the limit on the art of instances has refused what is being baked ([`super::made::instance_refused`]).
 pub(crate) struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
     effects_lost: u64,
+    art_lost: u64,
     steps_lost: u64,
     lost_since: (u64, Vec<NodeId>),
     nested: u64,
     nested_dropped: u64,
     placed: u64,
     dropped: u64,
+    made: super::made::Counts,
+    refused: bool,
 }
 
 impl Spent {
@@ -204,12 +209,15 @@ impl Spent {
             repeaters: REPEATER_LEFT.get(),
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
+            art_lost: ART_LOST.get(),
             steps_lost: blend_steps_left_out(),
             lost_since: (blend_steps_left_out(), vec![]),
             nested: NESTED_NODES.get(),
             nested_dropped: NESTED_DROPPED.get(),
             placed: PLACED_NODES.get(),
             dropped: DROPPED_NODES.get(),
+            made: super::made::Counts::now(),
+            refused: super::made::instance_refused(),
         }
     }
 
@@ -224,6 +232,7 @@ impl Spent {
         REPEATER_LEFT.set(self.repeaters);
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
+        ART_LOST.set(self.art_lost);
         BLEND_STEPS_LOST.with_borrow_mut(|lost| {
             lost.forget_since(self.lost_since.0);
             self.lost_since.1.iter().for_each(|id| lost.add(*id));
@@ -234,6 +243,8 @@ impl Spent {
         NESTED_DROPPED.set(self.nested_dropped);
         PLACED_NODES.set(self.placed);
         DROPPED_NODES.set(self.dropped);
+        self.made.put_back();
+        super::made::set_instance_refused(self.refused);
     }
 }
 
@@ -293,16 +304,16 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
             NodeKind::Text(_) => 0,
             _ => own.saturating_sub(paint_lines(art)),
         };
-        let clips = art.clips();
+        let clip_at = art.clipping_path_index();
         // A path, a compound path with its members, a compound shape and type with outlines are one shape each.
         let whole = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || art.is_compound_shape();
         let mut shapes = usize::from(whole && (!matches!(art.kind, NodeKind::Text(_)) || shape > 0));
         let group_paint = has_plain_group_paint(art);
         let separated = art.clip_paint_bounds();
         for (i, c) in art.children().into_iter().flatten().enumerate() {
-            // A clip group's shape is that of its clipping path, its first member. Paint separated from
-            // a clipping path is no part of the group's shape.
-            let shown = if clips { i == 0 } else { separated.is_none_or(|bounds| !bounds.excludes_node(c)) };
+            // A clip group's shape is that of its clipping path. Paint separated from a clipping path is
+            // no part of the group's shape.
+            let shown = clip_at.map_or_else(|| separated.is_none_or(|bounds| !bounds.excludes_node(c)), |at| at == i);
             let before = *total;
             let (member, members) = add(doc, c, instances, most, total, (painted || group_paint) && shown);
             // The art in place of an instance counted its mask alone.
@@ -313,7 +324,7 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
                 shape = shape.saturating_add(member);
                 if !whole {
                     // The members of a clipping path clip as one region.
-                    shapes = shapes.saturating_add(if clips { members.min(1) } else { members });
+                    shapes = shapes.saturating_add(if clip_at.is_some() { members.min(1) } else { members });
                 }
             }
         }
@@ -413,9 +424,9 @@ fn noting_images<T>(d: &mut Document, bake: impl FnOnce(&mut Document) -> T) -> 
 
 /// `n` recolored by its adjustments in `d` ([`crate::adjust_in_document`]). The images that this adds
 /// are noted for the bake of `d` around it ([`ImageAdditions`]).
-pub(super) fn adjusted(d: &mut Document, n: &Node) -> Option<Node> {
+pub(super) fn adjusted(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> Option<Node> {
     let doc = std::ptr::from_ref::<Document>(d);
-    adjust_noting_images(d, n, None, &mut |key| {
+    adjust_noting_images(d, n, symbol_art, &mut |key| {
         ADDED_IMAGES.with_borrow_mut(|bakes| {
             if let Some(added) = bakes.iter_mut().rfind(|added| std::ptr::eq(added.doc, doc)) {
                 added.keys.insert(key.to_owned());
