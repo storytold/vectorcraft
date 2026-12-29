@@ -9068,8 +9068,10 @@ fn a_rasterize_image_has_room_for_letters_in_copies_and_inline_symbols() {
     let members = d.layers[0].children().unwrap()[0].children().unwrap().clone();
     let (bar, square) = (Arc::clone(&members[0]), Arc::clone(&members[1]));
     let copies = repeated(&mut d, Arc::clone(&bar), 20.0);
-    // The step has the baseline 40, between those of the two keys.
-    let steps = blended(&mut d, moved_by(&bar, 0.0, -10.0), moved_by(&bar, 0.0, 10.0));
+    // The step has the baseline 40, between those of the two keys. The type box of the upper key starts
+    // 30.15 pt above its baseline, on the page, so the image starts at the page corner and its pixels are
+    // those of the page.
+    let steps = blended(&mut d, moved_by(&bar, 0.0, -9.0), moved_by(&bar, 0.0, 9.0));
     // The symbol's art starts at 0, 2.6 pt before the bar in it. The type puts the art at 10, at the
     // art's own size: the characters are as large as the art is high. The bar at 12.6 ends at
     // 21 23/30. It is drawn at 13, up to 22 1/6.
