@@ -4800,8 +4800,9 @@ has no editable gradient with an annotator.
 
 Native VectorCraft files keep the settings editable. SVG, PDF and EPS export their appearance
 as images and report the conversion. PDF 1.3 clips an opaque contour image to the
-outline of what the gradient paints, so narrow parts stay. An outward gradient on a shape of more than 1,024 path
-elements is clipped to the samples that are at least half covered, with a warning.
+outline of what the gradient paints, so narrow parts stay. An outward gradient is clipped to the samples that are at least half
+covered, with a warning, when the shape has more than 1,024 path elements, or its outer edge has more than 65,000 or
+cannot be worked out.
 PDF 1.3 requires flattening if a covered contour sample has ramp opacity below 100% or
 a solid fallback uses a translucent first stop. Zero-opacity paint rows are skipped.
 Editable `.ai` and metafile exports report their flat-color fallback.

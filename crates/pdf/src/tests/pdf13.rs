@@ -250,7 +250,8 @@ fn pdf13_contour_keeps_parts_narrower_than_half_a_cell() {
         // At a cell a point, the column takes 0.2 of a cell, and 0.4 with the outward ramp.
         let mut shape = shapes::rectangle(Rect::new(10.2, 20.0, 10.4, 80.0));
         shape.subpaths.extend(shapes::rectangle(Rect::new(40.0, 20.0, 80.0, 80.0)).subpaths);
-        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)];
+        // In red, a sample that the shape does not cover shows if it has another color.
+        let stops = [0.0, 1.0].map(|offset| GradientStop::new(offset, Color::rgb(1.0, 0.0, 0.0))).to_vec();
         let mut paint = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
         paint.contour = Some(ContourGradient { direction, distance: 0.1, ..Default::default() });
         let node = Node::path(d.alloc_id(), shape, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
@@ -259,9 +260,9 @@ fn pdf13_contour_keeps_parts_narrower_than_half_a_cell() {
         let result = export_with_report(&d, &options(json!({"compatibility": "1.3"}))).unwrap();
         assert!(!result.warnings.iter().any(|w| w.contains("hard raster edges")), "{:?}", result.warnings);
         let page = vectorcraft_testkit::raster::render_artboard(&import(&result.bytes).unwrap());
-        let [column, beside, square] = [10, 25, 60].map(|x| page.over_white(x, 50)[0]);
-        assert!(square < 10 && beside == 255, "{direction:?}: {square}, {beside}");
-        assert!(column < 230, "{direction:?}: the column shows as {column}");
+        let [column, beside, square] = [10, 25, 60].map(|x| page.over_white(x, 50));
+        assert!(square[1] < 10 && beside == [255; 3], "{direction:?}: {square:?}, {beside:?}");
+        assert!(column[0] > 240 && column[1] < 230, "{direction:?}: the column shows as {column:?}");
     }
 }
 

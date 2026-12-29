@@ -1,12 +1,15 @@
 //! The inks that a piece of a gradient mesh mixes, kept for separations of art baked from the mesh.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use vectorcraft_color::{Color, Paint};
 
+use super::{AppearanceItem, FillLayer};
 use crate::live::GradientMesh;
+use crate::node::{Node, NodeId, NodeKind};
 
 /// The color of a corner of a mesh patch, the swatch it is linked to, and its tint.
 pub type MeshCorner = (Color, Option<String>, f32);
@@ -110,6 +113,47 @@ impl Cutting {
         if let Some(cut) = self.cut {
             cut.colors.get_or_init(|| self.colors);
         }
+    }
+}
+
+/// Recolor the art of `n` with `recolor`, which is also given the meshes that its pieces come from
+/// ([`MeshSource`]): the pieces then name their mesh in its new colors.
+pub fn recolor_with_mesh_sources(n: &mut Node, recolor: impl Fn(&mut Node)) {
+    let mut kept = false;
+    n.walk(&mut |c| kept |= c.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.mesh_source.is_some())));
+    if !kept {
+        return recolor(n);
+    }
+    visit_mesh_sources(n, &mut |fill, source| source.of(&fill.paint).is_some().then_some(source));
+    recolor(n);
+    // The meshes in their new colors, by the address of the old one, which is held so that no other gets it.
+    let mut cuts: HashMap<usize, (Arc<CutMesh>, Cutting)> = HashMap::new();
+    visit_mesh_sources(n, &mut |fill, source| {
+        let (_, cutting) = cuts.entry(Arc::as_ptr(&source.cut).addr()).or_insert_with(|| {
+            let mut art = Node::new(NodeId(0), NodeKind::Mesh(source.cut.mesh.clone()));
+            recolor(&mut art);
+            let cut = match art.kind {
+                NodeKind::Mesh(mesh) => Some(Arc::new(CutMesh { mesh, colors: OnceLock::new() })),
+                _ => None,
+            };
+            (Arc::clone(&source.cut), Cutting { cut, colors: vec![] })
+        });
+        cutting.piece(&fill.paint, fill.opacity)
+    });
+    cuts.into_values().for_each(|(_, cutting)| cutting.finish());
+}
+
+/// Give the source of each mesh piece in `n` to `change`, and keep the one it returns.
+fn visit_mesh_sources(n: &mut Node, change: &mut dyn FnMut(&FillLayer, Arc<MeshSource>) -> Option<Arc<MeshSource>>) {
+    for item in &mut n.appearance.items {
+        if let AppearanceItem::Fill(fill) = item
+            && let Some(source) = fill.mesh_source.take()
+        {
+            fill.mesh_source = change(fill, source);
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        visit_mesh_sources(Arc::make_mut(c), change);
     }
 }
 

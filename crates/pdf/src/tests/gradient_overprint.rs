@@ -784,6 +784,49 @@ fn the_pieces_of_a_mesh_in_other_live_art_knock_out() {
     }
 }
 
+/// A geometry effect cuts a mesh into pieces before the page is written. In the tiles of an overprinting fill
+/// they set the plates of the whole mesh, in an exported file and on composite printed pages. A page for In-RIP
+/// Separations converts the colors of an RGB document to CMYK after the mesh is cut.
+#[test]
+fn the_pieces_that_an_effect_cuts_a_mesh_into_set_the_plates_of_the_whole_mesh() {
+    let tiled = |mode: ColorMode, left: Color, right: Color| {
+        let mut art = two_patches(&Paint::solid(left), &Paint::solid(right), 1.0);
+        let params = serde_json::json!({"moveH": 5.0});
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let mut d = magenta(mode);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 20.0), ..PatternDef::new("Tile", vec![Arc::new(art)]) });
+        add_overprinting(&mut d, pattern_paint("Tile"));
+        d
+    };
+    let print = |d: &Document, output: serde_json::Value| {
+        let settings = serde_json::from_value(serde_json::json!({"output": output})).unwrap();
+        crate::print(d, &crate::PrintOptions { settings, uncompressed: true, ..Default::default() }).unwrap().bytes
+    };
+    let printed = |d: &Document, mode: &str| print(d, serde_json::json!({"mode": mode}));
+
+    // With Overprint Black, the black pieces leave the cyan below them as it is.
+    let d = tiled(ColorMode::Cmyk, Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 }, CYAN);
+    for black in [true, false] {
+        let bytes = print(&d, serde_json::json!({"mode": "inRipSeparations", "overprintBlack": black}));
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Black"]), "overprint black: {black}: {pdf}");
+        assert_eq!(pdf.contains("0 0 0 1 k"), black, "overprint black: {black}: {pdf}");
+    }
+
+    let bytes = printed(&tiled(ColorMode::Rgb, Color::WHITE, Color::rgb(0.0, 1.0, 1.0)), "inRipSeparations");
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(device_n_inks(&pdf).len(), 1, "converted: {pdf}");
+    assert!(!pdf.contains("0 0 0 0 k"), "converted: {pdf}");
+
+    let d = tiled(ColorMode::Cmyk, NONE, CYAN);
+    let exported = export_with_report(&d, &options()).unwrap().bytes;
+    for (case, bytes) in [("exported", exported), ("composite", printed(&d, "composite")), ("in-RIP", printed(&d, "inRipSeparations"))] {
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan"]), "{case}: {pdf}");
+        assert!(!pdf.contains(" 0 0 0 k"), "{case}: no white or cyan piece in DeviceCMYK: {pdf}");
+    }
+}
+
 /// The pieces of a mesh share one DeviceN space, which is worked out for the mesh and not for each piece.
 #[test]
 fn the_pieces_of_a_mesh_share_a_space_that_is_worked_out_once() {

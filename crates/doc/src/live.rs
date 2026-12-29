@@ -1640,6 +1640,38 @@ mod tests {
         assert!(crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)).is_empty(), "malformed meshes have no sources");
     }
 
+    /// Pieces recolored with their mesh name it in its new colors. One that had another color before does not.
+    #[test]
+    fn recolored_mesh_pieces_name_their_mesh_in_its_new_colors() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::WHITE, MeshAppearance::Flat, 0.0).unwrap();
+        m.points[0].color = Color::BLACK;
+        let mut pieces = crate::with_mesh_sources(|| mesh_quad_nodes(&m, 8));
+        assert!(pieces.len() > 2);
+        pieces[0].appearance.fill_mut().unwrap().paint = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let mut art = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
+        crate::recolor_with_mesh_sources(&mut art, |n| {
+            crate::inks::visit_node_colors(n, &mut |c, _, _, _| {
+                let Color::Rgb { r, .. } = *c else { panic!("{c:?} is no RGB color") };
+                *c = Color::gray(1.0 - r);
+            });
+        });
+        let source = |n: &Node| {
+            let fill = n.appearance.fill().unwrap();
+            fill.mesh_source.as_ref().and_then(|s| s.of(&fill.paint)).cloned()
+        };
+        let (first, others) = art.children().unwrap().split_first().unwrap();
+        assert!(source(first).is_none());
+        let cut = source(&others[0]).unwrap();
+        let colors: Vec<Color> = cut.mesh.points.iter().map(|p| p.color).collect();
+        assert_eq!((colors[0], &colors[1..]), (Color::gray(1.0), &[Color::gray(0.0); 5][..]));
+        for n in others {
+            assert!(source(n).is_some_and(|other| Arc::ptr_eq(&other, &cut)), "one mesh for all pieces");
+            let color = n.appearance.fill().unwrap().paint.color().unwrap();
+            assert!(cut.colors().iter().any(|(own, _)| *own == color), "{color:?}");
+        }
+    }
+
     /// The pieces of a patch keep its corners and how much of each they show, during a separation and
     /// for swatches with a plate only. Two inks of one color are told apart, and nothing is saved.
     #[test]

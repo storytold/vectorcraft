@@ -13,9 +13,9 @@ use super::images::{printed_inks, process_image, tinted_color_len, tints_image};
 use super::nodes::PaintOverprint;
 use super::tile_inks::TileInks;
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Color, Exporter, GradientKind, HashSet, LinearGradient, Node, Paint, Path, RadialGradient, Rect,
-    SepColor, SeparationColorant, SeparationSpace, Shape, Size, SpreadMethod, Standard, Stop, StrokeLayer, Surface, SweepGradient, SymbolBoxes, Vec2,
-    cmyk, krilla, rgb,
+    Affine, AppearanceItem, BezPath, BlendMode, Color, Exporter, GradientKind, HashSet, LinearGradient, Paint, Path, RadialGradient, Rect, SepColor,
+    SeparationColorant, SeparationSpace, Shape, Size, SpreadMethod, Standard, Stop, StrokeLayer, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk,
+    krilla, rgb,
 };
 
 /// The warning for overprinting gradients that knock out.
@@ -919,11 +919,12 @@ impl Exporter<'_> {
 
     /// The paint of `fl`, the fill of a flat piece of an overprinting gradient mesh
     /// ([`vectorcraft_doc::FillLayer::mesh_source`]), in a DeviceN space of the plates of that mesh
-    /// ([`Self::mesh_plates`]). `None` for any other fill, for a piece that [`Self::solid`] writes on the
-    /// same plates or in RGB or Lab, and in PDF/A, where flat process colors set every process plate.
+    /// ([`Self::mesh_plates`]). `None` for any other fill, for a piece that overprints on its own, as black
+    /// ones do in a print job with Overprint Black, for one that [`Self::solid`] writes on the same plates or
+    /// in RGB or Lab, and in PDF/A, where flat process colors set every process plate.
     pub(super) fn mesh_piece_paint(&mut self, s: &Surface, fl: &vectorcraft_doc::FillLayer) -> Option<krilla::paint::Paint> {
         let cut = fl.mesh_source.as_ref()?.of(&fl.paint)?;
-        if !self.keeps_inks_below() || s.compositing().blends || self.out.standard == Standard::PdfA2b {
+        if fl.overprint || !self.keeps_inks_below() || s.compositing().blends || self.out.standard == Standard::PdfA2b {
             return None;
         }
         let state = [self.art_knocks_out(), self.shown_colors, self.unseen_art];
