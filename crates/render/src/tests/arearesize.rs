@@ -51,6 +51,7 @@ fn a_solid_color_stays_exact() {
     let px = vec![[12, 34, 56, 255]; 1000 * 7];
     let out = image(1000, 7, &px).area_resized(128, 3).unwrap();
     assert_eq!((out.width, out.height), (128, 3));
+    assert_eq!(out.pixels.as_chunks::<4>().0.len(), 128 * 3);
     assert!(out.pixels.as_chunks::<4>().0.iter().all(|p| *p == [12, 34, 56, 255]));
 }
 

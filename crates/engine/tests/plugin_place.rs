@@ -156,6 +156,84 @@ fn a_placing_importer_places_one_group_as_one_undo_step() {
     assert_eq!((&undone.3["layers"], &undone.3["history"]), (&before.3["layers"], &before.3["history"]));
 }
 
+#[test]
+fn a_placing_importer_reads_a_range_in_place_mode() {
+    let mut s = with_document();
+    let manifest = placing("test.place.parts", r#"["tpp"]"#).replace(r#""place":true"#, r#""place":true,"api":10,"readsParts":true"#);
+    let head = b"header";
+    // Look for the two overlapping halves of `"mode":"place"` in the parameters.
+    let first = format!(
+        r#"(local $i i32) (local $last i32)
+    (if (i32.lt_u (local.get $pl) (i32.const 14)) (then (return (i64.const -1))))
+    (local.set $i (local.get $pp))
+    (local.set $last (i32.add (local.get $pp) (i32.sub (local.get $pl) (i32.const 14))))
+    (block $found
+      (loop $scan
+        (br_if $found (i32.and
+          (i64.eq (i64.load (local.get $i)) (i64.const {}))
+          (i64.eq (i64.load offset=6 (local.get $i)) (i64.const {}))))
+        (if (i32.eq (local.get $i) (local.get $last)) (then (return (i64.const -1))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))"#,
+        i64::from_le_bytes(*b"\"mode\":\""),
+        i64::from_le_bytes(*b":\"place\""),
+    );
+    install(&mut s, &tpl::returning_part(&manifest, &first, head.len() as u64, ART.len()));
+    let bytes = [head.as_slice(), ART.as_bytes()].concat();
+    let r = place(&mut s, "Drawing.tpp", &bytes, json!({"importer": "plugin.test.place.parts"})).unwrap();
+    assert_eq!(r["format"], "plugin.test.place.parts");
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 1);
+    let (name, kids, _) = object(&s, ids[0].as_u64().unwrap());
+    assert_eq!(name.as_deref(), Some("Drawing.tpp"));
+    assert_eq!(kids, [Some("A".to_string()), Some("B".to_string())]);
+}
+
+/// An importer that reads its file in parts places a file at a path past the input limit, named or by its
+/// extension. The limit applies to one given as data, to one whose start leaves its format open, and to one
+/// that a script places.
+#[test]
+fn a_file_read_in_parts_is_placed_past_the_input_limit() {
+    use std::io::{Seek, SeekFrom, Write};
+    use vectorcraft_plugins::import::MAX_INPUT_BYTES;
+    let dir = vectorcraft_testkit::TempDir::new("plugin-place-parts");
+    let mut s = with_document();
+    let at = MAX_INPUT_BYTES as u64 + 7;
+    let manifest = placing("test.place.large", r#"["tplarge"]"#).replace(r#""place":true"#, r#""place":true,"api":10,"readsParts":true"#);
+    install(&mut s, &tpl::returning_part(&manifest, "", at, ART.len()));
+    // A file without data between its first bytes and the art.
+    let large = |name: &str, head: &[u8]| {
+        let path = dir.join(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(head).unwrap();
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(ART.as_bytes()).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let (path, archive) = (large("big.tplarge", b"TPL"), large("archive.tplarge", b"PK\x03\x04"));
+    let named = "plugin.test.place.large";
+    for p in [json!({"path": path}), json!({"path": path, "importer": named}), json!({"path": archive, "importer": named})] {
+        let r = s.execute("file.place", &p).unwrap();
+        assert_eq!(r["format"], named, "{p}");
+        let (_, kids, _) = object(&s, r["ids"][0].as_u64().unwrap());
+        assert_eq!(kids, [Some("A".to_string()), Some("B".to_string())], "{p}");
+        let info = s.execute("file.place.info", &p).unwrap();
+        assert_eq!((&info["width"], &info["height"]), (&json!(100.0), &json!(50.0)), "{p}");
+    }
+
+    let before = state(&mut s);
+    let e = s.execute("file.place", &json!({"path": archive})).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    let e = place(&mut s, "big.tplarge", &vec![0; MAX_INPUT_BYTES + 1], json!({})).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    s.attach_script_data(dir.join("settings/Script Data"));
+    let script = dir.join("main.jsx");
+    std::fs::write(&script, format!("Folder.userData; vc.run('file.place', {{path: {}, importer: '{named}'}});", json!(path))).unwrap();
+    let e = s.execute("script.run", &json!({"path": script.to_string_lossy()})).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    assert_eq!(state(&mut s).3, before.3);
+}
+
 /// `rect` fits the group in with its aspect, Template puts it on a new template layer, Replace swaps
 /// the selected object at its center and stacking place, and `file.place.info` and the place cursor
 /// read the file the same way.
@@ -289,6 +367,68 @@ fn built_in_formats_and_open_only_importers_keep_their_files() {
     assert_eq!(r["format"], "plugin.test.place.openonly");
 }
 
+#[test]
+fn a_freehand_extension_alone_does_not_displace_an_installed_importer() {
+    use vectorcraft_plugins::import::{MAX_INPUT_BYTES, Mode};
+    let mut s = with_document();
+    install(&mut s, &tpl::returning(&placing("test.place.shared", r#"["fh11"]"#), ART));
+    install(&mut s, &tpl::returning(&tpl::importer("test.place.fhopen", r#"["ft11"]"#, "{}"), ART));
+    let data = b"other drawing";
+    assert_eq!(fileio::document_prefix_limit("other.fh11", data, Some(Mode::Place)).unwrap(), Some(MAX_INPUT_BYTES));
+    assert_eq!(fileio::read_document_stream_for("other.ft11", data.as_slice(), 8, Some(Mode::Import)).unwrap(), data);
+    assert!(fileio::read_document_stream_for("other.ft11", data.as_slice(), 8, Some(Mode::Place)).is_err());
+    assert!(fileio::read_document_stream_for("bad.fh11", &b"AGD6....."[..], 8, Some(Mode::Import)).is_err());
+    // The FreeHand limit is higher than the importers' on 64-bit builds only. The importers' limit
+    // stops a file that only an importer can read on every build.
+    let limit = fileio::freehand_input_limit();
+    assert_eq!(limit > MAX_INPUT_BYTES, cfg!(target_pointer_width = "64"));
+    let endless = std::io::Read::chain(data.as_slice(), std::io::repeat(b' '));
+    let error = fileio::read_document_stream_for("other.fh11", endless, limit, Some(Mode::Place)).unwrap_err();
+    assert!(error.to_string().contains(&format!("{MAX_INPUT_BYTES} bytes")), "{error}");
+    let mut big = data.to_vec();
+    big.resize(MAX_INPUT_BYTES + 3, b' ');
+    let error = place(&mut s, "other.fh11", &big, json!({})).unwrap_err();
+    assert!(error.to_string().contains(&format!("{MAX_INPUT_BYTES} bytes")), "{error}");
+    let open = |s: &mut Session, name: &str, bytes: &[u8]| {
+        s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}))
+    };
+    assert_eq!(open(&mut s, "other.FH11", data).unwrap()["format"], "plugin.test.place.shared");
+    assert_eq!(place(&mut s, "other.fh11", data, json!({})).unwrap()["format"], "plugin.test.place.shared");
+    assert_eq!(open(&mut s, "other.ft11", data).unwrap()["format"], "plugin.test.place.fhopen");
+    assert!(place(&mut s, "other.ft11", data, json!({})).is_err());
+
+    let drawing = vectorcraft_freehand::synth::demo_at(11);
+    assert_eq!(open(&mut s, "art.fh11", &drawing).unwrap()["format"], "freehand");
+    assert_eq!(place(&mut s, "art.fh11", &drawing, json!({})).unwrap()["format"], "freehand");
+    assert!(open(&mut s, "bad.fh11", b"AGD6....").is_err());
+    assert!(place(&mut s, "bad.fh11", b"AGD6....", json!({})).is_err());
+    assert_eq!(place(&mut s, "art.fh11", &drawing, json!({"importer":"plugin.test.place.shared"})).unwrap()["format"], "plugin.test.place.shared");
+}
+
+/// With a FreeHand limit below the importers', as on 32-bit builds, a stream of an importer's
+/// extension is read up to the importers' limit, and past it only for a format VectorCraft reads.
+#[test]
+fn an_importers_stream_past_the_freehand_limit_stops_at_the_importers_limit() {
+    use std::io::Read;
+    use vectorcraft_plugins::import::{MAX_INPUT_BYTES, Mode};
+    let mut s = with_document();
+    install(&mut s, &tpl::returning(&tpl::importer("test.place.reach", r#"["tpr"]"#, "{}"), ART));
+    // `start` followed by spaces, 100 bytes past the importers' limit.
+    let length = MAX_INPUT_BYTES + 100;
+    let long = |start: &'static [u8]| start.chain(std::io::repeat(b' ')).take(length as u64);
+
+    let mut other = long(b"other drawing");
+    let error = fileio::read_document_stream_for("large.tpr", &mut other, 8, Some(Mode::Import)).unwrap_err();
+    assert!(error.to_string().contains(&format!("{MAX_INPUT_BYTES} bytes")), "{error}");
+    assert_eq!(other.limit(), 99, "one byte past the limit is read");
+
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"/>"#;
+    let read = fileio::read_document_stream_for("svg.tpr", long(svg), 8, Some(Mode::Import)).unwrap();
+    assert_eq!(read.len(), length, "an SVG named as the importer's file");
+    let read = fileio::read_document_stream_for("small.tpr", b"other drawing".as_slice(), 8, Some(Mode::Import)).unwrap();
+    assert_eq!(read, b"other drawing");
+}
+
 /// File › Place's dialog lists a placing importer's extensions, under its name and in "All placeable
 /// files", and not an open-only importer's; relinking an image keeps the built-in filters. A file only
 /// a placing importer reads is dropped onto the canvas to be placed rather than opened.
@@ -299,6 +439,8 @@ fn the_place_dialog_lists_placing_importers() {
     install(&mut s, &tpl::returning(&tpl::importer("test.place.listopen", r#"["tpy"]"#, "{}"), ART));
     let filters: Vec<_> = fileio::place_dialog_filters().collect();
     assert!(filters.contains(&("Test test.place.list", &["tpl"][..])), "{filters:?}");
+    let at = |label: &str| filters.iter().position(|f| f.0 == label);
+    assert!(at("Targa") < at("Test test.place.list") && at("Test test.place.list") < at("TIFF"), "sorted among the formats: {filters:?}");
     let all = filters.first().unwrap();
     assert_eq!(all.0, "All placeable files");
     assert!(all.1.contains(&"tpl") && !all.1.contains(&"tpy"), "{all:?}");
@@ -401,4 +543,54 @@ fn a_named_importer_refuses_a_large_file_before_reading_it() {
     #[cfg(windows)]
     drop(_held);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nested_importer_placement_keeps_visible_sublayers_as_ordered_groups() {
+    let mut s = with_document();
+    let manifest = r#"{"id":"test.place.nested","name":"Nested placement","version":"1","kind":"importer","api":4,"extensions":["tpn"],"place":true,"outputKinds":["layer"]}"#;
+    let art: Value = serde_json::from_str(ART).unwrap();
+    let mut objects = vec![art["objects"][0].clone(); 6];
+    for (i, object) in objects.iter_mut().enumerate() {
+        object["name"] = json!(format!("Art {i}"));
+    }
+    let output = json!({"objects": objects, "layers": [
+        {"name":"Outer", "children":[2,
+            {"name":"Inside", "locked":true, "children":[1,
+                {"name":"Hidden child", "visible":false, "objects":[3]},
+                {"name":"Deep", "objects":[4]}]},
+            0]},
+        {"name":"Hidden parent", "visible":false, "children":[{"name":"Visible child", "objects":[5]}]}
+    ]});
+    let entry = install(&mut s, &tpl::returning(manifest, &output.to_string()));
+    assert_eq!(entry["permissions"], json!(["import.read"]));
+    let before = state(&mut s);
+    let r = place(&mut s, "Nested.tpn", b"?", json!({"at": [300, 400]})).unwrap();
+    let id = r["ids"][0].as_u64().unwrap();
+    let check = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let root = d.node(NodeId(id)).unwrap();
+        let NodeKind::Group { children, .. } = &root.kind else { panic!("not a placed group") };
+        let [first, inside, last] = children.as_slice() else { panic!("wrong visible outer members") };
+        assert_eq!((first.name.as_deref(), last.name.as_deref()), (Some("Art 2"), Some("Art 0")));
+        assert!(matches!(first.kind, NodeKind::Path { .. }) && matches!(last.kind, NodeKind::Path { .. }));
+        assert_eq!(inside.name.as_deref(), Some("Inside"));
+        assert!(inside.locked);
+        let NodeKind::Group { children, .. } = &inside.kind else { panic!("sublayer is not a group") };
+        let [middle, deep] = children.as_slice() else { panic!("wrong visible inner members") };
+        assert_eq!(middle.name.as_deref(), Some("Art 1"));
+        assert!(matches!(middle.kind, NodeKind::Path { .. }));
+        assert_eq!(deep.name.as_deref(), Some("Deep"));
+        let NodeKind::Group { children, .. } = &deep.kind else { panic!("deep sublayer is not a group") };
+        let [path] = children.as_slice() else { panic!("wrong deep members") };
+        assert_eq!(path.name.as_deref(), Some("Art 4"));
+        assert!(matches!(path.kind, NodeKind::Path { .. }));
+    };
+    check(&s);
+    assert_eq!(state(&mut s).0, before.0 + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(state(&mut s).3["layers"], before.3["layers"]);
+    assert!(s.doc().unwrap().doc.node(NodeId(id)).is_none());
+    s.execute("edit.redo", &json!({})).unwrap();
+    check(&s);
 }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{Document, ImageBlob, ImageObject, Node, NodeKind};
+use crate::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
 /// The longest side of a linked image's preview (pixels). Smaller images keep no preview: their
 /// full pixels are saved instead.
@@ -46,6 +46,76 @@ pub struct LinkInfo {
     pub absent_plates: BTreeSet<String>,
 }
 
+/// The link an object was given, which stays the same while its file is read again
+/// ([`Document::link_given`]).
+#[derive(Clone, Debug)]
+pub enum LinkGiven {
+    /// The one with this number, which no other link has ([`Self::new`]).
+    New(u64),
+    /// The link to this file, which the object had when its document was read or taken in.
+    File(ShownFile),
+}
+
+/// The links given to a document's objects ([`Document::link_given`]). Any two are equal, so that they
+/// never make two documents differ.
+#[derive(Clone, Debug, Default)]
+pub struct LinksGiven(Arc<BTreeMap<NodeId, LinkGiven>>);
+
+impl PartialEq for LinksGiven {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl LinksGiven {
+    /// The one noted for object `id`.
+    pub fn get(&self, id: NodeId) -> Option<&LinkGiven> {
+        self.0.get(&id)
+    }
+
+    /// Object `id` was given `link`.
+    pub fn set(&mut self, id: NodeId, link: LinkGiven) {
+        Arc::make_mut(&mut self.0).insert(id, link);
+    }
+
+    /// The new links that these have and `before` does not, with their objects.
+    pub fn new_since(&self, before: &Self) -> Vec<(NodeId, LinkGiven)> {
+        if Arc::ptr_eq(&self.0, &before.0) {
+            return vec![];
+        }
+        let new = |(id, link): (&NodeId, &LinkGiven)| {
+            let LinkGiven::New(number) = link else { return None };
+            let had = matches!(before.get(*id), Some(LinkGiven::New(old)) if old == number);
+            (!had).then(|| (*id, link.clone()))
+        };
+        self.0.iter().filter_map(new).collect()
+    }
+}
+
+/// A linked file as an object shows it.
+#[derive(Clone, Debug)]
+pub struct ShownFile {
+    pub path: String,
+    /// The hash of the content last read from it, which links kept no hash of once.
+    pub hash: Option<String>,
+    /// The key of the content the object shows.
+    pub key: String,
+}
+
+impl LinkGiven {
+    /// One that no link has yet.
+    pub fn new() -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self::New(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Default for LinkGiven {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LinkInfo {
     /// A link to `path` with nothing known about the file.
     pub fn new(path: impl Into<String>) -> Self {
@@ -72,6 +142,31 @@ impl LinkInfo {
 pub fn path_separators(path: &str) -> &'static [char] {
     const SLASHES: &[char] = &['/', '\\'];
     if path.contains(':') && !path.contains(SLASHES) { &[':'] } else { SLASHES }
+}
+
+/// Whether `path` is a full path on a Windows drive, such as `C:\art\logo.tif`.
+pub fn on_windows_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+}
+
+/// Stands before the hash of the stored path in the keys of [`dropped_path_key`].
+pub const DROPPED_PATH: &str = "-from-";
+
+/// The key of an imported link whose stored path names no place on this system, so that the link does
+/// not keep it, or loses it when its art is placed (`anchor_missing_relative` of vectorcraft-engine).
+/// `preview` is the hash of the preview's bytes. The link then has only the file's name, so the key
+/// keeps apart files of one name from different folders. The case of a classic Mac OS path or one on a
+/// Windows drive does not count, nor does which slash the latter is written with. An image gets another
+/// key when its file is read.
+pub fn dropped_path_key(preview: &str, stored_path: &str) -> String {
+    let path = if on_windows_drive(stored_path) {
+        stored_path.to_lowercase().replace('/', "\\")
+    } else if path_separators(stored_path) == [':'] {
+        stored_path.to_lowercase()
+    } else {
+        stored_path.to_string()
+    };
+    format!("{preview}{DROPPED_PATH}{}", hash_bytes(path.as_bytes()))
 }
 
 impl From<&str> for LinkInfo {
@@ -148,25 +243,48 @@ impl ImageBlob {
         self
     }
 
-    /// This blob after its pixels are decoded once, within [`crate::MAX_RASTER_ALLOC`], to check
+    /// This blob with the preview [`Self::with_proxy`] makes, made from `shown` in place of the one it
+    /// has: the width, the height and the pixels (straight RGBA in sRGB) the image shows with, such as a
+    /// CMYK image's inks through the profile chosen for them. Unchanged when the image is no larger than
+    /// a preview.
+    pub fn with_shown_proxy(mut self, (width, height, shown): (u32, u32, Vec<u8>)) -> Self {
+        if width.max(height) > PROXY_SIZE
+            && let Some(img) = image::RgbaImage::from_raw(width, height, shown)
+            && let Some(proxy) = proxy_of(&img.into())
+        {
+            self.proxy = Some(Arc::new(proxy));
+        }
+        self
+    }
+
+    /// This blob after its pixels are decoded once, within [`crate::drawn_allowance`], to check
     /// that they can be read; with `proxy`, it also gets the preview [`Self::with_proxy`] makes,
     /// made from that decode. `None` when the pixels can't be read, as with a file cut short that
     /// has a header but not all its pixels, or one the decoder refuses as a decompression bomb.
     /// An image whose pixels would take more than the allowance as RGBA is not decoded and is
     /// returned as it is.
     pub fn checked_with_proxy(self, proxy: bool) -> Option<Self> {
-        self.checked_with_pixels(proxy).map(|(blob, _)| blob)
+        self.checked(proxy, false).map(|(blob, _)| blob)
     }
 
-    /// [`Self::checked_with_proxy`], with the pixels it decoded: `None` beside the blob when it
-    /// decoded none (an image past the allowance).
-    pub fn checked_with_pixels(mut self, proxy: bool) -> Option<(Self, Option<image::DynamicImage>)> {
-        let img = match crate::decode::decode_within(&self.bytes, crate::MAX_RASTER_ALLOC) {
-            Ok(Some((img, _))) => img,
+    /// [`Self::checked_with_proxy`], with the pixels it decoded, converted to sRGB from the gray or
+    /// RGB ICC profile the file embeds ([`crate::source_icc::in_srgb`]) as the renderer draws them:
+    /// `None` beside the blob when it decoded none (an image past the allowance).
+    pub fn checked_with_pixels(self, proxy: bool) -> Option<(Self, Option<image::DynamicImage>)> {
+        self.checked(proxy, true)
+    }
+
+    /// [`Self::checked_with_pixels`]; the pixels are converted only when `pixels` asks for them or a
+    /// preview is made from them.
+    fn checked(mut self, proxy: bool, pixels: bool) -> Option<(Self, Option<image::DynamicImage>)> {
+        let (img, icc) = match crate::decode::decode_within(&self.bytes, crate::drawn_allowance(&self.bytes)) {
+            Ok(Some(decoded)) => decoded,
             Ok(None) => return Some((self, None)),
             Err(_) => return None,
         };
-        if proxy && self.proxy.is_none() && img.width().max(img.height()) > PROXY_SIZE {
+        let preview = proxy && self.proxy.is_none() && img.width().max(img.height()) > PROXY_SIZE;
+        let img = if pixels || preview { crate::source_icc::in_srgb(img, icc.as_deref()) } else { img };
+        if preview {
             self.proxy = proxy_of(&img).map(Arc::new);
         }
         Some((self, Some(img)))
@@ -192,11 +310,23 @@ pub const MISSING_SIDE: u32 = 64;
 /// in the data): a light tile, crossed out, [`MISSING_SIDE`] pixels a side, as a PNG. `None` when
 /// it can't be encoded.
 pub fn missing_placeholder() -> Option<Vec<u8>> {
+    crossed_out([236, 236, 236, 255], 1)
+}
+
+/// [`missing_placeholder`] with thinner lines and no tile, for a drawing whose own art under the
+/// linked image shows until its file is found.
+pub fn see_through_placeholder() -> Option<Vec<u8>> {
+    crossed_out([0; 4], 0)
+}
+
+/// A square of the color `tile`, [`MISSING_SIDE`] pixels a side, with a frame and a cross whose
+/// lines reach `spread` pixels to both sides of the diagonals, as a PNG.
+fn crossed_out(tile: [u8; 4], spread: u32) -> Option<Vec<u8>> {
     let last = MISSING_SIDE - 1;
     let img = image::RgbaImage::from_fn(MISSING_SIDE, MISSING_SIDE, |x, y| {
         let edge = x == 0 || y == 0 || x == last || y == last;
-        let cross = x.abs_diff(y) <= 1 || (x + y).abs_diff(last) <= 1;
-        image::Rgba(if edge || cross { [200, 60, 60, 255] } else { [236, 236, 236, 255] })
+        let cross = x.abs_diff(y) <= spread || (x + y).abs_diff(last) <= spread;
+        image::Rgba(if edge || cross { [200, 60, 60, 255] } else { tile })
     });
     let mut png = Vec::new();
     img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
@@ -214,8 +344,8 @@ fn proxy_png(bytes: &[u8]) -> Option<Vec<u8>> {
     // The proxy decodes within the project's raster cap, counted as the file's samples and as
     // RGBA like every other decode path (#3597, #1717): the header alone decides whether the
     // pixels could ever fit, and the decoder gets the same budget.
-    let (img, _) = crate::decode::decode_within(bytes, crate::MAX_RASTER_ALLOC).ok()??;
-    proxy_of(&img)
+    let (img, icc) = crate::decode::decode_within(bytes, crate::raster_allowance(bytes)).ok()??;
+    proxy_of(&crate::source_icc::in_srgb(img, icc.as_deref()))
 }
 
 /// Decoded image `img` shrunk to fit [`PROXY_SIZE`] as a PNG.
@@ -380,15 +510,21 @@ impl Document {
     /// including those inside symbols, patterns, opacity masks and [`Document::mounted_art`]. Used to
     /// make packages portable.
     pub fn update_links(&mut self, mut f: impl FnMut(&mut LinkInfo)) {
-        fn walk(n: &mut Arc<Node>, f: &mut dyn FnMut(&mut LinkInfo)) {
+        self.update_links_with_keys(|_, link| f(link));
+    }
+
+    /// [`Self::update_links`], which also gives `f` the key in [`Document::images`] of the content each
+    /// linked object shows.
+    pub fn update_links_with_keys(&mut self, mut f: impl FnMut(&str, &mut LinkInfo)) {
+        fn walk(n: &mut Arc<Node>, f: &mut dyn FnMut(&str, &mut LinkInfo)) {
             let n = Arc::make_mut(n);
             match &mut n.kind {
                 NodeKind::Image(image) => {
                     if let Some(link) = &mut image.link {
-                        f(link);
+                        f(&image.key, link);
                     }
                 }
-                NodeKind::PlacedDocument(placed) => f(&mut placed.link),
+                NodeKind::PlacedDocument(placed) => f(&placed.key, &mut placed.link),
                 _ => {}
             }
             if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
@@ -516,7 +652,6 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NodeId;
     use craft_geom::Affine;
 
     fn png(w: u32, h: u32) -> Vec<u8> {
@@ -588,6 +723,15 @@ mod tests {
     }
 
     #[test]
+    fn the_see_through_placeholder_paints_its_lines_only() {
+        let img = image::load_from_memory(&see_through_placeholder().unwrap()).unwrap().into_rgba8();
+        assert_eq!(img.dimensions(), (MISSING_SIDE, MISSING_SIDE));
+        let alpha = |x, y| img.get_pixel(x, y)[3];
+        assert_eq!([alpha(0, 20), alpha(20, 20), alpha(43, 20)], [255; 3], "the frame and both diagonals");
+        assert_eq!([alpha(32, 10), alpha(10, 32), alpha(22, 20)], [0; 3], "beside the lines");
+    }
+
+    #[test]
     fn a_path_string_from_older_files_reads_as_a_link() {
         let old: ImageObject = serde_json::from_str(r#"{"key":"k","width":2,"height":1,"xf":[1,0,0,1,0,0],"link":"C:\\art\\photo.png"}"#).unwrap();
         let link = old.link.unwrap();
@@ -652,6 +796,21 @@ mod tests {
         assert!(ImageBlob::new("image/png", vec![1, 2, 3]).with_proxy().proxy.is_none(), "undecodable");
     }
 
+    /// A preview made from the pixels an image shows with has their colors, takes the place of the one
+    /// made from the file and is kept when the image is read again; an image no larger than a preview
+    /// gets none.
+    #[test]
+    fn a_preview_is_made_from_the_pixels_shown() {
+        let shown = |w: u32, h: u32| (w, h, [200u8, 20, 30, 255].repeat((w * h) as usize));
+        let big = ImageBlob::new("image/png", png(600, 300)).with_proxy().with_shown_proxy(shown(600, 300));
+        let checked = big.clone().checked_with_proxy(true).unwrap();
+        for blob in [&big, &checked] {
+            let p = image::load_from_memory(blob.proxy.as_ref().unwrap()).unwrap().to_rgba8();
+            assert_eq!((p.dimensions(), p.get_pixel(128, 64).0), ((256, 128), [200, 20, 30, 255]));
+        }
+        assert!(ImageBlob::new("image/png", png(256, 20)).with_shown_proxy(shown(256, 20)).proxy.is_none(), "small images keep their pixels");
+    }
+
     /// A checked image's pixels are decoded once: the preview comes from that decode, and an image
     /// whose header reads but whose pixels don't is refused.
     #[test]
@@ -675,6 +834,85 @@ mod tests {
         let (blob, pixels) = ImageBlob::new("image/png", full.clone()).checked_with_pixels(true).unwrap();
         assert!(blob.proxy.is_some(), "the preview is made as checked_with_proxy makes it");
         assert_eq!(pixels.map(|p| p.to_rgba8()), Some(image::load_from_memory(&full).unwrap().to_rgba8()));
+    }
+
+    /// A checked image's pixels and its preview are in sRGB, converted from the gray or RGB
+    /// profile its file embeds before the preview averages them; the preview carries no profile.
+    /// A profile of another color space, and no profile, leave the samples as they are.
+    #[test]
+    fn checked_pixels_and_their_preview_are_converted_to_srgb() {
+        use image::ImageDecoder;
+        use vectorcraft_color::cms::{self, IccProfile, Intent};
+        let side = PROXY_SIZE * 2;
+        let rgb = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let cmyk = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec();
+        let raw = [200u8, 60, 40];
+        let encode = |layout, pixels, icc: Option<&[u8]>| {
+            let img = craft_image_codecs::Image::from_u8(side, side, layout, pixels).unwrap().with_icc(icc.map(<[u8]>::to_vec));
+            let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+            craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &opts).unwrap()
+        };
+        // The preview's first pixel and the checked pixels' first pixel.
+        let preview = |bytes: Vec<u8>| {
+            let (blob, pixels) = ImageBlob::new("image/png", bytes).checked_with_pixels(true).unwrap();
+            let proxy = blob.proxy.expect("a preview");
+            let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(proxy.as_slice())).unwrap();
+            assert_eq!(decoder.icc_profile().unwrap(), None, "the preview is untagged");
+            let preview_px = image::DynamicImage::from_decoder(decoder).unwrap().into_rgba8().get_pixel(0, 0).0;
+            (preview_px, pixels.expect("decoded pixels").into_rgba8().get_pixel(0, 0).0)
+        };
+        let converted =
+            |icc: &[u8], samples: &[f32]| IccProfile::from_bytes(None, icc).unwrap().to_srgb(samples, Intent::RelativeColorimetric).unwrap();
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let expected = converted(&rgb, &raw.map(|v| f32::from(v) / 255.0)).map(byte);
+        assert!(expected.iter().zip(raw).any(|(a, b)| a.abs_diff(b) > 8));
+        let rgb_png = |icc| encode(craft_image_codecs::ChannelLayout::Rgb, raw.repeat((side * side) as usize), icc);
+        let near = |a: [u8; 4], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
+        let (display, pixel) = preview(rgb_png(Some(&rgb)));
+        assert!(near(display, expected), "preview {display:?}, expected {expected:?}");
+        assert!(near(pixel, expected), "checked pixels {pixel:?}, expected {expected:?}");
+        assert_eq!(preview(rgb_png(Some(&cmyk))), ([200, 60, 40, 255], [200, 60, 40, 255]), "a CMYK profile on RGB samples");
+        assert_eq!(preview(rgb_png(None)), ([200, 60, 40, 255], [200, 60, 40, 255]), "untagged RGB samples");
+
+        // Black and a level of 90 at half opacity, alternating: the preview averages the converted
+        // levels, weighted by alpha.
+        let gray = gray_profile(0x0100);
+        let graya = [0u8, 255, 90, 128].repeat((side * side / 2) as usize);
+        let (display, _) = preview(encode(craft_image_codecs::ChannelLayout::GrayA, graya, Some(&gray)));
+        let level = |sample: f32| f32::from(byte(converted(&gray, &[sample]).iter().sum::<f32>() / 3.0));
+        let expected = byte((level(0.0) * 255.0 + level(90.0 / 255.0) * 128.0) / 383.0 / 255.0);
+        assert!(expected > 40, "the profile lightens the level: {expected}");
+        assert!(display[..3].iter().all(|v| v.abs_diff(expected) <= 1), "preview {display:?}, expected gray level {expected}");
+    }
+
+    /// Builds a gray ICC profile with the given u8Fixed8 gamma and a D50 white point.
+    fn gray_profile(gamma: u16) -> Vec<u8> {
+        let mut icc = vec![0u8; 192];
+        icc[..4].copy_from_slice(&192u32.to_be_bytes());
+        icc[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+        icc[12..16].copy_from_slice(b"mntr");
+        icc[16..20].copy_from_slice(b"GRAY");
+        icc[20..24].copy_from_slice(b"XYZ ");
+        icc[36..40].copy_from_slice(b"acsp");
+        let d50 = [0x0000_F6D6u32, 0x0001_0000, 0x0000_D32D];
+        for (i, v) in d50.iter().enumerate() {
+            icc[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+        }
+        icc[128..132].copy_from_slice(&2u32.to_be_bytes());
+        for (i, (sig, at, len)) in [(b"kTRC", 156u32, 14u32), (b"wtpt", 172, 20)].into_iter().enumerate() {
+            let e = 132 + i * 12;
+            icc[e..e + 4].copy_from_slice(sig);
+            icc[e + 4..e + 8].copy_from_slice(&at.to_be_bytes());
+            icc[e + 8..e + 12].copy_from_slice(&len.to_be_bytes());
+        }
+        icc[156..160].copy_from_slice(b"curv");
+        icc[164..168].copy_from_slice(&1u32.to_be_bytes());
+        icc[168..170].copy_from_slice(&gamma.to_be_bytes());
+        icc[172..176].copy_from_slice(b"XYZ ");
+        for (i, v) in d50.iter().enumerate() {
+            icc[180 + i * 4..184 + i * 4].copy_from_slice(&v.to_be_bytes());
+        }
+        icc
     }
 
     /// PNG CRC-32 (the same polynomial ZIP uses), so a hand-written header is one a decoder accepts.
@@ -739,6 +977,7 @@ mod tests {
         for blob in [ImageBlob::png(full.clone()).with_proxy(), ImageBlob::png(full.clone()).checked_with_proxy(true).unwrap()] {
             let p = image::load_from_memory(blob.proxy.as_ref().unwrap()).unwrap().into_rgba8();
             assert_eq!(p.dimensions(), (PROXY_SIZE, 1));
+            // test-lint: allow all-unguarded the preview has the width and height asserted above
             assert!(p.pixels().all(|q| q.0 == [200, 30, 30, 128]), "{:?}", p.get_pixel(0, 0));
         }
     }
@@ -759,6 +998,16 @@ mod tests {
         push(&mut out, b"IDAT\x78\x9c");
         push(&mut out, b"IEND");
         out
+    }
+
+    #[test]
+    fn a_gray_header_reports_the_decode_allowance() {
+        let width = 16_384;
+        let height = u32::try_from(crate::MAX_RASTER_ALLOC / 4 / u64::from(width)).unwrap();
+        let within = ImageBlob::png(png_header_1bit(width, height));
+        let over = ImageBlob::png(png_header_1bit(width, height + 1));
+        assert!(!within.exceeds_decode_limit());
+        assert!(over.exceeds_decode_limit());
     }
 
     /// A header-only 23,170 × 23,170 1-bit gray PNG is within the 2 GiB RGBA allowance, so Place

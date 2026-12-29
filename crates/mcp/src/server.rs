@@ -6,16 +6,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::Builder;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cancel;
+use vectorcraft_engine::{cancel, font_folder_warning_count, font_folder_warnings};
 
 use crate::backend::Backend;
 use crate::intake::{Job, Message, Shared, read_loop};
 use crate::prompts;
 use crate::resources;
-use crate::tools::{call_tool, tool_definitions};
+use crate::tools::{ToolResult, call_tool, tool_definitions};
 
 /// The MCP revision we implement.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -106,6 +107,9 @@ pub struct Server {
     /// Whether this server's client asked for log records (`logging/setLevel`). The queue is
     /// process-wide, so a server whose client didn't ask leaves it to the one that did.
     logging: bool,
+    /// How many of the font folder warnings ([`vectorcraft_engine::font_folder_warnings`]) this
+    /// server's tool results have carried.
+    font_folder_warnings_reported: usize,
     busy_after: Duration,
     clock: Clock,
 }
@@ -240,6 +244,7 @@ impl Server {
             initialized: false,
             modern: Arc::new(AtomicBool::new(false)),
             logging: false,
+            font_folder_warnings_reported: 0,
             busy_after: DEFAULT_BUSY_AFTER,
             clock: system_clock(),
         }
@@ -297,15 +302,29 @@ impl Server {
     ///
     /// Returns when `input` ends and everything read has been answered, or when `output` fails
     /// (the running call is then cancelled and the queue dropped; the reader thread ends with its
-    /// next line, which a client that closed our output closes as well).
-    pub fn serve<R: BufRead + Send, W: Write + Send>(&mut self, input: R, mut output: W) -> std::io::Result<()> {
+    /// next line, which a client that closed our output closes as well). When the system cannot
+    /// start one of the two threads, it returns an error that names the thread, without reading
+    /// `input`.
+    pub fn serve<R: BufRead + Send, W: Write + Send>(&mut self, input: R, output: W) -> std::io::Result<()> {
+        self.serve_on(Builder::new(), Builder::new(), input, output)
+    }
+
+    /// [`Server::serve`] with its two threads made by `writer` and `reader`.
+    pub(crate) fn serve_on<R: BufRead + Send, W: Write + Send>(
+        &mut self,
+        writer: Builder,
+        reader: Builder,
+        input: R,
+        mut output: W,
+    ) -> std::io::Result<()> {
+        let not_started = |which: &str, e: std::io::Error| std::io::Error::new(e.kind(), format!("the MCP {which} thread could not start: {e}"));
         let shared = Shared::new(self.modern.clone(), self.busy_after, self.clock.clone());
         let shared = &shared;
         let (tx, rx) = sync_channel::<String>(OUTBOX);
         let reader_tx = tx.clone();
         std::thread::scope(|scope| {
             // The only thread that writes: replies, progress and log records stay whole lines.
-            let writer = scope.spawn(move || {
+            let writer = writer.spawn_scoped(scope, move || {
                 let mut failed = None;
                 for line in rx {
                     if failed.is_none()
@@ -317,7 +336,16 @@ impl Server {
                 }
                 failed
             });
-            let reader = scope.spawn(move || read_loop(shared, &reader_tx, input));
+            let writer = writer.map_err(|e| not_started("writer", e))?;
+            let reader = match reader.spawn_scoped(scope, move || read_loop(shared, &reader_tx, input)) {
+                Ok(reader) => reader,
+                Err(e) => {
+                    // The writer ends when the last sender is dropped. The other one was dropped
+                    // with the closure that did not run.
+                    drop(tx);
+                    return Err(not_started("reader", e));
+                }
+            };
             self.work(shared, &tx);
             drop(tx);
             let read = reader.join().unwrap_or_else(|_| Err(std::io::Error::other("the MCP reader thread panicked")));
@@ -348,10 +376,12 @@ impl Server {
     fn run(&mut self, m: Message, out: &SyncSender<String>) {
         let Message { value, key, token, .. } = m;
         let sink = key.is_some().then(|| progress_sink(out.clone(), &value, self.clock.clone())).flatten();
+        let warnings_reported = self.font_folder_warnings_reported;
         let reply = cancel::scope(&token, sink, || self.handle_parsed(value));
         // A cancelled request gets no reply (MCP: the receiver should not answer it). A call that
         // finished before it noticed is dropped the same way: the client has stopped waiting.
         if key.is_some() && token.is_cancelled() {
+            self.font_folder_warnings_reported = warnings_reported;
             return;
         }
         if let Some(reply) = reply {
@@ -460,10 +490,15 @@ impl Server {
                 if let Some(arguments) = args.as_object() {
                     crate::tools::check_tool_arguments(name, arguments).map_err(|e| (INVALID_PARAMS, e))?;
                 }
-                let result = call_tool(self.backend.as_mut(), name, &args);
+                let mut result = call_tool(self.backend.as_mut(), name, &args);
                 match result.script_busy() {
                     Some(message) => Err((SERVER_BUSY, message)),
-                    None => Ok(result.to_value()),
+                    None => {
+                        if font_folder_warning_count() > self.font_folder_warnings_reported && matches!(self.backend.ui(), Ok(false)) {
+                            self.report_font_folder_warnings(&mut result, &font_folder_warnings());
+                        }
+                        Ok(result.to_value())
+                    }
                 }
             }
             "resources/read" => {
@@ -492,6 +527,16 @@ impl Server {
                 Ok(json!({}))
             }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
+        }
+    }
+
+    /// Adds the font folder warnings this server has not reported yet to `result`, as one text item
+    /// that starts with "Font folder:" and lists each on its own line. `warnings` is the whole list,
+    /// whose earlier entries were reported before.
+    pub(crate) fn report_font_folder_warnings(&mut self, result: &mut ToolResult, warnings: &[String]) {
+        if let Some(new_warnings) = warnings.get(self.font_folder_warnings_reported..).filter(|warnings| !warnings.is_empty()) {
+            result.content.push(json!({"type": "text", "text": format!("Font folder:\n{}", new_warnings.join("\n"))}));
+            self.font_folder_warnings_reported = warnings.len();
         }
     }
 }

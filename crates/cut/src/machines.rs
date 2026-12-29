@@ -13,8 +13,9 @@
 //! of OpenCutter (<https://github.com/MortyNiners/opencutter>, `src/opencutter/machines/`), and the
 //! CAMEO 5 Alpha rows Silhouette America's specifications of each machine. The Roland GX rows take
 //! their cutting areas from Roland's GX-24 Reference Guide ("Cutting Area") and the GX-640/500/400/300
-//! User's Manual specifications, and the GX-24's widest media from its specification sheet. No row
-//! has been checked on the machine itself ([`Machine::verified`]).
+//! User's Manual specifications, and the GX-24's widest media from its specification sheet. The
+//! Summa rows use normal-mode widths and DM/PL file support from the S Class 2 User's Manual,
+//! §§6.2.2–6.2.5. No row has been checked on the machine itself ([`Machine::verified`]).
 
 use std::ops::RangeInclusive;
 
@@ -106,6 +107,8 @@ pub struct Machine {
     /// The languages it reads; the first is the one a job uses when none is given. Empty: no
     /// program is written for the machine yet, and a job for it is refused.
     pub languages: &'static [Language],
+    /// The extension the machine expects for a cut file, when it differs from the language's.
+    pub file_extension: Option<&'static str>,
     /// The widest media it cuts across, mm; `None` when not published.
     pub media_width_mm: Option<f64>,
     /// The widest media it loads, mm, where that is wider than it cuts ([`Machine::media_width_mm`]);
@@ -234,6 +237,7 @@ const fn graphtec(id: &'static str, name: &'static str, width: f64, loads: f64, 
         id,
         name,
         languages: HPGL_GPGL,
+        file_extension: None,
         media_width_mm: Some(width),
         media_load_mm: Some(loads),
         media_length_mm: None,
@@ -266,6 +270,7 @@ const fn gcc(id: &'static str, name: &'static str, width: f64) -> Machine {
         id,
         name,
         languages: HPGL,
+        file_extension: None,
         media_width_mm: Some(width),
         media_load_mm: None,
         media_length_mm: None,
@@ -277,6 +282,27 @@ const fn gcc(id: &'static str, name: &'static str, width: f64) -> Machine {
         conditions: None,
         verified: false,
         notes: GCC_NOTES,
+    }
+}
+
+/// A Summa S Class 2 preset for making cut files that the machine reads from a USB flash drive.
+const fn summa_s2(id: &'static str, name: &'static str, width: f64, loads: f64) -> Machine {
+    Machine {
+        id,
+        name,
+        languages: DMPL,
+        file_extension: Some("dmp"),
+        media_width_mm: Some(width),
+        media_load_mm: Some(loads),
+        media_length_mm: None,
+        speed: None,
+        force: None,
+        holders: 1,
+        tools: BLADE_PEN,
+        usb: None,
+        conditions: None,
+        verified: false,
+        notes: "Export a DMPL (.dmp) file for the cutter's USB flash drive. Set the tool, force and speed on the cutter. The cutting width is for Normal mode.",
     }
 }
 
@@ -298,6 +324,7 @@ const fn silhouette(
         id,
         name,
         languages,
+        file_extension: None,
         media_width_mm: Some(width),
         media_load_mm: None,
         media_length_mm: Some(length),
@@ -330,6 +357,7 @@ const fn roland_gx(id: &'static str, name: &'static str, languages: &'static [La
         id,
         name,
         languages,
+        file_extension: None,
         media_width_mm: Some(width),
         media_load_mm: Some(loads),
         media_length_mm: Some(24_998.0),
@@ -350,11 +378,12 @@ const ALPHA_VENDOR: u16 = 0x3844;
 const ALPHA_NOTES: &str = "Speed 1 to 30 is cm per second: the cutting speeds up to 300 mm/s in the published specifications. The faster sketch-pen speed is not set by the program.";
 
 /// Every machine, generic ones first.
-pub static MACHINES: [Machine; 65] = [
+pub static MACHINES: [Machine; 69] = [
     Machine {
         id: "generic-hpgl",
         name: "Generic HP-GL cutter",
         languages: HPGL,
+        file_extension: None,
         media_width_mm: None,
         media_load_mm: None,
         media_length_mm: None,
@@ -371,6 +400,7 @@ pub static MACHINES: [Machine; 65] = [
         id: "generic-gpgl",
         name: "Generic GP-GL cutter",
         languages: GPGL,
+        file_extension: None,
         media_width_mm: None,
         media_load_mm: None,
         media_length_mm: None,
@@ -387,6 +417,7 @@ pub static MACHINES: [Machine; 65] = [
         id: "generic-dmpl",
         name: "Generic DMPL cutter",
         languages: DMPL,
+        file_extension: None,
         media_width_mm: None,
         media_load_mm: None,
         media_length_mm: None,
@@ -445,6 +476,7 @@ pub static MACHINES: [Machine; 65] = [
         id: "silhouette-curio-2",
         name: "Silhouette Curio 2",
         languages: &[],
+        file_extension: None,
         media_width_mm: None,
         media_load_mm: None,
         media_length_mm: None,
@@ -485,4 +517,8 @@ pub static MACHINES: [Machine; 65] = [
     roland_gx("roland-gx-400", "Roland GX-400", GX_PRO, 1000.0, 1178.0, 0x015f),
     roland_gx("roland-gx-500", "Roland GX-500", GX_PRO, 1195.0, 1372.0, 0x0160),
     roland_gx("roland-gx-640", "Roland GX-640", GX_PRO, 1575.0, 1842.0, 0x0163),
+    summa_s2("summa-s2-75", "Summa S Class 2 75", 742.0, 840.0),
+    summa_s2("summa-s2-120", "Summa S Class 2 120", 1200.0, 1300.0),
+    summa_s2("summa-s2-140", "Summa S Class 2 140", 1350.0, 1450.0),
+    summa_s2("summa-s2-160", "Summa S Class 2 160", 1580.0, 1680.0),
 ];

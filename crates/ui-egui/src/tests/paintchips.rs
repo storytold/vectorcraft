@@ -11,127 +11,9 @@ use vectorcraft_engine::Session;
 
 use super::panel_harness::{Panel, ROOM};
 use crate::panels::color::PopupView;
-use crate::{VectorcraftApp, chrome, panels};
+use crate::{VectorcraftApp, panels};
 
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app
-}
-
-fn fill_hex(app: &VectorcraftApp) -> String {
-    panels::current_paints(app).0.color().map(|c| c.to_hex()).unwrap_or_default()
-}
-
-/// The Red swatch's name in the swatch popover.
-const RED: &str = "Red, #ed1c24";
-
-/// A point of the panel's room that holds no control.
-fn outside() -> Pos2 {
-    Pos2::new(ROOM.x - 5.0, ROOM.y - 5.0)
-}
-
-#[test]
-fn red_text_shows_a_red_toolbar_fill() {
-    let mut app = app();
-    app.run("text.create", json!({"x": 20, "y": 60, "text": "Red"})).unwrap();
-    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
-    assert_eq!(fill_hex(&app), "#ff0000", "the type's fill is what the Fill proxy shows");
-}
-
-#[test]
-fn a_popover_tile_click_sets_the_fill() {
-    let mut app = app();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    app.run("paint.toggleActive", json!({"fill": false})).unwrap();
-    let mut panel = Panel::new(app, chrome::control_bar);
-    // The Control bar ranks its groups out of a panel's width; a window's width shows Fill and Stroke.
-    panel.room(egui::vec2(2200.0, 200.0));
-    panel.click("Fill");
-    assert!(panel.app().session.fill_active, "the Fill chip brings its proxy forward");
-    // A colour swatch is named by its name and value.
-    panel.click(RED);
-    assert_eq!(fill_hex(&panel.app()), "#ed1c24");
-    assert_eq!(panel.app().session.doc().unwrap().history.undo.last().unwrap().label, "Fill Color", "through paint.setFill");
-    // The Stroke chip: its proxy comes forward; Shift-click shows the mixer instead of swatches.
-    panel.key(Key::Escape, Modifiers::NONE);
-    panel.click_with("Stroke", Modifiers::SHIFT);
-    assert!(!panel.app().session.fill_active);
-    assert!(!panel.shows(RED), "no swatches in the mixer");
-    assert!(panel.shows("Recent Colors"), "the Color panel's body");
-}
-
-/// The Properties panel has the Control bar's Fill and Stroke chips, with nothing selected too,
-/// where they set up the next object drawn (Discord feedback).
-#[test]
-fn the_properties_panel_has_the_control_bars_fill_and_stroke() {
-    let mut panel = Panel::new(app(), panels::properties::show);
-    for name in ["Document", "Appearance", "Fill", "Stroke"] {
-        assert!(panel.shows(name), "{name}");
-    }
-    assert!(panel.rect("Stroke").top() > panel.rect("Fill").bottom(), "Fill above Stroke");
-    panel.click("Fill");
-    panel.click(RED);
-    assert_eq!(fill_hex(&panel.app()), "#ed1c24", "the next object's fill");
-    panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    assert_eq!(fill_hex(&panel.app()), "#ed1c24", "the new rectangle (selected) has it");
-    // With the rectangle selected: the same chips, under the Transform section.
-    panel.key(Key::Escape, Modifiers::NONE);
-    panel.click("Fill");
-    panel.click("Black, #000000");
-    assert_eq!(fill_hex(&panel.app()), "#000000");
-    assert_eq!(panel.app().session.doc().unwrap().history.undo.last().unwrap().label, "Fill Color");
-}
-
-/// The fill's gradient stop colors, or `None` when the fill is not a gradient.
-fn fill_stops(app: &VectorcraftApp) -> Option<Vec<String>> {
-    match panels::current_paints(app).0 {
-        vectorcraft_color::Paint::Gradient(g) => Some(g.gradient.stops.iter().map(|s| s.color.to_hex()).collect()),
-        _ => None,
-    }
-}
-
-/// On a gradient fill the Fill chip opens the Gradient panel on its stops: a stop picked there is the one the mixer
-/// recolors, and the gradient keeps its other stop. Opening and closing the popover changes nothing.
-#[test]
-fn a_gradient_fills_chip_edits_its_stops() {
-    let mut app = app();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
-    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
-    let undo = app.session.doc().unwrap().history.undo.len();
-    let mut panel = Panel::new(app, panels::properties::show);
-    panel.click("Fill");
-    assert!(panel.shows("Color stop 2 of 2"), "the gradient's stops");
-    assert!(!panel.shows(RED), "not the swatches");
-    panel.click_at(outside());
-    assert!(!panel.shows("Color stop 2 of 2"), "closed");
-    assert_eq!(fill_stops(&panel.app()), Some(vec!["#ff0000".to_string(), "#0000ff".to_string()]));
-    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo, "no step for opening and closing it");
-
-    panel.click("Fill");
-    panel.click("Color stop 2 of 2");
-    assert_eq!(panel.app().session.shown_stop(), Some(1));
-    panel.click("Color Mixer (Shift-click the chip)");
-    panel.click("Black");
-    assert_eq!(fill_stops(&panel.app()), Some(vec!["#ff0000".to_string(), "#000000".to_string()]), "the second stop takes the color");
-    // The toggle still reaches the swatches.
-    panel.click("Swatches");
-    assert!(panel.shows(RED));
-}
-
-/// A solid fill's chip still opens the swatches; its Gradient view applies a gradient only when asked.
-#[test]
-fn a_solid_fills_chip_opens_the_swatches() {
-    let mut app = app();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
-    let mut panel = Panel::new(app, panels::properties::show);
-    panel.click("Fill");
-    assert!(panel.shows(RED));
-    panel.click("Gradient");
-    assert_eq!(fill_hex(&panel.app()), "#336699", "showing the Gradient panel changes no paint");
-}
+include!("../tests/support/tests/paintchips.rs");
 
 /// The Fill and Stroke chips above the docked Color panel.
 fn chips_and_color_panel(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
@@ -150,13 +32,6 @@ fn mixer_beside_the_color_panel() -> Panel {
     let mut panel = Panel::new(app, chips_and_color_panel);
     open_mixer(&mut panel, "Fill");
     panel
-}
-
-/// Shift-clicks the chip named `chip`, which opens its Color Mixer. The chips come before the Color panel's wells of
-/// the same names.
-fn open_mixer(panel: &mut Panel, chip: &str) {
-    panel.click_role_with(chip, Role::COLOR_WELL, Modifiers::SHIFT);
-    assert!(panel.shows("Panel menu") && panel.shows_role(chip, Role::DIALOG), "the {chip} chip's Color Mixer is open");
 }
 
 /// How many Color panels show their options, and how many show Recent Colors.
@@ -231,38 +106,6 @@ fn the_color_mixer_keeps_its_width_when_its_options_hide() {
     assert!((panel.rect("Panel menu").min - menu.min).length() < 0.5, "the menu button did not move");
 }
 
-/// The Fill chip's Color view reserves room for a full Recent Colors list before the first spectrum pick, so picking
-/// colors keeps the pop-up's size and leaves every chip fully visible.
-#[test]
-fn the_color_mixer_keeps_its_size_while_recent_colors_fill() {
-    let mut panel = Panel::new(app(), panels::properties::show);
-    open_mixer(&mut panel, "Fill");
-    panel.frame();
-    assert!(panel.app().session.recent_colors.is_empty(), "the mixer starts without recent colors");
-    let opened = panel.rect_role("Fill", Role::DIALOG);
-    let full = Session::RECENT_MAX;
-    for pick in 0..full {
-        let spectrum = panel.rect("Color Ramp");
-        let fraction = 0.04 + 0.92 * pick as f32 / (full - 1) as f32;
-        panel.click_at(egui::pos2(spectrum.left() + spectrum.width() * fraction, spectrum.center().y));
-        panel.frame();
-        let colors = panel.app().session.recent_colors.clone();
-        assert_eq!(colors.len(), pick + 1, "the spectrum picks a new color");
-        let now = panel.rect_role("Fill", Role::DIALOG);
-        assert!((now.size() - opened.size()).length() < 0.5, "the mixer keeps its size after {} colors: {opened:?} -> {now:?}", pick + 1);
-        for color in colors {
-            let name = color.to_hex();
-            let chip = panel.rect_role(&name, Role::LIST_BOX_OPTION);
-            let visible = panel.seen_rect_role(&name, Role::LIST_BOX_OPTION).expect("the chip has visible bounds");
-            assert!(
-                chip.is_positive() && now.contains_rect(chip) && visible.contains_rect(chip),
-                "the entire {name} chip shows after {} colors: {chip:?}, visible {visible:?} in {now:?}",
-                pick + 1
-            );
-        }
-    }
-}
-
 /// Hide Options changed while the Swatches view is open leaves the popover's edges alone; the Color Mixer takes the
 /// new height when it is shown next.
 #[test]
@@ -323,6 +166,205 @@ fn the_chip_popover_keeps_its_size_across_views_and_searches() {
     panel.frame();
     panel.frame();
     assert!(same(found, frame(&panel)), "a search moves the popover's edges: {found:?} -> {:?}", frame(&panel));
+}
+
+/// A red source square at (200, 200) and a selected square at (10, 10), with `fill` for the selected one.
+fn source_and_target(fill: serde_json::Value) -> VectorcraftApp {
+    let mut app = app();
+    app.run("paint.setStroke", json!({"color": "#993366"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#cc2211"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 50, "height": 50})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", fill).unwrap();
+    app
+}
+
+/// Clicks the canvas at (`x`, `y`) with the active tool.
+fn click_art(app: &mut VectorcraftApp, x: f64, y: f64) {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let view = app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        let requests = app.session.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+        crate::canvas::apply_requests(app, Ok(requests));
+    }
+}
+
+/// #15774: the eyedropper in the Fill and Stroke popovers' Swatches and Color Mixer views closes the popover, and the
+/// next click on the art gives its color to that paint of the selection, as one undo step, and brings the tool back.
+#[test]
+fn the_popover_eyedropper_samples_into_its_paint() {
+    for (chip, mixer) in [("Fill", false), ("Fill", true), ("Stroke", false), ("Stroke", true)] {
+        let mut panel = Panel::new(source_and_target(json!({"color": "#336699"})), chips_and_color_panel);
+        let stroke = chip == "Stroke";
+        if mixer {
+            open_mixer(&mut panel, chip);
+        } else {
+            panel.click_role(chip, Role::COLOR_WELL);
+        }
+        let paints = panel.app().session.proxy_paints();
+        panel.click(&format!("Eyedropper: click the art to sample the {}'s color", chip.to_lowercase()));
+        panel.frame();
+        assert!(panel.app().ui.paint_popover.is_none() && !panel.shows_role(chip, Role::DIALOG), "{chip}: the popover closes");
+        assert_eq!(panel.app().session.tool_id(), "eyedropper");
+        assert_eq!(panel.app().session.proxy_paints(), paints, "{chip}: nothing is painted before the pick");
+
+        let steps = panel.app().session.doc().unwrap().history.undo.len();
+        click_art(&mut panel.app(), 225.0, 225.0);
+        let app = panel.app();
+        assert_eq!(app.session.tool_id(), "selection", "{chip}: the tool comes back");
+        let source = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].appearance.fill_paint().color();
+        assert!(source.is_some(), "the source has a solid fill");
+        let (fill, line) = app.session.proxy_paints();
+        let (sampled, kept) = if stroke { ((line, fill), paints.0) } else { ((fill, line), paints.1) };
+        assert_eq!(sampled.0.color(), source, "{chip}, mixer {mixer}: the sampled paint");
+        assert_eq!(sampled.1, kept, "{chip}, mixer {mixer}: the other paint stays");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+    }
+}
+
+#[test]
+fn the_popover_eyedropper_reports_a_failed_tool_choice_without_arming() {
+    let mut app = source_and_target(json!({"color": "#336699"}));
+    app.select_tool("eyedropper");
+    let mut panel = Panel::new(app, chips_and_color_panel);
+    panel.click_role("Fill", Role::COLOR_WELL);
+    let error = "no eyedropper switch";
+    panel.app().fail_next_tool_choice = Some(error.into());
+    panel.click("Eyedropper: click the art to sample the fill's color");
+    let app = panel.app();
+    assert_eq!(app.session.tool_id(), "eyedropper");
+    assert!(app.session.tool_options().get("paint").is_none());
+    assert_eq!(app.ui.status, error);
+}
+
+/// The swatches a row of the Appearance panel opens have the same eyedropper, for that row alone.
+#[test]
+fn the_appearance_swatches_eyedropper_samples_into_its_row() {
+    const FILL: &str = "Eyedropper: click the art to sample the fill's color";
+    let fills = |app: &VectorcraftApp| {
+        let node = panels::appearance::first_subject(app).unwrap();
+        node.appearance.items.iter().filter(|item| item.is_fill()).map(|item| item.paint().color()).collect::<Vec<_>>()
+    };
+    let source = |app: &VectorcraftApp| app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].appearance.fill_paint().color();
+
+    // Rows list the top fill first: the second one paints below it.
+    let mut app = source_and_target(json!({"color": "#336699"}));
+    app.run("appearance.addFill", json!({})).unwrap();
+    let mut panel = Panel::new(app, panels::appearance::show);
+    let before = fills(&panel.app());
+    panel.app().run("paint.toggleActive", json!({"fill": false})).unwrap();
+    panel.click_role_nth("Fill swatch", Role::COLOR_WELL, 1);
+    panel.click(FILL);
+    panel.frame();
+    assert!(!panel.shows(FILL), "the swatches close");
+    click_art(&mut panel.app(), 225.0, 225.0);
+    let sampled = source(&panel.app());
+    assert_ne!(before[0], sampled);
+    assert_eq!(fills(&panel.app()), [sampled, before[1]], "the lower fill takes the color");
+    assert_eq!(panel.app().session.tool_id(), "selection");
+
+    // The Live Paint Bucket would take the sample as its own color.
+    panel.app().select_tool("livePaintBucket");
+    panel.click("Fill swatch");
+    assert!(panel.app().ui.appearance_panel.swatches_for.is_some() && !panel.shows(FILL), "no eyedropper beside the bucket");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.app().select_tool("selection");
+
+    // With nothing selected the row stands for new art.
+    panel.app().run("select.set", json!({"ids": []})).unwrap();
+    panel.app().run("paint.setStroke", json!({"color": "#336699"})).unwrap();
+    panel.click("Stroke swatch");
+    panel.click("Eyedropper: click the art to sample the stroke's color");
+    click_art(&mut panel.app(), 225.0, 225.0);
+    assert_eq!(panel.app().session.paint.stroke.color(), sampled, "the stroke for new art");
+
+    // Type without a fill row of its own paints its characters; with one, the pick would go to that row.
+    let id = panel.app().run("text.create", json!({"x": 20, "y": 120, "text": "Type"})).unwrap()["id"].as_u64().unwrap();
+    panel.app().run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    panel.click("Characters fill swatch");
+    panel.click(FILL);
+    click_art(&mut panel.app(), 225.0, 225.0);
+    assert_eq!(panel.app().session.proxy_paints().0.color(), sampled, "the characters' fill");
+    panel.app().run("appearance.addFill", json!({})).unwrap();
+    panel.click("Characters fill swatch");
+    assert!(panel.app().ui.appearance_panel.swatches_for.is_some(), "the characters' swatches are open");
+    assert!(!panel.shows(FILL), "no eyedropper for the characters under a fill row");
+
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.app().select_tool("type");
+    panel.app().session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+    panel.click("Fill swatch");
+    assert!(matches!(panel.app().ui.appearance_panel.swatches_for, Some(panels::appearance::RowKey::Item(_))), "the fill row's swatches are open");
+    assert!(!panel.shows(FILL), "no eyedropper for the fill row while characters are highlighted");
+}
+
+#[test]
+fn the_appearance_fill_swatches_hide_the_eyedropper_for_different_stacks() {
+    let mut app = source_and_target(json!({"color": "#cc2211"}));
+    app.run("appearance.addFill", json!({})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, panels::appearance::show);
+    assert!(panel.shows("Mixed Appearances"));
+    panel.click_role("Fill swatch", Role::COLOR_WELL);
+    assert!(matches!(panel.app().ui.appearance_panel.swatches_for, Some(panels::appearance::RowKey::Item(_))));
+    assert!(!panel.shows("Eyedropper: click the art to sample the fill's color"));
+}
+
+/// On a gradient the Color Mixer edits a stop, and its eyedropper samples into that stop; the Swatches view's replaces
+/// the whole fill, as a swatch does, and the Gradient view keeps to the eyedropper of its stop row.
+#[test]
+fn the_mixers_eyedropper_samples_into_the_gradient_stop_it_edits() {
+    let gradient = json!({"gradient": {"kind": "linear"}});
+    let mut panel = Panel::new(source_and_target(gradient.clone()), chips_and_color_panel);
+    let stops = |app: &VectorcraftApp| match app.session.proxy_paints().0 {
+        vectorcraft_color::Paint::Gradient(g) => g.gradient.stops.iter().map(|stop| stop.color).collect::<Vec<_>>(),
+        other => panic!("the fill is no gradient: {other:?}"),
+    };
+    let before = stops(&panel.app());
+    open_mixer(&mut panel, "Fill");
+    panel.click("Eyedropper: click the art to sample the stop's colour");
+    click_art(&mut panel.app(), 225.0, 225.0);
+    let after = stops(&panel.app());
+    assert_ne!(after[0], before[0], "the first stop, which the mixer shows, takes the color");
+    assert_eq!(after[1..], before[1..], "the other stops stay");
+    assert_eq!(panel.app().session.tool_id(), "selection");
+
+    let fill_dropper = "Eyedropper: click the art to sample the fill's color";
+    let mut panel = Panel::new(source_and_target(gradient), chips_and_color_panel);
+    panel.click_role("Fill", Role::COLOR_WELL);
+    assert!(!panel.shows(fill_dropper), "the Gradient view");
+    panel.click("Swatches");
+    panel.click(fill_dropper);
+    click_art(&mut panel.app(), 225.0, 225.0);
+    assert!(matches!(panel.app().session.proxy_paints().0, vectorcraft_color::Paint::Solid { .. }), "the whole fill is replaced");
+}
+
+#[test]
+fn the_mixers_eyedropper_samples_into_the_selected_or_first_freeform_point() {
+    for clear_selection in [false, true] {
+        let mut app = source_and_target(json!({"color": "#336699"}));
+        let source = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].appearance.fill_paint().color().unwrap();
+        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+        app.run("paint.freeform.addPoint", json!({"at": [35, 35], "color": "#0000ff"})).unwrap();
+        let mut index = app.session.selected_freeform_point().unwrap();
+        assert!(index > 0);
+        if clear_selection {
+            app.run("paint.freeform.selectPoint", json!({"index": null})).unwrap();
+            assert_eq!(app.session.selected_freeform_point(), None);
+            index = 0;
+        }
+        let mut expected = app.session.proxy_freeform(false).unwrap().0.points;
+        assert_ne!(expected[index].color, source);
+        expected[index].color = source;
+
+        let mut panel = Panel::new(app, chips_and_color_panel);
+        open_mixer(&mut panel, "Fill");
+        panel.click("Eyedropper: click the art to sample the point's colour");
+        click_art(&mut panel.app(), 225.0, 225.0);
+        let app = panel.app();
+        assert_eq!(app.session.proxy_freeform(false).unwrap().0.points, expected, "clear selection: {clear_selection}");
+        assert_eq!(app.session.tool_id(), "selection");
+    }
 }
 
 #[test]

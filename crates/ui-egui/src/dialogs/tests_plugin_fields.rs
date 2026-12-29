@@ -8,71 +8,11 @@ use serde_json::{Map, Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_plugins::wat as tpl;
 
-use super::tests_export::fields;
 use super::tests_plugin_export::top;
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
 
-/// A filter whose parameters use every presentation key.
-fn manifest(id: &str) -> String {
-    format!(
-        r#"{{"id":"{id}","name":"Hatch Test","version":"1","kind":"filter","params":{{
-        "outline":{{"type":"bool","default":true,"label":"Outline"}},
-        "title":{{"type":"string","default":"Poster","maxLength":8,"label":"Title"}},
-        "pattern":{{"type":"choice","options":["lines","crosshatch","dots"],"default":"lines","label":"Pattern",
-                   "group":"Fill","help":"How the shape is filled."}},
-        "spacing":{{"type":"number","min":0.1,"max":10,"default":0.25,"label":"Spacing","unit":"mm","group":"Fill",
-                   "helpUrl":"https://example.org/params/spacing","visibleWhen":{{"pattern":["lines","crosshatch"]}}}},
-        "angles":{{"type":"numberList","min":0,"max":360,"default":[45,135],"minItems":1,"maxItems":4,"label":"Angles",
-                  "unit":"°","group":"Fill","visibleWhen":{{"pattern":["lines","crosshatch"]}}}},
-        "width":{{"type":"number","min":0,"max":10,"default":0.5,"label":"Width","unit":"pt","group":"Outline",
-                 "visibleWhen":{{"outline":[true]}}}}}}}}"#
-    )
-}
-
-type Harness = egui_kittest::Harness<'static, VectorcraftApp>;
-
-/// The dialog of plug-in `id` in a window running whole app frames.
-fn harness(id: &str) -> Harness {
-    harness_of(id, &manifest(id))
-}
-
-/// The dialog of plug-in `id`, installed from `manifest`, in a window running whole app frames.
-fn harness_of(id: &str, manifest: &str) -> Harness {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    let wasm = wat::parse_str(tpl::module(manifest, tpl::ECHO, "", 1)).unwrap();
-    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
-    let mut fonts = false;
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 800.0)).build_ui_state(
-        move |ui, app: &mut VectorcraftApp| {
-            if !std::mem::replace(&mut fonts, true) {
-                crate::testing::install(ui.ctx());
-                return;
-            }
-            // As the hosts run a frame: the tick (which opens the links asked for since the last), then the window.
-            app.tick(ui.ctx());
-            app.ui(ui);
-        },
-        app,
-    );
-    h.run_steps(2);
-    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
-    h.run_steps(4);
-    h
-}
-
-/// Sets `key` of the open dialog as `ui.dialog.set` does, then draws two frames.
-fn set(h: &mut Harness, key: &str, value: Value) -> Result<(), String> {
-    let (ctx, id) = (h.ctx.clone(), top(h.state()).ok_or("no dialog is open")?);
-    let done = h.state().dialogs().ok_or("no dialog host")?.with(|host| host.set_json_field(&ctx, id, key, value));
-    h.run_steps(2);
-    done
-}
-
-fn remove(h: &mut Harness, id: &str) {
-    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
-}
+include!("../tests/support/dialogs/tests_plugin_fields.rs");
 
 #[test]
 fn labels_units_sections_text_and_lists_come_from_the_manifest() {
@@ -94,6 +34,16 @@ fn labels_units_sections_text_and_lists_come_from_the_manifest() {
 }
 
 #[test]
+fn an_inline_plugin_editor_keeps_ungrouped_fields_outside_sections() {
+    let manifest = r#"{"id":"test.ui.fields.inline","name":"Inline","version":"1","kind":"effect","params":{
+        "inside":{"type":"bool","default":true,"group":"Detail","tab":"First"},
+        "outside":{"type":"bool","default":false,"tab":"Second"}}}"#;
+    let parsed = vectorcraft_plugins::manifest::Manifest::parse(manifest.as_bytes()).unwrap();
+    let rows = super::form::plugin_params(&parsed, &Map::new());
+    assert_eq!(rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(), ["outside", "section:Detail", "inside"]);
+}
+
+#[test]
 fn a_slider_widget_makes_a_whole_number_range_row_of_an_int_parameter() {
     use craft::ui::patterns::form_dialogs::ParamKind;
     let manifest = r#"{"id":"test.ui.fields.slider","name":"Slide","version":"1","kind":"filter","params":{
@@ -106,60 +56,6 @@ fn a_slider_widget_makes_a_whole_number_range_row_of_an_int_parameter() {
     assert!(matches!(kind("plain"), ParamKind::Int { .. }), "an int without the key stays a number field");
     // The slider's value reaches the plug-in as a whole number.
     assert_eq!(super::form::typed_number(7.0), json!(7));
-}
-
-#[test]
-fn visible_when_shows_a_parameter_only_while_its_condition_holds() {
-    let id = "test.ui.fields.visible";
-    let mut h = harness(id);
-    set(&mut h, "pattern", json!("dots")).unwrap();
-    assert!(set(&mut h, "spacing", json!(1.0)).is_err() && set(&mut h, "angles", json!([10])).is_err(), "dots have no line spacing");
-    set(&mut h, "outline", json!(false)).unwrap();
-    assert!(set(&mut h, "width", json!(1.0)).is_err(), "without an outline, no width");
-    set(&mut h, "pattern", json!("crosshatch")).unwrap();
-    assert!(set(&mut h, "spacing", json!(1.0)).is_ok());
-    // A hidden parameter still goes to the plug-in: the preview runs with every value.
-    assert_eq!(fields(h.state())["width"], json!(0.5));
-    remove(&mut h, id);
-}
-
-/// The URLs the last frame asked egui to open.
-fn opened(h: &Harness) -> Vec<String> {
-    // PLAN: assumed `Harness::output()` gives the last frame's `FullOutput`.
-    h.output()
-        .platform_output
-        .commands
-        .iter()
-        .filter_map(|c| match c {
-            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn the_help_button_opens_the_parameter_s_page() {
-    let id = "test.ui.fields.help";
-    let mut h = harness(id);
-    // The window's Help menu has the button's name too: look inside the dialog.
-    let press = |h: &mut Harness| {
-        {
-            let dialog = h.get_by_role(egui::accesskit::Role::Dialog);
-            assert_eq!(dialog.query_all_by_label("Help").count(), 1, "only Spacing has a page");
-            dialog.get_by_label("Help").click();
-        }
-        // The click asks for the page in one frame, and the next frame's tick opens it.
-        h.step();
-        h.step();
-    };
-    press(&mut h);
-    assert_eq!(opened(&h), ["https://example.org/params/spacing"]);
-    // Automation can't send the person's browser anywhere: the press while a control request is answered.
-    h.state_mut().ui.answering_control = true;
-    press(&mut h);
-    h.state_mut().ui.answering_control = false;
-    assert!(opened(&h).is_empty(), "nothing opened for automation");
-    remove(&mut h, id);
 }
 
 /// A row of a plug-in's dialog as shown: its key, its label and its choices' (value, label) pairs.
@@ -256,68 +152,4 @@ fn an_open_plugin_dialog_follows_a_change_of_language() {
     remove(&mut h, id);
     assert_eq!(shown, (false, true), "the label in German");
     assert_eq!(values.unwrap()["size"].as_f64(), Some(7.0), "the value set before");
-}
-
-/// The width of every path in the active document together, in points.
-fn paths_width(app: &VectorcraftApp) -> Option<f64> {
-    let doc = &app.session.doc().ok()?.doc;
-    let mut ids = Vec::new();
-    doc.walk(|n| {
-        if n.path_data().is_some() {
-            ids.push(n.id);
-        }
-    });
-    doc.bounds_of(&ids, false).map(|r| r.x1 - r.x0)
-}
-
-/// Values typed and clicked in a plug-in's dialog reach the plug-in: a check box shows the row
-/// whose `visibleWhen` it meets, the number typed there previews on the canvas, and OK runs the
-/// filter with it as one undo step.
-#[test]
-fn typed_plugin_values_show_rows_and_reach_the_preview_and_the_run() {
-    use crate::tests::panel_harness::Panel;
-    let id = "test.ui.fields.typed";
-    let manifest = format!(
-        r#"{{"id":"{id}","name":"Typed Values","version":"1","kind":"filter","params":{{
-        "grow":{{"type":"bool","default":false,"label":"Grow"}},
-        "n":{{"type":"int","min":0,"max":10,"default":3,"label":"Count","visibleWhen":{{"grow":[true]}}}}}}}}"#
-    );
-    // A 30 pt wide triangle when the filter is given `n` 7, a 50 pt square otherwise.
-    let triangle = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
-    let square = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[50,0]},{"p":[50,50]},{"p":[0,50]}]}]}}]}"#;
-    let wasm = wat::parse_str(tpl::when_given_else(&manifest, tpl::Given::Params, r#""n":7"#, triangle, square)).unwrap();
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
-    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-    panel.app().run("plugin.dialog", json!({"id": id})).unwrap();
-    panel.frame();
-    panel.frame();
-    assert!(!panel.shows("Count"), "Count is hidden while Grow is off");
-    panel.click("Grow");
-    panel.frame();
-    assert_eq!(fields(&panel.app())["grow"], json!(true), "the click reaches the dialog's values");
-    assert!(panel.shows("Count"), "checking Grow shows Count");
-    panel.click("Count");
-    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-    panel.type_text("7");
-    panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-    panel.frame();
-    panel.frame();
-    let typed = fields(&panel.app())["n"].clone();
-    let previewed = paths_width(&panel.app());
-    let undo = panel.app().session.doc().unwrap().history.undo.len();
-    panel.click("OK");
-    panel.frame();
-    panel.frame();
-    let (closed, steps, ran) = {
-        let app = panel.app();
-        (!app.any_dialog_open(), app.session.doc().unwrap().history.undo.len(), paths_width(&app))
-    };
-    panel.app().run("plugin.remove", json!({"id": id})).unwrap();
-    assert_eq!(typed.as_f64(), Some(7.0), "the typed count reaches the dialog's values");
-    assert_eq!(previewed, Some(30.0), "the typed count previewed");
-    assert!(closed, "OK closed the dialog");
-    assert_eq!(steps, undo + 1, "one undo step");
-    assert_eq!(ran, Some(30.0), "the filter ran with the typed count");
 }

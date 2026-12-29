@@ -13,13 +13,12 @@ use egui::{Key, Modifiers};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-use super::scrub::window;
 use crate::{VectorcraftApp, fields}; // PLAN: assumed `fields` is the module of wg.S8
+
+include!("../tests/support/tests/numfields.rs");
 
 /// Points per inch of the documents the fields below measure.
 const PPI: f64 = 72.0;
-/// How far two lengths may differ and still count as the same.
-const SAME: f64 = 1e-6;
 
 /// A length field keeping `start` points and showing `lengths`, with the codec `codec` builds from the env's units (it
 /// reads the shown unit, as a length field's codec does): focus it, replace its text with `text` and press Enter. → The
@@ -101,76 +100,4 @@ fn bare_numbers_in_picas_fields_are_points_when_the_preference_says_so() {
         let got = read(on, shown, text);
         assert!((got - want).abs() < SAME, "{why}: `{text}` gave {got}, not {want}");
     }
-}
-
-/// Text typed into the Transform panel's W field is committed in the frame of a press elsewhere, before the canvas
-/// acts on the press: a click that selects another object must not get the typed value.
-#[test]
-fn a_press_on_the_canvas_commits_to_the_object_being_edited() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.execute("file.new", &json!({"width": 400, "height": 300})).expect("a document");
-    // The big rectangle first, so the small one drawn after it is the selection; the click below lands on the big one.
-    app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 400, "height": 300})).expect("the big rectangle");
-    let big = app.session.doc().map(|d| d.selection.objects.clone()).expect("a document");
-    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).expect("the small rectangle");
-    let small = app.session.doc().map(|d| d.selection.objects.clone()).expect("a document");
-    let width = |app: &VectorcraftApp, ids: &_| app.session.transform_box(ids).map(|b| b.rect.width());
-    assert_eq!(width(&app, &small), Some(100.0));
-
-    let app = Rc::new(RefCell::new(app));
-    let shared = app.clone();
-    let mut fixture = Fixture::new(move |ui| window(&mut shared.borrow_mut(), ui));
-    // A window as large as the scrub tests', with the docked Transform panel; the fixture's own room is too small for it.
-    fixture.room(egui::vec2(1600.0, 900.0)).settle();
-    // The W field shows the label "W" and is named "Width"; a click on it focuses the field.
-    let label = fixture.by_label("Width").expect("the Transform panel shows the W field");
-    fixture.click(&label).idle(2).key(Key::A, Modifiers::COMMAND).type_text("42").idle(1);
-    // A point of the big rectangle away from the small one, where the canvas shows it.
-    let canvas = app.borrow().canvas_view().expect("the canvas is laid out").to_screen(craft_geom::Point::new(250.0, 200.0));
-    fixture.click_at(canvas).idle(3);
-
-    let app = app.borrow();
-    assert_eq!(width(&app, &small), Some(42.0), "the typed value went to the object being edited");
-    assert_eq!(width(&app, &big), Some(400.0), "the object the press selected is unchanged");
-    assert_eq!(app.session.doc().ok().map(|d| d.selection.objects.clone()), Some(big), "the press selected the other object");
-}
-
-/// The Transform panel's W field keeps the focus after Enter commits a typed width and after Up steps it. Cmd+Z then
-/// undoes that change in the document and Shift+Cmd+Z redoes it (#10824), instead of the field's own text history
-/// taking the keys and leaving the document's step in place.
-#[test]
-fn undo_in_a_focused_field_undoes_the_committed_and_stepped_width() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.execute("file.new", &json!({"width": 400, "height": 300})).expect("a document");
-    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).expect("the rectangle");
-    let app = Rc::new(RefCell::new(app));
-    let shared = app.clone();
-    let mut fixture = Fixture::new(move |ui| window(&mut shared.borrow_mut(), ui));
-    fixture.room(egui::vec2(1600.0, 900.0)).settle();
-    // Each key reaches the app as the host gives it: the app's keymap first, then the commands the key fired. Two
-    // seconds pass before each key, so the field's text history has closed its last step, as between a person's keys.
-    let press = |fixture: &mut Fixture, key: Key, modifiers: Modifiers| {
-        crate::testing::fixture_input(&mut app.borrow_mut(), fixture);
-        fixture.advance(2.0).idle(1).key(key, modifiers);
-        for _ in 0..2 {
-            crate::testing::fixture_input(&mut app.borrow_mut(), fixture);
-            fixture.idle(1);
-        }
-    };
-    let width = || {
-        let app = app.borrow();
-        app.session.doc().ok().and_then(|d| app.session.transform_box(&d.selection.objects)).map(|b| b.rect.width())
-    };
-    let label = fixture.by_label("Width").expect("the Transform panel shows the W field");
-    fixture.click(&label).idle(2).key(Key::A, Modifiers::COMMAND).type_text("42").idle(1);
-    press(&mut fixture, Key::Enter, Modifiers::NONE);
-    assert_eq!(width(), Some(42.0), "Enter commits the typed width");
-    press(&mut fixture, Key::Z, Modifiers::COMMAND);
-    assert_eq!(width(), Some(100.0), "Cmd+Z undoes the typed width");
-    press(&mut fixture, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
-    assert_eq!(width(), Some(42.0), "Shift+Cmd+Z redoes it");
-    press(&mut fixture, Key::ArrowUp, Modifiers::NONE);
-    assert_eq!(width(), Some(43.0), "Up steps the width by one point");
-    press(&mut fixture, Key::Z, Modifiers::COMMAND);
-    assert_eq!(width(), Some(42.0), "Cmd+Z undoes the step");
 }

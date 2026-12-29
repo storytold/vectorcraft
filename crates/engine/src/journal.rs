@@ -9,22 +9,59 @@
 //! grows the journal by a copy of every id list forever. A recording that must keep everything
 //! from its start holds the journal there ([`Journal::hold`]).
 
+use std::sync::OnceLock;
+
 use serde_json::Value;
+
+use crate::action_art::EntryArt;
 
 /// One journaled command: its id and params (with the values it noted, see
 /// [`crate::Session::note_journal`]).
 pub type JournalEntry = (String, Value);
+
+/// Action Studio take-back target for one journal entry: the exact document version and
+/// recorded-entry state to undo if that provisional journal entry is popped.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LiveTakeBack {
+    pub doc_uid: u64,
+    pub reverts: u64,
+    pub recorded: vectorcraft_doc::RecordedEntry,
+    /// The pending stroke this entry replaced, if this entry was itself a stroke.
+    pub previous_stroke: Option<crate::cmd::actionstudio::PendingStroke>,
+}
+
+impl LiveTakeBack {
+    /// Take back this entry and restore any pending stroke it replaced.
+    pub(crate) fn undo(self, st: &mut crate::DocState) {
+        let id = self.recorded.id;
+        if st.pending_stroke.as_ref().is_some_and(|stroke| Some(stroke.entry) == id) {
+            st.pending_stroke = self.previous_stroke;
+        }
+        std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&self.recorded);
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Journal {
     /// How many entries were let go from the front; the first kept one has this number.
     dropped: usize,
     entries: Vec<JournalEntry>,
+    /// Per-entry Action Studio take-back info, aligned with `entries` (only kept for the
+    /// most recent [`Journal::MIN_ENTRIES`] slots so `pre_image` snapshots stay bounded).
+    live: Vec<Option<LiveTakeBack>>,
+    /// What each entry made while an action recorded, aligned with `entries`.
+    art: Vec<Option<EntryArt>>,
+    /// Gives each step whose art a later step names a mark of its own ([`Journal::mark`]).
+    marks: OnceLock<Option<u64>>,
     /// Each kept entry's estimated size, and their sum.
     sizes: Vec<usize>,
     bytes: usize,
     /// Keep every entry from this number on ([`Journal::hold`]).
     held: Option<usize>,
+    /// Whether this is the journal of a run during a recording ([`Journal::of_run`]).
+    run_recorded: bool,
+    /// Keep entries and take-back info on a provisional push ([`Journal::defer_trim`]).
+    trim_deferred: bool,
     /// How many times kept entries were changed, dropped or renumbered ([`Journal::rewrites`]).
     rewrites: u64,
 }
@@ -80,7 +117,7 @@ impl Journal {
     }
     /// A number that grows whenever a kept entry may have changed, gone or been renumbered
     /// ([`Journal::truncate`], [`Journal::remove`], [`Journal::replace`], [`Journal::get_mut`],
-    /// [`Journal::last_mut`]), and that [`Journal::push`] and letting old entries go leave as it
+    /// [`Journal::last_mut`], a failed batch putting back canceled entries), and that [`Journal::push`] and letting old entries go leave as it
     /// is. Taking back a provisional entry also leaves it unchanged. While it stays the same,
     /// the entries from a held number on are the ones counted before, with the new ones after them.
     pub fn rewrites(&self) -> u64 {
@@ -89,24 +126,77 @@ impl Journal {
     pub fn push(&mut self, e: JournalEntry) {
         let size = entry_bytes(&e);
         self.entries.push(e);
+        self.live.push(None);
+        self.art.push(None);
         self.sizes.push(size);
         self.bytes += size;
-        self.trim();
+        if !self.trim_deferred {
+            self.trim();
+            self.trim_live();
+        }
+    }
+    /// Defer trimming entries and take-back info on push, or resume and trim both now.
+    pub(crate) fn defer_trim(&mut self, defer: bool) {
+        self.trim_deferred = defer;
+        if !defer {
+            self.trim();
+            self.trim_live();
+        }
+    }
+    /// Attach Action Studio take-back info to entry number `i`, if kept.
+    pub(crate) fn set_live(&mut self, i: usize, rec: Option<LiveTakeBack>) {
+        if let Some(slot) = i.checked_sub(self.dropped).and_then(|k| self.live.get_mut(k)) {
+            *slot = rec;
+        }
+    }
+    /// Take Action Studio take-back info from entry number `i`, leaving `None` in its slot.
+    pub(crate) fn take_live(&mut self, i: usize) -> Option<LiveTakeBack> {
+        i.checked_sub(self.dropped).and_then(|k| self.live.get_mut(k)).and_then(Option::take)
+    }
+    /// What entry number `i` made while an action recorded, if kept.
+    pub(crate) fn art(&self, i: usize) -> Option<&EntryArt> {
+        self.art.get(i.checked_sub(self.dropped)?)?.as_ref()
+    }
+    /// Notes what entry number `i` made, if kept, and counts it in the entry's size.
+    pub(crate) fn set_art(&mut self, i: usize, art: EntryArt) {
+        let Some(k) = i.checked_sub(self.dropped) else { return };
+        if let (Some(slot), Some(size)) = (self.art.get_mut(k), self.sizes.get_mut(k)) {
+            let (old, new) = (slot.as_ref().map_or(0, EntryArt::heap_bytes), art.heap_bytes());
+            *size = *size - old + new;
+            self.bytes = self.bytes - old + new;
+            *slot = Some(art);
+        }
+    }
+    /// The mark of the step `(command, params)` at `place`, an entry's number and the place of a step
+    /// in its batch: 16 hex digits, other ones for another step or in another session. None when the
+    /// system gives no random numbers.
+    pub(crate) fn mark(&self, place: (usize, usize), command: &str, params: &Value) -> Option<String> {
+        let key = (*self.marks.get_or_init(|| getrandom::u64().ok()))?;
+        Some(crate::action_art::mark_of(key, &(place, command, params.to_string())))
     }
     /// Take back the last entry before callers can observe it, preserving the rewrite count.
-    pub(crate) fn pop_provisional(&mut self) -> Option<JournalEntry> {
+    pub(crate) fn pop_provisional(&mut self) -> Option<(JournalEntry, Option<LiveTakeBack>)> {
         let entry = self.entries.pop()?;
+        let live = self.live.pop().flatten();
+        self.art.pop();
         self.bytes -= self.sizes.pop().unwrap_or_default();
-        Some(entry)
+        Some((entry, live))
     }
     /// Drop the entries from number `len` on.
     pub fn truncate(&mut self, len: usize) {
         self.rewrites += 1;
         let keep = len.saturating_sub(self.dropped);
         self.entries.truncate(keep);
+        self.live.truncate(keep);
+        self.art.truncate(keep);
         self.sizes.truncate(keep);
         self.bytes = self.sizes.iter().sum();
         self.dropped = self.dropped.min(len);
+    }
+    /// Go back to `before`, including its hold and whether trimming was deferred.
+    pub(crate) fn put_back(&mut self, before: Journal) {
+        let rewrites = self.rewrites + 1;
+        *self = Journal { rewrites, ..before };
     }
     /// Drop the entries numbered `numbers` (sorted, a number may repeat; the entries of canceled undo
     /// groups). The entries after them are numbered down to close the gaps.
@@ -116,6 +206,16 @@ impl Journal {
         let gone = |i: usize| numbers.binary_search(&(dropped + i)).is_ok();
         let mut i = 0;
         self.entries.retain(|_| {
+            i += 1;
+            !gone(i - 1)
+        });
+        let mut i = 0;
+        self.live.retain(|_| {
+            i += 1;
+            !gone(i - 1)
+        });
+        let mut i = 0;
+        self.art.retain(|_| {
             i += 1;
             !gone(i - 1)
         });
@@ -140,7 +240,22 @@ impl Journal {
         if let (Some(old), Some(size)) = (self.entries.get_mut(k), self.sizes.get_mut(k)) {
             *size = entry_bytes(&e);
             *old = e;
+            if let Some(slot) = self.live.get_mut(k) {
+                *slot = None;
+            }
+            if let Some(slot) = self.art.get_mut(k) {
+                *slot = None;
+            }
             self.bytes = self.sizes.iter().sum();
+        }
+    }
+    /// Put `e`, the batch at entry number `i` without some of its steps, in its place ([`Journal::replace`]),
+    /// keeping what its other steps made.
+    pub(crate) fn replace_batch(&mut self, i: usize, e: JournalEntry) {
+        let art = self.art(i).map(|art| art.of_kept_steps(&e.1));
+        self.replace(i, e);
+        if let Some(art) = art {
+            self.set_art(i, art);
         }
     }
     /// Keep every entry from number `from` on (a recording in progress), or stop (`None`).
@@ -152,6 +267,23 @@ impl Journal {
     /// with the entries it numbers down.
     pub fn held(&self) -> Option<usize> {
         self.held
+    }
+    /// An empty journal for a script's run, whose entries this one gets when the run ends.
+    pub(crate) fn of_run(&self) -> Self {
+        Self { run_recorded: self.notes_art(), ..Self::default() }
+    }
+    /// Adds the entries of `run` ([`Journal::of_run`]) after these, with the art they made.
+    pub(crate) fn append_run(&mut self, run: Self) {
+        for (entry, art) in run.entries.into_iter().zip(run.art) {
+            self.push(entry);
+            if let Some(art) = art {
+                self.set_art(self.len() - 1, art);
+            }
+        }
+    }
+    /// Whether an action records these entries, so each notes the art it made ([`Journal::set_art`]).
+    pub(crate) fn notes_art(&self) -> bool {
+        self.held.is_some() || self.run_recorded
     }
 
     /// Let the oldest entries go while over the bounds (in batches: a quarter of the entry bound
@@ -174,9 +306,20 @@ impl Journal {
         }
         if n > 0 {
             self.entries.drain(..n);
+            self.live.drain(..n);
+            self.art.drain(..n);
             self.sizes.drain(..n);
             self.bytes = bytes;
             self.dropped += n;
+        }
+    }
+
+    /// Clear Action Studio take-back snapshots older than the tail window so `pre_image`
+    /// clones never accumulate over a long session.
+    fn trim_live(&mut self) {
+        let drop_before = self.live.len().saturating_sub(Self::MIN_ENTRIES);
+        for slot in &mut self.live[..drop_before] {
+            *slot = None;
         }
     }
 }
@@ -191,16 +334,22 @@ impl<'a> IntoIterator for &'a Journal {
 
 /// Roughly the heap an entry takes: its id, and its params as `serde_json` holds them.
 fn entry_bytes((id, p): &JournalEntry) -> usize {
-    fn json(v: &Value) -> usize {
-        const VALUE: usize = std::mem::size_of::<Value>();
-        match v {
-            Value::String(s) => s.capacity(),
-            Value::Array(a) => 16 + a.capacity() * VALUE + a.iter().map(json).sum::<usize>(),
-            Value::Object(m) => m.iter().map(|(k, v)| 48 + k.capacity() + VALUE + json(v)).sum(),
-            _ => 0,
-        }
+    std::mem::size_of::<JournalEntry>() + id.capacity() + json_heap_bytes(p)
+}
+
+/// The journal's estimated heap cost of one object member, excluding the value's own heap.
+pub(crate) fn json_member_overhead(key_capacity: usize) -> usize {
+    48 + key_capacity + std::mem::size_of::<Value>()
+}
+
+/// The journal's estimated heap cost of a JSON value, excluding the value itself.
+pub(crate) fn json_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.capacity(),
+        Value::Array(a) => 16 + a.capacity() * std::mem::size_of::<Value>() + a.iter().map(json_heap_bytes).sum::<usize>(),
+        Value::Object(m) => m.iter().map(|(k, v)| json_member_overhead(k.capacity()) + json_heap_bytes(v)).sum(),
+        _ => 0,
     }
-    std::mem::size_of::<JournalEntry>() + id.capacity() + json(p)
 }
 
 #[cfg(test)]
@@ -208,50 +357,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn big(i: usize) -> JournalEntry {
-        ("select.set".into(), json!({"ids": (0..50_000u64).collect::<Vec<_>>(), "n": i}))
-    }
+    include!("tests/support/journal/tests.rs");
 
     #[test]
-    fn numbers_survive_letting_entries_go() {
-        let mut j = Journal::default();
-        for i in 0..200 {
-            j.push(big(i));
-        }
-        assert_eq!(j.len(), 200, "every entry counts");
-        assert!(j.first_kept() > 0, "big entries were let go");
-        assert!(j.iter().count() >= Journal::MIN_ENTRIES);
-        assert_eq!(j.get(199).map(|e| e.1["n"].clone()), Some(json!(199)));
-        assert_eq!(j.since(150).len(), 50);
-        assert!(j.get(0).is_none());
-    }
-
-    #[test]
-    fn a_hold_keeps_a_recording_whole() {
-        let mut j = Journal::default();
-        j.push(("file.new".into(), json!({})));
-        let start = j.len();
-        j.hold(Some(start));
-        for i in 0..200 {
-            j.push(big(i));
-        }
-        assert_eq!(j.since(start).len(), 200, "nothing recorded was let go");
-        assert_eq!(j.first_kept(), 1, "only what came before the recording may go");
-        j.hold(None);
-        j.push(big(200));
-        assert!(j.first_kept() > start);
-    }
-
-    #[test]
-    fn many_small_entries_are_bounded_too() {
-        let mut j = Journal::default();
-        for i in 0..30_000 {
-            j.push(("object.move".into(), json!({"dx": i})));
-        }
-        assert_eq!(j.len(), 30_000);
-        assert!(j.iter().count() <= Journal::MAX_ENTRIES + Journal::MAX_ENTRIES / 4);
-        j.truncate(29_990);
-        assert_eq!((j.len(), j.last().map(|e| e.1["dx"].clone())), (29_990, Some(json!(29_989))));
+    fn the_art_an_entry_made_counts_in_its_size() {
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        s.journal.hold(Some(s.journal.len()));
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let art = s.journal.art.last().unwrap().as_ref().unwrap().heap_bytes();
+        assert!(art > 0);
+        assert_eq!(s.journal.sizes.last().copied(), s.journal.last().map(|entry| entry_bytes(entry) + art));
+        assert_eq!(s.journal.bytes, s.journal.sizes.iter().sum::<usize>());
     }
 
     #[test]
@@ -273,30 +390,5 @@ mod tests {
         // A replaced entry is counted at its new size.
         j.replace(29_000, big(0));
         assert_eq!(j.bytes, j.iter().map(entry_bytes).sum::<usize>());
-    }
-
-    #[test]
-    fn rewrites_count_changes_to_kept_entries_but_not_new_ones() {
-        let mut j = Journal::default();
-        j.hold(Some(0));
-        for i in 0..100 {
-            j.push(("object.move".into(), json!({"dx": i})));
-        }
-        assert_eq!(j.rewrites(), 0, "pushes add entries after the counted ones");
-        let changes: [fn(&mut Journal); 5] = [
-            |j| j.truncate(90),
-            |j| j.remove(&[3]),
-            |j| j.replace(4, ("object.group".into(), json!({}))),
-            |j| {
-                let _ = j.get_mut(5);
-            },
-            |j| {
-                let _ = j.last_mut();
-            },
-        ];
-        for (i, change) in changes.into_iter().enumerate() {
-            change(&mut j);
-            assert_eq!(j.rewrites(), i as u64 + 1);
-        }
     }
 }

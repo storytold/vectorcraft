@@ -1,5 +1,5 @@
 use serde_json::json;
-use vectorcraft_color::{Color, Paint, Swatch};
+use vectorcraft_color::{Color, ContourGradient, GradientKind, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, StrokeLayer};
 
 use super::*;
@@ -212,6 +212,10 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
                    "freeform": {"points": [{"at": point, "color": gray, "glow": 1}]}}),
             "objects[0].fills[0].freeform.points[0].glow",
         ),
+        (
+            json!({"type": "gradient", "gradient": {"kind": "Linear", "midpoints": "Stepped", "stops": [{"offset": 0, "color": gray}]}}),
+            "objects[0].fills[0].gradient",
+        ),
     ] {
         let e = decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero).unwrap_err().to_string();
         assert!(e.contains(&format!("{at}:")), "{at}: {e}");
@@ -226,7 +230,7 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
     assert!(e.contains("objects[0].strokes[0].paint.opacity:"), "{e}");
     // Every key a paint does have is still taken.
     let full = json!({"type": "gradient", "angle": 30, "swatch": "Ramp",
-        "gradient": {"kind": "Freeform", "dither": true, "method": "Perceptual",
+        "gradient": {"kind": "Freeform", "dither": true, "method": "Perceptual", "midpoints": "Smooth",
                      "stops": [{"offset": 0, "color": gray, "opacity": 1, "midpoint": 0.5, "swatch": "Ink", "tint": 0.5, "plates": [0, 0, 0, 0]}]},
         "geom": {"start": point, "end": {"x": 1, "y": 0}, "aspect": 1, "focal": point},
         "freeform": {"points": [{"at": point, "color": gray, "opacity": 1, "spread": 0.5}], "lines": [[0]], "mode": "lines"}});
@@ -235,6 +239,130 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
     assert!(
         decode(&out(json!([{"path": square(), "fills": [full, solid, pattern, {"type": "none"}, null]}])), Scope::Object, FillRule::NonZero).is_ok()
     );
+}
+
+/// An object's gradients, as the effect is given them, may be handed back in a piece unchanged: a
+/// spread with its repeat count, a mirrored conic's negative aspect and a contour's settings.
+#[test]
+fn a_gradient_the_effect_was_given_is_taken_back_unchanged() {
+    use craft_geom::Point;
+    use vectorcraft_color::{ContourCorners, ContourDirection, Gradient, GradientGeom, GradientPaint};
+    let of = |kind, spread, repeats| GradientPaint::new(Gradient { kind, spread, repeats, ..Gradient::default() });
+    let mut mirrored = of(GradientKind::Conic, GradientSpread::Reflect, MAX_REPEATS);
+    mirrored.geom = Some(GradientGeom { start: Point::new(5.0, 5.0), end: Point::new(10.0, 5.0), aspect: -0.5, focal: None });
+    let mut contour = of(GradientKind::Contour, GradientSpread::Pad, 1);
+    contour.contour = Some(ContourGradient { distance: 18.0, direction: ContourDirection::Outward, corners: ContourCorners::Sharp });
+    let fills = [mirrored, contour].map(|g| Paint::Gradient(Box::new(g))).to_vec();
+    let banded = Paint::Gradient(Box::new(of(GradientKind::Linear, GradientSpread::Repeat, 3)));
+    let mut items: Vec<_> = fills.iter().map(|f| AppearanceItem::Fill(FillLayer::new(f.clone()))).collect();
+    items.push(AppearanceItem::Stroke(StrokeLayer::new(banded.clone(), 2.0)));
+    let (given_fills, given_strokes) = crate::objects::paint_lists(&Appearance { items, ..Appearance::default() });
+    let pieces = decode(&out(json!([{"path": square(), "fills": given_fills, "strokes": given_strokes}])), Scope::Object, FillRule::NonZero).unwrap();
+    assert_eq!(pieces[0].fills, Some(fills));
+    assert_eq!(pieces[0].strokes.as_ref().unwrap()[0].paint, banded);
+}
+
+/// A spread, a repeat count, an aspect or a contour setting a gradient cannot have refuses the
+/// result and is named; it is not read as the nearest one it can have.
+#[test]
+fn gradient_spread_aspect_and_contour_faults_are_refused_by_field() {
+    let fill = |kind: &str, gradient: Value, extra: Value| {
+        let mut g = json!({"type": "gradient", "gradient": {"kind": kind, "stops": [{"offset": 0, "color": {"model": "gray", "k": 0}}]}});
+        g["gradient"].as_object_mut().unwrap().extend(gradient.as_object().unwrap().clone());
+        g.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        g
+    };
+    let repeats = |n: Value| fill("Linear", json!({"spread": "Repeat", "repeats": n}), json!({}));
+    let aspect = |kind: &str, a: f64| fill(kind, json!({}), json!({"geom": {"start": {"x": 0, "y": 0}, "end": {"x": 1, "y": 0}, "aspect": a}}));
+    let contour = |c: Value| fill("Contour", json!({}), json!({"contour": c}));
+    let read = |fill: &Value| decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero);
+    for (fill, at) in [
+        (fill("Linear", json!({"spread": "Bounce"}), json!({})), "gradient.spread"),
+        (fill("Linear", json!({"spread": null}), json!({})), "gradient.spread"),
+        (repeats(json!(0)), "gradient.repeats"),
+        (repeats(json!(2.5)), "gradient.repeats"),
+        (repeats(json!(MAX_REPEATS + 1)), "gradient.repeats"),
+        (repeats(json!("3")), "gradient.repeats"),
+        (aspect("Conic", -0.001), "geom.aspect"),
+        (aspect("Radial", -0.5), "geom.aspect"),
+        (contour(json!({"distance": 0, "direction": "inward"})), "contour.distance"),
+        (contour(json!({"distance": 2.0 * ContourGradient::MAX_DISTANCE, "direction": "inward"})), "contour.distance"),
+        (contour(json!({"distance": 5, "direction": "inward", "width": 2})), "contour.width"),
+        (contour(json!({"distance": "5", "direction": "inward"})), "contour.distance"),
+        (contour(json!({"distance": 5, "direction": "up"})), "contour.direction"),
+        (contour(json!({"distance": 5, "direction": "outward", "corners": "beveled"})), "contour.corners"),
+        (fill("Radial", json!({}), json!({"geom": {"start": {"x": 0, "y": 0}, "end": {"x": 1, "y": 0}, "aspect": "1"}})), "geom.aspect"),
+    ] {
+        let e = read(&fill).unwrap_err().to_string();
+        assert!(e.contains(&format!("objects[0].fills[0].{at}:")), "{at}: {e}");
+    }
+    let taken = [
+        repeats(json!(1)),
+        repeats(json!(MAX_REPEATS)),
+        aspect("Conic", -300.0),
+        aspect("Radial", 0.007),
+        contour(json!({"distance": 5, "direction": "inward"})),
+    ];
+    for fill in taken {
+        assert!(read(&fill).is_ok(), "{fill}");
+    }
+}
+
+/// An aspect or a contour distance out of range is taken where a gradient the effect was given has
+/// it; another value out of range is still refused.
+#[test]
+fn gradient_settings_out_of_range_are_taken_as_given() {
+    use craft_geom::Point;
+    use vectorcraft_color::{ContourDirection, Gradient, GradientGeom, GradientPaint};
+    let conic = |aspect: f64| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Conic, ..Gradient::default() });
+        g.geom = Some(GradientGeom { start: Point::new(5.0, 5.0), end: Point::new(10.0, 5.0), aspect, focal: None });
+        Paint::Gradient(Box::new(g))
+    };
+    let contour = |distance: f64| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Gradient::default() });
+        g.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() });
+        Paint::Gradient(Box::new(g))
+    };
+    // The last two are the same `f32`, and each comes back as itself.
+    let fills = vec![conic(-0.001), conic(1e40), contour(0.0), contour(4_000_001.0), contour(4_000_001.1)];
+    let given = GivenGradients::of(&fills);
+    let read = |fills: &Value| decode_with(&out(json!([{"path": square(), "fills": fills}])), Scope::Object, FillRule::NonZero, None, &given);
+    assert_eq!(read(&json!(fills)).unwrap()[0].fills.as_ref(), Some(&fills));
+    // Read back as JavaScript writes a mirrored flat conic, and with the last digit of a limit
+    // changed, they are the ones given again.
+    let most = *GradientGeom::ASPECT_RANGE.end();
+    let edges = GivenGradients::of(&[conic(-0.0), conic(most)]);
+    for (returned, was) in [(0.0, -0.0_f64), (most.next_up(), most)] {
+        let bytes = out(json!([{"path": square(), "fills": [conic(returned)]}]));
+        let pieces = decode_with(&bytes, Scope::Object, FillRule::NonZero, None, &edges).unwrap();
+        let Some([Paint::Gradient(g)]) = pieces[0].fills.as_deref() else { panic!("one gradient") };
+        assert_eq!(g.geom.unwrap().aspect.to_bits(), was.to_bits());
+    }
+    // Another kind may take a positive aspect given on a conic, but not a mirrored one's.
+    let of_kind = |paint: Paint, kind: &str| {
+        let mut p = json!(paint);
+        p["gradient"]["kind"] = json!(kind);
+        p
+    };
+    let positive = GivenGradients::of(&[conic(0.001)]);
+    let bytes = out(json!([{"path": square(), "fills": [of_kind(conic(0.001), "Radial")]}]));
+    assert!(decode_with(&bytes, Scope::Object, FillRule::NonZero, None, &positive).is_ok());
+    let radial = of_kind(conic(-0.001), "Radial");
+    // A gradient of another kind does not use its contour, so one out of range is dropped.
+    let unused = read(&json!([of_kind(contour(-1.0), "Linear")])).unwrap();
+    let Some([Paint::Gradient(g)]) = unused[0].fills.as_deref() else { panic!("one gradient") };
+    assert_eq!(g.contour, None);
+    for (fill, at) in [
+        (json!(conic(0.001)), "geom.aspect"),
+        (json!(conic(-0.002)), "geom.aspect"),
+        (json!(conic(1e100)), "geom.aspect"),
+        (radial, "geom.aspect"),
+        (json!(contour(-1.0)), "contour.distance"),
+    ] {
+        let e = read(&json!([fill])).unwrap_err().to_string();
+        assert!(e.contains(&format!("objects[0].fills[0].{at}:")), "{at}: {e}");
+    }
 }
 
 /// The swatches and patterns a piece's paints name must be in the document.
@@ -356,6 +484,22 @@ fn linked_spot_stop_plates_are_kept() {
     assert_eq!(plates(&pieces[0].strokes.as_ref().unwrap()[0].paint), [None, Some([0.1, 0.2, 0.3, 0.4])]);
 }
 
+/// A stop in the full ink of a swatch whose tints are mixed from an RGB color takes that source, also
+/// when every color the plug-in gave is the swatch's own already.
+#[test]
+fn stops_in_their_swatchs_color_take_the_source_of_its_tints() {
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    let mut doc = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+    assert!(doc.set_tint_source("Ink", rgb));
+    let stops = json!([{"offset": 0, "color": ink, "swatch": "Ink"}, {"offset": 1, "color": Color::cmyk(0.0, 0.0, 0.0, 0.0)}]);
+    let fill = json!({"type": "gradient", "gradient": {"kind": "Linear", "stops": stops}});
+    let pieces = decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero).unwrap();
+    let pieces = with_swatch_colors(std::sync::Arc::new(pieces), &doc);
+    let Paint::Gradient(g) = &pieces[0].fills.as_ref().unwrap()[0] else { panic!("a gradient") };
+    assert_eq!(g.gradient.stops.iter().map(GradientStop::tint_source).collect::<Vec<_>>(), [Some(rgb), None]);
+}
+
 /// A host check for these tests: Drop Shadow anywhere, Roughen on a piece only, nothing else.
 fn shadows_only(e: &Effect, row: bool) -> std::result::Result<(), String> {
     match e.id.as_str() {
@@ -366,7 +510,12 @@ fn shadows_only(e: &Effect, row: bool) -> std::result::Result<(), String> {
 }
 
 fn with_looks(pieces: Value) -> Result<Vec<Piece>> {
-    decode_with(&out(pieces), Scope::Object, FillRule::NonZero, Some(shadows_only))
+    decode_looks(&out(pieces), Scope::Object, Some(shadows_only))
+}
+
+/// [`decode_with`] for an effect whose given gradients are all in range.
+fn decode_looks(bytes: &[u8], scope: Scope, looks: Option<CheckEffect>) -> Result<Vec<Piece>> {
+    decode_with(bytes, scope, FillRule::NonZero, looks, &GivenGradients::default())
 }
 
 /// Without `appearanceOutput`, a piece, a fill and a stroke still have no opacity, blending mode
@@ -428,6 +577,10 @@ fn piece_and_row_opacity_blend_and_effects_decode_in_order() {
     let copies = items(&base.items[0], &pieces[0]);
     let opacity: Vec<f32> = copies.iter().map(|i| if let AppearanceItem::Fill(f) = i { f.opacity } else { -1.0 }).collect();
     assert_eq!(opacity, [1.0, 0.25]);
+    // On a fill drawn as overprinting: a blending mode of the look is the copy's own.
+    let drawn = AppearanceItem::Fill(FillLayer { blend: BlendMode::Darken, darkened: true, ..FillLayer::new(Paint::solid(Color::BLACK)) });
+    let knockout: Vec<BlendMode> = items(&drawn, &pieces[0]).iter().map(AppearanceItem::knockout_blend).collect();
+    assert_eq!(knockout, [BlendMode::Normal, BlendMode::ColorBurn]);
 }
 
 /// Every bad look refuses the whole result, naming the field: an opacity that is not a number from
@@ -472,7 +625,7 @@ fn invalid_appearance_field_refuses_every_piece_and_names_field() {
         "{e}"
     );
     // A host that has set no check lets no record in.
-    let e = decode_with(&out(json!([{"path": square(), "effects": [shadow]}])), Scope::Object, FillRule::NonZero, Some(no_effects)).unwrap_err();
+    let e = decode_looks(&out(json!([{"path": square(), "effects": [shadow]}])), Scope::Object, Some(no_effects)).unwrap_err();
     assert!(e.to_string().contains("objects[0].effects[0]:"), "{e}");
 }
 
@@ -487,7 +640,7 @@ fn rows_of_an_effect_on_a_fill_or_stroke_take_no_effects() {
         (Scope::Fill, json!({"path": square(), "fills": [{"paint": red(), "effects": []}]}), "objects[0].fills[0].effects"),
         (Scope::Stroke, json!({"path": square(), "strokes": [{"paint": red(), "effects": [shadow]}]}), "objects[0].strokes[0].effects"),
     ] {
-        let e = decode_with(&out(json!([piece])), scope, FillRule::NonZero, Some(shadows_only)).unwrap_err().to_string();
+        let e = decode_looks(&out(json!([piece])), scope, Some(shadows_only)).unwrap_err().to_string();
         assert!(e.contains(&format!("{at}:")), "{at}: {e}");
     }
     for (scope, piece) in [
@@ -495,7 +648,7 @@ fn rows_of_an_effect_on_a_fill_or_stroke_take_no_effects() {
         (Scope::Stroke, json!({"path": square(), "effects": [shadow], "strokes": [{"paint": red(), "width": 1, "opacity": 0.5}]})),
         (Scope::Object, json!({"path": square(), "fills": [{"paint": red(), "effects": [shadow]}]})),
     ] {
-        let pieces = decode_with(&out(json!([piece])), scope, FillRule::NonZero, Some(shadows_only));
+        let pieces = decode_looks(&out(json!([piece])), scope, Some(shadows_only));
         assert!(pieces.is_ok(), "{scope:?}: {pieces:?}");
     }
 }

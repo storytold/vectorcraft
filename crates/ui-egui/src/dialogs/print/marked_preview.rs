@@ -7,7 +7,7 @@ use egui::epaint::Mesh;
 use egui::{Color32, ColorImage, Context, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2, ViewportId};
 use serde_json::Value;
 use vectorcraft_doc::{Document, NodeKind};
-use vectorcraft_pdf::{PreviewMarkJob, PreviewMarks, PrintImage, PrintSettings};
+use vectorcraft_pdf::{PreviewMarkJob, PreviewMarks, PrintImage};
 
 use super::{ART_PX, ArtKey, CopyGrid, DRect, Open, VectorcraftApp, egui_rect};
 use crate::print::{PPD_RETRY, PpdInstant, PpdStamp, ppd_retry_due};
@@ -272,7 +272,8 @@ pub(super) fn prepare_frame(ctx: &Context, open: &mut Open, moves: &EditEvents<P
 }
 
 pub(super) struct Picture {
-    document: (u64, u64),
+    /// The document, its revision and the stroke trimming key for the prepared print job.
+    document: (u64, u64, u64),
     layout: Value,
     ppd: Option<PpdStamp>,
     sheet: usize,
@@ -296,7 +297,7 @@ pub(super) fn picture<'a>(
     art: impl FnOnce(&Document) -> ColorImage,
 ) -> Option<&'a MarkedTexture> {
     let st = app.session.active()?;
-    let document = (st.uid, st.revision);
+    let document = (st.uid, st.revision, super::trim_key());
     let now = clock();
     let same_job = open.marked.as_ref().is_some_and(|cached| cached.document == document && cached.layout == *layout && cached.ppd == open.ppd_stamp);
     let reusable = same_job
@@ -314,7 +315,9 @@ pub(super) fn picture<'a>(
             }
         });
         let mut job = if same_job { previous.as_mut().and_then(|cached| cached.job.take()) } else { None };
-        let result = compose(app, &st.doc, layout, sheet, (rect, grid), (&mut job, art_texture), art).map_err(|()| clock());
+        let doc = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok()).map_or(st.doc.as_ref(), |(_, art)| art.as_ref());
+        let _reads = doc.use_prepared_placed_reads();
+        let result = compose(app, doc, layout, sheet, (rect, grid), (&mut job, art_texture), art).map_err(|()| clock());
         if result.is_err()
             && let Some(ctx) = &app.ui_ctx
         {
@@ -339,9 +342,7 @@ fn compose(
     (job, retained_art): (&mut Option<Arc<PreviewMarkJob>>, Option<TextureHandle>),
     art: impl FnOnce(&Document) -> ColorImage,
 ) -> Result<Option<MarkedTexture>, ()> {
-    let mut resolved: PrintSettings = serde_json::from_value(layout["settings"].clone()).map_err(|_| ())?;
-    // PrintSettings skips the device's edges in its saved representation.
-    resolved.imageable = serde_json::from_value(layout["imageable"].clone()).map_err(|_| ())?;
+    let resolved = vectorcraft_engine::cmd::print::preview_paper_settings(layout).map_err(|_| ())?;
     let negative = resolved.output.image == PrintImage::Negative;
     if job.is_none() && vectorcraft_pdf::printer_marks(&resolved.marks).any() {
         // Print preview includes artboard backgrounds when it measures or omits a sheet.
@@ -428,6 +429,7 @@ fn placed_marks(marks: PreviewMarks) -> Option<(Document, DRect)> {
 mod tests {
     use serde_json::json;
     use vectorcraft_engine::Session;
+    use vectorcraft_pdf::PrintSettings;
 
     use super::super::{HostedPrint, load_preview, marks_warning, print_sheet, rect_of};
     use super::*;
@@ -970,7 +972,7 @@ mod tests {
         let corrupt = |app: &mut VectorcraftApp| {
             let open = app.print_dialog.open.as_mut().unwrap();
             let (_, preview) = open.preview.as_mut().unwrap();
-            Arc::make_mut(preview).as_mut().unwrap()["layout"]["settings"] = Value::Null;
+            Arc::make_mut(preview).as_mut().unwrap().0["layout"]["settings"] = Value::Null;
         };
         let announced = |output: egui::FullOutput| {
             output.platform_output.accesskit_update.unwrap().nodes.iter().any(|(_, node)| {

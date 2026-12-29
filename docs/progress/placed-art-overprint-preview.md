@@ -1,0 +1,1 @@
+Overprint Preview shows how fills and strokes inside linked documents overprint the artwork below, including when one linked document contains another. This also works when Separations Preview is off. Geometry effects that turn a linked document into new paths can still show those paths as knockout artwork.

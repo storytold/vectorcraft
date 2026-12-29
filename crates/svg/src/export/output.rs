@@ -99,14 +99,32 @@ pub(crate) fn sanitize_id(name: &str) -> String {
     s
 }
 
+/// The name that supplies an object's SVG ID. An explicit clear hides the ID in the source
+/// editor, while a normal export can still use the Layers name.
+pub(crate) fn object_id_name(node: &Node, editor_markers: bool) -> Option<&str> {
+    let custom = node.extras().attrs.as_deref().and_then(|attrs| attrs.svg_id.as_deref());
+    if editor_markers && custom == Some("") {
+        return None;
+    }
+    custom.filter(|id| !id.is_empty()).or(node.name.as_deref()).filter(|name| !name.is_empty())
+}
+
 impl Writer<'_> {
     /// Writing the SVG Tiny 1.2 profile?
     pub(super) fn tiny(&self) -> bool {
         self.opts.profile == Profile::Tiny12
     }
 
+    /// The id of a new `<clipPath>`. The SVG Tiny 1.2 profile keeps clipping paths, with a warning.
+    pub(super) fn clip_path_id(&mut self) -> String {
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no clipping paths: viewers limited to it draw clipped art whole");
+        }
+        self.fresh_id("clip-path")
+    }
+
     pub(super) fn num(&self, v: f64) -> String {
-        fmt_num(v, self.opts.decimals)
+        fmt_num(v, self.decimals)
     }
 
     pub(super) fn indent(&self, depth: usize) -> String {
@@ -176,9 +194,7 @@ impl Writer<'_> {
         // Track the node itself: combined documents can reuse a numeric id for a layer.
         let mut unpainted_clips = HashSet::new();
         self.doc.walk(|n| {
-            if n.clips()
-                && let Some(clip) = n.children().and_then(|children| children.first()).filter(|clip| clip.name.is_some())
-            {
+            if let Some(clip) = n.clipping_path().filter(|clip| clip.name.is_some()) {
                 let paint = clip.clip_paint();
                 if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
                     unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));
@@ -191,29 +207,56 @@ impl Writer<'_> {
             if n.is_ruler_guide() || art.contains(&n.id) || unpainted_clips.contains(&std::ptr::from_ref(n)) {
                 return;
             }
-            if let Some(name) = &n.name {
+            if let Some(name) = object_id_name(n, self.opts.editor_markers) {
                 named.push((n.id, sanitize_id(name)));
             }
         });
+        // Reserve names from the last source ID edit before allocating new or renamed objects.
+        for (node, base) in &named {
+            if let Some(retained) = self.doc.svg_source_id(*node, base).map(sanitize_id) {
+                let id = self.unique_id(&retained);
+                self.names.insert(*node, id);
+            }
+        }
         for (id, base) in named {
+            if self.names.contains_key(&id) {
+                continue;
+            }
             let cand = self.unique_id(&base);
             self.names.insert(id, cand);
         }
     }
 
+    /// Whether the element of `n` goes without the object's identity: this is a copy of the object, or
+    /// another element has it.
+    pub(super) fn identity_hidden(&self, n: &Node) -> bool {
+        self.anonymous || self.suppress_identity || self.identified_elsewhere.contains(&n.id)
+    }
+
     /// ` id="…"` for a named object, plus ` data-name="…"` with the name itself when the id had to
     /// differ from it (spaces, punctuation, duplicates, the unique prefix).
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
-    /// as `data-*` attributes. Sublayers also retain their import marker.
+    /// as `data-*` attributes. Sublayers also retain their import marker. An object written as
+    /// several elements, such as the pieces of a bent image, has its id on the first; another one
+    /// that has the name itself gets an id of its own from it, and the rest have none. An element
+    /// written without the object's identity still says that it blends with the art below
+    /// ([`Self::mixes`]).
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
-        if self.anonymous || self.suppress_identity {
-            return String::new();
+        if self.identity_hidden(n) {
+            return self.mixes(n).to_string();
         }
-        let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
-        if let Some(id) = self.names.get(&n.id).filter(|_| !self.bound.is_empty()).cloned() {
-            self.note_bound(n.id, &id);
+        let mut element_id = self.names.get(&n.id).cloned();
+        if element_id.is_some() && !self.identified.insert(n.id) {
+            element_id = object_id_name(n, self.opts.editor_markers).map(sanitize_id).map(|base| self.unique_id(&base));
         }
-        if let (Some(id), Some(name)) = (self.names.get(&n.id), n.name.as_deref())
+        let mut out = element_id.as_deref().map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
+        if self.opts.editor_markers {
+            let _ = write!(out, " data-vc-source-node=\"{}\"", n.id.0);
+        }
+        if let Some(id) = element_id.as_deref().filter(|_| !self.bound.is_empty()) {
+            self.note_bound(n.id, id);
+        }
+        if let (Some(id), Some(name)) = (element_id.as_deref(), n.name.as_deref())
             && name != id
         {
             if valid_xml_value(name) {
@@ -222,10 +265,18 @@ impl Writer<'_> {
                 self.warn("Object names containing invalid XML characters were left out of SVG name attributes");
             }
         }
+        if !self.opts.editor_markers
+            && self.opts.object_ids == ObjectIds::LayerNames
+            && element_id.is_some()
+            && n.extras().attrs.as_deref().and_then(|attrs| attrs.svg_id.as_deref()).is_some_and(|id| !id.is_empty())
+        {
+            let _ = write!(out, " {}=\"true\"", crate::EXPLICIT_ID);
+        }
         // Preserve sublayer identity independently of object data attributes.
         if !out.is_empty() && n.is_layer() && self.layer_nest > 1 {
             out.push_str(&format!(" {}=\"sublayer\"", crate::import::SUBLAYER));
         }
+        out.push_str(self.mixes(n));
         let classes: Vec<&str> = n
             .extras()
             .attrs
@@ -233,10 +284,24 @@ impl Writer<'_> {
             .map_or(&[][..], |a| a.classes.as_slice())
             .iter()
             .map(String::as_str)
-            .filter(|c| !c.is_empty() && !c.chars().any(|ch| ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}')))
+            .filter(|class| crate::source::valid_class_token(class))
             .collect();
         // SVG Tiny 1.2 has `class` among its core attributes, so every profile writes them.
         if !classes.is_empty() {
+            if self.opts.styling == Styling::InternalCss {
+                let id_prefix = self.id_prefix;
+                self.user_class_prefixes.extend(classes.iter().flat_map(|class| class.split_ascii_whitespace()).filter_map(|class| {
+                    let (prefix, number) = class.rsplit_once('-')?;
+                    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return None;
+                    }
+                    let local = prefix.strip_prefix(id_prefix).or_else(|| {
+                        let (scope, local) = prefix.strip_prefix('u')?.split_once('-')?;
+                        (scope.len() == 10 && scope.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(local)
+                    })?;
+                    Some(local.to_owned())
+                }));
+            }
             out.push_str(&format!(" class=\"{}\"", xml_attr_escape(&classes.join(" "))));
         }
         let mut keys = HashSet::new();
@@ -330,9 +395,13 @@ impl Writer<'_> {
         }
     }
 
+    /// `m` as an SVG `matrix(…)`. Its scale and skew multiply coordinates (an image's pixels among
+    /// them), so they take four more decimals than a coordinate: art up to 10,000 units wide keeps
+    /// its size within the rounding of one.
     pub(super) fn matrix(&self, m: Affine) -> String {
-        let c = m.as_coeffs();
-        format!("matrix({} {} {} {} {} {})", self.num(c[0]), self.num(c[1]), self.num(c[2]), self.num(c[3]), self.num(c[4]), self.num(c[5]))
+        let [a, b, c, d, e, f] = m.as_coeffs();
+        let [a, b, c, d] = [a, b, c, d].map(|v| fmt_num(v, self.decimals.saturating_add(4)));
+        format!("matrix({a} {b} {c} {d} {} {})", self.num(e), self.num(f))
     }
 
     /// How style properties are written: the styling option, but SVG Tiny has presentation
@@ -346,16 +415,36 @@ impl Writer<'_> {
         if props.is_empty() {
             return String::new();
         }
+        // An attribute of ours, which no style sheet takes.
+        if let Some(at) = props.iter().position(|p| p.0 == crate::import::FACE) {
+            let mut rest = props.clone();
+            let (key, face) = rest.remove(at);
+            return format!("{} {key}=\"{}\"", self.attrs(&rest), xml_escape(&face));
+        }
         match self.styling() {
             Styling::PresentationAttributes => {
-                // CSS-only properties go in a style attribute (SVG Tiny has none: left out).
-                let (style, attrs): (Vec<_>, Vec<_>) = props.iter().partition(|(k, _)| {
-                    matches!(*k, "mix-blend-mode" | "isolation" | "font-feature-settings" | "font-variation-settings" | "font-kerning")
+                // CSS-only properties go in a style attribute (SVG Tiny has none: left out), with
+                // the CSS values of a hard-pixel request, which viewers ignore as attributes.
+                let (style, attrs): (Vec<_>, Vec<_>) = props.iter().partition(|p| {
+                    matches!(
+                        p.0,
+                        "mix-blend-mode"
+                            | "isolation"
+                            | "font-feature-settings"
+                            | "font-variation-settings"
+                            | "font-kerning"
+                            | "font-optical-sizing"
+                            | "text-decoration-skip-ink"
+                            | "text-decoration-thickness"
+                            | "text-underline-offset"
+                    ) || css::hard_pixels_in_style(props, p)
                 });
                 let mut s: String = attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v))).collect();
                 if !style.is_empty() {
                     if self.tiny() {
-                        self.warn("SVG Tiny 1.2 has no style sheets: blend modes, isolation, font features and font variation settings are left out");
+                        self.warn(
+                            "SVG Tiny 1.2 has no style sheets: blend modes, isolation, font features, font variation settings, optical sizes and the thickness and place of underlines and strikethroughs are left out",
+                        );
                     } else {
                         s.push_str(&format!(" style=\"{}\"", xml_escape(&css::declarations(style))));
                     }
@@ -365,10 +454,31 @@ impl Writer<'_> {
             Styling::InlineStyle => format!(" style=\"{}\"", xml_escape(&css::declarations(props))),
             Styling::StyleEntities => format!(" style=\"&st{};\"", self.class(css::declarations(props))),
             Styling::InternalCss => {
+                // The fill and stroke are also presentation attributes, which the style rule overrides
+                // (https://www.w3.org/TR/SVG11/styling.html#UsingPresentationAttributes). A reader
+                // that skips `<style>` otherwise takes their initial values: an opaque black fill
+                // under the nonzero rule, also in unfilled shapes and holes, and no stroke (#10564).
+                // So are the opacity, which a fill or stroke drawn as a group (outlines, brush art,
+                // an image) has on that group, and `display`, which hides kept hidden art.
+                let paint: String = props
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("fill") || k.starts_with("stroke") || matches!(*k, "paint-order" | "opacity" | "display"))
+                    .map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v)))
+                    .collect();
                 let i = self.class(css::declarations(props));
-                format!(" class=\"{}cls-{i}\"", self.id_prefix)
+                format!("{paint} class=\"{}-{i}\"", super::CLASS_PREFIX_SLOT)
             }
         }
+    }
+
+    pub(super) fn class_prefix(&self) -> String {
+        let mut prefix = "cls".to_owned();
+        let mut suffix = 1;
+        while self.user_class_prefixes.contains(&prefix) {
+            prefix = format!("vc-{suffix}-cls");
+            suffix += 1;
+        }
+        format!("{}{prefix}", self.id_prefix)
     }
 
     /// The 1-based number of a distinct declaration block (a CSS class or a style entity).
@@ -378,6 +488,7 @@ impl Writer<'_> {
         }
         let i = self.classes.len() + 1;
         self.class_ids.insert(decl.clone(), i);
+        self.class_text += decl.len();
         self.classes.push(decl);
         i
     }
@@ -491,9 +602,12 @@ impl Writer<'_> {
     }
 
     pub(super) fn path_d(&self, p: &PathData, m: Affine) -> String {
+        Self::write_path_data(p, m, self.decimals)
+    }
+
+    pub(super) fn write_path_data(p: &PathData, m: Affine, dec: u8) -> String {
         let mut s = String::new();
         // Each point as "x y", appended in place (no string per number or per point).
-        let dec = self.opts.decimals;
         let pt = |s: &mut String, p: Point| {
             let p = m * p;
             crate::push_num(s, p.x, dec);
@@ -566,9 +680,9 @@ impl Writer<'_> {
                 if i > 0 {
                     s.push(' ');
                 }
-                crate::push_num(&mut s, q.x, self.opts.decimals);
+                crate::push_num(&mut s, q.x, self.decimals);
                 s.push(',');
-                crate::push_num(&mut s, q.y, self.opts.decimals);
+                crate::push_num(&mut s, q.y, self.decimals);
             }
             s.push('"');
             Some((tag, s))
@@ -589,7 +703,7 @@ impl Writer<'_> {
     /// quarter a cubic with handles [`KAPPA`] of the radii long), within the written precision:
     /// `<circle>` when its radii are written the same, else `<ellipse>`.
     fn ellipse_shape(&self, sp: &SubPath, m: Affine) -> Option<(&'static str, String)> {
-        let tol = 10f64.powi(-i32::from(self.opts.decimals));
+        let tol = 10f64.powi(-i32::from(self.decimals));
         let (anchors, closed) = (sp.anchors.contiguous(), sp.closed);
         let [a0, a1, a2, a3] = &*anchors else { return None };
         let [p0, p1, p2, p3] = [a0.p, a1.p, a2.p, a3.p].map(|p| m * p);

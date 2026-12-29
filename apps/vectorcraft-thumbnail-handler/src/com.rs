@@ -21,7 +21,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP};
 use windows::Win32::System::Com::{CoTaskMemFree, IClassFactory, IClassFactory_Impl, IStream};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithStream, IInitializeWithStream_Impl};
 use windows::Win32::UI::Shell::{
@@ -30,7 +30,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, Error, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 
-use crate::{CLI, CLSID_VALUE, DEADLINE, Document, MAX_FILE, Picture, RegistryValue};
+use crate::{CLI, CLSID_VALUE, Document, Picture, RegistryValue, setting};
 
 /// The handler's class id ([`crate::CLSID`]).
 const CLASS_ID: GUID = GUID::from_u128(CLSID_VALUE);
@@ -156,12 +156,22 @@ impl Read for StreamReader {
 
 /// The picture of `document`, at most `cx` pixels on its longer side.
 fn thumbnail(document: &mut Document<StreamReader>, cx: u32) -> std::result::Result<Picture, String> {
-    let size = crate::request_size(cx).ok_or("a thumbnail of 0 pixels")?;
-    let bytes = document.bytes(MAX_FILE).map_err(|e| e.to_string())?;
-    let dll = module_path()?;
-    let cli = PathBuf::from(dll).parent().ok_or("the DLL's folder is unknown")?.join(CLI);
-    let png = crate::render(&cli, bytes, size, &staging_folder(), DEADLINE)?;
-    crate::picture(&png, size)
+    crate::thumbnail(number(setting::KEY, setting::VALUE), document, cx, || {
+        let dll = module_path()?;
+        let cli = PathBuf::from(dll).parent().ok_or("the DLL's folder is unknown")?.join(CLI);
+        Ok((cli, staging_folder()))
+    })
+}
+
+/// The `REG_DWORD` `name` in `key` of the current user; `None` when it is missing, has another type
+/// or can't be read.
+fn number(key: &str, name: &str) -> Option<u32> {
+    let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+    let mut value = 0u32;
+    let mut bytes = u32::try_from(size_of::<u32>()).ok()?;
+    // SAFETY: `value` holds `bytes` writable bytes, and it, `bytes` and the names outlive the call.
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, &name, RRF_RT_REG_DWORD, None, Some((&raw mut value).cast()), Some(&mut bytes)) }.ok().ok()?;
+    Some(value)
 }
 
 /// Creates the thumbnail staging folder in LocalLow, falling back to the temp folder.

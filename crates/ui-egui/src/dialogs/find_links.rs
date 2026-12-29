@@ -36,6 +36,7 @@ use craft::ui::display::{Badge, Elide, Shade, Spinner, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use serde_json::{Map, Value, json};
+use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::missing_links::{Asked, LinkAsk, flag_field, ids, label, show_notes_again, text_field};
 use crate::VectorcraftApp;
@@ -92,6 +93,8 @@ pub(crate) struct FindLinksDialog {
     request: Option<Request>,
     search_folder: String,
     asked: Asked<()>,
+    /// The file-access scope the search started in, which its files are read in.
+    scope: ScopeHandle,
     can_pick: bool,
     /// The folder of the document, when it was saved: where Copy copies to.
     copy_folder: Option<String>,
@@ -106,6 +109,7 @@ impl FindLinksDialog {
             request: None,
             search_folder: String::new(),
             asked: Asked::default(),
+            scope: ScopeHandle::capture(),
             can_pick: file_asks::can(app, PickKind::Folder),
         }
     }
@@ -135,8 +139,10 @@ impl StackDialog for FindLinksDialog {
         }
         let state = text(&self.fields, "state").to_string();
         let searching = state == "searching";
-        let (missing, found) = (rows(&self.fields, "missing"), rows(&self.fields, "found"));
-        let progress = super::missing_fonts::progress(&Value::Object(self.fields.clone()));
+        // The result rows are read only during drawing. Keep the editable picks separate.
+        let displayed_rows = |key| self.fields.get(key).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        let (missing, found) = (displayed_rows("missing"), displayed_rows("found"));
+        let progress = super::missing_fonts::progress(&self.fields);
         let mut edit = Edit { picks: rows(&self.fields, "picks"), touched: rows(&self.fields, "touched"), copy: flag(&self.fields, "copy") };
         edit.picks.resize(missing.len(), Value::Null);
         let (can_pick, copy_folder) = (self.can_pick, self.copy_folder.clone());
@@ -153,7 +159,7 @@ impl StackDialog for FindLinksDialog {
                         let (name, path) = (row["name"].as_str().unwrap_or_default(), row["path"].as_str().unwrap_or_default());
                         Text::new(label(name)).role(TypeRole::BodyStrong).show(ui);
                         Text::new(label(path)).shade(Shade::Muted).elide(Elide::Path).tooltip(path.to_string()).show(ui);
-                        let files = files_for(&found, row);
+                        let files = files_for(found, row);
                         let current = files.iter().position(|f| edit.picks.get(i) == Some(&f["path"]));
                         let mut chosen = current;
                         RadioGroup::new(label(name), Bind::bound(&mut chosen)).show(ui, |ui, _| {
@@ -242,6 +248,8 @@ impl StackDialog for FindLinksDialog {
     fn json_fields(&self) -> Option<Value> {
         Some(Value::Object(self.fields.clone()))
     }
+
+    super::batch::sets_all_or_none!(fields, search_folder);
 
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         match field {
@@ -518,18 +526,26 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         return;
     }
-    let Some((mut fields, request)) = dialogs.with(|h| h.get_mut::<FindLinksDialog>().map(|d| (d.fields.clone(), d.request.take()))) else {
+    let taken = dialogs.with(|h| {
+        let d = h.get_mut::<FindLinksDialog>()?;
+        if d.request.is_none() && text(&d.fields, "state") != "searching" {
+            return None;
+        }
+        let request = d.request.take();
+        if matches!(request, Some(Request::Search(_))) {
+            d.scope = ScopeHandle::capture();
+        }
+        Some((d.fields.clone(), request, d.scope.clone()))
+    });
+    let Some((mut fields, request, scope)) = taken else {
         return;
     };
-    if request.is_none() && text(&fields, "state") != "searching" {
-        return;
-    }
     let before = fields.clone();
     let done = match request {
         Some(Request::Search(folder)) => start_search(app, &mut fields, &folder),
-        Some(Request::Stop) => app.run("links.findFiles", json!({ "stop": true })).map(|_| follow(app, &mut fields)),
+        Some(Request::Stop) => app.run("links.findFiles", json!({ "stop": true })).map(|_| scope.run(|| follow(app, &mut fields))),
         None => {
-            follow(app, &mut fields);
+            scope.run(|| follow(app, &mut fields));
             Ok(())
         }
     };
@@ -549,13 +565,15 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Relink: each row's file, one `links.relink` each (copied into the document's folder with
-/// `copy`). The status line names the first file that fails to relink, and the other files still
-/// relink. From Linked File Not Found, the rows left without a file and the rows that failed to
-/// relink go back to it, then the modified files are offered for update.
+/// `copy`). The status line names the first file that fails to relink, if any, and gives what the
+/// relinked files warn of, and the other files still relink. From Linked File Not Found, the
+/// rows left without a file and the rows that failed to relink go back to it, then the modified
+/// files are offered for update; what the relinked files warn of joins the open's notes.
 fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
     activate(app, d)?;
     let picks = rows(d, "picks");
-    let (mut relinked, mut failed, mut rest) = (vec![], vec![], vec![]);
+    let (mut relinked, mut warnings, mut failed, mut rest): (Vec<Value>, Vec<String>, _, _) = (vec![], vec![], vec![], vec![]);
+    let mut paths = super::missing_links::RealPaths::default();
     for (i, row) in rows(d, "missing").into_iter().enumerate() {
         let Some(path) = picks.get(i).and_then(Value::as_str) else {
             rest.push(row);
@@ -567,7 +585,12 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
             params["copy"] = json!(true);
         }
         match app.run("links.relink", params) {
-            Ok(r) => relinked.extend(r["relinked"].as_array().cloned().unwrap_or_default()),
+            Ok(r) => {
+                relinked.extend(r["relinked"].as_array().cloned().unwrap_or_default());
+                // A file chosen for two rows warns once.
+                let (folder, name) = super::missing_links::folder_and_name(path);
+                super::missing_links::add_warnings(&mut warnings, &r, &folder, &[&name], &mut paths);
+            }
             Err(e) => {
                 failed.push(json!({ "name": row["name"], "error": e }));
                 rest.push(row);
@@ -575,23 +598,29 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
         }
     }
     let n = relinked.len();
-    match failed.first() {
+    let status = match failed.first() {
         Some(f) => {
             let (name, reason) = (f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default());
-            app.status(crate::i18n::msg_n(
+            Some(crate::i18n::msg_n(
                 n as u64,
                 "Relinked {n} image; {name} couldn't be relinked: {reason}",
                 "Relinked {n} images; {name} couldn't be relinked: {reason}",
                 &[("name", name), ("reason", reason)],
-            ));
+            ))
         }
-        None if n > 0 => app.status(crate::panels::links::relinked_status(n)),
-        None => {}
+        None => (n > 0).then(|| crate::panels::links::relinked_status(n)),
+    };
+    if let Some(status) = status {
+        app.status(crate::panels::links::with_warnings(status, &json!({ "warnings": warnings })));
     }
     if flag(d, "back") {
-        super::missing_links::ask_next(app, rest, rows(d, "modified"), notes(d));
+        let mut notes = notes(d);
+        for warning in &warnings {
+            super::missing_links::add_warning(&mut notes, warning.clone(), &mut paths);
+        }
+        super::missing_links::ask_next(app, rest, rows(d, "modified"), notes);
     }
-    Ok(json!({ "relinked": relinked, "failed": failed }))
+    Ok(json!({ "relinked": relinked, "failed": failed, "warnings": warnings }))
 }
 
 #[cfg(test)]

@@ -18,15 +18,30 @@ vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-brush = { workspace = true }
+# CMYK images in the colors the canvas shows.
+vectorcraft-render = { workspace = true }
 craft-pathops = { workspace = true }
 vectorcraft-text = { workspace = true }
 kurbo = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
-web-time = "1"
+
+# The DXF of a large DWG drawing while it is read. Already in Cargo.lock.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tempfile = "3"
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+web-time = { version = "1", optional = true }
+
+[features]
+# The web UI enables the ten-second cache of failed DWG conversions. Without a clock,
+# only successful conversions can be reused.
+web-clock = ["dep:web-time"]
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# The tests set how much memory and disk are free (`source::with_free`).
+vectorcraft-doc = { workspace = true, features = ["image-room"] }
 # The tests lay type out in the bundled fonts (the workspace leaves turning them on to the engine)
 # and in fonts built in code (`vectorcraft_text::test_fonts`).
 vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }

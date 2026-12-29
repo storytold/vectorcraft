@@ -59,6 +59,126 @@ fn thumbnails_are_the_embedded_preview_scaled() {
 }
 
 #[test]
+fn finder_refuses_a_document_past_the_json_budget() {
+    use std::io::Write as _;
+
+    let dir = std::env::temp_dir().join(format!("vc-finder-budget-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("preview.vectorcraft");
+    let valid = saved(Some(png(64, 32)), false);
+    std::fs::write(&path, saved(Some(png(64, 32)), true)).unwrap();
+    let compressed = finder_preview(&path).unwrap();
+    assert_eq!((compressed.width, compressed.height), (64, 32));
+    assert_eq!(compressed.png, png(64, 32));
+    std::fs::write(&path, &valid).unwrap();
+    let image = finder_thumbnail(&path, 64.0, 64.0).unwrap();
+    assert_eq!((image.width, image.height), (64, 32));
+    assert_eq!(image.rgba[..4], [200, 30, 60, 255]);
+
+    // Keep the same valid preview under an envelope larger than the Finder budget.
+    let mut file = File::create(&path).unwrap();
+    file.write_all(b"{\"padding\":\"").unwrap();
+    std::io::copy(&mut std::io::repeat(b'x').take(FINDER_CAPS.json), &mut file).unwrap();
+    file.write_all(b"\",").unwrap();
+    file.write_all(valid.strip_prefix(b"{").unwrap()).unwrap();
+    drop(file);
+    assert!(matches!(finder_thumbnail(&path, 64.0, 64.0), Err(QuickLookError::FinderReadLimit)));
+    assert!(matches!(finder_preview(&path), Err(QuickLookError::FinderReadLimit)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn streaming_preview_stops_at_the_end_of_the_requested_blob() {
+    use std::io::Cursor;
+    use vectorcraft_format::{BLOB_MAGIC, preview_from_reader};
+
+    let png = png(64, 32);
+    let native = saved(None, false);
+    let document = std::str::from_utf8(native.strip_prefix(b"{").unwrap()).unwrap();
+    let json = format!("{{\"preview\":{{\"mime\":\"image/png\",\"blob\":[50,{}]}},{document}", png.len());
+    let caps = ReadCaps { json: json.len() as u64, blobs: 50 + png.len() as u64 };
+    let mut bytes = json.into_bytes();
+    bytes.extend_from_slice(BLOB_MAGIC);
+    bytes.extend_from_slice(&[0; 50]);
+    bytes.extend_from_slice(&png);
+    let end = bytes.len();
+    bytes.resize(end + (128 << 10), 3);
+    let mut input = Cursor::new(&bytes);
+    assert_eq!(preview_from_reader(&mut input, caps).unwrap(), Some(png));
+    assert_eq!(input.position() as usize, end);
+    assert!(matches!(preview_from_reader(Cursor::new(&bytes), ReadCaps { blobs: caps.blobs - 1, ..caps }), Err(FormatError::TooBig)));
+
+    let mut input = Cursor::new(&bytes);
+    let picture = thumbnail_from_reader(&mut input, bytes.len() as u64, 64.0, 64.0, || false).unwrap();
+    assert_eq!((picture.width, picture.height), (64, 32));
+    assert_eq!(picture.rgba[..4], [200, 30, 60, 255]);
+    // BufReader may read ahead, but the thumbnail must leave the bulk of the document tail unread.
+    assert!(input.position() < bytes.len() as u64 - (64 << 10));
+    assert!(matches!(thumbnail_from_reader(Cursor::new(&bytes), end as u64 - 1, 64.0, 64.0, || false), Err(QuickLookError::ReadLimit)));
+}
+
+#[test]
+fn streaming_thumbnail_reports_read_errors_and_retries_interrupted_reads() {
+    struct FailingReader<'a>(&'a [u8]);
+
+    impl Read for FailingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::Error::other("document read failed"));
+            }
+            self.0.read(buf)
+        }
+    }
+
+    struct InterruptedOnce<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+    }
+
+    impl Read for InterruptedOnce<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.bytes.read(buf)
+        }
+    }
+
+    let bytes = saved(Some(png(64, 32)), false);
+    let reader = FailingReader(&bytes[..bytes.len() / 2]);
+    let result = thumbnail_from_reader(reader, bytes.len() as u64, 64.0, 64.0, || false);
+    assert!(matches!(result, Err(QuickLookError::Read(message)) if message == "document read failed"));
+
+    let reader = InterruptedOnce { bytes: &bytes, interrupt: true };
+    let picture = thumbnail_from_reader(reader, bytes.len() as u64, 64.0, 64.0, || false).unwrap();
+    assert_eq!(picture, thumbnail(&bytes, 64.0, 64.0).unwrap());
+}
+
+#[test]
+fn streaming_thumbnail_stops_before_the_next_read_when_canceled() {
+    use std::cell::Cell;
+
+    struct FirstChunk<'a> {
+        bytes: &'a [u8],
+        read: &'a Cell<bool>,
+    }
+
+    impl Read for FirstChunk<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.read.replace(true), "the inner reader is called only for the first chunk");
+            self.bytes.read(buf)
+        }
+    }
+
+    let bytes = saved(Some(png(64, 32)), false);
+    let read = Cell::new(false);
+    let reader = FirstChunk { bytes: &bytes[..bytes.len() / 2], read: &read };
+    let result = thumbnail_from_reader(reader, bytes.len() as u64, 64.0, 64.0, || read.get());
+    assert!(read.get(), "the first chunk was read");
+    assert!(matches!(result, Err(QuickLookError::Read(message)) if message == "preview read canceled"));
+}
+
+#[test]
 fn files_from_before_the_rename_and_older_versions_have_thumbnails() {
     let text = String::from_utf8(saved(Some(png(64, 32)), false)).unwrap();
     let legacy = text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"drawcraft\"", 1);
@@ -114,6 +234,8 @@ fn reading_stops_at_the_cap() {
     let len = std::fs::metadata(&path).unwrap().len();
     assert_eq!(read_file(&path, len).unwrap().len() as u64, len);
     assert!(matches!(read_file(&path, len - 1), Err(QuickLookError::TooLarge(n)) if n == len));
+    let streamed = thumbnail_from_opened(open_regular(&path).unwrap(), len - 1, 64.0, 64.0, || false);
+    assert!(matches!(streamed, Err(QuickLookError::TooLarge(n)) if n == len));
     assert!(matches!(read_file(&dir.join("missing.vectorcraft"), MAX_FILE), Err(QuickLookError::Read(_))));
     let _ = std::fs::remove_dir_all(&dir);
 }
