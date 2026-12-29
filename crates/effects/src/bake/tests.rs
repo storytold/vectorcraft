@@ -7263,6 +7263,24 @@ fn copied_type_with_crop_marks_takes_the_room_of_type() {
             assert!(heights.iter().all(|h| *h < 200.0), "{case}: {heights:?}");
         }
     }
+    // With stackOrder "above", the original comes first, so dropping copies must keep the original's marks.
+    let single_marks_y0 = |order: &str| {
+        let copying_order = fx("distort.transform", json!({"moveV": 200, "copies": 1, "stackOrder": order}));
+        let d = doc_with(own(vec![marks(), copying_order]));
+        let (_, copies) = with_copied_anchor_limit(usize::MAX, || bake_document(&d).unwrap());
+        let less = copies.anchors.checked_sub(1).expect("copies take anchors");
+        let (baked, out) = with_copied_anchor_limit(less, || bake_document(&d).unwrap());
+        assert_eq!((type_origins(&baked).len(), out.left_out), (1, true), "{order}");
+        let mut ys = vec![];
+        baked.walk(|m| {
+            if m.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
+                ys.extend(m.geometric_bounds().map(|b| b.y0));
+            }
+        });
+        assert_eq!(ys.len(), 1, "{order}: {ys:?}");
+        ys[0]
+    };
+    assert_eq!(single_marks_y0("above"), single_marks_y0("below"), "marks stay on the original for above");
     // Marks that meet: the outlines of the original are no copy, and it is outlined without copies too.
     let meeting = fx("distort.transform", json!({"moveV": 50, "copies": 1}));
     let d = doc_with(own(vec![marks(), meeting]));

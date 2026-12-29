@@ -157,6 +157,32 @@ fn marked_copies(effects: &[Effect], t: usize) -> usize {
     marks
 }
 
+/// The index in [`marks_apart`]'s list (paint order, lowest first) of the original object's marks,
+/// when there is no room for the copies. Follows the same order as [`marked_copies`]: each
+/// Transform that copies with `"above"` keeps the original before its copies; `"below"` (default)
+/// moves it after them.
+fn original_mark(effects: &[Effect], t: usize) -> usize {
+    let (mut total, mut orig, mut listed) = (0_usize, 0_usize, false);
+    for e in effects.iter().take(t.saturating_add(1)).filter(|e| e.visible) {
+        listed |= draws_marks(e);
+        if e.id == "distort.transform" {
+            let p = crate::merged_params(&e.id, &e.params);
+            let copies = crate::distort::transform_map(Rect::ZERO, &p, 0).1;
+            if copies > 0 {
+                if std::mem::take(&mut listed) {
+                    orig = total;
+                    total = total.saturating_add(1);
+                }
+                if !crate::distort::TransformOptions::of(&p).copies_above {
+                    orig = orig.saturating_add(copies.saturating_mul(total));
+                }
+                total = total.saturating_mul(copies.saturating_add(1));
+            }
+        }
+    }
+    orig
+}
+
 /// `piece` with its `marks` ([`carried_marks`]) as one object to copy: a group of both with the id
 /// of the marks. `piece` as it is without marks.
 pub(crate) fn with_marks(piece: Node, marks: Option<Node>) -> Node {
@@ -368,8 +394,12 @@ pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -
     if !every || !boxes.iter().all(alike) || !crate::bake::apart(&offsets, first) {
         return None;
     }
-    // The original is above its copies.
-    Some(if draws_copies() { marks } else { marks.pop().into_iter().collect() })
+    Some(if draws_copies() {
+        marks
+    } else {
+        let at = original_mark(&n.appearance.effects, t);
+        marks.into_iter().nth(at).into_iter().collect()
+    })
 }
 
 /// The art of an object with Crop Marks: a group (with the object's id, name and transparency) of

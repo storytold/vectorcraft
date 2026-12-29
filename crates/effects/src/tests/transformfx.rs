@@ -651,7 +651,7 @@ fn copies_of_a_line_with_an_arrowhead_each_have_it() {
     assert!(!has_transform_art(&mixed));
     let mut brushed = n;
     brushed.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
-    assert!(has_transform_art(&brushed), "brush strokes paint copies apart so overlapping copies respect stacking order");
+    assert!(!has_transform_art(&brushed), "brush art has no arrowheads");
 }
 
 /// A group of two squares side by side, each with a black fill and a white stroke, with the
@@ -967,5 +967,31 @@ fn art_brush_stroke_copies_match_expand_for_both_stack_orders() {
         assert_eq!(live_xs.len(), 3, "{order}: {live_xs:?}");
         assert_eq!(live_xs, exp_xs, "{order}: live matches expand");
         assert_eq!((live_xs[0], live_xs[2]), (want_first_x, want_last_x), "{order}: {live_xs:?}");
+    }
+}
+
+#[test]
+fn art_brush_row_transform_respects_stack_order_and_leaves_omitted_unsplit() {
+    let make = |params: Value| {
+        let mut n = Node::path(
+            NodeId(32),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
+        );
+        let s = n.appearance.stroke_mut().unwrap();
+        s.brush = Some("Charcoal".into());
+        s.effects.push(transform(params));
+        n
+    };
+    let omitted = make(json!({"moveH": 10, "copies": 2}));
+    assert!(!has_transform_art(&omitted), "omitted stackOrder keeps brushed row unsplit");
+    assert!(crate::reshape::item_pieces(None, &omitted).is_none());
+
+    for (order, want_xs) in [("below", vec![20.0, 10.0, 0.0]), ("above", vec![0.0, 10.0, 20.0])] {
+        let n = make(json!({"moveH": 10, "copies": 2, "stackOrder": order}));
+        assert!(has_transform_art(&n), "explicit stackOrder {order} splits brushed row");
+        let art = crate::reshape::item_pieces(None, &n).expect("split row pieces");
+        let xs: Vec<f64> = leaves(&art).into_iter().filter(|p| p.appearance.stroke().is_some()).map(|p| p.geometric_bounds().unwrap().x0).collect();
+        assert_eq!(xs, want_xs, "{order}: {xs:?}");
     }
 }

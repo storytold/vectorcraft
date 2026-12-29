@@ -377,6 +377,11 @@ impl TransformOptions {
     }
 }
 
+/// Does `p` (the unmerged parameters of a Transform effect) explicitly specify `stackOrder`?
+pub(crate) fn has_stack_order(p: &Value) -> bool {
+    matches!(p.get("stackOrder").and_then(Value::as_str), Some("below" | "above"))
+}
+
 /// The Transform effect's map and how many copies of what it is applied to it makes, for bounds
 /// `b` (the reference point lies on them), params `p` and the object's `seed` for Random: the map
 /// applies to the object itself when `copies` is 0, and once more to each of `copies` copies

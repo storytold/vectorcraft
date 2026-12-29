@@ -72,7 +72,13 @@ pub fn has_gradient_copies(n: &Node) -> bool {
 /// an object of its own below the one before ([`copy_leaf`]), as Expand Appearance makes it
 /// (#5920, #6316).
 pub(crate) fn has_layered_copies(n: &Node) -> bool {
-    has_transform_copies(n) && leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule))
+    let split_brushes = n.appearance.effects.iter().any(|e| {
+        e.visible
+            && e.id == "distort.transform"
+            && crate::distort::has_stack_order(&e.params)
+            && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0
+    });
+    has_transform_copies(n) && leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule, split_brushes))
 }
 
 /// Do the fills and strokes `a` of `path` with fill rule `rule` paint a Transform effect's copies
@@ -83,8 +89,9 @@ pub(crate) fn has_layered_copies(n: &Node) -> bool {
 /// likewise, the even-odd rule leaves holes where copies overlap, and a partly transparent or
 /// blended fill or stroke paints overlapping copies twice (#5920). Arrowheads
 /// go on the start and the end of a whole path, so one path of every copy has them on its first and
-/// last copy only.
-fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule) -> bool {
+/// last copy only. Brushed strokes split only when `split_brushes` is set (an explicit `stackOrder`
+/// on a copying Transform), so existing documents without `stackOrder` keep painting as one path.
+fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule, split_brushes: bool) -> bool {
     let mut painting = a.items.iter().filter(|i| crate::draws(i));
     let (Some(one), None) = (painting.next(), painting.next()) else {
         // None draws (nothing to draw either way), or several do.
@@ -100,7 +107,7 @@ fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule) -> bool 
         || one.blend() != Default::default()
         || match one {
             AppearanceItem::Fill(_) => rule != FillRule::NonZero,
-            AppearanceItem::Stroke(s) => s.brush.is_some() || arrows(s),
+            AppearanceItem::Stroke(s) => (split_brushes && s.brush.is_some()) || arrows(s),
         }
 }
 
@@ -163,6 +170,23 @@ pub fn has_transform_art(n: &Node) -> bool {
         || has_painted_effects(n)
         || (matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && copied_raster_at(n).is_some())
         || has_copied_row_raster(n)
+        || has_copied_row_brush(n)
+}
+
+/// Is `n` a path or compound path with a brushed stroke row whose own Transform effect makes
+/// copies with an explicit `stackOrder` ([`copies_brush_order`])?
+pub(crate) fn has_copied_row_brush(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
+        && n.appearance.items.iter().any(|i| crate::draws(i) && i.effects().iter().any(|e| copies_brush_order(i, e)))
+}
+
+/// Does `e` make copies on a brushed stroke row with an explicit `stackOrder`?
+fn copies_brush_order(item: &AppearanceItem, e: &Effect) -> bool {
+    matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some())
+        && e.visible
+        && e.id == "distort.transform"
+        && crate::distort::has_stack_order(&e.params)
+        && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0
 }
 
 /// Is `n` a path or compound path with a fill or stroke that paints and whose raster effects are
@@ -9542,7 +9566,7 @@ impl Step<'_> {
                         || crate::member_images::has_place(leaf)
                         || leaf.appearance.has_unplaced_gradient()
                         || leaf.appearance.has_placed_gradient()
-                        || paints_copies_apart(&leaf.appearance, &path, rule)
+                        || paints_copies_apart(&leaf.appearance, &path, rule, crate::distort::has_stack_order(&e.params))
                         || leaf.extras().mask.as_ref().is_some_and(|m| m.linked));
                 // The copies of a path replace it by a group of them, the path included. A compound
                 // path left as it is has members, not copies.
@@ -11194,12 +11218,14 @@ fn makes_piece(e: &Effect) -> bool {
     reaches_appearance(e) || painted_plugin(e).is_some()
 }
 
-/// Where the fill's or stroke's own effects `fx` make its piece of a path an object of its own: the
-/// index of the first effect that [`makes_piece`], or of the Transform effect whose copies carry the
-/// raster effects before it ([`copied_row_raster_at`]), whichever is listed first.
-fn piece_at(fx: &[Effect]) -> Option<usize> {
+/// Where the fill's or stroke's own effects make its piece of a path an object of its own: the
+/// index of the first effect that [`makes_piece`], [`copies_brush_order`], or of the Transform
+/// effect whose copies carry the raster effects before it ([`copied_row_raster_at`]), whichever is
+/// listed first.
+fn piece_at(item: &AppearanceItem) -> Option<usize> {
+    let fx = item.effects();
     let copied = copied_row_raster_at(fx);
-    match fx.iter().position(makes_piece) {
+    match fx.iter().position(|e| makes_piece(e) || copies_brush_order(item, e)) {
         Some(at) => Some(copied.map_or(at, |t| t.min(at))),
         None => copied,
     }
@@ -11208,7 +11234,7 @@ fn piece_at(fx: &[Effect]) -> Option<usize> {
 /// Does `item` draw ([`crate::draws`]) and carry an effect that makes its piece an object of its own
 /// ([`piece_at`])?
 fn item_makes_piece(item: &AppearanceItem) -> bool {
-    crate::draws(item) && piece_at(item.effects()).is_some()
+    crate::draws(item) && piece_at(item).is_some()
 }
 
 /// `leaf`, a path or compound path with a fill or stroke whose own Transform effect has Transform
@@ -11277,7 +11303,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     *used = used.minus(cost);
     let later = |i: usize| (i + 1..transformed.len()).filter(|&j| transformed[j] || j == i + 1 || transformed[j - 1]).count();
     for (i, item) in original.appearance.items.iter().enumerate() {
-        let Some(at) = piece_at(item.effects()).filter(|_| crate::draws(item)) else {
+        let Some(at) = piece_at(item).filter(|_| crate::draws(item)) else {
             plain.push(item.clone());
             continue;
         };
@@ -11594,7 +11620,8 @@ fn transform_piece(
             let ctx = GeomContext { seed, doc, rule, appearance: Some(&appearance), item: Some(0), stage: Some(stage), ..Default::default() };
             let room = max.minus(used.minus(art_cost(p)));
             // The copies of a Transform effect are objects of their own where [`piece_stage`] makes them so.
-            let apart = reaches_appearance(e) || copies_carry(effects, e, (j, outer));
+            let apart =
+                reaches_appearance(e) || copies_carry(effects, e, (j, outer)) || appearance.items.first().is_some_and(|i| copies_brush_order(i, e));
             let params = merged_params(&e.id, &pinned(e, seed, &turned).params);
             let next = measure_whole(e, &params, paths, (bounds, room), &ctx, apart);
             if next.is_none() && crate::raster::holds_back(e) {
@@ -12071,7 +12098,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         return paint_piece(leaf, &item, (appearance, index), (plugin, &params), at.bounds, room, at.doc, Some(at.stage));
     }
     let copied = copies_carry(item.effects(), e, (at.j, at.outer));
-    if reaches_appearance(e) || copied {
+    if reaches_appearance(e) || copied || copies_brush_order(&item, e) {
         let params = merged_params(&e.id, &e.params);
         let (_, copies) = crate::distort::transform_map(at.bounds, &params, at.seed);
         let options = crate::distort::TransformOptions::of(&params);
