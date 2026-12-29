@@ -852,7 +852,7 @@ impl Tool for GradientTool {
         match (ev.kind, &mut self.free) {
             (PointerKind::Down, _) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    self.lines.sync(&a.freeform.lines);
+                    self.lines.sync(a.owner(cx), &a.freeform.lines);
                     let (out, g) = freeform::press(cx, &a, &self.lines, ev.pos);
                     self.free = Some(g);
                     return out;
@@ -861,7 +861,7 @@ impl Tool for GradientTool {
             (PointerKind::Drag, Some(g)) => return freeform::drag(cx, g, ev.pos),
             (PointerKind::Up, Some(_)) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    self.lines.sync(&a.freeform.lines);
+                    self.lines.sync(a.owner(cx), &a.freeform.lines);
                 }
                 if let Some(g) = self.free.take() {
                     return freeform::release(cx, g, &mut self.lines);
@@ -869,7 +869,7 @@ impl Tool for GradientTool {
             }
             (PointerKind::Move, None) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    self.lines.sync(&a.freeform.lines);
+                    self.lines.sync(a.owner(cx), &a.freeform.lines);
                 }
                 freeform::hover(cx, &mut self.lines, ev.pos);
             }
@@ -930,7 +930,7 @@ impl Tool for GradientTool {
 
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         if let Some(a) = FreeformAnnotator::of(cx) {
-            self.lines.sync(&a.freeform.lines);
+            self.lines.sync(a.owner(cx), &a.freeform.lines);
         }
         vec![]
     }
@@ -945,7 +945,7 @@ impl Tool for GradientTool {
             return vec![];
         }
         if let Some(a) = FreeformAnnotator::of(cx) {
-            self.lines.sync(&a.freeform.lines);
+            self.lines.sync(a.owner(cx), &a.freeform.lines);
             return freeform::key(cx, &a, &mut self.lines, key);
         }
         let (Some(a), Some(i)) = (Annotator::of(cx), cx.gradient_stop) else { return vec![] };

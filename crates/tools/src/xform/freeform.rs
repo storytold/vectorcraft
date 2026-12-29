@@ -51,6 +51,12 @@ impl Annotator {
         Some(Self { id: n.id, item, freeform, scale })
     }
 
+    /// Which document, object, paint row and Fill/Stroke this annotator shows, so an active
+    /// line recorded on one paint is not taken for a line of another.
+    pub(super) fn owner(&self, cx: &ToolContext) -> LineOwner {
+        LineOwner { doc: cx.revision.0, id: self.id, item: self.item, stroke: !cx.fill_active }
+    }
+
     /// The point under `p` (the topmost chip where chips overlap).
     fn point_at(&self, cx: &ToolContext, p: Point) -> Option<usize> {
         (0..self.freeform.points.len()).rev().find(|i| self.freeform.points[*i].at.distance(p) <= cx.tol(POINT_HIT))
@@ -171,6 +177,15 @@ fn rubber_band(f: &Freeform, from: usize, to: Point, line: Option<usize>) -> cra
     bp
 }
 
+/// Which document, object, paint row and Fill/Stroke a freeform active line belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LineOwner {
+    doc: u64,
+    id: NodeId,
+    item: Option<usize>,
+    stroke: bool,
+}
+
 /// The Gradient tool's freeform state between gestures: the line Lines mode is drawing.
 #[derive(Debug, Default)]
 pub(super) struct Lines {
@@ -183,6 +198,9 @@ pub(super) struct Lines {
     /// these points (an outside edit removed, added or reordered lines, or Undo), `line` is
     /// cleared so the next click picks the line there again.
     line_points: Option<Vec<usize>>,
+    /// The paint `line` and `line_points` were last seen on; a different paint clears the active
+    /// line even when its point indices happen to match.
+    line_owner: Option<LineOwner>,
     /// History moved outside the tool since its last event: check `line` against the gradient on
     /// the next event.
     history_moved: bool,
@@ -195,17 +213,23 @@ impl Lines {
         self.hover = None;
     }
 
-    fn close(&mut self) {
-        self.open = false;
+    fn clear_line(&mut self) {
         self.line = None;
         self.line_points = None;
+        self.line_owner = None;
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.clear_line();
         self.history_moved = false;
     }
 
-    fn restart(&mut self, line: Option<usize>, points: Option<Vec<usize>>) {
+    fn restart(&mut self, owner: LineOwner, line: Option<usize>, points: Option<Vec<usize>>) {
         self.open = true;
         self.line = line;
         self.line_points = points;
+        self.line_owner = line.map(|_| owner);
         self.history_moved = false;
     }
 
@@ -213,13 +237,23 @@ impl Lines {
         self.history_moved = true;
     }
 
-    /// Clear the active line when the gradient's lines are not the ones the tool last left.
-    pub(super) fn sync(&mut self, lines: &[Vec<usize>]) {
+    /// Clear the active line when it belongs to another paint or the gradient's lines are not the
+    /// ones the tool last left.
+    pub(super) fn sync(&mut self, owner: LineOwner, lines: &[Vec<usize>]) {
         let moved = std::mem::take(&mut self.history_moved);
         let Some(l) = self.line else {
-            self.line_points = None;
+            self.clear_line();
             return;
         };
+        // A line index and its point indices are only unique within one paint; do not carry an
+        // active line across a document, object, paint row or Fill/Stroke change.
+        if self.line_owner.is_some_and(|seen| seen != owner) {
+            self.clear_line();
+            return;
+        }
+        if self.line_owner.is_none() {
+            self.line_owner = Some(owner);
+        }
         let current = lines.get(l);
         let same = match (&self.line_points, current) {
             (Some(seen), Some(cur)) => seen == cur,
@@ -232,8 +266,7 @@ impl Lines {
             _ => false,
         };
         if !same {
-            self.line = None;
-            self.line_points = None;
+            self.clear_line();
         }
     }
 }
@@ -309,6 +342,9 @@ pub(super) struct Gesture {
     item: Option<usize>,
     /// The paint the press was on (true: stroke), kept for edits made on release.
     stroke: bool,
+    /// The document, object, paint row and Fill/Stroke the press was on, kept for the line the
+    /// release leaves active.
+    owner: LineOwner,
     frame: bool,
     at: Point,
     began: bool,
@@ -511,6 +547,7 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, lines: &Lines, p: Point) ->
             points: a.freeform.points.len(),
             item: a.item,
             stroke: !cx.fill_active,
+            owner: a.owner(cx),
             frame: cx.selection.is_type_paths(),
             at: p,
             began: false,
@@ -577,6 +614,13 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
         }
         if g.out {
             lines.close();
+        } else if let Grab::Point(i) = g.grab
+            && lines.line_points.as_ref().is_some_and(|points| !points.contains(&i))
+        {
+            // The dragged point is not on the active line: the next addition continues the
+            // dragged point's own line, not the line left active before the drag. A shared point
+            // keeps the active line.
+            lines.clear_line();
         }
         return out;
     }
@@ -590,7 +634,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 if !lines.open {
                     return vec![];
                 }
-                lines.restart(Some(j.next), j.active.clone());
+                lines.restart(g.owner, Some(j.next), j.active.clone());
                 if j.direct {
                     return vec![];
                 }
@@ -604,7 +648,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 if g.mode != FreeformMode::Lines {
                     lines.close();
                 } else if !(g.was_open && !lines.open) {
-                    lines.restart(g.point_line.flatten(), g.point_line_active.clone());
+                    lines.restart(g.owner, g.point_line.flatten(), g.point_line_active.clone());
                 }
                 vec![]
             }
@@ -626,7 +670,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
             }
             let Some(j) = g.add_join.as_ref() else {
                 // The first click of a line: the new point starts one.
-                lines.restart(None, None);
+                lines.restart(g.owner, None, None);
                 let params = on_press_proxy(cx, &g, json!({ "at": at, "line": false }));
                 return vec![Action::Exec("paint.freeform.addPoint".into(), params)];
             };
@@ -635,7 +679,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 params["lineIndex"] = json!(l);
             }
             let params = on_press_proxy(cx, &g, params);
-            lines.restart(Some(j.next), j.active.clone());
+            lines.restart(g.owner, Some(j.next), j.active.clone());
             vec![Action::Exec("paint.freeform.addPoint".into(), params)]
         }
         Grab::Clear => {
@@ -729,6 +773,18 @@ mod tests {
         let pt = |x, y| FreeformPoint { spread: 0.2, ..FreeformPoint::new(Point::new(x, y), vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)) };
         let points = vec![pt(120.0, 120.0), pt(180.0, 120.0), pt(150.0, 180.0)];
         g.freeform = Some(Freeform { points, lines: vec![vec![0, 1]], mode, ..Default::default() });
+        d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(Box::new(g)));
+        let mut s = Selection::default();
+        s.add(id);
+        (d, s)
+    }
+
+    /// The test rectangle with `points` as a Lines-mode freeform gradient made of `lines`.
+    fn lines_doc(points: &[Point], lines: Vec<Vec<usize>>) -> (Document, Selection) {
+        let (mut d, id) = doc_with_rect();
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        let points = points.iter().map(|p| FreeformPoint { spread: 0.2, ..FreeformPoint::new(*p, Color::rgb(1.0, 0.0, 0.0)) }).collect();
+        g.freeform = Some(Freeform { points, lines, mode: FreeformMode::Lines, ..Default::default() });
         d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(Box::new(g)));
         let mut s = Selection::default();
         s.add(id);
@@ -1128,6 +1184,112 @@ mod tests {
             t.pointer(&cx, &ev(PointerKind::Up, 140.0, 150.0)),
             vec![Action::Exec("paint.freeform.addPoint".into(), json!({"at": [140.0, 150.0], "line": true, "lineIndex": 0, "stroke": false}))]
         );
+    }
+
+    /// Dragging a point outside the active line clears that active line; the next addition extends
+    /// the dragged point's own line.
+    #[test]
+    fn dragging_a_point_off_the_active_line_extends_the_dragged_points_line() {
+        let points = [Point::new(120.0, 120.0), Point::new(180.0, 120.0), Point::new(150.0, 180.0), Point::new(110.0, 180.0)];
+        let (d, s) = lines_doc(&points, vec![vec![0, 1], vec![2, 3]]);
+        let p = paint();
+        let mut t = GradientTool::default();
+        {
+            let mut cx = cx(&d, &s, &p);
+            cx.freeform_point = Some(1);
+            t.lines.open = true;
+            t.lines.line = Some(0);
+            t.pointer(&cx, &ev(PointerKind::Move, 150.0, 150.0));
+            // Drag point 3 (on line 1, not the active line 0) inside the object.
+            t.pointer(&cx, &ev(PointerKind::Down, 110.0, 180.0));
+            cx.freeform_point = Some(3);
+            t.pointer(&cx, &ev(PointerKind::Drag, 115.0, 175.0));
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 115.0, 175.0)), vec![Action::Commit]);
+        }
+        let mut cx = cx(&d, &s, &p);
+        cx.freeform_point = Some(3);
+        let add = Action::Exec("paint.freeform.addPoint".into(), json!({"at": [150.0, 150.0], "line": true, "stroke": false}));
+        assert_eq!(click(&mut t, &cx, 150.0, 150.0), vec![add]);
+    }
+
+    /// Dragging a point shared with the active line keeps that line active.
+    #[test]
+    fn dragging_a_shared_point_keeps_the_active_line() {
+        let points = [Point::new(110.0, 120.0), Point::new(180.0, 120.0), Point::new(110.0, 180.0), Point::new(180.0, 180.0)];
+        let (d, s) = lines_doc(&points, vec![vec![2, 1], vec![1, 3]]);
+        let p = paint();
+        let mut t = GradientTool::default();
+        {
+            let mut cx = cx(&d, &s, &p);
+            cx.freeform_point = Some(1);
+            t.lines.open = true;
+            t.lines.line = Some(1);
+            t.pointer(&cx, &ev(PointerKind::Move, 150.0, 160.0));
+            t.pointer(&cx, &ev(PointerKind::Down, 180.0, 120.0));
+            t.pointer(&cx, &ev(PointerKind::Drag, 176.0, 124.0));
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 176.0, 124.0)), vec![Action::Commit]);
+        }
+        let mut cx = cx(&d, &s, &p);
+        cx.freeform_point = Some(1);
+        let add = Action::Exec("paint.freeform.addPoint".into(), json!({"at": [150.0, 160.0], "line": true, "lineIndex": 1, "stroke": false}));
+        assert_eq!(click(&mut t, &cx, 150.0, 160.0), vec![add]);
+    }
+
+    /// An active line belongs to one document, object, paint row and Fill/Stroke; the same point
+    /// indices on another paint do not make it that paint's active line.
+    #[test]
+    fn an_active_line_does_not_cross_its_paint() {
+        let owner = LineOwner { doc: 1, id: NodeId(2), item: Some(0), stroke: false };
+        let lines = vec![vec![2, 1], vec![0, 1]];
+        let mut state = Lines::default();
+        state.restart(owner, Some(1), Some(vec![0, 1]));
+        state.sync(owner, &lines);
+        assert_eq!(state.line, Some(1));
+        for other in [
+            LineOwner { doc: 2, ..owner },
+            LineOwner { id: NodeId(3), ..owner },
+            LineOwner { item: Some(1), ..owner },
+            LineOwner { stroke: true, ..owner },
+        ] {
+            state.sync(other, &lines);
+            assert_eq!(state.line, None, "another paint clears the active line ({other:?})");
+            state.restart(owner, Some(1), Some(vec![0, 1]));
+            state.sync(owner, &lines);
+            assert_eq!(state.line, Some(1));
+        }
+    }
+
+    /// Switching from Fill to Stroke does not inherit an active Fill line whose point indices match
+    /// a Stroke line; clicking Stroke's point 1 continues the default line at it.
+    #[test]
+    fn a_paint_switch_does_not_carry_the_active_line() {
+        let points = [Point::new(120.0, 120.0), Point::new(180.0, 120.0), Point::new(150.0, 180.0)];
+        let (mut d, s) = lines_doc(&points, vec![vec![2, 1], vec![0, 1]]);
+        let id = s.objects[0];
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        g.freeform = Some(Freeform {
+            points: points.iter().map(|p| FreeformPoint::new(*p, Color::rgb(0.0, 0.0, 1.0))).collect(),
+            lines: vec![vec![2, 1], vec![0, 1]],
+            mode: FreeformMode::Lines,
+            ..Default::default()
+        });
+        d.node_mut(id).unwrap().appearance.set_stroke(Paint::Gradient(Box::new(g)));
+        let p = paint();
+        let mut t = GradientTool::default();
+        let mut cx = cx(&d, &s, &p);
+        cx.fill_active = true;
+        cx.freeform_point = Some(1);
+        t.lines.open = true;
+        t.lines.line = Some(1);
+        t.pointer(&cx, &ev(PointerKind::Move, 140.0, 150.0));
+        // The engine clears the selected point on switching to Stroke.
+        cx.fill_active = false;
+        cx.freeform_point = None;
+        assert_eq!(click(&mut t, &cx, 180.0, 120.0), vec![select(Some(1))]);
+        assert_eq!(t.lines.line, None, "the Fill line is not inherited by Stroke");
+        cx.freeform_point = Some(1);
+        let add = Action::Exec("paint.freeform.addPoint".into(), json!({"at": [140.0, 150.0], "line": true, "stroke": true}));
+        assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add], "no stale lineIndex from Fill");
     }
 
     #[test]
