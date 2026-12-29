@@ -603,7 +603,13 @@ impl Renderer {
     ) -> bool {
         let (pieces, kept, blend) = if let Some(plate) = f.brush_plate {
             let Some((brush, st)) = self.stroke_brush(f, st) else { return false };
-            let (pieces, blend) = vectorcraft_brush::drawing_pieces(f.doc, &brush, bp, &st, Some(plate));
+            // The effects in the art apply in its own colors, before it takes the plate's ink.
+            let baker = crate::effects::BrushArtBaker::default();
+            let effects = |pieces| baker.bake(f.doc, pieces);
+            let mut used = 0;
+            let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+            budget.effects = Some(&effects);
+            let (pieces, blend) = vectorcraft_brush::drawing_pieces_with_budget(f.doc, &brush, bp, &st, Some(plate), Default::default(), &mut budget);
             (Arc::new(pieces.into_iter().map(Arc::new).collect()), false, blend)
         } else {
             let Some((pieces, kept)) = self.brush_pieces(f, n, bp, st, source) else { return false };

@@ -8600,12 +8600,18 @@ fn brush_art_of_all_strokes_shares_one_limit() {
         vec![Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)]
     };
     let (before, lost) = (made::LIMIT.replace(80), art_left_out());
+    let measured = [0.0, 20.0].map(|x| baker.measure(&d, square(x)).iter().map(Node::count).sum::<usize>());
     let counts = [0.0, 0.0, 20.0, 0.0].map(|x| baker.bake(&d, square(x)).iter().map(Node::count).sum::<usize>());
+    baker.measure(&d, square(40.0));
+    // The same square with other effects is another stroke.
+    let other = baker.bake(&d, vec![copied_square(0, 60)]).iter().map(Node::count).sum::<usize>();
     let untouched = baker.bake(&d, plain());
     made::LIMIT.set(before);
     assert!(counts[0] > 50, "{counts:?}");
     assert_eq!(counts, [counts[0], counts[0], 1, counts[0]], "only the copies of the second stroke don't fit");
-    assert_eq!(art_left_out() - lost, 1);
+    assert_eq!(measured, [counts[0]; 2], "measuring takes nothing");
+    assert_eq!(other, 1, "the copies of the other effect don't fit");
+    assert_eq!(art_left_out() - lost, 2, "the two strokes that didn't fit");
     assert_eq!(untouched, plain());
 }
 
@@ -8633,6 +8639,12 @@ fn the_brush_art_of_two_strokes_counts_apart() {
         assert_eq!(key(&[0.0, 20.0]), key(&[0.0, 20.0]), "{what}, drawn again");
         assert_ne!(key(&[0.0, 20.0]), key(&[5.0, 25.0]), "{what} in another place");
         assert_ne!(key(&[0.0, 20.0]), key(&[0.0]), "{what} once less");
+        let with = |params: serde_json::Value| {
+            let mut n = make(0.0);
+            n.appearance.effects = vec![fx("distort.transform", params)];
+            brush_art::key(&[n])
+        };
+        assert_ne!(with(json!({"copies": 1})), with(json!({"copies": 2})), "{what} with other effects");
     }
 }
 

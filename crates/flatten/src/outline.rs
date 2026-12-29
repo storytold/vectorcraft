@@ -223,7 +223,16 @@ pub fn outlined_stroke(
 ) -> Result<Option<Node>> {
     if let Some((b, st)) = stroke_brush(d, brushes, st) {
         // On a print plate the art of the brush takes the plate's ink as it is made.
-        let (mut pieces, blend) = vectorcraft_brush::drawing_pieces(d, &b, &path.to_bezpath(), &st, d.brush_plate.as_ref());
+        // Its effects apply in the colors of its own art, before that.
+        let baker = vectorcraft_render::effects::BrushArtBaker::default();
+        let effects = |pieces| baker.bake(d, pieces);
+        let mut used = 0;
+        let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+        if d.brush_plate.is_some() {
+            budget.effects = Some(&effects);
+        }
+        let (mut pieces, blend) =
+            vectorcraft_brush::drawing_pieces_with_budget(d, &b, &path.to_bezpath(), &st, d.brush_plate.as_ref(), Default::default(), &mut budget);
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),

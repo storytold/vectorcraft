@@ -12,7 +12,10 @@ use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use super::{ArtAllowance, WrittenLayers, bake, bake_art_for_export_within, drawn_symbols, needs_bake};
+use super::{
+    ART_LOST, ArtAllowance, GROUP_EFFECTS_LOST, WrittenLayers, bake, bake_art_for_export_within, drawn_symbols, item_effects, keeping_spot_blends,
+    needs_bake,
+};
 
 /// Bakes the brush art of the strokes that a writer draws, one stroke after another. All of them share the
 /// limits on what effects may make. A stroke that the writer draws again, for a sheet copy or a second
@@ -59,9 +62,24 @@ impl BrushArtBaker {
 
     /// `pieces`, the art a brush draws along a stroke of `doc`, with their live effects applied where they
     /// lie, as the canvas draws them. Raster effects stay for the writer. `doc` is the baked document that
-    /// the writer writes, the same one in each call. Pieces past the limits stay as they are and count
-    /// for the export's warning ([`super::art_left_out`]).
+    /// the writer writes, the same one in each call. On its print plate ([`Document::brush_plate`]) the pieces
+    /// still have the colors of their art, and so has what this makes of them. Pieces past the limits stay as
+    /// they are and count for the export's warning ([`super::art_left_out`]).
     pub fn bake(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
+        self.baked(doc, pieces, true)
+    }
+
+    /// [`Self::bake`] to measure the pieces before the writer draws them, if it does: nothing of it counts
+    /// toward the limits or for the warning.
+    pub fn measure(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
+        let lost = (ART_LOST.get(), GROUP_EFFECTS_LOST.get());
+        let pieces = self.baked(doc, pieces, false);
+        ART_LOST.set(lost.0);
+        GROUP_EFFECTS_LOST.set(lost.1);
+        pieces
+    }
+
+    fn baked(&self, doc: &Document, pieces: Vec<Node>, counts: bool) -> Vec<Node> {
         if !pieces.iter().any(may_need_baking) {
             return pieces;
         }
@@ -72,16 +90,19 @@ impl BrushArtBaker {
         let first = state.before.get(&stroke).copied();
         if let Some(first) = first {
             state.left = first;
-        } else {
+        } else if counts {
             state.before.insert(stroke, rest);
         }
-        let mut pieces = if pieces.iter().any(|piece| state.places_art(piece)) {
-            state.bake_placing_symbols(pieces, self.clip_slices)
-        } else {
-            let State { doc, left, .. } = &mut *state;
+        let bake = |state: &mut State| {
+            if pieces.iter().any(|piece| state.places_art(piece)) {
+                return state.bake_placing_symbols(pieces, self.clip_slices);
+            }
+            let State { doc, left, .. } = state;
             pieces.into_iter().map(|piece| bake_art_for_export_within(doc, &piece, &mut left.art).unwrap_or(piece)).collect()
         };
-        if first.is_some() {
+        // A separation blends spot inks one by one, once it has the pieces.
+        let mut pieces = if doc.brush_plate.is_some() { keeping_spot_blends(|| bake(state)) } else { bake(state) };
+        if first.is_some() || !counts {
             state.left = rest;
         }
         pieces.iter_mut().for_each(|piece| hold_new_images(piece, doc, &state.doc));
@@ -94,6 +115,14 @@ impl State {
         let mut scratch = doc.clone();
         scratch.layers = vec![];
         scratch.unknown.remove("brushes");
+        // A plate's document has its symbols in the plate's ink already, and the pieces take it later.
+        if let Some(plate) = &doc.brush_plate {
+            for symbol in &mut scratch.symbols {
+                if let Some(art) = plate.source_symbol_art(&symbol.name) {
+                    symbol.art = Arc::new(art.clone());
+                }
+            }
+        }
         Self {
             symbols: drawn_symbols(&scratch, WRITTEN),
             doc: scratch,
@@ -132,27 +161,42 @@ impl State {
     }
 }
 
-/// Tells the art of one stroke from that of another by what kinds of objects it has and where each lies.
-/// Art of two strokes with one key only counts once toward the limits.
+/// Tells the art of one stroke from that of another by what kinds of objects it has, the art of its opacity
+/// masks included, where each lies and what effects it has. Art of two strokes with one key only counts once
+/// toward the limits.
 pub(super) fn key(pieces: &[Node]) -> u64 {
+    fn add(hash: &mut DefaultHasher, values: &[f64]) {
+        values.iter().for_each(|v| v.to_bits().hash(hash));
+    }
     let mut hash = DefaultHasher::new();
-    let mut add = |values: &[f64]| values.iter().for_each(|v| v.to_bits().hash(&mut hash));
     for piece in pieces {
-        piece.walk(&mut |n| {
-            // Tells how many objects there are and where the anchors of each begin.
-            add(&[f64::NAN]);
-            if let Some(path) = n.path_data() {
-                for a in path.subpaths.iter().flat_map(|s| &s.anchors) {
-                    add(&[a.p.x, a.p.y, a.h_in.x, a.h_in.y, a.h_out.x, a.h_out.y]);
+        vectorcraft_doc::swatches::walk_with_masks(piece, &mut |n| {
+            let hash = &mut hash;
+            // Tells how many objects there are and where the values of each begin.
+            std::mem::discriminant(&n.kind).hash(hash);
+            match &n.kind {
+                NodeKind::Path { path, .. } => {
+                    for a in path.subpaths.iter().flat_map(|s| &s.anchors) {
+                        add(hash, &[a.p.x, a.p.y, a.h_in.x, a.h_in.y, a.h_out.x, a.h_out.y]);
+                    }
                 }
-            } else if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
-                add(&xf.as_coeffs());
-            } else if let NodeKind::Text(t) = &n.kind {
-                add(&t.xf.as_coeffs());
-            } else if n.children().is_none()
-                && let Some(b) = n.geometric_bounds()
-            {
-                add(&[b.x0, b.y0, b.x1, b.y1]);
+                NodeKind::SymbolInstance { symbol, xf } => {
+                    symbol.hash(hash);
+                    add(hash, &xf.as_coeffs());
+                }
+                NodeKind::Text(t) => {
+                    t.runs.iter().for_each(|r| r.text.hash(hash));
+                    add(hash, &t.xf.as_coeffs());
+                }
+                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
+                    children.len().hash(hash)
+                }
+                // A blend, a repeat and the like can differ in what they make of the same members.
+                live => format!("{live:?}").hash(hash),
+            }
+            for effects in std::iter::once(&n.appearance.effects[..]).chain(n.appearance.items.iter().map(item_effects)) {
+                effects.len().hash(hash);
+                effects.iter().for_each(|e| (&e.id, e.visible, &e.params).hash(hash));
             }
         });
     }

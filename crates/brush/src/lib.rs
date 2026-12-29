@@ -1985,11 +1985,14 @@ pub struct BrushSymbolBudget<'a> {
     pub limit: u64,
     pub depth_limit: usize,
     pub left_out: bool,
+    /// Applies the live effects in the pieces, in the colors of their art, before they take the ink of a
+    /// print plate. Without it the pieces keep their effects live.
+    pub effects: Option<&'a dyn Fn(Vec<Node>) -> Vec<Node>>,
 }
 
 impl<'a> BrushSymbolBudget<'a> {
     pub fn new(used: &'a mut u64, limit: u64) -> Self {
-        Self { used, limit, depth_limit: vectorcraft_doc::depth::MAX_DRAWN_DEPTH, left_out: false }
+        Self { used, limit, depth_limit: vectorcraft_doc::depth::MAX_DRAWN_DEPTH, left_out: false, effects: None }
     }
 }
 
@@ -2348,6 +2351,9 @@ fn stroke_pieces_at(
         for piece in &mut out {
             vectorcraft_doc::placed_document::rebase_materialized_art(piece, origin);
         }
+    }
+    if let Some(effects) = budget.effects {
+        out = effects(out);
     }
     let mut blend = stroke.blend;
     if let Some(plate) = plate {

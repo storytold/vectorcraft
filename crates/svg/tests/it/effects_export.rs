@@ -526,9 +526,14 @@ fn live_art_in_tiles_and_masks_is_written_as_it_draws() {
 #[test]
 fn live_art_in_brushes_is_written_as_it_draws() {
     use vectorcraft_testkit::fixtures::{brushed, live_brush_art};
-    let outlines = |d: &Document, o: &ExportOptions| -> Vec<String> {
+    // The elements that draw, without their ids.
+    let shapes = |d: &Document, o: &ExportOptions| -> Vec<String> {
         let svg = export(d, o);
-        let found = svg.split(" d=\"").skip(1).filter_map(|rest| rest.split('"').next()).map(str::to_owned).collect::<Vec<_>>();
+        let draws =
+            |line: &&str| ["<path ", "<polygon ", "<polyline ", "<rect ", "<line ", "<ellipse ", "<circle "].iter().any(|tag| line.starts_with(tag));
+        let without_id =
+            |line: &str| line.split_once(" id=\"").and_then(|(a, rest)| Some(format!("{a}{}", rest.split_once('"')?.1))).unwrap_or(line.into());
+        let found: Vec<String> = svg.lines().map(str::trim_start).filter(draws).map(without_id).collect();
         assert!(!found.is_empty(), "{svg}");
         found
     };
@@ -536,7 +541,7 @@ fn live_art_in_brushes_is_written_as_it_draws() {
     for (what, art) in live_brush_art() {
         for (kind, live, pieces) in brushed(&art) {
             for o in [&ExportOptions::default(), &tiny] {
-                assert_eq!(outlines(&live, o), outlines(&pieces, o), "{what} in a {kind} brush, {:?}", o.profile);
+                assert_eq!(shapes(&live, o), shapes(&pieces, o), "{what} in a {kind} brush, {:?}", o.profile);
             }
         }
     }

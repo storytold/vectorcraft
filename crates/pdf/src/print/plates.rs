@@ -1150,7 +1150,9 @@ impl<'a> Separator<'a> {
         let mut masks = MaskArt::new(source, mask_brushes, placed.iter().map(|(_, art)| art));
         let brushes = BrushLookup::default();
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
-        let keep_stamp_symbols = (self.postscript || source.setup.discard_white_overprint) && mask_brushes.uses_symbols();
+        // The effects in the symbols that brushes stamp apply to the source colors too.
+        let effects = || source.symbols.iter().any(|s| vectorcraft_effects::needs_bake(&s.art));
+        let keep_stamp_symbols = mask_brushes.uses_symbols() && (self.postscript || source.setup.discard_white_overprint || effects());
         let mut brush_symbols = BTreeMap::new();
         let spot_ink = spot_plate(plate);
         if spot_ink {
@@ -4497,6 +4499,55 @@ mod mask_tests {
         appearance.stroke_mut().unwrap().brush = Some(brush.into());
         let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&[(10.0, 30.0).into(), (90.0, 30.0).into()], false)]);
         Node::path(id, path, appearance)
+    }
+
+    /// The effects in a brush's art apply in its own colors, before the pieces take the ink of a plate: a red
+    /// stamp that Hue/Saturation turns green prints the inks that the same pieces print as objects, also when
+    /// the stamp is a symbol.
+    #[test]
+    fn effects_in_brush_art_apply_before_the_plate() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+
+        let hue =
+            |degrees: f64| vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params: serde_json::json!({"hue": degrees}), visible: true };
+        let stamp = |degrees: f64| {
+            let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red);
+            n.appearance.effects = vec![hue(degrees)];
+            n
+        };
+        for symbol in [false, true] {
+            let made = |degrees: f64| {
+                let mut brushed = Document::new(100.0, 60.0);
+                let mut art = stamp(degrees);
+                if symbol {
+                    brushed.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+                    art = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+                }
+                let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+                let brush = Brush { name: "Stamps".into(), kind };
+                let line = brush_line(brushed.alloc_id(), Paint::solid(Color::BLACK), &brush.name);
+                let path = line.path_data().unwrap().to_bezpath();
+                let pieces = vectorcraft_brush::stroke_pieces(&brushed, &brush, &path, line.appearance.stroke().unwrap());
+                let mut objects = brushed.clone();
+                for mut piece in pieces {
+                    piece.id = objects.alloc_id();
+                    objects.insert(objects.default_layer(), usize::MAX, piece).unwrap();
+                }
+                brushed.insert(brushed.default_layer(), 0, line).unwrap();
+                vectorcraft_brush::store(&mut brushed, &[brush]);
+                (brushed, objects)
+            };
+            // The gray that each plate prints in the middle of a stamp.
+            let inks = |d: &Document| {
+                ["Cyan", "Magenta", "Yellow"]
+                    .map(|ink| vectorcraft_testkit::raster::render_artboard(&printed_plate(d, process_plate(ink))).over_white(50, 30))
+            };
+            let (brushed, objects) = made(120.0);
+            assert_eq!(inks(&brushed), inks(&objects), "symbol: {symbol}");
+            assert_ne!(inks(&brushed), inks(&made(0.0).0), "the green stamp prints other inks than the red one, symbol: {symbol}");
+        }
     }
 
     /// Brush art, made for the plate when its stroke is drawn, takes the modes of spot inks there.

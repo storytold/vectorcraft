@@ -308,6 +308,7 @@ impl Scene<'_> {
         if left == 0 {
             return None;
         }
+        let art = self.brush_effects.measure(self.doc, art);
         let members: Vec<&Node> = art.iter().collect();
         self.find_whole((node, clips, settled), &members, Depth { nest: depth.nest + 1, ..depth.deeper() }, depth.nest, found)
     }

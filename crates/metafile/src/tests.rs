@@ -2432,6 +2432,30 @@ fn dashes_cut_for_an_emf_count_toward_the_tiles_limit() {
     }
 }
 
+/// What the effects in brush art make in a pattern's tile counts toward the room for its tiles.
+#[test]
+fn the_effects_in_brush_art_count_toward_the_tiles_limit() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+    let warned = |copies: usize| {
+        let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 3.0)), red(), Paint::None, 0.0);
+        let params = serde_json::json!({"moveH": 0.1, "copies": copies});
+        art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+        let mut line = path(shapes::line(Point::new(2.0, 5.0), Point::new(7.0, 5.0)), Paint::None, red(), 1.0);
+        line.appearance.stroke_mut().unwrap().brush = Some("Copies".into());
+        let xf = Affine::IDENTITY;
+        let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(page), Paint::Pattern { pattern: "tile".into(), xf }, Paint::None, 0.0)]);
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Copies".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("tile", vec![Arc::new(line)]) };
+        // Room in each tile for a few squares of one object and four points, not for fifty.
+        let room = def.offsets_placed(xf, page).len() * 60;
+        d.patterns.push(def);
+        let (_, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_tile_work(room).run();
+        warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+    };
+    assert_eq!([0, 50].map(warned), [false, true]);
+}
+
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped
 /// pattern of #3911.
 fn stripes(name: &str, extra: Option<Node>) -> PatternDef {
