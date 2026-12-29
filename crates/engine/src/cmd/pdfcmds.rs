@@ -245,7 +245,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         let at = s.pdf_saved_index(&base).filter(|_| replace);
         preset.name = match at.and_then(|i| s.prefs.pdf_presets.get(i)) {
             Some(slot) => slot.name.clone(),
-            None => super::unique_name_from(&base, &mut next, |n| s.pdf_preset_taken(n, None)),
+            None => super::unique_name_from(&base, &mut next, str::to_ascii_lowercase, |n| s.pdf_preset_taken(n, None)),
         };
         // The name it gets counts too, so the size is checked here, before any file is written.
         if let Err(e) = preset_file(&preset) {

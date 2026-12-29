@@ -1045,8 +1045,9 @@ long lists, many small records, one long value, nested groups, long names, one s
   as too quick to compare: only its memory counts. The `reader-growth.yml` workflow runs the command
   every week.
 
-For a new reader, or a new kind of repeated part, add a builder to `files.rs` (pictures and fonts are
-in `pictures.rs`) and a row to `cases.rs`, and run the command with the case's name. A document keeps
+For a new reader, or a new kind of repeated part, add a builder to `files.rs` (pictures, fonts and
+materials are in `pictures.rs`, `.doc` files in `word.rs`, preset files in `presets.rs`) and a row to
+`cases.rs`, and run the command with the case's name. A document keeps
 PNG, JPEG, GIF and WebP pictures as their files have them, so the cases named "rows" of these formats
 also decode the pixels.
 

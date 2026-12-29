@@ -26,11 +26,27 @@ fn unique_name_from_counts_on_for_a_run_of_one_name() {
     let mut next = std::collections::HashMap::new();
     for want in ["A 2", "A 4", "A 5"] {
         let is_taken = |n: &str| taken.iter().any(|t| t.eq_ignore_ascii_case(n));
-        let n = crate::cmd::unique_name_from("A", &mut next, is_taken);
+        let n = crate::cmd::unique_name_from("A", &mut next, str::to_ascii_lowercase, is_taken);
         assert_eq!(n, want);
         taken.push(n);
     }
-    assert_eq!(crate::cmd::unique_name_from("B", &mut next, |_| false), "B");
+    assert_eq!(crate::cmd::unique_name_from("B", &mut next, str::to_ascii_lowercase, |_| false), "B");
+}
+
+/// Two names that the list tells apart have numbers of their own, and those it doesn't share them.
+#[test]
+fn unique_name_from_counts_names_together_as_the_list_compares_them() {
+    let numbered = |fold: fn(&str) -> String| {
+        let mut taken: Vec<String> = vec![];
+        let mut next = std::collections::HashMap::new();
+        for base in ["É", "É", "é", "é"] {
+            let name = crate::cmd::unique_name_from(base, &mut next, fold, |n| taken.iter().any(|t| fold(t) == fold(n)));
+            taken.push(name);
+        }
+        taken
+    };
+    assert_eq!(numbered(str::to_ascii_lowercase), ["É", "É 2", "é", "é 2"]);
+    assert_eq!(numbered(str::to_lowercase), ["É", "É 2", "é 3", "é 4"]);
 }
 
 #[test]

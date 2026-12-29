@@ -240,7 +240,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             None => {
-                preset.name = super::unique_name_from(&base, &mut next, |n| s.print_preset_taken(n, None));
+                preset.name = super::unique_name_from(&base, &mut next, str::to_ascii_lowercase, |n| s.print_preset_taken(n, None));
                 imported.push(preset.name.clone());
                 s.prefs.print_presets.push(preset);
             }

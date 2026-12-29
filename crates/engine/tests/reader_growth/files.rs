@@ -335,6 +335,33 @@ pub fn ai_nested_groups(n: usize) -> Vec<u8> {
     editing(&ai::layer("Art", &list(n, stack)), &list(n, page_rect))
 }
 
+/// A legacy `.ai` file, which is a PostScript program: `layers` in the operators of the editing data.
+/// Its prolog doesn't define them, so the layers are read and the program isn't run.
+fn legacy_ai(layers: &str) -> Vec<u8> {
+    ai::editing_data(200.0, 200.0, layers).into_bytes()
+}
+
+pub fn legacy_ai_paths(n: usize) -> Vec<u8> {
+    legacy_ai(&ai::layer("Art", &list(n, editing_rect)))
+}
+
+pub fn legacy_ai_layers(n: usize) -> Vec<u8> {
+    legacy_ai(&list(n, |i| ai::layer(&format!("Layer {i}"), &editing_rect(i))))
+}
+
+/// A legacy `.ai` file whose prolog defines the operators, so its program is run too.
+pub fn legacy_ai_run(n: usize) -> Vec<u8> {
+    let operators = "/m {moveto} def /L {lineto} def /f {closepath fill} def /k {setcmykcolor} def /Lb {clear} def /Ln {pop} def\n\
+                     /LB {} def /A {pop} def /Xw {pop} def /annotatepage {} def\n";
+    let program = ai::editing_data(200.0, 200.0, &ai::layer("Art", &list(n, editing_rect)));
+    program.replacen("%%BeginProlog\n", &format!("%%BeginProlog\n{operators}"), 1).into_bytes()
+}
+
+/// A legacy `.ai` file as this app writes it.
+pub fn legacy_ai_written(n: usize) -> Vec<u8> {
+    fileio::encode(&rects(n).build(), "ai", &json!({"aiVersion": "7"})).unwrap()
+}
+
 fn eps(program: &str) -> Vec<u8> {
     format!("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 200 200\n%%EndComments\n{program}\nshowpage\n%%EOF\n").into_bytes() // brand-ok: the PostScript header comment
 }

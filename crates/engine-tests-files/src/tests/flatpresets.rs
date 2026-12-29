@@ -114,6 +114,32 @@ fn presets_round_trip_through_export_and_import() {
     assert!(s.execute("flattener.presets.import", &json!({ "data": wild })).is_err(), "out-of-range values are rejected");
 }
 
+/// A name repeated in the file, in any case, is numbered past the names in use, or replaced each
+/// time it comes.
+#[test]
+fn a_file_that_repeats_a_preset_name_is_numbered_or_replaced_in_order() {
+    let mut s = Session::new();
+    run(&mut s, "flattener.presets.save", json!({"name": "a 3", "balance": 5}));
+    let file = |names: &[&str]| {
+        let presets: Vec<Value> = names.iter().enumerate().map(|(i, name)| json!({"name": name, "options": {"balance": 10 + i}})).collect();
+        json!({"format": "vcflattener", "presets": presets}).to_string()
+    };
+    let data = file(&["A", " a ", "A", "High", "high", ""]);
+    let first = run(&mut s, "flattener.presets.import", json!({ "data": data }));
+    assert_eq!(first["imported"], json!(["A", "a 2", "A 4", "High 2", "high 3", "Flattener Preset"]));
+
+    let data = file(&["A 4", "a 4", "New", "NEW"]);
+    let second = run(&mut s, "flattener.presets.import", json!({"data": data, "replace": true}));
+    assert_eq!(second["imported"], json!(["A 4", "A 4", "New", "New"]));
+    // Only the case of ASCII letters is ignored, so these are two names, each with numbers of its own.
+    let accented = run(&mut Session::new(), "flattener.presets.import", json!({ "data": file(&["É", "É", "é", "é"]) }));
+    assert_eq!(accented["imported"], json!(["É", "É 2", "é", "é 2"]));
+    let saved: Vec<(&str, f64)> = s.prefs.flattener_presets.iter().map(|p| (p.name.as_str(), p.options.balance)).collect();
+    let numbered =
+        [("a 3", 5.0), ("A", 10.0), ("a 2", 11.0), ("A 4", 11.0), ("High 2", 13.0), ("high 3", 14.0), ("Flattener Preset", 15.0), ("New", 13.0)];
+    assert_eq!(saved, numbered);
+}
+
 #[test]
 fn saved_presets_persist_with_the_preferences() {
     let mut s = Session::new();
