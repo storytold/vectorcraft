@@ -430,17 +430,17 @@ pub(crate) fn note_short(limit: u64, room: u64) {
     }
 }
 
-/// What `import` gives for the drawing being imported. It runs once more when something was left out
+/// What `attempt` gives for the drawing being imported. It runs once more when something was left out
 /// ([`note_short`]) before linked files made room for it. Those files are counted by then and add nothing. The
 /// first result stands when the second is an error or `has_lost` something the first one has, as a linked file
 /// can be gone by then.
-pub(crate) fn with_room_of_files<T, E>(import: impl Fn() -> Result<T, E>, has_lost: impl Fn(&T, &T) -> bool) -> Result<T, E> {
-    let first = import();
+pub(crate) fn with_room_of_files<T, E>(attempt: impl Fn() -> Result<T, E>, has_lost: impl Fn(&T, &T) -> bool) -> Result<T, E> {
+    let first = attempt();
     let has_more_room = SHORT.take().iter().any(|short| most(1) > short.chunks && writable(short.limit) > short.room);
     if !has_more_room {
         return first;
     }
-    match (first, import()) {
+    match (first, attempt()) {
         (Ok(first), Ok(second)) if has_lost(&first, &second) => Ok(first),
         (first, second) => second.or(first),
     }
