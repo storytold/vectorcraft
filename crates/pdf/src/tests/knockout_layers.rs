@@ -215,6 +215,60 @@ fn a_hidden_sublayer_whose_knockout_would_show_warns() {
     }
 }
 
+/// A hidden sublayer between two visible ones is in the group of a layer that isolates blending, and the
+/// export warns that the file does not open with it as a sublayer of its own.
+#[test]
+fn a_hidden_sublayer_between_others_in_an_isolated_layer_warns() {
+    for isolate in [false, true] {
+        let mut d = Document::new(100.0, 50.0);
+        let members = [("A", true, 10.0, RED), ("B", false, 20.0, GREEN), ("C", true, 30.0, BLUE)].map(|(name, visible, x, color)| {
+            let art = square(&mut d, x, color);
+            layer(&mut d, name, visible, vec![art])
+        });
+        let report = report_with_isolation(d, members.into(), isolate);
+        let warned = report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_ONE_LAYER);
+        assert_eq!(warned, isolate, "{:?}", report.warnings);
+        let kept = sublayers(&report.bytes).contains(&("B".to_string(), false, 1));
+        assert_eq!(kept, !isolate, "isolated: {isolate}");
+    }
+}
+
+/// See-through art in a hidden sublayer of a hidden sublayer counts for the warning.
+#[test]
+fn a_hidden_sublayer_in_a_hidden_one_whose_knockout_would_show_warns() {
+    for (opacity, warns) in [(0.5, true), (1.0, false)] {
+        let mut d = Document::new(100.0, 50.0);
+        let shown = square(&mut d, 10.0, RED);
+        let art = Node { opacity, ..square(&mut d, 20.0, BLUE) };
+        let inner = layer(&mut d, "Inner", false, vec![art]);
+        let members = vec![layer(&mut d, "Shown", true, vec![shown]), layer(&mut d, "Hidden", false, vec![inner])];
+        let report = report(d, members);
+        let warned = report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_HIDDEN);
+        assert_eq!(warned, warns, "opacity {opacity}: {:?}", report.warnings);
+    }
+}
+
+/// The pieces of a see-through mesh-warped image knock out the art below them in their whole outlines, so
+/// a hidden sublayer with them over other art, or over another copy of the image, warns. Those of an
+/// opaque image do not, nor do pieces over the other pieces of their image, with other art far away.
+#[test]
+fn a_hidden_sublayer_with_a_warped_image_whose_knockout_would_show_warns() {
+    for (alpha, below, warns) in [(128, "square", true), (255, "square", false), (128, "copy", true), (255, "copy", false), (128, "piece", false)] {
+        let mut d = Document::new(100.0, 50.0);
+        let pixels = image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 200, alpha]));
+        let mut pieces = warped_pieces(&mut d, &pixels, false);
+        let shown = match below {
+            "square" => vec![square(&mut d, 10.0, RED)],
+            "copy" => warped_pieces(&mut d, &pixels, false),
+            _ => vec![pieces.remove(0), square(&mut d, 60.0, RED)],
+        };
+        let members = vec![layer(&mut d, "Shown", true, shown), layer(&mut d, "Hidden", false, pieces)];
+        let report = report(d, members);
+        let warned = report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_HIDDEN);
+        assert_eq!(warned, warns, "alpha {alpha}, over a {below}: {:?}", report.warnings);
+    }
+}
+
 /// Two hidden sublayers that a reader turns on together warn too, in a layer that shows nothing.
 #[test]
 fn hidden_sublayers_over_each_other_whose_knockout_would_show_warn() {
