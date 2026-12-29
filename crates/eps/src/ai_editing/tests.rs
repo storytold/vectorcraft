@@ -37865,8 +37865,8 @@ fn live_envelope_kinds() -> Vec<(&'static str, vectorcraft_doc::live::EnvelopeKi
         ("twist", warp("twist", -35.0, 0.0, 0.0, true)),
         ("mesh", EnvelopeKind::Mesh { rows: 2, cols: 3, points: points.clone(), handles }),
         ("smooth mesh", EnvelopeKind::Mesh { rows: 2, cols: 3, points, handles: vec![] }),
-        ("curved top object", EnvelopeKind::TopObject { path: PathData::from_bezpath(&curved), corners: None }),
-        ("six-anchor top object", EnvelopeKind::TopObject { path: PathData::from_bezpath(&six), corners: None }),
+        ("curved top object", EnvelopeKind::TopObject { path: PathData::from_bezpath(&curved), corners: None, axes: None }),
+        ("six-anchor top object", EnvelopeKind::TopObject { path: PathData::from_bezpath(&six), corners: None, axes: None }),
     ]
 }
 
@@ -37908,7 +37908,7 @@ fn same_envelope_kind(want: &vectorcraft_doc::live::EnvelopeKind, got: &vectorcr
                 && points.iter().zip(p).all(|(a, b)| near(*a, *b))
                 && own.iter().zip(hs).enumerate().all(|(i, (a, b))| (0..4).all(|s| !inside(i, s) || near(a[s].to_point(), b[s].to_point())))
         }
-        (EnvelopeKind::TopObject { path, corners }, EnvelopeKind::TopObject { path: p, corners: c }) => {
+        (EnvelopeKind::TopObject { path, corners, .. }, EnvelopeKind::TopObject { path: p, corners: c, .. }) => {
             let (Some(a), Some(b)) = (Coons::from_top_object(path, *corners), Coons::from_top_object(p, *c)) else { return false };
             (0..=8).all(|j| {
                 (0..=8).all(|i| a.eval(f64::from(i) / 8.0, f64::from(j) / 8.0).distance(b.eval(f64::from(i) / 8.0, f64::from(j) / 8.0)) < 1e-2)
@@ -39212,7 +39212,7 @@ fn envelopes_the_reader_cannot_open_live_are_written_as_their_art() {
     // A top side of 51 segments: more grid columns than the reader reads.
     let crowded = change(&|k| {
         if let NodeKind::Envelope { kind, .. } = k {
-            **kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&uneven_top_object(51)), corners: None };
+            **kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&uneven_top_object(51)), corners: None, axes: None };
         }
     });
     let fractional = change(&|k| {
@@ -39959,7 +39959,7 @@ fn uneven_top_object(top: usize) -> kurbo::BezPath {
 /// 32 × 32 grid?
 fn same_top_object_patch(a: &vectorcraft_doc::live::EnvelopeKind, b: &vectorcraft_doc::live::EnvelopeKind) -> bool {
     use vectorcraft_doc::live::{Coons, EnvelopeKind};
-    let (EnvelopeKind::TopObject { path, corners }, EnvelopeKind::TopObject { path: p, corners: c }) = (a, b) else { return false };
+    let (EnvelopeKind::TopObject { path, corners, .. }, EnvelopeKind::TopObject { path: p, corners: c, .. }) = (a, b) else { return false };
     let (Some(a), Some(b)) = (Coons::from_top_object(path, *corners), Coons::from_top_object(p, *c)) else { return false };
     let at = |i: u32| f64::from(i) / 32.0;
     (0..=32).all(|j| (0..=32).all(|i| a.eval(at(i), at(j)).distance(b.eval(at(i), at(j))) < 1e-3))
@@ -39982,7 +39982,7 @@ fn a_top_object_with_uneven_sides_is_read_back_live() {
     curved.close_path();
     let shapes = [("two over one", uneven_top_object(2), 6), ("three over one", uneven_top_object(3), 8), ("two over a curve", curved, 6)];
     for (name, path, anchors) in shapes {
-        let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None };
+        let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None, axes: None };
         for editing in [false, true] {
             let what = format!("{name}, editing {editing}");
             let doc = envelope_doc(kind.clone(), 50.0, editing, EnvelopeOptions::NEW);
@@ -39993,7 +39993,7 @@ fn a_top_object_with_uneven_sides_is_read_back_live() {
             assert!(!notes.iter().any(|w| w == crate::import::ENVELOPE_DRAWN), "{what}: {notes:?}");
             let NodeKind::Envelope { content, kind: got, fidelity, editing: e, options, frame } = &back.kind else { panic!("{what}: {back:#?}") };
             assert_eq!((*fidelity, *e, *options, **frame), (50.0, editing, EnvelopeOptions::NEW, Affine::IDENTITY), "{what}");
-            let EnvelopeKind::TopObject { path: outline, corners: Some(corners) } = &**got else { panic!("{what}: {got:?}") };
+            let EnvelopeKind::TopObject { path: outline, corners: Some(corners), .. } = &**got else { panic!("{what}: {got:?}") };
             let sp = &outline.subpaths[0];
             assert_eq!(sp.anchors.len(), anchors, "{what}: {outline:?}");
             let points = corners.map(|i| sp.anchors[i as usize].p);
@@ -40019,19 +40019,19 @@ fn a_top_object_with_uneven_sides_is_read_back_live() {
 fn an_edited_top_object_is_read_back_live() {
     use vectorcraft_doc::live::{Coons, EnvelopeKind, EnvelopeOptions, reshape_outline};
     let (mut path, mut corners) = (PathData::from_bezpath(&uneven_top_object(3)), None);
-    let moved: Result<(), ()> = reshape_outline(&mut path, &mut corners, |p| {
+    let moved: Result<(), ()> = reshape_outline(&mut path, &mut corners, None, |p| {
         p.anchor_mut(0, 0).unwrap().translate(kurbo::Vec2::new(60.0, 30.0));
         Ok(())
     });
     moved.unwrap();
-    let edited = EnvelopeKind::TopObject { path: path.clone(), corners };
+    let edited = EnvelopeKind::TopObject { path: path.clone(), corners, axes: None };
     let doc = envelope_doc(edited.clone(), 50.0, false, EnvelopeOptions::NEW);
     let (back, warnings, _) = envelope_back(&doc);
     assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
     let NodeKind::Envelope { kind, .. } = &back.kind else { panic!("{back:#?}") };
     assert!(same_top_object_patch(&edited, kind), "{kind:?}");
     // The content's corner went with the dragged anchor, which the outline alone wouldn't give.
-    let EnvelopeKind::TopObject { path: read, corners } = &**kind else { panic!("{kind:?}") };
+    let EnvelopeKind::TopObject { path: read, corners, .. } = &**kind else { panic!("{kind:?}") };
     let dragged = kurbo::Point::new(90.0, 40.0);
     assert!(Coons::from_top_object(read, *corners).unwrap().corners()[0].distance(dragged) < 1e-3, "{kind:?}");
     assert_ne!(Coons::from_top_object(&path, None).unwrap().corners()[0], dragged);
@@ -40052,7 +40052,7 @@ fn a_top_object_with_reverse_order_corners_is_read_back_live() {
     assert!(path.subpaths[0].signed_area() > 0.0);
     let at = [(30.0, 10.0), (170.0, 10.0), (170.0, 90.0), (30.0, 90.0)].map(kurbo::Point::from);
     assert_eq!(Coons::from_top_object(&path, corners).unwrap().corners(), at);
-    let original = EnvelopeKind::TopObject { path, corners };
+    let original = EnvelopeKind::TopObject { path, corners, axes: None };
     let doc = envelope_doc(original.clone(), 50.0, false, EnvelopeOptions::NEW);
     let (back, warnings, _) = envelope_back(&doc);
     assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
@@ -40170,7 +40170,7 @@ fn an_envelope_of_type_in_a_symbol_or_a_thread_is_written_as_its_art() {
 #[test]
 fn a_top_object_split_to_the_grids_limit_is_read_back_live() {
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
-    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&uneven_top_object(50)), corners: None };
+    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&uneven_top_object(50)), corners: None, axes: None };
     let doc = envelope_doc(kind.clone(), 50.0, false, EnvelopeOptions::NEW);
     let text = program(&doc);
     assert!(text.contains("[50 1] /Size X#"), "{text}");
@@ -40190,7 +40190,7 @@ fn a_top_object_whose_split_side_would_map_another_way_is_written_as_its_art() {
     path.curve_to((150.0, 110.0), (120.0, 110.0), (100.0, 90.0));
     path.curve_to((80.0, 95.0), (40.0, 80.0), (30.0, 90.0));
     path.close_path();
-    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None };
+    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None, axes: None };
     let doc = envelope_doc(kind, 50.0, false, EnvelopeOptions::NEW);
     assert!(!program(&doc).contains("AIDeformOptionsKey"));
     let (back, warnings, _) = envelope_back(&doc);
@@ -40209,7 +40209,7 @@ fn a_top_object_whose_split_side_differs_between_eighths_is_written_as_its_art()
     path.curve_to((168.0, 85.0), (164.0, 85.0), (162.0, 90.0));
     path.line_to((30.0, 90.0));
     path.close_path();
-    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None };
+    let kind = EnvelopeKind::TopObject { path: PathData::from_bezpath(&path), corners: None, axes: None };
     let doc = envelope_doc(kind, 50.0, false, EnvelopeOptions::NEW);
     assert!(!program(&doc).contains("AIDeformOptionsKey"));
     let (back, warnings, _) = envelope_back(&doc);
