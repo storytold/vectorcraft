@@ -42,6 +42,7 @@ use super::{
     ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
     node_path, planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
 };
+use crate::own_paint::{PAINTED_OVER, PaintScope, before_targets, changes_shapes};
 use crate::spots::{self, FlattenedSpots};
 use crate::wraps::{carry_wrap, clear_wraps, holds_objects, is_wrap_object, on_copy, pieces_keep, shared_by_wrap_objects, wrapped_units};
 
@@ -1743,19 +1744,29 @@ impl Kept {
     /// placed documents that hold what the options outline by their files' art. Nested repeats
     /// receive new IDs when the outer copies are placed, and a file's art can hold repeats, symbol
     /// instances and placed documents of its own, so find the affected IDs again after each round,
-    /// using the same bounded expansion for the whole edit.
+    /// using the same bounded expansion for the whole edit. The own fills and strokes of a group around
+    /// what is replaced here or outlined later become paths first ([`before_targets`]), so that they do
+    /// not paint the new shapes. Where they can't, the outlines the options ask for are made all the same,
+    /// and `applied` notes it.
     fn place_outline_sources(
         mut self,
         d: &mut Document,
         o: &FlattenOptions,
         expansion: &mut crate::repeats::RepeatExpansion<'_>,
         files: &mut Files,
+        applied: &mut Applied,
     ) -> Result<Self> {
         // Only the original planner knows which images can become opaque without hiding ink.
         // Rediscover the text steps after placing copies, retaining that earlier decision.
         let opaque = std::mem::take(&mut self.opaque);
         while !self.outline_repeats.is_empty() || !self.linked.is_empty() {
             let _fonts = lend_opened_fonts(d, files);
+            let next: Vec<NodeId> = if self.outline_repeats.is_empty() {
+                self.linked.iter().map(|(id, _)| *id).collect()
+            } else {
+                self.outline_repeats.iter().copied().filter(|id| d.node(*id).is_some_and(changes_shapes)).collect()
+            };
+            applied.painted_over |= !before_targets(d, &next, vectorcraft_doc::live::max_generated())?.is_empty();
             for repeat in &self.outline_repeats {
                 // Keep nested repeats live until their own placement is needed. In particular a
                 // clipping Repeat must remain a clipping holder for the outline step.
@@ -1773,8 +1784,34 @@ impl Kept {
             }
             self = Self::of(d, self.id, o, files);
         }
+        let painted = self.painted_outlines(d, o);
+        if !painted.is_empty() {
+            let _fonts = lend_opened_fonts(d, files);
+            applied.painted_over |= !before_targets(d, &painted, vectorcraft_doc::live::max_generated())?.is_empty();
+            // The strokes of the groups are paths to outline now.
+            self = Self::of(d, self.id, o, files);
+        }
         self.opaque = opaque;
         Ok(self)
+    }
+
+    /// The shapes and type that the options give other shapes, in a group or layer that paints those with its
+    /// own fills or strokes: the ones whose strokes become outlines, and type with inline graphics, which
+    /// become art.
+    fn painted_outlines(&self, d: &Document, o: &FlattenOptions) -> Vec<NodeId> {
+        let strokes = o.strokes_to_outlines;
+        let changes = |step: &Step| match *step {
+            Step::Text { id, leaf } => d.node(id).is_some_and(|n| {
+                let NodeKind::Text(t) = &n.kind else { return false };
+                t.runs.iter().any(|r| r.inline.is_some() || (strokes && leaf && r.style.has_stroke()))
+                    || (strokes && leaf && (paints_stroke(&n.appearance) || t.type_path_appearance().is_some_and(paints_stroke)))
+            }),
+            Step::Leaf(id) => strokes && d.node(id).is_some_and(stroked),
+        };
+        let ids = self.steps.iter().filter(|step| changes(step)).map(|step| match *step {
+            Step::Text { id, .. } | Step::Leaf(id) => id,
+        });
+        ids.filter(|id| PaintScope::of(d, *id).is_painted()).collect()
     }
 
     /// Note placed document `n`, or symbol instance `n` in the art of an opened file, when what it
@@ -1950,6 +1987,8 @@ pub fn place_selected_repeat_sources(
                 remaining.push(id);
             }
         }
+        let changed: Vec<_> = by_repeat.keys().copied().filter(|id| d.node(*id).is_some_and(changes_shapes)).collect();
+        expansion.painted_over |= !before_targets(d, &changed, vectorcraft_doc::live::max_generated())?.is_empty();
         for (repeat, group) in by_repeat {
             let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().map(|id| (*id, vec![])).collect();
             expansion.replace_tracking(d, repeat, false, &mut tracked)?;
@@ -6666,6 +6705,9 @@ pub struct Applied {
     pub unoutlined_clipping_text: Vec<NodeId>,
     /// The paths made of [`Flat::covered`], which are there only for type to run around.
     pub covered: HashSet<NodeId>,
+    /// Whether the own fill or stroke of a group paints shapes made for the outline options, as it can't
+    /// become paths.
+    pub painted_over: bool,
     /// Whether a limit on work or outlines removes text wrap options from the new art.
     pub wrap_dropped: bool,
     /// What was done to art of the opened files that nested too deep, each once.
@@ -6677,11 +6719,12 @@ pub struct Applied {
 }
 
 impl Applied {
-    /// The warnings for the files that an outline option looks into, and for the clipping type that it
-    /// leaves as type.
+    /// The warnings for the files that an outline option looks into, for the clipping type that it leaves as
+    /// type, and for the paint of a group around the outlines.
     pub fn left_warnings(self) -> Vec<String> {
         let clipping_text = (!self.unoutlined_clipping_text.is_empty()).then(|| UNOUTLINED_CLIPPING_TEXT.to_owned());
-        self.nested.into_iter().chain(unread_warning(self.unread)).chain(clipping_text).collect()
+        let painted_over = self.painted_over.then(|| PAINTED_OVER.to_owned());
+        self.nested.into_iter().chain(unread_warning(self.unread)).chain(clipping_text).chain(painted_over).collect()
     }
 }
 
@@ -6745,6 +6788,7 @@ pub fn apply_with_repeat_placement(
     expansion: &mut crate::repeats::RepeatExpansion<'_>,
     applied: &mut Applied,
 ) -> Result<(Vec<NodeId>, usize, usize)> {
+    applied.painted_over |= expansion.painted_over;
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
     // The groups replace their objects in one pass at the end. When an object is listed twice or
@@ -6827,7 +6871,7 @@ pub fn apply_with_repeat_placement(
     let mut outlined_text: HashSet<_> = plan.work.iter().flat_map(|k| k.steps.iter().filter_map(Step::text_id)).collect();
     for k in plan.work {
         let opened = files.opened();
-        let mut k = k.place_outline_sources(d, o, expansion, &mut files)?;
+        let mut k = k.place_outline_sources(d, o, expansion, &mut files, applied)?;
         applied.unread = applied.unread.saturating_add(k.unread);
         applied.live.append(&mut k.live);
         if o.strokes_to_outlines && files.opened() > opened {
