@@ -21,6 +21,10 @@ pub(super) struct FlattenReport {
     pub spot_plates: BTreeSet<String>,
     /// The symbols and patterns that only opacity masks show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
+    /// Whether the images being made are those of staging, which later effects can draw.
+    pub staging: bool,
+    /// The symbol or pattern whose art is being looked at.
+    definition: Option<Definition>,
     reductions: Vec<Reduction>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
@@ -116,9 +120,20 @@ impl SvgPreviews {
     }
 }
 
+/// The symbol or pattern that an image was made for.
+#[derive(Clone)]
+pub(super) struct Definition {
+    /// Whether staging made the image ([`FlattenReport::staging`]).
+    pub staged: bool,
+    /// Whether it is a pattern, and its name.
+    pub key: (bool, String),
+}
+
 struct Reduction {
     id: NodeId,
     name: Option<String>,
+    /// `None` for an image in the layers.
+    definition: Option<Definition>,
     requested_ppi: f64,
     achieved_ppi: f64,
     /// The image size limit met, for the user.
@@ -152,6 +167,8 @@ impl FlattenReport {
             shadow_cache: None,
             spot_plates: Default::default(),
             mask_definitions: Default::default(),
+            staging: false,
+            definition: None,
             reductions: vec![],
             own_resolution: Default::default(),
             lost: vec![],
@@ -169,19 +186,31 @@ impl FlattenReport {
         }
     }
 
-    /// Run `make` on the art of the symbol or pattern `name`: as [`Self::in_mask`] when it is one of
-    /// `mask_definitions`. Keep decode losses under the source IDs, since a copy can lose an image
-    /// that the source does not. The source definition reports resolution reductions.
-    pub fn in_definition<T>(&mut self, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
+    /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`: as
+    /// [`Self::in_mask`] when it is one of `mask_definitions`. Keep decode losses under the source IDs,
+    /// since a copy can lose an image that the source does not. The source definition reports
+    /// resolution reductions.
+    pub fn in_definition<T>(&mut self, pattern: bool, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
         self.placed_rasters.clear();
         self.clear_prepared_masks();
-        if !self.mask_definitions.contains(name) {
-            return make(self);
-        }
-        let reductions = self.reductions.len();
-        let made = self.in_mask(make);
-        self.reductions.truncate(reductions);
+        let definition = Definition { staged: self.staging, key: (pattern, name.to_owned()) };
+        let around = self.definition.replace(definition);
+        let made = if self.mask_definitions.contains(name) {
+            let reductions = self.reductions.len();
+            let made = self.in_mask(make);
+            self.reductions.truncate(reductions);
+            made
+        } else {
+            make(self)
+        };
+        self.definition = around;
         made
+    }
+
+    /// Keep the reductions that `shows` returns `true` for, given the object and the symbol or pattern
+    /// it is in, `None` for an object in the layers.
+    pub fn keep_reductions(&mut self, shows: impl Fn(NodeId, Option<&Definition>) -> bool) {
+        self.reductions.retain(|reduction| shows(reduction.id, reduction.definition.as_ref()));
     }
 
     /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the
@@ -317,7 +346,8 @@ impl FlattenReport {
             let requested_ppi = super::image_scale(doc, original) * 72.0;
             if achieved_ppi + 1e-6 < requested_ppi {
                 let (id, name) = (original.id, original.name.clone());
-                self.reductions.push(Reduction { id, name, requested_ppi, achieved_ppi, limit: limit_met(image) });
+                let definition = self.definition.clone();
+                self.reductions.push(Reduction { id, name, definition, requested_ppi, achieved_ppi, limit: limit_met(image) });
             }
         }
     }
@@ -457,7 +487,7 @@ mod tests {
         doc.images.insert(im.key.clone(), ImageBlob::png(b"\x89PNG\r\n\x1a\n".to_vec()));
         let mut report = FlattenReport::new(Which::All, &doc);
         report.mask_definitions.insert("Mask copy".into());
-        report.in_definition("Mask copy", |report| {
+        report.in_definition(false, "Mask copy", |report| {
             let before = vectorcraft_render::decode_failures();
             super::super::render(
                 &mut doc,

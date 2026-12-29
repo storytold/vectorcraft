@@ -1046,7 +1046,7 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
 /// template layers and, unless includeNonPrinting or createLayers keeps them, those whose Print
 /// option is off. A layer's own fills, strokes and effects read its sublayers, so this comes before
 /// they are evaluated.
-fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
+pub(crate) fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
     match without_left_out(&doc.layers, set.include_non_printing || set.create_layers) {
         Some(layers) => {
             let mut d = doc.clone();
