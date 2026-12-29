@@ -50,7 +50,7 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
     }
     let setup = &st.doc.setup;
     let paper = paper_color(setup);
-    let grid = shows_transparency_grid(st);
+    let grid = shows_transparency_grid(st, app.session.prefs.transparency_grid_by_default);
     let checker = (!outline && grid).then(|| {
         let (size, colors) = app.session.prefs.transparency_grid_appearance(setup);
         checker_of(size, colors.map(|c| crate::panels::c32(&c)))
