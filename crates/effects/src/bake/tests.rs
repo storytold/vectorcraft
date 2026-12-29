@@ -1099,6 +1099,52 @@ fn baking_a_clipping_story_keeps_the_groups_paints_on_the_inner_clip() {
     assert_eq!(inner.appearance.stroke_paint(), stroke);
 }
 
+/// A clip group whose clipping path's paint is taken apart becomes a plain group without its own
+/// Pathfinder effect, which does not run on a clip group. Its other effects stay. A clipping layer
+/// keeps the Pathfinder effect, which runs on the layer.
+#[test]
+fn a_clip_group_taken_apart_loses_its_own_pathfinder_effect() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let style =
+        CharStyle { font_family: HEIGHT_FAMILY.into(), size: 30.0, stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+    let mut moved = Node::new(NodeId(20), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "I", style))));
+    let live = moved.clone();
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 10})));
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let copied = transformed(Paint::None, ramp, 2.0, json!({"moveH": 30, "copies": 1}));
+
+    let art = Node::path(NodeId(21), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let effects = vec![fx("pathfinder.subtract", json!({})), fx("stylize.dropShadow", json!({}))];
+    let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    type Apart = fn(&mut Document, &Node) -> Option<Node>;
+    let ways: [(&str, Node, Apart); _] = [
+        ("baked type", moved, clip_group_with_type_clip),
+        ("live type", live, |_, n| crate::separate_clipping_text_paint(n, true)),
+        ("copies of a path", copied, |d, n| region_and_paint(d, n)),
+    ];
+    for (what, clip, apart) in ways {
+        let members = vec![Arc::new(clip), Arc::new(art.clone())];
+        let mut group = Node::new(NodeId(22), NodeKind::Group { children: members.clone(), clip: true });
+        group.appearance.effects = effects.clone();
+        let mut layer = Node::layer(NodeId(22), "Clip", vectorcraft_doc::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = members;
+        layer.set_clips(true);
+        layer.appearance.effects = effects.clone();
+
+        let mut d = doc_with(group.clone());
+        let parted = apart(&mut d, &group).unwrap();
+        assert!(!parted.clips(), "{what}: the strokes are beside the clip");
+        assert_eq!(ids(&parted), ["stylize.dropShadow"], "{what}");
+        let parted = apart(&mut d, &layer).unwrap();
+        assert!(!parted.clips(), "{what}: the layer's strokes are beside the clip");
+        assert_eq!(ids(&parted), ["pathfinder.subtract", "stylize.dropShadow"], "{what}: the layer");
+    }
+}
+
 #[test]
 fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() {
     if skip_without_craft_fonts() {
