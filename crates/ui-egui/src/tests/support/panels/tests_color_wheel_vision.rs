@@ -1,3 +1,10 @@
+/// `#rrggbb` of display sRGB `rgb`, as the chips report it.
+fn hex([r, g, b]: [f32; 3]) -> String {
+    craft::theme::Srgba::new(r, g, b, 1.0).to_hex()
+}
+
+const NAMES: [&str; 4] = ["Protanopia", "Deuteranopia", "Tritanopia", "Achromatopsia"];
+
 /// A document with a selected rectangle filled with `fill`, with Show Color Vision Preview on.
 fn app(fill: Value) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());

@@ -214,6 +214,10 @@ impl InlineSizes {
 /// A clipping path (kept alive) and what it paints: its background, fills and strokes ([`Node::clip_paint`]).
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
+/// A layer (kept alive) whose evaluated art was measured, the painted boxes of each piece in that art,
+/// and the brush art the measure made.
+pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, crate::fx::LiveBrushes);
+
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
 /// colors shaded through the color settings (`fx::reads_outside`), the inputs it was made with
@@ -221,10 +225,10 @@ pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>
 /// the pattern tiles in it.
 pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, FxArtWarnings);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct FxArtWarnings {
     pub(crate) lobes: bool,
-    pub(crate) uncut: u64,
+    pub(crate) export: crate::paint::DrawWarnings,
     /// The pattern tiles painted to make the art (Vector Halftone's dots).
     pub(crate) nesting: crate::pattern::Nesting,
 }
@@ -248,6 +252,9 @@ pub(crate) struct PlacedEntry {
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
     /// function that made it.
     pub(crate) slice: Option<PlacedSlice>,
+    /// The stain of the instance before the visible plates changed it, which brushed strokes in the
+    /// art keep: two stains can look the same on a plate.
+    pub(crate) plate_stain: Option<Paint>,
 }
 
 /// What symbol art kept by [`Renderer::sliced_art`] was placed with.
@@ -287,9 +294,12 @@ pub(crate) struct TypeEdgeEntry {
     /// The pattern tiles in these pixels.
     pub(crate) nesting: crate::pattern::Nesting,
     pub(crate) image: Arc<Pixmap>,
-    pub(crate) contour_fallbacks: usize,
-    /// How many Rasterize band fallbacks each reuse of these pixels reports.
-    pub(crate) rasterize_band_fallbacks: u64,
+    /// The made art that each reuse of these pixels counts again ([`Renderer::made_art`]).
+    pub(crate) made: u64,
+    /// The contour gradients that each reuse of these pixels counts again.
+    pub(crate) contours: crate::contour::ContourCounts,
+    /// Export warnings that each reuse of these pixels reports.
+    pub(crate) warnings: crate::paint::DrawWarnings,
     /// Source pixels planned for the Rasterize bands of the pattern tiles in these pixels.
     pub(crate) band_pixels: fx::BandPixels,
 }
@@ -309,25 +319,35 @@ pub struct FrameStats {
     /// Contour gradients drawn with their first stop when rasterization could not proceed.
     /// A raster drawn at reduced resolution does not add to this count.
     pub contour_fallbacks: usize,
+    /// Contour gradients drawn at a lower resolution than the view's to fit the cell or work limit.
+    /// Thin parts may be missing. A frame that draws them from a kept raster counts them too.
+    /// A draft ([`Self::drafted`]) does not add to this count.
+    pub contour_reduced: usize,
     /// How many times the frame's symbol boxes measured symbol art ([`SymbolBoxes::art_measured`]):
     /// the art boxes of symbols and how far the effects in their art paint past it. Pattern tiles
     /// and placed documents measure with symbol boxes of their own, which are not counted.
     pub symbol_art: usize,
     /// The drop shadows, outer glows and filtered contents the frame drew from rasters made before
     /// their object moved, or made over such rasters ([`RenderOptions::interacting`]), and those it
-    /// drew at a drag's lower resolution ([`Self::previewed`]).
+    /// drew at a drag's lower resolution ([`Self::previewed`]) or as a draft ([`Self::drafted`]).
     pub moved: usize,
+    /// The contour gradients the frame sampled with fewer cells during an interaction, or drew
+    /// with their first stop when sampling exceeded the draft work limit
+    /// ([`RenderOptions::interacting`]). [`Self::moved`] counts them too, so no raster made over
+    /// one is kept for a still frame.
+    pub drafted: usize,
     /// The filtered contents, shadows and glows the frame filtered at a drag's lower resolution
     /// ([`RenderOptions::dragging`]). [`Self::moved`] counts them too, and counts alone a raster a
     /// drag's earlier frame kept that this frame draws again.
     pub previewed: usize,
     /// What the frame drew in a way that depends on the frame's size: effect rasters and filter
     /// layers cropped to it or made at a lower resolution, blending groups drawn as layers past its
-    /// offscreen budget, gradient meshes drawn quad by quad past the mesh buffer, patterns squeezed so
-    /// far that a large frame draws their tiles averaged down, and every filter layer drawn on a
-    /// single-threaded context: on a single-threaded renderer, or offscreen in a group or an
-    /// effect's raster. A part of the frame rendered on its own can draw that art with other pixels
-    /// than the whole frame does.
+    /// offscreen budget, gradient meshes drawn quad by quad past the mesh buffer, contour gradients
+    /// with larger cells because the view shows more than one picture holds or takes too long to
+    /// sample, patterns squeezed so far that a large frame draws their tiles averaged down, and every
+    /// filter layer drawn on a single-threaded context: on a single-threaded renderer, or offscreen
+    /// in a group or an effect's raster. A part of the frame rendered on its own can draw that art
+    /// with other pixels than the whole frame does.
     pub view_sized: usize,
     bounded_view_sized: usize,
     view_sized_bounds: Option<Rect>,
@@ -710,6 +730,16 @@ impl Frame<'_> {
         #[cfg(test)]
         OFFSCREEN_PIXELS.with(|n| n.set(n.get() + u64::from(w) * u64::from(h)));
         let mut ctx = single_threaded_context(w, h);
+        ctx.set_aliasing_threshold(self.opts.anti_alias.threshold());
+        ctx
+    }
+
+    /// [`Self::offscreen_context`] that rasterizes on `threads` threads, for art drawn apart from the
+    /// frame's own multithreaded context.
+    pub(crate) fn threaded_context(&self, w: u16, h: u16, threads: u16) -> RenderContext {
+        #[cfg(test)]
+        OFFSCREEN_PIXELS.with(|n| n.set(n.get() + u64::from(w) * u64::from(h)));
+        let mut ctx = RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: threads, ..Default::default() });
         ctx.set_aliasing_threshold(self.opts.anti_alias.threshold());
         ctx
     }

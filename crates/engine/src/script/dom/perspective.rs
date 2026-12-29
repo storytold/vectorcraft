@@ -124,7 +124,16 @@ fn plane_type(d: &Data, what: &str) -> Result<Plane> {
 /// The document `this` names and its perspective grid, without the objects attached to it.
 fn grid(h: &Host, a: &[Data]) -> Result<(super::Doc, PerspectiveGrid)> {
     let doc = this_doc(h, a)?;
-    Ok((doc, with_doc(h, doc, |_, st| PerspectiveGrid::current(&st.doc))))
+    Ok((doc, readable_grid(h, doc)?))
+}
+
+/// The perspective grid of `doc`, without the objects attached to it; an error when the document stores
+/// one that can't be read.
+fn readable_grid(h: &Host, doc: super::Doc) -> Result<PerspectiveGrid> {
+    with_doc(h, doc, |_, st| match PerspectiveGrid::unreadable(&st.doc) {
+        Some(cause) => Err(HostError::Error(cause)),
+        None => Ok(PerspectiveGrid::current(&st.doc)),
+    })
 }
 
 /// `showPerspectiveGrid()`: shows the document's grid (its default one when none was defined).
@@ -195,7 +204,7 @@ fn bring_in_perspective(h: &Host, a: &[Data]) -> Answer {
     if plane == Plane::None {
         return Err(HostError::Range("INVALIDGRIDPLANETYPE is not a plane to bring an object into".into()));
     }
-    let g = with_doc(h, item.doc, |_, st| PerspectiveGrid::current(&st.doc));
+    let g = readable_grid(h, item.doc)?;
     if g.kind == 1 && plane == Plane::Right {
         return Err(HostError::Range("a one-point grid has no right plane to bring an object into".into()));
     }
@@ -215,7 +224,7 @@ fn bring_in_perspective(h: &Host, a: &[Data]) -> Answer {
             if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
                 super::command(h, "object.move", &json!({"ids": ids, "dx": dx, "dy": dy}))?;
             }
-            super::command(h, "perspective.attach", &json!({"ids": ids, "plane": plane.id()}))?;
+            super::command(h, "perspective.attach", &json!({"ids": ids, "plane": plane.id(), "onLockedArtboard": true}))?;
         }
         // Align to Pixel Grid snaps each axis by up to half a point after every edit, so a slide
         // brings an object that has it no closer than that.
@@ -229,7 +238,11 @@ fn bring_in_perspective(h: &Host, a: &[Data]) -> Answer {
             if from.distance(to) <= near {
                 break;
             }
-            super::command(h, "perspective.move", &json!({"ids": ids, "from": [from.x, from.y], "to": [to.x, to.y], "snap": false}))?;
+            super::command(
+                h,
+                "perspective.move",
+                &json!({"ids": ids, "from": [from.x, from.y], "to": [to.x, to.y], "snap": false, "onLockedArtboard": true}),
+            )?;
         }
         Ok(())
     })?;

@@ -1,6 +1,7 @@
 //! Tile fills: the art of a group, repeated across a shape.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use kurbo::{Affine, Rect};
@@ -15,13 +16,27 @@ const MIN_SIDE: f64 = 1e-3;
 const UNSURE_PLACE: &str =
     "tile fills that are turned, or that are on a shape with its own transform or in a group or symbol with one, may be placed differently";
 
-/// The art a tile fill repeats, in y-down points. Each copy of the box touches the next one.
-#[derive(Debug, Clone, PartialEq)]
+/// The art a tile fill repeats, in y-down points. Each copy of the box touches the next one. Many
+/// shapes can share a tile, also inside other tiles, so its debug text gives its address, and a tile is
+/// equal to itself without a look at its art.
+#[derive(Clone)]
 pub struct Tile {
     pub items: Vec<Item>,
     /// Left, top, right and bottom of one tile: the box of the art's outlines, without the width of
     /// its strokes.
     pub bounds: [f64; 4],
+}
+
+impl fmt::Debug for Tile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tile").field("items", &self.items.len()).field("bounds", &self.bounds).field("at", &std::ptr::from_ref(self)).finish()
+    }
+}
+
+impl PartialEq for Tile {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || (self.bounds == other.bounds && self.items == other.items)
+    }
 }
 
 impl Tile {
@@ -47,6 +62,8 @@ pub(super) struct BuiltTile {
     holds: Arc<Holds>,
     /// The ids of objects that were around it and that it does not hold.
     outside: HashSet<u32>,
+    /// Whether its art or the tiles inside it have text, also text that was not drawn.
+    text: bool,
 }
 
 /// The objects read for a tile.
@@ -149,10 +166,14 @@ impl Builder<'_> {
     /// shape with a transform of its own, which the fill's transform does not follow.
     pub(super) fn tile_fill(&mut self, rec: TileRec, outer: Matrix, placed: bool) -> Result<Fill, Error> {
         let matrix = mul(outer, self.xform(rec.xform));
+        let met = self.texts;
         // The art of a fill that no tile can have a size in is not read, so it does not count toward the limits.
         let tile = if can_place(&rec, matrix) { self.tile(rec.art)? } else { None };
         let Some((tile, xf)) = tile.and_then(|tile| placement(&rec, &tile, matrix).map(|xf| (tile, xf))) else {
-            self.note("tile fills were left unfilled");
+            // A shape in a line of text that met text here is left out whole.
+            if !(self.in_shape && self.texts != met) {
+                self.note("tile fills were left unfilled");
+            }
             return Ok(Fill::None);
         };
         if rec.unknown || placed || self.base != Some(outer) || rec.turn % 360.0 != 0.0 {
@@ -173,9 +194,16 @@ impl Builder<'_> {
             self.lost = lost;
             return Ok(None);
         }
-        let (applies, looked) = self.tiles.get_mut(&art).map_or((false, 0), |kept| kept.applies(&self.stack, &self.in_tiles));
-        self.spend_work(looked)?;
-        if applies && let Some(BuiltTile { tile, levels, cut, holds, .. }) = self.tiles.get(&art) {
+        let use_tile = |tiles: &mut HashMap<u32, BuiltTile>| tiles.get_mut(&art).map_or((false, 0), |kept| kept.applies(&self.stack, &self.in_tiles));
+        let (for_shapes, first) = if self.in_shape { use_tile(&mut self.shape_tiles) } else { (false, 0) };
+        let (for_page, second) = if for_shapes { (false, 0) } else { use_tile(&mut self.tiles) };
+        self.spend_work(first + second)?;
+        let tiles = if for_shapes { &self.shape_tiles } else { &self.tiles };
+        // A shape reads the tile again if text may still fit within the depth limit.
+        if (for_shapes || for_page)
+            && let Some(BuiltTile { tile, levels, cut, holds, text, .. }) = tiles.get(&art)
+            && !(self.in_shape && *text && self.stack.len() + levels > usize::from(self.depth_cap))
+        {
             // A tile around this one lacks the same art.
             self.cut_at = self.cut_at.min(cut.as_ref().map_or(usize::MAX, |cut| cut.at));
             // A kept tile that does not fit here is left out whole.
@@ -187,6 +215,7 @@ impl Builder<'_> {
             if let Some(held) = &mut self.held {
                 held.add(art, holds);
             }
+            self.texts += usize::from(*text);
             let tile = tile.clone();
             self.deepest = self.deepest.max(deepest);
             return Ok(tile);
@@ -205,7 +234,9 @@ impl Builder<'_> {
         let texts = self.page_text.len();
         let down = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0];
         let base_around = self.base.replace(down);
+        let met = self.texts;
         let items = self.one(art, down);
+        let text = self.texts != met;
         self.base = base_around;
         (self.lost, self.blends, self.added) = before;
         self.mask_only = mask_only;
@@ -233,7 +264,14 @@ impl Builder<'_> {
         // Art cut off by an object inside the tile, past the end of the stack here, is cut off
         // everywhere.
         let cut = self.stack.get(cut_at).map(|&id| Cut { at: cut_at, id, base });
-        self.tiles.insert(art, BuiltTile { tile: tile.clone(), levels, cut, holds, outside: HashSet::new() });
+        // Keep tiles with text separate for shapes and the page. When a shape rebuilds a tile
+        // without its text, replace any earlier shape entry and preserve the page tile's text.
+        let tiles = if self.in_shape && (text || self.shape_tiles.contains_key(&art) || self.tiles.get(&art).is_some_and(|kept| kept.text)) {
+            &mut self.shape_tiles
+        } else {
+            &mut self.tiles
+        };
+        tiles.insert(art, BuiltTile { tile: tile.clone(), levels, cut, holds, outside: HashSet::new(), text });
         Ok(tile)
     }
 }
@@ -299,7 +337,7 @@ fn has_text(items: &[Item]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FillRec, IDENTITY, Limits, PATHLESS_TEXT, Path, RawFile, Rec, Rgba, ShapeRec, rect_sub};
+    use super::super::{FillRec, IDENTITY, ImageFile, Limits, PATHLESS_TEXT, Path, RawFile, Rec, Rgba, ShapeRec, Stroke, rect_sub};
     use super::*;
     use crate::records::{ColorRec, Node3, PerspectiveRec};
 
@@ -934,14 +972,31 @@ mod tests {
     }
 
     #[test]
+    fn the_paint_of_a_clipping_path_is_enough_to_draw_a_tile() {
+        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let square = |fill, width: Option<f64>| {
+            let stroke = width.map(|width| Stroke { color: black, width, dash: vec![], start_arrow: None, end_arrow: None });
+            Path { subpaths: vec![rect_sub([0.0, 0.0, 9.0, 9.0], 0.0, 0.0).unwrap()], even_odd: false, fill, stroke }
+        };
+        for (fill, width, drawn) in
+            [(Fill::None, None, false), (Fill::None, Some(0.0), false), (Fill::None, Some(1.0), true), (Fill::Solid(black), None, true)]
+        {
+            let shape = square(fill, width);
+            assert_eq!(has_drawable(&[Item::Path(shape.clone())]), drawn, "{shape:?}");
+            let clipped = Item::ClipGroup { clip: shape, children: vec![Item::Path(square(Fill::None, None))] };
+            assert_eq!(has_drawable(std::slice::from_ref(&clipped)), drawn, "{clipped:?}");
+        }
+    }
+
+    #[test]
     fn the_box_of_clipped_art_text_and_images_is_what_they_cover() {
         let square = |b| Path { subpaths: vec![rect_sub(b, 0.0, 0.0).unwrap()], even_odd: false, fill: Fill::None, stroke: None };
         let clipped = Item::ClipGroup { clip: square([1.0, 1.0, 3.0, 4.0]), children: vec![Item::Path(square([0.0, 0.0, 90.0, 90.0]))] };
         assert_eq!(items_box(&[clipped]), Some(Rect::new(1.0, 1.0, 3.0, 4.0)));
-        let file = Arc::new(vec![]);
-        let image = Item::Image(Image { origin: [5.0, 5.0], right: [0.0, 4.0], down: [-2.0, 0.0], color: None, file });
+        let file = ImageFile::Stored(Arc::new(vec![]));
+        let image = Item::Image(Image { origin: [5.0, 5.0], right: [0.0, 4.0], down: [-2.0, 0.0], color: None, transparent: false, file });
         assert_eq!(items_box(std::slice::from_ref(&image)), Some(Rect::new(3.0, 5.0, 5.0, 9.0)));
-        let text = Text { x: 10.0, y: 0.0, width: 6.0, height: 2.0, axes: [2.0, 0.0, 0.0, 1.0], runs: vec![], path: None };
+        let text = Text { x: 10.0, y: 0.0, width: 6.0, height: 2.0, axes: [2.0, 0.0, 0.0, 1.0], runs: vec![], path: None, baseline: None };
         assert_eq!(text_box(&text), Some(Rect::new(10.0, 0.0, 22.0, 2.0)));
         assert_eq!(items_box(&[image, Item::Text(text)]), Some(Rect::new(3.0, 0.0, 22.0, 9.0)));
         assert_eq!(items_box(&[Item::Group(vec![])]), None);

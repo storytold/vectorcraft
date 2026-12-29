@@ -72,56 +72,101 @@ fn minimum_smoothing_leaves_the_path_where_it_was() {
     let mut s = session();
     let id = jagged_wave(&mut s);
     let before = path_of(&s, id);
+    let steps = undo_len(&s);
     let out = s.execute("object.path.smooth", &json!({"level": 0})).unwrap();
     assert_eq!(out["level"], json!(0.0));
     let after = path_of(&s, id);
-    // 0.1 % of the longer side (300 pt), both ways.
-    assert!(farthest(&before, &after) <= 0.3 + 1e-6 && farthest(&after, &before) <= 0.3 + 1e-6);
+    assert_eq!(after, before, "level 0 is an exact no-op");
+    assert_eq!(undo_len(&s), steps, "level 0 records no undo step");
 }
 
 #[test]
-fn more_smoothing_removes_the_jags_and_keeps_the_shape() {
+fn more_smoothing_removes_the_jags_and_relaxes_the_shape_at_high_levels() {
     let mut s = session();
     let id = jagged_wave(&mut s);
     let before = path_of(&s, id);
     let (mut counts, mut moved) = (vec![], vec![]);
-    for level in [25, 50, 100] {
+    for level in [25, 50, 75, 100] {
         let out = s.execute("object.path.smooth", &json!({ "level": level })).unwrap();
         let after = path_of(&s, id);
         assert_eq!(out["after"].as_u64().unwrap() as usize, after.anchor_count());
         counts.push(after.anchor_count());
         let far = farthest(&before, &after);
         moved.push(far);
-        if level < 100 {
-            // Up to the middle of the slider the jags go and the wave stays: within 2.5 % of 300 pt
-            // plus the jag smoothed away.
-            assert!(far <= 7.5 + 1.5, "level {level}: {far}");
-        } else {
-            // At the top the wave gives way to one arc: lower than at level 50, while still keeping at
-            // least a third of its 40 pt height (plus the jag smoothed away).
-            assert!(far > moved[1] && far <= 40.0 * 2.0 / 3.0 + 1.5, "level {level}: {far}, {moved:?}");
-        }
         // The end points of an open path stay put.
         let (a, b) = (&before.subpaths[0].anchors.to_vec(), &after.subpaths[0].anchors.to_vec());
         assert_eq!((a[0].p, a[a.len() - 1].p), (b[0].p, b[b.len() - 1].p));
         assert!(!after.subpaths[0].closed);
         s.execute("edit.undo", &json!({})).unwrap();
     }
-    // The jags go by the middle of the slider.
-    assert!(counts[0] < 101 && counts[1] < 101 / 2 && counts[2] <= 10, "{counts:?}");
-    assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{counts:?}");
+    // Level 25 removes the jags while keeping the wave; higher levels progressively relax it,
+    // and level 100 dramatically flattens the 40 pt sine wave toward a sweeping arc.
+    assert!(moved[0] <= 5.0, "level 25 keeps the wave: {moved:?}");
+    assert!(moved[1] > moved[0] && moved[2] > moved[1] && moved[3] > moved[2], "progressive relaxation: {moved:?}");
+    assert!(moved[3] > 28.0, "level 100 dramatically flattens the wave: {moved:?}");
+    assert!(counts[0] < 101 / 2 && counts[1] <= 12 && counts[3] <= 6, "anchor counts: {counts:?}");
 }
 
 #[test]
-fn auto_smooth_uses_the_middle_level() {
+fn auto_smooth_adapts_to_path_irregularity() {
     let mut s = session();
-    let id = jagged_wave(&mut s);
-    let out = s.execute("object.path.smooth", &json!({"auto": true, "level": 0})).unwrap();
-    assert_eq!(out["level"], json!(50.0));
-    let auto = path_of(&s, id);
+    let circle_id = NodeId(s.execute("shape.ellipse", &json!({"x": 120, "y": 120, "width": 160, "height": 160})).unwrap()["id"].as_u64().unwrap());
+    let circle_out = s.execute("object.path.smooth", &json!({"auto": true, "level": 0})).unwrap();
+    let circle_level = circle_out["level"].as_f64().unwrap();
+    assert!((15.0..=25.0).contains(&circle_level), "smooth circle gets gentle auto level: {circle_level}");
+    let _ = circle_id;
+
+    let wave_id = jagged_wave(&mut s);
+    let wave_out = s.execute("object.path.smooth", &json!({"auto": true, "level": 0})).unwrap();
+    let wave_level = wave_out["level"].as_f64().unwrap();
+    assert!(wave_level > circle_level + 10.0, "jagged wave ({wave_level}) should get stronger auto level than circle ({circle_level})");
+    let auto = path_of(&s, wave_id);
     s.execute("edit.undo", &json!({})).unwrap();
-    s.execute("object.path.smooth", &json!({"level": 50})).unwrap();
-    assert_eq!(path_of(&s, id), auto);
+    s.execute("object.path.smooth", &json!({"level": wave_level})).unwrap();
+    assert_eq!(path_of(&s, wave_id), auto);
+}
+
+/// High smoothing on a closed sharp star dramatically transforms it toward a smooth rounded oval
+/// without collapsing its area toward a point.
+#[test]
+fn high_smoothing_transforms_closed_star_toward_ellipse_without_collapsing() {
+    let mut s = session();
+    let cx = 250.0;
+    let cy = 250.0;
+    let pts: Vec<(f64, f64)> = (0..10u32)
+        .map(|i| {
+            let a = f64::from(i) * std::f64::consts::TAU / 10.0;
+            let r = if i.is_multiple_of(2) { 100.0 } else { 40.0 };
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect();
+    let id = polyline(&mut s, &pts, true);
+    let radial_spread = |path: &PathData| -> (f64, f64) {
+        let mut rmin = f64::INFINITY;
+        let mut rmax = 0.0f64;
+        for sp in &path.subpaths {
+            for i in 0..sp.segment_count() {
+                for k in 0..=8 {
+                    let p = sp.segment(i).eval(f64::from(k) / 8.0);
+                    let r = p.distance(Point::new(cx, cy));
+                    rmin = rmin.min(r);
+                    rmax = rmax.max(r);
+                }
+            }
+        }
+        (rmin, rmax)
+    };
+    let (rmin0, rmax0) = radial_spread(&path_of(&s, id));
+    assert!(rmax0 - rmin0 > 55.0);
+
+    s.execute("object.path.smooth", &json!({"level": 100})).unwrap();
+    let after = path_of(&s, id);
+    assert!(after.subpaths[0].closed);
+    let (rmin1, rmax1) = radial_spread(&after);
+    // Star points collapse cleanly into a smooth oval/circle with substantial preserved radius.
+    assert!(rmax1 - rmin1 < 12.0, "star should round dramatically at level 100: rmin={rmin1}, rmax={rmax1}");
+    assert!(rmin1 > 50.0, "closed loop must not collapse toward its center: rmin={rmin1}");
+    assert!(sharpest_turn(&after) < 10.0, "kink left at level 100: {}°", sharpest_turn(&after));
 }
 
 #[test]
@@ -223,4 +268,48 @@ fn direct_selected_anchors_smooth_only_their_section() {
     assert_eq!(a[30..].iter().map(|x| x.p).collect::<Vec<_>>(), b[b.len() - 11..].iter().map(|x| x.p).collect::<Vec<_>>());
     let sel = &s.doc().unwrap().selection;
     assert!(sel.anchors.get(&id).is_some_and(|set| !set.is_empty()), "the section stays direct-selected");
+}
+
+/// Selecting only a single anchor point smooths the entire path rather than leaving it untouched.
+#[test]
+fn single_direct_selected_anchor_smooths_the_whole_path() {
+    let mut s = session();
+    let id = shaky_wave(&mut s);
+    let before = path_of(&s, id);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 20]]})).unwrap();
+    s.execute("object.path.smooth", &json!({"level": 100})).unwrap();
+    let after = path_of(&s, id);
+    assert!(after.anchor_count() <= before.anchor_count() / 4, "{} → {}", before.anchor_count(), after.anchor_count());
+    assert!(farthest(&before, &after) > 20.0, "whole path should smooth when only one anchor is selected");
+}
+
+/// Smoothing a selected two-segment run that crosses anchor 0 of a closed path still restores the
+/// path's start near the original anchor 0 so dash offsets do not jump to a neighboring anchor.
+#[test]
+fn closed_two_segment_run_crossing_anchor_zero_keeps_start_position() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "path.create",
+            &json!({
+                "closed": true,
+                "anchors": [
+                    {"x": 100, "y": 0},
+                    {"x": 200, "y": 100},
+                    {"x": 100, "y": 200},
+                    {"x": 0, "y": 100},
+                ]
+            }),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let start_before = path_of(&s, id).subpaths[0].anchors[0].p;
+    // Select anchors 3, 0, 1 -> the two segments meeting at anchor 0 (segments 3 and 0).
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 3], [0, 0], [0, 1]]})).unwrap();
+    s.execute("object.path.smooth", &json!({"level": 60})).unwrap();
+    let start_after = path_of(&s, id).subpaths[0].anchors[0].p;
+    assert!(
+        start_after.distance(start_before) < 40.0,
+        "start should stay near original anchor 0 rather than jumping to anchor 1 or 3: {start_before:?} → {start_after:?}"
+    );
 }

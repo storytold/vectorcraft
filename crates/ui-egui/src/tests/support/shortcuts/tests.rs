@@ -42,19 +42,18 @@ fn ready(app: &mut VectorcraftApp) -> egui::Context {
     ctx
 }
 
-/// A context whose last frame had the Type tool's editor focused, as a window that has drawn a while has: an Alt
-/// chord's text is held back for a binding around the focus of the last pass, and the editor takes the focus in its
-/// first.
-fn typing_ready(app: &mut VectorcraftApp) -> egui::Context {
-    let ctx = ready(app);
-    key_frame(app, &ctx, vec![]);
-    ctx
-}
-
 /// One whole app frame delivering `events`, in a context of its own.
 fn frame(app: &mut VectorcraftApp, events: Vec<egui::Event>) {
     let ctx = ready(app);
     key_frame(app, &ctx, events);
+}
+
+/// Gives the current document's canvas the keyboard, as a press on it does, and runs the frame that applies it: the
+/// keys a tool claims reach the canvas that has the keyboard, and these tests drive the gesture past the canvas.
+fn focus_canvas(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let win = crate::doc_windows::current(app).expect("a document window");
+    craft::ui::runtime::focus::request(ctx, craft::ui::runtime::focus::FocusTarget::Id(crate::canvas::canvas_id(win)));
+    key_frame(app, ctx, vec![]);
 }
 
 /// `n` empty frames, `0.05` s each.
@@ -104,8 +103,21 @@ fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
 }
 
-fn zoom(app: &mut VectorcraftApp) -> f64 {
-    app.view_mut().unwrap().zoom
+/// The key of the window's top dialog, else the command of what opened in its place: the framework's Find and
+/// Replace dialog, which has no key, or the Smooth or Simplify slider, which the app shows over the canvas.
+fn dialog_kind(app: &VectorcraftApp) -> Option<String> {
+    let find = || app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<craft::text::ui::find::FindReplaceDialog>()));
+    let strip = || {
+        [(crate::dialogs::smooth_slider::showing(app), "object.path.smooth"), (crate::dialogs::simplify_slider::showing(app), "object.path.simplify")]
+            .into_iter()
+            .find_map(|(on, id)| on.then(|| id.to_string()))
+    };
+    match crate::tests::picks::open_dialogs(app).pop() {
+        Some(d) if d.key.is_some() => d.key,
+        Some(_) if find() => Some(crate::dialogs::find_replace::COMMAND.to_string()),
+        Some(_) => None,
+        None => strip(),
+    }
 }
 
 /// The ids of the first layer's objects.
@@ -126,37 +138,12 @@ fn last_style(app: &mut VectorcraftApp, id: u64, field: &str) -> Value {
     r["runs"].as_array().unwrap().last().unwrap()["style"][field].clone()
 }
 
-/// A document with the type object "Hi", edited with the Type tool and the caret after "Hi".
-fn editing_hi() -> (VectorcraftApp, u64) {
-    let mut app = new_app();
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
-    edit(&mut app, 2, 2);
-    (app, id)
-}
-
 /// Starts editing the selected type object with the Type tool and selects `start..end`.
 fn edit(app: &mut VectorcraftApp, start: u64, end: u64) {
     app.select_tool("type");
     app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
     app.session.set_tool_option("select", &json!({"start": start, "end": end}));
     assert!(app.session.tool_wants_text());
-}
-
-/// A digit's press or release with Alt held, from the keypad (`keypad`) or the top row.
-fn alt_digit(digit: usize, keypad: bool, pressed: bool) -> egui::Event {
-    const DIGITS: [Key; 10] = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
-    const KEYPAD: [Key; 10] =
-        [Key::Numpad0, Key::Numpad1, Key::Numpad2, Key::Numpad3, Key::Numpad4, Key::Numpad5, Key::Numpad6, Key::Numpad7, Key::Numpad8, Key::Numpad9];
-    let physical_key = Some(if keypad { KEYPAD[digit] } else { DIGITS[digit] });
-    egui::Event::Key { key: DIGITS[digit], physical_key, pressed, repeat: false, modifiers: Modifiers::ALT }
-}
-
-/// Alt held, `digits` typed on the keypad or the top row, Alt released: one frame each.
-fn alt_digits(digits: &[usize], keypad: bool) -> Vec<Vec<egui::Event>> {
-    let mut frames = vec![vec![egui::Event::ModifiersChanged(Modifiers::ALT)]];
-    frames.extend(digits.iter().map(|&d| vec![alt_digit(d, keypad, true), alt_digit(d, keypad, false)]));
-    frames.push(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
-    frames
 }
 
 // ---- Hold bindings -------------------------------------------------------------------------

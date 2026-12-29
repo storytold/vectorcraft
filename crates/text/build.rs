@@ -11,6 +11,9 @@
 //! fetched: the build reads only the local checkout. With `VECTORCRAFT_EMBED_FONTS=1` a desktop build
 //! compiles every face in and has no font folder (the nightly builds, and `cargo install`).
 //!
+//! Every face compiled in is stored deflated (`Embed::pack`, `pack_file`) and unpacked in memory when its glyphs are
+//! first used. The files of the font folder are not compressed: the program maps them.
+//!
 //! Web (wasm32) builds embed only the UI font, BIZ UDPGothic Regular (~4.7 MB): the browser has no
 //! system fonts, and all four fonts (~24 MB) would push the `.wasm` past static hosts' per-file
 //! limits (Cloudflare Pages: 25 MiB).
@@ -95,10 +98,12 @@ fn main() {
     };
     // The checked manifest rows this build ships, one of which the language names are cut from.
     let mut shipped: Vec<ManifestEntry> = Vec::new();
-    match embedded.write("craft_fonts.rs") {
+    match embedded.pack().write("craft_fonts.rs") {
         Ok(entries) => shipped.extend(entries),
         Err(e) => println!("cargo::error={e}"),
     }
+    let compiled_in = if wasm || embed_all { font_folder::BUNDLED_FONTS } else { &[] };
+    write_if_changed(&out.join("bundled_fonts.rs"), &packed_bundled_fonts(compiled_in, &out));
     if !wasm {
         let folder = out.join(font_folder::BUILD_DIR);
         let roles_path = out.join("craft_fonts_folder_roles.rs");
@@ -199,6 +204,32 @@ fn language_name_face(dir: &Path, shipped: &[ManifestEntry], out: &Path) -> Resu
     }
     let to = to.to_str().ok_or("OUT_DIR is not UTF-8")?;
     Ok(Some(format!("EmbeddedFace::new(\"{family} language names\", {style:?}, &[\"Hans\", \"Hang\"], include_bytes!({to:?}))")))
+}
+
+/// The table of the `assets/fonts` faces compiled in: `SourceSans3-Regular.ttf`, then `others`, deflated, each named by
+/// its file (`Inter-Regular.ttf` is Inter Regular). Empty without the `bundled-fonts` feature. A file that can't be
+/// packed is a build error.
+fn packed_bundled_fonts(others: &[&str], out: &Path) -> String {
+    if std::env::var_os("CARGO_FEATURE_BUNDLED_FONTS").is_none() {
+        return "&[]\n".to_owned();
+    }
+    let assets = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default()).join("../../assets/fonts");
+    let mut table = format!("{{\nstatic FACES: [PackedFace; {}] = [\n", others.len() + 1);
+    for file in std::iter::once(&"SourceSans3-Regular.ttf").chain(others) {
+        let name = file.strip_suffix(".ttf").and_then(|stem| stem.split_once('-'));
+        let Some((family, style)) = name.filter(|(family, style)| !family.is_empty() && !style.is_empty()) else {
+            println!("cargo::error=invalid bundled font file name {file:?}: expected Family-Style.ttf with a non-empty family and style");
+            continue;
+        };
+        match craft_fonts_build::pack_file(assets.join(file), out.join("bundled-fonts")) {
+            Ok(font) => {
+                let _ = writeln!(table, "    PackedFace::new({family:?}, {style:?}, &[\"Latn\", \"Grek\", \"Cyrl\"], {font}),");
+            }
+            Err(e) => println!("cargo::error={e}"),
+        }
+    }
+    table.push_str("];\n&FACES\n}\n");
+    table
 }
 
 /// Write `src` to `path` unless it already holds it. Unchanged output keeps its mtime: rewritten

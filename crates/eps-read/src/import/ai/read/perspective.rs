@@ -358,18 +358,16 @@ impl Reader<'_> {
     /// as a group's follow its end.
     pub(super) fn end_perspective_group(&mut self) {
         let Some(f) = self.frames.last_mut() else { return };
-        self.after_object |= matches!(f.children.last().map(|n| &n.kind), Some(NodeKind::Group { .. }));
+        if matches!(f.children.last().map(|n| &n.kind), Some(NodeKind::Group { .. })) {
+            self.after_object = true;
+            self.after_unread_object = false;
+        }
         let Some(at) = f.children.len().checked_sub(2) else { return };
         let Some(id) = f.children.get(at).filter(|n| matches!(n.kind, NodeKind::Group { .. })).map(|n| n.id) else { return };
         if !self.hidden_ids.contains(&id) || !self.perspective.plugin_art.remove(&id) || f.clips.contains(&at) {
             return;
         }
-        f.children.remove(at);
-        for clip in &mut f.clips {
-            if *clip > at {
-                *clip -= 1;
-            }
-        }
+        super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
         self.hidden_ids.remove(&id);
     }
 
@@ -633,6 +631,25 @@ mod tests {
         assert_eq!(planes(Arc::new(shared)), ["left", "", "", "", ""]);
         assert_eq!(planes(own), ["right", "", "", "", "", ""]);
         assert_eq!(planes(none), ["", "left", "", "left", "ground", ""]);
+    }
+
+    /// An inner compound path passes its plane to the outer compound path, even when a subpath has its own plane.
+    #[test]
+    fn a_nested_compound_path_passes_its_plane_to_the_outer_compound_path() {
+        let compound_plane = ai::on_plane(2, 10.0);
+        let path_plane = ai::on_plane(1, 0.0);
+        for path_plane in ["", path_plane.as_str()] {
+            let art = format!("*u\n*u\n{}{path_plane}{}f\n*U\n{compound_plane}*U\n", square(), ai::rect(20.0, 50.0, 25.0, 55.0));
+            let doc = crate::import::ai::read(ai::perspective_file(&ai::two_point_grid(), &art).as_bytes(), true).unwrap().doc;
+            let (compound, at) = only(&doc);
+            let NodeKind::Compound { children, .. } = &compound.kind else { panic!("a compound path: {compound:?}") };
+            assert_eq!(children.len(), 2);
+            for path in children {
+                assert!(matches!(path.kind, NodeKind::Path { .. }), "{path:?}");
+                assert!(path.extras().perspective.is_none(), "{path:?}");
+            }
+            assert_eq!(at, Some(("ground", 10.0)));
+        }
     }
 
     /// A clipping group whose compound clipping path has subpaths that paint differently, so that its

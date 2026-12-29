@@ -5,6 +5,7 @@
 //! skewed user space), its object bounding box is the box of the drawn pixels, and it runs at the
 //! Document Raster Effects resolution when the view shows the object at a finer one.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -15,6 +16,7 @@ use serde_json::Value;
 use usvg::roxmltree;
 use vectorcraft_doc::SvgFilter;
 
+use crate::dataurl::{is_raster_data_url, without_breaks};
 use crate::pixel::PixelSpace;
 use crate::util::{num, text};
 
@@ -182,15 +184,9 @@ const STYLE_PROPERTIES: [&str; 5] = ["color", "color-interpolation-filters", "fl
 /// The `image-rendering` values a filter keeps.
 const IMAGE_RENDERING: [&str; 7] = ["auto", "optimizeQuality", "optimizeSpeed", "smooth", "high-quality", "crisp-edges", "pixelated"];
 
-/// The image types a filter's `data:` URLs may hold.
-const IMAGE_TYPES: [&str; 5] = ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"];
-
-/// Is `v` a `data:` URL of a PNG, JPEG, GIF or WebP image, by its media type?
-fn image_data_url(v: &str) -> bool {
-    let v = v.trim_start();
-    let Some(rest) = v.get(..5).filter(|s| s.eq_ignore_ascii_case("data:")).and_then(|_| v.get(5..)) else { return false };
-    let media = rest.split([';', ',']).next().unwrap_or_default().trim().to_ascii_lowercase();
-    IMAGE_TYPES.contains(&media.as_str())
+/// The value of attribute `a` as a rebuilt filter holds it: a link without tabs and line breaks.
+fn rebuilt_value(a: roxmltree::Attribute) -> String {
+    if a.name() == "href" { without_breaks(a.value()) } else { a.value().to_string() }
 }
 
 /// `v` written as an XML attribute value.
@@ -211,11 +207,12 @@ fn rebuilt(f: roxmltree::Node) -> String {
 fn write_rebuilt(n: roxmltree::Node, out: &mut String) {
     let name = n.tag_name().name();
     let mut attrs: Vec<(&str, String)> = vec![];
+    let mut taken = HashSet::new();
     // An attribute without a prefix comes first, as usvg takes it.
     for ns in [None, Some(SVG_NS), Some(XLINK_NS)] {
         for a in n.attributes().filter(|a| a.namespace() == ns && (ns != Some(XLINK_NS) || a.name() == "href")) {
-            if FILTER_ATTRIBUTES.contains(&a.name()) && !attrs.iter().any(|(k, _)| *k == a.name()) {
-                attrs.push((a.name(), a.value().to_string()));
+            if FILTER_ATTRIBUTES.contains(&a.name()) && taken.insert(a.name()) {
+                attrs.push((a.name(), rebuilt_value(a)));
             }
         }
     }
@@ -438,6 +435,26 @@ fn primitives_of<'a, 'i>(f: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 
     f.children().filter(|c| c.is_element() && PRIMITIVES.contains(&c.tag_name().name())).collect()
 }
 
+/// The [`primitives_of`] filter `f` that usvg reads: those before the first element that stops it
+/// ([`without_size`]).
+fn read_primitives<'a, 'i>(f: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 'i>> {
+    let read = f.children().filter(roxmltree::Node::is_element).take_while(|n| !without_size(*n));
+    read.filter(|n| PRIMITIVES.contains(&n.tag_name().name())).collect()
+}
+
+/// Does the `width` or `height` of `n`, an element of a filter, give it a subregion without a size?
+/// `false` when that takes more than the attributes to tell, such as the size of the filter's region.
+fn without_size(n: roxmltree::Node) -> bool {
+    let length = |k: &str| n.attribute(k).filter(|v| !v.contains(char::is_whitespace)).map(|v| region_length(Some(v), 1.0, true));
+    let none = |(from, size)| match (length(from), length(size)) {
+        (Some(Length::User(from)), Some(Length::User(size))) => !spans(from, size),
+        // A percentage and a number can't be compared here.
+        (_, Some(Length::User(size) | Length::Box(size))) => !spans(0.0, size),
+        (_, None) => false,
+    };
+    [("x", "width"), ("y", "height")].into_iter().any(none)
+}
+
 /// The result names usvg gives `primitives`: their own, or `result<n>` generated in order.
 fn results_of(primitives: &[roxmltree::Node]) -> Vec<String> {
     let mut drawn: Vec<String> = Vec::with_capacity(primitives.len());
@@ -462,16 +479,66 @@ fn results_of(primitives: &[roxmltree::Node]) -> Vec<String> {
     drawn
 }
 
+/// Whether every primitive that usvg reads ([`read_primitives`]) preserves transparency. Inputs read
+/// the source or earlier results, with unknown names reading the previous result or the source on the
+/// first primitive.
+fn needs_input(f: roxmltree::Node) -> bool {
+    read_primitives(f).iter().all(|p| vectorcraft_doc::appearance::INPUT_PRIMITIVES.contains(&p.tag_name().name()))
+}
+
+/// The primitive whose result primitive `i` reads as `input` (its `in`, for one), by index among the
+/// `results` of all ([`results_of`]): the one before it without a name or with an unknown one, and
+/// `None` for the source.
+fn read_by(results: &[String], i: usize, input: Option<&str>) -> Option<usize> {
+    match input {
+        Some("SourceGraphic" | "SourceAlpha" | "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint") => None,
+        v => v.and_then(|v| results.get(..i)?.iter().rposition(|r| r == v)).or(i.checked_sub(1)),
+    }
+}
+
+/// Does a blur reach the result of filter `f`: is an `feGaussianBlur` or `feDropShadow` with a
+/// `stdDeviation` other than zero its last primitive, or one that the last reads, also through others?
+/// The last is that of the ones usvg reads ([`read_primitives`]).
+fn blurs_result(f: roxmltree::Node) -> bool {
+    let primitives = read_primitives(f);
+    let results = results_of(&primitives);
+    let mut reached = vec![false; primitives.len()];
+    if let Some(last) = reached.last_mut() {
+        *last = true;
+    }
+    for (i, p) in primitives.iter().enumerate().rev() {
+        if reached.get(i) != Some(&true) {
+            continue;
+        }
+        let inputs: Vec<Option<&str>> = match p.tag_name().name() {
+            name @ ("feGaussianBlur" | "feDropShadow") => {
+                // Without one a shadow is blurred by 2 and a blur does nothing.
+                let blurred = |v: &str| numbers(v).is_some_and(|v| v.iter().any(|d| *d > 0.0));
+                if p.attribute("stdDeviation").map_or(name == "feDropShadow", blurred) {
+                    return true;
+                }
+                vec![p.attribute("in")]
+            }
+            "feFlood" | "feImage" | "feTurbulence" => vec![],
+            "feMerge" => p.children().filter(|c| c.tag_name().name() == "feMergeNode").map(|c| c.attribute("in")).collect(),
+            "feBlend" | "feComposite" | "feDisplacementMap" => vec![p.attribute("in"), p.attribute("in2")],
+            _ => vec![p.attribute("in")],
+        };
+        for from in inputs.into_iter().filter_map(|input| read_by(&results, i, input)) {
+            if let Some(r) = reached.get_mut(from) {
+                *r = true;
+            }
+        }
+    }
+    false
+}
+
 /// Which of `primitives` has the subregion that an `feTile` repeats: the one its `in` names, or
 /// the one before it. An `feOffset` of another result has that result's subregion in resvg, so the
 /// one it moves counts too.
 fn tiled(primitives: &[roxmltree::Node]) -> Vec<bool> {
     let results = results_of(primitives);
-    // The primitive that the input of primitive `i` is the result of.
-    let input = |i: usize| match primitives.get(i)?.attribute("in") {
-        Some("SourceGraphic" | "SourceAlpha" | "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint") => None,
-        v => v.and_then(|v| results.get(..i)?.iter().rposition(|r| r == v)).or(i.checked_sub(1)),
-    };
+    let input = |i: usize| read_by(&results, i, primitives.get(i)?.attribute("in"));
     let named = |i: usize, name: &str| primitives.get(i).is_some_and(|n| n.tag_name().name() == name);
     let mut tiled = vec![false; primitives.len()];
     for i in (0..primitives.len()).filter(|&i| named(i, "feTile")) {
@@ -770,7 +837,7 @@ fn checked_form(xml: &str) -> Result<(String, String), String> {
         if let Some(a) = n.attributes().find(|a| a.name().get(..2).is_some_and(|on| on.eq_ignore_ascii_case("on"))) {
             return Err(format!("an SVG filter has no event attributes such as {}", a.name()));
         }
-        if n.attributes().any(|a| a.name() == "href" && !image_data_url(a.value())) {
+        if n.attributes().any(|a| a.name() == "href" && !is_raster_data_url(a.value())) {
             return Err("an SVG filter's images are PNG, JPEG, GIF or WebP data: URLs".into());
         }
     }
@@ -1614,6 +1681,9 @@ pub struct SvgFilterFx {
     box_units: bool,
     /// Does resvg need the object's box and the region as they are ([`fitted`])?
     fitted: bool,
+    needs_input: bool,
+    /// Does a blur reach its result ([`blurs_result`])?
+    blurs: bool,
     /// The edit that leaves out the object when it is drawn unchanged over the rest of the result
     /// ([`under_source`]): on coarser pixels the filter runs without that layer, and the object
     /// is drawn over its result at the raster's own pixels.
@@ -1854,7 +1924,9 @@ impl SvgFilterFx {
         let scale = scale_param(p);
         let under = under_source(f, head).map(Box::new);
         let cut = cut_of(f);
-        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, under, cut })
+        let needs_input = needs_input(f);
+        let blurs = blurs_result(f);
+        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, needs_input, blurs, under, cut })
     }
 
     /// The filter's user space → the document: moved to `origin`, scaled by `scale`, along `axes`.
@@ -1961,6 +2033,11 @@ impl SvgFilterFx {
         &self.xml
     }
 
+    /// Does its result hold something blurred ([`blurs_result`])?
+    pub fn blurs(&self) -> bool {
+        self.blurs
+    }
+
     /// Is its region in user space measured against the object's box ([`region_length`])? SVG
     /// output keeps such a filter as a filter only when no other raster effect comes before it.
     pub fn measured(&self) -> bool {
@@ -1971,6 +2048,10 @@ impl SvgFilterFx {
     /// document's (`scale` 1, no `axes`)?
     pub fn moves_only(&self) -> bool {
         self.scale == 1.0 && self.axes == Affine::IDENTITY
+    }
+
+    pub(crate) fn needs_input(&self) -> bool {
+        self.needs_input
     }
 
     /// Can SVG import store the filter's user space ([`Self::to_doc`]) again ([`user_space`])? Its

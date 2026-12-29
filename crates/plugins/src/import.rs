@@ -11,8 +11,9 @@
 //! by the same rules among the importers that set it ([`placing`]): its objects become one group in
 //! the open document, and it is told so in `_context.mode` ([`Mode::Place`]).
 //!
-//! The host hands the importer the file's bytes as they are, at most [`MAX_INPUT_BYTES`] of them,
-//! and reads back the objects of the new document in the same form filters return them
+//! The host hands the importer the file's bytes as they are, at most [`MAX_INPUT_BYTES`] of them, or,
+//! when its manifest sets `readsParts`, only the file's size: the importer then reads the ranges it
+//! needs with `vc_import_read` ([`crate::host::IMPORTS`], [`run_file`]). The host reads back the objects of the new document in the same form filters return them
 //! ([`crate::objects`]): `{"objects": [...], "warnings"?: ["…"]}`, or `{"error": "…"}` to decline.
 //! An importer at plug-in API level 4 whose manifest lists `outputKinds` may also return editable type
 //! and embedded images in `objects`, and `layers` and `artboards` ([`decode_with`]).
@@ -25,13 +26,15 @@ use std::sync::Arc;
 use craft_geom::{Affine, ArcPath, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::source::{Source as FileSource, SourceError};
 
 use crate::gradients::GivenGradients;
 use crate::objects::{MAX_COORD, MAX_OBJECTS, OutObject, declined, out_err, printable};
 use crate::{Error, Kind, Limits, OutputKind, Plugin, Result, registry};
 
 /// The largest file an importer is given, in bytes: 128 MiB, a quarter of a plug-in's memory
-/// limit, so the file and the objects made from it fit beside each other.
+/// limit, so the file and the objects made from it fit beside each other. A file on disk that an
+/// importer reads in parts (`readsParts`) may be larger.
 pub const MAX_INPUT_BYTES: usize = 128 << 20;
 
 /// The keys an importer's output may have.
@@ -259,6 +262,14 @@ pub fn run(plugin: &Plugin, file: &[u8], params: &Value, source: Source) -> Resu
 /// [`run`] for `mode`. [`Mode::Place`] is refused for an importer whose manifest doesn't set `place`
 /// ([`not_placing`]), before it runs.
 pub fn run_as(plugin: &Plugin, file: &[u8], params: &Value, source: Source, mode: Mode) -> Result<Imported> {
+    run_file(plugin, FileSource::Borrowed(file), params, source, mode)
+}
+
+/// [`run_as`] on a file in memory or on disk. An importer whose manifest sets `readsParts` is handed
+/// no bytes: it is told the size of the file (`size` in its `_context`) and reads the ranges it needs,
+/// also of a file on disk past [`MAX_INPUT_BYTES`]. Any other importer is handed the whole file. The
+/// caller ends with [`FileSource::finish`].
+pub fn run_file(plugin: &Plugin, file: FileSource<'_>, params: &Value, source: Source, mode: Mode) -> Result<Imported> {
     let m = plugin.manifest();
     if m.kind != Kind::Importer {
         return Err(not_importer(m));
@@ -266,17 +277,40 @@ pub fn run_as(plugin: &Plugin, file: &[u8], params: &Value, source: Source, mode
     if mode == Mode::Place && !m.place {
         return Err(not_placing(m));
     }
-    if file.len() > MAX_INPUT_BYTES {
+    let stays_on_disk = m.reads_parts && matches!(file, FileSource::File(_));
+    if !stays_on_disk && file.len() > MAX_INPUT_BYTES as u64 {
         return Err(too_large());
     }
     let mut params = Value::Object(m.resolve_params(params)?);
     let limits = limits(plugin);
     params["_context"] = json!({
         "mode": mode.name(), "extension": source.extension, "name": source.name,
-        "fuel": limits.run_fuel(file.len()), "timeMs": limits.wall_time_ms,
+        "fuel": limits.run_fuel(paid_bytes(file)), "timeMs": limits.wall_time_ms,
     });
+    if m.reads_parts {
+        params["_context"]["size"] = json!(file.len());
+    }
     let params = serde_json::to_vec(&params).map_err(|e| Error::Params(e.to_string()))?;
-    decode_with(&plugin.run_limited(file, &params, &limits)?, &m.output_kinds())
+    let output = if m.reads_parts {
+        plugin.run_parts(file, &params, &limits)?
+    } else {
+        plugin.run_limited(file.whole().map_err(read_error)?.head(), &params, &limits)?
+    };
+    decode_with(&output, &m.output_kinds())
+}
+
+/// The bytes of `file` that a run gets instructions for ([`Limits::run_fuel`]): all of them, at most
+/// [`MAX_INPUT_BYTES`].
+pub(crate) fn paid_bytes(file: FileSource<'_>) -> usize {
+    usize::try_from(file.len()).unwrap_or(usize::MAX).min(MAX_INPUT_BYTES)
+}
+
+/// Why an import whose file can't be read any further ends.
+pub(crate) fn read_error(e: SourceError) -> Error {
+    match e {
+        SourceError::Cancelled => Error::Cancelled,
+        e => Error::Io(e.to_string()),
+    }
 }
 
 /// An importer's output: `{"objects": [...], "warnings"?: ["…"]}`, or `{"error": "…"}` to decline

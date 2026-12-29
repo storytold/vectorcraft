@@ -502,6 +502,9 @@ fn direction_handles(s: &mut Session, _: &Value) -> Result<Value> {
     }
     let total: usize = items.iter().map(|x| x.1.len()).sum();
     s.select(|_, sel| select_anchors(sel, items))?;
+    // `select` takes out locked guides and art on a locked artboard, which clears the mark.
+    let sel = &mut s.doc_mut()?.selection;
+    sel.direction_handles = !sel.anchors.is_empty();
     Ok(json!({ "anchors": total }))
 }
 
@@ -711,11 +714,12 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         let roots = if ids.is_some() { checked_ids_param(s, p, "ids", C)? } else { vec![] };
         let d = &s.doc()?.doc;
         let mut paths = vec![];
+        let mut seen = HashSet::new();
         let editable = d.editable();
         for r in roots {
             if let Some(n) = d.node(r) {
                 n.walk(&mut |c| {
-                    if matches!(c.kind, NodeKind::Path { guide: true, .. }) && editable(c.id) && !paths.contains(&c.id) {
+                    if matches!(c.kind, NodeKind::Path { guide: true, .. }) && editable(c.id) && seen.insert(c.id) {
                         paths.push(c.id);
                     }
                 });
@@ -780,6 +784,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
 fn lock_guides(s: &mut Session, p: &Value) -> Result<Value> {
     let v = switch_or(p, "locked", !s.menu.guides_locked, "view.guides.lock")?;
     s.set_guides_locked(v);
+    s.menu.guides_locked_by_view = (s.menu.guides_locked_by_view.0 + 1, v);
     Ok(json!({ "locked": v }))
 }
 

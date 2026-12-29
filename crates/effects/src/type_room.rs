@@ -3,7 +3,7 @@
 //! ([`vectorcraft_text::TextLayout::snap_to_pixels`]), so a letter at the edge of the art can pass
 //! the edge of an image that is sized from the art before the move.
 
-use std::cell::Cell;
+use std::cell::{Cell, LazyCell};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, Rect, Shape};
@@ -213,8 +213,9 @@ impl<'a, 'd> FindType<'a, 'd> {
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
-                let shown = if clips { 1 } else { usize::MAX };
-                for c in children.iter().take(shown).filter(|c| clips || c.visible) {
+                // The clipping path can lie between the members it clips.
+                let (at, shown) = if clips { (vectorcraft_doc::clipping_path_in(children).unwrap_or(0), 1) } else { (0, usize::MAX) };
+                for c in children.iter().skip(at).take(shown).filter(|c| clips || c.visible) {
                     self.member(c);
                 }
             }
@@ -239,13 +240,24 @@ impl<'a, 'd> FindType<'a, 'd> {
         if has_visible_effects(n) {
             return;
         }
-        let Some(symbol) = self.drawing.symbols.symbol(name) else { return };
-        if self.inside.len() >= MAX_DEPTH || self.inside.contains(&symbol.name.as_str()) || !may_draw_type(&symbol.art) {
+        let symbols = self.drawing.symbols;
+        let Some(symbol) = symbols.symbol(name) else { return };
+        // With no room left, the art is not even copied to be counted.
+        if self.drawing.placed.get() >= MAX_SYMBOL_NODES || self.inside.len() >= MAX_DEPTH || self.inside.contains(&symbol.name.as_str()) {
             return;
         }
-        let doc = self.drawing.symbols.document();
-        let art = self.charged(symbol.art.count() as u64, |_| {
-            let art = doc.place_symbol_art(name, &instance_art(&symbol.art, n), xf);
+        if !may_draw_type(&symbol.art) {
+            return;
+        }
+        let doc = symbols.document();
+        // The art with the changes of `n` to it, copied only when it is cut or placed.
+        let own = LazyCell::new(|| instance_art(&symbol.art, n));
+        // Through 9-slice guides an object can become many, so those are counted before any is made. A
+        // fill or stroke that `n` changes can change how many.
+        let sliced = symbols.slice_map(name, xf);
+        let most = sliced.map_or_else(|| symbol.art.count() as u64, |map| map.most_placed_with(&own, symbols));
+        let art = self.charged(most, |_| {
+            let art = doc.place_symbol_art(name, &own, xf);
             let count = art.as_ref().map_or(0, |art| art.count() as u64);
             (art, count)
         });
@@ -371,19 +383,23 @@ fn row(n: &Node, item: &AppearanceItem) -> (Appearance, Vec<RasterFx>) {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use vectorcraft_doc::live::{generation_left, with_generation_budget};
+    use vectorcraft_doc::{CharStyle, Document, NodeId, RepeatKind, RepeatSpec, Symbol, SymbolOverride};
 
-    use craft_geom::Point;
-    use vectorcraft_doc::live::{generation_left, generation_refusals, with_generation_budget};
-    use vectorcraft_doc::text::CharStyle;
-    use vectorcraft_doc::{Document, MAX_SYMBOL_NODES, Node, NodeKind, RepeatKind, RepeatSpec, TextObject};
+    use super::*;
 
-    use super::{Arc, Drawing, FindType};
+    /// How many objects are placed to find the type in `n`, a symbol instance, with room for `room`.
+    fn placed_with_room(symbols: &SymbolBoxes, n: &Node, room: u64) -> u64 {
+        let used = MAX_SYMBOL_NODES - room;
+        let placed = Cell::new(used);
+        FindType::new(Drawing { symbols, left_out: &|_| false, placed: &placed }).each(n);
+        placed.get() - used
+    }
 
     #[test]
     fn a_repeat_that_does_not_fit_uses_the_rest_of_the_measuring_budget() {
         let mut doc = Document::new(60.0, 60.0);
-        let text = TextObject::point(Point::new(3.0, 40.0), "H", CharStyle::default());
+        let text = TextObject::point(craft_geom::Point::new(3.0, 40.0), "H", CharStyle::default());
         let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
         let mut spec = RepeatSpec::grid(vec![Arc::new(text)], 4.0, 0.0);
         if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
@@ -401,5 +417,52 @@ mod tests {
             assert_eq!(generation_left(), Some(1));
             assert_eq!(generation_refusals(), refusals);
         });
+    }
+
+    /// The art of an instance that 9-slice guides cut is placed only where there is room for all the
+    /// pieces it can become, as where it is drawn, not for its own objects alone.
+    #[test]
+    fn sliced_symbol_art_is_placed_only_with_room_for_its_pieces() {
+        let mut d = Document::new(400.0, 400.0);
+        let t = TextObject::point(craft_geom::Point::new(40.0, 100.0), "Hello", CharStyle::default());
+        let text = Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(t))));
+        d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(Node::group(NodeId(3), vec![text])) });
+        d.set_symbol_nine_slice("Type", Some(Default::default()));
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Type".into(), xf });
+        let symbols = d.symbol_boxes();
+        let most = symbols.slice_map("Type", xf).unwrap().most_placed_with(&d.symbols[0].art, &symbols);
+        for (room, placed) in [(most, true), (most - 1, false)] {
+            assert_eq!(placed_with_room(&symbols, &instance, room) > 0, placed, "with room for {room} objects of {most}");
+        }
+    }
+
+    /// The pieces are counted in the art with the instance's own paints on it: a gradient fill is drawn
+    /// in a clip group for each cell, and the solid fill that an instance puts in its place is cut whole.
+    #[test]
+    fn sliced_symbol_art_is_counted_with_the_paints_of_the_instance() {
+        use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+        let mut d = Document::new(400.0, 400.0);
+        let gradient = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0);
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0));
+        let square = Arc::new(Node::path(NodeId(2), square, gradient));
+        // In the middle cell.
+        let t = TextObject::point(craft_geom::Point::new(140.0, 155.0), "Hi", CharStyle::default());
+        let text = Arc::new(Node::new(NodeId(3), NodeKind::Text(Box::new(t))));
+        d.symbols.push(Symbol { dynamic: true, name: "Card".into(), art: Arc::new(Node::group(NodeId(4), vec![square, text])) });
+        d.set_symbol_nine_slice("Card", Some(Default::default()));
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        let mut instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Card".into(), xf });
+        let solid = SymbolOverride { path: vec![0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+        instance.extras_mut().symbol_overrides.push(solid);
+        let symbols = d.symbol_boxes();
+        let map = symbols.slice_map("Card", xf).unwrap();
+        let stored = map.most_placed_with(&d.symbols[0].art, &symbols);
+        // The group, the square and the type.
+        let most = 3;
+        assert!(stored > most, "the gradient square is drawn in {stored} pieces");
+        for (room, placed) in [(most, most), (most - 1, 0)] {
+            assert_eq!(placed_with_room(&symbols, &instance, room), placed, "with room for {room} objects of {most}");
+        }
     }
 }

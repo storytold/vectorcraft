@@ -18,6 +18,9 @@ pub(crate) const TRANSFER_NOTE: &str = "the transfer function of a soft mask cou
 /// The most masks of an import whose function is read in full.
 pub(crate) const MAX_READS: usize = 1024;
 
+/// The most image pixels read for transfer functions in one import.
+const MAX_MAPPED_PIXELS: u64 = 1 << 29;
+
 /// Values closer than this, of 0 to 255, are the same: the table is rounded.
 const LEVEL: f32 = 1.01;
 
@@ -33,6 +36,11 @@ pub(crate) struct MappedImages {
 }
 
 impl MappedImages {
+    /// Whether repeating the pixel reads fits within the import's budget.
+    pub(crate) fn can_read_again(&self) -> bool {
+        self.pixels_left >= MAX_MAPPED_PIXELS.div_ceil(2)
+    }
+
     /// Takes the pixels of `image` from those left to read. `false` when there are too few.
     fn take(&mut self, image: &ImageBlob) -> bool {
         let pixels = vectorcraft_doc::header_size(&image.bytes).map(|(w, h)| u64::from(w) * u64::from(h));
@@ -58,7 +66,7 @@ impl MappedImages {
 
 impl Default for MappedImages {
     fn default() -> Self {
-        Self { made: HashMap::new(), opaque: HashMap::new(), pixels_left: 1 << 29 }
+        Self { made: HashMap::new(), opaque: HashMap::new(), pixels_left: MAX_MAPPED_PIXELS }
     }
 }
 

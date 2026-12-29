@@ -387,6 +387,48 @@ fn a_hidden_stroke_is_shown_when_it_takes_a_role() {
 }
 
 #[test]
+fn revealed_ring_strokes_keep_their_row_order_apart_from_the_paint_winner() {
+    for include_front in [false, true] {
+        let (mut s, id) = graph("radar");
+        let rings: Vec<_> = axis_lines(&s, id).into_iter().filter(|n| matches!(&n.kind, NodeKind::Path { path, .. } if path.is_closed())).collect();
+        assert!(rings.len() > 1);
+        let back = rings[0].id;
+        let front = rings.last().unwrap().id;
+        s.execute("paint.setFill", &json!({"ids": [front.0], "color": "#123456"})).unwrap();
+        s.edit("hide ring stroke", |d, _| {
+            let n = d.node_mut(back).unwrap();
+            n.appearance.set_fill(Paint::solid(Color::rgb(1.0, 1.0, 1.0)));
+            n.appearance.items.sort_by_key(|item| item.is_fill());
+            n.appearance.stroke_mut().unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+        let ids = if include_front { vec![front.0, back.0] } else { vec![back.0] };
+        set_role(&mut s, json!({"role": "cut", "ids": ids}));
+        let spec = node(&s, id).extras().graph.as_ref().unwrap().clone();
+        assert!(spec.label_styles.ring_rows.as_ref().unwrap().stroke_under);
+        redraw(&mut s, id);
+        for n in axis_lines(&s, id).iter().filter(|n| matches!(&n.kind, NodeKind::Path { path, .. } if path.is_closed())) {
+            let items = &n.appearance.items;
+            assert!(items.iter().rposition(|item| !item.is_fill()).unwrap() < items.iter().rposition(|item| item.is_fill()).unwrap());
+            assert!(n.appearance.stroke().unwrap().visible);
+        }
+    }
+}
+
+#[test]
+fn ordinary_paths_in_former_series_groups_keep_roles_without_a_warning() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let mark = marks(&s, id, 0)[0].id;
+    s.execute("object.ungroup", &json!({"ids": [id.0]})).unwrap();
+    let result = set_role(&mut s, json!({"role": "cut", "ids": [mark.0]}));
+    assert!(result.get("notKept").is_none());
+    assert!(result.get("warning").is_none());
+    assert_eq!(role_strokes(&[node(&s, mark)]), vec![("Cut".to_string(), true)]);
+}
+
+#[test]
 fn role_swatches_refuses_swatches_that_cannot_carry_a_role() {
     let mut s = session("cmyk");
     let ramp = json!({"type": "linear", "stops": [{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]});
@@ -553,4 +595,975 @@ fn compound_paths_carry_a_role() {
     // Named twice, it is skipped once.
     let r = set_role(&mut s, json!({"role": "cut", "ids": [a.0, a.0, b.0]}));
     assert_eq!((r["ids"].clone(), r["skipped"].as_u64()), (json!([c.0]), Some(1)), "{r}");
+}
+
+/// A CMYK document with a graph of type `ty` that has two series over three categories.
+fn graph(ty: &str) -> (Session, NodeId) {
+    let mut s = session("cmyk");
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+    let p = json!({"type": ty, "x": 100, "y": 50, "width": 300, "height": 200, "csv": csv});
+    let id = id_of(&s.execute("graph.create", &p).unwrap());
+    (s, id)
+}
+
+/// Changes the data of graph `id`, which draws it again.
+fn redraw(s: &mut Session, id: NodeId) {
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+}
+
+/// The objects directly in the group of series `index` of graph `id`: its marks, the legend swatch last.
+fn marks(s: &Session, id: NodeId, index: u32) -> Vec<Node> {
+    let n = node(s, id);
+    let group = n.children().unwrap().iter().find(|c| c.extras().series_index == Some(index)).unwrap();
+    group.children().unwrap().iter().map(|c| (**c).clone()).collect()
+}
+
+/// The axis lines and tick marks of graph `id`.
+fn axis_lines(s: &Session, id: NodeId) -> Vec<Node> {
+    let n = node(s, id);
+    let axes = n.children().unwrap().iter().find(|c| c.name.as_deref() == Some("Axes")).unwrap();
+    axes.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Path { .. })).map(|c| (**c).clone()).collect()
+}
+
+/// The swatch the top stroke of each of `nodes` is linked to (empty without one), and whether that stroke overprints.
+fn role_strokes(nodes: &[Node]) -> Vec<(String, bool)> {
+    let look = |n: &Node| match n.appearance.stroke() {
+        Some(st) => match &st.paint {
+            Paint::Solid { swatch: Some(name), .. } => (name.clone(), st.overprint),
+            _ => (String::new(), st.overprint),
+        },
+        None => (String::new(), false),
+    };
+    nodes.iter().map(look).collect()
+}
+
+#[test]
+fn a_graph_keeps_the_role_of_a_series_mark_when_it_is_drawn_again() {
+    let (mut s, id) = graph("column");
+    let mark = marks(&s, id, 0)[0].id;
+    let before = steps(&s);
+    assert_eq!(set_role(&mut s, json!({"role": "cut", "ids": [mark.0]}))["changed"], json!(1));
+    set_role(&mut s, json!({"role": "cut", "ids": [mark.0]}));
+    assert_eq!(steps(&s), before + 1, "one undo step, and none when nothing changes");
+    redraw(&mut s, id);
+    assert_eq!(role_strokes(&marks(&s, id, 0)), vec![("Cut".to_string(), true); 4], "three columns and the legend swatch");
+    assert_eq!(role_strokes(&marks(&s, id, 1)), vec![(String::new(), false); 4], "the other series");
+
+    // Taken away, it stays away, and the color stays.
+    let mark = marks(&s, id, 0)[0].id;
+    let color = node(&s, mark).appearance.stroke_paint().color().unwrap();
+    set_role(&mut s, json!({"role": "none", "ids": [mark.0]}));
+    redraw(&mut s, id);
+    let drawn = marks(&s, id, 0);
+    assert_eq!(role_strokes(&drawn), vec![(String::new(), false); 4]);
+    assert_eq!(drawn.iter().map(|n| n.appearance.stroke_paint()).collect::<Vec<_>>(), vec![Paint::solid(color); 4]);
+}
+
+#[test]
+fn a_role_a_series_mark_already_shows_sets_what_its_graph_keeps() {
+    let (mut s, id) = graph("column");
+    let ids: Vec<NodeId> = marks(&s, id, 0).iter().map(|n| n.id).collect();
+    set_role(&mut s, json!({"role": "cut", "ids": [ids[0].0]}));
+    // The second column shows Crease now, which the graph keeps for the series.
+    set_role(&mut s, json!({"role": "crease", "ids": [ids[1].0], "overprint": false}));
+    let before = steps(&s);
+    assert_eq!(set_role(&mut s, json!({"role": "cut", "ids": [ids[0].0]}))["changed"], json!(0), "no object looks different");
+    assert_eq!(steps(&s), before + 1, "the graph keeps another role");
+    set_role(&mut s, json!({"role": "cut", "ids": [ids[0].0]}));
+    assert_eq!(steps(&s), before + 1);
+    redraw(&mut s, id);
+    assert_eq!(role_strokes(&marks(&s, id, 0)), vec![("Cut".to_string(), true); 4]);
+
+    // The whole series group, without overprint.
+    let group = s.doc().unwrap().doc.parent_of(marks(&s, id, 1)[0].id).unwrap();
+    let r = set_role(&mut s, json!({"role": "perforation", "ids": [group.0], "overprint": false}));
+    assert_eq!(r["changed"], json!(4));
+    redraw(&mut s, id);
+    assert_eq!(role_strokes(&marks(&s, id, 1)), vec![("Perforation".to_string(), false); 4]);
+}
+
+#[test]
+fn a_graph_keeps_the_role_of_an_axis_line_when_it_is_drawn_again() {
+    let (mut s, id) = graph("column");
+    let line = axis_lines(&s, id)[0].clone();
+    let before = steps(&s);
+    set_role(&mut s, json!({"role": "crease", "ids": [line.id.0]}));
+    assert_eq!(steps(&s), before + 1);
+    redraw(&mut s, id);
+    let lines = axis_lines(&s, id);
+    assert!(lines.len() > 3, "axes and tick marks: {}", lines.len());
+    assert_eq!(role_strokes(&lines), vec![("Crease".to_string(), true); lines.len()]);
+    assert_eq!(lines[0].appearance.stroke_width(), line.appearance.stroke_width(), "the weight stays");
+    set_role(&mut s, json!({"role": "none", "ids": [lines[0].id.0]}));
+    redraw(&mut s, id);
+    let lines = axis_lines(&s, id);
+    assert!(lines.len() > 3, "axes and tick marks: {}", lines.len());
+    assert_eq!(role_strokes(&lines), vec![(String::new(), false); lines.len()]);
+}
+
+/// A hidden stroke that a role shows sets the stroke opacity its series or its kind of line keeps, also an opaque one after
+/// another mark or line was made translucent.
+#[test]
+fn a_hidden_stroke_keeps_its_opacity_with_a_role() {
+    for (own, other) in [(50, 100), (100, 50)] {
+        for series in [true, false] {
+            let (mut s, id) = graph("column");
+            let parts = |s: &Session| if series { marks(s, id, 0) } else { axis_lines(s, id) };
+            let ids: Vec<NodeId> = parts(&s).iter().map(|n| n.id).collect();
+            s.execute("paint.setStroke", &json!({"ids": [ids[0].0], "color": "#ff0000", "opacity": own})).unwrap();
+            let row = node(&s, ids[0]).appearance.items.iter().rposition(|it| !it.is_fill()).unwrap();
+            s.execute("appearance.setItem", &json!({"ids": [ids[0].0], "index": row, "visible": false})).unwrap();
+            s.execute("paint.setStroke", &json!({"ids": [ids[1].0], "color": "#00ff00", "opacity": other})).unwrap();
+            set_role(&mut s, json!({"role": "cut", "ids": [ids[0].0]}));
+            redraw(&mut s, id);
+            let drawn = parts(&s);
+            assert!(drawn.len() > 3, "{}", drawn.len());
+            assert_eq!(role_strokes(&drawn), vec![("Cut".to_string(), true); drawn.len()], "{own} {series}");
+            let opacities: Vec<f32> = drawn.iter().map(|n| n.appearance.stroke().unwrap().opacity).collect();
+            assert_eq!(opacities, vec![own as f32 / 100.0; drawn.len()], "{own} {series}");
+        }
+    }
+}
+
+/// A role that first paints a series mark's stroke sets the series' stroke opacity to the mark's opacity on redraw.
+#[test]
+fn a_role_keeps_the_opacity_of_a_newly_painted_series_stroke() {
+    let (mut s, id) = graph("column");
+    let ids: Vec<NodeId> = marks(&s, id, 0).iter().map(|n| n.id).collect();
+    let row = node(&s, ids[0]).appearance.items.iter().rposition(|it| !it.is_fill()).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [ids[0].0], "index": row, "opacity": 0})).unwrap();
+    set_role(&mut s, json!({"role": "cut", "ids": [ids[1].0]}));
+    redraw(&mut s, id);
+    let drawn = marks(&s, id, 0);
+    assert_eq!(drawn.len(), 4);
+    assert_eq!(role_strokes(&drawn), vec![("Cut".to_string(), true); 4]);
+    let opacities: Vec<_> = drawn.iter().map(|n| n.appearance.stroke().unwrap().opacity).collect();
+    assert_eq!(opacities, vec![1.0; 4]);
+}
+
+#[test]
+fn removing_a_role_from_a_stale_mark_or_line_clears_the_kept_role() {
+    for lines in [false, true] {
+        let (mut s, id) = graph("column");
+        let targets = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
+        set_role(&mut s, json!({"role": "cut", "ids": [targets[0].id.0]}));
+        let color = targets[1].appearance.stroke_paint();
+        set_role(&mut s, json!({"role": "none", "ids": [targets[1].id.0]}));
+        redraw(&mut s, id);
+        let drawn = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
+        assert_eq!(drawn.len(), targets.len());
+        assert_eq!(role_strokes(&drawn), vec![(String::new(), false); targets.len()]);
+        assert!(drawn.iter().all(|n| n.appearance.stroke_paint() == color));
+    }
+}
+
+#[test]
+fn a_role_on_filled_line_bands_reports_the_targets_that_lose_it() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let mark = marks(&s, id, 0)[0].id;
+    let result = set_role(&mut s, json!({"role": "cut", "ids": [mark.0]}));
+    assert_eq!(result["notKept"], json!([mark.0]));
+    assert_eq!(result["changed"], json!(1));
+    assert!(result["warning"].as_str().is_some_and(|warning| warning.contains("Filled Lines")));
+    assert_eq!(role_strokes(&[node(&s, mark)]), vec![("Cut".to_string(), true)]);
+    redraw(&mut s, id);
+    assert!(role_strokes(&marks(&s, id, 0)).iter().all(|(name, _)| name.is_empty()));
+}
+
+/// A graph stores no stroke for a Filled Lines band, so it keeps no part of a role given to one.
+#[test]
+fn a_role_on_filled_line_bands_leaves_the_series_stroke_as_it_is() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let band = marks(&s, id, 0)[0].id;
+    let kept = |s: &Session| {
+        let paints = node(s, id).extras().graph.as_ref().unwrap().series_paints.clone();
+        paints.first().map(|p| (p.stroke.clone(), p.stroke_overprint)).unwrap_or_default()
+    };
+    set_role(&mut s, json!({"role": "cut", "ids": [band.0]}));
+    assert_eq!(kept(&s), (None, false));
+    // An overprint set on the outline stays through a role that does not overprint.
+    s.execute("object.setOverprint", &json!({"ids": [band.0], "stroke": true})).unwrap();
+    assert_eq!(kept(&s), (None, true));
+    set_role(&mut s, json!({"role": "crease", "ids": [band.0], "overprint": false}));
+    assert_eq!(kept(&s), (None, true));
+}
+
+/// A role given to a marker or to the legend swatch beside a Filled Lines band is there when the graph is drawn again, the
+/// band keeps its fill, and the series' line takes the stroke when Filled Lines is turned off.
+#[test]
+fn a_role_on_a_marker_or_swatch_beside_a_filled_line_band_is_kept() {
+    let cut = || ("Cut".to_string(), true);
+    // The series' second mark is a marker, and its last one is the legend swatch.
+    for at in [1, 4] {
+        let (mut s, id) = graph("line");
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+        let was = marks(&s, id, 0);
+        assert_eq!(was.len(), 5, "a band, three markers and the legend swatch");
+        let looks = |s: &Session| marks(s, id, 0).iter().map(|n| n.appearance.clone()).collect::<Vec<_>>();
+        let before = steps(&s);
+        let kept = |s: &Session| node(s, id).extras().graph.as_ref().unwrap().series_paints.clone();
+        let kept_before = kept(&s);
+        let result = set_role(&mut s, json!({"role": "cut", "ids": [was[at].id.0]}));
+        assert!(result.get("notKept").is_none(), "mark {at}: {result}");
+        assert_eq!(result["storedChanged"], true);
+        assert_eq!(set_role(&mut s, json!({"role": "cut", "ids": [was[at].id.0]}))["storedChanged"], false);
+        assert_eq!(steps(&s), before + 1, "one undo step, and none when nothing changes");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(kept(&s), kept_before, "the undo takes back what the graph keeps");
+        s.execute("edit.redo", &json!({})).unwrap();
+        redraw(&mut s, id);
+        let drawn = marks(&s, id, 0);
+        let strokes = role_strokes(&drawn);
+        assert_eq!(strokes[1..], vec![cut(); 4], "mark {at}");
+        assert_eq!(strokes[0], (String::new(), false), "the band keeps its knockout outline");
+        assert_eq!(drawn[0].appearance.fill_paint(), was[0].appearance.fill_paint(), "the band keeps its fill");
+        assert_eq!(role_strokes(&marks(&s, id, 1)), vec![(String::new(), false); 5], "the other series");
+
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": false})).unwrap();
+        assert_eq!(role_strokes(&marks(&s, id, 0)), vec![cut(); 5], "the line and its marks, mark {at}");
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+        assert_eq!(looks(&s), drawn.iter().map(|n| n.appearance.clone()).collect::<Vec<_>>(), "filled again");
+    }
+}
+
+#[test]
+fn an_overprinting_band_keeps_its_outline_when_a_marker_gets_a_knockout_role() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let was = marks(&s, id, 0);
+    s.execute("object.setOverprint", &json!({"ids": [was[0].id.0], "stroke": true})).unwrap();
+    set_role(&mut s, json!({"role": "crease", "ids": [was[1].id.0], "overprint": false}));
+    redraw(&mut s, id);
+    let drawn = marks(&s, id, 0);
+    let strokes = role_strokes(&drawn);
+    assert_eq!(strokes[0], (String::new(), true), "the band keeps overprinting");
+    assert_eq!(strokes[1..], vec![("Crease".to_string(), false); 4]);
+
+    s.execute("object.setOverprint", &json!({"ids": [drawn[0].id.0], "stroke": false})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [drawn[1].id.0], "stroke": true})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "rows": [[3, 2], [5, 4], [1, 6]]})).unwrap();
+    let strokes = role_strokes(&marks(&s, id, 0));
+    assert_eq!(strokes[0], (String::new(), false), "the explicit band edit clears its saved overprint");
+    assert_eq!(strokes[1..], vec![("Crease".to_string(), true); 4], "the explicit marker edit overprints its series' markers and swatch");
+}
+
+#[test]
+fn overprint_on_a_band_leaves_its_markers_and_swatch_knocking_out() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let parts = marks(&s, id, 0);
+    assert_eq!(role_strokes(&parts)[0], (String::new(), false), "the band starts with a knockout outline");
+    set_role(&mut s, json!({"role": "crease", "ids": [parts[1].id.0], "overprint": false}));
+    let spec = node(&s, id).extras().graph.clone().unwrap();
+    assert_eq!(spec.series_paints[0].band_overprint, None);
+    s.execute("object.setOverprint", &json!({"ids": [parts[0].id.0], "stroke": true})).unwrap();
+    redraw(&mut s, id);
+
+    let strokes = role_strokes(&marks(&s, id, 0));
+    assert_eq!(strokes[0], (String::new(), true), "the band overprints");
+    assert_eq!(strokes[1..], vec![("Crease".to_string(), false); 4], "the markers and swatch keep their knockout strokes");
+}
+
+#[test]
+fn a_thin_line_recolor_keeps_the_band_outline_overprint() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let parts = marks(&s, id, 0);
+    let cyan = json!({"model": "cmyk", "c": 1, "m": 0, "y": 0, "k": 0});
+    s.execute("paint.setStroke", &json!({"ids": [parts[1].id.0], "color": cyan})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [parts[0].id.0], "stroke": true})).unwrap();
+
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": false})).unwrap();
+    let line = marks(&s, id, 0)[0].id;
+    let magenta = json!({"model": "cmyk", "c": 0, "m": 1, "y": 0, "k": 0});
+    s.execute("paint.setStroke", &json!({"ids": [line.0], "color": magenta})).unwrap();
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+
+    let parts = marks(&s, id, 0);
+    let overprints: Vec<bool> = parts.iter().map(|part| part.appearance.stroke().unwrap().overprint).collect();
+    assert_eq!(overprints, [true, false, false, false, false], "the band, three markers and the legend swatch");
+    assert_eq!(parts[0].appearance.fill_paint(), Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+}
+
+#[test]
+fn overprint_black_on_a_band_leaves_colored_markers_and_swatch_knocking_out() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let parts = marks(&s, id, 0);
+    let marker = parts[1].id;
+    let color = json!({"model": "cmyk", "c": 1, "m": 0, "y": 0, "k": 0});
+    s.execute("paint.setStroke", &json!({"ids": [marker.0], "color": color})).unwrap();
+    let marker_stroke = node(&s, marker).appearance.stroke().unwrap().clone();
+    assert!(!marker_stroke.overprint);
+    let band_overprint = |s: &Session| node(s, id).extras().graph.as_ref().unwrap().series_paints[0].band_overprint;
+    assert_eq!(band_overprint(&s), None);
+
+    s.execute("edit.colors.overprintBlack", &json!({"ids": [parts[0].id.0], "stroke": true})).unwrap();
+    assert_eq!(band_overprint(&s), Some(true));
+    redraw(&mut s, id);
+    let drawn = marks(&s, id, 0);
+    assert_eq!(drawn.len(), 5, "a band, three markers and the legend swatch");
+    assert!(drawn[0].appearance.stroke().unwrap().overprint);
+    for part in &drawn[1..] {
+        let stroke = part.appearance.stroke().unwrap();
+        assert_eq!(stroke.paint, marker_stroke.paint);
+        assert!(!stroke.overprint);
+    }
+
+    s.execute("edit.colors.overprintBlack", &json!({"ids": [drawn[0].id.0], "stroke": true, "remove": true})).unwrap();
+    redraw(&mut s, id);
+    let overprints: Vec<bool> = marks(&s, id, 0).iter().map(|part| part.appearance.stroke().unwrap().overprint).collect();
+    assert_eq!(overprints, [false; 5]);
+}
+
+/// What a role or stroke command says about the marks of a Filled Lines graph with drop shadows is what drawing it again
+/// does: `notKept` lists the bands and the shadows, and the other parts have the role.
+#[test]
+fn not_kept_lists_the_parts_that_have_no_role_when_the_graph_is_drawn_again() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true, "dropShadow": true})).unwrap();
+    let graph = node(&s, id);
+    let shadows = graph.children().unwrap().iter().find(|n| n.name.as_deref() == Some("Drop Shadow")).unwrap();
+    let tags: Vec<Option<bool>> = shadows.children().unwrap().iter().map(|n| n.extras().filled_line).collect();
+    assert_eq!(tags, [None, None], "the shadows of the two bands");
+    let paths = |s: &Session| {
+        let mut out: Vec<Node> = vec![];
+        node(s, id).walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                out.push(n.clone());
+            }
+        });
+        out
+    };
+    let was: Vec<u64> = paths(&s).iter().map(|n| n.id.0).collect();
+    let result = set_role(&mut s, json!({"role": "cut", "ids": [id.0]}));
+    redraw(&mut s, id);
+    let drawn = role_strokes(&paths(&s));
+    assert_eq!(drawn.len(), was.len(), "the new data draws as many parts");
+    let lost: Vec<u64> = was.iter().zip(&drawn).filter(|(_, (name, _))| name.is_empty()).map(|(id, _)| *id).collect();
+    assert_eq!(lost.len(), 4, "two bands and their shadows");
+    assert_eq!(result["notKept"], json!(lost));
+}
+
+/// Taking the stroke off a marker beside a Filled Lines band takes the kept stroke away and leaves the band its fill.
+#[test]
+fn a_stroke_taken_off_a_marker_beside_a_filled_line_band_stays_off() {
+    let (mut s, id) = graph("line");
+    let line = marks(&s, id, 0)[0].id;
+    s.execute("paint.setStroke", &json!({"ids": [line.0], "color": "#3366cc"})).unwrap();
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let was = marks(&s, id, 0);
+    assert!(!was[1].appearance.stroke_paint().is_none(), "the markers have the line's stroke");
+    s.execute("paint.setStroke", &json!({"ids": [was[1].id.0], "none": true})).unwrap();
+    redraw(&mut s, id);
+    let drawn = marks(&s, id, 0);
+    assert_eq!(drawn.len(), 5);
+    assert!(drawn[1..].iter().all(|n| n.appearance.stroke_paint().is_none()));
+    assert_eq!(drawn[0].appearance.fill_paint(), was[0].appearance.fill_paint(), "the band keeps the line's color");
+}
+
+#[test]
+fn the_art_of_a_graph_design_takes_no_role() {
+    let (mut s, id) = graph("column");
+    let (a, b) = (rect(&mut s, 440.0), rect(&mut s, 500.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Squares"})).unwrap();
+    s.execute("graph.column", &json!({"id": id.0, "seriesIndexes": [0], "design": "Squares"})).unwrap();
+    let copy = marks(&s, id, 0)[0].clone();
+    assert!(matches!(copy.kind, NodeKind::Group { .. }), "a copy of the design");
+    let before = steps(&s);
+    let refused = err(&mut s, "addon.packaging.setRole", json!({"role": "cut", "ids": [copy.id.0]}));
+    assert!(refused.contains("drawn again from the design"), "{refused}");
+    assert_eq!(steps(&s), before);
+    assert!(s.doc().unwrap().doc.swatch("Cut").is_none(), "no swatch is made for art that takes no role");
+    // With a column of the other series, that column takes the role and the art is skipped.
+    let column = marks(&s, id, 1)[0].id;
+    let r = set_role(&mut s, json!({"role": "cut", "ids": [copy.id.0, column.0]}));
+    assert_eq!((r["ids"].clone(), r["changed"].clone()), (json!([column.0]), json!(1)), "{r}");
+    assert!(r["skipped"].as_u64().unwrap() > 0, "{r}");
+    assert_eq!(node(&s, copy.id), copy);
+}
+
+/// A role on an axis line shows on every line of its kind after another line was given a weight of 0; a weight above 0 that
+/// the kind keeps stays.
+#[test]
+fn an_axis_line_role_replaces_a_kept_weight_of_0_only() {
+    for (stored, zero_target) in [(0.0, false), (3.0, false), (3.0, true)] {
+        let (mut s, id) = graph("column");
+        let lines = axis_lines(&s, id);
+        assert!(lines.len() > 3, "axes and tick marks: {}", lines.len());
+        let weight = lines[1].appearance.stroke_width();
+        assert!(weight > 0.0);
+        assert_ne!(weight, stored);
+        if zero_target {
+            s.execute("stroke.set", &json!({"ids": [lines[1].id.0], "weight": 0})).unwrap();
+        }
+        s.execute("stroke.set", &json!({"ids": [lines[0].id.0], "weight": stored})).unwrap();
+        let before = steps(&s);
+        let role = json!({"role": "crease", "ids": [lines[1].id.0]});
+        set_role(&mut s, role.clone());
+        assert_eq!(steps(&s), before + 1);
+        set_role(&mut s, role);
+        assert_eq!(steps(&s), before + 1);
+        redraw(&mut s, id);
+        let drawn = axis_lines(&s, id);
+        assert!(drawn.len() > 3);
+        assert_eq!(role_strokes(&drawn), vec![("Crease".to_string(), true); drawn.len()]);
+        let weights: Vec<_> = drawn.iter().map(|n| n.appearance.stroke_width()).collect();
+        assert_eq!(weights, vec![if stored == 0.0 { weight } else { stored }; drawn.len()]);
+    }
+}
+
+/// A role on a zero-weight axis line preserves the default weight for all axis lines on redraw.
+#[test]
+fn an_axis_line_role_preserves_the_default_weight() {
+    let (mut s, id) = graph("column");
+    let lines = axis_lines(&s, id);
+    let weight = lines[1].appearance.stroke_width();
+    s.execute("stroke.set", &json!({"ids": [lines[0].id.0], "weight": 0})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [lines[1].id.0], "weight": weight})).unwrap();
+    set_role(&mut s, json!({"role": "crease", "ids": [lines[0].id.0]}));
+    redraw(&mut s, id);
+    let drawn = axis_lines(&s, id);
+    assert!(drawn.len() > 3);
+    let weights: Vec<_> = drawn.iter().map(|n| n.appearance.stroke_width()).collect();
+    assert_eq!(weights, vec![weight; drawn.len()]);
+}
+
+/// A role on multiple axis lines uses the frontmost line's weight when their kind keeps a weight of 0.
+#[test]
+fn an_axis_line_role_keeps_the_frontmost_weight_when_replacing_zero() {
+    let (mut s, id) = graph("column");
+    let lines = axis_lines(&s, id);
+    let back = lines[0].id;
+    let front = lines.last().unwrap().id;
+    s.execute("stroke.set", &json!({"ids": [front.0], "weight": 0.25})).unwrap();
+    let weight = node(&s, front).appearance.stroke_width();
+    assert!(weight > 0.0);
+    assert_ne!(weight, 1.0);
+    s.execute("stroke.set", &json!({"ids": [back.0], "weight": 0})).unwrap();
+    set_role(&mut s, json!({"role": "crease", "ids": [back.0, front.0]}));
+    redraw(&mut s, id);
+    let drawn = axis_lines(&s, id);
+    assert!(drawn.len() > 3);
+    let weights: Vec<_> = drawn.iter().map(|n| n.appearance.stroke_width()).collect();
+    assert_eq!(weights, vec![weight; drawn.len()]);
+}
+
+#[test]
+fn removing_a_kept_role_preserves_a_stale_marks_spot_stroke() {
+    let (mut s, id) = graph("column");
+    let targets = marks(&s, id, 0);
+    let stale = targets[1].id;
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#123456", "spot": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [stale.0], "swatch": "Ink"})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [stale.0], "stroke": true})).unwrap();
+    set_role(&mut s, json!({"role": "cut", "ids": [targets[0].id.0]}));
+    let appearance = node(&s, stale).appearance;
+    set_role(&mut s, json!({"role": "none", "ids": [stale.0]}));
+    assert_eq!(node(&s, stale).appearance, appearance);
+    redraw(&mut s, id);
+    assert!(role_strokes(&marks(&s, id, 0)).iter().all(|(name, _)| name != "Cut"));
+}
+
+#[test]
+fn removing_a_role_keeps_a_shown_roles_color_ahead_of_stale_strokes() {
+    for lines in [false, true] {
+        let (mut s, id) = graph("column");
+        let targets = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
+        set_role(&mut s, json!({"role": "cut", "ids": [targets[0].id.0]}));
+        let color = node(&s, targets[0].id).appearance.stroke_paint().color().unwrap();
+        let ids: Vec<u64> = targets.iter().map(|n| n.id.0).collect();
+        set_role(&mut s, json!({"role": "none", "ids": ids}));
+        redraw(&mut s, id);
+        let drawn = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
+        assert_eq!(drawn.len(), targets.len());
+        assert!(drawn.iter().all(|n| n.appearance.stroke_paint() == Paint::solid(color)));
+        assert_eq!(role_strokes(&drawn), vec![(String::new(), false); targets.len()]);
+    }
+}
+
+#[test]
+fn removing_shown_and_stale_axis_roles_preserves_a_painted_zero_weight() {
+    let (mut s, id) = graph("column");
+    let targets = axis_lines(&s, id);
+    let shown = targets[0].id;
+    let stale = targets[1].id;
+    s.execute("paint.setStroke", &json!({"ids": [stale.0], "none": true})).unwrap();
+    set_role(&mut s, json!({"role": "cut", "ids": [shown.0]}));
+    assert!(node(&s, shown).appearance.stroke_width() > 0.0);
+    s.execute("stroke.set", &json!({"ids": [stale.0], "weight": 0})).unwrap();
+    assert!(node(&s, stale).appearance.stroke_paint().is_none());
+    set_role(&mut s, json!({"role": "none", "ids": [shown.0, stale.0]}));
+    redraw(&mut s, id);
+    let drawn = axis_lines(&s, id);
+    assert_eq!(drawn.len(), targets.len());
+    assert!(drawn.iter().all(|n| n.appearance.stroke_width() == 0.0));
+}
+
+#[test]
+fn removing_a_stored_role_reports_storage_without_counting_unchanged_targets() {
+    for lines in [false, true] {
+        let (mut s, id) = graph("column");
+        let targets = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
+        set_role(&mut s, json!({"role": "cut", "ids": [targets[0].id.0]}));
+        let stale = targets[1].id;
+        let appearance = node(&s, stale).appearance;
+        let before = steps(&s);
+        let result = set_role(&mut s, json!({"role": "none", "ids": [stale.0]}));
+        assert_eq!(result["changed"], 0);
+        assert_eq!(result["storedChanged"], true);
+        assert_eq!(node(&s, stale).appearance, appearance);
+        assert_eq!(steps(&s), before + 1);
+        let result = set_role(&mut s, json!({"role": "none", "ids": [stale.0]}));
+        assert_eq!(result["storedChanged"], false);
+        assert_eq!(steps(&s), before + 1);
+    }
+}
+
+#[test]
+fn removing_two_stale_axis_roles_preserves_a_painted_zero_weight() {
+    let (mut s, id) = graph("column");
+    let targets = axis_lines(&s, id);
+    let back = targets[0].id;
+    let front = targets.last().unwrap().id;
+    s.execute("paint.setStroke", &json!({"ids": [back.0], "none": true})).unwrap();
+    set_role(&mut s, json!({"role": "cut", "ids": [targets[1].id.0]}));
+    s.execute("stroke.set", &json!({"ids": [back.0], "weight": 0})).unwrap();
+    assert!(node(&s, back).appearance.stroke_paint().is_none());
+    assert!(node(&s, front).appearance.stroke_width() > 0.0);
+    let paint = node(&s, front).appearance.stroke_paint();
+    set_role(&mut s, json!({"role": "none", "ids": [front.0, back.0]}));
+    redraw(&mut s, id);
+    let drawn = axis_lines(&s, id);
+    assert!(drawn.len() > 3);
+    assert!(drawn.iter().all(|n| n.appearance.stroke_paint() == paint));
+    assert!(drawn.iter().all(|n| n.appearance.stroke_width() == 0.0));
+}
+
+#[test]
+fn removing_roles_reports_no_storage_change_when_the_final_stroke_matches() {
+    for lines in [false, true] {
+        let (mut s, id) = graph("column");
+        let targets = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
+        let back = targets[0].id;
+        let front = targets.last().unwrap().id;
+        set_role(&mut s, json!({"role": "cut", "ids": [back.0]}));
+        set_role(&mut s, json!({"role": "crease", "ids": [front.0]}));
+        let color = node(&s, front).appearance.stroke_paint().color().unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [targets[1].id.0], "color": color})).unwrap();
+        s.execute("object.setOverprint", &json!({"ids": [targets[1].id.0], "stroke": false})).unwrap();
+        let stored = node(&s, id).extras().graph.as_ref().unwrap().clone();
+        let result = set_role(&mut s, json!({"role": "none", "ids": [front.0, back.0]}));
+        assert_eq!(result["changed"], 2);
+        assert_eq!(result["storedChanged"], false);
+        let now = node(&s, id).extras().graph.as_ref().unwrap().clone();
+        assert_eq!(now.series_paints, stored.series_paints);
+        assert_eq!(now.label_styles, stored.label_styles);
+    }
+}
+
+/// `notKept` lists the bands a graph draws from its data: one for each run of values a blank cell splits a line into, and
+/// one for a scatter or radar series.
+#[test]
+fn each_band_of_a_filled_lines_series_is_told_from_its_markers() {
+    for (ty, csv, bands, parts) in
+        [("line", ",a\nQ1,1\nQ2,2\nQ3,\nQ4,3\nQ5,4", 2, 7), ("radar", ",a\nQ1,1\nQ2,2\nQ3,3", 1, 5), ("scatter", "y,x\n1,1\n2,2\n3,3", 1, 5)]
+    {
+        let mut s = session("cmyk");
+        let p = json!({"type": ty, "x": 100, "y": 50, "width": 300, "height": 200, "csv": csv});
+        let id = id_of(&s.execute("graph.create", &p).unwrap());
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+        let ids: Vec<u64> = marks(&s, id, 0).iter().map(|n| n.id.0).collect();
+        assert_eq!(ids.len(), parts, "{ty}");
+        let result = set_role(&mut s, json!({"role": "cut", "ids": ids}));
+        assert_eq!(result["notKept"], json!(ids[..bands]), "{ty}");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        let without: Vec<bool> = role_strokes(&marks(&s, id, 0)).iter().map(|(name, _)| name.is_empty()).collect();
+        let want: Vec<bool> = (0..parts).map(|at| at < bands).collect();
+        assert_eq!(without, want, "{ty}");
+    }
+}
+
+#[test]
+fn a_square_filled_line_band_does_not_keep_a_role() {
+    for tagged in [true, false] {
+        let mut s = session("cmyk");
+        let p = json!({"type": "line", "x": 100, "y": 50, "width": 300, "height": 200, "csv": ",a\nQ1,2\nQ2,2"});
+        let id = id_of(&s.execute("graph.create", &p).unwrap());
+        let thin = marks(&s, id, 0);
+        let tags: Vec<Option<bool>> = thin.iter().map(|n| n.extras().filled_line).collect();
+        assert_eq!(tags, [None; 4], "a line, two markers and the legend swatch");
+        let length = thin[0].geometric_bounds().unwrap().width();
+        assert!((0.01..=1000.0).contains(&length));
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": true, "lineWidth": length})).unwrap();
+        let parts = marks(&s, id, 0);
+        let bounds = parts[0].geometric_bounds().unwrap();
+        assert!((bounds.width() - bounds.height()).abs() < 1e-6);
+        if !tagged {
+            s.edit("Clear Filled Lines tags", |d, _| {
+                for n in &parts {
+                    d.node_mut(n.id).unwrap().extras_mut().filled_line = None;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        let result = set_role(&mut s, json!({"role": "cut", "ids": [parts[0].id.0, parts[1].id.0]}));
+        assert_eq!(result["notKept"], json!([parts[0].id.0]));
+        assert!(result["warning"].is_string());
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",a\nQ1,3\nQ2,3"})).unwrap();
+        let drawn = role_strokes(&marks(&s, id, 0));
+        assert!(drawn[0].0.is_empty());
+        assert_eq!(drawn[1..], vec![("Cut".to_string(), true); 3]);
+    }
+}
+
+#[test]
+fn a_scatter_band_still_loses_its_role_after_the_thin_line_before_it_is_deleted() {
+    let mut s = session("cmyk");
+    let csv = ",y,x\nA,1,1\nB,1,1\nGap,,\nC,2,2\nD,3,3";
+    let p = json!({"type": "scatter", "x": 100, "y": 50, "width": 300, "height": 200, "csv": csv});
+    let id = id_of(&s.execute("graph.create", &p).unwrap());
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let was = marks(&s, id, 0);
+    assert_eq!(was.len(), 7, "a thin line, a band, four markers and a swatch");
+    let (thin, band, marker) = (was[0].id, was[1].id, was[2].id);
+    s.execute("edit.clear", &json!({"ids": [thin.0]})).unwrap();
+    assert_eq!(marks(&s, id, 0)[0].id, band);
+    let result = set_role(&mut s, json!({"role": "cut", "ids": [band.0, marker.0]}));
+    assert_eq!(result["notKept"], json!([band.0]));
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",y,x\nA,1,1\nB,1,1\nGap,,\nC,2,2\nD,4,4"})).unwrap();
+    let strokes = role_strokes(&marks(&s, id, 0));
+    assert_eq!(strokes[1], (String::new(), false), "the band");
+    assert_eq!(strokes[2..], vec![("Cut".to_string(), true); 5]);
+}
+
+fn set_angle(s: &mut Session, p: Value) -> Value {
+    s.execute("addon.packaging.setFoldAngle", &p).unwrap()
+}
+
+/// The fold angle in the data of each of `nodes`, as text.
+fn angles(nodes: &[Node]) -> Vec<Option<String>> {
+    let own = |n: &Node| n.extras().attrs.as_deref()?.data.iter().find(|(key, _)| key == "vc-fold-angle").map(|(_, angle)| angle.clone());
+    nodes.iter().map(own).collect()
+}
+
+/// A graph of type `ty` whose marks and lines are all creases.
+fn creased(ty: &str) -> (Session, NodeId) {
+    let (mut s, id) = graph(ty);
+    set_role(&mut s, json!({"role": "crease", "ids": [id.0]}));
+    (s, id)
+}
+
+/// The fold angle set on one mark is its series' and the one set on an axis line is that of every axis line and tick mark
+/// when the graph is drawn again, and so is taking them away.
+#[test]
+fn a_graph_keeps_the_fold_angle_of_a_mark_and_of_an_axis_line() {
+    let (mut s, id) = creased("column");
+    let (bar, line) = (marks(&s, id, 0)[0].id, axis_lines(&s, id)[0].id);
+    let before = steps(&s);
+    let result = set_angle(&mut s, json!({"angle": 45, "ids": [bar.0]}));
+    assert_eq!(result, json!({"ids": [bar.0], "changed": 1, "storedChanged": true, "skipped": 0}));
+    let result = set_angle(&mut s, json!({"angle": 45, "ids": [bar.0]}));
+    assert_eq!(result, json!({"ids": [bar.0], "changed": 0, "storedChanged": false, "skipped": 0}));
+    assert_eq!(steps(&s), before + 1, "one undo step, and none when nothing changes");
+    set_angle(&mut s, json!({"angle": -30, "ids": [line.0]}));
+    redraw(&mut s, id);
+    assert_eq!(angles(&marks(&s, id, 0)), vec![Some("45".to_string()); 4], "three columns and the legend swatch");
+    assert_eq!(angles(&marks(&s, id, 1)), vec![None; 4], "the other series");
+    let lines = angles(&axis_lines(&s, id));
+    assert!(lines.len() > 1);
+    assert_eq!(lines, vec![Some("-30".to_string()); lines.len()]);
+    let bar = marks(&s, id, 0)[0].id;
+    let read = s.execute("addon.packaging.roles", &json!({"ids": [bar.0]})).unwrap();
+    assert_eq!((&read["foldAngle"], &read["ownAngles"]), (&json!(45.0), &json!(1)));
+
+    let line = axis_lines(&s, id)[0].id;
+    set_angle(&mut s, json!({"reset": true, "ids": [bar.0, line.0]}));
+    redraw(&mut s, id);
+    assert_eq!(angles(&marks(&s, id, 0)), vec![None; 4]);
+    assert_eq!(angles(&axis_lines(&s, id)), vec![None; lines.len()]);
+}
+
+#[test]
+fn renaming_the_axes_group_keeps_fold_angles_editable() {
+    for tagged in [true, false] {
+        let (mut s, id) = creased("column");
+        let line = axis_lines(&s, id)[0].id;
+        let axes = s.doc().unwrap().doc.parent_of(line).unwrap();
+        if !tagged {
+            s.edit("Clear axes tag", |d, _| {
+                d.node_mut(axes).unwrap().extras_mut().graph_axes = false;
+                Ok(())
+            })
+            .unwrap();
+        }
+        s.execute("object.setProps", &json!({"ids": [axes.0], "name": "Plot axes"})).unwrap();
+        let saved = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap();
+        s.execute("document.open", &json!({"name": "plot.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
+        assert_eq!(node(&s, axes).name.as_deref(), Some("Plot axes"));
+        let result = set_angle(&mut s, json!({"angle": -30, "ids": [line.0]}));
+        assert_eq!(result, json!({"ids": [line.0], "changed": 1, "storedChanged": true, "skipped": 0}));
+        assert_eq!(angles(&[node(&s, line)]), [Some("-30".to_string())]);
+        redraw(&mut s, id);
+        let lines = angles(&axis_lines(&s, id));
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|angle| angle.as_deref() == Some("-30")));
+    }
+}
+
+/// A whole series takes the angle through its group. A mark drawn before the angle was set has none of its own, and a
+/// reset of that mark still takes the angle its graph keeps away, as one undo step.
+#[test]
+fn a_reset_of_a_stale_mark_takes_the_kept_fold_angle_away() {
+    let (mut s, id) = creased("column");
+    let series = s.doc().unwrap().doc.parent_of(marks(&s, id, 0)[0].id).unwrap();
+    let result = set_angle(&mut s, json!({"angle": 45, "ids": [series.0]}));
+    assert_eq!((&result["changed"], &result["storedChanged"]), (&json!(4), &json!(true)));
+    redraw(&mut s, id);
+    assert_eq!(angles(&marks(&s, id, 0)), vec![Some("45".to_string()); 4]);
+
+    let other: Vec<NodeId> = marks(&s, id, 1).iter().map(|n| n.id).collect();
+    set_angle(&mut s, json!({"angle": 60, "ids": [other[0].0]}));
+    let (before, kept) = (steps(&s), node(&s, id).extras().graph.clone());
+    let result = set_angle(&mut s, json!({"reset": true, "ids": [other[1].0]}));
+    assert_eq!((&result["changed"], &result["storedChanged"]), (&json!(0), &json!(true)));
+    assert_eq!(steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, id).extras().graph, kept, "the undo gives the graph its angle back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    redraw(&mut s, id);
+    assert_eq!(angles(&marks(&s, id, 1)), vec![None; 4]);
+}
+
+/// The rings of a radar graph keep a fold angle of their own, apart from its spokes.
+#[test]
+fn radar_rings_and_spokes_keep_their_own_fold_angles() {
+    let (mut s, id) = creased("radar");
+    let split = |s: &Session| {
+        let is_ring = |n: &Node| matches!(&n.kind, NodeKind::Path { path, .. } if path.is_closed());
+        axis_lines(s, id).into_iter().partition::<Vec<Node>, _>(is_ring)
+    };
+    let (rings, spokes) = split(&s);
+    assert!(rings.len() > 1 && spokes.len() == 3);
+    set_angle(&mut s, json!({"angle": 20, "ids": [rings[0].id.0]}));
+    set_angle(&mut s, json!({"angle": 70, "ids": [spokes[0].id.0]}));
+    redraw(&mut s, id);
+    let (drawn_rings, drawn_spokes) = split(&s);
+    assert_eq!(angles(&drawn_rings), vec![Some("20".to_string()); rings.len()]);
+    assert_eq!(angles(&drawn_spokes), vec![Some("70".to_string()); 3]);
+}
+
+/// Set Fold Angle leaves out the drop shadows of a graph, which are drawn again without an angle: the lines it says it
+/// changed are the ones that have the angle afterward.
+#[test]
+fn a_fold_angle_skips_the_drop_shadows_of_a_graph() {
+    let (mut s, id) = graph("column");
+    s.execute("graph.setType", &json!({"id": id.0, "dropShadow": true})).unwrap();
+    set_role(&mut s, json!({"role": "crease", "ids": [id.0]}));
+    let shadows = |s: &Session| -> Vec<Node> {
+        let n = node(s, id);
+        let groups = n.children().unwrap().iter().filter(|c| c.name.as_deref() == Some("Drop Shadow"));
+        groups.flat_map(|g| g.children().unwrap().iter().map(|c| (**c).clone())).collect()
+    };
+    let shadow = shadows(&s)[0].id;
+    let refused = err(&mut s, "addon.packaging.setFoldAngle", json!({"angle": 45, "ids": [shadow.0]}));
+    assert!(refused.contains("select a crease"), "{refused}");
+    let lines = 8 + axis_lines(&s, id).len();
+    let read = s.execute("addon.packaging.roles", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["foldLines"], json!(lines), "two series of three columns and a swatch, and the axis lines");
+    let result = set_angle(&mut s, json!({"angle": 45, "ids": [id.0]}));
+    assert_eq!(result["ids"].as_array().unwrap().len(), lines);
+    let shadow_count = shadows(&s).len();
+    assert_eq!(shadow_count, 6);
+    assert!(result["skipped"].as_u64().unwrap() >= shadow_count as u64);
+    redraw(&mut s, id);
+    assert_eq!(angles(&shadows(&s)), vec![None; 6]);
+    let mut drawn = [marks(&s, id, 0), marks(&s, id, 1), axis_lines(&s, id)].concat();
+    assert_eq!(drawn.len(), lines);
+    drawn.retain(|n| angles(std::slice::from_ref(n)) != [Some("45".to_string())]);
+    assert!(drawn.is_empty(), "every line it counted has the angle");
+}
+
+/// A drop shadow that has a fold angle in a file, which the fold uses, can be given no other one, and a reset takes it away.
+#[test]
+fn a_reset_takes_the_fold_angle_of_a_drop_shadow_away() {
+    let (mut s, id) = graph("column");
+    s.execute("graph.setType", &json!({"id": id.0, "dropShadow": true})).unwrap();
+    let n = node(&s, id);
+    let shadow = n.children().unwrap().iter().find(|c| c.name.as_deref() == Some("Drop Shadow")).unwrap().children().unwrap()[0].id;
+    set_role(&mut s, json!({"role": "crease", "ids": [shadow.0]}));
+    s.edit("Angle", |d, _| {
+        d.node_mut(shadow).unwrap().edit_attrs(|a| a.data.push(("vc-fold-angle".into(), "45".into())));
+        Ok(())
+    })
+    .unwrap();
+    let refused = err(&mut s, "addon.packaging.setFoldAngle", json!({"angle": 60, "ids": [shadow.0]}));
+    assert!(refused.contains("select a crease"), "{refused}");
+    s.execute("select.set", &json!({"ids": [shadow.0]})).unwrap();
+    assert!(crate::cmd::selection_fold_lines(&s).is_err(), "no line for the options to give an angle");
+    let selection = crate::cmd::selection_fold_angles(&s);
+    assert_eq!((selection.settable, selection.stored), (0, 1));
+    let read = s.execute("addon.packaging.roles", &json!({"ids": [shadow.0]})).unwrap();
+    assert_eq!((&read["foldLines"], &read["storedAngles"]), (&json!(1), &json!(1)));
+    let result = set_angle(&mut s, json!({"reset": true, "ids": [shadow.0]}));
+    assert_eq!(result, json!({"ids": [shadow.0], "changed": 1, "storedChanged": false, "skipped": 0}));
+    assert_eq!(angles(&[node(&s, shadow)]), vec![None]);
+}
+
+#[test]
+fn a_stale_mark_or_axis_line_counts_the_angle_its_graph_keeps_until_reset() {
+    let (mut s, id) = creased("column");
+    let bars = marks(&s, id, 0);
+    let axes = axis_lines(&s, id);
+    let (bar, stale_bar, axis, stale_axis) = (bars[0].id, bars[1].id, axes[0].id, axes[1].id);
+    set_angle(&mut s, json!({"angle": 45, "ids": [bar.0, axis.0]}));
+    assert_eq!(angles(&[node(&s, stale_bar), node(&s, stale_axis)]), vec![None; 2]);
+    let ids = [stale_bar.0, stale_axis.0];
+    let read = s.execute("addon.packaging.roles", &json!({"ids": ids})).unwrap();
+    assert_eq!((&read["foldLines"], &read["ownAngles"], &read["storedAngles"]), (&json!(2), &json!(0), &json!(2)));
+    let result = set_angle(&mut s, json!({"reset": true, "ids": ids}));
+    assert_eq!(result["changed"], 0);
+    assert_eq!(result["storedChanged"], true);
+    let read = s.execute("addon.packaging.roles", &json!({"ids": ids})).unwrap();
+    assert_eq!(read["storedAngles"], 0);
+    redraw(&mut s, id);
+    let drawn = [marks(&s, id, 0), axis_lines(&s, id)].concat();
+    assert!(drawn.len() > 4, "the series and the axis lines");
+    assert_eq!(angles(&drawn), vec![None; drawn.len()]);
+}
+
+/// A band moved to the front of its series is still the part that loses a role, and the marker now at the back keeps one.
+#[test]
+fn a_filled_line_band_moved_to_the_front_is_still_told_from_its_markers() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let band = marks(&s, id, 0)[0].id;
+    s.execute("object.arrange.bringToFront", &json!({"ids": [band.0]})).unwrap();
+    let moved = marks(&s, id, 0);
+    assert_eq!(moved.last().unwrap().id, band);
+    let result = set_role(&mut s, json!({"role": "cut", "ids": [band.0, moved[0].id.0]}));
+    assert_eq!(result["notKept"], json!([band.0]));
+    redraw(&mut s, id);
+    let drawn = role_strokes(&marks(&s, id, 0));
+    assert!(drawn[0].0.is_empty(), "the band");
+    assert_eq!(drawn[1..], vec![("Cut".to_string(), true); 4]);
+}
+
+/// A stretched marker keeps its role after the band beside it is deleted, and the band comes back with its own fill.
+#[test]
+fn a_stretched_marker_keeps_its_role_after_the_band_beside_it_is_deleted() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let was = marks(&s, id, 0);
+    let (band, fill) = (was[0].id, was[0].appearance.fill_paint());
+    s.execute("edit.clear", &json!({"ids": [band.0]})).unwrap();
+    let left = marks(&s, id, 0);
+    assert_eq!(left.len(), 4, "three markers and the legend swatch");
+    let marker = left[0].id;
+    s.execute("object.transform", &json!({"ids": [marker.0], "matrix": [2, 0, 0, 1, 0, 0]})).unwrap();
+    let bounds = node(&s, marker).geometric_bounds().unwrap();
+    assert!(bounds.width() > bounds.height());
+    let result = set_role(&mut s, json!({"role": "cut", "ids": [marker.0]}));
+    assert!(result.get("notKept").is_none(), "{result}");
+    redraw(&mut s, id);
+    let drawn = marks(&s, id, 0);
+    assert_eq!(drawn[0].appearance.fill_paint(), fill);
+    assert_eq!(role_strokes(&drawn)[1..], vec![("Cut".to_string(), true); 4]);
+}
+
+#[test]
+fn a_filled_lines_graph_without_tags_still_tells_its_band_from_its_markers() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let parts = marks(&s, id, 0);
+    let other = marks(&s, id, 1);
+    s.edit("Clear Filled Lines tags", |d, _| {
+        for n in parts.iter().chain(&other) {
+            d.node_mut(n.id).unwrap().extras_mut().filled_line = None;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let saved = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap();
+    s.execute("document.open", &json!({"name": "untagged.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
+    let tags: Vec<Option<bool>> = marks(&s, id, 0).iter().map(|n| n.extras().filled_line).collect();
+    assert_eq!(tags, [None; 5]);
+    let result = set_role(&mut s, json!({"role": "cut", "ids": [parts[0].id.0, parts[1].id.0]}));
+    assert_eq!(result["notKept"], json!([parts[0].id.0]));
+    redraw(&mut s, id);
+    let drawn = role_strokes(&marks(&s, id, 0));
+    assert!(drawn[0].0.is_empty(), "the band");
+    assert_eq!(drawn[1..], vec![("Cut".to_string(), true); 4]);
+}
+
+/// Taking the overprint off a marker that still shows its earlier black stroke leaves the overprint of the role the
+/// series keeps.
+#[test]
+fn a_stale_marker_beside_a_band_leaves_the_kept_role_overprinting() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let shown = marks(&s, id, 0);
+    s.execute("paint.setStroke", &json!({"ids": [shown[1].id.0], "color": {"model": "cmyk", "c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [shown[1].id.0], "stroke": true})).unwrap();
+    set_role(&mut s, json!({"role": "cut", "ids": [shown[2].id.0]}));
+    s.execute("edit.colors.overprintBlack", &json!({"ids": [shown[1].id.0], "remove": true, "stroke": true})).unwrap();
+    assert!(!node(&s, shown[1].id).appearance.stroke().unwrap().overprint, "the edit changed the marker");
+    redraw(&mut s, id);
+    let drawn = role_strokes(&marks(&s, id, 0));
+    assert_eq!(drawn[1..], vec![("Cut".to_string(), true); 4]);
+}
+
+/// The graph saves its fold angles and its bands' fill and outline overprint when it keeps them.
+#[test]
+fn a_graph_saves_its_fold_angles_and_band_appearance() {
+    let (mut s, id) = graph("line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    let (marker, line) = (marks(&s, id, 0)[1].id, axis_lines(&s, id)[0].id);
+    set_role(&mut s, json!({"role": "crease", "ids": [marker.0, line.0]}));
+    set_angle(&mut s, json!({"angle": 45, "ids": [marker.0]}));
+    set_angle(&mut s, json!({"angle": -30, "ids": [line.0]}));
+    let spec = node(&s, id).extras().graph.clone().unwrap();
+    assert_eq!(spec.series_paints[0].fold_angle, Some(45.0));
+    assert!(spec.series_paints[0].band_fill.is_some());
+    assert_eq!(serde_json::to_value(&spec.series_paints[0]).unwrap()["bandOverprint"], false);
+    assert_eq!((spec.label_styles.axis_fold_angle, spec.label_styles.ring_fold_angle), (Some(-30.0), None));
+    let saved = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap();
+    s.execute("document.open", &json!({"name": "chart.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
+    let opened = node(&s, id).extras().graph.clone().unwrap();
+    assert_eq!((opened.series_paints, opened.label_styles), (spec.series_paints, spec.label_styles));
+    let tags: Vec<Option<bool>> = marks(&s, id, 0).iter().map(|n| n.extras().filled_line).collect();
+    assert_eq!(tags, [Some(true), Some(false), Some(false), Some(false), Some(false)]);
+    redraw(&mut s, id);
+    assert!(!marks(&s, id, 0)[0].appearance.stroke().unwrap().overprint);
+    assert_eq!(angles(&marks(&s, id, 0)[1..]), vec![Some("45".to_string()); 4]);
+    assert_eq!(angles(&axis_lines(&s, id)[..1]), vec![Some("-30".to_string())]);
+
+    let (plain, styles) = (vectorcraft_doc::SeriesPaint::default(), vectorcraft_doc::LabelStyles::default());
+    assert_eq!(serde_json::to_string(&plain).unwrap(), "{}");
+    assert_eq!(serde_json::to_string(&styles).unwrap(), "{}");
+    assert_eq!(serde_json::from_str::<vectorcraft_doc::SeriesPaint>("{}").unwrap(), plain);
+    assert_eq!(serde_json::from_str::<vectorcraft_doc::LabelStyles>("{}").unwrap(), styles);
+}
+
+/// An angle in a file that is not one from -180 to 180 is left out of the marks and lines the graph draws.
+#[test]
+fn a_kept_fold_angle_out_of_range_is_not_drawn() {
+    let (mut s, id) = creased("column");
+    s.edit("angles", |d, _| {
+        let mut extras = d.node_mut(id).unwrap().extras_mut();
+        let g = extras.graph.as_deref_mut().unwrap();
+        g.series_paints[0].fold_angle = Some(500.0);
+        g.label_styles.axis_fold_angle = Some(-400.0);
+        Ok(())
+    })
+    .unwrap();
+    redraw(&mut s, id);
+    assert_eq!(angles(&marks(&s, id, 0)), vec![None; 4]);
+    let lines = angles(&axis_lines(&s, id));
+    assert!(!lines.is_empty());
+    assert_eq!(lines, vec![None; lines.len()]);
 }

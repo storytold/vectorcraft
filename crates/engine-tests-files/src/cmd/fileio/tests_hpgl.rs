@@ -188,6 +188,56 @@ fn file_place_keeps_the_pages_of_a_plot_that_fit_where_replace_or_a_moved_artboa
     assert!(on_canvas(&bounds[0]), "a page lies past the canvas");
 }
 
+/// A plot whose file is gone when a moved artboard has it read again is placed there as it was first read,
+/// and the reply says so. When the file is there, no note is given.
+#[test]
+fn file_place_keeps_a_plot_whose_file_is_gone_when_the_artboard_moved() {
+    for gone in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("hpgl-read-again");
+        let path = dir.join("part.plt");
+        std::fs::write(&path, PLOT).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let read = s.prepare_place(&json!({"path": path.to_str().unwrap()})).unwrap().read().unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "x": 1000, "y": 500})).unwrap();
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        let id = vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap());
+        let center = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().center();
+        assert!((center.x - 1150.0).abs() < 0.5 && (center.y - 600.0).abs() < 0.5, "gone: {gone}: {center:?}");
+        let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == vectorcraft_engine::cmd::place::KEPT_FILES).count());
+        assert_eq!(notes, usize::from(gone), "{r}");
+    }
+}
+
+/// A plot that falls off the canvas at the moved artboard is refused, whether it comes from the
+/// changed file or from the first read of a file that is now gone.
+#[test]
+fn file_place_refuses_a_plot_that_does_not_fit_where_the_artboard_moved() {
+    // The page is about 708,661 pt square and extends past the canvas at the moved artboard.
+    let large: &[u8] = b"IN;SP1;PA0,0;PD10000000,10000000;PU;";
+    for gone in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("hpgl-too-large");
+        let path = dir.join("part.plt");
+        std::fs::write(&path, if gone { large } else { PLOT }).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let read = s.prepare_place(&json!({"path": path.to_str().unwrap()})).unwrap().read().unwrap();
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::write(&path, large).unwrap();
+        }
+        s.execute("artboard.setProps", &json!({"index": 0, "x": 3899850, "y": -100})).unwrap();
+        let e = s.place_read(read).expect_err("refused");
+        assert!(e.to_string().contains("no art to place"), "gone: {gone}: {e}");
+        let placed: usize = s.doc().unwrap().doc.layers.iter().filter_map(|l| l.children()).map(Vec::len).sum();
+        assert_eq!(placed, 0, "gone: {gone}: {e}");
+    }
+}
+
 #[test]
 fn files_that_are_not_hpgl_are_refused() {
     let mut s = Session::new();
@@ -1962,6 +2012,53 @@ fn a_placed_document_s_pens_are_those_of_its_file_s_art() {
     }
     let plot = String::from_utf8(bytes(&s.execute("document.export", &json!({"format": "hpgl"})).unwrap())).unwrap();
     assert!(plot.contains("SP1;") && plot.contains("PD"), "{plot}");
+}
+
+/// A stroke with a clear gradient plots when its brush has art of its own. In a placed file, that
+/// is the brush of the file, whatever the document's brush of the same name is.
+#[test]
+fn a_placed_file_s_stroke_plots_by_the_brush_of_its_file() {
+    use crate::tests_links::{Folder, session, write};
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Scatter};
+    use vectorcraft_color::{GradientPaint, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let dir = Folder::new("hpgl-placed-brush");
+    let dots = || Brush { name: "Trim".into(), kind: BrushKind::Scatter(Scatter::default()) };
+    let nib = || Brush { name: "Trim".into(), kind: BrushKind::Calligraphic(Calligraphic::default()) };
+    let source = |name: &str, brush: Brush| {
+        let src = dir.file(name);
+        let mut d = Document::new(100.0, 60.0);
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let mut clear = GradientPaint::new(Default::default());
+        clear.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+        let mut look = Appearance::basic(Paint::None, Paint::Gradient(Box::new(clear)), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Trim".into());
+        let line = Node::path(d.alloc_id(), craft_geom::shapes::line((10.0, 30.0).into(), (90.0, 30.0).into()), look);
+        d.insert(Some(d.layers[0].id), 0, line).unwrap();
+        write(&src, &vectorcraft_format::save_file(&d));
+        src
+    };
+    let (dotted, inked) = (source("dots.vectorcraft", dots()), source("nib.vectorcraft", nib()));
+    for (case, src, own, plotted) in [
+        ("dots in the file, a nib in the document", &dotted, vec![nib()], true),
+        ("dots in the file, no such brush in the document", &dotted, vec![], true),
+        ("a nib in the file, dots in the document", &inked, vec![dots()], false),
+    ] {
+        for moved in [false, true] {
+            let mut s = session();
+            let id = s.execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap()["ids"][0].clone();
+            vectorcraft_brush::store(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), &own);
+            if moved {
+                let params = json!({"moveH": 10});
+                s.execute("effect.apply", &json!({"ids": [id], "item": null, "effect": "distort.transform", "params": params})).unwrap();
+            }
+            let pens = hpgl::automatic_pens(&s.doc().unwrap().doc, &json!({})).unwrap();
+            assert_eq!(pens.len(), usize::from(plotted), "{case}, moved: {moved}: {pens:?}");
+            let plot = String::from_utf8(bytes(&s.execute("document.export", &json!({"format": "hpgl"})).unwrap())).unwrap();
+            assert_eq!(plot.matches("PD").count(), usize::from(plotted), "{case}, moved: {moved}: {plot}");
+        }
+    }
 }
 
 /// `insideFirst` draws the square inside the other one first, though it was made last.

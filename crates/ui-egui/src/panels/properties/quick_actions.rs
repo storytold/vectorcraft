@@ -143,7 +143,7 @@ fn added(app: &VectorcraftApp, id: &str, lang: crate::i18n::Lang) -> Option<Show
 fn tool_shown(id: &str, lang: crate::i18n::Lang) -> Option<Shown> {
     let tool = vectorcraft_tools::catalog::tool_info(id.strip_prefix(TOOL)?)?;
     let run = CommandRef::with_params("tool.select", json!({ "tool": tool.id }));
-    Some(Shown { id: format!("{TOOL}{}", tool.id), label: crate::i18n::tr(lang, tool.label).to_string(), run, enabled: true })
+    Some(Shown { id: format!("{TOOL}{}", tool.id), label: crate::i18n::tool_name(lang, tool).into_owned(), run, enabled: true })
 }
 
 /// The tools the Tools submenu of Add to Quick Actions lists, under the headings of the Add Tool… menu of a toolbar

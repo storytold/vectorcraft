@@ -230,10 +230,13 @@ mod tests {
             brushes: vec![brush],
         };
         let text = crate::style_libs::write(&lib);
-        assert!(text.contains(r#""version": 3"#), "{text}");
-        assert_eq!(crate::style_libs::read(&text, "x").unwrap(), lib, "a version 3 file reads as written");
+        assert!(text.contains(r#""version": 4"#), "{text}");
+        for version in ["3", "4"] {
+            let since = text.replacen(r#""version": 4"#, &format!(r#""version": {version}"#), 1);
+            assert_eq!(crate::style_libs::read(&since, "x").unwrap(), lib, "a version {version} file reads as written");
+        }
         for version in ["1", "2"] {
-            let old = text.replacen(r#""version": 3"#, &format!(r#""version": {version}"#), 1);
+            let old = text.replacen(r#""version": 4"#, &format!(r#""version": {version}"#), 1);
             let old = crate::style_libs::read(&old, "x").unwrap();
             assert_eq!(old.styles[0].appearance.effects[0].params, json!({"amount": 25.0}), "version {version}");
             assert_eq!(old.patterns[0].art[0].appearance.effects[0].params, json!({"amount": 25.0}), "version {version}");

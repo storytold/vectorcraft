@@ -24,5 +24,7 @@ image = { workspace = true }
 craft-image-codecs = { workspace = true }
 
 [dev-dependencies]
+# The tests set how much memory is free (`source::with_free`).
+vectorcraft-doc = { workspace = true, features = ["image-room"] }
 # The tests lay type out in the bundled fonts (the workspace leaves turning them on to the engine).
 vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }
