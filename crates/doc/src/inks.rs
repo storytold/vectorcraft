@@ -113,7 +113,7 @@ pub fn swatch_ink(swatch: &vectorcraft_color::Swatch) -> Option<Color> {
 pub type Link<'a> = Option<(&'a str, f32)>;
 
 /// An ink amount clamped to 0..1; an amount that is not a finite number prints no ink.
-fn ink_amount(v: f32) -> f32 {
+pub fn ink_amount(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
 }
 
