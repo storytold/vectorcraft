@@ -1041,8 +1041,9 @@ fn a_types_shadow_beside_that_of_its_fill_expands_scaled_by_a_later_transform() 
         eprintln!("skipped: built without a font that draws the type");
         return;
     }
-    // The edges of the letters lie between whole pixels. Images finer than the canvas keep them sharp.
-    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": 140}));
+    // The edges of the letters lie between whole pixels. Images that are finer than the canvas after the
+    // Transform effect doubles their size keep them sharp.
+    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": 288}));
     let id = NodeId(run(&mut s, "text.create", json!({"x": 70, "y": 120, "text": "HI", "size": 60}))["id"].as_u64().unwrap());
     run(&mut s, "select.set", json!({"ids": [id.0]}));
     run(&mut s, "paint.setFill", json!({"none": true}));
@@ -1065,15 +1066,19 @@ fn a_types_shadow_beside_that_of_its_fill_expands_scaled_by_a_later_transform() 
     selected(&s).walk(&mut |n| live += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>());
     assert_eq!(live, 0, "the shadows became images");
     let after = render(&s);
-    // The images are drawn between whole pixels, which changes the smoothed edges of the shadows. A pixel
-    // that has the color of all those around it is on no edge. A shadow offset by half as much would
-    // change such pixels in a strip along the letters.
-    let on_no_edge = |x: u32, y: u32| (y - 1..=y + 1).all(|v| (x - 1..=x + 1).all(|u| before.pixel(u, v) == before.pixel(x, y)));
-    let differs = |x: u32, y: u32| before.pixel(x, y).iter().zip(after.pixel(x, y)).any(|(p, q)| p.abs_diff(q) > 64);
-    let diff = (1..199).flat_map(|y| (1..199).map(move |x| (x, y))).filter(|&(x, y)| on_no_edge(x, y) && differs(x, y)).count();
-    assert_eq!(diff, 0, "{diff} pixels away from the edges differ");
-    let diff = differing(&before, &after, 64);
-    assert!(diff < 150, "{diff} pixels differ");
+    // The images are drawn between whole pixels, which changes the smoothed edges of the shadows. Each pixel
+    // keeps a color between those that it and the pixels around it had. A shadow offset by half as much
+    // would break that in a strip along the letters.
+    let strays = |x: u32, y: u32| {
+        let around: Vec<_> = (y - 1..=y + 1).flat_map(|v| (x - 1..=x + 1).map(move |u| (u, v))).map(|(u, v)| before.pixel(u, v)).collect();
+        after.pixel(x, y).iter().enumerate().any(|(i, q)| {
+            let least = around.iter().map(|p| p[i]).min().unwrap();
+            let most = around.iter().map(|p| p[i]).max().unwrap();
+            *q < least.saturating_sub(64) || *q > most.saturating_add(64)
+        })
+    };
+    let diff = (1..199).flat_map(|y| (1..199).map(move |x| (x, y))).filter(|&(x, y)| strays(x, y)).count();
+    assert_eq!(diff, 0, "{diff} pixels have a color that was not beside them");
 }
 
 #[test]
