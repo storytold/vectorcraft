@@ -11516,8 +11516,9 @@ already walks Image Trace. Short agent entry points:
   `command.batch` count as steps of their own, and each plays with the marks of its batch too, at most 128 marks in
   all. Recording adds no mark past these limits, and later steps then keep the recorded ids of that art. A mark that a
   reference names cannot contain `:`, where the reference splits. A mark that begins with
-  `+` goes on from the first step with that mark: it stands for every object made since that step began that is still in the
-  document, so `count` includes those of unmarked steps in between. A batch with `discard: true` refuses
+  `+` goes on from the first step with that mark: after each step with the mark, it stands for every object made since that
+  first step began that is still in the document. Objects that an unmarked step makes in between, and objects deleted since,
+  change `count` only once a later step with the mark has run. A batch with `discard: true` refuses
   steps with `madeArt` or `pickedArt`. Recording adds no references to steps inside a batch that can open,
   activate, or close a document. Duplicating a step gives the copy fresh marks and updates its references to art made
   within the copy. The ids that a step takes from a `sourceDocument` never get references. A step with a main id from
@@ -18887,9 +18888,16 @@ when it cannot be written, when a file there cannot be read, or when it is a sou
 an existing file that a step names. It also stops when the file is there and is the print or cut file of a
 `cut.exportPdfs` step, or a file that a `document.exportForScreens`, `assets.export` or `assets.export3D` step can write in
 its folder. For `document.exportForScreens` these are the files with the extension of one of its format rows, as deep in
-the folder as `folders` sorts them. For `assets.export` every format and every `folders` layout counts, since each source
+the folder as `folders` sorts them, and `.png` and `.jpg` files beside a DXF or DWG drawing, which can link to images. For
+`assets.export` every format and every `folders` layout counts, since each source
 document adds the export settings it remembers. With `zip: true` only a `.zip` file in the folder itself counts. The
-folder is the one in the step's params or in its export preset; a step that Override Export points into the destination
+folder is the one in the step's params or in its export preset. When a `document.exportPresets.save` step of the batch
+saves that preset, before or after the export, the files it gives count too. When a `document.exportPresets.import` step
+can give the preset, every format and layout counts, in the step's own `folder` or, without one, in any folder. A save
+or an export to a `path` can write artboard files, images or an image map beside its file, so a file there, or in a
+folder there, counts when it has the extension of an export format, `.vctemplate`, `.html` or `.map`. So does a file named
+as the `path` with an extension added, since a path without one gets it as the step runs. Prints, font exports and
+`cut.export` count only by the file they name. A step that Override Save or Override Export points into the destination
 folder is not checked. Canceling the batch once it has made the file does not stop the log from being
 written; one canceled before that leaves a file there as it is. The reply gives the file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the
 batch first wrote, as when a step wrote it (it is kept), the reply gives the reason as `errorLogError`, and the dialog's
@@ -28721,8 +28729,13 @@ A glyph that is an alternate of the selected character, or of the character befo
 character instead, unless the character is drawn with it already and nothing is selected. When the characters around the
 caret or their style keep the glyph from being drawn, the status says so and the text stays as it is.
 
-An agent inserts a ligature's glyph with `text.editRange` too, as the ligature's characters with its feature in the
-style's `features` (`"features":["dlig"]`), so that copied text and Find keep the characters. For a glyph that goes in as
+An agent inserts a ligature's glyph with `text.editRange` too, as the ligature's characters with every feature the glyph
+needs in the style's `features`, so that copied text and Find keep the characters. Often that is the ligature's own
+(`"features":["dlig"]`). A ligature of alternate glyphs also needs the features that draw those, with their values
+(`"features":["dlig","sups=2"]`): without them, or with `sups` for `sups=2`, another glyph is drawn. `text.editRange` does
+not check which glyph is drawn, as the panel does, and the characters around the new ones can change it. So check
+afterwards: `chosen` in the reply of `text.glyphAlternates {id, start}`, with the first new character as `start`, is the
+glyph drawn there. `edit.undo` takes the text out again when it is another one. For a glyph that goes in as
 U+FFFD, the run's style has the glyph choice. `font` is the face's PostScript
 name and `version` its version string. `text.getRange` gives the whole style of the text there. The character is drawn in that font also when the font has no glyph for U+FFFD:
 
