@@ -596,7 +596,11 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, resu
         if super::effect_params::loads_texture(&open.cx.id) {
             edited.remove("texturePath");
         }
-        if open.cx.id == "distort.transform" && edited.get("stackOrder").and_then(Value::as_str) == Some("below") {
+        edited.remove(super::effect_rows::STACK_ORDER_CHOSEN);
+        if open.cx.id == "distort.transform"
+            && result.fields.bool(super::effect_rows::STACK_ORDER_CHOSEN) != Some(true)
+            && edited.get("stackOrder").and_then(Value::as_str) == Some("below")
+        {
             let had = app
                 .session
                 .active()
@@ -718,11 +722,25 @@ fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
     open.recorded.restore(&mut params);
     params.retain(|k, v| open.opened.get(k) != Some(v));
     let style = take_warp_style(&open.cx.id, fields, &mut params);
+    keep_chosen_stack_order(&open.cx.id, fields, &mut params);
     // Load Texture's path is the dialog's: the image it loaded is in `textureImage`.
     if super::effect_params::loads_texture(&open.cx.id) {
         params.remove("texturePath");
     }
     command_for(&open.cx.id, open.item.as_ref(), open.index, &open.edit_target, open.aligned, params, style)
+}
+
+/// Drops the internal `stackOrderChosen` companion from `params` and, when the user explicitly
+/// used Transform's `Stacking Order:` row in `fields`, ensures `"stackOrder"` stays in `params`
+/// even if its value matches the opening `"below"`.
+pub(crate) fn keep_chosen_stack_order(id: &str, fields: &DialogFields, params: &mut Map<String, Value>) {
+    params.remove(super::effect_rows::STACK_ORDER_CHOSEN);
+    if id == "distort.transform"
+        && fields.bool(super::effect_rows::STACK_ORDER_CHOSEN) == Some(true)
+        && let Some(order) = fields.text("stackOrder")
+    {
+        params.insert("stackOrder".to_string(), json!(order));
+    }
 }
 
 /// Takes the Style row's fields out of the `params` a Warp effect's rows gave (`id` another effect: nothing) and
@@ -1520,5 +1538,50 @@ mod tests {
         ok(&mut app);
         assert_eq!(steps(&app), undo, "unchanged Transform edit must not add an undo step");
         assert!(params(&app, node).get("stackOrder").is_none(), "unchanged Transform edit should omit stackOrder");
+    }
+
+    #[test]
+    fn transform_dialog_picking_below_on_brushed_stroke_stores_stack_order() {
+        let brushed_rect = |app: &mut VectorcraftApp| {
+            let node = rect(app, 40);
+            let nid = vectorcraft_doc::NodeId(node);
+            app.session
+                .edit("Brushed stroke only", |d, _| {
+                    let n = d.node_mut(nid).unwrap();
+                    n.appearance.items.retain(|i| !i.is_fill());
+                    n.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+                    Ok(())
+                })
+                .unwrap();
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            (node, nid)
+        };
+
+        // New Transform dialog: explicitly picking Below stores "below" and splits brushed copies.
+        let mut app1 = app();
+        let (node, nid) = brushed_rect(&mut app1);
+        assert!(app1.run("effect.dialog", json!({"effect": "distort.transform"})).is_ok());
+        effect_frame(&mut app1);
+        set(&mut app1, "copies", json!(2));
+        set(&mut app1, "stackOrder", json!("below"));
+        ok(&mut app1);
+        assert_eq!(params(&app1, node).get("stackOrder"), Some(&json!("below")));
+        assert!(params(&app1, node).get(super::super::effect_rows::STACK_ORDER_CHOSEN).is_none());
+        let n = app1.session.active().unwrap().doc.node(nid).unwrap();
+        assert!(vectorcraft_effects::has_transform_art(n));
+
+        // Editing an existing brushed-stroke Transform with no stored stackOrder: picking Below stores it.
+        let mut app2 = app();
+        let (node, nid) = brushed_rect(&mut app2);
+        app2.run("effect.apply", json!({"effect": "distort.transform", "params": {"copies": 2, "moveH": 10}})).unwrap();
+        assert!(params(&app2, node).get("stackOrder").is_none());
+        assert!(!vectorcraft_effects::has_transform_art(app2.session.active().unwrap().doc.node(nid).unwrap()));
+        assert!(app2.run("effect.dialog", json!({"effect": "distort.transform", "index": 0})).is_ok());
+        effect_frame(&mut app2);
+        set(&mut app2, "stackOrder", json!("below"));
+        ok(&mut app2);
+        assert_eq!(params(&app2, node).get("stackOrder"), Some(&json!("below")));
+        assert!(params(&app2, node).get(super::super::effect_rows::STACK_ORDER_CHOSEN).is_none());
+        assert!(vectorcraft_effects::has_transform_art(app2.session.active().unwrap().doc.node(nid).unwrap()));
     }
 }

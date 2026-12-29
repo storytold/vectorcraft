@@ -55,7 +55,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, N
 use super::color::{indicator_paint, printable_paint};
 use super::stroke::{self, WeightTarget};
 // PLAN: hub-w2 declares `mod effect_params` private to `dialogs`; Appearance's inline editor (ef.C3: "built one way for the dialog, the gallery catalog and Appearance A3") needs `pub(crate) mod effect_params`.
-use crate::dialogs::effect::{params_of_rows, take_warp_style};
+use crate::dialogs::effect::{keep_chosen_stack_order, params_of_rows, take_warp_style};
 use crate::dialogs::effect_params::{EffectCx, effect_params, stored_params};
 use crate::dialogs::form::fields_of;
 use crate::dialogs::raster_effects;
@@ -1270,6 +1270,7 @@ fn editor_edit(id: &str, rows: &[Param], before: &DialogFields, after: &DialogFi
     let mut changed: serde_json::Map<String, Value> =
         params_of_rows(id, rows, after).into_iter().filter(|(key, v)| !held.get(key).is_some_and(|h| same(h, v))).collect();
     let style = take_warp_style(id, after, &mut changed);
+    keep_chosen_stack_order(id, after, &mut changed);
     (changed, style)
 }
 
