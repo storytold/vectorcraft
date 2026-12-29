@@ -107,6 +107,7 @@ pub use raster_limit::{
 };
 pub mod rastersettings;
 mod reach;
+pub mod read_notes;
 pub mod recolor;
 pub mod repeater;
 pub mod repeater_path;
