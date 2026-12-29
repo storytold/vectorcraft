@@ -2512,12 +2512,12 @@ impl<'a> Writer<'a> {
     /// Is `n` where a graph is written as a graph, without an art style in it that keeps it from that
     /// ([`Self::graph_records`])?
     fn graph_placed(&self, n: &Node) -> bool {
-        fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            styled.get(&n.id).is_some_and(|orig| !styles::plain_in_graphs(orig))
-                || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
+        fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>, doc: &Document) -> bool {
+            styled.get(&n.id).is_some_and(|orig| !styles::plain_in_graphs(orig, doc))
+                || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled, doc)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
-        placed && !has_style(n, &self.styled)
+        placed && !has_style(n, &self.styled, self.doc)
     }
 
     /// Will graph `n` be written as a graph ([`Self::graph_records`])? For what the file's paths may

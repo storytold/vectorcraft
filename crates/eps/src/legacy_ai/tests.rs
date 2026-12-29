@@ -4696,6 +4696,21 @@ fn graphs_are_written_with_their_records_and_open_live() {
     }
 }
 
+/// A graph whose series have no fill, a line in a color of its own beside marks without a stroke, or bands that aren't
+/// painted as their marks opens live, and keeps that paint.
+#[test]
+fn a_graph_keeps_the_paint_that_only_its_drawn_series_show() {
+    use crate::ai_graph::sample;
+    for (what, doc, want) in sample::painted_in_art() {
+        let out = write(&doc);
+        assert!(!out.warnings.iter().any(|w| w == GRAPHS), "{what}: {:?}", out.warnings);
+        let read = crate::import(&out.bytes).unwrap();
+        let graphs = sample::graphs(&read.document);
+        assert_eq!(graphs.len(), 1, "{what}: {:?}", read.warnings);
+        assert_eq!(graphs[0].0.series_paints[0], want, "{what}");
+    }
+}
+
 /// The paint a graph keeps for a series is in its records too: with the art drawn as the graph draws it by default,
 /// the file opens with that paint, for each kind of series, and the graph is written with it again.
 #[test]

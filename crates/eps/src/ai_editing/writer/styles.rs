@@ -829,14 +829,14 @@ fn clips_plain_art(children: &[Arc<Node>]) -> bool {
 /// Is `orig`, one of the [`styled_objects`], written without an art style in a graph, which then
 /// stays a graph: type, a clipping group, live art ([`is_live`]), a group holding any, an image or a
 /// member with live effects, an image with other effects than a Warp alone ([`live_effects_image`]), or
-/// an object whose style only holds its fills and strokes ([`only_stacked`])?
-pub(super) fn plain_in_graphs(orig: &Node) -> bool {
+/// an object whose style only holds its fills and strokes ([`only_stacked`], which takes `doc`)?
+pub(super) fn plain_in_graphs(orig: &Node, doc: &Document) -> bool {
     fn members_have_effects(n: &Node) -> bool {
         matches!(&n.kind, NodeKind::Group { children, .. }
             if children.iter().any(|c| !c.appearance.effects.is_empty() || members_have_effects(c)))
     }
     let kept = |n: &Node| is_live(n) || is_type(n) || matches!(n.kind, NodeKind::Image(_));
-    only_stacked(orig)
+    only_stacked(orig, doc)
         || match &orig.kind {
             NodeKind::Group { clip, .. } => *clip || holds(orig, kept) || members_have_effects(orig),
             _ => is_type(orig) || is_live(orig) || live_effects_image(orig),
@@ -1274,9 +1274,15 @@ pub(super) fn corner_dashed(i: &AppearanceItem) -> bool {
 
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
 /// ([`paint_stack`], [`dashed_path`]) and the effects on them ([`warped_path`]): without live effects on
-/// the object, a graphic style or a brush?
-fn only_stacked(n: &Node) -> bool {
-    n.appearance.effects.is_empty() && n.extras().graphic_style.is_none() && !brushed(n)
+/// the object, one of `doc`'s graphic styles that it has the look of, or a brush?
+fn only_stacked(n: &Node, doc: &Document) -> bool {
+    n.appearance.effects.is_empty() && !brushed(n) && n.extras().graphic_style.is_none_or(|id| changed_since(n, id, doc))
+}
+
+/// Has object `n`, linked to the graphic style `id` of `doc`, another look than the style gives it, or has `doc` no such
+/// style? The link of such an object isn't written ([`Writer::linked_style`]).
+fn changed_since(n: &Node, id: u32, doc: &Document) -> bool {
+    doc.graphic_style_by_id(id).is_none_or(|g| !g.transparency_matches(n) || !g.appearance_on(n).is_style_of(&n.appearance))
 }
 
 /// Does `path` write anything ([`Writer::plain_object`] skips subpaths without points)?
@@ -2730,7 +2736,7 @@ impl Writer<'_> {
         {
             return None;
         }
-        if !g.transparency_matches(orig) || !g.appearance_on(orig).is_style_of(&orig.appearance) || filled_even_odd(orig) {
+        if changed_since(orig, id, doc) || filled_even_odd(orig) {
             return None;
         }
         if patterned && !self.styles.panel.contains_key(&id) {
