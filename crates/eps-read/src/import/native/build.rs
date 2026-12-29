@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Swatch, recolor::ColorKey};
 use vectorcraft_doc::live::BlendSpacing;
-use vectorcraft_doc::{Appearance, ImageBlob, PatternDef, PlacedDocument, Symbol, SymbolBoxes, TextKind, TextObject, WrapShape};
+use vectorcraft_doc::{Appearance, Artboard, ImageBlob, PatternDef, PlacedDocument, Symbol, SymbolBoxes, TextKind, TextObject, WrapShape};
 
 /// Which box of the editing copy is the page.
 #[derive(Clone, Copy)]
