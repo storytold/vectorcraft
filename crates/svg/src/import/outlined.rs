@@ -81,6 +81,7 @@ impl<'a, 'i> Parts<'a, 'i> {
         let shape = elements(g).next_back()?;
         let filter = self.own(shape, "filter")?;
         let look = self.styles.declared(shape);
+        // The hash skips the class value. The declarations must still match the recorded blend.
         let blends_as_recorded = look.get(BLEND_PROPERTY).map(String::as_str) == filter.attribute(BLEND);
         if !self.as_written(g, GLOW, &[filter, shape]) || !blends_as_recorded || look.keys().any(|k| k != BLEND_PROPERTY) {
             return None;

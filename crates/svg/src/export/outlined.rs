@@ -53,22 +53,24 @@ impl EffectGroup {
 
 /// The value of [`OUTLINED`] for an effect of `kind` that the elements with the text `parts` draw: the
 /// text of a filter or a mask is what follows its id. Import compares it, so an effect that another
-/// program changed stays as it is. The ids of the links in `parts` are left out, as unique ids are set
-/// after this ([`super::ObjectIds::Unique`]): what they link to is one of the parts.
+/// program changed stays as it is. Link IDs and class values are finalized after hashing. Import
+/// checks the linked parts and the CSS declarations.
 pub(crate) fn outlined_as(kind: &str, parts: &[&str]) -> String {
-    format!("{kind} {:x}", crate::fnv1a(without_link_ids(&parts.join("\n")).as_bytes()))
+    format!("{kind} {:x}", crate::fnv1a(outline_hash_text(&parts.join("\n")).as_bytes()))
 }
 
-/// `text` without the id in each `url(#id)`.
-fn without_link_ids(text: &str) -> String {
-    const LINK: &str = "url(#";
-    let mut pieces = text.split(LINK);
-    let mut out = pieces.next().unwrap_or_default().to_string();
-    for piece in pieces {
-        out.push_str(LINK);
-        out.push_str(piece.find(')').map_or(piece, |end| &piece[end..]));
+/// The text with empty link IDs and class values.
+fn outline_hash_text(text: &str) -> String {
+    fn empty_values(text: &str, start: &str, end: char) -> String {
+        let mut pieces = text.split(start);
+        let mut out = pieces.next().unwrap_or_default().to_string();
+        for piece in pieces {
+            out.push_str(start);
+            out.push_str(piece.find(end).map_or(piece, |at| &piece[at..]));
+        }
+        out
     }
-    out
+    empty_values(&empty_values(text, " class=\"", '"'), "url(#", ')')
 }
 
 /// The silhouette that the effects of an object start at.
@@ -123,9 +125,9 @@ fn draws_past_characters(t: &TextObject) -> bool {
 }
 
 impl Writer<'_> {
-    /// The silhouette that the Inner Glows and Feathers of `fx`, the raster effects of `n`, start at
-    /// when the art of `n` has another shape. `None` when a filter of the art does as well, and for art
-    /// whose outline encloses no area.
+    /// The outline for Inner Glows and Feathers on art whose stroke changes its shape or that holds
+    /// a shadow, glow, blur, Feather or SVG filter. The outline must enclose an area.
+    /// [`Self::open_outlined`] checks whether an earlier effect on `n` changes the silhouette.
     pub(super) fn silhouette(&self, n: &Node, fx: &[RasterFx]) -> Option<Silhouette> {
         // The marks and the dots are drawn with the effects, and neither is in the outline.
         let own_art = vectorcraft_effects::has_outer_crop_marks(n) || vectorcraft_effects::addons::halftone::has_halftone(n);

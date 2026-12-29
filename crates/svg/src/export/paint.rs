@@ -582,14 +582,32 @@ impl Writer<'_> {
         (paint, opacity)
     }
 
-    /// The one paint of `def`, which is nested too deep for its tiles, for a fill or stroke of
-    /// `opacity` ([`PatternDef::stand_in_paint`]): gray for art without a color to take.
-    fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32) -> (String, f32) {
-        self.pattern_reach = MAX_TILE_DEPTH + 1;
+    /// The paint for a pattern nested too deep for tiles.
+    fn nested_pattern_paint(&self, def: &PatternDef) -> StandIn {
         let doc = self.doc;
         let brushes = vectorcraft_brush::BrushLookup::default();
-        let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
-        let found = found.unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))));
+        def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some()).unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))))
+    }
+
+    /// Whether the SVG fill or stroke value for `paint` is `none`.
+    pub(super) fn writes_no_paint(&self, paint: &Paint) -> bool {
+        match paint {
+            Paint::None => true,
+            Paint::Pattern { pattern, xf } => self.doc.pattern(pattern).is_none_or(|def| {
+                if def.nests_too_deep(*xf, self.pattern_nest) {
+                    self.nested_pattern_paint(def).paint.is_none()
+                } else {
+                    self.pattern_nest >= MAX_TILE_DEPTH
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    /// Writes the paint for a pattern nested too deep for tiles and adjusts its opacity.
+    fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32) -> (String, f32) {
+        self.pattern_reach = MAX_TILE_DEPTH + 1;
+        let found = self.nested_pattern_paint(def);
         if !found.paint.is_none() {
             self.warn(NESTED_WARNING);
         }

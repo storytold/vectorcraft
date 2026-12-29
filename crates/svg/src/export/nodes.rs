@@ -2277,13 +2277,11 @@ impl Writer<'_> {
             if !shape(c) {
                 return false;
             }
-            let mut paint = c.appearance.items.iter().filter(|i| item_paints(i)).peekable();
-            if paint.peek().is_none() {
-                return unpainted_mark(c, true).is_empty();
-            }
             // Native paint keeps the path even at zero opacity. Clear contour paint can be omitted.
-            paint.all(|i| {
-                matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some()
+            // An SVG embedded as an image ignores the mark on unpainted paths.
+            c.appearance.items.iter().filter(|i| item_paints(i)).all(|i| {
+                self.writes_no_paint(i.paint())
+                    || matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some()
                     && (i.opacity() <= 0.0 || i.opacity().is_nan()
                         || g.has_only_transparent_stops() && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())))
             })

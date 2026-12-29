@@ -117,7 +117,7 @@ pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> Recor
             let blend = n.attribute(BLEND).map(str::to_owned);
             // usvg reads the slope as a double and then converts it to single precision.
             let glow_gain = n.attribute(GLOW_GAIN).and_then(|v| v.parse::<f64>().ok()).map(|v| v as f32);
-            let from_outline = n.has_attribute(FROM_OUTLINE);
+            let from_outline = n.attribute(FROM_OUTLINE) == Some("true");
             (blend.is_some() || glow_gain.is_some() || from_outline).then(|| (id.to_owned(), FilterMetadata { blend, glow_gain, from_outline }))
         })
         .collect();
