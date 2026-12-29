@@ -142,36 +142,59 @@ fn variants(m: &[u8], open: usize) -> Vec<(String, usize)> {
 }
 
 pub(super) const DEAD_CODE: &[&str] = &["dead_code", "unused"];
-pub(super) const TYPE_COMPLEXITY: &[&str] = &["type_complexity"];
+pub(super) const TYPE_COMPLEXITY: &[&str] = &["type_complexity", "clippy::complexity", "clippy::all"];
+/// `#[allow(warnings)]` turns off each lint that would warn, also one with a `warn` further in. A lint with an
+/// `allow` or a `deny` of its own is no warning, so `#[deny(warnings)]` does not take such an `allow` back.
+pub(super) const WARNINGS: &[&str] = &["warnings"];
+
+/// The level that an attribute gives a lint.
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    /// `allow` and `expect`.
+    Off,
+    Warn,
+    /// `deny` and `forbid`.
+    Deny,
+}
 
 /// Whether an attribute that turns a lint off (`#[allow(dead_code)]`) covers the code at `at`: one of the item, or
 /// of an item or a block around it, or an inner attribute of the enclosing block or file. The innermost one that
-/// names the lint or one of its groups counts, also inside a `cfg_attr`.
+/// names the lint or one of its groups counts, also inside a `cfg_attr`. Without a level, or with `warn`, the
+/// innermost one that names [`WARNINGS`] counts.
 pub(super) fn turned_off(m: &[u8], names: &[&str], at: usize) -> bool {
-    setting(m, names, at) == Some(false)
+    match level(m, names, at) {
+        Some(Level::Off) => true,
+        Some(Level::Deny) => false,
+        Some(Level::Warn) | None => level(m, WARNINGS, at) == Some(Level::Off),
+    }
 }
 
 /// Whether an attribute that turns a lint on (`#[deny(dead_code)]`) covers the code at `at`, as in [`turned_off`].
 /// It takes back an `allow` of a file above.
 pub(super) fn turned_on(m: &[u8], names: &[&str], at: usize) -> bool {
-    setting(m, names, at) == Some(true)
+    matches!(level(m, names, at), Some(Level::Warn | Level::Deny))
 }
 
-/// The setting of the innermost attribute that names the lint or a group and covers `at`.
+/// The level of the innermost attribute that names the lint or a group and covers `at`.
 /// An `allow` inside `cfg_attr` counts. Levels that turn the lint on there apply only in some builds, so they are skipped.
-fn setting(m: &[u8], names: &[&str], at: usize) -> Option<bool> {
+fn level(m: &[u8], names: &[&str], at: usize) -> Option<Level> {
     let set = |named: usize| {
         // The `[` around the name, outside the `(` of `allow(…)` and `cfg_attr(…)`.
         let level_open = enclosing_open(m, named)?;
-        let level = m[..level_open].trim_ascii_end();
-        let is_level = |levels: &[&str]| levels.iter().any(|own| level.ends_with(own.as_bytes()));
-        let is_on = is_level(&["warn", "deny", "forbid"]);
-        if !is_on && !is_level(&["allow", "expect"]) {
+        let written = m[..level_open].trim_ascii_end();
+        let is_one = |levels: &[&str]| levels.iter().any(|own| written.ends_with(own.as_bytes()));
+        let level = if is_one(&["allow", "expect"]) {
+            Level::Off
+        } else if is_one(&["warn"]) {
+            Level::Warn
+        } else if is_one(&["deny", "forbid"]) {
+            Level::Deny
+        } else {
             return None;
-        }
+        };
         let mut open = enclosing_open(m, level_open);
         while let Some(around) = open.filter(|&open| m[open] == b'(') {
-            if is_on {
+            if level != Level::Off {
                 return None;
             }
             open = enclosing_open(m, around);
@@ -186,9 +209,10 @@ fn setting(m: &[u8], names: &[&str], at: usize) -> Option<bool> {
             (open, before.ends_with(b"#") && close < at && at <= item_end(m, close + 1))
         };
         // Of two that cover the code, the inner one starts later. On one item the later attribute counts.
-        is_covered.then_some((from, named, is_on))
+        is_covered.then_some(((from, named), level))
     };
-    names.iter().flat_map(|name| words(m, name.as_bytes(), 0, m.len())).filter_map(set).max().map(|(_, _, is_on)| is_on)
+    let named = names.iter().flat_map(|name| words(m, name.as_bytes(), 0, m.len()));
+    named.filter_map(set).max_by_key(|&(place, _)| place).map(|(_, level)| level)
 }
 
 /// The end of the item that starts at `from`, with its attributes: its `;` or the end of its block.
@@ -564,7 +588,7 @@ fn leaves_out_lifetime(text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::mask;
-    use super::{declared, fields, turned_off, type_at};
+    use super::{DEAD_CODE, TYPE_COMPLEXITY, declared, fields, turned_off, turned_on, type_at};
 
     fn score(ty: &str) -> Option<u64> {
         let text = format!("{ty};");
@@ -680,5 +704,25 @@ mod tests {
             assert_eq!((turned_off(&m, DEAD_CODE, at), turned_on(&m, DEAD_CODE, at)), (is_off, !is_off), "{src}");
         }
         assert!(!turned_on(&mask("mod a;"), DEAD_CODE, 0));
+    }
+
+    #[test]
+    fn a_group_counts_for_its_lints() {
+        for (src, is_off) in [
+            ("#[allow(clippy::all)]\nmod a;\n", [false, true]),
+            ("#[allow(clippy::complexity)]\nmod a;\n", [false, true]),
+            ("#[allow(clippy::style)]\nmod a;\n", [false, false]),
+            ("#![allow(clippy::all)]\n#[deny(clippy::type_complexity)]\nmod a;\n", [false, false]),
+            ("#[cfg_attr(all(unix), allow(unused))]\nmod a;\n", [true, false]),
+            ("#[allow(warnings)]\nmod a;\n", [true, true]),
+            ("#![allow(warnings)]\n#[warn(dead_code)]\nmod a;\n", [true, true]),
+            ("#![allow(warnings)]\n#[deny(dead_code)]\nmod a;\n", [false, true]),
+            ("#![allow(dead_code)]\n#[deny(warnings)]\nmod a;\n", [true, false]),
+            ("#![allow(warnings)]\n#[deny(warnings)]\nmod a;\n", [false, false]),
+        ] {
+            let at = src.find("mod a").unwrap();
+            let m = mask(src);
+            assert_eq!([DEAD_CODE, TYPE_COMPLEXITY].map(|names| turned_off(&m, names, at)), is_off, "{src}");
+        }
     }
 }

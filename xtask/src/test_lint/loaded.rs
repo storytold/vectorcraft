@@ -20,10 +20,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::plugin_time::uncommented;
-use super::types::{DEAD_CODE, TYPE_COMPLEXITY, name_len, turned_off, turned_on};
+use super::types::{DEAD_CODE, TYPE_COMPLEXITY, WARNINGS, turned_off, turned_on};
 use super::{
-    File, Hit, ModuleIndex, Rule, allows, cfg_attr_paths, ident_char, inline_routes, is_allowed, join_path, mask, matching, override_path, parallel,
-    path_attr, read_all, read_small, skip_ws, source_whitespace, unescape, words,
+    File, Hit, InlineRoute, ModuleIndex, Rule, allows, cfg_attr_paths, ident_char, inline_routes, is_allowed, join_path, mask, matching, name_at,
+    parallel, path_attr, read_all, read_small, skip_ws, source_whitespace, unescape, words,
 };
 
 /// The lints that a rule reads an `allow` of.
@@ -232,7 +232,7 @@ fn loads(visit: &Visit, src: &str) -> Vec<(Load, Parent)> {
         return vec![];
     }
     let m = mask(src);
-    let named: Vec<_> = LINTS.into_iter().filter(|names| names.iter().any(|name| src.contains(*name))).collect();
+    let named: Vec<_> = LINTS.into_iter().filter(|names| names.iter().chain(WARNINGS).any(|name| src.contains(*name))).collect();
     let with_parent = |load: Load| {
         let off = named.iter().copied().filter(|lint| turned_off(&m, lint, load.at)).collect();
         let on = named.iter().copied().filter(|lint| turned_on(&m, lint, load.at)).collect();
@@ -257,7 +257,6 @@ fn may_load(src: &str) -> bool {
 /// The files that the `mod name;` declarations load.
 fn declared(visit: &Visit, src: &str, m: &[u8]) -> Vec<Load> {
     let (dir, file) = visit.file.rsplit_once('/').unwrap_or(("", &visit.file));
-    let folder = if visit.in_own_folder { dir.to_owned() } else { join_path(dir, file.strip_suffix(".rs").unwrap_or(file)) };
     let inline = ModuleIndex::new(m);
     let src = src.as_bytes();
     let mut found = vec![];
@@ -266,7 +265,7 @@ fn declared(visit: &Visit, src: &str, m: &[u8]) -> Vec<Load> {
         if m[start..].starts_with(b"r#") {
             start += "r#".len();
         }
-        let end = start + name_len(m, start);
+        let (start, end) = name_at(m, start);
         if end == start || m.get(skip_ws(m, end)) != Some(&b';') {
             continue;
         }
@@ -276,15 +275,12 @@ fn declared(visit: &Visit, src: &str, m: &[u8]) -> Vec<Load> {
         let is_plain = plain.is_none();
         let paths: Vec<String> = plain.into_iter().chain(cfg_attr_paths(m, src, item, at).into_iter().map(|(_, path)| path)).collect();
         // Reading the inline modules around a declaration goes through the whole text before it.
-        let chains: Vec<Vec<String>> = match inline.at(at) {
-            Some(_) => inline_routes(m, src, at).into_iter().map(|(chain, _)| chain).collect(),
-            None => vec![vec![]],
-        };
-        for chain in &chains {
-            let by_path = paths.iter().map(|path| override_path(dir, file, visit.in_own_folder, chain, path));
-            found.extend(by_path.map(|file| Load { file, in_own_folder: true, at }));
+        let routes = if inline.at(at).is_some() { inline_routes(m, src, at) } else { vec![InlineRoute::default()] };
+        for route in &routes {
+            let folder = route.path_dir(dir, file, visit.in_own_folder);
+            found.extend(paths.iter().map(|path| Load { file: join_path(&folder, path), in_own_folder: true, at }));
             if is_plain {
-                let beside = join_path(&folder, &chain.join("/"));
+                let beside = route.name_dir(dir, file, visit.in_own_folder);
                 found.push(Load { file: join_path(&beside, &format!("{name}.rs")), in_own_folder: false, at });
                 found.push(Load { file: join_path(&beside, &format!("{name}/mod.rs")), in_own_folder: true, at });
             }
@@ -383,6 +379,9 @@ mod tests {
             ("#[cfg(any())]\nmod a;", "crates/x/src/a.rs"),
             ("cfg_if! {\n    if #[cfg(unix)] {\n        mod a;\n    }\n}", "crates/x/src/a.rs"),
             ("mod a {\n    mod b;\n}", "crates/x/src/a/b.rs"),
+            ("mod a {\n    mod c {\n        mod b;\n    }\n}", "crates/x/src/a/c/b.rs"),
+            ("mod ma\u{df}e;", "crates/x/src/ma\u{df}e.rs"),
+            ("mod ma\u{df}e {\n    mod b;\n}", "crates/x/src/ma\u{df}e/b.rs"),
             ("#[path = \"c\"]\nmod a {\n    mod b;\n}", "crates/x/src/c/b.rs"),
             ("#[path = \"../shared\"]\nmod a {\n    mod b;\n}", "crates/x/shared/b.rs"),
             ("#[path = \"../../x/other/b.rs\"]\nmod a;", "crates/x/other/b.rs"),
@@ -403,6 +402,43 @@ mod tests {
         assert_eq!(unloaded(PACKAGE, &[(lib, "#[path = \"b.rs\"]\nmod a;"), ("crates/x/src/a.rs", "")]), ["crates/x/src/a.rs"]);
         let made = "include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));";
         assert_eq!(unloaded(PACKAGE, &[(lib, made), ("crates/x/src/a.rs", "")]), ["crates/x/src/a.rs"]);
+    }
+
+    #[test]
+    fn a_path_on_the_outermost_inline_module_starts_beside_the_file() {
+        for (declaration, loaded) in [
+            ("mod a { mod b; }", "crates/x/src/foo/a/b.rs"),
+            ("mod a { #[path = \"b.rs\"] mod d; }", "crates/x/src/foo/a/b.rs"),
+            ("#[path = \"c\"] mod a { mod b; }", "crates/x/src/c/b.rs"),
+            ("#[path = \"c\"] mod a { #[path = \"b.rs\"] mod d; }", "crates/x/src/c/b.rs"),
+            ("#[path = \"c\"] mod a { mod e { mod b; } }", "crates/x/src/c/e/b.rs"),
+            ("#[path = \".\"] mod a { mod b; }", "crates/x/src/b.rs"),
+            ("mod a { #[path = \"c\"] mod e { mod b; } }", "crates/x/src/foo/a/c/b.rs"),
+            ("mod a { #[path = \"..\"] mod e { #[path = \"b.rs\"] mod d; } }", "crates/x/src/foo/b.rs"),
+        ] {
+            let all = [
+                "crates/x/src/b.rs",
+                "crates/x/src/c/b.rs",
+                "crates/x/src/c/e/b.rs",
+                "crates/x/src/foo/a/b.rs",
+                "crates/x/src/foo/a/c/b.rs",
+                "crates/x/src/foo/b.rs",
+                "crates/x/src/foo/c/b.rs",
+            ];
+            let mut files = vec![("crates/x/src/lib.rs", "mod foo;\n"), ("crates/x/src/foo.rs", declaration)];
+            files.extend(all.map(|path| (path, "")));
+            assert_eq!(unloaded(PACKAGE, &files), all.into_iter().filter(|path| *path != loaded).collect::<Vec<_>>(), "{declaration}");
+        }
+        // The directory where the condition holds is beside the file, and the other one is in the folder of the file.
+        let files = [
+            ("crates/x/src/lib.rs", "mod foo;\n"),
+            ("crates/x/src/foo.rs", "#[cfg_attr(windows, path = \"c\")]\nmod a {\n    mod b;\n}\n"),
+            ("crates/x/src/a/b.rs", ""),
+            ("crates/x/src/c/b.rs", ""),
+            ("crates/x/src/foo/a/b.rs", ""),
+            ("crates/x/src/foo/c/b.rs", ""),
+        ];
+        assert_eq!(unloaded(PACKAGE, &files), ["crates/x/src/a/b.rs", "crates/x/src/foo/c/b.rs"]);
     }
 
     #[test]
@@ -482,6 +518,7 @@ mod tests {
         assert_eq!(off("#![allow(dead_code)]\nmod a;\nmod c;\n", ""), [false, true, true, true]);
         assert_eq!(off("#[allow(dead_code)]\nmod a;\nmod c;\n", "mod a;\n"), [false, false, false, false]);
         assert_eq!(off("#[allow(clippy::type_complexity)]\nmod a;\n", ""), [false; 4]);
+        assert_eq!(off("#[allow(warnings)]\nmod a;\nmod c;\n", ""), [false, true, true, false]);
         // A file in between turns it on again.
         let files = [
             ("crates/x/src/lib.rs", "#![allow(unused)]\nmod a;\n"),
@@ -494,6 +531,14 @@ mod tests {
         assert_eq!([covers("crates/x/src/a/b.rs"), covers("crates/x/src/a/c.rs")], [false, true]);
         let src = b"#[deny(dead_code)]\nfn d() {}";
         assert!(!off.covers("crates/x/src/a/c.rs", src, DEAD_CODE, src.len() - 1));
+        // An `allow(warnings)` leaves a lint with a `deny` of its own on.
+        let files = [
+            ("crates/x/src/lib.rs", "#![allow(warnings)]\n#[deny(dead_code)]\nmod a;\nmod c;\n"),
+            ("crates/x/src/a.rs", ""),
+            ("crates/x/src/c.rs", ""),
+        ];
+        let off = modules(PACKAGE, &files).0.lints_off();
+        assert_eq!(["crates/x/src/a.rs", "crates/x/src/c.rs"].map(|path| off.covers(path, b"", DEAD_CODE, 0)), [false, true]);
     }
 
     #[test]

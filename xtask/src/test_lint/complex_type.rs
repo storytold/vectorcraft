@@ -7,8 +7,9 @@
 //!
 //! As in Clippy, a `type` alias, a method of a trait's `impl` and an item with
 //! `#[allow(clippy::type_complexity)]` are left out. The `allow` can also be on the `mod` of the file or of one
-//! above it, or at the top of a file above it. The rule does not read the parameters of closures, and an
-//! `impl Trait` counts nothing.
+//! above it, or at the top of a file above it. A change that takes such an `allow` out of a file above gives no
+//! hit on a type that it leaves alone. The rule does not read the parameters of closures, and an `impl Trait`
+//! counts nothing.
 
 use super::loaded::LintsOff;
 use super::types::{TYPE_COMPLEXITY, Type, declared, fields, name_len, turned_off, type_at};

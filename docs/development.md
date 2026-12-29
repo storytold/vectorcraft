@@ -876,7 +876,7 @@ Five rules read the source for faults that the compiler, Clippy or a test finds 
 - `missing-param` reports a run of a command in a test that leaves out a parameter the command needs, such as `s.execute("graph.create", &json!({"type": "pie"})).unwrap()` without `x` and `y`. A command needs the keys that its function reads with a `…_req` function and a `?` before anything that can end it without an error. The rule reads the runs that `unlisted-param` reads, when the `json!` is written out.
 - `missing-field` reports a struct or a variant written without a field that the change adds to it, in any file of the workspace. Outside GitHub Actions it also compares the lines that the change adds with `upstream/main`, or with `origin/main` when there is no `upstream`: fetch that branch first, and merge it when the rule names a field that only it has. `--all` leaves this rule out.
 
-To keep such code, write `// test-lint: allow <rule> <reason>` on the line above it. For `complex-type`, an `#[allow(clippy::type_complexity)]` on the item is enough, and for `test-only-fn` an `#[allow(dead_code)]`. Both also count on the `mod` that loads the file, and at the top of a file above it.
+To keep such code, write `// test-lint: allow <rule> <reason>` on the line above it. For `complex-type`, an `#[allow(clippy::type_complexity)]` on the item is enough, and for `test-only-fn` an `#[allow(dead_code)]`. Both also count on the `mod` that loads the file, and at the top of a file above it. An `allow` of a group that has the lint counts too, such as `clippy::all`, `unused` or `warnings`. When a change removes such an `allow` from a file above, neither rule reports the types and functions that the change leaves as they are.
 
 ### Source files that no module loads
 

@@ -21,7 +21,7 @@ use std::path::Path;
 
 use super::loaded::LintsOff;
 use super::loops::{shipped, test_only, without_tests};
-use super::types::{DEAD_CODE, turned_off};
+use super::types::{DEAD_CODE, WARNINGS, turned_off};
 use super::{
     File, Hit, Rule, allows, cached_read, cfgs_at, changed_files, crate_of, discover_path_overrides, is_allowed, is_ident, is_test_file, module_cfgs,
     parallel, read_all, read_small, texts_at, with_root_routes, words,
@@ -136,7 +136,7 @@ impl<'a> Names<'a> {
         let ships = if path.starts_with("xtask/src/") && !is_test { Some(without_tests(&file)) } else { shipped(&file, cfgs) };
         // A build script and an example use what they name.
         let code = ships.as_deref().unwrap_or(if is_test { &[] } else { m });
-        let has_lint = DEAD_CODE.iter().any(|lint| src.contains(*lint));
+        let has_lint = DEAD_CODE.iter().chain(WARNINGS).any(|lint| src.contains(*lint));
         let in_some_tests = |pred: &str| !words(pred.as_bytes(), b"test", 0, pred.len()).is_empty();
         let is_partly_test = cfgs.iter().any(|pred| in_some_tests(pred));
         let mut names = Names { path, src, of_crate: crate_of(path), used: HashSet::new(), tested: HashSet::new(), restricted: vec![] };

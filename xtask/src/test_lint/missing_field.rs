@@ -266,12 +266,12 @@ fn aliases(m: &[u8], imports: &[(usize, String)], name: &str) -> Vec<(String, Ra
     let mut found = vec![];
     let mut declared: Vec<String> = declared(m).into_iter().map(|(name, _)| name).collect();
     for (at, import) in imports {
-        let Some((path, last)) = import.rsplit_once("::") else { continue };
         // The imports are written without spaces.
-        let Some(alias) = last.strip_prefix(name).and_then(|rest| rest.strip_prefix("as")).filter(|alias| !matches!(*alias, "" | "_")) else {
-            continue;
-        };
-        if !is_foreign(m, imports, &format!("{path}::{name}"), true) {
+        let renamed = last_name(import).strip_prefix(name).and_then(|rest| rest.strip_prefix("as"));
+        let Some(alias) = renamed.filter(|alias| !matches!(*alias, "" | "_")) else { continue };
+        // `use Shape as S;` names the type that the file already has.
+        let path = import.rsplit_once("::").map(|(path, _)| path);
+        if path.is_none_or(|path| !is_foreign(m, imports, &format!("{path}::{name}"), true)) {
             found.push((alias.to_owned(), *at));
         }
     }
@@ -306,11 +306,18 @@ fn aliases(m: &[u8], imports: &[(usize, String)], name: &str) -> Vec<(String, Ra
     found.iter().filter(|(alias, _)| is_only(alias)).filter_map(scoped).collect()
 }
 
+/// Whether an import of `m` gives the name to another type (`use other::Size as Shape;`).
+fn is_given_away(m: &[u8], name: &str) -> bool {
+    let is_name = |at: usize| &m[at..at + name_len(m, at)] == name.as_bytes();
+    let renames = |at: usize| words(m, b"as", at, statement_end(m, at)).into_iter().any(|at| is_name(skip_ws(m, at + "as".len())));
+    words(m, b"use", 0, m.len()).into_iter().any(renames)
+}
+
 /// Each `name { … }` of `m` that writes all its fields: where its name is, and the fields.
 fn initializers(m: &[u8], name: &str) -> Vec<(usize, BTreeSet<String>)> {
     let (last, of_enum) = (last_name(name), name.split_once("::").map(|(of_enum, _)| of_enum));
     let (imports, of_file) = (imports_at(m).collect::<Vec<_>>(), of_enum.unwrap_or(last));
-    if import_of(&imports, of_file).is_some_and(|import| is_foreign(m, &imports, import, true)) {
+    if is_given_away(m, of_file) || import_of(&imports, of_file).is_some_and(|import| is_foreign(m, &imports, import, true)) {
         return vec![];
     }
     let names = &Names { name: of_file, others: aliases(m, &imports, of_file) };
@@ -542,6 +549,8 @@ mod tests {
             "use crate::shape::Shape as S; impl S { fn f() -> Self { Self { w, h } } }",
             "mod a { use crate::Shape as S; impl S { fn f() -> Self { Self { w, h } } } }",
             "#[cfg(unix)] use crate::a::Shape as S; #[cfg(windows)] use crate::b::Shape as S; let a = S { w, h };",
+            "use crate::shape::Shape; use Shape as S; let a = S { w, h };",
+            "use Shape as S; let a = S { w, h };",
             "type S = Shape; let a = S { w, h };",
             "type S<T> = crate::shape::Shape<T>; let a = S { w, h };",
         ] {
@@ -549,6 +558,9 @@ mod tests {
         }
         for src in [
             "use other::Shape as S; let a = S { w, h };",
+            "use other::Shape; use Shape as S; let a = S { w, h };",
+            "use std::ops::Range as Shape; use Shape as S; let a = S { w, h };",
+            "use crate::{b, size::Size as Shape}; let a = Shape { w, h };",
             "use crate::shape::Shape as _; let a = S { w, h };",
             "use crate::shape::Shapes as S; let a = S { w, h };",
             "type S = other::Shape; let a = S { w, h };",
