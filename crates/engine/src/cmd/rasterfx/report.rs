@@ -75,6 +75,9 @@ pub(super) struct FlattenReport {
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
     pub blends_lost: BlendLosses,
+    /// The object being staged whose image has nothing under it in an object that isolates its
+    /// blending, so that it loses no blend mode.
+    pub alone: Option<NodeId>,
     prepared_masks: HashMap<MaskContext, PreparedMask>,
     mask_order: VecDeque<MaskContext>,
 }
@@ -234,6 +237,7 @@ impl FlattenReport {
             art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
             keeps_live: false,
             blends_lost: Default::default(),
+            alone: None,
             prepared_masks: HashMap::new(),
             mask_order: VecDeque::new(),
         }
@@ -338,7 +342,7 @@ impl FlattenReport {
     }
 
     pub fn record_svg_previews(&mut self, doc: &Document, source: &Node, images: &[Node]) {
-        let track_blends = matches!(self.which, Which::Pixel { .. }) && !self.blends_lost.is_empty();
+        let track_blends = !self.blends_lost.is_empty();
         if self.svg_previews.is_none() && !track_blends {
             return;
         }
