@@ -31,6 +31,9 @@ pub struct InkLayers {
     /// With several layers, which are opaque: the gradient's opacity as the grays of an opacity mask,
     /// unless it is opaque.
     pub opacity: Option<Gradient>,
+    /// Whether some colors look different than in the gradient: process colors with a spot ink in the
+    /// layer above, and two inks of a Perceptual gradient.
+    pub shifted: bool,
 }
 
 /// A place along a gradient: what prints there.
@@ -244,9 +247,10 @@ pub fn ink_layers(d: &Document, g: &Gradient, apart: bool) -> Option<InkLayers> 
             let Some(m) = m else { continue };
             let ink = (0..names.len()).find(|&i| on(m, i));
             let s = stop(m, ink, l == 0 && m.prints_process());
+            let printed = |s: &GradientStop| (s.color, s.swatch.clone().filter(|_| s.tint > NO_INK));
             match at_end {
-                false if out.first().is_none_or(|first| first.color != s.color) => out.insert(0, s),
-                true if out.last().is_none_or(|last| last.color != s.color) => out.push(s),
+                false if out.first().is_none_or(|first| printed(first) != printed(&s)) => out.insert(0, s),
+                true if out.last().is_none_or(|last| printed(last) != printed(&s)) => out.push(s),
                 _ => {}
             }
         }
@@ -254,7 +258,10 @@ pub fn ink_layers(d: &Document, g: &Gradient, apart: bool) -> Option<InkLayers> 
     };
     let see_through = count > 1 && stops.iter().any(|m| m.opacity < 1.0);
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
-    Some(InkLayers { layers: (0..count).map(layer).collect(), opacity })
+    let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
+    let shifted =
+        (count > 1 && !g.method.is_classic()) || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
+    Some(InkLayers { layers: (0..count).map(layer).collect(), opacity, shifted })
 }
 
 /// `g` with `stops`, which mix evenly.
@@ -306,8 +313,9 @@ pub fn settle_links(d: &Document, m: &mut GradientMesh) {
 }
 
 /// The art of each of `layers`, from the bottom up, in one place: the upper parts multiply over the
-/// lowest one, with `opacity` as an opacity mask. A single part is itself.
-pub fn stacked(d: &mut Document, layers: &[Gradient], mut parts: Vec<Node>, opacity: Option<Node>) -> Option<Node> {
+/// lowest one, with `opacity` as an opacity mask. A single part is itself. Parts that `overprint` reach
+/// the art under them.
+pub fn stacked(d: &mut Document, layers: &[Gradient], mut parts: Vec<Node>, opacity: Option<Node>, overprint: bool) -> Option<Node> {
     if parts.len() == 1 && opacity.is_none() {
         return parts.pop();
     }
@@ -322,10 +330,21 @@ pub fn stacked(d: &mut Document, layers: &[Gradient], mut parts: Vec<Node>, opac
         }
     }
     let mut group = Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect());
-    // The parts only mix with each other, also in a knockout group.
-    (group.isolate, group.knockout) = (true, Knockout::Off);
+    // The parts mix with each other, also in a knockout group, and not with what is below them.
+    (group.isolate, group.knockout) = (!overprint, Knockout::Off);
     group.extras_mut().mask = opacity.map(|art| Box::new(OpacityMask::new(art, true)));
     Some(group)
+}
+
+/// The art a gradient becomes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Expanded {
+    /// Solid shapes.
+    Steps,
+    /// A mesh over a fill.
+    Mesh,
+    /// The meshes of a gradient along or across a stroke ([`ink_layers`] with `apart`).
+    StrokeMeshes,
 }
 
 /// What expanding gradients changes about their inks.
@@ -333,33 +352,28 @@ pub fn stacked(d: &mut Document, layers: &[Gradient], mut parts: Vec<Node>, opac
 pub struct InkNotes {
     /// Spot inks become process colors.
     pub lost: bool,
-    /// Colors between a spot ink and other colors look different.
+    /// Colors between a spot ink and other colors look different ([`InkLayers::shifted`]).
     pub shifted: bool,
 }
 
 impl InkNotes {
-    /// Note what happens to `g`, expanded to a mesh or to steps.
-    pub fn add(&mut self, d: &Document, g: &Gradient, mesh: bool) {
-        let names = spot_names(d, g);
-        if names.is_empty() {
+    /// Note what happens to `g`, expanded to `art`.
+    pub fn add(&mut self, d: &Document, g: &Gradient, art: Expanded) {
+        if spot_names(d, g).is_empty() {
             return;
         }
-        let Some(kept) = ink_layers(d, g, mesh) else {
-            self.lost = true;
-            return;
+        // The points of a mesh along a line are at the stops, so between two stops with one kind of
+        // ink each, it holds both without a point that prints them together.
+        let at_stops = g.kind == GradientKind::Linear && g.method.is_classic() && !g.moves_midpoints() && !g.stops.iter().any(prints_both);
+        let apart = match art {
+            Expanded::Steps => false,
+            Expanded::Mesh => !at_stops,
+            Expanded::StrokeMeshes => true,
         };
-        let perceptual = !g.method.is_classic() && kept.layers.len() > 1;
-        // A process layer that no spot ink overlaps, as in a gradient that goes through white, shows as it is.
-        let overlaps = || {
-            g.stops.windows(2).any(|w| {
-                let spot = |s: &GradientStop| s.swatch.as_ref().is_some_and(|n| names.contains(n)) && s.tint > NO_INK;
-                let process = |s: &GradientStop| (!spot(s) && !is_white(&s.color)) || s.plates.is_some();
-                (spot(&w[0]) && process(&w[1])) || (process(&w[0]) && spot(&w[1]))
-            })
-        };
-        // A mesh along a line holds an even mix of two colors in the points at its ends.
-        let even = g.kind == GradientKind::Linear && !g.moves_midpoints() && g.method.is_classic();
-        self.shifted |= perceptual || (mesh && !even && overlaps());
+        match ink_layers(d, g, apart) {
+            Some(kept) => self.shifted |= kept.shifted,
+            None => self.lost = true,
+        }
     }
 
     /// The warnings, in order.

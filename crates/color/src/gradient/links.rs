@@ -16,6 +16,9 @@ impl Gradient {
             return on(first);
         }
         let Some([a, b]) = self.stops.windows(2).find(|w| t <= w[1].offset) else { return on(last) };
+        if t == b.offset {
+            return on(b);
+        }
         let Some(swatch) = a.swatch.as_ref().or(b.swatch.as_ref()).filter(|_| a.shares_ink(b)) else { return unlinked };
         let v = self.painted_midpoints().mix_at(a, b, t);
         let mix = |a: f32, b: f32| a + (b - a) * v;

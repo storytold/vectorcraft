@@ -15,7 +15,7 @@ use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
-use vectorcraft_flatten::gradient_inks::InkNotes;
+use vectorcraft_flatten::gradient_inks::{Expanded, InkNotes};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::outline::OUTLINE_TOO_COMPLEX;
 use vectorcraft_flatten::outline::each_leaf;
@@ -2881,7 +2881,10 @@ pub(super) fn stroke_ink_notes(d: &Document, roots: &[NodeId]) -> InkNotes {
         root.walk(&mut |n| {
             if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
                 let strokes = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None });
-                strokes.filter(|st| outlinable(st)).filter_map(|st| st.path_gradient()).for_each(|g| inks.add(d, &g.gradient, true));
+                strokes
+                    .filter(|st| outlinable(st))
+                    .filter_map(|st| st.path_gradient())
+                    .for_each(|g| inks.add(d, &g.gradient, Expanded::StrokeMeshes));
             }
         });
     }

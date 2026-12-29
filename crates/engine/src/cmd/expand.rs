@@ -33,7 +33,7 @@ use vectorcraft_flatten::expand::{
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
-use vectorcraft_flatten::gradient_inks::{InkLayers, InkNotes, flat_paint, ink_layers, is_flat_mix, prints_both, settle_links, stacked};
+use vectorcraft_flatten::gradient_inks::{Expanded, InkLayers, InkNotes, flat_paint, ink_layers, is_flat_mix, prints_both, settle_links, stacked};
 use vectorcraft_flatten::outline::stand_in;
 use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
 
@@ -1078,14 +1078,14 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     if fill {
         let doc = &s.doc()?.doc;
         let mut contour = false;
-        let mesh = to == GradientTo::Mesh;
+        let art = if to == GradientTo::Mesh { Expanded::Mesh } else { Expanded::Steps };
         for root in selected_roots(s)?.iter().filter_map(|id| doc.node(*id)) {
             root.walk(&mut |n| {
                 let holds = |i: &AppearanceItem| matches!(gradient_fill(i), Some((_, g)) if g.contour().is_some());
                 let drawn = doc.leaf_with_open_fills_hidden(n);
                 if drawn.appearance.items.iter().any(|i| gradient_fill(i).is_some()) && !only_shapes(doc, n) {
                     contour = contour || drawn.appearance.items.iter().any(holds);
-                    drawn.appearance.items.iter().filter_map(gradient_fill).for_each(|(_, g)| inks.add(doc, &g.gradient, mesh));
+                    drawn.appearance.items.iter().filter_map(gradient_fill).for_each(|(_, g)| inks.add(doc, &g.gradient, art));
                 }
             });
         }
@@ -1631,7 +1631,8 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
                 vec![Node::new(d.alloc_id(), NodeKind::Mesh(mesh))]
             }
             GradientTo::Objects(n) => frame
-                .pieces(&mixed, n as usize, runs)
+                // An overprinting step leaves the inks it doesn't print in the ones under it.
+                .pieces(&mixed, n as usize, runs, !(in_layers && overprint))
                 .into_iter()
                 .map(|(shape, stop)| {
                     let fill = FillLayer { opacity: stop.opacity, overprint, ..FillLayer::new(flat_paint(d, &stop)) };
@@ -1644,7 +1645,7 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
         if art.len() == 1 { art.pop() } else { Some(Node::group(d.alloc_id(), art.into_iter().map(Arc::new).collect())) }
     };
     for apart in [false, true] {
-        let Some(InkLayers { layers, opacity }) = ink_layers(d, &g.gradient, apart) else { break };
+        let Some(InkLayers { layers, opacity, .. }) = ink_layers(d, &g.gradient, apart) else { break };
         let Some(mut arts) = layers.iter().map(|layer| art_of(d, layer, true)).collect::<Option<Vec<_>>>() else { continue };
         if arts.len() == 1 {
             return arts.pop();
@@ -1657,7 +1658,7 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
             }
             None => None,
         };
-        return stacked(d, &layers, parts, opacity).map(|art| vec![art]);
+        return stacked(d, &layers, parts, opacity, overprint).map(|art| vec![art]);
     }
     // Without links to swatches, any two stops mix as one stop, so the runs of a gradient that
     // repeats keep the curve of Smooth midpoints between two swatches.
@@ -2004,10 +2005,10 @@ impl Frame {
     /// end, for a radial one, nested ellipses (largest first), for a conic one, wedges around the
     /// center from each band's start to the seam, for a diamond one, nested squares (largest
     /// first). Each paints over the ones below except its band, so no seam shows between bands.
-    /// With translucent stops each shape is just its band, so nothing doubles up. Stops repeated
+    /// With translucent stops, or unless `nested`, each shape is just its band, so nothing doubles up. Stops repeated
     /// in `runs` ([`padded_on`]) get the same whole number of bands in each run ([`band_edges`]).
-    fn pieces(&self, g: &Gradient, n: usize, runs: Option<(f64, usize)>) -> Vec<(PathData, GradientStop)> {
-        let opaque = g.stops.iter().all(|s| s.opacity >= 1.0);
+    fn pieces(&self, g: &Gradient, n: usize, runs: Option<(f64, usize)>, nested: bool) -> Vec<(PathData, GradientStop)> {
+        let opaque = nested && g.stops.iter().all(|s| s.opacity >= 1.0);
         let color = |e: &[f64], k: usize| {
             let (a, b) = (e.get(k).copied().unwrap_or(0.0), e.get(k + 1).copied().unwrap_or(1.0));
             g.stop_at(((a + b) / 2.0) as f32)

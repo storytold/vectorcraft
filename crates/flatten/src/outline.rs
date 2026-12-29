@@ -261,15 +261,15 @@ pub fn outlined_stroke(
             made
         };
         let art = match ink_layers(d, &g.gradient, true) {
-            Some(InkLayers { layers, opacity: None }) if layers.len() == 1 => meshes(d, &layers[0]),
-            Some(InkLayers { layers, opacity }) => {
+            Some(InkLayers { layers, opacity: None, .. }) if layers.len() == 1 => meshes(d, &layers[0]),
+            Some(InkLayers { layers, opacity, .. }) => {
                 let mut part = |d: &mut Document, g: &Gradient| {
                     let art = meshes(d, g).into_iter().map(Arc::new).collect();
                     Node::group(d.alloc_id(), art)
                 };
                 let parts = layers.iter().map(|layer| part(d, layer)).collect();
                 let opacity = opacity.map(|grays| part(d, &grays));
-                stacked(d, &layers, parts, opacity).into_iter().collect()
+                stacked(d, &layers, parts, opacity, false).into_iter().collect()
             }
             None => meshes(d, &g.gradient.without_links()),
         };

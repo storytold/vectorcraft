@@ -857,7 +857,9 @@ fn meshes_reserving(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradient
     let g = &*fitted;
     // The points link to a swatch only where every one of them can: a patch between a linked point and
     // an unlinked mix would print part of the ink.
-    let links = g.stops.windows(2).all(|w| w[0].offset >= w[1].offset || w[0].shares_ink(&w[1])) && g.stops.iter().all(|s| s.plates.is_none());
+    let links = g.method.is_classic()
+        && g.stops.windows(2).all(|w| w[0].offset >= w[1].offset || w[0].shares_ink(&w[1]))
+        && g.stops.iter().all(|s| s.plates.is_none());
     let stop = |t: f64| g.stop_at(t.clamp(0.0, 1.0) as f32);
     // A mesh is a point for each row (and its two edges) on each rib: a strip with more ribs than
     // that leaves room for is split into meshes of fewer ribs.
