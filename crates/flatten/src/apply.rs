@@ -2145,13 +2145,14 @@ fn edited_apart(src: &Document, roots: &[NodeId], groups: Vec<Vec<usize>>) -> Ve
     groups.into_iter().flat_map(parts).filter(|g| !g.is_empty()).collect()
 }
 
-/// [`isolated_doc`] of objects `roots` of `src`. Beside art of a knockout page, a neutral object of an
-/// opacity mask or a pattern that is being edited has Knockout Group off, as it takes none from the page.
+/// Copies objects `roots` of `src` into an [`isolated_doc`]. Beside art of a knockout page, sets
+/// Knockout Group to Off on neutral roots of an edited opacity mask or pattern only if they have
+/// no effective knockout from their enclosing layers or groups.
 fn isolated_roots(src: &Document, roots: &[NodeId]) -> Document {
     let mixed = roots.iter().any(|id| src.in_knockout_page(*id));
     let root = |id: &NodeId| {
         let mut n = src.node(*id)?.clone();
-        if mixed && n.knockout == Knockout::Neutral && src.is_edited_apart(*id) {
+        if mixed && n.knockout == Knockout::Neutral && src.is_edited_apart(*id) && !crate::envelope::in_knockout_group(src, *id) {
             n.knockout = Knockout::Off;
         }
         Some(n)
@@ -7446,14 +7447,16 @@ mod tests {
             d.insert(Some(layer), 0, group).unwrap()
         });
         d.mask_edit = Some(vectorcraft_doc::MaskEdit { object: on_page, layer: mask });
-        for (roots, page_knockout, groups) in [
-            (vec![on_page], true, vec![Knockout::Neutral]),
-            (vec![in_mask], false, vec![Knockout::Neutral]),
-            (vec![on_page, in_mask], true, vec![Knockout::Neutral, Knockout::Off]),
+        for (mask_knockout, roots, page_knockout, groups) in [
+            (Knockout::Neutral, vec![on_page], true, vec![Knockout::Neutral]),
+            (Knockout::Neutral, vec![in_mask], false, vec![Knockout::Neutral]),
+            (Knockout::Neutral, vec![on_page, in_mask], true, vec![Knockout::Neutral, Knockout::Off]),
+            (Knockout::On, vec![on_page, in_mask], true, vec![Knockout::Neutral, Knockout::Neutral]),
         ] {
+            d.node_mut(mask).unwrap().knockout = mask_knockout;
             let copy = isolated_roots(&d, &roots);
             let found: Vec<Knockout> = copy.layers[0].children().unwrap().iter().map(|n| n.knockout).collect();
-            assert_eq!((copy.page_knockout, found), (page_knockout, groups), "{roots:?}");
+            assert_eq!((copy.page_knockout, found), (page_knockout, groups), "{mask_knockout:?}, {roots:?}");
         }
     }
 
