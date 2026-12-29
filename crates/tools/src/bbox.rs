@@ -154,6 +154,8 @@ pub(crate) fn rotate_for_drag_ticked(
     let radius = (to - center).hypot();
     match level.and_then(|l| l.turn(deg, radius)).or_else(|| ticks.turn(deg, radius)) {
         Some(tick) => {
+            // A tick or level near half a turn can lie past it. The shorter way round reaches the same place.
+            let tick = if tick.abs() > 180.0 { tick - 360.0 * tick.signum() } else { tick };
             let a = (0.0 - tick).to_radians();
             (Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()), -a.to_degrees())
         }
@@ -283,5 +285,18 @@ mod tests {
                 assert!(((m * at(from)) - at(to)).hypot() < 1e-9, "{from} to {to} by {step:?}");
             }
         }
+    }
+
+    /// Ticks 59.5° apart do not close half a turn, so the tick nearest half a turn can lie past it.
+    #[test]
+    fn a_tick_past_half_a_turn_reads_as_the_shorter_way_round() {
+        let (doc, selection, paint) = (crate::testutil::doc_with_rect().0, Default::default(), crate::testutil::paint());
+        let cx = crate::testutil::cx(&doc, &selection, &paint);
+        let cx = crate::ToolContext { smart_guides: true, rotation_angle_ticks: true, rotation_tick_step: 59.5, ..cx };
+        let (from, to) = (Point::new(100.0, 0.0), Point::new(-100.0, 0.0));
+        let (m, deg) = rotate_for_drag_ticked(Point::ZERO, from, to, None, TickSnap::rotation(&cx), None);
+        assert!((deg - 178.5).abs() < 1e-9, "{deg}");
+        let place = Point::ZERO + Vec2::from_angle(-deg.to_radians()) * 100.0;
+        assert!((m * from - place).hypot() < 1e-9);
     }
 }
