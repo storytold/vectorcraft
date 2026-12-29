@@ -18,8 +18,9 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
+use vectorcraft_color::{Swatch, SwatchGroup};
 use vectorcraft_doc::overprint::DiscardWhite;
-use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, Shared, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
@@ -109,6 +110,15 @@ struct FileBrushes {
     used: u64,
 }
 
+/// The whites that knock out in a document, with what they were read from: Discard White Overprint, the
+/// swatches and the swatch groups. Placed files have their own.
+struct Whites {
+    on: bool,
+    swatches: Shared<Vec<Swatch>>,
+    groups: Shared<Vec<SwatchGroup>>,
+    white: Arc<DiscardWhite>,
+}
+
 /// Parsed brush library and generated brush art.
 pub(crate) struct BrushCache {
     /// The document value the library was parsed from (`None` = defaults).
@@ -140,9 +150,9 @@ pub(crate) struct BrushCache {
     /// The areas of the brush art of strokes with effects of their own, kept apart from the art so
     /// that a frame that draws a kept image needs no art, whether or not `entries` has room for it.
     pub(crate) bounds: FrameCache<BrushKey, ArtBounds>,
-    /// The whites that knock out in the document last drawn with overprinting brush art, for this frame
+    /// The whites that knock out in the document last drawn with overprinting brush art
     /// ([`Renderer::discard_white`]).
-    white: Option<((u64, usize), Arc<DiscardWhite>)>,
+    white: Option<Whites>,
     /// How many times [`Renderer::brush_pieces`] made brush art.
     #[cfg(test)]
     pub(crate) made: usize,
@@ -506,16 +516,20 @@ impl Renderer {
     }
 
     /// The whites of `doc` that Discard White Overprint knocks out: those the frame was prepared with, else read
-    /// once for the frame.
+    /// once while the setting and the swatches stay the same.
     fn discard_white(&mut self, doc: &Document) -> Arc<DiscardWhite> {
         if let Some(white) = self.proof_art.as_ref().and_then(|prepared| prepared.discard_white_for(doc)) {
             return white;
         }
-        let key = (self.stamp, std::ptr::from_ref(doc) as usize);
-        match &self.brushes.white {
-            Some((of, white)) if *of == key => white.clone(),
-            _ => self.brushes.white.insert((key, Arc::new(DiscardWhite::of(doc)))).1.clone(),
+        let on = doc.setup.discard_white_overprint;
+        let same = |w: &Whites| w.on == on && Shared::ptr_eq(&w.swatches, &doc.swatches) && Shared::ptr_eq(&w.groups, &doc.swatch_groups);
+        if let Some(kept) = self.brushes.white.as_ref().filter(|w| same(w)) {
+            return kept.white.clone();
         }
+        let white = Arc::new(DiscardWhite::of(doc));
+        let (swatches, groups) = (doc.swatches.clone(), doc.swatch_groups.clone());
+        self.brushes.white = Some(Whites { on, swatches, groups, white: white.clone() });
+        white
     }
 
     /// Where the brush art of stroke `st` of `n` along `bp` paints, with its outline when `outlined`

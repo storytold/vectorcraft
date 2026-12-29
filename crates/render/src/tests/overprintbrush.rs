@@ -172,11 +172,11 @@ fn pixels_in_overprinting_brush_art_leave_the_inks_below_them() {
                 object.appearance.effects.push(Effect { id: id.into(), params: params.clone(), visible: true });
                 art(n)
             };
-            let [_, on_magenta, on_spot] = inks(&mut Renderer::new(), &under_brush(&with_effect, cmyk(0.0, 0.0, 1.0, 0.0)));
+            let [_, on_magenta, on_spot] = inks(&mut Renderer::new(), &under_brush(with_effect, cmyk(0.0, 0.0, 1.0, 0.0)));
             let close = |a: f64, b: f64| (a - b).abs() <= 1.0;
             let kept = [on_magenta[0], on_magenta[1], on_spot[1], on_spot[3]].map(|ink| close(ink, 100.0));
             assert_eq!(kept, [true; 4], "{id}, on the group {on_group}: {on_magenta:?}, {on_spot:?}");
-            let [_, on_magenta, on_spot] = inks(&mut Renderer::new(), &under_brush(&with_effect, cmyk(0.0, 0.0, 0.0, 0.0)));
+            let [_, on_magenta, on_spot] = inks(&mut Renderer::new(), &under_brush(with_effect, cmyk(0.0, 0.0, 0.0, 0.0)));
             assert_eq!([on_magenta, on_spot].map(|v| v.map(|ink| close(ink, 0.0))), [[true; 4]; 2], "{id}, on the group {on_group}: white");
         }
     }
