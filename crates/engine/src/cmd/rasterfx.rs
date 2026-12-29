@@ -2351,7 +2351,7 @@ fn reserve_images(d: &mut Document, n: &Node, which: Which, plates: &BTreeSet<St
         reserve_images(d, &frame, which, plates, budget)?;
     }
     if imaged(n, which) {
-        if let Some(placed) = placed_symbol(d, n) {
+        if let Some(placed) = placed_symbol(d, n, budget.clips) {
             return reserve_images(d, &placed.with_mask(None), which, plates, budget);
         }
         let below = below_only(n);
@@ -3354,7 +3354,8 @@ pub(super) fn flatten_raster_effects_in_rgb_unclipped(doc: &Document) -> (Option
 
 fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages) {
     let mut report = FlattenReport::new(Which::All, doc);
-    (report.stored.inks, report.live_raster.inks, report.clips) = (false, false, clips);
+    (report.stored.inks, report.live_raster.inks) = (false, false);
+    (report.clips, report.live_raster.clips) = (clips, clips);
     flatten_noting(doc, &mut report)
 }
 
@@ -4696,7 +4697,7 @@ mod tests {
         let drawn: u64 =
             made.iter().map(|image| if let NodeKind::Image(im) = &image.kind { u64::from(im.width) * u64::from(im.height) } else { 0 }).sum();
         let pixels = 2 * super::raster_pixels(&d, &n, true, false) - 1;
-        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, inks: true };
+        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, clips: true, inks: true };
         let before = budget.pixels;
         super::reserve_images(&mut d, &n, super::Which::All, &Default::default(), &mut budget).unwrap();
         assert!(drawn > 0);
