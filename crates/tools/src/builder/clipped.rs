@@ -1,7 +1,8 @@
 //! What clipping masks show of the art that the Shape Builder and Live Paint take.
 
-use super::fill_area::{Masks, clip_to_with, mask_of, middle, shows_through, split};
-use super::lookup::{fill_closes, node_outline, path_contains};
+use super::fill_area::{Masks, clip_to_with, mask_of, mask_outline, middle, shown_pieces, shows_through, split};
+use super::lookup::{fill_closes, node_outline};
+use super::mask::Area;
 use super::*;
 
 /// Does the Shape Builder take clip group `n` of `doc` as one input, the area of its clipping path?
@@ -41,7 +42,7 @@ fn encloses(doc: &Document, n: &Node) -> bool {
 /// The area clip group `n` shows, with its fill rule: its clipping path as it clips. None when it
 /// clips to nothing.
 pub fn clip_area(n: &Node) -> Option<(PathData, FillRule)> {
-    mask_of(n)?.1
+    mask_outline(n)?.1
 }
 
 /// Does clipping path `mask` clip by its own outline ([`node_outline`]): a path or compound path that
@@ -90,8 +91,8 @@ fn try_shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks: &mut Mask
         if line.contains(mask) {
             continue;
         }
-        let Some((m, rule)) = outline else { return Ok(None) };
-        let Some(part) = cut(out, true, m, *rule)? else { return Ok(None) };
+        let Some(m) = outline else { return Ok(None) };
+        let Some(part) = cut(out, true, m)? else { return Ok(None) };
         out = part;
     }
     Ok(Some(out))
@@ -136,35 +137,27 @@ struct Uncut;
 /// `shape` cut to `mask` as [`clip_to_with`] cuts it, but unchanged when the mask shows all of it. A
 /// subpath whose crossings with the mask cannot be found at once is cut in parts. None when the mask
 /// hides all of it.
-fn cut(shape: po::Shape, filled: bool, mask: &PathData, rule: FillRule) -> Result<Option<po::Shape>, Uncut> {
-    if shows_whole(&shape, filled, mask, rule) {
+fn cut(shape: po::Shape, filled: bool, mask: &Area) -> Result<Option<po::Shape>, Uncut> {
+    if shows_whole(&shape, filled, mask) {
         return Ok(Some(shape));
     }
     let (key, own) = (shape.key, shape.rule);
-    let clip = |shape, filled, unresolved: &mut Vec<PathData>| {
-        clip_to_with(shape, filled, mask, rule, unresolved, |path, own| {
-            po::try_boolean(path, own, mask, rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
-        })
-        .map_err(|_| Uncut)
-    };
     let mut long = vec![];
-    let out = clip(shape, filled, &mut long)?;
-    if long.is_empty() {
+    let out = clip_to_with(shape, filled, mask, &mut long, |path, own, around| {
+        po::try_boolean(path, own, around, mask.rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
+    })
+    .map_err(|_| Uncut)?;
+    let mut parts = vec![];
+    for part in long.iter().flat_map(|p| &p.subpaths).flat_map(in_parts) {
+        // One part that cannot be cut leaves the whole path uncut, so the rest is not tried.
+        parts.extend(shown_pieces(&part, mask).ok_or(Uncut)?);
+    }
+    if parts.is_empty() {
         return Ok(out);
     }
-    let parts: Vec<SubPath> = long.iter().flat_map(|p| &p.subpaths).flat_map(in_parts).collect();
-    let mut unresolved = vec![];
-    let parts = clip(po::Shape::new(PathData::new(parts), own, key), false, &mut unresolved)?;
-    if !unresolved.is_empty() {
-        return Err(Uncut);
-    }
-    Ok(match (out, parts) {
-        (Some(mut out), Some(parts)) => {
-            out.path.subpaths.extend(parts.path.subpaths);
-            Some(out)
-        }
-        (out, parts) => out.or(parts),
-    })
+    let mut out = out.unwrap_or_else(|| po::Shape::new(PathData::default(), own, key));
+    out.path.subpaths.extend(parts);
+    Ok(Some(out))
 }
 
 /// `sp` in open parts of at most 1,000 segments.
@@ -172,15 +165,15 @@ fn in_parts(sp: &SubPath) -> Vec<SubPath> {
     sp.cut_at(&(0..sp.anchors.len()).step_by(1000).collect())
 }
 
-/// Does `mask` (filled with `rule`) show all of `shape`: its outline, and with `filled` its area?
-fn shows_whole(shape: &po::Shape, filled: bool, mask: &PathData, rule: FillRule) -> bool {
+/// Does `mask` show all of `shape`: its outline, and with `filled` its area?
+fn shows_whole(shape: &po::Shape, filled: bool, mask: &Area) -> bool {
     let outline = shape
         .path
         .subpaths
         .iter()
-        .all(|sp| split(sp, mask).is_some_and(|pieces| pieces.iter().filter_map(middle).all(|(p, dir)| shows_through(mask, rule, p, dir))));
+        .all(|sp| split(sp, mask).is_some_and(|pieces| pieces.iter().filter_map(middle).all(|(p, dir)| shows_through(mask, p, dir))));
     // An edge of the mask inside the shape can bound a hole in what the mask shows.
-    outline && !(filled && mask.anchors().any(|(.., a)| path_contains(&shape.path, shape.rule, a.p)))
+    outline && !(filled && mask.has_anchor_in(&Area::new(shape.path.clone(), shape.rule)))
 }
 
 /// A path or compound path as the clipping masks around it show it.
@@ -207,7 +200,7 @@ pub fn shown_paths<'a>(n: &'a Node, out: &mut Vec<ShownPath<'a>>) {
 }
 
 /// [`shown_paths`] of `n`, with the clipping masks around it and the opacity of the groups around it.
-fn push_shown<'a>(n: &'a Node, masks: &mut Vec<(PathData, FillRule)>, opacity: f32, out: &mut Vec<ShownPath<'a>>) {
+fn push_shown<'a>(n: &'a Node, masks: &mut Vec<Area>, opacity: f32, out: &mut Vec<ShownPath<'a>>) {
     if !n.visible {
         return;
     }
@@ -234,7 +227,7 @@ fn push_shown<'a>(n: &'a Node, masks: &mut Vec<(PathData, FillRule)>, opacity: f
 }
 
 /// `leaf` cut to `masks`, in groups of opacity `group_opacity`; None when the masks hide all of it.
-fn shown_path<'a>(leaf: &'a Node, masks: &[(PathData, FillRule)], group_opacity: f32) -> Option<ShownPath<'a>> {
+fn shown_path<'a>(leaf: &'a Node, masks: &[Area], group_opacity: f32) -> Option<ShownPath<'a>> {
     let (path, rule) = node_outline(leaf)?;
     if masks.is_empty() || path.is_empty() {
         return Some(ShownPath { leaf, path, rule, cut: false, uncut: false, group_opacity });
@@ -242,8 +235,8 @@ fn shown_path<'a>(leaf: &'a Node, masks: &[(PathData, FillRule)], group_opacity:
     let filled = leaf.appearance.has_drawn_fill();
     let whole = po::Shape::new(path, rule, 0);
     let mut shape = whole.clone();
-    for (m, r) in masks {
-        shape = match cut(shape, filled, m, *r) {
+    for m in masks {
+        shape = match cut(shape, filled, m) {
             Ok(s) => s?,
             Err(Uncut) => return Some(ShownPath { leaf, path: PathData::default(), rule, cut: true, uncut: true, group_opacity }),
         };
@@ -263,21 +256,66 @@ mod tests {
         let shape = po::Shape::new(PathData::new(vec![SubPath::polyline(&points, false)]), FillRule::NonZero, 3);
         let corners = [(20.0, -5.0), (60.0, -5.0), (60.0, 5.0), (20.0, 5.0)].map(|(x, y)| Point::new(x, y));
         let mask = PathData::new(vec![SubPath::polyline(&corners, true)]);
-        let out = cut(shape, false, &mask, FillRule::NonZero).expect("it can be cut").expect("a part shows");
+        let out = cut(shape, false, &Area::new(mask, FillRule::NonZero)).expect("it can be cut").expect("a part shows");
         let b = out.path.bounds().unwrap();
         assert!(b.x0 >= 19.99 && b.x1 <= 60.01 && b.width() > 39.9, "{b:?}");
         assert_eq!(out.key, 3);
     }
 
+    /// A mask of `teeth` lines up and down between y 0 and 1, 0.0001 pt apart, closed along y 0.
+    fn zigzag(teeth: usize) -> Area {
+        let points: Vec<Point> = (0..=teeth).map(|k| Point::new(k as f64 * 1e-4, (k % 2) as f64)).collect();
+        Area::new(PathData::new(vec![SubPath::polyline(&points, true)]), FillRule::NonZero)
+    }
+
+    fn line(y: f64) -> Node {
+        let line = PathData::new(vec![SubPath::polyline(&[Point::new(0.0, y), Point::new(30.0, y)], false)]);
+        Node::path(NodeId(1), line, Default::default())
+    }
+
     /// An open path in a mask with too many segments to cross it is reported, not dropped.
     #[test]
     fn a_path_that_cannot_be_cut_is_reported() {
-        let count = po::addons::pathtools::MAX_CROSSED_BY_SEGMENTS + 1;
-        let points: Vec<Point> = (0..count).map(|k| Point::new(k as f64 * 1e-4, (k % 2) as f64)).collect();
-        let mask = (PathData::new(vec![SubPath::polyline(&points, true)]), FillRule::NonZero);
-        let line = PathData::new(vec![SubPath::polyline(&[Point::new(0.0, 0.5), Point::new(30.0, 0.5)], false)]);
-        let leaf = Node::path(NodeId(1), line, Default::default());
-        let shown = shown_path(&leaf, &[mask], 1.0).expect("the path is listed");
+        // The closing line runs along y 0, away from the path, so only the teeth count.
+        let leaf = line(0.5);
+        let shown = shown_path(&leaf, &[zigzag(po::addons::pathtools::MAX_CROSSED_BY_SEGMENTS + 2)], 1.0).expect("the path is listed");
         assert!(shown.uncut && shown.path.is_empty());
+    }
+
+    /// The mask with the most segments that can cross a path cuts it: each of the many pieces is
+    /// compared only with the mask near it.
+    #[test]
+    fn the_largest_mask_cuts_a_path_into_all_of_its_pieces() {
+        let most = po::addons::pathtools::MAX_CROSSED_BY_SEGMENTS;
+        let leaf = line(0.5);
+        let shown = shown_path(&leaf, &[zigzag(most)], 1.0).expect("the path is listed");
+        assert!(shown.cut && !shown.uncut);
+        // Each pair of teeth shows the 0.0001 pt between them.
+        assert_eq!(shown.path.subpaths.len(), most / 2);
+        assert!((shown.path.length() - 10.0).abs() < 1e-3, "{}", shown.path.length());
+    }
+
+    /// The pieces that a detailed mask leaves are cut to a second one around it.
+    #[test]
+    fn nested_detailed_masks_show_their_overlap() {
+        let mut outer = zigzag(20_000).path;
+        outer.transform(craft_geom::Affine::translate((0.5, 0.0)));
+        let leaf = line(0.5);
+        let shown = shown_path(&leaf, &[zigzag(20_000), Area::new(outer, FillRule::NonZero)], 1.0).expect("the path is listed");
+        assert!(shown.cut && !shown.uncut);
+        // The first mask shows half of the line from 0 to 2, and the second from 0.5 to 2.5.
+        assert!((shown.path.length() - 0.75).abs() < 1e-3, "{}", shown.path.length());
+    }
+
+    /// A filled path in a mask with many teeth is cut to the teeth over it.
+    #[test]
+    fn a_filled_path_is_cut_to_the_teeth_over_it() {
+        let points: Vec<Point> = (0..=2_000).map(|k| Point::new(f64::from(k), 50.0 * f64::from(k % 2))).collect();
+        let mask = Area::new(PathData::single(SubPath::polyline(&points, true)), FillRule::NonZero);
+        let square = po::Shape::new(craft_geom::shapes::rectangle(Rect::new(1000.0, 0.0, 1040.0, 25.0)), FillRule::NonZero, 0);
+        let out = cut(square, true, &mask).expect("it can be cut").expect("a part shows");
+        // Under half the height of the teeth, three quarters of the area are filled.
+        let area = po::area(&out.path, out.rule);
+        assert!((area - 750.0).abs() < 0.5, "{area}");
     }
 }

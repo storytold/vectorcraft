@@ -29856,7 +29856,8 @@ other clip groups and of clipped layers, and paths in a clip group that you sele
 where their masks show them. When a region or edge is removed from a closed, stroked path, its remainder follows
 its own outline under the masks. Contours the masks hide completely are dropped.
 The merged shape goes in place of its style source. If a surrounding mask would hide part of the union, it goes in
-place of the front-most contributor whose surrounding masks show the whole union. If no placement shows the whole
+place of the front-most contributor whose surrounding masks show the whole union, and keeps the opacity and blending
+mode that the groups around the style source gave it. If no placement shows the whole
 union, the merge returns an error and changes nothing.
 
 ```json

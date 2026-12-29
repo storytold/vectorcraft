@@ -274,6 +274,123 @@ fn shape_builder_places_the_merge_where_the_whole_shape_shows() {
     assert_eq!(node(&s, merged).appearance.fill_paint(), shade(2));
 }
 
+/// A merged shape that goes out of the style source's group keeps the opacity and blending mode the
+/// group gave it, and makes up for the opacity of the group it goes into.
+#[test]
+fn shape_builder_keeps_the_group_look_of_a_merge_placed_elsewhere() {
+    for (grouped, expected) in [(false, 0.5), (true, 0.625)] {
+        let mut s = session();
+        let a = rect(&mut s, -10.0, -10.0, 85.0, 120.0);
+        paint(&mut s, a, shade(2), Paint::None);
+        let from = clip(&mut s, &[a], 0.0, 60.0);
+        let b = rect(&mut s, 25.0, 0.0, 100.0, 100.0);
+        paint(&mut s, b, shade(3), Paint::None);
+        let marker = rect(&mut s, 190.0, 0.0, 10.0, 10.0);
+        let to = grouped.then(|| {
+            s.execute("select.set", &json!({"ids": [b.0, marker.0]})).unwrap();
+            NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap())
+        });
+        s.edit("t", |d, _| {
+            let group = d.node_mut(from).unwrap();
+            group.opacity = 0.5;
+            group.blend = vectorcraft_color::BlendMode::Multiply;
+            if let Some(to) = to {
+                d.node_mut(to).unwrap().opacity = 0.8;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let place = s.doc().unwrap().doc.parent_of(b);
+        let r = s.execute("shapeBuilder.merge", &json!({"ids": [a.0, b.0], "points": [[10, 50], [100, 50]]})).unwrap();
+        let merged = NodeId(r["merged"].as_u64().unwrap());
+        assert_eq!(s.doc().unwrap().doc.parent_of(merged), place, "in a group: {grouped}");
+        let merged = node(&s, merged);
+        assert_eq!(merged.appearance.fill_paint(), shade(2));
+        assert!((merged.opacity - expected).abs() < 1e-6, "in a group: {grouped}, opacity {}", merged.opacity);
+        assert_eq!(merged.blend, vectorcraft_color::BlendMode::Multiply);
+    }
+}
+
+/// A face of a Live Paint group that a mask around the group hides stays when a face that shows is
+/// cut.
+#[test]
+fn shape_builder_keeps_a_live_paint_face_that_a_mask_hides() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 40.0, 100.0);
+    let b = rect(&mut s, 60.0, 0.0, 40.0, 100.0);
+    paint(&mut s, a, shade(2), Paint::None);
+    paint(&mut s, b, shade(3), Paint::None);
+    let live = NodeId(s.execute("livePaint.make", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    clip(&mut s, &[live], -10.0, 60.0);
+    let cutter = rect(&mut s, 20.0, 0.0, 30.0, 100.0);
+    s.execute("shapeBuilder.merge", &json!({"ids": [live.0, cutter.0], "points": [[30, 50]], "erase": true})).unwrap();
+    for (fill, expected, what) in [(shade(2), 2000.0, "the rest of the cut face"), (shade(3), 4000.0, "the hidden face")] {
+        let mut left = vec![];
+        s.doc().unwrap().doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. }) && n.appearance.fill_paint() == fill {
+                left.push(area(node_outline(n).unwrap()));
+            }
+        });
+        assert_eq!(left.len(), 1, "{what}: {left:?}");
+        assert!(near(left[0], expected), "{what}: {left:?}");
+    }
+}
+
+/// A stroke that a clip group in a Shaper group hides stays hidden, in a copy of the clip group, when
+/// another member is cut.
+#[test]
+fn shape_builder_keeps_a_hidden_stroke_of_a_shaper_group_clipped() {
+    let mut s = session();
+    let source = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let a = rect(&mut s, 0.0, 0.0, 40.0, 100.0);
+    paint(&mut s, a, shade(2), Paint::None);
+    let line = rect(&mut s, 200.0, 0.0, 40.0, 100.0);
+    paint(&mut s, line, Paint::None, shade(4));
+    let inner = clip(&mut s, &[line], 100.0, 50.0);
+    s.execute("select.set", &json!({"ids": [source.0, a.0, inner.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("t", |d, _| {
+        d.node_mut(group).unwrap().extras_mut().shaper = Some(Box::default());
+        Ok(())
+    })
+    .unwrap();
+    let cutter = rect(&mut s, 20.0, 0.0, 30.0, 100.0);
+    s.execute("shapeBuilder.merge", &json!({"ids": [group.0, cutter.0], "points": [[30, 50]], "erase": true})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let mut strokes = vec![];
+    doc.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. }) && n.appearance.stroke_paint() == shade(4) {
+            strokes.push(n.id);
+        }
+    });
+    assert_eq!(strokes.len(), 1);
+    let around = doc.node(doc.parent_of(strokes[0]).unwrap()).unwrap();
+    assert!(matches!(around.kind, NodeKind::Group { clip: true, .. }), "{around:?}");
+    assert!(near(area(clip_area(around).unwrap()), 5000.0));
+}
+
+/// A merge that goes in place of a Live Paint group goes beside it, outside the group's opacity.
+#[test]
+fn shape_builder_leaves_out_the_opacity_of_a_replaced_live_paint_group() {
+    let mut s = session();
+    let a = rect(&mut s, -10.0, -10.0, 85.0, 120.0);
+    paint(&mut s, a, shade(2), Paint::None);
+    let from = clip(&mut s, &[a], 0.0, 60.0);
+    let b = rect(&mut s, 25.0, 0.0, 100.0, 100.0);
+    paint(&mut s, b, shade(3), Paint::None);
+    let live = NodeId(s.execute("livePaint.make", &json!({"ids": [b.0]})).unwrap()["id"].as_u64().unwrap());
+    s.edit("t", |d, _| {
+        d.node_mut(from).unwrap().opacity = 0.5;
+        d.node_mut(live).unwrap().opacity = 0.8;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("shapeBuilder.merge", &json!({"ids": [a.0, live.0], "points": [[10, 50], [100, 50]]})).unwrap();
+    let merged = node(&s, NodeId(r["merged"].as_u64().unwrap()));
+    assert_eq!(merged.appearance.fill_paint(), shade(2));
+    assert!((merged.opacity - 0.5).abs() < 1e-6, "{}", merged.opacity);
+}
+
 #[test]
 fn shape_builder_refuses_a_merge_when_every_placement_hides_part() {
     let mut s = session();
@@ -525,7 +642,10 @@ fn escape_cancels_a_shape_builder_merge() {
     builder_click(&mut s, v, 15.0);
     builder_click(&mut s, v, 55.0);
     assert!(s.tool_editing() && s.tool_claims_key(ToolKey::Escape, v));
+    let from = s.input_count();
     s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+    assert_eq!(s.input_count(), from + 1, "the key counts as input");
+    assert!(s.input_applied(from, from + 1));
     assert!(!s.tool_editing());
     s.tool_poll(v, true).unwrap();
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "nothing merged");
