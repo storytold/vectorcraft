@@ -1435,7 +1435,7 @@ fn load_preview(
             (result, refused_inks)
         });
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
-        if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
+        if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(&previous.doc, &art.doc)) {
             clear_preview_textures(open);
         }
         open.refused_inks = refused_inks;
@@ -1933,7 +1933,7 @@ fn art_key(
 /// The art of `area` as it prints ([`art_image`]); kept until its pixel inputs change.
 fn art_texture(app: &VectorcraftApp, open: &mut Open, area: DRect, plate: Option<(PrintSettings, &str)>, key: ArtKey) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
-    let art = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok()).map_or(st.doc.as_ref(), |(_, art)| art.as_ref());
+    let art = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok()).map_or(st.doc.as_ref(), |(_, art)| art.doc.as_ref());
     if let Some((k, tex)) = &open.art
         && *k == key
     {
@@ -3088,13 +3088,13 @@ mod plate_cache_tests {
         load_preview(&mut app, &mut open, &settings, false, stamp, now);
         let preview = open.preview.as_ref().unwrap().1.clone();
         let (_, art) = preview.as_ref().as_ref().unwrap();
-        let (key, recovered) = art.images.iter().find(|(_, blob)| blob.bytes.as_slice() == bytes).unwrap();
+        let (key, recovered) = art.doc.images.iter().find(|(_, blob)| blob.bytes.as_slice() == bytes).unwrap();
         let placed = json!({"output": {"mode": "separations"}, "copies": 2, "placement": {"x": 15.0}});
         for (settings, postscript) in [(json!({"output": {"mode": "separations"}, "copies": 2}), false), (placed.clone(), false), (placed, true)] {
             assert!(load_preview(&mut app, &mut open, &settings, postscript, stamp, now));
             let (pv, art) = open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap();
             assert!(pv["pages"].as_u64().unwrap() > 1);
-            assert!(Arc::ptr_eq(&art.images[key].bytes, &recovered.bytes), "the preview reread the linked original");
+            assert!(Arc::ptr_eq(&art.doc.images[key].bytes, &recovered.bytes), "the preview reread the linked original");
         }
     }
 
@@ -3409,7 +3409,7 @@ mod plate_cache_tests {
         dialog_preview(&mut app, &mut open, &json!({}));
         let preview = open.preview.as_ref().unwrap().1.clone();
         let (_, art) = preview.as_ref().as_ref().unwrap();
-        assert!((height(art, id) - laid_out).abs() < 0.01, "the sheet has the frame the other fonts sized: {}", height(art, id));
+        assert!((height(&art.doc, id) - laid_out).abs() < 0.01, "the sheet has the frame the other fonts sized: {}", height(&art.doc, id));
         assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &shown), "the open document was replaced");
     }
 
