@@ -147,6 +147,7 @@ pub fn type_gradient_places(look: GradientLook, effects: &[Effect], rows: &[Grad
         let unmeasured = shared || (!row.fill && outlined);
         let before = match before_effects(place, effects, row.effects) {
             Some(before) if look.framed && before.object_turned => return GradientPlaces::Unknown,
+            None if look.framed && effects.iter().any(transforms) => return GradientPlaces::Unknown,
             Some(before) if !(unmeasured && before.turned) => {
                 if places.len() > 1 {
                     boxes.push(bounds(&place.painted, before.back));
@@ -467,6 +468,12 @@ mod tests {
             let starts: Vec<f64> = at.iter().map(|g| g.geom.unwrap().start.x).collect();
             assert!(matches!(starts.as_slice(), [x] if (x + 30.0).abs() < 1e-9), "{starts:?}");
         }
+        // A Transform that scales too far down to be taken back leaves a fill's gradient at the look's place.
+        let (look, shrunk) = (both(&[fill(0.0)]), fx(serde_json::json!({"scaleH": 5.0, "scaleV": 5.0})));
+        let rows = [GradientRow { fill: true, shown: true, effects: &[] }];
+        let places = |framed: bool| type_gradient_places(GradientLook { framed, ..whole(&look) }, &shrunk, &rows);
+        assert_eq!(places(true), GradientPlaces::Unknown);
+        assert!(matches!(places(false), GradientPlaces::At(_)));
     }
 
     /// A gradient that a Transform moved is taken back to where the type had it, on a fill and on a
