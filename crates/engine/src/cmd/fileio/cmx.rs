@@ -367,18 +367,26 @@ mod tests {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
         s.execute("shape.rectangle", &json!({"x": 10, "y": 0, "width": 40, "height": 30})).unwrap();
-        for (side, opens, changed) in [(0.5, 1.0, true), (300.0, 300.0, false), (200_000.0, 163_830.0, true)] {
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+        for (size, opens, short, long) in [
+            ((200.0, 300.0), (200.0, 300.0), false, false),
+            ((200.0, 0.5), (200.0, 1.0), true, false),
+            ((200_000.0, 300.0), (163_830.0, 300.0), false, true),
+            ((0.5, 200_000.0), (1.0, 163_830.0), true, true),
+        ] {
             let mut doc = Document::clone(&s.doc().unwrap().doc);
             let rect = &mut doc.artboards[0].rect;
-            rect.y1 = rect.y0 + side;
+            (rect.x1, rect.y1) = (rect.x0 + size.0, rect.y0 + size.1);
             let enc = encode(&doc, format("cmx").unwrap(), &json!({}), None).unwrap();
-            assert_eq!(enc.warnings.iter().any(|w| w == PAGES_RESIZED), changed, "{side} pt: {:?}", enc.warnings);
+            assert_eq!(enc.warnings.iter().any(|w| w == PAGES_RESIZED), short || long, "{size:?}: {:?}", enc.warnings);
             let [(_, bytes)] = enc.files.as_slice() else { panic!("{} files", enc.files.len()) };
             let pages = craft_cdr::read_cmx(bytes, Limits::default()).unwrap().pages;
-            assert!(pages[0].size.is_some_and(|(_, h)| (h - side).abs() < 1e-3), "{:?}", pages[0].size);
+            assert!(pages[0].size.is_some_and(|held| near(held, size)), "{size:?}: {:?}", pages[0].size);
             let (opened, warnings) = cdr::import_cmx(bytes).unwrap();
-            assert!((opened.artboards[0].rect.height() - opens).abs() < 1e-3, "{side} pt: {:?}", opened.artboards[0].rect);
-            assert_eq!(warnings.len(), usize::from(changed), "{side} pt: {warnings:?}");
+            let board = opened.artboards[0].rect;
+            assert!(near((board.width(), board.height()), opens), "{size:?}: {board:?}");
+            let named = |what: &str| warnings.iter().any(|w| w.contains(what));
+            assert_eq!((named("shorter than 1 pt"), named("longer than 163,830 pt")), (short, long), "{size:?}: {warnings:?}");
         }
     }
 

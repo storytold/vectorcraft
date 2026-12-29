@@ -362,7 +362,7 @@ pub struct CmxPages {
 /// file will hold: no hidden layers, and only curves and groups of curves. This frees its art.
 pub fn cmx_pages_opened(mut d: cd::Drawing) -> CmxPages {
     // The rounded widths of many pages can add up to more than the document has room for.
-    for (w, h) in d.pages.iter_mut().filter_map(|p| p.size.as_mut()) {
+    for (w, h) in d.pages.iter_mut().filter_map(|p| p.size.as_mut()).chain(d.page_size.as_mut()) {
         (*w, *h) = (as_written(*w), as_written(*h));
     }
     // The import of the pages without their art finds a page that has no place here.
