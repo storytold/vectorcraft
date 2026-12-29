@@ -11297,6 +11297,53 @@ fn a_warped_image_in_a_group_adds_no_shape() {
     assert!(member_leaves(Some(&doc), &edited, None).iter().any(|l| l.id == NodeId(4)));
 }
 
+/// A distorted image in a live object adds no shape to what the own fill of a group around it paints, as an
+/// image beside it adds none. In a clipping path its outline is part of the region.
+#[test]
+fn a_distorted_image_in_a_live_object_adds_no_shape_to_a_groups_fill() {
+    let doc = Document::new(100.0, 100.0);
+    let square = sq(2, 5.0, Color::BLACK);
+    let shapes = |members: Vec<Arc<Node>>| member_shapes(Some(&doc), &Node::group(NodeId(40), members)).len();
+    let live = || Arc::new(one_cell((*crate::tests::distorted_warp_test_image(3)).clone()));
+    assert_eq!(shapes(vec![square.clone(), live()]), 1);
+    assert_eq!(shapes(vec![square.clone(), Arc::new(one_cell((*square).clone()))]), 2, "the shapes in a live object count");
+    assert_eq!(in_region(true, || shapes(vec![square.clone(), live()])), 2, "a clipping path");
+}
+
+/// The own fill of a group with a geometry effect paints the same shapes with and without an image in the
+/// group, distorted or not. The square covers the image, so the effects reshape it alike in both.
+#[test]
+fn an_image_in_a_group_with_an_effect_adds_no_shape_to_the_groups_fill() {
+    let doc = Document::new(100.0, 100.0);
+    let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(-10.0, -10.0, 60.0, 50.0)), black()));
+    // The boxes of the paths that the fill of the group paints, which have the group's id.
+    let painted = |members: Vec<Arc<Node>>, e: &Effect| {
+        let mut group = Node::group(NodeId(40), members);
+        group.appearance = black().into();
+        let art = evaluate_container(Some(&doc), &with_effect(group, e.clone())).unwrap();
+        let mut boxes = vec![];
+        art.walk(&mut |c| {
+            if c.id == NodeId(40) && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                boxes.push(c.geometric_bounds().unwrap());
+            }
+        });
+        boxes
+    };
+    for e in [
+        effect("distort.transform", serde_json::json!({"moveV": 4})),
+        effect("distort.transform", serde_json::json!({"moveV": 4, "copies": 1})),
+        effect("warp.arc", serde_json::json!({"bend": 50})),
+    ] {
+        let want = painted(vec![square.clone()], &e);
+        assert!(!want.is_empty());
+        for image in [crate::tests::warp_test_image(3), crate::tests::distorted_warp_test_image(3)] {
+            let what = format!("{} {}, distorted: {}", e.id, e.params, image.is_distorted_image());
+            assert_eq!(painted(vec![square.clone(), image], &e), want, "{what}");
+        }
+    }
+}
+
 /// Expanded pieces of a warped image that a clipping path unites with a Pathfinder effect are still the
 /// region it clips to.
 #[test]

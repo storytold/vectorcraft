@@ -26,8 +26,8 @@ use crate::distort::TransformOptions;
 use crate::geometry::Budget;
 use crate::reshape::{
     ReshapedInstances, applied_own_effects, art_cost, art_stage_maps_within, as_art, copied_container_raster_at, has_own_effects_art,
-    has_painted_type_frame, has_transform_art, image_alone, keep_outlined_stroke, later_effects_of, leaf_geometry, only_path, places_art_images,
-    places_no_image, places_own_image, reshape_path_alone,
+    has_painted_type_frame, has_transform_art, image_alone, keep_outlined_stroke, later_effects_of, leaf_geometry, only_path, own_image_group,
+    places_art_images, places_no_image, places_own_image, reshape_path_alone,
 };
 
 /// The hidden effect that holds a path's image map and the index of its image in [`Placement`]. No pass
@@ -180,7 +180,8 @@ pub(crate) fn without_places<T>(f: impl FnOnce() -> T) -> T {
 /// made of one that an earlier Transform effect places once, the path has the effects of both. Type whose
 /// outlines make one path ([`type_path`]) is drawn as that path. Other type, placed images and symbol
 /// instances without an opacity mask are drawn as themselves, with Transform effects after their own, when
-/// the groups around them have Transform effects only ([`own_images`]). Under other effects they are as in
+/// the groups around them have Transform effects only ([`own_images`]). Raster effects that they list after
+/// their own Transform effects are then on a group around them. Under other effects they are as in
 /// [`crate::evaluate_container`], and so are live objects, the pieces of a Pathfinder effect, opacity masks,
 /// paths with a geometry effect on a fill or stroke that they do not place an image of, paths whose image
 /// holds several others, and objects whose own placement flattens a path or exceeds [`MAX_IMAGES`].
@@ -482,6 +483,20 @@ pub(crate) fn own_images(doc: Option<&Document>, n: &Node, room: impl FnOnce() -
     (!maps.is_empty() && maps.iter().all(|m| m.determinant().abs() > 1e-12)).then_some(maps.len())
 }
 
+/// For type, placed image or symbol instance `n` with raster effects after the Transform effects that place
+/// its Rasterize image, the group that has those raster effects ([`own_image_group`]) and the member of it
+/// that places the image: `n` with the effects before them. `None` when `n` has no such raster effects, and
+/// where [`own_images`] places none for it.
+pub(crate) fn group_around_image(n: &Node) -> Option<(Node, Arc<Node>)> {
+    if !keeps_places() || ReshapedInstances::on() || !places_art_images(n) || n.extras().mask.is_some() {
+        return None;
+    }
+    let group = own_image_group(n)?;
+    let [image] = group.children()?.as_slice() else { return None };
+    let image = image.clone();
+    Some((group, image))
+}
+
 /// Name a place for `art`, the art of `n` with its own effects, made without places, when `n` places
 /// `images` images ([`own_images`]). The Transform effects around it move that art, and
 /// [`drawn_container`] then gives `n` itself, with Transform effects that take its images as far.
@@ -618,16 +633,26 @@ fn type_images_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
 
 /// Mark `art` as the outlines of type `n`.
 fn mark_type_art(art: &mut Node, n: &Node) {
+    art.extras_mut().type_outlines = true;
+    raise_with(art, n);
+}
+
+/// Raise `art`, the art of `n`, in an Intertwine group where `n` is raised.
+fn raise_with(art: &mut Node, n: &Node) {
     let mut extras = art.extras_mut();
-    extras.type_outlines = true;
-    // An object in an Intertwine group is raised with its art.
     (extras.intertwine, extras.intertwine_tiers) = (n.extras().intertwine.clone(), n.extras().intertwine_tiers.clone());
 }
 
 /// The outlines of type `n` with its own effects, which name a place for the type itself
 /// ([`name_own_images`]). `None` when `n` places no image that the effects around it only move
-/// ([`own_images`]).
+/// ([`own_images`]). When raster effects are listed after the Transform effects that place it, those
+/// outlines are in a group that has these raster effects ([`group_around_image`]).
 fn own_images_type_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    if let Some((mut group, image)) = group_around_image(n) {
+        *group.children_mut()? = vec![Arc::new(own_images_type_art(doc, &image)?)];
+        raise_with(&mut group, n);
+        return Some(group);
+    }
     let images = own_images(doc, n, || true)?;
     let before = n.count_with_masks();
     let added = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before));
@@ -1485,17 +1510,20 @@ mod tests {
 
     /// In groups with Transform effects only, a placed image and a symbol instance whose own Transform
     /// effect turns their Rasterize image stay what they are, with that image moved as the groups move
-    /// it, and each copy that a group makes has its own.
+    /// it, and each copy that a group makes has its own. A shadow listed after the own Transform effect is on
+    /// a group around the image.
     #[test]
     fn placed_images_and_instances_keep_the_place_of_their_image_in_a_moving_group() {
         let (doc, members) = image_and_instance(&json!({"rotate": 30}));
-        for member in members {
+        let shadow = fx("stylize.dropShadow", json!({"x": 3, "y": 1, "blur": 2}));
+        for (member, shadowed) in members.iter().flat_map(|member| [(member, false), (member, true)]) {
             for (own, nested, want) in [
                 (json!({"moveH": 5}), false, vec![5.0]),
                 (json!({"moveH": 5}), true, vec![7.0]),
                 (json!({"moveH": 5, "copies": 2}), false, vec![10.0, 5.0, 0.0]),
             ] {
                 let mut n = member.clone();
+                n.appearance.effects.extend(shadowed.then(|| shadow.clone()));
                 if nested {
                     n = Node::group(NodeId(3), vec![Arc::new(n)]);
                     n.appearance.effects = vec![transform(json!({"moveH": 2}))];
@@ -1504,10 +1532,15 @@ mod tests {
                 g.appearance.effects = vec![transform(own.clone())];
                 let art = drawn_container(Some(&doc), &g).unwrap();
                 let made = carrying(&art, crate::RASTERIZE);
-                assert_eq!(made.len(), want.len(), "{own}, nested {nested}");
+                assert_eq!(made.len(), want.len(), "{own}, nested {nested}, shadow {shadowed}");
+                let around = carrying(&art, "stylize.dropShadow");
+                assert_eq!(around.len(), if shadowed { want.len() } else { 0 }, "{own}, nested {nested}");
+                for group in around {
+                    assert_eq!((ids(group), carrying(group, crate::RASTERIZE).len()), (vec!["stylize.dropShadow"], 1), "{own}, nested {nested}");
+                }
                 for (made, want) in made.iter().zip(want) {
                     assert_eq!(made.kind, member.kind, "{own}, nested {nested}");
-                    assert_near(moved_since(made, &member) * craft_geom::Point::ORIGIN, (want, 0.0), "the move of the groups");
+                    assert_near(moved_since(made, member) * craft_geom::Point::ORIGIN, (want, 0.0), "the move of the groups");
                 }
                 assert_eq!(carrying(&art, PLACED).len(), 0, "{own}, nested {nested}: no place is left named");
             }
@@ -1545,8 +1578,10 @@ mod tests {
         text.xf = Affine::scale_non_uniform(2.0, 1.0);
         text.runs[0].style.stroke = blue.clone();
         text.runs[0].style.stroke_width = 2.0;
+        let shadowed = list(0).into_iter().chain([fx("stylize.dropShadow", json!({"x": 3, "y": 1, "blur": 2}))]).collect();
         let cases = [
             ("a stroke of stretched type", stretched),
+            ("a shadow after the Transform effect", typed(&[("H", red.clone()), ("I", blue.clone())], shadowed)),
             ("two fills", typed(&[("H", red.clone()), ("I", blue)], list(0))),
             ("two runs with one fill", typed(&[("H", red.clone()), ("I", red.clone())], list(0))),
             ("an unpainted letter between two", typed(&[("H", red.clone()), ("I", Paint::None), ("H", red.clone())], list(0))),
@@ -1565,12 +1600,17 @@ mod tests {
                 let [path, letters] = images.as_slice() else { panic!("{what}: {} images", images.len()) };
                 assert_eq!((path.id, ids(path)), (NodeId(4), vec![crate::RASTERIZE, "distort.transform"]), "{what}");
                 assert_eq!(letters.id, NodeId(1), "{what}");
+                // The raster effects after the Transform effect: around the image, or with it in one list.
+                let after = ids(&n).split_off(2);
+                assert_eq!(carrying(&art, "stylize.dropShadow").len(), after.len(), "{what}: moves {moves}");
                 if moves && what != "too many copies" {
+                    let mut placing = n.clone();
+                    placing.appearance.effects.truncate(2);
                     assert_eq!(letters.kind, n.kind, "{what}");
-                    assert_near(moved_since(letters, &n) * craft_geom::Point::ORIGIN, (5.0, 0.0), what);
+                    assert_near(moved_since(letters, &placing) * craft_geom::Point::ORIGIN, (5.0, 0.0), what);
                 } else {
                     assert!(matches!(letters.kind, NodeKind::Group { .. }), "{what}: moves {moves}");
-                    assert_eq!(ids(letters), [crate::RASTERIZE], "{what}: moves {moves}");
+                    assert_eq!(ids(letters), [vec![crate::RASTERIZE], after].concat(), "{what}: moves {moves}");
                 }
             }
         }
