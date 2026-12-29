@@ -202,12 +202,13 @@ impl Libraries {
         }
     }
 
-    /// Claims by linked file name, in lowercase, and whether every library file could be listed and read.
-    /// Leave out the library `but`.
-    fn files_named(&self, but: Option<&str>) -> (FileClaims, bool) {
+    /// Claims by linked file name, in lowercase, and the first library file that could not be read, or the
+    /// library folder when it could not be listed. Leave out the library `but`.
+    fn files_named(&self, but: Option<&str>) -> (FileClaims, Option<String>) {
         let mut named = FileClaims::new();
-        let Some((paths, listed)) = self.dir.as_deref().map(library_paths) else { return (named, true) };
-        let mut all_read = listed.is_ok();
+        let Some(dir) = self.dir.as_deref() else { return (named, None) };
+        let (paths, listed) = library_paths(dir);
+        let mut unread = listed.is_err().then(|| dir.to_string());
         for path in paths {
             let id = stem_of(&path);
             if but == Some(id.as_str()) {
@@ -215,10 +216,10 @@ impl Libraries {
             }
             match read_library(&path) {
                 Some(lib) => lib.add_claims(&id, &mut named),
-                None => all_read = false,
+                None => _ = unread.get_or_insert(path),
             }
         }
-        (named, all_read)
+        (named, unread)
     }
 
     /// Read library `id` and refresh its linked files here. When its file is gone, keep links nobody else
@@ -282,12 +283,18 @@ impl Libraries {
             .collect()
     }
 
-    /// Record a count above every claim to each file being moved, including unfinished moves.
+    /// Record a count above every claim to each file being moved, including unfinished moves. It is an error while a
+    /// library file can't be read, since a higher count in it would win once the file can be read again.
     pub(super) fn next_link_moves(&self, from: &str, source: &Library, files: &[String]) -> Result<BTreeMap<String, LinkMove>> {
         if files.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let (named, _) = self.files_named(None);
+        let (named, unread) = self.files_named(None);
+        if let Some(path) = unread {
+            return Err(EngineError::Other(format!(
+                "a graphic that is placed linked can't be moved to another library while `{path}` can't be read"
+            )));
+        }
         files
             .iter()
             .map(|file| {
@@ -354,8 +361,8 @@ impl Libraries {
         if files.is_empty() {
             return vec![];
         }
-        let (named, all_read) = self.files_named(None);
-        if !all_read {
+        let (named, unread) = self.files_named(None);
+        if unread.is_some() {
             let why = "links to the deleted graphics still show their art: the linked files are kept while the library folder, or a library file that may name them, can't be read";
             return vec![why.into()];
         }
@@ -682,7 +689,7 @@ mod tests {
         std::fs::write(&file, b"").unwrap();
         for (path, kept) in [(file, true), (dir.join("missing"), false)] {
             let libraries = Libraries { dir: Some(path.to_string_lossy().into_owned()), ..Default::default() };
-            assert_eq!(libraries.files_named(None).1, !kept);
+            assert_eq!(libraries.files_named(None).1, libraries.dir.clone().filter(|_| kept));
             assert_eq!(libraries.discard_linked(vec!["Logo-1.vectorcraft".into()]).len(), usize::from(kept));
         }
     }

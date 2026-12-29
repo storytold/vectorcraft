@@ -1229,14 +1229,20 @@ fn read_library(path: &str) -> Option<Library> {
     Some(lib)
 }
 
-/// The library files in folder `dir`. Of a file and the symbolic links to it only one is listed, the
-/// file itself when it is there: two libraries kept in one file would undo each other's changes. With an
-/// error some may be missing, as in [`library_entries`].
+/// The library files in folder `dir`, without folders and devices that have a library's extension. Of a
+/// file and the symbolic links to it only one is listed, the file itself when it is there: two libraries
+/// kept in one file would undo each other's changes. With an error some may be missing, as in
+/// [`library_entries`].
 #[cfg(not(target_arch = "wasm32"))]
 fn library_paths(dir: &str) -> (Vec<String>, std::io::Result<()>) {
     let (mut v, listed) = library_entries(std::path::Path::new(dir));
     let mut files = HashSet::new();
-    v.retain(|(_, path)| std::fs::canonicalize(path).map_or(true, |file| files.insert(file)));
+    v.retain(|(_, path)| {
+        std::fs::canonicalize(path).map_or(true, |file| {
+            // One whose kind can't be read is listed: it may be a library.
+            std::fs::metadata(&file).map_or(true, |m| m.is_file()) && files.insert(file)
+        })
+    });
     (v.into_iter().map(|(_, path)| path).collect(), listed)
 }
 
@@ -1482,7 +1488,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); a graphic that is placed linked can't be moved while the library folder or a library file in it can't be read; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             move_items
         ),

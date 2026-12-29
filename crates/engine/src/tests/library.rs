@@ -286,6 +286,33 @@ fn an_exhausted_link_move_count_leaves_both_libraries_unchanged() {
     assert_eq!(std::fs::read(&unloaded).unwrap(), bytes);
 }
 
+/// A library file that can't be read can hold a higher count. A linked graphic stays until the file can be read or
+/// is gone, and nothing is written; other items move.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_linked_graphic_does_not_move_while_a_library_file_cannot_be_read() {
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-move-unread");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let id = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 0, "width": 10, "height": 30}))["id"].clone();
+    let plain = run(&mut s, "library.add", json!({"library": "Zulu", "kind": "graphic", "ids": [id]}))["id"].clone();
+    let paths = [dir.join("Zulu.vclibrary"), dir.join("Alpha.vclibrary")];
+    let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+    let unread = dir.join("Unread.vclibrary");
+    std::fs::write(&unread, b"not a library").unwrap();
+    // A folder is no library, whatever its name.
+    std::fs::create_dir(dir.join("Backup.vclibrary")).unwrap();
+
+    let moving = |item: &Value| json!({"library": "Zulu", "items": [{"kind": "graphic", "item": item}], "to": "Alpha"});
+    let error = s.execute("library.moveItems", &moving(&json!(g))).unwrap_err().to_string();
+    assert!(error.contains("Unread.vclibrary` can't be read"), "{error}");
+    assert_eq!(paths.map(|path| std::fs::read(path).unwrap()), before);
+    run(&mut s, "library.moveItems", moving(&plain));
+
+    std::fs::remove_file(&unread).unwrap();
+    run(&mut s, "library.moveItems", moving(&json!(g)));
+    assert_eq!(s.linked_graphic(&file).unwrap().unwrap().library, "Alpha");
+}
+
 /// A save whose linked file is overwritten only in part warns that the file is damaged, and a save without
 /// changes writes it whole.
 #[cfg(not(target_arch = "wasm32"))]
