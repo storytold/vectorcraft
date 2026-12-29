@@ -123,6 +123,27 @@ impl Place {
         self.to_rel * Point::new(x as f64 + 0.5, y as f64 + 0.5)
     }
 
+    /// What pixel (`x`, `y`) shows of `field`, random values around 0 for the cells of a grid of
+    /// points. A pixel up to a point in size shows the cell at its centre. A larger one shows about
+    /// the mean of the cells it covers: that of up to 25 samples spread over it, made fainter past
+    /// four points as the mean of more cells would be.
+    pub(super) fn evened(&self, x: usize, y: usize, field: impl Fn(i64, i64) -> f64) -> f64 {
+        let at = |dx: f64, dy: f64| {
+            let q = self.to_rel * Point::new(x as f64 + dx, y as f64 + dy);
+            cell(q.x).zip(cell(q.y)).map_or(0.0, |(i, j)| field(i, j))
+        };
+        let mean = |side: u32| {
+            let step = |n: u32| (f64::from(n) + 0.5) / f64::from(side);
+            (0..side * side).map(|n| at(step(n % side), step(n / side))).sum::<f64>() / f64::from(side * side)
+        };
+        // Between two whole sizes it blends their means, so the grain doesn't jump as a view zooms.
+        let size = self.px.clamp(1.0, 4.0);
+        let (side, between) = (size as u32, size.fract());
+        let shown = mean(side);
+        let shown = if between > 0.0 { shown + (mean(side + 1) - shown) * between } else { shown };
+        shown / (0.25 * self.px).max(1.0)
+    }
+
     /// The index of the pixel holding point `p`; `None` outside the raster.
     pub(super) fn index(&self, p: Point) -> Option<usize> {
         let q = self.to_px * p;
