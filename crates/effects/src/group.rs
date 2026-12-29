@@ -4410,6 +4410,30 @@ fn charge_paint_rows(n: &Node, keep: fn(&AppearanceItem) -> bool, shapes: usize,
     vectorcraft_doc::live::charge_generated(nodes)
 }
 
+thread_local! {
+    /// How many [`PaintRows`] are held.
+    static PAINT_ROWS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// While held, the art that evaluating a group or layer on this thread makes of each of its own fills
+/// and strokes is marked with that group or layer ([`vectorcraft_doc::NodeExtras::paint_row_of`]). The
+/// mark stays where baking gives that art ids of its own.
+#[must_use]
+pub struct PaintRows(());
+
+impl PaintRows {
+    pub fn mark() -> Self {
+        PAINT_ROWS.set(PAINT_ROWS.get().saturating_add(1));
+        Self(())
+    }
+}
+
+impl Drop for PaintRows {
+    fn drop(&mut self) {
+        PAINT_ROWS.set(PAINT_ROWS.get().saturating_sub(1));
+    }
+}
+
 /// [`evaluate_container_carrying`] of `n` with the 3D effects that its members still have left on them.
 fn evaluated_container(
     doc: Option<&Document>,
@@ -4472,6 +4496,9 @@ fn evaluated_container(
             let sourced = items.iter().filter(|i| keep(i)).filter_map(|i| {
                 let mut art = painted(i)?;
                 crate::reshape::keep_source(&mut art, None, !i.is_fill());
+                if PAINT_ROWS.get() > 0 {
+                    art.extras_mut().paint_row_of = Some(n.id);
+                }
                 Some(Arc::new(art))
             });
             sourced.collect()

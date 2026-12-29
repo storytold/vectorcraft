@@ -3749,7 +3749,8 @@ source holds nothing else is left out too, unless the repeat has one of these ef
 boundary's effects, colors its copies so that they draw, or is in a layer or group whose own fill or stroke paints. By the same
 rule, an HP-GL plot is measured without clip groups, clipping layers, blends, envelopes, Intertwine groups and placed files that
 hold nothing else. A blend is still measured when a hidden key has a fill, a stroke or an effect, which its steps can show, and so
-is a placed file whose art has a symbol instance, another placed file, a brushed stroke or an effect. A group in the art of a
+is a placed file whose art has a symbol instance, another placed file, a brushed stroke, an effect on one of its objects, or a
+geometry, Pathfinder, 3D, Crop Marks or Vector Halftone effect on a group or layer. A group in the art of a
 symbol whose own fill or stroke paints, or that has a geometry, Pathfinder, 3D, Crop Marks or Vector Halftone effect, is
 measured with all it holds, except as Don't Fill Open Paths changes it above. In the art of a dynamic
 symbol, an object that an instance's fill, stroke or opacity makes the plot draw is measured. The art of an instance
@@ -24443,8 +24444,8 @@ limits of one 4 MB part and needs more memory than is free is refused with an er
 a filled shape is its closed outline, also when a stroke gives its color, and a stroked path is its center line, so
 fills, stroke widths, dashes, brushes and arrowheads are not painted. The fills and strokes of a group or layer draw
 the outline of each member once as well, in the color of the top stroke, or of the top fill when no stroke paints, and
-closed where they have a fill. A fill or stroke whose own effect changes its outline is drawn too, and the groups that
-the steps of a blend make draw one outline for each of their fills and strokes. Type is drawn as its glyph outlines, also where
+closed where they have a fill. Where the own effect of a fill or stroke changes the outline of a member, that outline is
+drawn too. The groups that the steps of a blend make can draw one outline for each of their fills and strokes. Type is drawn as its glyph outlines, also where
 its frame or path lies off the artboard and its glyphs reach the artboard, and a gradient mesh as its outline, also
 inside a blend (a mesh whose every point is at 0% opacity draws nothing). An envelope off the artboard that enlarges the
 type in it can be left out even where that type reaches the artboard. A symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.

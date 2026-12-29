@@ -694,7 +694,8 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
     let (doc, used) = (with_used.as_ref().unwrap_or(doc), used.unwrap_or_default());
     let with_copies = with_placed_copies(doc, &brushes, left_out, &used);
     let doc = with_copies.as_ref().unwrap_or(doc);
-    let left_out = &|n: &Node| left_out(n) || (objects && placed_file_left_out(doc, &brushes, n, left_out));
+    let files = FileArt::default();
+    let left_out = &|n: &Node| left_out(n) || (objects && placed_file_left_out(doc, &brushes, n, left_out, &files));
     let separator = free_separator(doc);
     let is_used = |name: &str| used.contains(name) || name.rsplit_once(separator.as_str()).is_some_and(|(base, _)| used.contains(base));
     // The symbols instances show (the first of each name).
@@ -808,7 +809,13 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
             let changed = changed_clip_groups(&s.art, *c);
             let picked_object = |n: &Node| picks(n, &changed);
             let picked: &dyn Fn(&Node) -> bool = if layers_only { &picked_layer } else { &picked_object };
-            without_nodes(src, &brushes, &s.art, picked, MemberUse::Nothing, *c, &mut Vec::new()).map(|art| (*i, art))
+            let art = without_nodes(src, &brushes, &s.art, picked, MemberUse::Nothing, *c, &mut Vec::new());
+            // An instance's changes can paint what a clipping layer holds.
+            let clipping = (objects && !layers_only && c.is_none_or(<[_]>::is_empty))
+                .then(|| hidden_clipping_layers(src, &brushes, std::slice::from_ref(art.as_ref().unwrap_or(&s.art)), &nothing_left))
+                .flatten()
+                .and_then(|mut art| art.pop());
+            clipping.or(art).map(|art| (*i, art))
         })
         .collect();
     let copy = |symbol: &str| format!("{symbol}{separator}placed");
@@ -1618,26 +1625,46 @@ fn step_can_show(n: &Node, empty: &HashSet<&str>) -> bool {
             | NodeKind::Blend { children, .. }
             | NodeKind::Envelope { content: children, .. }
             | NodeKind::Intertwine { children } => children.iter().any(|c| step_can_show(c, empty)),
+            NodeKind::Mesh(m) => m.points.iter().any(|p| p.opacity > 0.0),
             _ => true,
         }
 }
 
+/// The art of the placed files looked at, by its address, and whether [`placed_file_left_out`] finds
+/// nothing in it that draws. The art is held so that its address stays its own.
+type FileArt = std::cell::RefCell<HashMap<*const Node, (Arc<Node>, bool)>>;
+
 /// Whether `n` is a placed file whose art `left_out` leaves nothing of, without an effect or paint of its
 /// own that draws ([`has_effects`]). A file that `doc` does not hold, or only the preview of, counts as
-/// drawn, and so does one with a symbol instance, another placed file, a visible brushed stroke or a
-/// visible effect: what those draw depends on the file. Brushed strokes count anywhere in the art,
-/// including on type paths.
-fn placed_file_left_out(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node, left_out: &dyn Fn(&Node) -> bool) -> bool {
+/// drawn, and so does one with a symbol instance, another placed file or a visible brushed stroke: what
+/// those draw depends on the file. A visible effect counts as drawn on an object, and on a group or
+/// layer when it draws with the members ([`has_effects`]), which raster effects and color adjustments do
+/// not. Brushed strokes count anywhere in the art, including on type paths. `files` keeps the answer for
+/// the art of each file.
+fn placed_file_left_out(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Node,
+    left_out: &dyn Fn(&Node) -> bool,
+    files: &FileArt,
+) -> bool {
     let NodeKind::PlacedDocument(p) = &n.kind else { return false };
     if has_effects(doc, brushes, n) {
         return false;
     }
     let Some(read) = p.art_read(Some(doc)).0.filter(|read| !read.is_preview()) else { return false };
     let art = read.shown_art();
-    let picked = &|n: &Node| left_out(n) && !n.appearance.effects.iter().any(|e| e.visible);
-    if !all_left_out(doc, brushes, art, picked, &HashSet::new(), None, &mut Vec::new()) {
-        return false;
+    if let Some((_, nothing)) = files.borrow().get(&Arc::as_ptr(art)) {
+        return *nothing;
     }
+    let picked = &|n: &Node| left_out(n) && !n.appearance.effects.iter().any(|e| e.visible);
+    let nothing = all_left_out(doc, brushes, art, picked, &HashSet::new(), None, &mut Vec::new()) && !holds_brushed_stroke(art);
+    files.borrow_mut().insert(Arc::as_ptr(art), (art.clone(), nothing));
+    nothing
+}
+
+/// Whether `art` holds a visible brushed stroke, on an object or on the path of type.
+fn holds_brushed_stroke(art: &Node) -> bool {
     let mut brushed = false;
     art.walk(&mut |n| {
         brushed = brushed
@@ -1646,12 +1673,12 @@ fn placed_file_left_out(doc: &Document, brushes: &vectorcraft_brush::BrushLookup
                 a.items.iter().any(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()))
             }));
     });
-    !brushed
+    brushed
 }
 
-/// `layers` with the visible clipping layers that `nothing_left` finds nothing in hidden, in layers that
-/// neither clip nor draw with their members, at any depth; `None` when there are none. A clipping layer
-/// is measured by its clipping path, whatever it clips.
+/// `layers`, or the art of a symbol, with the visible clipping layers that `nothing_left` finds nothing in
+/// hidden and emptied, in layers and groups that neither clip nor draw with their members, at any depth;
+/// `None` when there are none. A clipping layer is measured by its clipping path, whatever it clips.
 fn hidden_clipping_layers(
     doc: &Document,
     brushes: &vectorcraft_brush::BrushLookup,
@@ -1660,14 +1687,17 @@ fn hidden_clipping_layers(
 ) -> Option<Vec<Arc<Node>>> {
     let mut out: Option<Vec<Arc<Node>>> = None;
     for (i, l) in layers.iter().enumerate().filter(|(_, l)| l.visible) {
-        let NodeKind::Layer { children, clip, .. } = &l.kind else { continue };
+        let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &l.kind else { continue };
         let new = if *clip {
-            nothing_left(l).then(|| {
+            (l.is_layer() && nothing_left(l)).then(|| {
                 let mut n = (**l).clone();
                 n.visible = false;
+                if let Some(children) = n.children_mut() {
+                    children.clear();
+                }
                 n
             })
-        } else if has_effects(doc, brushes, l) {
+        } else if l.extras().shaper.is_some() || has_effects(doc, brushes, l) {
             None
         } else {
             hidden_clipping_layers(doc, brushes, children, nothing_left).map(|members| {

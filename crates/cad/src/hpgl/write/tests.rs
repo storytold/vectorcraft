@@ -2305,6 +2305,15 @@ fn an_object_s_own_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         n.appearance.effects.push(shadow(10.0));
         n
     };
+    // Type in a frame that ends at `x`. The stroke of the frame has a shadow 10 pt to the right.
+    let framed_type = |x: f64| {
+        let mut frame = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        frame.effects.push(shadow(10.0));
+        let mut area = TextObject::point(Point::ZERO, "O", CharStyle { size: 8.0, ..CharStyle::default() });
+        area.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(x - 40.0, 30.0, x, 60.0)) };
+        area.type_path_paint = Some(Box::new(frame));
+        Node::new(vectorcraft_doc::NodeId(900), NodeKind::Text(Box::new(area)))
+    };
     // A square right of the artboard with a fill and a stroke. Its fill has a shadow to the left, or its
     // stroke. It is a clipping path or an object of its own.
     let square = |fill: bool, clips: bool| {
@@ -2347,6 +2356,8 @@ fn an_object_s_own_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         ),
         ("symbol art near the artboard", symbol_doc(shadowed(&mut Document::new(200.0, 100.0), -8.0), |_| {}), true),
         ("symbol art farther off", symbol_doc(shadowed(&mut Document::new(200.0, 100.0), -60.0), |_| {}), false),
+        ("symbol art of type whose frame has the shadow", symbol_doc(framed_type(-8.0), |_| {}), true),
+        ("symbol art of type whose frame has the shadow farther off", symbol_doc(framed_type(-160.0), |_| {}), false),
         (
             "an instance near the artboard",
             symbol_doc(shadowed(&mut Document::new(200.0, 100.0), -18.0), |n| n.appearance.effects.push(shadow(10.0))),
@@ -2458,9 +2469,54 @@ fn the_fills_and_strokes_of_a_group_plot_each_outline_once() {
     }
 }
 
+/// Round Corners on the upper of two strokes changes the outline of a square member and leaves a line
+/// and a member of two lines as they are: the lower stroke draws the square alone.
+#[test]
+fn an_effect_that_changes_one_member_leaves_the_outlines_of_the_others_drawn_once() {
+    let mut two = line((10.0, 60.0), (90.0, 60.0));
+    two.subpaths.extend(line((10.0, 70.0), (90.0, 70.0)).subpaths);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), 1.0);
+    let mut upper = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 255, 0)), 1.0);
+    let params = serde_json::json!({ "radius": 5.0 });
+    upper.stroke_mut().unwrap().effects.push(vectorcraft_doc::Effect { id: "stylize.roundCorners".into(), params, visible: true });
+    look.items.extend(upper.items.into_iter().filter(|i| !i.is_fill()));
+    let d = doc_with(|d| {
+        let members = [rect(10.0, 10.0, 40.0, 40.0), line((10.0, 50.0), (90.0, 50.0)), two];
+        let members = members.map(|p| Arc::new(Node::path(d.alloc_id(), p, Appearance::default())));
+        let mut group = Node::group(d.alloc_id(), members.to_vec());
+        group.appearance = look.into();
+        vec![group]
+    });
+    let out = plot(&d, &opts(&d));
+    let lines = polylines_of(&text(&out));
+    assert_eq!(out.pens, [[255, 0, 0], [0, 255, 0]]);
+    // The first pen draws the square, and the second the rounded square and the three lines.
+    assert_eq!(lines.iter().map(|l| l.len() == 2).collect::<Vec<_>>(), [false, false, true, true, true], "{lines:?}");
+}
+
+/// Two equal strokes of a clip group that holds only its clipping path draw the outline of that path once.
+#[test]
+fn equal_strokes_of_a_group_that_holds_only_its_clipping_path_draw_once() {
+    for strokes in [1, 2] {
+        let d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::default());
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+            group.set_clips(true);
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let stroke = look.items.iter().find(|i| !i.is_fill()).unwrap();
+            group.appearance.items.extend(std::iter::repeat_n(stroke.clone(), strokes));
+            vec![group]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(polylines_of(&text(&out)).len(), 1, "{strokes} strokes: {}", text(&out));
+    }
+}
+
+/// The comparison of outlines stops after 100 different ones: two equal strokes left after that are both
+/// drawn, with a warning.
 #[test]
 fn the_outline_comparison_limit_warns_when_two_pieces_are_left() {
-    for (count, warned) in [(102, true), (3, false)] {
+    for (count, warned, drawn) in [(102, true, 102), (3, false, 2)] {
         let d = doc_with(|d| {
             let member = Node::path(d.alloc_id(), rect(10.0, 10.0, 20.0, 20.0), Appearance::default());
             let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
@@ -2479,6 +2535,7 @@ fn the_outline_comparison_limit_warns_when_two_pieces_are_left() {
         });
         let out = plot(&d, &opts(&d));
         assert_eq!(out.warnings.iter().any(|w| w == OUTLINE_WORK), warned, "{count} strokes: {:?}", out.warnings);
+        assert_eq!(polylines_of(&text(&out)).len(), drawn, "{count} strokes");
     }
 }
 

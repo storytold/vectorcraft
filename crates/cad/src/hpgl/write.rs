@@ -267,6 +267,7 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
     let tolerance = opts.tolerance;
     // The pen draws along each path once, for its fill and its stroke together.
     let _shapes = vectorcraft_effects::TypeOnOnePath::enter();
+    let _rows = vectorcraft_effects::PaintRows::mark();
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
     let mut left_out = LeftOut::in_layers(doc);
@@ -656,6 +657,8 @@ struct Walk<'a> {
     /// The points and clipping work spent on outlines that another fill or stroke of their group draws
     /// ([`Walk::members`]), which do not come off the plot's.
     covered: (usize, u64),
+    /// The paths that share their outlines in the group or layer around the current object.
+    rows: own_rows::Rows,
     warnings: Vec<String>,
     nest: u32,
     /// Objects the symbol instances written held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
@@ -741,6 +744,7 @@ impl<'a> Walk<'a> {
             points: 0,
             clip_tests: 0,
             covered: (0, 0),
+            rows: HashMap::new(),
             warnings: vec![],
             nest: 0,
             look_left: vectorcraft_effects::MAX_LOOKED_AT,
@@ -1054,7 +1058,7 @@ impl<'a> Walk<'a> {
             }
     }
 
-    /// Lies the clipping path `n` off the region, with raster effects that can paint past it?
+    /// Is the clipping path `n` off the region, with raster effects that can paint past it?
     fn spreads_from_off(&self, n: &Node) -> bool {
         self.has_spread(n) && self.reach(n).is_some_and(|b| !overlaps(b, self.region))
     }
@@ -1217,6 +1221,7 @@ impl<'a> Walk<'a> {
             NodeKind::Blend { children, .. } => children.iter().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
             NodeKind::PlacedDocument(p) if nest < MAX_NEST => self.placed_art(n, p).iter().map(|c| with_own(c, nest + 1, steps)).fold(0.0, f64::max),
             NodeKind::SymbolInstance { .. } | NodeKind::Compound { .. } => 0.0,
+            NodeKind::Text(_) => n.type_path_shape().map_or(0.0, |frame| with_own(&frame, nest, steps)),
             NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } => {
                 let clip = n.clipping_path().map_or(&[][..], std::slice::from_ref);
                 let ClipPaint { background, stroke, .. } = shown(clip).next().map(|c| c.clip_paint()).unwrap_or_default();
@@ -1494,8 +1499,11 @@ impl<'a> Walk<'a> {
         if limited {
             self.warn(OUTLINE_WORK);
         }
-        for (i, n) in members.into_iter().enumerate() {
-            match rows.get(&i) {
+        // The paths of a piece can be in groups in it. No fills or strokes are shared in those groups, so
+        // the walk of their members finds the paths here.
+        let outer = (!rows.is_empty()).then(|| std::mem::replace(&mut self.rows, rows));
+        for n in members {
+            match self.rows.get(&std::ptr::from_ref(n)).copied() {
                 None => self.node(n, false),
                 Some(own_rows::Row::Closed) => {
                     let closing = std::mem::replace(&mut self.closing, true);
@@ -1513,6 +1521,9 @@ impl<'a> Walk<'a> {
                     self.warnings.retain(|w| !new_limits.contains(&w.as_str()));
                 }
             }
+        }
+        if let Some(outer) = outer {
+            self.rows = outer;
         }
     }
 
