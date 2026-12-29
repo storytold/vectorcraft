@@ -998,7 +998,7 @@ fn a_nine_slice_instance_is_cut_away_by_the_box_of_the_art_before_its_effects() 
         with_copied_anchors(150, || export_ai_editing(&doc, &opts()).unwrap());
         writer::INSTANCES_PLACED.with(std::cell::Cell::get)
     };
-    assert_eq!(placed(45.0), placed(54.0) + 1, "the art reaches the first square and not the second");
+    assert_eq!([placed(45.0), placed(54.0)], [3, 2], "the art reaches the first square and not the second");
 }
 
 /// Brushed strokes that a clipping object cuts away whole don't use up the pieces that may be made: a
