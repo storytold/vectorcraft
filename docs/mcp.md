@@ -14682,8 +14682,9 @@ named Symbol Set with one symbol instance per copy of each shape, where Expand p
 VectorCraft's own. Each shape becomes a new symbol of the document with the shape's name, or New Symbol for an unnamed
 shape, with a number after a name that a symbol has already (Tile 2); a shape that is a symbol instance keeps its symbol as it is, with any Repeat in it live, and one without bounds, such as an empty group, is left out. A
 Repeat in a shape, a Repeater included, becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps,
-and an envelope with one in its content becomes the art it draws; these are no longer live. The resources of placed documents in such
-an envelope join the document as they do for `object.envelope.expand`. The steps and that art are made from the
+and an envelope with one in its content becomes the art it draws; these are no longer live. That envelope's placed
+documents become their files' art, as `object.envelope.expand` makes it, with the same errors, and their resources join the
+document. The steps and that art are made from the
 shape's own colors, before a sampled color goes on the instance, and at the shape's own size: a larger or smaller copy of
 a blend with Specified Distance has the same number of steps, and one of a Repeater with `scaledPath` off has the same
 number of copies. As after Expand, a Transform effect with
@@ -22311,7 +22312,12 @@ places into the same folder. That file finds them by name,
 and Package warns when one is copied under another name: the copy then shows the file of that name, or its preview.
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
-the document; so does `object.expand`. The copy of a document cropped to its artboard or page is clipped to it
+the document; so does `object.expand`. The objects get new ids, so Transform effects with Random on give other
+results after `links.embed`. `object.expand` turns Random off and keeps the results the canvas showed. Effects in
+blends, repeats and Intertwine groups and on a fill or stroke of a symbol instance keep Random on and can give other
+results. Where the document is placed, the `randomSettled` that `object.expand` stores in an effect makes it follow the
+placement as with Random on; `effect.setParams` drops it when a value changes. The copy of a document cropped to its
+artboard or page is clipped to it
 everywhere. The copy of a document placed at the bounds of its art is clipped to the placed document's frame in a
 clipping path, by which the path keeps clipping. `object.expand` turns a blend that holds placed documents into its
 steps first, so each step is an editable copy placed as the canvas draws it. The objects of those copies count toward
@@ -24012,8 +24018,13 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   document's art, in an opacity mask or clipped by another object. The region it clips to then changes when its objects
   are turned to different angles. When a design would hold more than 2,000 objects all the same, opening the saved file
   drops it. The symbols, patterns and images that the art uses are saved under names that start with `placed:`. Later
-  saves of the opened file keep them, in every version. A color of the art that links to a swatch the document defines
-  differently is saved without the link. The objects of the
+  saves of the opened file keep them, in every version. When the same file is placed in it again while the document still
+  has a resource whose name starts with `placed:<key>/`, a later save with a `version` below 4 adds all of the file's
+  symbols, patterns and images under numbered names (`placed:<key>~2/…`), so the document's edited copy of a symbol never
+  stands in for the file's. It adds those whose copies were not edited too. When the document has only images there, and
+  they are the same as the file's, or has nothing there because its copies were renamed, the names get no number, and the
+  images are shared. A color of the art that links to a swatch the document defines differently is saved without the link.
+  The objects of the
   art keep the ids of their file, except those without an id (0) and those whose id another object has: these get new
   ids, and the document's own objects, its ruler guides included, keep theirs. An object with a new id can show another
   result of a Transform effect with Random on, which its id seeds. A connector or dimension in the art that is linked to
@@ -30630,9 +30641,13 @@ too. When that file cannot be read, both commands give its saved preview if ther
 can fail instead, changing nothing, when it also expands symbol instances. When neither the file nor the preview of a
 document placed directly in the envelope can be read, both commands fail and change nothing. `object.expand` also fails
 for one placed in that document, and `object.envelope.expand` leaves the art of that one out.
+Transform effects with Random on in that art keep the results the canvas showed, with Random off, except a move that is
+shortened as described below. Effects in blends, repeats and Intertwine groups and on a fill or stroke of a symbol instance
+keep Random on and can give other results.
 The images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the document.
 Where the document has a different image, symbol, pattern, brush, graph design or composite font of the same name, the
-new one gets a free name (`Star 2`). A swatch that the document defines differently is not copied, and a color linked to it keeps its color
+new one gets a free name (`Star 2`), as does a design whose name a graph in the document gives for a design that the
+document lacks. A swatch that the document defines differently is not copied, and a color linked to it keeps its color
 without the link. The spot swatch of an embedded image's plate is the exception: the plate and the colors linked to that
 swatch use a swatch with a numbered name, which is added when the document has no matching one. Both commands fail and
 change nothing when these resources can't join the document, when placed documents in the envelope contain each other or
@@ -30641,7 +30656,7 @@ are placed in one another more than 8 files deep, or when more than 256 nested p
 then those that are in the envelope after that. It counts the 8 files from the ones placed directly in the art that
 replaces them, and those files do not count toward the 256. Transform effects that stay live on the art have the move of
 the placed art in their `moveH` and `moveV`. A move over 10,000,000 pt on either axis is shortened to that limit in the
-same direction, and with `random` on the effect takes new random shares of these values. In art placed
+same direction, and an effect that keeps `random` on takes new random shares of these values. In art placed
 at an angle other than a quarter turn, or skewed, an effect that turns, scales or reflects also keeps its `referenceMap`,
 which holds its reference point on the same point of the art.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every

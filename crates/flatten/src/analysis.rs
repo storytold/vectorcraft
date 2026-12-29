@@ -1353,8 +1353,8 @@ impl Scratch {
         if self.clipping {
             return n.placed_frame();
         }
-        // Resource preparation supplies the cached read.
-        let read = vectorcraft_doc::placed_document::read_cached(p)?;
+        // Resource preparation supplies the read.
+        let read = p.art_read(Some(&self.doc)).0?;
         let placed_xf = p.art_xf(read.frame)?;
         // Expand at the file's size and origin so the art stays in file coordinates.
         let copy = Node {
@@ -1366,13 +1366,14 @@ impl Scratch {
             })),
             ..n.clone()
         };
-        let mut g = carry(&self.doc, n, vectorcraft_doc::live::expanded_group(&copy, None), false);
+        let hooks = vectorcraft_doc::live::Hooks { symbols: Some(&self.doc), ..Default::default() };
+        let mut g = carry(&self.doc, n, vectorcraft_doc::live::expanded_group_hooks(&copy, hooks), false);
         g.children().filter(|c| !c.is_empty())?;
         // Its type is set in the file's composite fonts and its strokes are painted with the file's
         // brushes.
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
         let brushes = std::mem::replace(&mut self.brushes, vectorcraft_brush::library(&read.doc));
-        let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, p.key);
+        let prefix = self.doc.placed_prefix_of(&p.key, &read);
         for b in &mut self.brushes {
             for a in b.art_mut() {
                 vectorcraft_doc::placed_document::rename(a, &prefix);
