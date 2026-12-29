@@ -2363,13 +2363,18 @@ fn a_one_way_cmyk_profile_warns_when_a_layer_becomes_rgb() {
     let mut gradient = layer("Gradient", [0, 0, 0, 0], [0; 4]);
     gradient.blocks.push((*b"GdFl", vec![0; 8]));
     for (left, want) in [(0, 1), (1, 0)] {
-        let inks = L { rect: [0, left, 1, left + 1], clipped: true, ..ink(255) };
-        let layers = [gradient.clone(), L { clipped: true, ..red() }, inks];
-        let (s, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({}));
-        assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "inks at {left}: merged");
-        let warnings = r["warnings"].as_array().unwrap();
-        let said = warnings.iter().filter(|w| w.as_str() == Some(super::psdread::UNUSABLE_INK_PROFILE)).count();
-        assert_eq!(said, want, "inks at {left}: {warnings:?}");
+        let inks = L { rect: [0, left, 1, left + 1], ..ink(255) };
+        let clipped = |l: L| L { clipped: true, ..l };
+        // The RGB fill and the inks clipped one by one, and in a group.
+        let apart = vec![gradient.clone(), clipped(red()), clipped(inks.clone())];
+        let grouped = vec![gradient.clone(), group_end(), red(), inks, clipped(group("Group", b"norm"))];
+        for (what, layers) in [("apart", apart), ("grouped", grouped)] {
+            let (s, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({}));
+            assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "{what}, inks at {left}: merged");
+            let warnings = r["warnings"].as_array().unwrap();
+            let said = warnings.iter().filter(|w| w.as_str() == Some(super::psdread::UNUSABLE_INK_PROFILE)).count();
+            assert_eq!(said, want, "{what}, inks at {left}: {warnings:?}");
+        }
     }
 }
 

@@ -1501,7 +1501,8 @@ impl Interp<'_> {
 
     /// Glyph `gid` of font program `data`: its outline and advance width, in ems (y up), or `None`
     /// when it can't be read. Unsupported TrueType outlines are empty and warn when a nonzero
-    /// glyph needs its outline.
+    /// glyph needs its outline: for a path, or for a fill that puts art in the document
+    /// ([`Self::paints`]).
     /// What reading it goes through is counted against the operation budget:
     /// a TrueType glyph's components and points before it is drawn ([`super::type42::glyph_ops`]),
     /// since its outline doesn't show the components that draw nothing, and the bytes of a Type 1
@@ -1513,7 +1514,7 @@ impl Interp<'_> {
         {
             if font.drawn(gid) {
                 self.spend(super::type42::glyph_ops(&font.data, gid, self.ops_left()))?;
-            } else if draw != Draw::No {
+            } else if draw == Draw::Path || (draw == Draw::Fill && self.paints()) {
                 self.out.warn(OTHER_OUTLINES);
             }
         }

@@ -275,6 +275,20 @@ fn a_font_without_truetype_outlines_warns() {
     assert_eq!(advance(&other, 4), 0.0);
 }
 
+/// Glyphs without an outline warn when the type they are in is painted, and not on the null device or
+/// in a color that paints nothing.
+#[test]
+fn a_glyph_without_an_outline_warns_only_where_it_is_painted() {
+    let mut font = with_glyph_3(square());
+    // The first table listed is `glyf`.
+    font[12..16].copy_from_slice(b"glyg");
+    let set = font_of(&strings(&font), &[3]) + "/Plain42 findfont 50 scalefont setfont";
+    for (device, warnings) in [("", 1), ("nulldevice", 0), ("[/Separation /None /DeviceGray {}] setcolorspace 1 setcolor", 0)] {
+        let shown = super::tests::read(&format!("{set} {device} 10 20 moveto <01> show"));
+        assert_eq!(shown.warnings.iter().filter(|w| *w == OTHER_OUTLINES).count(), warnings, "{device}: {:?}", shown.warnings);
+    }
+}
+
 /// A `VARC` table prevents drawing only the glyph its coverage lists.
 #[test]
 fn varc_warns_only_for_covered_glyphs() {

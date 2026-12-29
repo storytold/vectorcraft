@@ -57,8 +57,14 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
 /// profile the file embeds, as their CMYK space when it is a well-formed CMYK profile
 /// ([`crate::cmyk::valid_icc`]) with a usable transform. The active ones alone otherwise.
 pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
+    let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| IccProfile::from_bytes(None, icc).ok());
+    cmyk_source_of(own.map(Arc::new))
+}
+
+/// [`cmyk_source`] of a file whose well-formed CMYK profile `profile` has been read.
+pub fn cmyk_source_of(profile: Option<Arc<IccProfile>>) -> Arc<Cms> {
     let active = vectorcraft_color::cms::active();
-    let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
+    let own = profile.and_then(|profile| active.with_cmyk_profile(profile).ok());
     note(Noted { inks: Some(InkSource::of(&active, own.is_some())), previews: None });
     own.map_or(active, Arc::new)
 }

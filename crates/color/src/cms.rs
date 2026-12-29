@@ -936,14 +936,18 @@ impl Cms {
     /// not parse, is not a CMYK profile, or has no usable transform to and from sRGB, as
     /// [`register_icc`] refuses one.
     pub fn with_cmyk_icc(&self, bytes: &[u8]) -> Result<Self, CmsError> {
-        let p = IccProfile::from_bytes(None, bytes)?;
+        self.with_cmyk_profile(Arc::new(IccProfile::from_bytes(None, bytes)?))
+    }
+
+    /// [`Self::with_cmyk_icc`] for a profile that has been read, which these settings share.
+    pub fn with_cmyk_profile(&self, p: Arc<IccProfile>) -> Result<Self, CmsError> {
         if p.kind != ProfileKind::Cmyk {
             return Err(CmsError::Unsupported(format!("{} is not a CMYK profile", p.name)));
         }
         if !p.usable() {
             return Err(CmsError::Unsupported(format!("{}: no usable transform to/from sRGB", p.name)));
         }
-        Ok(Self { cmyk: CmykSpace::Icc(Arc::new(p)), ..self.clone() })
+        Ok(Self { cmyk: CmykSpace::Icc(p), ..self.clone() })
     }
     pub fn settings(&self) -> &ColorSettings {
         &self.settings
