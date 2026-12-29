@@ -92,6 +92,35 @@ fn a_graphic_is_drawn_on_the_front_cap_at_its_offset_size_and_turn() {
     assert!((b.width() - 10.0 * 2f64.sqrt()).abs() < 1e-6);
 }
 
+/// A graphic drawn on a second opacity group costs another placement, even when both groups
+/// refer to the same symbol on the same face.
+#[test]
+fn cap_only_graphics_count_each_opacity_group_in_validation() {
+    let d = document();
+    for id in [EXTRUDE, ROTATE] {
+        let mut front = object(id, json!({"graphics": [{"symbol": "Mark"}]}));
+        let effect = front.appearance.effects.pop().unwrap();
+        let mut unpainted = front.clone();
+        unpainted.appearance.items.clear();
+        assert!(validate_three_d_in(Some(&d), &unpainted, id, &effect.params).is_ok(), "{id}: an unpainted profile needs no cap graphics");
+        let mut back = front.clone();
+        back.id = NodeId(8);
+        let validate = |opacity| {
+            let mut back = back.clone();
+            back.opacity = opacity;
+            let mut group = Node::group(NodeId(9), vec![Arc::new(front.clone()), Arc::new(back)]);
+            group.appearance.effects.push(effect.clone());
+            let before = graphics_work();
+            validate_three_d_in(Some(&d), &group, id, &effect.params).unwrap();
+            (graphics_work() - before, graphics_in(&solid_art_in(Some(&d), &group).unwrap()).len())
+        };
+        let (shared, shared_placements) = validate(1.0);
+        let (split, split_placements) = validate(0.5);
+        assert_eq!((shared_placements, split_placements), (1, 2), "{id}");
+        assert!(split > shared, "{id}: one placement took {shared}, two took {split}");
+    }
+}
+
 #[test]
 fn a_mesh_carries_its_caps_graphics_flat_in_the_arts_plane() {
     let d = document();
