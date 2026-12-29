@@ -24232,12 +24232,15 @@ A plot without lines gives the warning `the plot is empty`, or `the plot of artb
 than one artboard. The warning names what the plot leaves out: art off the artboard, hidden or non-printing art (art at
 0% opacity included), and paths and type with no visible fill or stroke. A plot with lines gives the warning
 `the plot leaves out …` with the same reasons, where art counts as off the artboard only when it lies off every artboard
-of the document. Guides, template layers, clipping paths, empty type and paths without a length are not counted. The art
-of a symbol instance, live object or placed file counts as one object, and so does the art under a clipping mask, which counts as off the
-artboard also where the mask hides all of it. Art off the artboard under the clipping mask of a layer is not named, nor
-is a symbol instance or placed file off every artboard whose art has effects that change its shape when other art is
-plotted, and in a very large document the search for art off every artboard stops early, so the warning can be missing. The search of
-symbol instances with a stain or other changes of their own stops after 100,000 objects of their symbols' art.
+of the document. Guides, template layers and paths without a length are not counted. Empty type is counted only when its
+frame is painted, and a clipping path only when it plots. The art of a symbol instance, live object or placed file counts
+as one object. The art under the clipping mask of a group or layer also counts as one object, and the box of the mask
+decides whether it is off the artboard. Such an object off the artboard is named only when something in it has a visible
+fill or stroke, except a placed file, which is always named. A blend with a paint that does not show can still be named,
+and so can a Repeater whose copies take their color from the backdrop. A symbol instance or placed file off every artboard whose art has effects that change its shape is not named when
+other art is plotted, and in a very large document the search for art off every artboard stops early, so the warning
+can be missing. The search of symbol instances with a stain or other changes of their own stops after 100,000 objects
+of their symbols' art.
 
 Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
 center with `origin: "center"`, rounded to whole units, as the HP-GL/2 and HP RTL Reference Guide defines them
