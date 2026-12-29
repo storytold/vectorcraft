@@ -166,8 +166,9 @@ impl LossySource {
 
 /// Refuses an `acknowledgeLoss` in the params `p` of `cmd` that is not true or false or, where the
 /// command takes `lists`, a list of at most [`MAX_ACKNOWLEDGED`] absolute file paths. A null is a
-/// value left out, and a saved step that plays ([`crate::cmd::reading_saved_step`]) keeps reading any
-/// other value as false.
+/// value left out. In a saved step that plays ([`crate::cmd::reading_saved_step`]), any value passes
+/// and is read as before the check: the paths of a list count ([`acknowledged_files`]), and any other
+/// value is false.
 pub fn check_acknowledge_loss(p: &Value, cmd: &str, lists: bool) -> Result<()> {
     let absolute = |file: &Value| file.as_str().is_some_and(|file| Path::new(file).is_absolute());
     match p.get("acknowledgeLoss") {

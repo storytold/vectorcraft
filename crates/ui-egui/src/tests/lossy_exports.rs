@@ -681,10 +681,10 @@ fn a_wrong_acknowledge_loss_is_refused_and_the_answer_to_the_question_is_not() {
             assert!(!new.exists(), "{id} {answer}: nothing is written");
         }
     }
-    // Without a path these two would open a dialog or a save panel, which leave the value out.
-    for id in ["file.exportAs", "file.export.png"] {
+    // Without a path each of these would open a dialog or a save panel first.
+    for id in ["file.exportAs", "file.export.png", "document.exportSelection"] {
         let e = app(false).run(id, json!({"acknowledgeLoss": "true"})).unwrap_err();
-        assert!(e.contains("`acknowledgeLoss` must be true, false or a list"), "{id}: {e}");
+        assert!(e.contains("`acknowledgeLoss` must be true"), "{id}: {e}");
     }
     for (id, name) in [("file.exportAs", "source.svg"), ("file.export.pdf", "source.pdf")] {
         let mut app = app(false);

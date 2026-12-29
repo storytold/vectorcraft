@@ -81,7 +81,7 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
 
 /// Refuses an `acknowledgeLoss` in the params of the app's export `cmd` that is not true or false or,
 /// for one that `lists` files, a list: the OK of the question about what replacing a file loses gives
-/// it. A saved step that plays keeps reading any other value as false.
+/// it. In a saved step that plays, any value passes ([`fileio::check_acknowledge_loss`]).
 pub(crate) fn check_loss_answer(app: &VectorcraftApp, params: &Value, cmd: &str, lists: bool) -> Result<(), String> {
     if app.session.replaying() {
         return Ok(());
@@ -729,6 +729,8 @@ pub(crate) fn run_to_file(
     mut params: Value,
     then: impl FnOnce(&mut VectorcraftApp, String, Value) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    // Before a save panel opens for the file.
+    check_loss_answer(app, &params, id, false)?;
     let path = params.as_object_mut().and_then(|o| o.remove("path")).and_then(|p| p.as_str().map(str::to_string));
     let selection = id == "document.exportSelection";
     let given = params.get("format").and_then(Value::as_str).and_then(fileio::format).filter(|_| selection);
