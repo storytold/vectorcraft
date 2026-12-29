@@ -194,6 +194,8 @@ pub struct CanvasCache {
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
     /// The selected Rotate View tool keeps its press angle and view between canvas passes.
     pub(crate) rotate_view_tool: Option<canvas::RotateViewCanvasTool>,
+    /// Whether the last `tool_adapter::run` pass ran the selected `rotateView` tool branch.
+    pub(crate) rotate_view_ran: bool,
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
     /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds, and for
     /// Keep Bounding Box Square to the Page.

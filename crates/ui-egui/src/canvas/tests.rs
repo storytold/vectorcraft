@@ -7150,5 +7150,49 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
     assert_eq!(app.canvas_view().unwrap().rotation, rot_before_sample, "eyedropper drag must not rotate view");
     assert_eq!(red_cross_lines(&sampling_drag, red).len(), 0, "eyedropper sampling must not show cross");
     run(&mut app, &ctx, vec![button(start, false, none)]);
+
+    // Space+Shift drag with an eyedropper armed turns the view and shows the cross.
+    crate::color_fields::set_sampling(&mut app, field, true);
+    run(&mut app, &ctx, vec![]);
+    assert!(crate::color_fields::sampling(&app), "eyedropper is armed before Space+Shift rotate");
+    run(&mut app, &ctx, vec![key(egui::Key::Space, true, none)]);
+    run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift)]);
+    let eyedropper_rotate = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, shift)]);
+    let eyedropper_rotate_move = run(&mut app, &ctx, vec![egui::Event::PointerMoved(mid)]);
+    assert!(crate::color_fields::sampling(&app), "eyedropper remains armed during Space+Shift rotate");
+    assert_ne!(app.canvas_view().unwrap().rotation, rot_before_sample, "Space+Shift drag rotates view despite eyedropper");
+    assert_eq!(red_cross_lines(&eyedropper_rotate, red).len(), 2, "Space+Shift drag with eyedropper shows cross");
+    assert_eq!(red_cross_lines(&eyedropper_rotate_move, red).len(), 2, "Space+Shift drag with eyedropper keeps cross");
+    let eyedropper_rotate_done = run(&mut app, &ctx, vec![button(mid, false, shift)]);
+    assert_eq!(red_cross_lines(&eyedropper_rotate_done, red).len(), 0, "cross hides on release");
+    run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(none), key(egui::Key::Space, false, none)]);
     crate::color_fields::set_sampling(&mut app, field, false);
+    app.run("window.panel", json!({"panel": "findReplaceArt", "open": false})).unwrap();
+    app.run("view.rotateReset", json!({})).unwrap();
+    run(&mut app, &ctx, vec![]);
+
+    // Color Theme Picker drag with Rotate View selected must not rotate the view or show the cross.
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("ui.recolorDialog", json!({})).unwrap();
+    for _ in 0..8 {
+        run(&mut app, &ctx, vec![]);
+    }
+    assert!(crate::dialogs::recolor::edit_tab::set_theme_picker(&mut app, true), "recolor dialog opens");
+    app.select_tool("rotateView");
+    for _ in 0..3 {
+        run(&mut app, &ctx, vec![]);
+    }
+    let rot_before_theme = app.canvas_view().unwrap().rotation;
+    let theme_start = app.canvas_view().unwrap().rect.left_top() + vec2(20.0, 20.0);
+    let theme_end = theme_start + vec2(60.0, 40.0);
+    run(&mut app, &ctx, vec![egui::Event::PointerMoved(theme_start)]);
+    let theme_drag = run(&mut app, &ctx, vec![button(theme_start, true, none)]);
+    let theme_move = run(&mut app, &ctx, vec![egui::Event::PointerMoved(theme_end)]);
+    assert!(in_gesture(&app, &ctx), "Color Theme Picker drag runs on the canvas (at={theme_start:?}, layer={:?})", ctx.layer_id_at(theme_start));
+    assert_eq!(app.canvas_view().unwrap().rotation, rot_before_theme, "Color Theme Picker drag must not rotate view");
+    assert_eq!(red_cross_lines(&theme_drag, red).len(), 0, "Color Theme Picker press must not show cross");
+    assert_eq!(red_cross_lines(&theme_move, red).len(), 0, "Color Theme Picker drag must not show cross");
+    run(&mut app, &ctx, vec![button(theme_end, false, none)]);
 }

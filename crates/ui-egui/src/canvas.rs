@@ -817,12 +817,10 @@ fn rotated_view_cross(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace) {
     let was_active = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     let was_dragging = ui.data(|d| d.get_temp::<bool>(drag_key)).unwrap_or(false);
     let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.primary_down());
-    let sampling = crate::doc_windows::current(app).is_some_and(|win| tool_adapter::sampling_color(app, canvas_id(win)));
-    let rotating = !sampling
-        && match app.canvas.momentary.as_mut().and_then(|m| m.tool(Mods::default(), true)) {
-            Some(tool) => tool == MomentaryTool::RotateView,
-            None => app.session.tool_id() == "rotateView",
-        };
+    let rotating = match app.canvas.momentary.as_mut().and_then(|m| m.tool(Mods::default(), true)) {
+        Some(tool) => tool == MomentaryTool::RotateView,
+        None => app.canvas.rotate_view_ran,
+    };
     let new_press = ui.input(|i| i.pointer.primary_pressed());
     let active = dragging && rotating && (was_active || new_press || !was_dragging);
     ui.data_mut(|d| {
