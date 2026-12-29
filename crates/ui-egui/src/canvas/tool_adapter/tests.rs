@@ -550,8 +550,20 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     let rotated_bounds = node_geom(&app);
     assert_ne!(rotated_bounds, orig_bounds, "default drag rotates the object");
 
-    // 2. Pressing and holding physical KeyB (even with non-US logical key + Shift) resets object and rotates only bounding box.
-    app_step(&mut app, vec![key_b(true, false, egui::Key::I, egui::Modifiers::SHIFT)]);
+    // 2. Dvorak layout pair: physical KeyB typing logical X does NOT toggle, while logical KeyB
+    // (even on a different physical key like N + Shift) resets object and rotates only the bounding box.
+    app_step(&mut app, tap_b(egui::Key::X, egui::Modifiers::NONE));
+    assert_eq!(node_geom(&app), rotated_bounds, "physical KeyB typing X must not toggle on Dvorak");
+    app_step(
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::B,
+            physical_key: Some(egui::Key::N),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        }],
+    );
     assert_eq!(app.session.tool_id(), "rotate");
     assert_eq!(node_geom(&app), orig_bounds, "artwork resets to pre-drag orientation in box-only mode");
     assert!((box_angle(&app) - orig_angle).abs() > 1.0, "bounding box rotates in box-only mode");
@@ -599,6 +611,89 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     assert!((box_angle(&app) - orig_angle).abs() > 1.0);
     app_step(&mut app, vec![esc.clone(), esc_up.clone()]);
     app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE)]);
+
+    // 3d. Modified B release (Ctrl+B up) and focus loss without B release both clear the held latch.
+    app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
+    assert_eq!(node_geom(&app), orig_bounds);
+    app_step(&mut app, vec![key_b(false, false, egui::Key::B, egui::Modifiers::CTRL)]);
+    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
+    assert_eq!(node_geom(&app), rotated_bounds, "releasing B with Ctrl still clears the held latch");
+    app_step(&mut app, vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)]);
+    if !app.session.pointer_held() {
+        app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
+        app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    }
+    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
+    assert_eq!(app.session.tool_id(), "rotate", "B after focus loss toggles Rotate drag");
+    assert_eq!(node_geom(&app), orig_bounds, "focus loss clears the held latch without an intervening B release");
+    assert!((box_angle(&app) - orig_angle).abs() > 1.0, "box actually rotated after focus loss");
+    app_step(&mut app, vec![key_b(false, false, egui::Key::B, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![esc.clone(), esc_up.clone()]);
+    app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE)]);
+    assert_eq!(app.session.tool_id(), "rotate", "still rotate before 3e");
+
+    // 3e. Down -> B -> Up in a single batch delivers the toggle cleanly without leaking to a later drag.
+    app_step(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(start),
+            btn(start, true, egui::Modifiers::NONE),
+            key_b(true, false, egui::Key::B, egui::Modifiers::NONE),
+            key_b(false, false, egui::Key::B, egui::Modifiers::NONE),
+            btn(start, false, egui::Modifiers::NONE),
+        ],
+    );
+    assert_eq!(app.session.tool_id(), "rotate", "Down -> B -> Up in one frame must stay on Rotate");
+    // PressMachine holds a same-pass release until the next frame; flush it before resetting pivot and starting the next drag.
+    app_step(&mut app, vec![]);
+    assert!(!app.session.pointer_held(), "3e release must finish on the following frame");
+    app.run("tool.setOption", json!({"tool": "rotate", "values": {"origin": null}})).unwrap();
+
+    // 3f. Holding B past the mouse release must not switch to Paintbrush on repeated press events (even `repeat: false`).
+    app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
+    assert_eq!(app.session.tool_id(), "rotate", "holding B past mouse release must stay on Rotate");
+    app_step(&mut app, vec![key_b(false, false, egui::Key::B, egui::Modifiers::NONE)]);
+    app.run("edit.undo", json!({})).unwrap();
+
+    // 3g. A click outside the canvas followed by B in the same frame must not lose B to after_release.
+    let outside = egui::pos2(-10.0, -10.0);
+    assert!(!view.rect.contains(outside));
+    assert!(!app.session.pointer_held(), "not held before 3g");
+    let mut probe = egui::RawInput {
+        events: vec![
+            egui::Event::PointerMoved(outside),
+            btn(outside, true, egui::Modifiers::NONE),
+            btn(outside, false, egui::Modifiers::NONE),
+            key_b(true, false, egui::Key::B, egui::Modifiers::NONE),
+            key_b(false, false, egui::Key::B, egui::Modifiers::NONE),
+        ],
+        ..Default::default()
+    };
+    app.raw_input(&ctx, &mut probe);
+    assert_eq!(
+        probe.events.iter().filter(|e| matches!(e, egui::Event::Key { key: egui::Key::B, .. })).count(),
+        2,
+        "click outside canvas must leave B in raw events instead of swallowing it"
+    );
+    assert!(
+        ctx.data(|d| d.get_temp::<craft::keymap::Mods>(egui::Id::unique("vectorcraft.rotate.box_toggle_after_release"))).is_none(),
+        "click outside canvas must not arm after_release"
+    );
+    assert!(
+        ctx.data(|d| d.get_temp::<vectorcraft_tools::Mods>(egui::Id::unique("vectorcraft.rotate.box_toggle_pending"))).is_none(),
+        "click outside canvas must not arm pending"
+    );
+    // Feed the same batch through a full frame and flush the next frame so the key stage dispatches Paintbrush.
+    app_step(&mut app, probe.events);
+    app_step(&mut app, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "click outside canvas then B must run Paintbrush");
+    app.select_tool("rotate");
 
     // Restore a fresh active normal drag for the Esc and Alt+B checks below.
     app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);

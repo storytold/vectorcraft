@@ -299,12 +299,13 @@ fn preview_box(deg: f64) -> Action {
 fn box_rotate_label(deg_ccw: f64) -> String {
     let shown = if deg_ccw.abs() < 1e-9 { 0.0 } else { -deg_ccw };
     let shown = if shown.abs() < 0.05 { 0.0 } else { shown };
-    format!("Box: {shown:.1}°")
+    format!("{shown:.1}°")
 }
 
 /// The selection's oriented bounding box in canvas coordinates, always at its stored box angle
 /// plus `delta_deg` (ignoring `boundingBoxStaysSquare`), for the box-only rotate preview overlay.
 /// Measuring from the pre-drag snapshot keeps the preview accurate even when Real-time Drawing is off.
+/// Within the release tolerance of 0°, each object's stored box angle is kept untouched.
 fn box_only_overlay_box(cx: &ToolContext, delta_deg: f64) -> Option<OrientedBox> {
     let ids = crate::select::measurement_ids(cx);
     if ids.is_empty() {
@@ -312,14 +313,16 @@ fn box_only_overlay_box(cx: &ToolContext, delta_deg: f64) -> Option<OrientedBox>
     }
     let base = cx.interaction_doc.unwrap_or(cx.doc);
     let mut drawn = vectorcraft_doc::hit::drawn_document(base, cx.selection.objects.iter().copied());
-    let start = drawn.bbox_angle(&ids);
-    let target = match craft_geom::normalize_deg(start + delta_deg) {
-        a if a.abs() <= 1e-6 => 0.0,
-        a => a,
-    };
-    for &id in &ids {
-        if let Some(n) = drawn.to_mut().node_mut(id) {
-            n.bbox_angle = target;
+    if delta_deg.abs() > 1e-6 {
+        let start = drawn.bbox_angle(&ids);
+        let target = match craft_geom::normalize_deg(start + delta_deg) {
+            a if a.abs() <= 1e-6 => 0.0,
+            a => a,
+        };
+        for &id in &ids {
+            if let Some(n) = drawn.to_mut().node_mut(id) {
+                n.bbox_angle = target;
+            }
         }
     }
     vectorcraft_effects::preview::box_bounds_with(&drawn, &ids, cx.bounds_measure(), false)
@@ -327,9 +330,7 @@ fn box_only_overlay_box(cx: &ToolContext, delta_deg: f64) -> Option<OrientedBox>
 
 /// Dashed rotated bounding box and corner/midpoint handles shown while rotating only the box.
 fn box_only_overlays(obox: OrientedBox, handle_size: f32) -> Vec<Overlay> {
-    let xf = obox.to_doc();
-    let r = obox.rect;
-    let corners = [xf * Point::new(r.x0, r.y0), xf * Point::new(r.x1, r.y0), xf * Point::new(r.x1, r.y1), xf * Point::new(r.x0, r.y1)];
+    let corners = obox.corners();
     let mut path = craft_geom::BezPath::new();
     path.move_to(corners[0]);
     for &c in &corners[1..] {
@@ -338,6 +339,8 @@ fn box_only_overlays(obox: OrientedBox, handle_size: f32) -> Vec<Overlay> {
     path.close_path();
     let color = super::CYAN;
     let mut out = vec![Overlay::Path { path, color, width: 1.5, dashed: true }];
+    let xf = obox.to_doc();
+    let r = obox.rect;
     let c = r.center();
     let midpoints = [xf * Point::new(c.x, r.y0), xf * Point::new(r.x1, c.y), xf * Point::new(c.x, r.y1), xf * Point::new(r.x0, c.y)];
     for p in corners.into_iter().chain(midpoints) {
@@ -625,6 +628,103 @@ impl TransformTool {
         self.drag.take()
     }
 
+    /// Updates drag, HUD, and readout state for a solved sample and returns its live preview action.
+    fn finish_preview(&mut self, cx: &ToolContext, mut d: Drag, angle: f64, solved: (Affine, f64, f64), copy: bool, backquote: bool) -> Action {
+        let (m, a, b) = solved;
+        d.last = m;
+        if d.box_only && self.kind == TransformKind::Rotate {
+            d.box_only_deg = a;
+            self.drag = Some(d);
+            self.measure = Some((d.raw_pos, box_rotate_label(a)));
+            self.readout = Some(Readout::Rotate { center: d.bounds.center(), angle: a });
+            if a.abs() > 1e-6 { preview_box(a) } else { preview(cx, self.kind, Affine::IDENTITY, false, false) }
+        } else {
+            d.box_only_deg = 0.0;
+            self.drag = Some(d);
+            self.measure = Some((d.raw_pos, self.label(angle, a, b)));
+            self.readout = Some(self.readout_of(m, a, b, d.bounds));
+            preview(cx, self.kind, m, copy, backquote)
+        }
+    }
+
+    /// Handles pointer drag updates for [`Tool::pointer`].
+    fn pointer_drag(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let p = ev.pos;
+        let Some(mut d) = self.drag else { return vec![] };
+        let mut out = vec![];
+        if !d.began {
+            if p.distance(d.start) < cx.tol(3.0) {
+                return out;
+            }
+            // The document or the selection changed since the press: its reference point
+            // (or Reflect axis) belongs to the selection as it was, so the press is dropped.
+            if d.revision != cx.revision {
+                self.end_drag();
+                return out;
+            }
+            d.began = true;
+            d.origin = if d.draws_axis { d.point } else { d.origin };
+            if !d.pivot {
+                // The selection moves, so only the other objects are targets. The Scale tool's
+                // drag scales; the others move the art about the reference point.
+                let targets = || Targets::collect(cx.snap_art(), &cx.selection.objects, None);
+                self.snap = Some(if self.kind == TransformKind::Scale { PointSnap::scaling(cx, targets) } else { PointSnap::moving(cx, targets) });
+                let rotate = self.kind == TransformKind::Rotate;
+                self.level = if rotate { LevelSnap::begin(cx, true) } else { None };
+                self.copy_level = if rotate && d.axes.anchors { LevelSnap::begin(cx, false) } else { None };
+                out.push(Action::Begin(self.kind.label().into()));
+            }
+        }
+        if d.pivot {
+            // Dragging the reference point moves it and records nothing in the document.
+            let (p, guides) = self.snap_dragged_point(cx, p);
+            self.hover = guides;
+            d.pointer = p;
+            self.drag = Some(d);
+            return out;
+        }
+        let moved = p - d.start;
+        let (p, guides, hit) = self.snap.as_ref().map_or((p, vec![], false), |s| s.snap_hit(cx, p));
+        (d.pointer, d.raw_pos, d.moved) = (p, ev.pos, moved);
+        self.snap_guides = guides.clone();
+        self.hover = guides;
+        if d.draws_no_line(cx) {
+            d.last = Affine::IDENTITY;
+            self.drag = Some(d);
+            (self.guide, self.measure, self.readout) = (None, None, None);
+            out.push(preview(cx, self.kind, d.last, false, false));
+            return out;
+        }
+        let copy = if d.box_only { false } else { cx.drag_copies(ev.mods.alt, d.copies) };
+        if !d.box_only {
+            d.copies = copy;
+        }
+        // A pointer on a point, a pixel or the grid keeps that place: the angle ticks pull
+        // only a pointer nothing else has.
+        let ticks = if hit { TickSnap::NONE } else { TickSnap::rotation(cx) };
+        // The levels do not pull such a pointer either, but their lines still show when the
+        // turn lies level. A backquote drag, which turns only pattern tiles, gets neither.
+        // With anchors selected, an Alt drag turns a copy of the whole objects.
+        let levels = if copy && d.axes.anchors { self.copy_level.as_ref() } else { self.level.as_ref() };
+        let level = levels.filter(|_| !hit && !ev.backquote && !d.box_only);
+        // Release can change which anchors turn or switch from pattern tiles to artwork.
+        let sample = levels.or(self.level.as_ref()).or(self.copy_level.as_ref()).and_then(|l| l.at(cx));
+        d.level_settings = sample.map(LevelTurn::settings);
+        let angle = d.axes.angle_for(copy, ev.backquote);
+        let turn = sample.filter(|_| level.is_some());
+        let bounds = d.axes.bounds_for(angle, d.bounds);
+        (d.shift, d.shift_step) = (ev.mods.shift, cx.rotation_shift_step);
+        let drag = SolveDrag { start: d.pick, p, moved, shift: d.shift, shift_step: d.shift_step, bounds, ticks, level: turn };
+        let solved = self.solve(angle, d.origin, drag);
+        if let (TransformKind::Rotate, Some(level)) = (self.kind, levels.filter(|_| !ev.backquote && !d.box_only)) {
+            self.hover.extend(level.overlays(cx, d.origin, solved.1));
+        }
+        (d.ticks, d.pulled, d.backquote) = (ticks, hit, ev.backquote);
+        self.guide = self.guide_end(d.origin, drag, solved.1);
+        out.push(self.finish_preview(cx, d, angle, solved, copy, ev.backquote));
+        out
+    }
+
     /// Where the reference point dragged to `p` goes, and the guides showing why. The selection
     /// stays where it is, so its own anchors, center and paths are targets too. They are gathered
     /// once for the drag, and again when a snapping option or distance is changed, or the guides or
@@ -753,93 +853,7 @@ impl Tool for TransformTool {
                 });
                 vec![]
             }
-            PointerKind::Drag => {
-                let Some(mut d) = self.drag else { return vec![] };
-                let mut out = vec![];
-                if !d.began {
-                    if p.distance(d.start) < cx.tol(3.0) {
-                        return out;
-                    }
-                    // The document or the selection changed since the press: its reference point
-                    // (or Reflect axis) belongs to the selection as it was, so the press is dropped.
-                    if d.revision != cx.revision {
-                        self.end_drag();
-                        return out;
-                    }
-                    d.began = true;
-                    d.origin = if d.draws_axis { d.point } else { d.origin };
-                    if !d.pivot {
-                        // The selection moves, so only the other objects are targets. The Scale tool's
-                        // drag scales; the others move the art about the reference point.
-                        let targets = || Targets::collect(cx.snap_art(), &cx.selection.objects, None);
-                        self.snap =
-                            Some(if self.kind == TransformKind::Scale { PointSnap::scaling(cx, targets) } else { PointSnap::moving(cx, targets) });
-                        let rotate = self.kind == TransformKind::Rotate;
-                        self.level = if rotate { LevelSnap::begin(cx, true) } else { None };
-                        self.copy_level = if rotate && d.axes.anchors { LevelSnap::begin(cx, false) } else { None };
-                        out.push(Action::Begin(self.kind.label().into()));
-                    }
-                }
-                if d.pivot {
-                    // Dragging the reference point moves it and records nothing in the document.
-                    let (p, guides) = self.snap_dragged_point(cx, p);
-                    self.hover = guides;
-                    d.pointer = p;
-                    self.drag = Some(d);
-                    return out;
-                }
-                let moved = p - d.start;
-                let (p, guides, hit) = self.snap.as_ref().map_or((p, vec![], false), |s| s.snap_hit(cx, p));
-                (d.pointer, d.raw_pos, d.moved) = (p, ev.pos, moved);
-                self.snap_guides = guides.clone();
-                self.hover = guides;
-                if d.draws_no_line(cx) {
-                    d.last = Affine::IDENTITY;
-                    self.drag = Some(d);
-                    (self.guide, self.measure, self.readout) = (None, None, None);
-                    out.push(preview(cx, self.kind, d.last, false, false));
-                    return out;
-                }
-                let copy = if d.box_only { false } else { cx.drag_copies(ev.mods.alt, d.copies) };
-                d.copies = copy;
-                // A pointer on a point, a pixel or the grid keeps that place: the angle ticks pull
-                // only a pointer nothing else has.
-                let ticks = if hit { TickSnap::NONE } else { TickSnap::rotation(cx) };
-                // The levels do not pull such a pointer either, but their lines still show when the
-                // turn lies level. A backquote drag, which turns only pattern tiles, gets neither.
-                // With anchors selected, an Alt drag turns a copy of the whole objects.
-                let levels = if copy && d.axes.anchors { self.copy_level.as_ref() } else { self.level.as_ref() };
-                let level = levels.filter(|_| !hit && !ev.backquote && !d.box_only);
-                // Release can change which anchors turn or switch from pattern tiles to artwork.
-                let sample = levels.or(self.level.as_ref()).or(self.copy_level.as_ref()).and_then(|l| l.at(cx));
-                d.level_settings = sample.map(LevelTurn::settings);
-                let angle = d.axes.angle_for(copy, ev.backquote);
-                let turn = sample.filter(|_| level.is_some());
-                let bounds = d.axes.bounds_for(angle, d.bounds);
-                (d.shift, d.shift_step) = (ev.mods.shift, cx.rotation_shift_step);
-                let drag = SolveDrag { start: d.pick, p, moved, shift: d.shift, shift_step: d.shift_step, bounds, ticks, level: turn };
-                let (m, a, b) = self.solve(angle, d.origin, drag);
-                if let (TransformKind::Rotate, Some(level)) = (self.kind, levels.filter(|_| !ev.backquote && !d.box_only)) {
-                    self.hover.extend(level.overlays(cx, d.origin, a));
-                }
-                (d.last, d.ticks) = (m, ticks);
-                (d.pulled, d.backquote) = (hit, ev.backquote);
-                self.guide = self.guide_end(d.origin, drag, a);
-                if d.box_only && self.kind == TransformKind::Rotate {
-                    d.box_only_deg = a;
-                    self.drag = Some(d);
-                    self.measure = Some((ev.pos, box_rotate_label(a)));
-                    self.readout = Some(Readout::Rotate { center: d.bounds.center(), angle: a });
-                    out.push(preview_box(a));
-                } else {
-                    d.box_only_deg = 0.0;
-                    self.drag = Some(d);
-                    self.measure = Some((ev.pos, self.label(angle, a, b)));
-                    self.readout = Some(self.readout_of(m, a, b, d.bounds));
-                    out.push(preview(cx, self.kind, m, copy, ev.backquote));
-                }
-                out
-            }
+            PointerKind::Drag => self.pointer_drag(cx, ev),
             PointerKind::Up => {
                 // A dragged reference point lands where the pointer is released, snapped as during
                 // the drag, so the release position is snapped before the drag's snap state ends.
@@ -1020,33 +1034,32 @@ impl Tool for TransformTool {
                     return vec![];
                 }
                 let copy = if d.box_only { false } else { cx.drag_copies(mods.alt, d.copies) };
-                d.copies = copy;
+                if !d.box_only {
+                    d.copies = copy;
+                }
                 let levels = if copy && d.axes.anchors { self.copy_level.as_ref() } else { self.level.as_ref() };
                 let level = levels.filter(|_| !d.pulled && !d.backquote && !d.box_only);
                 let turn = level.zip(d.level_settings).map(|(l, settings)| l.with_settings(settings));
-                let drag = SolveDrag { start: d.pick, p: d.pointer, moved: d.moved, shift: d.shift, bounds: d.bounds, ticks: d.ticks, level: turn };
-                let (m, a, b) = self.solve(0.0, d.origin, drag);
+                let drag = SolveDrag {
+                    start: d.pick,
+                    p: d.pointer,
+                    moved: d.moved,
+                    shift: d.shift,
+                    shift_step: d.shift_step,
+                    bounds: d.bounds,
+                    ticks: d.ticks,
+                    level: turn,
+                };
+                let solved = self.solve(0.0, d.origin, drag);
                 self.hover = self.snap_guides.clone();
                 if !d.box_only
                     && let Some(level) = levels.filter(|_| !d.backquote)
                 {
-                    self.hover.extend(level.overlays(cx, d.origin, a));
+                    self.hover.extend(level.overlays(cx, d.origin, solved.1));
                 }
-                d.last = m;
-                self.guide = self.guide_end(d.origin, drag, a);
-                if d.box_only {
-                    d.box_only_deg = a;
-                    self.drag = Some(d);
-                    self.measure = Some((d.raw_pos, box_rotate_label(a)));
-                    self.readout = Some(Readout::Rotate { center: d.bounds.center(), angle: a });
-                    vec![preview_box(a)]
-                } else {
-                    d.box_only_deg = 0.0;
-                    self.drag = Some(d);
-                    self.measure = Some((d.raw_pos, self.label(0.0, a, b)));
-                    self.readout = Some(self.readout_of(m, a, b, d.bounds));
-                    vec![preview(cx, self.kind, m, copy, d.backquote)]
-                }
+                self.guide = self.guide_end(d.origin, drag, solved.1);
+                let backquote = d.backquote;
+                vec![self.finish_preview(cx, d, 0.0, solved, copy, backquote)]
             }
             // Escape cancels a drag, and drops the Reflect axis the drag was drawing from too.
             // Escape while dragging the reference point leaves the point where it was.
@@ -3343,7 +3356,10 @@ mod tests {
         assert!(matches!(on.as_slice(), [Action::Preview(c, v)] if c == "object.rotateBoundingBox" && v["angle"].is_number()), "{on:?}");
         let overlays = t.overlays(&cx);
         assert!(overlays.iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })), "dashed rotated box overlay");
-        assert!(overlays.iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text.starts_with("Box: "))), "Box HUD readout");
+        assert!(
+            overlays.iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text.ends_with('°') && !text.starts_with("Box: "))),
+            "angle HUD readout"
+        );
         assert!(!overlays.iter().any(|o| matches!(o, Overlay::Path { dashed: false, .. })), "pivot target ring hidden in box-only mode");
 
         // Second B toggles back to object rotation and honors Alt copy when Alt is held.
@@ -3379,5 +3395,93 @@ mod tests {
         assert_eq!(cmd, "object.rotateBoundingBox");
         let deg = val["angle"].as_f64().unwrap();
         assert!((deg / 45.0 - (deg / 45.0).round()).abs() < 1e-6, "expected 45° multiple, got {deg}");
+    }
+
+    #[test]
+    fn rotate_box_only_keeps_copy_after_alt_released_first() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        cx.alt_drag_keeps_copy = true;
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        t.pointer(&cx, &PointerEvent { mods: Mods { alt: true, ..Mods::default() }, ..ev(PointerKind::Down, 250.0, 150.0) });
+        let first = t.pointer(&cx, &PointerEvent { mods: Mods { alt: true, ..Mods::default() }, ..ev(PointerKind::Drag, 200.0, 200.0) });
+        assert!(matches!(first.as_slice(), [Action::Begin(_), Action::Preview(c, v)] if c == "object.transform" && v["copy"] == true));
+        // Release Alt while still in normal mode: copy stays kept.
+        let kept = t.pointer(&cx, &ev(PointerKind::Drag, 210.0, 200.0));
+        assert!(matches!(kept.as_slice(), [Action::Preview(c, v)] if c == "object.transform" && v["copy"] == true));
+        // Toggle into box-only mode (suppresses copy preview) and move while in box-only mode.
+        let on = t.key(&cx, ToolKey::Letter('b'), Mods::default());
+        assert!(matches!(on.as_slice(), [Action::Preview(c, _)] if c == "object.rotateBoundingBox"));
+        let moved_box = t.pointer(&cx, &ev(PointerKind::Drag, 220.0, 200.0));
+        assert!(matches!(moved_box.as_slice(), [Action::Preview(c, _)] if c == "object.rotateBoundingBox"));
+        // Toggle back to normal mode: kept copy must still be preserved.
+        let off = t.key(&cx, ToolKey::Letter('b'), Mods::default());
+        assert!(matches!(off.as_slice(), [Action::Preview(c, v)] if c == "object.transform" && v["copy"] == true), "{off:?}");
+    }
+
+    #[test]
+    fn rotate_box_only_zero_delta_keeps_differing_box_angles() {
+        let (mut d, id1) = doc_with_rect();
+        let mut node2 = d.node(id1).unwrap().clone();
+        let id2 = d.alloc_id();
+        node2.id = id2;
+        d.node_mut(id1).unwrap().bbox_angle = 15.0;
+        node2.bbox_angle = -25.0;
+        d.insert(Some(d.layers[0].id), 1, node2).unwrap();
+        let mut s = Selection::default();
+        s.add(id1);
+        s.add(id2);
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        t.pointer(&cx, &ev(PointerKind::Down, 250.0, 150.0));
+        // Cross threshold radially outward along the exact same ray (delta_deg == 0.0).
+        t.pointer(&cx, &ev(PointerKind::Drag, 300.0, 150.0));
+        let on = t.key(&cx, ToolKey::Letter('b'), Mods::default());
+        assert!(
+            matches!(on.as_slice(), [Action::Preview(c, v)] if c == "object.transform" && v["matrix"] == matrix_json(Affine::IDENTITY)),
+            "at angle 0 preview must leave differing box angles untouched: {on:?}"
+        );
+        // Box angle of neither object should be collapsed to 0 by the overlay helper.
+        let base_box = vectorcraft_effects::preview::box_bounds_with(&d, &[id1, id2], cx.bounds_measure(), false).unwrap();
+        let zero_box = box_only_overlay_box(&cx, 0.0).unwrap();
+        assert!((zero_box.angle - base_box.angle).abs() < 1e-6);
+        assert_eq!(zero_box.rect, base_box.rect);
+    }
+
+    #[test]
+    fn rotate_box_only_overlay_turns_with_real_time_drawing_off() {
+        let (start_doc, id) = doc_with_rect();
+        // With Real-time Drawing off, `cx.doc` stays at the starting angle while `interaction_doc` holds the snapshot.
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mut cx = cx(&start_doc, &s, &p);
+        cx.interaction_doc = Some(&start_doc);
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        t.pointer(&cx, &ev(PointerKind::Down, 250.0, 150.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 200.0, 200.0));
+        let on = t.key(&cx, ToolKey::Letter('b'), Mods::default());
+        let Action::Preview(cmd, val) = &on[0] else { panic!("expected preview: {on:?}") };
+        assert_eq!(cmd, "object.rotateBoundingBox");
+        assert!(val["angle"].as_f64().unwrap().abs() > 1.0);
+        let dashed_path = t
+            .overlays(&cx)
+            .into_iter()
+            .find_map(|o| match o {
+                Overlay::Path { path, dashed: true, .. } => Some(path),
+                _ => None,
+            })
+            .expect("dashed box overlay");
+        let base_box = vectorcraft_effects::preview::box_bounds_with(&start_doc, &[id], cx.bounds_measure(), false).unwrap();
+        let base_corners = base_box.corners();
+        let moved = dashed_path.elements().iter().any(|el| match el {
+            craft_geom::PathEl::MoveTo(pt) | craft_geom::PathEl::LineTo(pt) => base_corners.iter().all(|c| c.distance(*pt) > 1.0),
+            _ => false,
+        });
+        assert!(moved, "dashed overlay must rotate to the pending angle even when cx.doc is unchanged");
     }
 }

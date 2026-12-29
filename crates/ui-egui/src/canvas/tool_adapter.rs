@@ -1600,15 +1600,17 @@ fn pan_with_space(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass, response: &mut
 
 /// Mid-drag Rotate Tool `B` toggle: sees raw `egui::Event::Key` before the runtime's key hook
 /// strips claimed chords (and on Windows, where `raw_input_with_removed_keys` runs instead of
-/// `raw_input`). Matches physical `KeyB` (for non-US layouts, IMEs, and `Shift+B`), ignores OS
-/// key-repeat events (including native `egui-winit` repeats that still carry `repeat: false`
-/// before `InputState::begin_pass`), respects pointer-button press/release ordering within the
-/// same input frame, consumes `KeyB` during any Rotate mouse press (including pre-threshold) so
-/// it never leaks to the Paintbrush (`B`) shortcut, reports removed event indices for Windows
-/// clipboard key receipts, and immediately recalculates the preview + requests a repaint without
-/// waiting for pointer move.
+/// `raw_input`). Matches logical `egui::Key::B` (so Dvorak and other remapped layouts follow the
+/// key that types `B`), ignores OS key-repeat events (including native `egui-winit` repeats that
+/// still carry `repeat: false` before `InputState::begin_pass`) and holds across mouse release,
+/// respects pointer-button press/release ordering within the same input frame (deferring `B` after
+/// `PointerUp` only when the release ends a Rotate press on the canvas), consumes `B` during any
+/// Rotate mouse press (including pre-threshold) so it never leaks to the Paintbrush (`B`) shortcut,
+/// reports removed event indices for Windows clipboard key receipts, and immediately recalculates
+/// the preview + requests a repaint without waiting for pointer move.
 pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput, mut removed: impl FnMut(usize)) {
     let b_held_id = egui::Id::unique("vectorcraft.rotate.box_toggle_b_held");
+    let b_from_drag_id = egui::Id::unique("vectorcraft.rotate.box_toggle_b_from_drag");
     let pending_id = egui::Id::unique("vectorcraft.rotate.box_toggle_pending");
     let after_release_id = egui::Id::unique("vectorcraft.rotate.box_toggle_after_release");
     let mut b_held = ctx.data(|d| d.get_temp::<bool>(b_held_id).unwrap_or(false));
@@ -1616,21 +1618,22 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
     let mut after_release: Option<craft::keymap::Mods> = None;
 
     if app.session.tool_id() != "rotate" {
-        // Always update `b_held` on release so switching away while B is down never leaves a stale flag.
+        // Always update `b_held` on release or focus loss so switching away while B is down never leaves a stale flag.
         for event in &raw.events {
-            if let egui::Event::Key { key, physical_key, pressed: false, .. } = event
-                && (*physical_key == Some(egui::Key::B) || (physical_key.is_none() && *key == egui::Key::B))
-            {
+            if matches!(event, egui::Event::WindowFocused(false) | egui::Event::Key { key: egui::Key::B, pressed: false, .. }) {
                 b_held = false;
             }
         }
         ctx.data_mut(|d| {
             d.insert_temp(b_held_id, b_held);
-            d.remove::<Mods>(pending_id);
-            d.remove::<craft::keymap::Mods>(after_release_id);
+            d.insert_temp(b_from_drag_id, false);
+            d.remove_temp::<Mods>(pending_id);
+            d.remove_temp::<craft::keymap::Mods>(after_release_id);
         });
         return;
     }
+
+    let mut b_from_drag = ctx.data(|d| d.get_temp::<bool>(b_from_drag_id).unwrap_or(false));
 
     let platform = craft::keymap::egui::platform(ctx);
     let space = ctx.input_for(raw.viewport_id, |i| i.key_down(egui::Key::Space));
@@ -1643,32 +1646,51 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
     raw.events.retain(|event| {
         let this_index = index;
         index += 1;
-        if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } = event {
-            held = *pressed;
-            pointer_down_this_frame = *pressed;
-            if !*pressed {
-                pointer_up_this_frame = true;
-                pending = None;
+        if let egui::Event::WindowFocused(false) = event {
+            b_held = false;
+            b_from_drag = false;
+            return true;
+        }
+        if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, pos, .. } = event {
+            if *pressed {
+                let on_canvas = held || app.canvas_view().is_some_and(|v| v.rect.contains(*pos));
+                if on_canvas {
+                    held = true;
+                    pointer_down_this_frame = true;
+                }
+            } else {
+                if held {
+                    pointer_up_this_frame = true;
+                }
+                held = false;
+                pointer_down_this_frame = false;
             }
             return true;
         }
-        let egui::Event::Key { key, physical_key, pressed, repeat, modifiers } = event else {
+        let egui::Event::Key { key: egui::Key::B, pressed, repeat, modifiers, .. } = event else {
             return true;
         };
-        let is_b = *physical_key == Some(egui::Key::B) || (physical_key.is_none() && *key == egui::Key::B);
-        let plain_or_shift_alt = !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd;
-        if !is_b || !plain_or_shift_alt {
-            return true;
-        }
+        // Clear latches on every B release regardless of modifiers (e.g. Ctrl/Cmd held while releasing B).
         if !*pressed {
             b_held = false;
-            if held {
+            let was_from_drag = std::mem::take(&mut b_from_drag);
+            let plain_or_shift_alt = !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd;
+            if (held || was_from_drag) && plain_or_shift_alt {
                 removed(this_index);
                 return false;
             }
             return true;
         }
+        let plain_or_shift_alt = !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd;
+        if !plain_or_shift_alt {
+            return true;
+        }
         if !held {
+            // Holding B past the mouse release must keep swallowing repeats until B is released.
+            if b_from_drag {
+                removed(this_index);
+                return false;
+            }
             if !*repeat && !b_held {
                 b_held = true;
                 // When PointerUp and KeyB share one frame, the tool host still holds the previous
@@ -1683,6 +1705,7 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
         }
         if !*repeat && !b_held {
             b_held = true;
+            b_from_drag = true;
             let mods = held_tool_mods(*modifiers, platform, space);
             if pointer_down_this_frame {
                 pending = if pending.is_some() { None } else { Some(mods) };
@@ -1699,15 +1722,16 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
 
     ctx.data_mut(|d| {
         d.insert_temp(b_held_id, b_held);
+        d.insert_temp(b_from_drag_id, b_from_drag);
         if let Some(mods) = pending {
             d.insert_temp(pending_id, mods);
         } else {
-            d.remove::<Mods>(pending_id);
+            d.remove_temp::<Mods>(pending_id);
         }
         if let Some(mods) = after_release {
             d.insert_temp(after_release_id, mods);
         } else {
-            d.remove::<craft::keymap::Mods>(after_release_id);
+            d.remove_temp::<craft::keymap::Mods>(after_release_id);
         }
     });
     if toggled {
@@ -1723,6 +1747,12 @@ fn apply_pending_rotate_box_toggle(app: &mut VectorcraftApp, view: ViewInfo) {
     if app.session.tool_id() == "rotate" && press_held(app) && take_key(app, EngineKey::Letter('b'), mods, view) {
         ctx.request_repaint();
     }
+}
+
+/// Clears any unconsumed deferred Rotate `B` toggle on release so it cannot leak into a later drag.
+fn clear_pending_rotate_box_toggle(app: &mut VectorcraftApp) {
+    let Some(ctx) = app.ui_ctx.clone() else { return };
+    ctx.data_mut(|d| d.remove_temp::<Mods>(egui::Id::unique("vectorcraft.rotate.box_toggle_pending")));
 }
 
 /// Fires the shortcut bound to `B` when `PointerUp` and `KeyB` arrived in the same raw-input frame.
@@ -1903,6 +1933,7 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
         }
         PointerKind::Up => {
             released_with(app);
+            clear_pending_rotate_box_toggle(app);
             apply_after_release_rotate_b(app);
         }
         _ => {}
