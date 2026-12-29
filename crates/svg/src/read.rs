@@ -7,8 +7,9 @@ use std::io::{self, BufRead, Read};
 use craft_svg::svgz;
 use flate2::bufread::GzDecoder;
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::source::{Source, SourceError, SourceReader};
+use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, Source, SourceError, SourceReader, free_memory};
 
+use crate::chunks::{PACKED, Past, Room};
 use crate::{MAX_SVGZ, SvgError, is_svgz, not_utf8};
 
 /// Compressed bytes held at a time.
@@ -34,23 +35,32 @@ pub enum ReadError {
 /// The text of the SVG or SVGZ `file`, as [`crate::text_of`] gives it. A file in memory that is UTF-8
 /// and not compressed lends its text.
 ///
+/// An SVGZ file may unpack to `MAX_SVGZ` (512 MiB) for each 4 MiB of compressed input. In the web app
+/// the total limit is `MAX_SVGZ`. Bytes beyond the first `MAX_SVGZ` require free memory
+/// ([`SvgError::NoMemory`] from [`crate::text_of`], [`SourceError::Memory`] here).
+///
 /// This does not call [`Source::finish`]. The caller does that, even after an error, to find out if
 /// the file on disk changed.
 pub fn read_text(file: Source<'_>) -> Result<Cow<'_, str>, ReadError> {
-    text_up_to(file, usize::try_from(MAX_SVGZ).unwrap_or(usize::MAX))
+    text_up_to(file, room_of(file.len()))
 }
 
-/// [`read_text`], an SVGZ file unpacking to at most `most` bytes.
-fn text_up_to(file: Source<'_>, most: usize) -> Result<Cow<'_, str>, ReadError> {
+/// The room for what an SVGZ file of `len` bytes unpacks to: [`MAX_SVGZ`] for each chunk of it.
+pub(crate) fn room_of(len: u64) -> Room {
+    Room::of(Chunks::of(len, PACKED), MAX_SVGZ)
+}
+
+/// [`read_text`], an SVGZ file unpacking within `room`.
+fn text_up_to(file: Source<'_>, room: Room) -> Result<Cow<'_, str>, ReadError> {
     if is_svgz(file.head()) {
-        return Ok(Cow::Owned(owned_text(unpacked(file, most, || cancel::check().map_err(SourceError::from))?)?));
+        return Ok(Cow::Owned(owned_text(unpacked(file, room, || cancel::check().map_err(SourceError::from))?)?));
     }
     match file {
         Source::File(_) => {
             let bytes = file.read_at(0, file.len())?.ok_or(SourceError::Changed)?;
             Ok(Cow::Owned(owned_text(bytes)?))
         }
-        memory => Ok(svgz::decode(memory.head()).map_err(|_| not_utf8())?),
+        memory => Ok(decoded(memory.head())?),
     }
 }
 
@@ -61,7 +71,7 @@ fn too_big(most: usize) -> SvgError {
 
 /// The text of the plain bytes of an SVG file. UTF-8 text stays in their buffer.
 pub(crate) fn owned_text(mut bytes: Vec<u8>) -> Result<String, SvgError> {
-    let len = match svgz::decode(&bytes).map_err(|_| not_utf8())? {
+    let len = match decoded(&bytes)? {
         Cow::Owned(text) => return Ok(text),
         Cow::Borrowed(text) => text.len(),
     };
@@ -70,9 +80,36 @@ pub(crate) fn owned_text(mut bytes: Vec<u8>) -> Result<String, SvgError> {
     String::from_utf8(bytes).map_err(|_| not_utf8())
 }
 
-/// What the SVGZ `file` unpacks to, at most `most` bytes. It takes the files that [`svgz::inflate`]
+/// The text of `bytes`, which aren't compressed, lent where it is UTF-8. Text longer than [`MAX_SVGZ`] is
+/// converted from another encoding only where there is the memory for it.
+pub(crate) fn decoded(bytes: &[u8]) -> Result<Cow<'_, str>, SvgError> {
+    if bytes.len() as u64 > MAX_SVGZ && is_converted(bytes) {
+        room_to_decode(bytes.len() as u64)?;
+    }
+    svgz::decode(bytes).map_err(|_| not_utf8())
+}
+
+/// Does [`svgz::decode`] write the text of `bytes` anew? It converts what isn't UTF-8, and all of a file whose
+/// XML declaration, in the first 200 bytes, names ISO 8859-1.
+fn is_converted(bytes: &[u8]) -> bool {
+    let start = bytes.get(..200).unwrap_or(bytes);
+    matches!(svgz::decode(start), Ok(Cow::Owned(_))) || std::str::from_utf8(bytes).is_err()
+}
+
+/// How many times the bytes that aren't UTF-8 their text takes while it is made: it may be twice as long, and it
+/// grows from a buffer as long as the bytes.
+const DECODED_COPIES: u64 = 3;
+
+/// Fails when `len` bytes that aren't UTF-8 don't leave the memory for their text. Where the free memory isn't
+/// known, they are decoded.
+fn room_to_decode(len: u64) -> Result<(), SvgError> {
+    let needed = len.saturating_mul(DECODED_COPIES).saturating_add(SPARE_MEMORY);
+    if free_memory().is_some_and(|free| free < needed) { Err(SvgError::NoMemory) } else { Ok(()) }
+}
+
+/// What the SVGZ `file` unpacks to, within `room`. It takes the files that [`svgz::inflate`]
 /// takes: gzip members one after another are one file, and bytes after the last one are left out.
-pub(crate) fn unpacked(file: Source<'_>, most: usize, check: Check) -> Result<Vec<u8>, ReadError> {
+pub(crate) fn unpacked(file: Source<'_>, room: Room, check: Check) -> Result<Vec<u8>, ReadError> {
     let mut rest = Packed { reader: file.reader(0), held: Vec::new(), at: 0 };
     let mut out = Vec::new();
     let mut first = true;
@@ -81,7 +118,7 @@ pub(crate) fn unpacked(file: Source<'_>, most: usize, check: Check) -> Result<Ve
         let mut member = GzDecoder::new(rest);
         // A valid header identifies a member even if its body or trailer is damaged.
         let recognized = member.header().is_some();
-        let read = unpack_member(&mut member, &mut out, most, check);
+        let read = unpack_member(&mut member, &mut out, room, check);
         rest = member.into_inner();
         match read {
             // Bytes after the last member that only start like one.
@@ -101,16 +138,21 @@ pub(crate) fn unpacked(file: Source<'_>, most: usize, check: Check) -> Result<Ve
     Ok(out)
 }
 
-/// Adds what `member` unpacks to to `out`, which may get `most` bytes long, with a call of `check` before
-/// each [`STEP`].
-fn unpack_member(member: &mut GzDecoder<Packed<'_>>, out: &mut Vec<u8>, most: usize, check: Check) -> Result<(), ReadError> {
+/// Adds what `member` unpacks to to `out`, which stays within `room`, with a call of `check` before each
+/// [`STEP`].
+fn unpack_member(member: &mut GzDecoder<Packed<'_>>, out: &mut Vec<u8>, room: Room, check: Check) -> Result<(), ReadError> {
+    let most = usize::try_from(room.most()).unwrap_or(usize::MAX);
+    let mut part = Vec::new();
     loop {
         check()?;
         // One byte more than there is room for tells a file that is too large.
         let step = most.saturating_sub(out.len()).saturating_add(1).min(STEP);
-        let read = member.by_ref().take(step as u64).read_to_end(out);
-        if out.len() > most {
-            return Err(too_big(most).into());
+        part.clear();
+        let read = member.by_ref().take(step as u64).read_to_end(&mut part);
+        match room.add(out, &part) {
+            Err(Past::Limit) => return Err(too_big(most).into()),
+            Err(Past::Memory) => return Err(SourceError::Memory.into()),
+            Ok(()) => {}
         }
         if read.map_err(unpack_error)? == 0 {
             return Ok(());
@@ -191,7 +233,7 @@ mod tests {
     use std::sync::Arc;
 
     use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
-    use vectorcraft_doc::source::OpenFile;
+    use vectorcraft_doc::source::{OpenFile, with_free};
     use vectorcraft_testkit::TempDir;
 
     use super::*;
@@ -290,10 +332,43 @@ mod tests {
     #[test]
     fn a_file_that_unpacks_to_too_much_is_refused() {
         let two = [compress_bytes(&[b' '; 600]), compress_bytes(&[b' '; 400])].concat();
-        let up_to = |most: usize| on_disk(&two, |file| text_up_to(file, most).map(|text| text.len())).0;
+        let in_room = |room: Room| on_disk(&two, |file| text_up_to(file, room).map(|text| text.len())).0;
+        let up_to = |most: u64| in_room(Room::of(Chunks::default(), most));
         assert_eq!(up_to(1000).unwrap(), 1000);
         assert!(matches!(up_to(999), Err(ReadError::Svg(SvgError::TooBig(_)))));
         assert!(matches!(up_to(599), Err(ReadError::Svg(SvgError::TooBig(_)))));
+
+        // Two chunks may unpack to twice as much, while there is the memory for it.
+        let two_chunks = |most: u64, free: u64| with_free(Some(free), None, || in_room(Room::of(Chunks::of(2, 1), most)));
+        assert_eq!(two_chunks(500, 1 << 40).unwrap(), 1000);
+        assert!(matches!(two_chunks(499, 1 << 40), Err(ReadError::Svg(SvgError::TooBig(_)))));
+        let short = two_chunks(500, 0).unwrap_err();
+        assert!(matches!(short, ReadError::Source(SourceError::Memory)), "{short:?}");
+        assert_eq!(two_chunks(1000, 0).unwrap(), 1000, "one chunk's room needs no look at the memory");
+    }
+
+    #[test]
+    fn an_svgz_file_may_unpack_to_the_limit_for_each_chunk_of_it() {
+        assert_eq!([0, 1, PACKED].map(|len| room_of(len).most()), [MAX_SVGZ; 3], "one chunk");
+        assert_eq!(room_of(2 * PACKED + 1).most(), 3 * MAX_SVGZ);
+    }
+
+    /// A declared encoding counts, though the bytes are UTF-8 too.
+    #[test]
+    fn text_is_converted_unless_it_is_read_as_utf_8() {
+        let latin = r#"<?xml version="1.0" encoding="ISO-8859-1"?><svg/>"#;
+        let long = format!("{latin}{}", " ".repeat(300));
+        let utf16: Vec<u8> = "\u{feff}<svg/>".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf8 = format!("<svg/>{}\u{e9}", " ".repeat(193));
+        let texts = [latin.as_bytes(), long.as_bytes(), &utf16, b"<svg>\xe9</svg>", utf8.as_bytes(), b"<svg/>"];
+        assert_eq!(texts.map(is_converted), [true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn long_text_that_is_not_utf_8_needs_memory_to_decode() {
+        let decodes = |free: Option<u64>| with_free(free, None, || room_to_decode(MAX_SVGZ + 1).is_ok());
+        let needed = SPARE_MEMORY + 3 * (MAX_SVGZ + 1);
+        assert_eq!([Some(needed), Some(needed - 1), None].map(decodes), [true, false, true]);
     }
 
     #[test]
@@ -308,7 +383,7 @@ mod tests {
             CALLS.set(calls);
             if calls == 3 { Err(SourceError::Cancelled) } else { Ok(()) }
         };
-        let read = unpacked(Source::Borrowed(&packed), 5 * STEP, check);
+        let read = unpacked(Source::Borrowed(&packed), Room::of(Chunks::default(), 5 * STEP as u64), check);
         assert!(matches!(read, Err(ReadError::Source(SourceError::Cancelled))), "{read:?}");
         assert_eq!(CALLS.get(), 3);
     }

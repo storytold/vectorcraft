@@ -20,11 +20,11 @@ use craft::theme::{ColorModel, HsbModel, LabModel, RgbModel};
 use craft::ui::menu::HelpEntry;
 use vectorcraft_engine::cmd::prefscmds::spec;
 
-use super::{full_name, last_segment, without_ellipsis};
+use super::{full_name, last_segment, own_label, without_ellipsis};
 use crate::VectorcraftApp;
 use crate::dialogs::revolve::Place;
 use crate::dialogs::three_d::setting_names;
-use crate::i18n::{Lang, fmt, in_language, tr, tr_id};
+use crate::i18n::{Lang, LangExt as _, fmt, in_language, tr, tr_id};
 
 /// A setting's name in English and in the interface language.
 type Name = (String, String);
@@ -1464,6 +1464,18 @@ pub(super) fn plain(label: &str) -> &str {
     without_ellipsis(label.trim_end().trim_end_matches([':', '：']).trim_end())
 }
 
+/// The name of the window that the plug-in item `target` opens, whose result is `opens`: the plug-in's whole name, which
+/// can have ` › ` in it, with the item's id after it when the result shows the id. None for any other result.
+fn plugin_window(target: &str, opens: &HelpEntry) -> Option<Name> {
+    let in_english = crate::dialogs::plugin::item_label_in(target, Lang::EN.code())?;
+    // A query matches the manifest's own text where the UI language's name of the plug-in is a translation.
+    let own = crate::shortcut_editor::own_plugin_text_of(target).map(|(_, label)| label);
+    let english = own.as_deref().unwrap_or(in_english);
+    let id = format!(" ({target})");
+    let english = if opens.label().as_str().ends_with(&id) { format!("{english}{id}") } else { without_ellipsis(english).to_string() };
+    Some((english, own_label(opens).to_string()))
+}
+
 /// A setting found in a window.
 struct Setting<'a> {
     /// The result that opens the window, and its id.
@@ -1506,8 +1518,9 @@ impl<'a> Settings<'a> {
     /// window's result has it.
     fn add(&mut self, target: &str, window: Option<Name>, order: u8, names: impl IntoIterator<Item = Name>) {
         let Some((&target, &opens)) = self.at.get_key_value(target) else { return };
-        let (english_window, shown_window) =
-            window.unwrap_or_else(|| (last_segment(english_of(opens)).to_string(), last_segment(opens.label().as_str()).to_string()));
+        let (english_window, shown_window) = window
+            .or_else(|| plugin_window(target, opens))
+            .unwrap_or_else(|| (last_segment(english_of(opens)).to_string(), last_segment(opens.label().as_str()).to_string()));
         for name in names {
             let (english, shown) = (plain(&name.0), plain(&name.1));
             let id = format!("{target}#{english}");
