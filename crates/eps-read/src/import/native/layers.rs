@@ -370,9 +370,9 @@ pub fn layered_ai_with_mismatch(
     names: ai::NameEncoding,
 ) -> Result<(Document, Vec<String>, bool, bool), String> {
     cancel::check().map_err(|e| e.to_string())?;
-    let unread = |mut all: Vec<String>, why: &str| {
-        all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
-        all
+    let unread = |mut warnings: Vec<String>, why: &str| {
+        warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
+        warnings
     };
     let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, srgb_but } = layers;
     let (page, bounding_source) = match page_frame {

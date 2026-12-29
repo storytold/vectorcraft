@@ -4,9 +4,6 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The crates read besides [`MESSAGE_CRATES`]: they report warnings and no errors.
-const WARNING_ONLY_CRATES: &[&str] = &["cut"];
-
 /// What stands before a warning added to a list.
 const LIST_MARKERS: &[&str] = &[
     "warnings.push(",
@@ -53,11 +50,9 @@ const UNSHOWN_ARGUMENTS: &[&str] = &[
     "panic!(",
 ];
 
-/// The warnings in the sources of [`MESSAGE_CRATES`] and [`WARNING_ONLY_CRATES`] as catalog templates (see
-/// [`warnings_of`]).
+/// The warnings in the sources of [`MESSAGE_CRATES`] as catalog templates (see [`warnings_of`]).
 pub(super) fn warning_literals() -> BTreeSet<String> {
-    let names: Vec<&str> = MESSAGE_CRATES.iter().chain(WARNING_ONLY_CRATES).copied().collect();
-    warning_literals_in(&names)
+    warning_literals_in(MESSAGE_CRATES)
 }
 
 /// The warnings of [`warning_literals`] in the crates `names` alone.
@@ -369,24 +364,54 @@ fn holds_placeholder(text: &str) -> bool {
     text.split('{').skip(1).any(|rest| rest.split_once('}').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(is_ident)))
 }
 
-/// The forms for one and for more of each `@msgplural` row that the bundled catalogs show, by language code.
-pub(super) fn plural_forms() -> BTreeMap<String, BTreeSet<String>> {
+/// The English message shapes of the bundled catalogs, by language code.
+pub(super) fn message_shapes() -> BTreeMap<String, BTreeSet<String>> {
     let catalog = shared();
     let mut out = BTreeMap::new();
     for (code, _, rows) in unpacked() {
         if let Some(lang) = Lang::from_code(&code) {
-            out.insert(code, plural_forms_in(&catalog, lang, &rows));
+            out.insert(code, message_shapes_in(&catalog, lang, &rows));
         }
     }
     out
 }
 
-/// The forms of each `@msgplural` row of `rows`, the text of the catalog of `lang`, that `catalog` has read: a row without
-/// a translation, or with a wrong template, shows nothing.
-fn plural_forms_in(catalog: &I18n, lang: Lang, rows: &str) -> BTreeSet<String> {
-    let sources = rows.lines().filter_map(|row| row.strip_prefix("@msgplural\t")?.split('\t').next()).map(unescaped);
-    let read = sources.filter(|source| catalog.get(lang, "@msgplural", source).is_some());
-    read.flat_map(|source| source.split('|').map(String::from).collect::<Vec<_>>()).collect()
+/// The shape of each `@msg` row and each English form of each `@msgplural` row that `catalog` read for `lang`.
+fn message_shapes_in(catalog: &I18n, lang: Lang, rows: &str) -> BTreeSet<String> {
+    let mut shapes = BTreeSet::new();
+    for row in rows.strip_prefix('\u{feff}').unwrap_or(rows).lines() {
+        let mut columns = row.split('\t');
+        let (Some(context @ ("@msg" | "@msgplural")), Some(source)) = (columns.next(), columns.next()) else { continue };
+        let source = unescaped(source);
+        if catalog.get(lang, context, &source).is_some() {
+            if context == "@msgplural" {
+                shapes.extend(source.split('|').map(message_shape));
+            } else {
+                shapes.insert(message_shape(&source));
+            }
+        }
+    }
+    shapes
+}
+
+/// `template` with `{}` in place of each placeholder. Doubled braces keep their spelling.
+pub(super) fn message_shape(template: &str) -> String {
+    let mut shape = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once('{') {
+        shape.push_str(before);
+        if let Some(tail) = after.strip_prefix('{') {
+            shape.push_str("{{");
+            rest = tail;
+        } else if let Some((_, tail)) = after.split_once('}') {
+            shape.push_str("{}");
+            rest = tail;
+        } else {
+            shape.push('{');
+            rest = after;
+        }
+    }
+    shape + rest
 }
 
 /// The scan reads literals, constants, conditional branches, tables held by locals, loop lists, and `concat!` calls.
@@ -470,9 +495,20 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("cad", "gradients are written as one colour, the average of their stops"),
         ("cut", "opacity masks are not applied: the art they mask is cut whole"),
         ("engine", vectorcraft_engine::cmd::bristle_strokes::WARNING),
+        ("engine", "the CMYK profile the image embeds can't be used ({why}), so its colors were not converted"),
         ("eps-read", "small kana take the spacing of hiragana"),
+        ("eps-read", "the file's layers weren't read from its editing data ({why}): they come from its PDF part"),
+        (
+            "eps-read",
+            concat!(
+                "the file's layers weren't read from its editing data ({why}): they hold the art of its PDF part, ",
+                "and the layers that part doesn't draw come in empty",
+            ),
+        ),
         ("import", "{n} adjustment layers were not applied"),
+        ("import", "the profile the file embeds can't be used for its CMYK colors ({why}), so they show as those of a file without one"),
         ("metafile", "character spacing was not applied"),
+        ("svg", "colors that can't be read were left out: {named} and others"),
         ("text-import", "the Word document's drawn shapes were left out"),
     ];
     for (krate, warning) in listed {
@@ -481,20 +517,25 @@ fn untranslated_report_checks_import_and_export_warnings() {
     }
 }
 
-/// Each form of a plural row counts as translated, so the report does not list the two sentences that the sources have.
+/// Each accepted message and plural form counts by shape, with literal braces preserved.
 #[test]
-fn plural_forms_are_those_of_the_plural_rows() {
-    let forms = plural_forms();
+fn message_shapes_cover_message_rows_and_plural_forms() {
+    let shapes = message_shapes();
     let warnings = warning_literals_in(&["metafile"]);
     for warning in ["{n} record of kinds VectorCraft doesn't read was skipped", "{n} records of kinds VectorCraft doesn't read were skipped"] {
         assert!(warnings.contains(warning), "{warning}");
-        assert!(forms["es"].contains(warning), "{warning}");
+        assert!(shapes["es"].contains(&message_shape(warning)), "{warning}");
     }
-    assert!(!forms["es"].contains("character spacing was not applied"), "a warning without a plural row");
 
     // A row without a translation shows nothing, so its forms still need one.
-    let rows = "@msgplural\t{n} clip|{n} clips\t{n} Clip|{n} Clips\n@msgplural\t{n} lens|{n} lenses";
+    let rows = "@msgplural\t{n} clip|{n} clips\t{n} Clip|{n} Clips\n\
+                @msgplural\t{n} lens|{n} lenses\n\
+                @msg\tpage was skipped: {_1}\tSeite wurde übersprungen: {_1}\n\
+                @msg\tthe {{why}} marker was left out\tdie Markierung {{why}} wurde ausgelassen";
     let (catalog, _) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
     let de = catalog.from_code("de").expect("German offered in the fixture");
-    assert_eq!(plural_forms_in(&catalog, de, rows).iter().collect::<Vec<_>>(), ["{n} clip", "{n} clips"]);
+    let shapes = message_shapes_in(&catalog, de, rows);
+    assert_eq!(shapes.iter().collect::<Vec<_>>(), ["page was skipped: {}", "the {{why}} marker was left out", "{} clip", "{} clips"]);
+    assert!(shapes.contains(&message_shape("page was skipped: {why}")));
+    assert!(!shapes.contains(&message_shape("the {why} marker was left out")));
 }
