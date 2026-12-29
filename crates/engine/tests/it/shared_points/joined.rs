@@ -681,6 +681,29 @@ fn a_neighbor_hidden_by_a_mask_stays() {
     assert_eq!(stayed(&s, &map().0, &ids[1..2]), [vec![0, 1, 2, 3]]);
 }
 
+/// The neighbors of a selected clip group stay where its mask hides the shape's points and edge, or where masks show
+/// different stretches of the edge they share.
+#[test]
+fn a_clip_group_leaves_the_neighbors_that_its_mask_hides_it_from() {
+    let rect = |x0: i32, y0: i32, x1: i32, y1: i32| json!([{"x": x0, "y": y0}, {"x": x1, "y": y0}, {"x": x1, "y": y1}, {"x": x0, "y": y1}]);
+    // The left half of the left shape. Then the upper part of the left shape and the lower part of the right one.
+    for masks in [vec![(0, rect(90, 90, 160, 190))], vec![(0, rect(90, 90, 210, 140)), (1, rect(190, 160, 310, 210))]] {
+        let (mut s, ids) = map();
+        let mut groups = vec![];
+        for (i, mask) in &masks {
+            let mask = shape(&mut s, mask.clone());
+            run(&mut s, "select.set", json!({"ids": [ids[*i], mask]}));
+            run(&mut s, "object.clippingMask.make", json!({}));
+            groups.extend(s.doc().unwrap().selection.objects.clone());
+        }
+        ready(&mut s);
+        run(&mut s, "select.set", json!({"ids": [groups[0]]}));
+        nudge(&mut s, 5.0);
+        near(anchor(&s, ids[0], 1).p, (205.0, 100.0));
+        assert_eq!(stayed(&s, &map().0, &ids[1..]), [vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]], "{masks:?}");
+    }
+}
+
 /// Of an edge that a clipping mask shows a part of, only the ends that the mask shows move.
 #[test]
 fn a_hidden_end_of_an_edge_shown_in_part_stays() {

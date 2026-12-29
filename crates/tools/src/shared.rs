@@ -663,19 +663,19 @@ pub fn held_ends(path: &PathData, segments: &BTreeSet<SegmentRef>) -> BTreeSet<A
 
 /// The straight edges of the shapes that move whole, sorted by their left ends, each with its box.
 struct Edges {
-    edges: Vec<(Rect, (Point, Point))>,
+    edges: Vec<(Rect, NodeId, (Point, Point))>,
     /// How far right the edges up to each one reach.
     reach: Vec<f64>,
 }
 
 impl Edges {
-    fn new(edges: Vec<(Point, Point)>) -> Self {
-        let mut edges: Vec<_> = edges.into_iter().map(|e| (Rect::from_points(e.0, e.1), e)).collect();
+    fn new(edges: Vec<(NodeId, (Point, Point))>) -> Self {
+        let mut edges: Vec<_> = edges.into_iter().map(|(id, e)| (Rect::from_points(e.0, e.1), id, e)).collect();
         edges.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
         let mut far = f64::NEG_INFINITY;
         let reach = edges
             .iter()
-            .map(|(r, _)| {
+            .map(|(r, ..)| {
                 far = far.max(r.x1);
                 far
             })
@@ -683,18 +683,26 @@ impl Edges {
         Self { edges, reach }
     }
 
-    /// Whether one of the edges and `e` lie on each other for more than a point ([`overlaps`]).
-    fn on(&self, e: (Point, Point)) -> bool {
+    /// Whether one of the edges and the edge `e` of path `id` lie on each other for more than a point
+    /// ([`overlaps`]), where the clipping masks show both.
+    fn on(&self, masks: &Masks<'_, '_>, id: NodeId, e: (Point, Point)) -> bool {
         let r = Rect::from_points(e.0, e.1).inflate(COINCIDENCE, COINCIDENCE);
-        let end = self.edges.partition_point(|(b, _)| b.x0 <= r.x1);
+        let end = self.edges.partition_point(|(b, ..)| b.x0 <= r.x1);
         let near = self.edges.iter().zip(&self.reach).take(end).rev().take_while(|(_, reach)| **reach >= r.x0);
-        near.map(|(edge, _)| edge).any(|(b, edge)| b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0 && overlaps(*edge, e))
+        let line = |(from, to): (Point, Point)| CubicBez::new(from, from, to, to);
+        near.map(|(edge, _)| edge).any(|&(b, other, edge)| {
+            b.x1 >= r.x0
+                && b.y0 <= r.y1
+                && b.y1 >= r.y0
+                && overlaps(edge, e)
+                && shown_together(masks, (other, line(edge)), (id, line(e)), false, true)
+        })
     }
 }
 
 /// The anchors of other shapes that a move of the shapes selected whole takes along: those at the places of
 /// their anchors, the ends of the straight edges that lie on theirs, also for a part of the length, and the
-/// anchors at the places of those ends. Anchors and edges that a clipping mask hides are left out ([`Masks`]).
+/// anchors at the places of those ends. What a clipping mask hides of either shape is left out ([`Masks`]).
 fn neighbors(cx: &ToolContext) -> SharedAnchors {
     let (doc, selection, isolation) = (cx.doc, cx.selection, cx.isolation);
     let masks = Masks::new(cx);
@@ -707,11 +715,12 @@ fn neighbors(cx: &ToolContext) -> SharedAnchors {
     let (mut places, mut edges) = (vec![], vec![]);
     walk_sharing_in(doc, isolation, |id, path| {
         if whole(id) && !is_source_in(doc, id) {
-            places.extend(path.anchors().map(|(_, _, a)| (a.p, ())));
-            edges.extend(straight_edges(path).map(|(_, ends)| ends));
+            let shows = masks.show(id);
+            places.extend(path.anchors().filter(|(_, _, a)| shows(a.p)).map(|(_, _, a)| (a.p, ())));
+            edges.extend(straight_edges(path).map(|(_, ends)| (id, ends)));
         }
     });
-    if places.is_empty() {
+    if places.is_empty() && edges.is_empty() {
         return found;
     }
     let (places, edges) = (PointIndex::new(places), Edges::new(edges));
@@ -721,14 +730,10 @@ fn neighbors(cx: &ToolContext) -> SharedAnchors {
             return;
         }
         let shows = masks.show(id);
-        let shown = |(from, to): (Point, Point)| {
-            let edge = PathSeg::Line(craft_geom::Line::new(from, to));
-            masks.around(id).is_none_or(|clips| !clips.shown_ranges(&edge).is_empty())
-        };
         let mut set: BTreeSet<AnchorRef> =
             path.anchors().filter(|(_, _, a)| places.within(a.p, COINCIDENCE).is_some() && shows(a.p)).map(|(si, ai, _)| (si, ai)).collect();
         let mut beside = vec![];
-        for (refs, (from, to)) in straight_edges(path).filter(|(_, e)| edges.on(*e) && shown(*e)) {
+        for (refs, (from, to)) in straight_edges(path).filter(|(_, e)| edges.on(&masks, id, *e)) {
             beside.extend(refs.into_iter().zip([from, to]).filter(|(r, p)| shows(*p) && set.insert(*r)).map(|(_, p)| (p, ())));
         }
         if !set.is_empty() && !is_source_in(doc, id) {
@@ -824,8 +829,13 @@ pub(crate) fn nudged_along(cx: &ToolContext) -> Vec<Value> {
     join(&mut rigid, &moved_whole(&picked, &moving));
     join(&mut moving, &rigid);
     // This takes along the unpicked segments that lie on one that moves whole.
+    // A path left without anchors stays listed: its others stay behind, so they can still join.
     let mut picks = moving.clone();
-    leave_out(&mut picks, &beside_whole);
+    for (id, set) in &mut picks {
+        if let Some(out) = beside_whole.get(id) {
+            set.retain(|r| !out.contains(r));
+        }
+    }
     let mut along = left_behind(cx, &picks);
     join(&mut moving, &along);
     join(&mut along, &rigid);
