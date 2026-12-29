@@ -3227,6 +3227,28 @@ fn a_placed_image_keeps_its_marks_while_its_art_is_staged() {
     assert!(placed.extras().image_marks.is_none());
 }
 
+/// Outline Stroke keeps the look of an image of copies that each carry a Drop Shadow, which a Transform
+/// effect listed after the Rasterize scales to 50 % with the room around the art.
+#[test]
+fn an_outlined_stroke_keeps_the_scaled_image_of_copies_with_shadows() {
+    use vectorcraft_render::effects::new_effect;
+    let shadow = json!({"x": 0, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let effects = [
+        new_effect("stylize.dropShadow", &shadow).unwrap(),
+        new_effect("distort.transform", &json!({"moveH": 30, "copies": 1})).unwrap(),
+        white_image(),
+        new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 50})).unwrap(),
+    ];
+    let (mut s, _) = image_object(Painted::Stroke, &[], &effects);
+    let before = render(&s);
+    run(&mut s, "object.path.outlineStroke", json!({}));
+    let off = differing(&before, &render(&s), 64);
+    assert!(off < 100, "{off} pixels off the canvas");
+    let mut strokes = 0;
+    selected(&s).walk(&mut |n| strokes += n.appearance.items.iter().filter(|i| !i.is_fill()).count());
+    assert_eq!(strokes, 0);
+}
+
 /// The outline of a stroke keeps the Transform effect that places its Rasterize image live, here one
 /// that turns the image about the top left corner of the path. It turns the outline about the same
 /// point, also after the outline is moved.

@@ -13596,8 +13596,9 @@ frame of area type, also when that object is a clipping path, and to a group, a 
 symbol instance.
 An image's own fills and strokes draw only when they carry a visible Convert to Shape or Outline Object effect: Convert
 to Shape sizes its shape from the image's box, Outline Object gives the outline of the image's opaque area, the
-effects after it reshape that shape, and the effects before it are left out. The opaque area is the pixels whose alpha
-is at least 50%. Its outline is traced as Image Trace's Black and White mode traces at threshold 128 (Paths and
+effects after it reshape that shape, and the effects before it are left out. A stroke of an image with a weight of 0
+draws as one of a path does when the Rasterize or SVG filter is listed after that effect. The opaque area is the pixels
+whose alpha is at least 50%. Its outline is traced as Image Trace's Black and White mode traces at threshold 128 (Paths and
 Corners at their defaults, no area left out as noise): the edge follows anti-aliased edges to a fraction of a pixel
 and is fitted with curves. Outline Object gives the image's frame when the image has no transparency (a format
 without alpha, or every pixel at least half opaque), when its pixels can't be read, when the outline would take more
@@ -22286,9 +22287,10 @@ When only Transform effects follow Rasterize in the object's effects of a path, 
 symbol instance, they move the image that Rasterize makes of the art before them. When they make copies, with Random
 on or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
-image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
-raster effects listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize,
-Transform), for type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
+image of the moved art and all its copies. Where an earlier Transform makes copies that carry the raster effects
+listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize, Transform), the image
+that is moved holds all those copies with their raster effects. Rasterize also makes one image of the moved art for
+type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
 has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
 or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
 frame, without its inline graphics. Where the image is moved as described here, what a raster effect of the object's

@@ -39,7 +39,8 @@ impl PlacedImage {
         let image = group.as_ref().and_then(|g| g.children()?.first()).map_or(n, |c| &**c);
         let at = crate::rasterize_stage(image)?;
         let mut art = crate::staged(image, &at);
-        if !raster::moves_art(&art).is_empty() || (crate::has_transform_art(&art) && crate::placed_image_group(&art).is_none()) {
+        let whole = !crate::has_transform_art(&art) || crate::images_transform_art(&art) || crate::placed_image_group(&art).is_some();
+        if !raster::moves_art(&art).is_empty() || !whole {
             return None;
         }
         let effects = &image.appearance.effects;

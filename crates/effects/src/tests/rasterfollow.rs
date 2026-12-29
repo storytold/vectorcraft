@@ -3341,6 +3341,24 @@ fn each_copy_of_a_shaper_group_carries_the_shadow_listed_before_the_transform() 
     assert_eq!(shaper_leftovers(&b, 250), 0, "baked");
 }
 
+/// The copies of a Shaper group with a fill of its own turn about the faces it draws, also when the
+/// group and its members all have the id 0, as the objects in a blend step have.
+#[test]
+fn copies_of_a_shaper_group_whose_objects_share_an_id_turn_about_its_faces() {
+    fn share_id(n: &mut Node) {
+        n.id = NodeId(0);
+        n.children_mut().into_iter().flatten().for_each(|c| share_id(Arc::make_mut(c)));
+    }
+    let mut g = shaper(250, vec![shadow(10.0, 0.0, 4.0), transform(json!({"rotate": 180, "copies": 1}))]);
+    g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))))];
+    let copies = |g: &Node| copy_bounds(&crate::evaluate_container(None, g).unwrap());
+    let want = copies(&g);
+    assert_eq!(want.len(), 2);
+    share_id(&mut g);
+    let got = copies(&g);
+    assert!(rects_close(&got, &want), "{got:?}, not {want:?}");
+}
+
 /// A group or Shaper group with a linked opacity mask keeps the shadow listed before its copying
 /// Transform effect, and it paints once around all the copies. With the mask unlinked, each copy
 /// carries the shadow.

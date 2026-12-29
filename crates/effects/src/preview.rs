@@ -75,9 +75,9 @@ use crate::{
     container_outer_effects, copies_carry_raster, crop_marks_art, cuts_to_stroke, drawn_container, draws, evaluate_container, expanded_live_group,
     expanded_live_group_charged, finish_solids, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry,
     has_instance_row_raster, has_item_geometry, has_outer_crop_marks, has_pathfinder, has_revolve, has_solid, has_transform_art, has_type_row_raster,
-    is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group, places_art_images,
-    raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster, stage_maps, staged,
-    without_carried_marks, without_clipped_raster, without_outer_crop_marks,
+    images_copies, images_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
+    placed_image_group, places_art_images, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in,
+    solids_may_carry_raster, stage_maps, staged, without_carried_marks, without_clipped_raster, without_outer_crop_marks,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -1719,11 +1719,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.placing(&group, || self.paint(&group, a, &mut || measure(&group), &measure, true));
         }
         // The image is of the art before those Transform effects, which make no copies of the fills and
-        // strokes of an image, nor of the art of a symbol instance.
-        if art && let Some(placed) = self.staged_paint(n, a) {
+        // strokes of an image, nor of the art of a symbol instance, nor of copies in the image.
+        let copies = copies_carry_raster(n) || has_copied_row_raster(n);
+        if (art || leaf && copies)
+            && let Some(placed) = self.staged_paint(n, a)
+        {
             return Painted { bounds: placed, raster: true };
         }
-        let copies = copies_carry_raster(n) || has_copied_row_raster(n);
         // A path without paint of its own has only what an effect such as a Rasterize on white
         // paints, and the crop marks that its copies carry.
         if leaf
@@ -2634,6 +2636,14 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn image_places(&self, n: &Node) -> Option<((BezPath, FillRule), Vec<Affine>)> {
         let ppi = self.symbols.document().raster_ppi();
         let white = |n: &Node| {
+            // The copies in an image are measured with the raster effects they carry, and the effects of
+            // their art paint around all of them.
+            if images_copies(n)
+                && let Some(art) = self.art_once(n, |p| &p.copied, || reshape(Some(self.symbols.document()), n, self.shown_symbol_art(n).as_deref()))
+            {
+                let outline = crate::white_image_outline(&art.appearance.effects, self.image_extent(&art), ppi, n.id.0);
+                return outline.map(|outline| (outline, vec![Affine::IDENTITY]));
+            }
             // The raster effects in the image follow only the Transform effects that ran.
             let ran = self.ran(n);
             let own = &ran.as_deref().unwrap_or(n).appearance.effects;
@@ -2650,8 +2660,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         if let Some(RasterStage { node, maps }) = self.raster_stage(n).as_deref() {
             let outline = || match leaf_geometry(node) {
-                Some(_) => crate::clip_outline(node),
-                None => crate::clip_outline(self.art_of(node).as_deref().unwrap_or(node)),
+                Some(_) if !images_transform_art(node) => crate::clip_outline(node),
+                _ => crate::clip_outline(self.art_of(node).as_deref().unwrap_or(node)),
             };
             let (outline, inner) = self.image_places(node).or_else(|| Some((outline()?, vec![Affine::IDENTITY])))?;
             return Some((outline, crate::nested_places(maps, &inner)));
@@ -2707,7 +2717,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if self.shared(n).is_some() {
             self.share(&stage);
         }
-        if has_transform_art(&stage) && self.placed_group(&stage).is_none() {
+        if has_transform_art(&stage) && !images_transform_art(&stage) && self.placed_group(&stage).is_none() {
             return None;
         }
         let doc = Some(self.symbols.document());
@@ -2803,6 +2813,14 @@ impl<'s, 'd> Drawn<'s, 'd> {
         };
         let raster = own_raster(n);
         let object = drawn_rasterize(&raster.object);
+        // An image of separate objects, such as copies, is cut to the outline of all of them, where one
+        // that overlaps another does not cancel it out.
+        let cut = || {
+            if images_transform_art(n) && has_raster_clip(&object) && !cuts_to_stroke(n) {
+                return crate::clip_outline(self.art_of(n).as_deref().unwrap_or(n));
+            }
+            Some((self.raster_clip(n, None, &object)?, rule))
+        };
         if let Some((RasterFx::Rasterize(z), before)) = object.split_last()
             && z.white
             && z.clipping_mask
@@ -2810,7 +2828,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             && self.placed_group(n).is_none()
         {
             // The object stack clips to the filled path, including when only a stroke paints.
-            let outline = self.raster_clip(n, None, &object)?;
+            let (outline, rule) = cut()?;
             let bounds = self.image_bounds(n)?;
             let area = Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule);
             if bounds.contains_rect(outline.bounding_box()) {
@@ -2820,13 +2838,23 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let clip = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::default());
             return Some(Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(area)], clip: true }));
         }
-        if raster.iter().all(|fx| matches!(fx, RasterFx::Rasterize(z) if !z.white)) {
+        let transparent_rasterize = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(z) if !z.white);
+        if images_copies(n) {
+            // The outer stack clips the carried effects to the union of the copies' outlines.
+            let outer = raster_effects_of(outer_effects(n), n.id.0);
+            if outer.iter().all(transparent_rasterize) && has_raster_clip(&outer) && images_transform_art(n) && !cuts_to_stroke(n) {
+                let (outline, rule) = cut()?;
+                return Some(Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule));
+            }
+            return None;
+        }
+        if raster.iter().all(transparent_rasterize) {
             let mut art = self.own_art(n).map(|(art, _)| art).or_else(|| path_art(n))?;
             art.extras_mut().mask = None;
             // Each image with Create Clipping Mask on clips the art to the filled path, and no later one
             // brings back what it cuts off.
             if self.placed_group(n).is_none()
-                && let Some(outline) = self.raster_clip(n, None, &object)
+                && let Some((outline, rule)) = cut()
             {
                 let mut clip = Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule);
                 clip.appearance = Appearance::default().into();
@@ -5002,6 +5030,61 @@ mod tests {
         assert_ne!(outline.winding(blank), 0);
         assert_eq!(clip.winding(blank), 0);
         assert_ne!(clip.winding(Point::new(180.0, 120.0)), 0);
+    }
+
+    /// The clipped white image of two overlapping copies of an even-odd path that carry a shadow is
+    /// there for the pointer where the copies overlap too.
+    #[test]
+    fn a_clipped_image_of_even_odd_copies_covers_where_they_overlap() {
+        use serde_json::json;
+        use vectorcraft_doc::color::Color;
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+        if let NodeKind::Path { rule, .. } = &mut n.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        n.appearance.effects = vec![
+            effect("stylize.dropShadow", json!({"x": 0, "y": 5, "blur": 0})),
+            effect("distort.transform", json!({"moveH": 20, "copies": 1})),
+            effect(crate::RASTERIZE, json!({"background": "white", "clippingMask": true})),
+            effect("distort.transform", json!({"moveH": 60})),
+        ];
+        let doc = Document::new(300.0, 300.0);
+        let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
+        let (outline, rule) = crate::clip_outline(&areas.children().unwrap()[0]).unwrap();
+        // The copies cover 60..100 pt and 80..120 pt.
+        for (x, inside) in [(50.0, false), (70.0, true), (90.0, true), (110.0, true), (130.0, false)] {
+            let winding = outline.winding(Point::new(x, 20.0));
+            let covered = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+            assert_eq!(covered, inside, "at {x}");
+        }
+    }
+
+    #[test]
+    fn a_clipped_transparent_image_leaves_the_gap_between_copies_empty() {
+        use serde_json::json;
+        use vectorcraft_doc::color::Color;
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+        n.appearance.effects = vec![
+            effect("stylize.dropShadow", json!({"x": 0, "y": 5, "blur": 0})),
+            effect("distort.transform", json!({"moveH": 80, "copies": 1})),
+            effect(crate::RASTERIZE, json!({"background": "transparent", "clippingMask": true})),
+            effect("distort.transform", json!({"moveH": 60})),
+        ];
+        let doc = Document::new(300.0, 300.0);
+        let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
+        let (outline, rule) = crate::clip_outline(&areas.children().unwrap()[0]).unwrap();
+        // The copies cover 60..100 pt and 140..180 pt.
+        for (x, inside) in [(80.0, true), (120.0, false), (160.0, true)] {
+            let winding = outline.winding(Point::new(x, 20.0));
+            let covered = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+            assert_eq!(covered, inside, "at {x}");
+        }
     }
 
     #[test]

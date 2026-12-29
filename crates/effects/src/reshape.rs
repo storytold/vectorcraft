@@ -1834,16 +1834,17 @@ pub(crate) fn instance_shapes_images(n: &Node) -> (bool, bool) {
     (active_fill(n).is_some_and(|f| gives_image_shape(&f.effects)), active_stroke(n).is_some_and(|s| gives_image_shape(&s.effects)))
 }
 
-/// Does image `n` have a fill, with `fills` on, or a stroke, with `strokes` on, that paints without a
-/// shape of its own ([`shapes_image`])?
+/// Does image `n` have a fill, with `fills` on, or a stroke, with `strokes` on, that draws
+/// ([`crate::draws`]) without an effect of its own that gives it a shape ([`gives_shape`])?
 pub(crate) fn has_shapeless_row(n: &Node, (fills, strokes): (bool, bool)) -> bool {
-    n.appearance.items.iter().any(|i| if i.is_fill() { fills } else { strokes } && crate::paints(i) && !shapes_image(i))
+    n.appearance.items.iter().any(|i| if i.is_fill() { fills } else { strokes } && crate::draws(i) && !gives_image_shape(i.effects()))
 }
 
-/// Does `item`, a fill or stroke of an image, paint something: does it paint and carry an effect
-/// that gives it a shape ([`gives_shape`])?
+/// Does `item`, a fill or stroke of an image, draw something: does it carry an effect that gives it a
+/// shape ([`gives_shape`]), and does it paint, or is it a stroke of no weight whose effects from that
+/// one on draw ([`crate::draws`])?
 fn shapes_image(item: &AppearanceItem) -> bool {
-    crate::paints(item) && gives_image_shape(item.effects())
+    gives_image_shape(item.effects()) && (crate::paints(item) || (crate::draws(item) && crate::draws(&from_shape(item))))
 }
 
 /// Do `effects`, those of an image's fill or stroke, give that fill or stroke a shape to paint
@@ -1852,22 +1853,22 @@ pub fn gives_image_shape(effects: &[Effect]) -> bool {
     effects.iter().any(gives_shape)
 }
 
-/// The fills and strokes of `items` (an image's own) that paint something ([`shapes_image`]), each
-/// without the effects before its first Convert to Shape or Outline Object. Convert to Shape sizes
-/// its shape from the image's box, and Outline Object gives the outline of the image's opaque
-/// area ([`opaque_area`]), or its frame when it has no transparency. The others paint nothing.
+/// The fills and strokes of `items` (an image's own) that draw something ([`shapes_image`]), each
+/// without the effects before its first Convert to Shape or Outline Object ([`from_shape`]). Convert
+/// to Shape sizes its shape from the image's box, and Outline Object gives the outline of the image's
+/// opaque area ([`opaque_area`]), or its frame when it has no transparency. The others draw nothing.
 fn image_rows(items: &[AppearanceItem]) -> Vec<AppearanceItem> {
-    items
-        .iter()
-        .filter(|i| shapes_image(i))
-        .map(|i| {
-            let mut i = i.clone();
-            let fx = i.effects_mut();
-            let first = fx.iter().position(gives_shape).unwrap_or(0);
-            fx.drain(..first);
-            i
-        })
-        .collect()
+    items.iter().filter(|i| shapes_image(i)).map(from_shape).collect()
+}
+
+/// `item`, a fill or stroke of an image, without the effects before the first one that gives it a
+/// shape ([`gives_shape`]).
+fn from_shape(item: &AppearanceItem) -> AppearanceItem {
+    let mut item = item.clone();
+    let fx = item.effects_mut();
+    let first = fx.iter().position(gives_shape).unwrap_or(0);
+    fx.drain(..first);
+    item
 }
 
 /// Does `item`, one of [`image_rows`], start from the outline of the image's opaque area (is its
@@ -7497,9 +7498,27 @@ fn plain_piece(leaf: &Node, items: Vec<AppearanceItem>) -> Node {
     p
 }
 
+/// Does a Rasterize effect of `n` make one image of copies that each carry the raster effects listed
+/// before their Transform effect ([`copied_raster_at`])? The Transform effects after it then move that
+/// image ([`crate::rasterize_stage`]).
+pub fn images_copies(n: &Node) -> bool {
+    copied_raster_at(n).is_some_and(|t| n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && e.id == crate::RASTERIZE))
+}
+
+/// Is `stage`, a path or compound path without the Transform effects that place its Rasterize image
+/// ([`crate::staged`]), drawn through art of separate objects ([`has_transform_art`]) that the image is
+/// made of as a whole? Not where no image of it is placed ([`places_no_image`]).
+pub fn images_transform_art(stage: &Node) -> bool {
+    matches!(stage.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && stage.projection().is_none()
+        && has_transform_art(stage)
+        && !places_no_image(stage)
+}
+
 /// Is `n` drawn through art other than its own shape, so that no image of it is placed: with a 3D
 /// effect, Crop Marks, Vector Halftone, a color adjustment, a live-effect plug-in that paints what it
-/// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`])?
+/// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`])
+/// and that no Rasterize effect makes one image of ([`images_copies`])?
 /// Type is too when its painted frame has effects, a brush or more than one fill or stroke: export and
 /// Expand Appearance take it apart into a group of the frame and the characters
 /// ([`Node::separate_type_path`]). A symbol instance is too when its active fill or stroke has a
@@ -7526,7 +7545,7 @@ pub(crate) fn places_no_image(n: &Node) -> bool {
         || crate::has_adjustment(n)
         || has_painted_effects(n)
         || (places_art_images(n) && painting_plugin_draws(n))
-        || copied_raster_at(n).is_some()
+        || (copied_raster_at(n).is_some() && !images_copies(n))
 }
 
 /// Is `n` type, an image or a symbol instance, whose Rasterize image is made of its art
@@ -7701,8 +7720,9 @@ pub(crate) fn art_stage_maps_within(doc: Option<&Document>, stage: &Node, n: &No
 ///
 /// `None` for any other object, for one in perspective, and for one drawn through other art: with a 3D
 /// effect, Crop Marks, Vector Halftone, a color adjustment, a live-effect plug-in that paints what it
-/// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`]), and
-/// for a symbol instance whose active fill or stroke has a Rasterize effect.
+/// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`])
+/// without a Rasterize effect that makes one image of them ([`images_copies`]), and for a symbol
+/// instance whose active fill or stroke has a Rasterize effect.
 pub fn placed_image_group(n: &Node) -> Option<Node> {
     own_image_group(n).or_else(|| {
         let own = || crate::rasterize_stage(n).is_some();
@@ -7824,6 +7844,10 @@ pub(crate) fn item_images(n: &Node) -> Vec<(usize, Arc<Node>)> {
 fn item_image_pieces(n: &Node) -> Option<(Vec<Effect>, ItemPieces<'_>)> {
     let leaf = matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
     if !leaf || !has_item_image(n) || n.projection().is_some() || places_no_image(n) || crate::has_plugin_effect(n) {
+        return None;
+    }
+    // Each copy carries the raster effects before it, which a member for each fill and stroke has not.
+    if copied_raster_at(n).is_some() {
         return None;
     }
     let items = &n.appearance.items;

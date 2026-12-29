@@ -17,8 +17,8 @@ use vectorcraft_text::TextLayout;
 
 use super::bounds::{
     any_shown_symbol, apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art,
-    painted_reach, paints, places, ran, rasterize_stage, repeat_brush_room, shown_symbol_art_holds, spread, staged_reach, stages_art,
-    symbol_art_holds, symbol_counts_images, with_own_raster_reach, with_raster_reach,
+    painted_reach, paints, places, ran, rasterize_stage, repeat_brush_room, shown_symbol_art_holds, spread, staged_reach, symbol_art_holds,
+    symbol_counts_images, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::{has_fx, has_object_fx, keeps_undrawn};
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeId, NodeKind, Rect, Shape, SymbolBoxes, effects};
@@ -950,9 +950,7 @@ impl Measure<'_, '_> {
         if let Some(group) = effects::placed_image_group(n) {
             return self.art(&group);
         }
-        if stages_art(n)
-            && let Some((stage, maps)) = rasterize_stage(doc, n)
-        {
+        if let Some((stage, maps)) = rasterize_stage(doc, n) {
             return self.staged(&stage, &maps);
         }
         if has_object_fx(n)
@@ -963,9 +961,6 @@ impl Measure<'_, '_> {
         }
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-                if let Some((stage, maps)) = rasterize_stage(doc, n) {
-                    return self.staged(&stage, &maps);
-                }
                 let ran = ran(doc, n);
                 let b = self.strokes(n, &ran, &effected_path(doc, n, &node_bezpath(n)?))?;
                 Some(spread(self.symbols, &effects::raster_effects_of(&ran.appearance.effects, n.id.0), b))
