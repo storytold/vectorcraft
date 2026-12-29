@@ -8,7 +8,7 @@ use craft_geom::{Affine, Rect, Vec2};
 use crate::brush_room::Reshaping;
 use crate::image_quad::max_stretch;
 use crate::live::{EnvelopeMap, envelope_part_box, geometric_with_drawn_envelopes, max_outset_enveloped, max_outset_reshaped};
-use crate::pattern::{CopySpan, art_size, keeps_axes, most_turned_excess};
+use crate::pattern::{CopySpan, art_size, keeps_axes, most_turned_excess, only_moves};
 use crate::{Node, NodeKind, RepeatSpec, SymbolBoxes, owns_members_appearance};
 
 /// The most size ([`art_size`]) of the copies that are made to measure one slice. Copies past it are
@@ -54,7 +54,7 @@ impl<'a> Around<'a> {
             NodeKind::Envelope { .. } => false,
             NodeKind::Repeat(r) => {
                 let mut spans = self.spans(r, symbols).iter().filter(|span| span.draws(self.child));
-                !r.distorted() && spans.all(|span| span.linear() == Affine::IDENTITY)
+                !r.distorted() && spans.all(|span| only_moves(span.linear()))
             }
             _ => true,
         }
@@ -259,7 +259,7 @@ fn repeated(n: &Arc<Node>, a: &Around, inner: &[Around], drawn: Option<Drawn>, p
     };
     for span in a.spans(r, measure.symbols).iter().filter(|span| span.draws(a.child)) {
         let linear = span.linear();
-        let lays_out_again = linear != Affine::IDENTITY
+        let lays_out_again = !only_moves(linear)
             && *rebuilds.get_or_insert_with(|| measure.symbols.rebuilds_when_scaled(source))
             && measure.symbols.lays_out_repeats_again(source, linear);
         let stretch = if bends_strokes || lays_out_again { max_stretch(linear) } else { 1.0 };

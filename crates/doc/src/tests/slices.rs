@@ -318,6 +318,28 @@ fn a_slice_in_a_repeat_covers_the_copies() {
     assert!(r.width() > 20.0 && r.height() > 20.0, "{r:?} holds one copy only");
 }
 
+/// The copies of a Repeater at 100% have the stroke as drawn, 5 points past the art, also where the place
+/// of the Repeater rounds the size of its source, which makes their scale differ from 1 in the last digits.
+#[test]
+fn a_slice_in_a_moved_repeater_keeps_the_stroke_as_drawn() {
+    let square = |width: f64| sliced(101, Rect::new(0.0, 0.0, 100.0, 100.0), width);
+    let tiles = |width: f64| Arc::new(Node::new(NodeId(110), NodeKind::Repeat(RepeatSpec::grid(vec![square(width)], 10.0, 10.0))));
+    for (what, sources) in [("a path", [square(0.0), square(10.0)]), ("a path in a grid", [tiles(0.0), tiles(10.0)])] {
+        let [bare, stroke] = sources.map(|source| {
+            let boundary = Arc::new(Node::path(NodeId(103), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), stroked(0.0)));
+            let mut spec = RepeatSpec::repeater(vec![source], boundary);
+            let crate::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.content = 100.0;
+            grid.clipped = false;
+            let mut repeater = Node::new(NodeId(100), NodeKind::Repeat(spec));
+            repeater.transform(craft_geom::Affine::translate((33.3, 0.0)), false);
+            slices_in(repeater)
+        });
+        let [(101, r)] = bare[..] else { panic!("{what}: one slice: {bare:?}") };
+        assert_slices(what, &stroke, &[(101, [r.x0 - 5.0, r.y0 - 5.0, r.x1 + 5.0, r.y1 + 5.0])]);
+    }
+}
+
 /// The slice of 101 in `source`, in an unclipped Repeater that scales its copies to `content` percent,
 /// and the box round the slices that each copy has by itself.
 fn slices_of_scaled_copies(source: &Node, content: f64) -> (Vec<(u64, Rect)>, Rect) {

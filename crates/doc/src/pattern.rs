@@ -2933,11 +2933,16 @@ pub fn is_stretch(a: Affine) -> bool {
     a.is_finite() && (m1 - m2).abs() <= 1e-9 * (m0 * m3).abs().sqrt() && m0 > 0.0 && m0 * m3 - off * off > 0.0
 }
 
-/// Whether `a` is a stretch ([`is_stretch`]) that does more than move: its linear part differs from the identity's by
-/// 1e-9 or more.
+/// Whether `a` is a stretch ([`is_stretch`]) that does more than move ([`only_moves`]).
 pub fn is_resizing_stretch(a: Affine) -> bool {
+    is_stretch(a) && !only_moves(a)
+}
+
+/// Whether `a` moves art without turning, scaling or flipping it: its linear part differs from the identity's
+/// by less than 1e-9.
+pub(crate) fn only_moves(a: Affine) -> bool {
     let [m0, m1, m2, m3, ..] = a.as_coeffs();
-    is_stretch(a) && [m0 - 1.0, m1, m2, m3 - 1.0].iter().any(|d| d.abs() >= 1e-9)
+    ![m0 - 1.0, m1, m2, m3 - 1.0].iter().any(|d| d.abs() >= 1e-9)
 }
 
 /// Copies of a Repeat that differ only in where they are ([`RepeatSpec::copy_spans`]).
