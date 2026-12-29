@@ -382,6 +382,11 @@ pub(crate) struct TextLine {
     stroke_inks: Vec<(usize, Rect)>,
     /// Whether there were any, also over a glyph that shows nothing.
     strokes_noted: bool,
+    /// The first character of the first glyph with text of its own whose stroke, at the line's opacity, meets one
+    /// of those: that stroke and the ones after it are noted too ([`note_raised`](Self::note_raised)).
+    raised: Option<usize>,
+    /// How many characters the line had as each stroke noted so went over its last glyph.
+    raised_ends: Vec<usize>,
     /// What the last of them paint where replacement text that its glyphs don't draw is laid out
     /// ([`laid_strokes`](Self::laid_strokes)). `None`: not told since the last stroke.
     laid_over: Option<LaidOver>,
@@ -1093,6 +1098,8 @@ impl TextLine {
             strokes_before: vec![],
             stroke_inks: vec![],
             strokes_noted: false,
+            raised: None,
+            raised_ends: vec![],
             laid_over: None,
             over_from: None,
             drawn_to: 0,
@@ -1724,25 +1731,46 @@ impl TextLine {
     /// Whether the stroke of each run, at the line's opacity and `reaches` far, may go over the rest of
     /// the line: it reaches no glyph filled after it, whose runs' ink is `inks`, and no later stroke
     /// that stays on the line. None may on a see-through line, where the object's opacity makes a stroke
-    /// replace the fill below it.
+    /// replace the fill below it. The later glyphs with text of their own are clear of strokes noted by
+    /// [`note_raised`](Self::note_raised): a later glyph covered by such a stroke starts another line,
+    /// including a glyph of a Type 3 font.
     fn strokes_clear_of_later_runs(&self, inks: &[Rect], reaches: &[Rect]) -> Vec<bool> {
         let opaque = self.opacity >= 0.999;
-        // What the runs after this one paint on the line.
-        let mut later = NOWHERE;
-        let clear = self.runs.iter().zip(inks.iter().zip(reaches)).rev().map(|((look, ..), (ink, reach))| {
+        // What the runs after this one paint on the line, and what those of replacement text do and the
+        // strokes that stay there.
+        let (mut later, mut replaced) = (NOWHERE, NOWHERE);
+        let runs = self.runs.iter().zip(self.raised_runs()).zip(inks.iter().zip(reaches));
+        let clear = runs.rev().map(|(((look, ..), (own, raised)), (ink, reach))| {
             let stroked = look.stroke.as_ref().is_some_and(|stroke| stroke.opacity.is_none());
-            let clear = opaque && stroked && !reach.overlaps(later);
+            let clear = opaque && stroked && !reach.overlaps(if raised { replaced } else { later });
             if look.fill.is_some() {
                 later = later.union(*ink);
+                if !own {
+                    replaced = replaced.union(*ink);
+                }
             }
             if stroked && !clear {
-                later = later.union(*reach);
+                (later, replaced) = (later.union(*reach), replaced.union(*reach));
             }
             clear
         });
         let mut clear: Vec<bool> = clear.collect();
         clear.reverse();
         clear
+    }
+
+    /// For each run, whether its glyphs have text of their own, and whether each of them has a stroke that
+    /// [`note_raised`](Self::note_raised) noted before the glyphs after the run were added.
+    fn raised_runs(&self) -> Vec<(bool, bool)> {
+        let mut end = 0usize;
+        let run = |(.., text): &(Look, f64, String)| {
+            let start = end;
+            end = end.saturating_add(text.chars().count());
+            let own = self.authored.get(start..end).is_some_and(|authored| !authored.contains(&true));
+            let first = self.raised.is_some_and(|first| first <= start);
+            (own, own && first && self.raised_ends.binary_search(&end).is_ok())
+        };
+        self.runs.iter().map(run).collect()
     }
 
     /// The ink of each run's text (document space): [`EVERYWHERE`] for a run whose ink isn't known,
@@ -2127,6 +2155,29 @@ impl TextLine {
             }
         }
         self.strokes_over.push(ink);
+    }
+
+    /// Note the stroke at the line's opacity over the glyph stroked last, which paints `ink` within `reach`,
+    /// when that glyph has text of its own and the stroke meets one noted before it, or one noted here
+    /// did: it comes off the line to go over that one ([`split_strokes`](Self::split_strokes)), so a glyph
+    /// drawn after it that it covers starts another line. `pairs_left`: as for [`covers`](Self::covers).
+    pub fn note_raised(&mut self, reach: Rect, ink: impl Fn() -> GlyphInk, pairs_left: &mut usize) {
+        if !self.strokes_noted {
+            return;
+        }
+        let Some(glyph) = self.stroked.checked_sub(1).and_then(|i| self.filled.get(i)).filter(|g| g.actual.is_none()) else { return };
+        let end = glyph.character.saturating_add(1);
+        let first = end.saturating_sub(self.glyph_text(glyph).map_or(1, |text| text.chars().count()));
+        if self.raised.is_none() {
+            if !self.covers(reach, &ink, pairs_left) {
+                return;
+            }
+            self.raised = Some(first);
+        }
+        if end == self.authored.len() {
+            self.raised_ends.push(end);
+        }
+        self.note_ink_over(|| Some(ink()));
     }
 
     /// Whether a stroke that comes off the line as an object over it

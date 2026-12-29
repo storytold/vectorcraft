@@ -4395,6 +4395,8 @@ See-through strokes that overlap are no reason for this on a line with replaceme
 at up to eight stroke opacities: it stays type, with a warning that the strokes are over the fills of all its letters.
 See-through text that one operator fills and strokes with text knockout off also stays type where only its strokes
 overlap, with or without `ActualText`. A warning says that the letters don't show through each other there.
+Replacement text over more than 16,384 glyphs, or over glyphs that need too much memory, goes whole to the lines of its
+first glyphs, and a warning says that the lines after them were left out.
 `textAs: "outlines"` keeps the glyph outlines the file draws instead
 (its embedded fonts, installed or not). Without `textAs`, `textAsDefault` (`text` or `outlines`) decides the text of
 a PDF that carries neither an editor's copy of its art nor a VectorCraft document and is not opened with `linkPages`

@@ -23,6 +23,7 @@ use super::{
     shading_gradient,
 };
 use crate::import_fonts::{FileProgram, program_facts};
+use crate::import_reach::GlyphInk;
 use crate::import_scan::MAX_NESTING;
 use crate::import_text::{LineFacts, LineStrokes, outlines_glyph, same_opacity};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
@@ -2961,6 +2962,8 @@ impl<'p> Builder<'p> {
                     } else {
                         line.note_stroke(h.opacity, ink);
                     }
+                } else if let Some(g) = &h.glyph {
+                    line.note_raised(g.reach(), || g.ink(), &mut self.line_pairs_left);
                 }
                 // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
@@ -3171,6 +3174,14 @@ impl<'p> Builder<'p> {
     pub(super) fn under_strokes(&mut self, drawn: impl FnOnce() -> Option<GlyphRun>) -> bool {
         let Some(line) = self.text.as_mut().filter(|line| line.has_strokes_over()) else { return false };
         drawn().is_some_and(|glyph| line.covers(glyph.reach(), || glyph.ink(), &mut self.line_pairs_left))
+    }
+
+    /// [`Self::under_strokes`] for the glyph of a Type 3 font with cache key `key`, which `on_page` maps to
+    /// the page, if it was read ([`Type3Sizes::read_ink`](super::type3_size::Type3Sizes::read_ink)).
+    pub(super) fn type3_under_strokes(&mut self, key: u128, on_page: Affine) -> bool {
+        let Some(line) = self.text.as_mut().filter(|line| line.has_strokes_over()) else { return false };
+        let Some((reach, outline)) = self.type3_sizes.ink(key, on_page) else { return false };
+        line.covers(reach, || GlyphInk::new(reach, outline.map(|path| on_page * path)), &mut self.line_pairs_left)
     }
 
     /// Type `t` of a finished line, which told `facts`, comes in at `opacity`, and the lines of
@@ -4264,8 +4275,12 @@ impl<'p> Builder<'p> {
             fill: if stroke.is_none() { paint } else { None },
             stroke,
         };
+        let over = drawn_in.filter(|_| self.reads_type3_ink()).map(|paint| {
+            self.type3_sizes.read_ink(t3, paint);
+            ctm * glyph_transform
+        });
         if authored {
-            let mut letter = ActualLetter { own: text, key: t3_key, art: vec![], reach: None, see_through: false, objects: 0 };
+            let mut letter = ActualLetter { own: text, key: t3_key, art: vec![], reach: None, over, see_through: false, objects: 0 };
             if let Some(paint) = drawn_in
                 && !self.read_letter_again(&mut letter, t3, &at, transforms, paint, (&look, opacity))
             {
@@ -4285,7 +4300,8 @@ impl<'p> Builder<'p> {
         {
             return true;
         }
-        if !self.text.as_mut().is_some_and(place) {
+        let covered = over.is_some_and(|on_page| self.type3_under_strokes(t3_key, on_page));
+        if covered || !self.text.as_mut().is_some_and(place) {
             self.flush_text();
             let mut line = TextLine::new(at, opacity);
             place(&mut line);

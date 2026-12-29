@@ -1123,6 +1123,103 @@ fn an_opaque_stroke_over_type_after_a_see_through_stroke_of_a_span_is_kept() {
     }
 }
 
+/// An opaque stroke that meets the see-through stroke of a span before it is over that one, also where the
+/// type drawn after it is near. That type starts another line where the opaque stroke would cover it.
+#[test]
+fn an_opaque_stroke_over_a_see_through_one_is_kept_with_type_right_after_it() {
+    const HALF: f32 = 128.0 / 255.0;
+    let fill = |text: &str| (1.0, vec![drawn(text, true, None)]);
+    let strokes = [(HALF, vec![drawn("A", false, Some((false, 1.0)))]), (1.0, vec![drawn("B", false, Some((false, 13.0)))])];
+    let [see_through, opaque] = strokes;
+    for (spacing, want) in [
+        // The C is clear of the stroke of the B, whose corners could reach it.
+        (4, vec![fill("ABC"), see_through.clone(), opaque.clone()]),
+        // The stroke of the B paints where the C does.
+        (0, vec![fill("AB"), see_through, opaque, fill("C")]),
+    ] {
+        let span = "/Span << /ActualText (A) >> BDC (A) Tj EMC";
+        let content = format!("/G gs 1 w BT /F1 48 Tf 20 80 Td 2 Tr 2 Tc {span} {spacing} Tc 13 w /O gs (B) Tj 0 Tr (C) Tj ET");
+        let types = drawn_types(&with_states("/G << /ca 1 /CA 0.5 >> /O << /CA 1 >>", &content));
+        assert_eq!(types, want, "{content}");
+    }
+}
+
+/// A glyph of a Type 3 font drawn over the see-through stroke of a span before it starts a line over that
+/// stroke, with text of its own or in another span. In one span with the stroke it stays on the line, with
+/// a warning.
+#[test]
+fn type_in_a_type3_font_over_a_see_through_stroke_of_a_span_is_over_it() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let glyph = crate::tests_import_fidelity::stream("", "600 0 0 0 600 700 d1 0 0 600 700 re f");
+    let to_unicode = crate::tests_import_fidelity::stream(
+        "",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T3-UCS def /CMapType 2 def \
+         1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar\n<42> <0042>\nendbfchar \
+         endcmap CMapName currentdict /CMap defineresource pop end end",
+    );
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 600 700] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /g {} 0 R >> \
+         /Encoding << /Type /Encoding /Differences [66 /g] >> /FirstChar 66 /LastChar 66 /Widths [600] /ToUnicode {} 0 R /Resources << >> >>",
+        t3 + 1,
+        t3 + 2
+    );
+    let resources =
+        format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >> /ExtGState << /G << /ca 1 /CA 0.5 >> >>");
+    let span = |text: &str, shown: &str| format!("/Span << /ActualText ({text}) >> BDC {shown} EMC");
+    let (a, b) = ("2 Tr (A) Tj 0 Tr", "/T3 48 Tf (B) Tj");
+    let shows = [(span("A", a) + " " + b, false), (span("A", a) + " " + &span("B", b), false), (span("AB", &format!("{a} {b}")), true)];
+    for (show, one_span) in &shows {
+        // The B is 4 points from the A: half of a wide stroke reaches it.
+        for (width, reaches) in [(20.0, true), (1.0, false)] {
+            let content = format!("0 0 0 RG 1 1 0.8 rg /G gs {width} w BT /F1 48 Tf 20 80 Td 4 Tc {show} ET");
+            let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+            let report = import_with_report(&pdf_with(&[page], &[&font, &glyph, &to_unicode], None), &ImportOptions::default()).unwrap();
+            let texts: Vec<(String, bool)> =
+                drawn_types(&report.document).into_iter().flat_map(|(_, runs)| runs).map(|(text, filled, _)| (text, filled)).collect();
+            let look = |text: &str, filled: bool| (text.to_string(), filled);
+            if *one_span {
+                assert!(texts.contains(&look("AB", true)), "{content}: {texts:?}");
+            } else if reaches {
+                assert_eq!(texts, [look("A", true), look("A", false), look("B", true)], "{content}");
+            } else {
+                assert_eq!(texts, [look("AB", true), look("A", false)], "{content}");
+            }
+            let told = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_STROKES_OVER_FILLS).count();
+            assert_eq!(told, usize::from(*one_span && reaches), "{content}: {:?}", report.warnings);
+        }
+    }
+}
+
+/// After a span reaches its glyph limit, a Type 3 space on a later line warns if it paints ink.
+#[test]
+fn a_type3_space_after_a_span_reaches_its_glyph_limit_warns_if_it_paints() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let to_unicode = crate::tests_import_fidelity::stream(
+        "",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T3-UCS def /CMapType 2 def \
+         1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar\n<20> <0020>\nendbfchar \
+         endcmap CMapName currentdict /CMap defineresource pop end end",
+    );
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 600 700] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /g {} 0 R >> \
+         /Encoding << /Type /Encoding /Differences [32 /g] >> /FirstChar 32 /LastChar 32 /Widths [600] /ToUnicode {} 0 R /Resources << >> >>",
+        t3 + 1,
+        t3 + 2
+    );
+    let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >>");
+    let first = "(x) Tj 0 0 Td ".repeat(17_000);
+    let content = format!("BT /F1 20 Tf 20 160 Td /Span << /ActualText (one two) >> BDC {first} 0 -100 Td /T3 20 Tf <20> Tj EMC ET");
+    for (procedure, want) in [("600 0 0 0 600 700 d1 0 0 600 700 re f", 1), ("600 0 0 0 600 700 d1", 0)] {
+        let glyph = crate::tests_import_fidelity::stream("", procedure);
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+        let report = import_with_report(&pdf_with(&[page], &[&font, &glyph, &to_unicode], None), &ImportOptions::default()).unwrap();
+        let told = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_TEXT_ON_FIRST_LINES).count();
+        assert_eq!(told, want, "{procedure}: {:?}", report.warnings);
+    }
+}
+
 /// The characters of a stroke over part of a line are where the filled type below draws them, also
 /// where letter spacing of the type before, or a font of other widths, spaces that type.
 #[test]

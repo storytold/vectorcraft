@@ -119,9 +119,14 @@ pub(crate) const TYPE_STROKES_SHOW_FILLS: &str = "the file draws more objects th
 /// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
 /// fills are over the fills of all of them, and strokes show through each other between type objects only
 /// ([`super::builder`]).
-pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
+pub(crate) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
      where its letters overlap, the strokes are over the fills of all of them, \
      and they show through each other only where they are on different type objects";
+
+/// Warning: a span with replacement text has more glyphs, or keeps more for them, than wait for its end to
+/// divide the text over its lines ([`super::actual_text`]).
+pub(crate) const SPAN_TEXT_ON_FIRST_LINES: &str = "some text with replacement text is too long to divide over its lines: \
+     its first lines have all of the text, and the lines after them were left out";
 
 /// Warning: the objects of a see-through group over other art of its knockout group became elements of
 /// that group.
