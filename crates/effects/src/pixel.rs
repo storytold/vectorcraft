@@ -362,6 +362,16 @@ pub struct PixelSpace {
     pub extent: f64,
 }
 
+/// The part of a raster that art covers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArtBounds {
+    /// The bounds of the art (document units).
+    pub rect: Rect,
+    /// Whether a pixel that the edge of the art cuts holds the share of the paint that it covers. Art
+    /// drawn without anti-aliasing paints all of such a pixel or none of it.
+    pub soft: bool,
+}
+
 impl PixelSpace {
     /// This space with the document turned back by `basis` ([`pattern_turn`]) about the object's
     /// centre, so that a pattern laid out in it lies in the document as `basis` carries it. The
@@ -950,7 +960,7 @@ impl PixelFx {
 
     /// [`Self::apply`] for art that covers `bounds` (document units) of the pixels, where a border of
     /// empty ones can lie around it: De-Interlace takes no line from outside them.
-    pub fn apply_to(&self, data: &mut [u8], (w, h): (usize, usize), space: &PixelSpace, bounds: Option<Rect>) {
+    pub fn apply_to(&self, data: &mut [u8], (w, h): (usize, usize), space: &PixelSpace, bounds: Option<ArtBounds>) {
         if let PixelFx::Svg(f) = self {
             return f.apply(data, w, h, space);
         }

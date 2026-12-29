@@ -1722,7 +1722,11 @@ impl Renderer {
                         self.feather_pixels(pm, frame, (&g, rule), art, (radius / space.px, *wide));
                     }
                 }
-                RasterFx::Pixel(p) => p.apply_to(pm.data_as_u8_slice_mut(), (wz, hz), space, Some(before)),
+                RasterFx::Pixel(p) => {
+                    // An image is drawn with soft edges whatever the edges of its source.
+                    let soft = source_anti_alias || own_pixels || chain.iter().take(i).any(|fx| matches!(fx, RasterFx::Rasterize(_)));
+                    p.apply_to(pm.data_as_u8_slice_mut(), (wz, hz), space, Some(effects::ArtBounds { rect: before, soft }));
+                }
                 RasterFx::Rasterize(r) => {
                     let bitmap = transparent_bitmap(r);
                     let native = matches!((i, &grid), (0, SourceGrid::Image(..) | SourceGrid::Composed));

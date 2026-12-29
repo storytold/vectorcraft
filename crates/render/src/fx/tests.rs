@@ -1950,6 +1950,27 @@ fn deinterlace_keeps_the_edges_of_an_object_at_every_zoom() {
     }
 }
 
+/// Without anti-aliasing, each line of translucent art keeps its opacity under De-Interlace. The second
+/// line copies the first, which the bounds of the art hold 70 percent of.
+#[test]
+fn deinterlace_keeps_translucent_art_even_without_anti_aliasing() {
+    let mut d = Document::new(100.0, 100.0);
+    assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
+    let area = Rect::new(20.0, 20.3, 50.0, 41.0);
+    let mut child = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    child.opacity = 0.5;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+    group.appearance.effects = vec![Effect { id: "video.deinterlace".into(), params: json!({"eliminate": "even"}), visible: true }];
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias: crate::AntiAlias::None, ..Default::default() };
+    let image = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let middle = lum(image.pixel(35, 30));
+    assert!((WHITE / 3..2 * WHITE / 3).contains(&middle), "the art is half opaque: {middle}");
+    for y in 20..41 {
+        assert_eq!(lum(image.pixel(35, y)), middle, "line {y}");
+    }
+}
+
 /// A blur of 1 pt shows at one pixel to the point, on the object and on its shadow: the pixels just
 /// outside the outline take some of the color and those just inside lose some.
 #[test]
