@@ -794,10 +794,11 @@ fn art_that_cannot_be_read_is_left_out_with_a_warning() {
     let files = [("good.svg", good), ("ring.svg", svg(&ring)), ("broken.svg", "<svg><g id='a'></svg>".into())];
     let cases = [
         ("missing.svg#a", 1),
+        ("missing.svg", 1),
         ("good.svg#b", 1),
-        ("good.svg", 0),
         ("good.svg#", 0),
         ("broken.svg#a", 1),
+        ("broken.svg", 1),
         ("ring.svg#a", 1),
         ("https://example.com/good.svg#a", 0),
         ("data:image/svg+xml,good.svg#a", 0),
@@ -808,6 +809,77 @@ fn art_that_cannot_be_read_is_left_out_with_a_warning() {
         assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT], "{link}");
         assert_eq!(opened.asked.len(), asked, "{link}");
     }
+}
+
+/// A link without a fragment shows the whole file, which has the size of the `<use>` when that has one, else its
+/// own, whether or not its root element has an id.
+#[test]
+fn a_link_without_a_fragment_shows_the_whole_file() {
+    for id in ["", r#"id="root""#] {
+        let icon = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" {id} width="10" height="10" viewBox="0 0 10 10" overflow="visible" fill="#ff0000">
+            <style>#b{{fill:#0000ff}}</style><rect width="5" height="5"/><rect id="b" width="3" height="5"/></svg>"##
+        );
+        let text = svg(r##"<use href="icon.svg"/><use href="icon.svg" x="50" width="40" height="40"/><use href="icon.svg#b" x="100"/>"##);
+        let opened = open(&text, &[("icon.svg", icon)]);
+        assert_eq!(widths(&opened.doc), [5, 3, 20, 12, 3], "{id}");
+        let (red, blue) = ((rgb(255, 0, 0), Paint::None), (rgb(0, 0, 255), Paint::None));
+        assert_eq!(paints(&opened.doc), [red.clone(), blue.clone(), red, blue.clone(), blue], "{id}");
+        assert!(opened.warnings.is_empty(), "{id}: {:?}", opened.warnings);
+        assert_eq!(opened.asked, ["art/icon.svg"], "{id}");
+    }
+}
+
+/// A link to the whole file the `<use>` is in leads back to art around it, also from another file.
+#[test]
+fn a_link_to_the_whole_file_around_it_is_left_out() {
+    let more = svg(&format!(r##"<g id="a">{}<use href="own.svg"/><use href="more.svg"/></g>"##, rect(16)));
+    for id in ["", r#"id="root""#] {
+        let text = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" {id} width="200" height="120">{}<use href="own.svg"/><use href="more.svg#a"/></svg>"##,
+            rect(8)
+        );
+        let opened = open_file("/art", Some("/art/own.svg"), &text, &[("own.svg", text.clone()), ("more.svg", more.clone())]);
+        assert_eq!(widths(&opened.doc), [8, 16], "{id}");
+        assert_eq!(left_out(&opened.warnings), ["3 use elements were left out: the art they link to in another file wasn't read"], "{id}");
+    }
+}
+
+/// When the art of other files is past the import limits together, the elements that fit come in, whichever
+/// order they are linked in.
+#[test]
+fn only_the_linked_art_that_does_not_fit_is_left_out() {
+    let large = svg(&format!(r#"<g id="a">{}</g>"#, r#"<rect width="9" height="9"/>"#.repeat(2_000)));
+    let uses = r##"<use href="large.svg#a"/>"##.repeat(600);
+    let text = svg(&format!(r##"<use href="one.svg#r"/>{uses}<use href="two.svg#r"/>{}"##, rect(5)));
+    let opened = open(&text, &[("one.svg", svg(&rect(8))), ("large.svg", large), ("two.svg", svg(&rect(16)))]);
+    assert_eq!(widths(&opened.doc), [8, 16, 5]);
+    assert_eq!(left_out(&opened.warnings), ["600 use elements were left out: the art they link to in another file wasn't read"]);
+    assert_eq!(opened.asked, ["art/one.svg", "art/large.svg", "art/two.svg"]);
+}
+
+/// A file past the import limits by itself is left out, and the files after it are read. The file has a small
+/// element: that the rest of it is past the limits leaves that one out too.
+#[test]
+fn a_file_past_the_limits_leaves_the_others_to_be_read() {
+    // Each group shows the one before it ten times: ten million rectangles.
+    let groups: String = (1..=7).map(|n| format!(r##"<g id="g{n}">{}</g>"##, format!(r##"<use href="#g{}"/>"##, n - 1).repeat(10))).collect();
+    let bomb = svg(&format!(r#"<rect id="g0" width="9" height="9"/>{groups}"#));
+    let opened = open(&svg(r##"<use href="bomb.svg#g0"/><use href="small.svg#r"/>"##), &[("bomb.svg", bomb), ("small.svg", svg(&rect(8)))]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+}
+
+/// The link of an `<a>` in the art of another file comes in, as a link from the imported SVG.
+#[test]
+fn links_in_linked_art_are_kept() {
+    let icons = svg(&format!(r##"<g id="a"><a href="https://example.com/x">{}</a><a href="help.html">{}</a></g>"##, rect(8), rect(16)));
+    let opened = open(&svg(r##"<use href="img/icons.svg#a"/>"##), &[("icons.svg", icons)]);
+    let mut urls = vec![];
+    opened.doc.walk(|n| urls.extend(n.url().map(str::to_string)));
+    assert_eq!(urls, ["https://example.com/x", "img/help.html"]);
+    assert_eq!(widths(&opened.doc), [8, 16]);
+    assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
 }
 
 /// Art that would make the SVG expand past the limits is left out, and so are the files past the limit on

@@ -204,7 +204,7 @@ impl Importer {
 
     /// The opacity mask of `g` ([`Self::opacity_mask`]), unless its mask only stands for a mark.
     fn mask_of(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> Option<Box<vectorcraft_doc::OpacityMask>> {
-        let mask = g.mask().filter(|m| !self.knockouts.contains_key(m.id()))?;
+        let mask = g.mask().filter(|m| !self.knockouts.contains_key(m.id()) && !self.marks_link(m.id()))?;
         self.opacity_mask(mask, ts, label)
     }
 
@@ -360,14 +360,25 @@ impl Importer {
         }
     }
 
-    /// The clip path of `g`, unless it only marks the group ([`UNCLIPPED`]).
+    /// The clip path of `g`, unless it only marks the group ([`UNCLIPPED`], [`Self::marks_link`]).
     pub(super) fn clip<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::ClipPath> {
-        g.clip_path().filter(|cp| cp.id() != UNCLIPPED)
+        g.clip_path().filter(|cp| cp.id() != UNCLIPPED && !self.marks_link(cp.id()))
     }
 
-    /// Does group `g` leave its art as it is, but for a transform?
+    /// Does the clip path or mask with this id only mark the `<a>` it is on ([`super::prepass::prepass`])?
+    fn marks_link(&self, id: &str) -> bool {
+        made_up(id) && self.links.contains_key(id)
+    }
+
+    /// The URL group `g`, an `<a>`, links to: by its id, or by that of its mark where a `<use>` shows it.
+    fn url_of(&self, g: &usvg::Group) -> Option<&String> {
+        let marks = [g.clip_path().map(|cp| cp.id()), g.mask().map(|m| m.id())];
+        self.links.get(g.id()).or_else(|| marks.into_iter().flatten().filter(|id| made_up(id)).find_map(|id| self.links.get(id)))
+    }
+
+    /// Does group `g` leave its art as it is, but for a transform, and link nowhere?
     fn is_plain(&self, g: &usvg::Group) -> bool {
-        self.clip(g).is_none() && only_clips(g)
+        self.clip(g).is_none() && only_clips(g) && self.url_of(g).is_none()
     }
 
     /// Does SVG isolate group `g` for another reason than its `isolation` property
@@ -385,7 +396,7 @@ impl Importer {
             !made || self.clip_paths.contains(cp.id()) || !cp.transform().is_identity()
         };
         let is_marked = g.clip_path().is_some_and(|cp| self.mixing.contains(cp.id()));
-        !is_marked && (!only_clips(g) || g.clip_path().is_some_and(is_own))
+        !is_marked && (!only_clips(g) || self.clip(g).is_some_and(is_own))
     }
 
     /// Does something in `g` blend with the art below `g`, unless `g` is isolated?
@@ -566,7 +577,7 @@ impl Importer {
         if self.error.is_some() {
             return None;
         }
-        let url = self.links.get(g.id()).cloned();
+        let url = self.url_of(g).cloned();
         let mut n = match self.instance(g, acc) {
             Some(n) => n,
             None => {

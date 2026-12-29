@@ -248,9 +248,8 @@ pub(crate) fn import_finding(
     wanted: &HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<Imported, SvgError> {
-    if let Some((joined, before)) = linked_uses::joined(svg, opts)
-        && let Ok(imported) = import_after(before, &joined, opts, max_nodes, wanted, sizing)
-    {
+    let import = |before, joined: &str| import_after(before, joined, opts, max_nodes, wanted, sizing).ok();
+    if let Some(imported) = linked_uses::imported(svg, opts, max_nodes, import) {
         return Ok(imported);
     }
     import_after(linked_uses::Before::default(), svg, opts, max_nodes, wanted, sizing)
@@ -612,7 +611,7 @@ struct Importer {
     warnings: Vec<String>,
     /// What our export recorded on its masks, by mask id (see [`mask_flags`]).
     mask_flags: HashMap<String, MaskFlags>,
-    /// The URL of each `<a href>`'s group, by its id ([`prepass`]).
+    /// The URL of each `<a href>`'s group, by its id or that of the clip path or mask that marks it ([`prepass`]).
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).
     slots: TextSlots,
