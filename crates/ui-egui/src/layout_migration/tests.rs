@@ -1,4 +1,5 @@
 use super::*;
+use crate::VectorcraftApp;
 use serde_json::json;
 
 include!("../tests/support/layout_migration/tests.rs");
@@ -213,6 +214,47 @@ fn unreadable_docking_data_is_dropped_and_reported() {
         assert!(read.ui.dock_workspace.validate().is_ok(), "{key}: what is left still converts");
     }
     assert!(UiState::read_preferences(b"[1, 2]").is_none());
+}
+
+/// Preferences and a workspace that hold panels and settings this version does not have load as if they were not there,
+/// and nothing is reported.
+#[test]
+fn removed_panels_and_settings_are_left_out_without_a_report() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let removed = [("glyphs", "generateImage"), ("navigator", "artcraftLibrary")];
+    for (panel, _) in removed {
+        app.run("window.panel", json!({ "panel": panel })).unwrap();
+        assert!(panel_docking::layout_of(&app.ui).contains(&panel.to_string()), "{panel}");
+    }
+    crate::workspaces::save_as(&mut app.ui, "Studio").unwrap();
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    for key in ["dock", "workspaces"] {
+        let mut text = saved[key].to_string();
+        for (panel, id) in removed {
+            text = text.replace(&format!("\"{panel}\""), &format!("\"{id}\""));
+            assert!(text.contains(id), "{key}: {id}");
+        }
+        saved[key] = serde_json::from_str(&text).unwrap();
+    }
+    saved["artcraft"] = json!({"on": false, "known": "0123456789abcdef"});
+    saved["image_trace_enlarge"] = json!(false);
+
+    let read = read(&saved);
+    assert!(read.intact && !read.converted && read.unread.is_empty(), "{:?}", read.unread);
+    app.ui = read.ui.sanitized();
+    for workspace in [None, Some("Essentials"), Some("Studio")] {
+        if let Some(name) = workspace {
+            crate::workspaces::switch(&mut app, name).unwrap();
+        }
+        let layout = panel_docking::layout_of(&app.ui);
+        assert!(app.ui.dock_workspace.validate().is_ok() && layout.contains(&CANVAS.to_string()), "{workspace:?}");
+        for (_, id) in removed {
+            assert!(!layout.contains(&id.to_string()), "{workspace:?}: {id}");
+        }
+    }
+    assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), ("", &None));
+    let again = serde_json::to_value(&app.ui).unwrap();
+    assert!(again.get("artcraft").is_none() && again.get("image_trace_enlarge").is_none());
 }
 
 /// A value of an unknown kind or the wrong type gets its default and is reported by its key; every

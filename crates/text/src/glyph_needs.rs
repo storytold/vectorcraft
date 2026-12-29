@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use vectorcraft_doc::{CharStyle, Digits, TextObject, TextRun};
 
+use crate::coverage::{is_hidden, shows_nothing};
 use crate::shape::{Piece, cluster_chars, drawn_chars, shaped_pieces};
 use crate::{FontDb, FontFace};
 
@@ -33,13 +34,16 @@ impl GlyphNeeds {
         for (cluster, whole) in piece.clusters() {
             // A single letter can have capitals of several characters.
             let several = cluster.chars().nth(1).is_some() || cluster_chars(cluster, piece.st).nth(1).is_some();
+            let chars = cluster_chars(cluster, piece.st).filter(|c| !c.is_whitespace());
             if whole && several {
                 needs.clusters.insert(piece.cased_cluster(cluster));
+            } else if several {
+                let drawn = piece.cased_cluster(cluster);
+                let only_hidden = shows_nothing(&drawn);
+                needs.chars.extend(chars.filter(|&c| only_hidden || !is_hidden(c)));
+                needs.split_clusters.insert(drawn);
             } else {
-                needs.chars.extend(cluster_chars(cluster, piece.st).filter(|c| !c.is_whitespace()));
-                if several {
-                    needs.split_clusters.insert(piece.cased_cluster(cluster));
-                }
+                needs.chars.extend(chars);
             }
         }
         needs
@@ -58,13 +62,15 @@ impl GlyphNeeds {
     pub fn met_by(&self, face: &FontFace) -> bool {
         let map = face.character_map();
         let has = |c| map.as_ref().is_some_and(|m| m.map(c).is_some());
-        self.chars.iter().all(|&c| has(c)) && self.clusters.iter().all(|c| crate::coverage::undrawn(c, true, has).iter().all(|c| c.is_whitespace()))
+        self.chars.iter().all(|&c| has(c) || crate::coverage::hides(c, has))
+            && self.clusters.iter().all(|c| crate::coverage::undrawn(c, true, Some(face), has).iter().all(|c| c.is_whitespace()))
     }
 
     /// Does `face`, a font that [`FontDb::keep_file_font`] keeps, draw all the type of `texts` in the font
     /// `family` and `style`, whose needs these are? It has the needed glyphs ([`Self::met_by`]), and no
     /// letter is drawn with the empty glyph that the font has for it as a part of a ligature
-    /// ([`FontFace::file_ligature_components`]).
+    /// ([`FontFace::file_ligature_components`]). A character that shows nothing can take that glyph from
+    /// a ligature's space.
     pub fn drawn_by(&self, face: &FontFace, family: &str, style: &str, texts: &[&TextObject]) -> bool {
         if !self.met_by(face) {
             return false;
@@ -82,6 +88,10 @@ impl GlyphNeeds {
             probe.para = text.para.clone();
             probe.paras = text.paras.clone();
             probe.vertical = text.vertical;
+            // A later frame of a thread goes on with the paragraph and the list numbers before it.
+            probe.first_para_continues = text.first_para_continues;
+            probe.first_para_lead = text.first_para_lead;
+            probe.set_list_counts(text.list_counts());
             probe.runs = text.runs.iter().filter(|run| !run.text.is_empty()).cloned().collect();
             for run in probe.runs.iter_mut().filter(|run| matches(run)) {
                 run.style.file_font_id = Some(face.id());
@@ -89,8 +99,21 @@ impl GlyphNeeds {
                 run.style.font_version = None;
                 run.style.font_axes.clear();
             }
+            let plain = probe.plain_text();
+            let hidden = |byte: usize| {
+                let typed = plain.get(byte..).and_then(|tail| tail.chars().next());
+                typed.is_some_and(|c| shows_nothing(c.encode_utf8(&mut [0; 4])))
+            };
+            // Type that its file sets letter by letter forms no ligatures. The spacing is kept for the runs as
+            // they are now, so it comes after the changes to them.
+            let separate = text.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
+            probe.keep_source_spacing(None, separate);
             let laid = crate::layout(FontDb::global(), &probe);
-            !laid.glyphs.iter().any(|glyph| glyph.font_id == face.id() && components.contains(&glyph.gid))
+            // The glyphs of a list marker have the place of the first character typed after it.
+            !laid.glyphs.iter().enumerate().any(|(i, glyph)| {
+                let part = glyph.font_id == face.id() && components.contains(&glyph.gid);
+                part && (laid.marker_of(i).is_some() || !hidden(glyph.byte))
+            })
         })
     }
 
@@ -142,6 +165,11 @@ mod tests {
             ("ß", &capitals, "S", true),
             ("ß", &capitals, "ß", false),
             ("e\u{FE0F}", &typed, "e", true),
+            // Characters that show nothing, in a cluster and on their own.
+            ("e\u{180B}", &typed, "e", true),
+            ("e\u{200B}e", &typed, "e ", true),
+            ("e\u{200B}e", &typed, "e", false),
+            ("e\u{180F}", &typed, "e ", false),
             // White space can come from another font, a mark on it cannot.
             ("\u{A0}\u{301}", &typed, "e\u{301}", true),
             ("\u{A0}\u{301}", &typed, "eé", false),
@@ -151,6 +179,80 @@ mod tests {
             assert_eq!(db.add_font(limited_font("Glyph Needs Test", "GlyphNeedsTest-Regular", font).expect("the test font builds")), 1);
             let face = db.face("Glyph Needs Test", "Regular").expect("the test font is registered");
             assert_eq!(needs(&[TextRun::new(text, style.clone())]).met_by(&face), met, "{text:?} in a font with {font:?}");
+        }
+    }
+
+    /// The Standard composers set Arabic letters one by one, so the letters of a ligature join only in
+    /// a paragraph with another composer, whatever run the paragraph starts in.
+    #[test]
+    fn a_ligature_joins_with_the_composer_of_its_paragraph() {
+        use crate::{FileFontInfo, FileGlyph, FileLigature, build_merged_file_font};
+        use kurbo::Shape;
+
+        let outline = kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1);
+        let info = FileFontInfo { family: "Joined Letters".into(), style: "Regular".into(), ..Default::default() };
+        let glyphs = ['a', '\n'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 600.0 });
+        let ligature = FileLigature { text: "\u{644}\u{627}".into(), outline, advance: 850.0 };
+        let bytes = build_merged_file_font(&info, &[], &glyphs, &[ligature]).unwrap();
+        let face = FontDb::global().keep_file_font(&ImageBlob::new(FILE_FONT_MIME, bytes)).unwrap();
+        let name = ("Joined Letters", "Regular");
+        let set = CharStyle { font_family: name.0.into(), font_style: name.1.into(), ..Default::default() };
+        let other = CharStyle { font_family: "Other Font".into(), ..set.clone() };
+        for (composers, drawn) in
+            [([Composer::StandardEveryLine, Composer::EveryLine], true), ([Composer::EveryLine, Composer::StandardEveryLine], false)]
+        {
+            let mut t = TextObject::point(kurbo::Point::ORIGIN, "b\n", other.clone());
+            t.runs.push(TextRun::new("\u{644}\u{627}", set.clone()));
+            t.set_paragraph_styles(composers.map(|composer| ParaStyle { composer, ..Default::default() }).into());
+            let mut all = GlyphNeeds::default();
+            GlyphNeeds::by_style(&t.runs, |st| st.font_family == name.0).for_each(|(_, needs)| all.extend(needs));
+            assert!(all.met_by(&face), "the font maps both letters");
+            assert_eq!(all.drawn_by(&face, name.0, name.1, &[&t]), drawn, "{composers:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_character_can_use_the_space_from_a_ligature() {
+        use crate::{FileFontInfo, FileGlyph, FileLigature, build_merged_file_font};
+        use kurbo::Shape;
+
+        let outline = kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1);
+        let name = ("Ligature Space", "Regular");
+        let info = FileFontInfo { family: name.0.into(), style: name.1.into(), ..Default::default() };
+        let glyphs = ['a', 'i', 'b'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 600.0 });
+        let ligatures = ["fi", "a b"].map(|s| FileLigature { text: s.into(), outline: outline.clone(), advance: 850.0 });
+        let bytes = build_merged_file_font(&info, &[], &glyphs, &ligatures).unwrap();
+        let face = FontDb::global().keep_file_font(&ImageBlob::new(FILE_FONT_MIME, bytes)).unwrap();
+        let st = CharStyle { font_family: name.0.into(), font_style: name.1.into(), ..Default::default() };
+        let text = TextObject::point(kurbo::Point::ORIGIN, "fi\u{200B}a", st);
+        assert!(needs(&text.runs).drawn_by(&face, name.0, name.1, &[&text]));
+    }
+
+    /// A list number stands at the first character of its paragraph. When that character shows nothing,
+    /// the number still needs glyphs that show.
+    #[test]
+    fn a_list_number_before_a_hidden_character_needs_glyphs_that_show() {
+        use crate::{FileFontInfo, FileGlyph, FileLigature, build_merged_file_font};
+        use kurbo::Shape;
+        use vectorcraft_doc::text::{NumberStyle, ParaList};
+
+        let outline = kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1);
+        let name = ("Ligature Number", "Regular");
+        let info = FileFontInfo { family: name.0.into(), style: name.1.into(), ..Default::default() };
+        let glyphs = [' ', 'i'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 600.0 });
+        let ligatures = ["fi", "12"].map(|s| FileLigature { text: s.into(), outline: outline.clone(), advance: 850.0 });
+        let bytes = build_merged_file_font(&info, &[], &glyphs, &ligatures).unwrap();
+        let face = FontDb::global().keep_file_font(&ImageBlob::new(FILE_FONT_MIME, bytes)).unwrap();
+        let st = CharStyle { font_family: name.0.into(), font_style: name.1.into(), ..Default::default() };
+        let mut text = TextObject::point(kurbo::Point::ORIGIN, "\u{200B}fi", st);
+        assert!(needs(&text.runs).drawn_by(&face, name.0, name.1, &[&text]), "no list");
+        text.para.list = Some(ParaList::numbered(NumberStyle::Arabic));
+        // The font has 1 only as a part of the ligature 12. A frame that starts inside a paragraph
+        // shows no number.
+        for (before, continues, drawn) in [(0, false, false), (11, false, true), (0, true, true)] {
+            text.list_count = before;
+            text.first_para_continues = continues;
+            assert_eq!(needs(&text.runs).drawn_by(&face, name.0, name.1, &[&text]), drawn, "after number {before}, {continues}");
         }
     }
 
@@ -207,6 +309,31 @@ mod tests {
             all.extend(needs(&second.runs));
             assert_eq!(all.drawn_by(&face, &set_in.font_family, &set_in.font_style, &[&first, &second]), drawn, "éf and {other:?}");
         }
+    }
+
+    /// Type that its file sets letter by letter forms no ligature, so a font that has é and f only for one
+    /// doesn't draw it.
+    #[test]
+    fn a_ligature_is_not_looked_for_in_type_set_letter_by_letter() {
+        let (_blob, face, set_in) = ligature_font("Glyph Needs Separate", "éf");
+        for typed in ["éf", "e\u{301}f"] {
+            for (separate, drawn) in [(false, true), (true, false)] {
+                let mut t = TextObject::point(kurbo::Point::ORIGIN, typed, set_in.clone());
+                t.keep_source_spacing(None, separate);
+                let needs = needs(&t.runs);
+                assert_eq!(needs.drawn_by(&face, &set_in.font_family, &set_in.font_style, &[&t]), drawn, "{typed:?}, separate: {separate}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_mark_in_a_run_of_its_own_needs_no_glyph() {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(limited_font("Glyph Needs Test", "GlyphNeedsTest-Regular", "e").expect("the test font builds")), 1);
+        let face = db.face("Glyph Needs Test", "Regular").expect("the test font is registered");
+        let typed = CharStyle::default();
+        let red = CharStyle { fill: Paint::solid(Color::rgb8(200, 30, 30)), ..typed.clone() };
+        assert!(needs(&[TextRun::new("e", typed), TextRun::new("\u{34F}", red)]).met_by(&face));
     }
 
     #[test]

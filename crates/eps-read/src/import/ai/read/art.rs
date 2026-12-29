@@ -14,7 +14,7 @@ use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
     Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
-use crate::import::ai::mesh::name_bytes;
+use crate::import::ai::mesh::{name_bytes, show_tints};
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
@@ -743,14 +743,14 @@ impl<'a> Reader<'a> {
 
     /// `/End X!`: the gradient mesh read, as one object.
     pub(super) fn end_mesh(&mut self) -> Result<(), String> {
-        let Some((m, hidden)) = self.mesh.take() else { return Ok(()) };
+        let Some((mut m, hidden)) = self.mesh.take() else { return Ok(()) };
         if m.unread || m.patches.is_empty() {
             self.unread_object("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
         // One mesh where the patches join up into the grid they say they make; else each patch is
         // a mesh of its own, in a group, up to a number of them.
-        let one = m.one_mesh();
+        let mut one = m.one_mesh();
         if one.is_err() && m.patches.len() > crate::import::ai::mesh::MAX_SEPARATE {
             self.unread_object("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
@@ -764,6 +764,11 @@ impl<'a> Reader<'a> {
         self.mixed_inks |= m.mixes_inks() || (stitched_without_links && m.named.iter().any(|n| n.spot));
         if m.links_dropped || stitched_without_links {
             self.warn(MESH_LINKS_LIMIT);
+        }
+        // Once the patches are joined, as their corners meet in the CMYK colors.
+        match &mut one {
+            Ok(mesh) => show_tints([mesh], &m.named, &self.names),
+            Err(_) => show_tints(&mut m.patches, &m.named, &self.names),
         }
         // The mesh's color spaces define whether its named swatches are spot or global process.
         self.mesh_spots.extend(m.named);

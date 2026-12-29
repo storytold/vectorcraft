@@ -597,6 +597,37 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     bounds_without(doc, format, plot, &|n| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
 }
 
+/// Whether a `format` file of `doc` that leaves placed images out draws anything: an HP-GL plot, a CMX
+/// file, or a DXF or DWG drawing without images.
+pub(super) fn draws_without_images(doc: &Document, format: &str) -> bool {
+    let doc = &*doc.without_edit_modes();
+    let doc = &*doc.without_template_sublayers();
+    let doc = &*doc.with_open_fills_hidden();
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let plot = format == "hpgl";
+    let left_out = |n: &Node| draws_only_images(doc, &brushes, n) || (plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n));
+    bounds_without(doc, format, true, &left_out).is_some()
+}
+
+/// Whether `n` is a placed image without a paint, crop marks or halftone dots of its own, or a group of
+/// only such images, whose clipping path paints nothing. What is hidden in the group does not count.
+fn draws_only_images(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    use vectorcraft_cad::hpgl::write::{paints, plots_nothing};
+    if paints(doc, brushes, n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Image(_) => plots_nothing(doc, brushes, n),
+        NodeKind::Group { children, .. } => {
+            let clip = n.clipping_path_index();
+            !n.appearance.effects.iter().any(|e| e.visible)
+                && n.clipping_path().is_none_or(|c| !vectorcraft_render::effects::clip_paints(c))
+                && children.iter().enumerate().all(|(i, c)| clip == Some(i) || !c.visible || draws_only_images(doc, brushes, c))
+        }
+        _ => false,
+    }
+}
+
 /// [`export_art_bounds`] with the files of linked art back, as the page of the exported file is
 /// measured.
 pub fn output_art_bounds(doc: &Document, format: &str) -> Option<Rect> {

@@ -33,7 +33,7 @@ const STROKE: &str = "stroke";
 const TOOL: &str = "tool";
 
 /// What a pick on a system without screen capture answers.
-const NO_SAMPLER: &str = "this system has no screen color sampler";
+pub(crate) const NO_SAMPLER: &str = "this system has no screen color sampler";
 
 /// The window a pick belongs to: a pick whose window changed is cancelled.
 pub(crate) fn target(ctx: &egui::Context) -> u64 {

@@ -306,6 +306,43 @@ fn expand_keeps_the_fills_and_strokes_of_art_that_exceeds_the_object_limit() {
     }
 }
 
+/// Expand also leaves the strokes and gradient fills of a path whose Crop Marks are past the object limit,
+/// alone or in a group with them. The path after it, whose effects fit, still expands.
+#[test]
+fn expand_keeps_the_fills_and_strokes_of_art_whose_crop_marks_exceed_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let marks = || vec![Effect { id: "cropMarks".into(), params: json!({}), visible: true }];
+    for (fill, grouped) in [(Paint::solid(Color::BLACK), false), (gradient.clone(), false), (gradient, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let black = Paint::solid(Color::BLACK);
+        let mut path = |fill: &Paint| {
+            let look = Appearance::basic(fill.clone(), black.clone(), 1.0);
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look)
+        };
+        let (mut marked, plain) = (path(&fill), path(&black));
+        if grouped {
+            marked = group(&mut d, vec![marked]);
+        }
+        marked.appearance.effects = marks();
+        let layer = d.default_layer().unwrap();
+        for n in [&marked, &plain] {
+            d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+        }
+        let mut s = Session::new();
+        s.add_document(d, None);
+        s.execute("select.all", &json!({})).unwrap();
+        // The marks alone are eight lines.
+        let result = with_max_generated(5, || s.execute("object.expand", &json!({"object": true})));
+        let d = &s.doc().unwrap().doc;
+        let case = format!("{fill:?}, grouped {grouped}");
+        assert!(result.unwrap()["warning"].is_string(), "{case}");
+        assert_eq!([&marked, &plain].map(|n| d.node(n.id) == Some(n)), [true, false], "{case}");
+    }
+}
+
 /// The limit is lowered in every thread, and back to what it was also after a panic.
 #[test]
 fn a_panic_restores_the_limit() {
