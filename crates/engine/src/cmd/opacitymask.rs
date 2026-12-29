@@ -275,11 +275,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         vectorcraft_doc::image_quad::check_for(image, &corners).map_err(|_| frame_error())?;
         // A projective image keeps its exact outline. Its editable paint uses the local affine
         // approximation at the middle of the image, as for other projective gradient edits.
-        let xf = if node.is_distorted_image() {
-            vectorcraft_doc::image_quad::nearest_affine(node).ok_or_else(frame_error)?
-        } else {
-            image.xf
-        };
+        let xf = if node.is_distorted_image() { vectorcraft_doc::image_quad::nearest_affine(node).ok_or_else(frame_error)? } else { image.xf };
         let mid = f64::from(image.height) * 0.5;
         let mut geom = GradientGeom { start: Point::new(0.0, mid), end: Point::new(f64::from(image.width), mid), aspect: 1.0, focal: None };
         geom.transform(xf, GradientKind::Linear);
