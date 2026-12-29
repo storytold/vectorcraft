@@ -1337,8 +1337,9 @@ pub fn mesh_warp_image(n: &Node, im: &ImageObject, f: &dyn Fn(Point) -> Point, c
 }
 
 /// The corners of the triangle that clips `n`, a piece that [`mesh_warp_image`] cut from an image.
-/// `None` for other objects, for a piece masked by its triangle, and for one whose clipping path is
-/// not a triangle of straight sides.
+/// The triangle can be below or above the image. `None` for other objects, for a piece masked by its
+/// triangle, for one whose clipping path is not a triangle of straight sides, for one that clips more
+/// than the image, and for one whose image is distorted itself ([`crate::NodeExtras::image_quad`]).
 pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
     let clip = n.clipping_path()?;
     let image = n.warp_piece_image()?;
@@ -4669,6 +4670,14 @@ mod tests {
         Arc::make_mut(&mut members[0]).set_clipping_path(true);
         members.reverse();
         assert_eq!(warp_piece_corners(&opened), Some(triangle));
+        let mut with_more = opened.clone();
+        let image = with_more.children().unwrap()[0].clone();
+        with_more.children_mut().unwrap().insert(0, image);
+        assert_eq!(warp_piece_corners(&with_more), None, "a piece that clips two images");
+        let mut distorted = opened.clone();
+        let image = Arc::make_mut(&mut distorted.children_mut().unwrap()[0]);
+        image.set_image_corners([(0.0, 0.0), (100.0, 10.0), (90.0, 100.0), (0.0, 80.0)].map(Point::from)).unwrap();
+        assert_eq!(warp_piece_corners(&distorted), None, "a piece whose image is distorted");
         assert_eq!(pieces(on_plane(opened.clone(), map)), pieces(on_plane(piece(), map)), "the triangle above the image");
         let [mut above, mut below] = [opened, piece()];
         for n in [&mut above, &mut below] {
@@ -4797,6 +4806,19 @@ mod tests {
             assert_eq!(CUT_ON_PLANE.get(), 0, "{what} past the room are not cut");
             assert_eq!(asks(anchors - 1, false), (1, false), "{what} in a budget of objects alone");
         }
+        // The separate art that the hook gives is mapped as it is on the page, without the plane again.
+        let unpainted = |n: &Node| {
+            let mut n = n.clone();
+            Arc::make_mut(&mut n.children_mut()?[1]).appearance = Appearance::default();
+            Some(n)
+        };
+        let separating = Hooks { separate_clip_paint: Some(&unpainted), ..of_clip };
+        let mapped = map_node(&marked, &on_a_plane(separating, None)).unwrap();
+        let clip: &Node = mapped.clipping_path().unwrap();
+        assert!(clip.appearance.items.is_empty(), "the hook's art");
+        let on_page = on_a_plane(Hooks::default(), None).plane.unwrap().draw(&square(3)).unwrap();
+        let [got, want] = [clip, &on_page].map(|n| n.geometric_bounds().unwrap());
+        assert!((got.x1 - want.x1).abs() < 1e-6 && (got.y1 - want.y1).abs() < 1e-6, "{got:?}, not {want:?}");
         // Neither the room nor what is paid for holds the clipping path alone.
         for (prepaid, want) in [(10, 1), (9, 0)] {
             let _budget = PlacementBudget::enter(one - 10, true);
