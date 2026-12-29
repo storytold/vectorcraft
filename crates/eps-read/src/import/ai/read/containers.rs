@@ -6,8 +6,8 @@ use super::masks::{copy_weight, fill_weight, weight_with_looks};
 use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::profile::{Foreign, ForeignColors};
 use super::types::{
-    AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, MAX_TAGS, PartState, PendingEnvelope, PluginEnded,
-    SetFor, UNSET_BLACK, WrapPlaces, default_black, settle_black,
+    AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PendingEnvelope, PluginEnded, SetFor,
+    UNSET_BLACK, WrapPlaces, default_black, settle_black,
 };
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, ColorMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl,
@@ -148,9 +148,7 @@ impl<'a> Reader<'a> {
     /// Add a node to the innermost container.
     pub(crate) fn add(&mut self, node: Node, hidden: bool) -> Result<(), String> {
         self.nodes += 1;
-        if self.nodes > MAX_NODES {
-            return Err(format!("it has more than {MAX_NODES} objects"));
-        }
+        self.node_room.check(self.nodes)?;
         if hidden {
             self.hidden_ids.insert(node.id);
         } else {
@@ -191,6 +189,11 @@ impl<'a> Reader<'a> {
         let mut n = Node::new(self.doc.alloc_id(), kind);
         n.visible = !gs.hidden;
         n.locked = gs.locked;
+        if n.locked
+            && let Some(origin) = gs.lock_origin
+        {
+            self.lock_origins.insert(n.id, origin);
+        }
         n
     }
 
@@ -2033,6 +2036,9 @@ impl<'a> Reader<'a> {
             let Some(read) = part else { continue };
             self.count_copies(self.copy_weight(&read, 1))?;
             let mut part = self.copy_of(&read);
+            if let Some(origin) = gs.lock_origin.filter(|_| gs.locked) {
+                self.lock_origins.insert(part.id, origin);
+            }
             self.copy_slots(&read, &mut part, false, inside);
             part.set_clipping_path(false);
             // The name, the attributes and the text wrap stay with the clipping path.
@@ -2179,6 +2185,7 @@ impl<'a> Reader<'a> {
         let mut group = self.joined(NodeKind::Group { children: vec![Arc::new(n.clone())], clip: false });
         give_look(&mut group, look);
         group.locked = n.locked;
+        self.lock_origins.replace(group.id, n);
         if let Some(painted) = self.type_looks.remove(&n.id) {
             self.type_looks.insert(group.id, painted);
             self.masked_types.insert(group.id);
@@ -2818,6 +2825,11 @@ impl<'a> Reader<'a> {
             *clipping = false;
         }
         let mut fill = Node::new(self.doc.alloc_id(), kind);
+        if n.locked
+            && let Some(origin) = self.lock_origins.origin(n.id)
+        {
+            self.lock_origins.insert(fill.id, origin);
+        }
         // Its paint is that of non-native art when `n`'s is.
         if let Some(art) = self.foreign_groups.get(&n.id).cloned() {
             self.foreign_groups.insert(fill.id, art);
@@ -2948,7 +2960,9 @@ impl<'a> Reader<'a> {
         // No slot is deeper than the deepest object of the copy, which the looks put in here are checked for.
         let slot_level = if warped.is_empty() { level } else { level + depth(copy) - 1 };
         for (at, slot) in warped {
-            let Some(read) = self.warped_type.get(at).map(|w| w.look.clone()).filter(|_| self.warped_type.len() < MAX_NODES) else { continue };
+            let Some(read) = self.warped_type.get(at).map(|w| w.look.clone()).filter(|_| self.warped_type.len() < self.node_room.most) else {
+                continue;
+            };
             let mut look = self.copy_of(&read);
             let mut drawn = self.copy_masked_looks(&read, &look);
             self.drawn_looks += put_looks_in(&mut look, false, &mut drawn, slot_level);
@@ -5721,6 +5735,7 @@ fn mask_has_look_slot(n: &Node) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::MAX_NODES;
     use super::*;
     use vectorcraft_doc::TextKind;
 

@@ -112,9 +112,18 @@ pub fn has_transform_copies(n: &Node) -> bool {
 
 /// Does a visible Transform in `effects` make geometry copies with Transform Objects on?
 pub fn geometry_makes_copies(effects: &[Effect]) -> bool {
-    effects
-        .iter()
-        .any(|e| e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0)
+    copies_made(effects).any(|copies| copies > 0)
+}
+
+/// How many times the visible Transforms in `effects` draw a path, the original included.
+pub(crate) fn geometry_copies(effects: &[Effect]) -> usize {
+    copies_made(effects).fold(1, |all, copies| all.saturating_mul(copies + 1))
+}
+
+/// The geometry copies that each visible Transform in `effects` makes with Transform Objects on.
+fn copies_made(effects: &[Effect]) -> impl Iterator<Item = usize> + '_ {
+    let transforms = effects.iter().filter(|e| e.visible && e.id == "distort.transform");
+    transforms.map(|e| crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1)
 }
 
 /// Is `n` a path or compound path with a visible Transform effect whose Transform Patterns or
@@ -1028,6 +1037,8 @@ fn boundary_later_effects(n: &Node) -> Option<crate::raster::LaterGroups> {
 thread_local! {
     /// Are the strokes that become filled paths marked ([`MarkedStrokes`])?
     static MARKED_STROKES: Cell<bool> = const { Cell::new(false) };
+    /// Are only outlined character strokes marked ([`MarkedCharacterStrokes`])?
+    static MARKED_CHARACTER_STROKES: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Should a stroke that becomes a filled path be marked now ([`MarkedStrokes`])?
@@ -1049,6 +1060,30 @@ impl MarkedStrokes {
 impl Drop for MarkedStrokes {
     fn drop(&mut self) {
         MARKED_STROKES.set(self.0);
+    }
+}
+
+fn marks_character_strokes() -> bool {
+    marks_strokes() || MARKED_CHARACTER_STROKES.get()
+}
+
+/// Mark outlined character strokes for symbol row effects without changing how live art is
+/// evaluated. An enclosing stroke-marking scope keeps ownership of its marks.
+struct MarkedCharacterStrokes;
+
+impl MarkedCharacterStrokes {
+    fn for_instance(n: &Node) -> Option<Self> {
+        (!marks_character_strokes() && matches!(n.kind, NodeKind::SymbolInstance { .. }) && (has_item_geometry(n) || has_instance_row_raster(n)))
+            .then(|| {
+                MARKED_CHARACTER_STROKES.set(true);
+                Self
+            })
+    }
+}
+
+impl Drop for MarkedCharacterStrokes {
+    fn drop(&mut self) {
+        MARKED_CHARACTER_STROKES.set(false);
     }
 }
 
@@ -1383,8 +1418,8 @@ fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfe
         let child = child.enter(c);
         (transfer.print.is_some() && !c.visible) || add_row_effects(outer, Arc::make_mut(c), rows, child)
     });
-    if evaluated_on_canvas {
-        // Expand Appearance can make this art objects of the document, which does not save the mark.
+    if evaluated_on_canvas && !marks_strokes() {
+        // Expand Appearance does not save these marks. An enclosing row still needs them.
         unmark_strokes(n);
     }
     added
@@ -1393,24 +1428,32 @@ fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfe
 /// Take [`vectorcraft_doc::NodeExtras::outlined_text_stroke`] off the paths in `n` and its opacity
 /// masks. Art without a marked path is not copied.
 fn unmark_strokes(n: &mut Node) {
-    let mut marked = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| marked |= n.extras().outlined_text_stroke);
-    if marked {
-        clear_stroke_marks(n);
+    if let Some(clean) = without_stroke_marks(n) {
+        *n = clean;
     }
 }
 
-/// [`unmark_strokes`] for art that holds a marked path.
-fn clear_stroke_marks(n: &mut Node) {
-    if n.extras().outlined_text_stroke {
+/// Copy just the branches containing a marked path, leaving unrelated members and masks shared.
+fn without_stroke_marks(n: &Node) -> Option<Node> {
+    let mut clean = n.extras().outlined_text_stroke.then(|| {
+        let mut n = n.clone();
         n.extras_mut().outlined_text_stroke = false;
+        n
+    });
+    if let Some(mask) = &n.extras().mask
+        && let Some(art) = without_stroke_marks(&mask.art)
+        && let Some(mask) = clean.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|e| e.mask.as_mut())
+    {
+        mask.art = Arc::new(art);
     }
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        clear_stroke_marks(Arc::make_mut(&mut mask.art));
+    for (index, child) in n.children().into_iter().flatten().enumerate() {
+        if let Some(child) = without_stroke_marks(child)
+            && let Some(member) = clean.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(index))
+        {
+            *member = Arc::new(child);
+        }
     }
-    for c in n.children_mut().into_iter().flatten() {
-        clear_stroke_marks(Arc::make_mut(c));
-    }
+    clean
 }
 
 /// The objects of `n` and its opacity masks, with the copies that visible Transform effects on `n` and
@@ -2928,7 +2971,7 @@ fn dress_run_piece((piece, stroke): (&mut Node, &mut Option<Node>), rows: &Insta
     // receives the effects of the original stroke row.
     if let Some(stroke) = stroke {
         keep_source(stroke, None, true);
-        if print || marks_strokes() {
+        if print || marks_character_strokes() {
             stroke.extras_mut().outlined_text_stroke = true;
         }
         for item in stroke.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
@@ -3570,8 +3613,9 @@ fn outlined_art(
     let reshaped_instance = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !geometry_effects(n).is_empty();
     // Held until the effects of what `n` holds are applied, those the boundary's effects follow included.
     let _total = if reshaped_instance { crate::group::PlacedTotal::enter() } else { live_total(n) };
-    // Whether that art has marks for the effects of the instance's stroke ([`MarkedStrokes`]).
-    let mut marked = false;
+    let marked_type = MarkedCharacterStrokes::for_instance(n);
+    // Whether evaluating the live members marked their strokes ([`MarkedStrokes`]).
+    let mut marked_live = false;
     let mut art = match &n.kind {
         NodeKind::Text(_) => match symbol_art {
             Some(outlines) => {
@@ -3587,7 +3631,7 @@ fn outlined_art(
         NodeKind::SymbolInstance { symbol, xf } => {
             let mut art = Node::group(n.id, vec![Arc::new(placed_art_of(symbols, symbol, symbol_art?, *xf)?)]);
             if reshaped_instance {
-                marked = live_members_as_art((symbols, paint_doc), n, &mut art, outline, (nodes, shown, reserve));
+                marked_live = live_members_as_art((symbols, paint_doc), n, &mut art, outline, (nodes, shown, reserve));
             }
             art
         }
@@ -3618,11 +3662,11 @@ fn outlined_art(
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         // The instance's own geometry effects reshape what the symbol's members draw.
         if reshaped_instance {
-            let _marked = marked.then(MarkedStrokes::enter);
+            let _marked = marked_live.then(MarkedStrokes::enter);
             crate::group::instance_members_as_drawn(paint_doc, n, &mut art);
         }
         add_instance_row_effects(symbols, n, &mut art);
-        if marked {
+        if marked_type.is_some() || (marked_live && !marks_character_strokes()) {
             // Expand Appearance can make this art objects of the document, which does not save the mark.
             unmark_strokes(&mut art);
         }
@@ -9355,7 +9399,7 @@ impl Step<'_> {
         // art only when something else took it.
         let uncut = warp.is_some()
             && !images_before.is_empty()
-            && warped.as_deref().is_some_and(|w| !w.images.is_empty() && !w.fits(art, crate::distort::MAX_COPY_OBJECTS));
+            && warped.as_deref().is_some_and(|w| !w.images.is_empty() && !w.fits(art, crate::distort::max_copy_objects()));
         let mut kept = !kept_leaves.is_empty() || stayed > 0;
         if uncut || kept {
             let placed = put_back_kept_images(art, images_before, uncut, &mut kept_leaves, used);
@@ -10232,10 +10276,10 @@ fn copy_object(
 }
 
 /// How many nodes a Transform effect's copies can add to `art`, the art of opacity masks counted,
-/// before it holds [`crate::distort::MAX_COPY_OBJECTS`]. Below 0 for art that holds more already, so the
+/// before it holds [`crate::distort::max_copy_objects`]. Below 0 for art that holds more already, so the
 /// nodes that a copied object leaves out make room for copies only past that many.
 fn copy_room(art: &Node) -> Cell<isize> {
-    Cell::new(room_for(crate::distort::MAX_COPY_OBJECTS) - room_for(art.count_with_masks()))
+    Cell::new(room_for(crate::distort::max_copy_objects()) - room_for(art.count_with_masks()))
 }
 
 /// The room that `nodes` nodes take in [`copy_room`].
@@ -12405,14 +12449,14 @@ impl WarpedImages {
     /// Can `art` be measured by the pieces of the images under it that this table lists: does it have
     /// room for them, as a limit on the work does ([`vectorcraft_doc::live::has_work_room`])?
     fn measures(&self, art: &Node) -> bool {
-        !self.images.is_empty() && self.fits(art, crate::distort::MAX_COPY_OBJECTS) && vectorcraft_doc::live::has_work_room(self.pieces(art))
+        !self.images.is_empty() && self.fits(art, crate::distort::max_copy_objects()) && vectorcraft_doc::live::has_work_room(self.pieces(art))
     }
 
     /// Before an effect takes `art`: a limit on the work without room to measure the images under it
     /// bent ([`Self::measures`]) refuses it. The effect would be placed by the bounds of the images
     /// unbent, also when it leaves an image without pieces ([`image_cut`]).
     fn refuse_unmeasured(&self, art: &Node) {
-        if !self.images.is_empty() && self.fits(art, crate::distort::MAX_COPY_OBJECTS) {
+        if !self.images.is_empty() && self.fits(art, crate::distort::max_copy_objects()) {
             let pieces = self.pieces(art);
             if !vectorcraft_doc::live::has_work_room(pieces) {
                 vectorcraft_doc::live::reserve_copy_work(pieces);
@@ -12521,7 +12565,7 @@ fn mark_warped_within(n: &mut Node, f: &WarpMap, kept: &HashSet<usize>, (held, d
 /// ([`vectorcraft_doc::live::reserve_copy_work`]). An image that a placement without an inverse keeps
 /// from being cut ([`image_cut`]) stays whole and takes no room.
 fn cut_warped_images(n: &mut Node, warped: &WarpedImages) -> bool {
-    cut_warped_images_within(n, warped, crate::distort::MAX_COPY_OBJECTS)
+    cut_warped_images_within(n, warped, crate::distort::max_copy_objects())
 }
 
 /// [`cut_warped_images`] with the art keeping to `max` nodes.
@@ -15710,7 +15754,7 @@ mod row_effect_transfer_tests {
         stroke.effects.push(transform(7.0));
         instance.appearance.items.extend([AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
 
-        for (width, outlined) in [(100.0, false), (200.0, true)] {
+        for (width, outlined, nested) in [(100.0, false, false), (200.0, true, false), (200.0, true, true)] {
             let placed = vectorcraft_doc::PlacedDocument {
                 link: vectorcraft_doc::LinkInfo::new("/art/row-effects.vectorcraft"),
                 key: format!("row-effects-on-placed-type-{width}"),
@@ -15727,18 +15771,19 @@ mod row_effect_transfer_tests {
             doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
             crate::tests::store_empty_files(&mut doc);
 
+            let marks = nested.then(MarkedStrokes::enter);
             add_instance_row_effects(Some(&doc), &instance, &mut art);
+            drop(marks);
             // Whether each painted row is a fill, and the moves of its effects.
             let mut rows = vec![];
             art.walk(&mut |n| {
                 assert!(!matches!(n.kind, NodeKind::Text(_)), "the type is outlined at a width of {width}");
-                assert!(!n.extras().outlined_text_stroke, "no mark is left at a width of {width}");
                 for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
                     let by: Vec<f64> = item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect();
-                    rows.push((matches!(item, AppearanceItem::Fill(_)), by));
+                    rows.push((matches!(item, AppearanceItem::Fill(_)), by, n.extras().outlined_text_stroke));
                 }
             });
-            assert_eq!(rows, [(true, vec![3.0]), (outlined, vec![7.0])], "the fill, then the stroke, at a width of {width}");
+            assert_eq!(rows, [(true, vec![3.0], false), (outlined, vec![7.0], nested)], "the fill, then the stroke, at a width of {width}");
         }
     }
 

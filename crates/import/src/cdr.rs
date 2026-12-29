@@ -15,7 +15,9 @@ use std::sync::Arc;
 use craft_cdr::model::{self as cd, LayerKind};
 use craft_cdr::{Limits, ReadAt, ReadError, Warning};
 use kurbo::{Affine, Rect};
-use vectorcraft_doc::source::{OpenFile, Source, SourceError};
+use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
+use vectorcraft_doc::node::MAX_READ_NODES;
+use vectorcraft_doc::source::{Chunks, OpenFile, Source, SourceError};
 use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, NodeKind};
 
 use super::load::err;
@@ -27,11 +29,13 @@ mod bitmaps;
 mod blends;
 mod effects;
 mod fountain;
+mod portion;
 mod room;
 mod shapes;
 mod text;
 mod tiles;
 mod vector_tiles;
+use portion::{CHUNK_BYTES, MemoryCheck, Portion};
 pub use text::line_height;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
@@ -65,6 +69,11 @@ const ARROWHEADS: &str = "CDR outline arrowheads were left out";
 const ENVELOPES: &str = "CDR envelopes were not applied, and the shapes under them keep their outlines";
 pub(crate) const LENSES: &str = "CDR lenses, graded transparency of other kinds or versions or on text or bitmaps, and other object transparency were not applied, and the objects they are on show opaque";
 const TOO_DEEP: &str = "parts of the drawing nested too deeply, or past the import limits, were left out";
+/// Shown for `.cdr` and `.cmx` files alike.
+const LITTLE_MEMORY: &str = "there isn't enough free memory for the whole drawing, so more of it may be left out than with more memory";
+/// Shown for `.cdr` and `.cmx` files alike.
+const TOO_LARGE_TO_SAVE: &str =
+    "the drawing has more objects or path points than VectorCraft reads back from its own files: save a copy in another format";
 const DAMAGED: &str = "damaged parts of the drawing were left out";
 /// Shown only when a PowerClip frame lost all it clips: the reader counts the frames whose contents
 /// it left out, and the mapping notes the frames whose contents it could not place or store.
@@ -139,27 +148,27 @@ const MAX_PAGE_SIDE: f64 = 16383.0 * 10.0;
 const PAGE_GAP: f64 = 36.0;
 /// The most objects, subpaths, path segments and dashes, and text paragraphs, runs, text bytes and
 /// font name bytes, copied from master layers onto pages, all pages together: the `.af` importer's
-/// budget for its master pages (`affinity/master_copies.rs`). Text paths have their own limit.
+/// budget for its master pages (`affinity/master_copies.rs`), for each chunk of the drawing. Text paths
+/// have their own limit.
 const MAX_MASTER_COPIES: usize = 1 << 23;
-/// The most guides and guide paths made, the master page's copied onto every page included.
+/// The most guides and guide paths made for each chunk of the drawing, the master page's copied onto
+/// every page included.
 const MAX_GUIDES: usize = 100_000;
 /// The most layers made from the master page's and the pages' layers: VectorCraft's own limit.
 const MAX_LAYERS: usize = 10_000;
 /// The most spot colors kept as swatches: VectorCraft's own limit. The others become process colors.
 const MAX_SPOTS: usize = 10_000;
+/// The bytes of one point of a curve in a `.cmx` file: two coordinates of 4 bytes and its type.
+const CMX_POINT_BYTES: usize = 9;
+/// The fewest bytes a curve or group takes in a `.cmx` file: a curve has a header of 4 bytes and at
+/// least two points, and a group takes more.
+const CMX_OBJECT_BYTES: usize = 4 + 2 * CMX_POINT_BYTES;
+/// The points of one coordinate unit, 0.1 µm, of the `.cmx` files that `craft_cdr::write_cmx` writes.
+const CMX_UNIT: f64 = 1e-7 / 0.0254 * 72.0;
 
-/// Raise the bitmap limits when the file qualifies for a larger raster allowance.
-pub(super) fn limits_for_len(len: usize) -> Limits {
-    let mut limits = Limits::default();
-    let allowance = vectorcraft_doc::allowance_for_len(len);
-    if allowance > vectorcraft_doc::MAX_RASTER_ALLOC
-        && let Ok(allowance) = usize::try_from(allowance)
-    {
-        limits.image_bytes = limits.image_bytes.max(allowance);
-        limits.bitmap_bytes = limits.bitmap_bytes.max(allowance);
-        limits.tile_bytes = limits.tile_bytes.max(allowance);
-    }
-    limits
+/// The length or coordinate `v` as it is read back from a written `.cmx` file: in whole units.
+fn as_written(v: f64) -> f64 {
+    (v / CMX_UNIT).round() * CMX_UNIT
 }
 
 /// Is `bytes` a `.cdr` drawing this importer reads?
@@ -168,41 +177,112 @@ pub fn is_cdr(bytes: &[u8]) -> bool {
 }
 
 /// [`is_cdr`] for a file on disk. Of a zipped drawing it reads the directory at the end and the headers
-/// of its members.
+/// of its members. The answer holds for the file at the path: one that changed since it was opened is an
+/// error.
 pub fn is_cdr_file(file: &OpenFile) -> std::result::Result<bool, SourceError> {
-    Ok(craft_cdr::is_cdr_from(&InParts(Source::File(file)))?)
+    let source = Source::File(file);
+    let is = craft_cdr::is_cdr_from(&InParts { file: source, memory: None })?;
+    // The read of the drawing reports the progress.
+    vectorcraft_doc::cancel::quiet(|| source.finish())?;
+    Ok(is)
 }
 
+/// What `craft-cdr` calls the only limit it refuses a drawing for that doesn't grow with the chunks.
+const MEMBERS_LIMIT: &str = "package member count";
+
 /// A file that `craft-cdr` reads in ranges.
-struct InParts<'a>(Source<'a>);
+struct InParts<'a> {
+    file: Source<'a>,
+    /// Set when the reads check the free memory.
+    memory: Option<MemoryCheck>,
+}
 
 impl ReadAt for InParts<'_> {
     fn len(&self) -> u64 {
-        self.0.len()
+        self.file.len()
     }
 
     fn read_at(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
-        std::io::Read::read_exact(&mut self.0.reader(offset), out)
+        if let Some(memory) = &self.memory {
+            // The reader has the memory for `out` by now.
+            memory.take(out.len() as u64, 0).map_err(std::io::Error::other)?;
+        }
+        std::io::Read::read_exact(&mut self.file.reader(offset), out)
     }
 }
 
-/// What `whole` reads from the bytes of a file in memory, or `parts` from one on disk, within the limits
-/// for its size. An error of the file itself is that of its [`Source`]; `refused` tells what is wrong
-/// with a drawing that can't be read.
+/// What `whole` reads from the bytes of a file in memory, or `parts` from one that is on disk or gets the
+/// limits of more than one chunk, within the limits of its `portion`. An error of the file itself is that
+/// of its [`Source`]; `refused` tells what is wrong with a drawing that can't be read.
 fn read_drawing<T>(
     file: Source<'_>,
+    portion: Portion,
     whole: fn(&[u8], Limits) -> std::result::Result<T, craft_cdr::Error>,
     parts: fn(&dyn ReadAt, Limits) -> std::result::Result<T, ReadError>,
     refused: fn(craft_cdr::Error) -> EngineError,
 ) -> Result<T> {
-    let limits = limits_for_len(usize::try_from(file.len()).unwrap_or(usize::MAX));
-    match file {
-        Source::File(_) => parts(&InParts(file), limits).map_err(|e| match e {
-            ReadError::Source(e) => SourceError::from(e).into(),
-            ReadError::File(why) => refused(why),
-        }),
-        Source::Borrowed(_) | Source::Shared(_) => whole(file.head(), limits).map_err(refused),
+    let limits = portion.limits(usize::try_from(file.len()).unwrap_or(usize::MAX));
+    let read = match file {
+        Source::Borrowed(_) | Source::Shared(_) if !portion.is_checked() => whole(file.head(), limits).map_err(ReadError::File),
+        _ => parts(&InParts { file, memory: portion.is_checked().then(MemoryCheck::default) }, limits),
+    };
+    read.map_err(|e| read_error(e, portion, refused))
+}
+
+/// The import's error for `e`: the memory error where memory ran out or gave the drawing smaller limits, and
+/// `refused`'s for a drawing that can't be read.
+fn read_error(e: ReadError, portion: Portion, refused: fn(craft_cdr::Error) -> EngineError) -> EngineError {
+    match e {
+        ReadError::Source(e) if e.kind() == std::io::ErrorKind::OutOfMemory => SourceError::Memory.into(),
+        ReadError::Source(e) => SourceError::from(e).into(),
+        // With more free memory the drawing would have got more, but no more members.
+        ReadError::File(craft_cdr::Error::Limit(what)) if portion.short && what != MEMBERS_LIMIT => SourceError::Memory.into(),
+        ReadError::File(why) => refused(why),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn read_errors_distinguish_memory_from_file_limits() {
+    use std::io::{Error, ErrorKind};
+
+    let refused = |why: craft_cdr::Error| err(format!("drawing refused ({why})"));
+    let memory = SourceError::Memory.to_string();
+    let mut portion = Portion::default();
+    for short in [false, true] {
+        portion.short = short;
+        for e in [Error::other(SourceError::Memory), Error::from(ErrorKind::OutOfMemory)] {
+            assert_eq!(read_error(ReadError::Source(e), portion, refused).to_string(), memory);
+        }
+        for what in ["inflated size", MEMBERS_LIMIT] {
+            let limit = craft_cdr::Error::Limit(what);
+            let expected = if short && what == "inflated size" { memory.clone() } else { refused(limit).to_string() };
+            let got = read_error(ReadError::File(craft_cdr::Error::Limit(what)), portion, refused);
+            assert_eq!(got.to_string(), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_reader_reports_the_package_member_limit() {
+    use craft_cdr::synth;
+
+    let package = synth::sample_file(1400, false);
+    let read = craft_cdr::read(&package, Limits { members: 0, ..Limits::default() });
+    assert!(matches!(read, Err(craft_cdr::Error::Limit(MEMBERS_LIMIT))));
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn a_read_in_parts_fails_when_the_memory_check_is_due() {
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+    let memory = MemoryCheck::default();
+    memory.take(portion::CHECK_BYTES - 1, 0).unwrap();
+    let parts = InParts { file: Source::Borrowed(b"x"), memory: Some(memory) };
+    let got = with_free(Some(SPARE_MEMORY - 1), None, || parts.read_at(0, &mut [0]));
+    assert!(matches!(got.map_err(SourceError::from), Err(SourceError::Memory)));
 }
 
 /// [`import_from`] of a file in memory.
@@ -212,16 +292,23 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
 
 /// The drawing of a `.cdr` or `.cdt` file, with its warnings. Of a file on disk, only the parts that the
 /// drawing needs are read, or all of one of version 1 or 2. The caller runs [`Source::finish`] after it,
-/// also after an error.
+/// also after an error. The import limits hold for each 64 MB of the file, as far as the free memory goes.
 pub fn import_from(file: Source<'_>) -> Result<(Document, Vec<String>)> {
-    let read = read_drawing(file, craft_cdr::read_with_effects, craft_cdr::read_with_effects_from, |e| match e {
+    import_in_chunks(file, CHUNK_BYTES)
+}
+
+/// [`import_from`] with the import limits for each `chunk_bytes` of the file.
+pub(crate) fn import_in_chunks(file: Source<'_>, chunk_bytes: u64) -> Result<(Document, Vec<String>)> {
+    let portion = Portion::of(file.len(), chunk_bytes)?;
+    let read = read_drawing(file, portion, craft_cdr::read_with_effects, craft_cdr::read_with_effects_from, |e| match e {
         craft_cdr::Error::Version(v) => {
             let version = v / 100;
             err(format!("CDR {version} drawings can't be opened: VectorCraft reads versions 1 to 27"))
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    let (doc, mut warnings, frames_emptied) = build(&read.drawing, &read.blends, &read.shadows, note, PAGES_CUT, BITMAPS_CUT, None);
+    let effects = (read.blends.as_slice(), read.shadows.as_slice());
+    let (doc, mut warnings, frames_emptied) = build(&read.drawing, effects, portion, note, PAGES_CUT, BITMAPS_CUT, None)?;
     if read.drawing.left_out.emptied_clips > 0 || frames_emptied {
         warnings.push(EMPTY_FRAMES.to_string());
     }
@@ -240,12 +327,64 @@ pub fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
 
 /// A `.cmx` file with 32-bit coordinates: its pages, layers, groups and curves with uniform fills
 /// and outlines, mapped as a `.cdr` drawing's are. Of a file on disk, only the parts that the drawing
-/// needs are read. The caller runs [`Source::finish`] after it, also after an error.
+/// needs are read. The caller runs [`Source::finish`] after it, also after an error. The import limits hold
+/// for each 64 MB of the file, as far as the free memory goes.
 pub fn import_cmx_from(file: Source<'_>) -> Result<(Document, Vec<String>)> {
+    import_cmx_in_chunks(file, CHUNK_BYTES)
+}
+
+/// [`import_cmx_from`] with the import limits for each `chunk_bytes` of the file.
+pub(crate) fn import_cmx_in_chunks(file: Source<'_>, chunk_bytes: u64) -> Result<(Document, Vec<String>)> {
     let refused = |why: craft_cdr::Error| err(format!("this CMX file can't be read ({why})"));
-    let d = read_drawing(file, craft_cdr::read_cmx, craft_cdr::read_cmx_from, refused)?;
-    let (doc, warnings, _) = build(&d, &[], &[], cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN));
+    let portion = Portion::of(file.len(), chunk_bytes)?;
+    let d = read_drawing(file, portion, craft_cdr::read_cmx, craft_cdr::read_cmx_from, refused)?;
+    let (doc, warnings, _) = build(&d, (&[], &[]), portion, cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN))?;
     Ok((doc, warnings))
+}
+
+/// Whether the import of the `.cmx` file that `craft_cdr::write_cmx` makes of `d` keeps every page and
+/// layer, and has all the art in the document's range. `d` holds only what the file will hold: no hidden
+/// layers, and only curves and groups of curves. This frees its art.
+pub fn cmx_pages_open_whole(mut d: cd::Drawing) -> bool {
+    // The rounded widths of many pages can add up to more than the document has room for.
+    for (w, h) in d.pages.iter_mut().filter_map(|p| p.size.as_mut()) {
+        (*w, *h) = (as_written(*w), as_written(*h));
+    }
+    // The import of the pages without their art finds a page that has no place here.
+    let placed = place_pages(&d).placed;
+    let mut art = d.pages.iter().zip(&placed).flat_map(|(page, p)| page.layers.iter().map(move |l| (&l.objects, p.to_doc)));
+    if !art.all(|(objects, to_doc)| shapes::all_written_in_range(objects, to_doc)) {
+        return false;
+    }
+    for l in d.pages.iter_mut().flat_map(|p| &mut p.layers) {
+        l.objects = Vec::new();
+    }
+    let mut b = shapes::Builder::in_chunks(Chunks::default());
+    b.document(&d);
+    !b.notes.contains(&Warning::TooDeep)
+}
+
+/// Whether [`import_cmx`] has room for every object and anchor of `bytes`, a `.cmx` file that
+/// `craft_cdr::write_cmx` wrote within the default [`Limits`].
+pub fn cmx_opens_whole(bytes: &[u8]) -> bool {
+    cmx_opens_within(bytes, room::Room::FULL.anchors, room::Room::FULL.objects)
+}
+
+/// [`cmx_opens_whole`] for a document that may hold `anchors` anchors and `objects` objects besides its
+/// layers. `bytes` is only read when it is long enough to hold more than that; when it is read and is not
+/// a valid `.cmx` file, this is false.
+pub fn cmx_opens_within(bytes: &[u8], anchors: usize, objects: usize) -> bool {
+    let limits = Limits::default();
+    // The file's length bounds its anchors and objects, so a small file is not read.
+    let most_anchors = limits.coordinates.min(bytes.len() / CMX_POINT_BYTES);
+    let most_objects = limits.objects.min(bytes.len() / CMX_OBJECT_BYTES);
+    if most_anchors <= anchors && most_objects <= objects {
+        return true;
+    }
+    craft_cdr::read_cmx(bytes, limits).is_ok_and(|d| {
+        let takes = room::Room::of_curves(d.pages.iter().flat_map(|p| &p.layers).flat_map(|l| &l.objects));
+        takes.anchors <= anchors && takes.objects <= objects
+    })
 }
 
 /// Maps a `.cdr` file within the given limits and returns the document and the mapping's own notes.
@@ -261,25 +400,33 @@ pub(crate) fn document_within(bytes: &[u8], anchors: usize, objects: usize) -> (
 
 /// The document of `d` with its `blends` and `shadows`, one warning for each kind of content left out
 /// or changed, and whether a container was left clipping nothing because the mapping left out its
-/// contents. `with_arrowheads` is the warning of a drawing that opens with arrowheads.
+/// contents. `with_arrowheads` is the warning of a drawing that opens with arrowheads. An error when
+/// the memory ran out.
 fn build(
     d: &cd::Drawing,
-    blends: &[cd::BlendChain],
-    shadows: &[cd::DropShadow],
+    (blends, shadows): (&[cd::BlendChain], &[cd::DropShadow]),
+    portion: Portion,
     note: fn(Warning) -> &'static str,
     pages_cut: &str,
     bitmaps_cut: &str,
     with_arrowheads: Option<&str>,
-) -> (Document, Vec<String>, bool) {
-    let mut b = shapes::Builder::new();
+) -> Result<(Document, Vec<String>, bool)> {
+    let mut b = shapes::Builder::in_chunks(portion.chunks);
+    b.checks_memory = portion.is_checked();
     b.blends = blends::chains(d, blends);
     b.shadows = effects::shadows(d, shadows);
     let mut doc = b.document(d);
+    if b.no_memory {
+        return Err(SourceError::Memory.into());
+    }
     let mut warnings: Vec<String> = Vec::new();
     for w in d.warnings.iter().chain(&b.notes) {
         if !warnings.iter().any(|x| x == note(*w)) {
             warnings.push(note(*w).to_string());
         }
+    }
+    if may_have_left_more_out(portion, &d.warnings, &b, &doc) {
+        warnings.push(LITTLE_MEMORY.to_string());
     }
     if b.pages_cut {
         warnings.push(pages_cut.to_string());
@@ -319,7 +466,69 @@ fn build(
         warnings.push(warning.to_string());
     }
     doc.limit_depth_noting(&mut warnings);
-    (doc, warnings, b.frames_emptied)
+    if b.is_too_large_to_save(&doc, (MAX_READ_NODES, MAX_READ_ANCHORS)) {
+        warnings.push(TOO_LARGE_TO_SAVE.to_string());
+    }
+    Ok((doc, warnings, b.frames_emptied))
+}
+
+/// Whether more memory might have let the drawing keep more of its contents.
+fn may_have_left_more_out(portion: Portion, warnings: &[Warning], b: &shapes::Builder, doc: &Document) -> bool {
+    portion.short
+        && (warnings.contains(&Warning::TooDeep)
+            || b.notes.contains(&Warning::TooDeep)
+            || b.text_straightened
+            || b.bitmaps_left_out > 0
+            || b.recolored_cut
+            || b.pattern_art_left == 0
+            || b.blend_copies_cut
+            || doc.patterns.len().max(b.patterns.len()) >= b.chunks.count(tiles::MAX_PATTERNS))
+}
+
+#[cfg(test)]
+#[test]
+fn a_drawing_short_on_chunks_warns_when_it_may_have_left_more_out() {
+    use vectorcraft_doc::pattern::PatternDef;
+
+    let mut portion = Portion::default();
+    portion.chunks = Chunks::of(2, 1);
+    let mut b = shapes::Builder::in_chunks(portion.chunks);
+    let mut doc = Document::new(1.0, 1.0);
+    assert!(!may_have_left_more_out(portion, &[Warning::TooDeep], &b, &doc));
+    portion.short = true;
+    assert!(!may_have_left_more_out(portion, &[], &b, &doc));
+    assert!(may_have_left_more_out(portion, &[Warning::TooDeep], &b, &doc));
+    b.notes.push(Warning::TooDeep);
+    assert!(may_have_left_more_out(portion, &[], &b, &doc));
+    b.notes.clear();
+    b.text_straightened = true;
+    assert!(may_have_left_more_out(portion, &[], &b, &doc));
+    b.text_straightened = false;
+    b.bitmaps_left_out = 1;
+    assert!(may_have_left_more_out(portion, &[], &b, &doc));
+    b.bitmaps_left_out = 0;
+    let max_patterns = b.chunks.count(tiles::MAX_PATTERNS);
+    let pattern = PatternDef::new("Tile", vec![]);
+    doc.patterns.resize(max_patterns - 1, pattern.clone());
+    assert!(!may_have_left_more_out(portion, &[], &b, &doc));
+    b.pattern_art_left = 0;
+    assert!(may_have_left_more_out(portion, &[], &b, &doc));
+    b.pattern_art_left = 1;
+    b.blend_copies_cut = true;
+    assert!(may_have_left_more_out(portion, &[], &b, &doc));
+    b.blend_copies_cut = false;
+    doc.patterns.push(pattern);
+    assert!(may_have_left_more_out(portion, &[], &b, &doc));
+    doc.patterns.truncate(max_patterns - 1);
+    let raster = Arc::new(cd::Raster { width: 2, height: 1, pixels: cd::Pixels::Mono(vec![0]), alpha: None });
+    b.patterns.extend((0..max_patterns).map(|at| ((at, [None, None], [0, 0]), (Arc::clone(&raster), None))));
+    assert!(may_have_left_more_out(portion, &[], &b, &doc));
+    b.patterns.clear();
+    b.recolored_left = 1;
+    assert!(b.stored_bitmap(&raster, [Some([0; 3]), None]).is_some());
+    assert!(!may_have_left_more_out(portion, &[], &b, &doc));
+    assert!(b.stored_bitmap(&raster, [Some([255; 3]), None]).is_none());
+    assert!(may_have_left_more_out(portion, &[], &b, &doc));
 }
 
 /// The warnings for the blends that `b` changed, and for those nested too deep for `doc`, which it
@@ -582,7 +791,7 @@ impl shapes::Builder {
     fn hidden_guides_layer(&mut self, shown: usize) -> Option<LayerOut> {
         let mut art = std::mem::take(&mut self.hidden_paths);
         let mut guides = std::mem::take(&mut self.hidden_guides);
-        let left = MAX_GUIDES.saturating_sub(shown);
+        let left = self.chunks.count(MAX_GUIDES).saturating_sub(shown);
         if art.len() + guides.len() > left {
             self.note(Warning::TooDeep);
         }
@@ -608,13 +817,14 @@ impl shapes::Builder {
     /// `guides` of a page placed by `p`: horizontal and vertical ones as guides of the page's
     /// artboard, others as guide paths. Hidden ones leave the number of guides to those shown.
     fn guides(&mut self, guides: &[cd::Guideline], p: &Placed, artboard: Option<u32>) {
+        let most = self.chunks.count(MAX_GUIDES);
         for g in guides {
             let shown = self.guide_list.len() + self.guide_paths.len();
-            if shown >= MAX_GUIDES {
+            if shown >= most {
                 self.note(Warning::TooDeep);
                 return;
             }
-            if g.hidden && shown + self.hidden_guides.len() + self.hidden_paths.len() >= MAX_GUIDES {
+            if g.hidden && shown + self.hidden_guides.len() + self.hidden_paths.len() >= most {
                 self.note(Warning::TooDeep);
                 continue;
             }

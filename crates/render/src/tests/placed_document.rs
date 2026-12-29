@@ -2479,6 +2479,40 @@ fn separations_preview_proofs_the_pattern_fills_of_placed_art_made_by_an_effect(
     }
 }
 
+/// A Warp on a placed document separates the geometry it draws in the same inks as the original.
+#[test]
+fn separations_preview_proofs_the_inks_in_warped_placed_art() {
+    let _serial = serial();
+    let mut file = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    file.layers.clear();
+    let path = |id, rect, color| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::basic(Paint::solid(color), Paint::None, 0.0)));
+    let art = vec![
+        path(1, Rect::new(0.0, 0.0, 18.0, 20.0), Color::cmyk(1.0, 0.0, 0.0, 0.0)),
+        path(2, Rect::new(22.0, 0.0, 40.0, 20.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)),
+    ];
+    let process = cmyk_host("warped-process-inks", (file, Node::group(NodeId(0), art), Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let spot = cmyk_host("warped-spot-ink", spot_page("Brand Ink"));
+    for (original, plates) in [(&process, &["Cyan", "Magenta", "Black"][..]), (&spot, &["Brand Ink", "Black"][..])] {
+        let mut d = original.clone();
+        d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+            id: "warp.arc".into(),
+            params: serde_json::json!({"bend": 10}),
+            visible: true,
+        });
+        let (mut warped, mut plain) = (Renderer::new(), Renderer::new());
+        for &plate in plates {
+            let _reads = original.use_prepared_placed_reads();
+            let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+            let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+            let expected = plain.render(original, 100, 100, Affine::IDENTITY, &opts);
+            let drawn = warped.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            for x in [30, 70] {
+                assert_eq!(drawn.pixel(x, 30), expected.pixel(x, 30), "sample {x} on the {plate} plate");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_pathfinder_groups_bounds_contain_the_placed_box_before_its_file_is_read() {
     let _serial = serial();

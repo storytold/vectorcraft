@@ -1,8 +1,8 @@
-//! What drawing content charges to a frame's symbol and Rasterize band allowances, as the rasters
-//! kept of the content charge it again when they are reused.
+//! What drawing content charges to a frame's symbol, made art and Rasterize band allowances, as the
+//! rasters kept of the content charge it again when they are reused.
 //!
-//! A frame draws symbol instances and Rasterize bands while its allowances have room, in drawing
-//! order. A reused raster charges what drawing its content charged, so the art after it finds the
+//! A frame draws symbol instances, made art ([`MadeArt`]) and Rasterize bands while its allowances
+//! have room, in drawing order. A reused raster charges what drawing its content charged, so the art after it finds the
 //! same room whether the raster was made in this frame or kept from an earlier one. The rasters
 //! hold no image-stack work: images are stacked only outside art with effects
 //! ([`Renderer::stack_of`]).
@@ -16,6 +16,7 @@ use super::entries::{Content, Kept, KeptBands, KeptMode};
 use super::pixels::DrawWork;
 use super::raster::{BandPixels, BandRecord, TileId};
 use super::renderer::SymbolRepeats;
+use crate::made_art::MadeArt;
 
 #[cfg(test)]
 mod tests;
@@ -70,8 +71,8 @@ impl RepeatCharge {
     }
 }
 
-/// Symbol totals charged to a frame's allowances. Band pixels are charged as [`BandPixels`], which
-/// count each shared draw once.
+/// Symbol totals and made art charged to a frame's allowances. Band pixels are charged as
+/// [`BandPixels`], which count each shared draw once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorkCounts {
     /// [`Renderer::symbol_nodes`].
@@ -80,6 +81,8 @@ pub(crate) struct WorkCounts {
     band_symbols: u64,
     /// [`Renderer::repeat_symbol_nodes`].
     repeat_symbols: u64,
+    /// [`Renderer::made_art`].
+    made: MadeArt,
 }
 
 impl WorkCounts {
@@ -88,6 +91,7 @@ impl WorkCounts {
             symbols: f(self.symbols, other.symbols),
             band_symbols: f(self.band_symbols, other.band_symbols),
             repeat_symbols: f(self.repeat_symbols, other.repeat_symbols),
+            made: self.made.zip(other.made, f),
         }
     }
 
@@ -101,6 +105,11 @@ impl WorkCounts {
 
     fn max(self, other: Self) -> Self {
         self.zip(other, u64::max)
+    }
+
+    /// The symbol totals alone.
+    fn symbols_only(self) -> Self {
+        Self { made: MadeArt::default(), ..self }
     }
 }
 
@@ -129,7 +138,7 @@ struct WorkStart {
     repeats: RepeatCharge,
 }
 
-/// The symbols that drawing some content charged.
+/// The symbols and made art that drawing some content charged.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct RasterWork {
     /// The charges before the content drew.
@@ -145,8 +154,22 @@ pub(super) struct RasterWork {
 }
 
 impl RasterWork {
+    /// Whether it charged no symbols. An image that is drawn once for several placements is shared
+    /// between them only then ([`Kept::made`] counts the made art in it).
     fn is_empty(&self) -> bool {
-        !self.left_out && self.spent == WorkCounts::default() && self.most == WorkCounts::default()
+        !self.left_out && [self.spent, self.most].iter().all(|counts| counts.symbols_only() == WorkCounts::default())
+    }
+
+    /// Whether drawing the content from `at` admits the same made art, in a frame that draws `limit` of
+    /// it ([`crate::RenderOptions::made_art`]). Content that left some out draws the same only from the
+    /// same count. Its raster is used only in the frame that made it, which has one limit
+    /// ([`Renderer::begin_frame`]).
+    fn repeats_made_at(&self, at: &WorkStart, limit: Option<u64>) -> bool {
+        if self.spent.made.left_out > 0 {
+            return self.start.now.made.drawn == at.now.made.drawn;
+        }
+        let most = self.most.made.drawn;
+        most == 0 || limit.is_none_or(|limit| at.now.made.drawn.saturating_add(most) <= limit)
     }
 
     /// Whether drawing the content from `at` admits the same symbols.
@@ -154,7 +177,8 @@ impl RasterWork {
         // A shadow or glow also needs the room that the ones before it make it expect.
         let expected = |start: &WorkStart| if start.shared { start.repeats.expected() } else { 0 };
         let (made, now) = (expected(&self.start), expected(at));
-        if self.left_out && (self.start.now, self.start.room, made) != (at.now, at.room, now) {
+        let symbols = |start: &WorkStart| (start.now.symbols_only(), start.room.symbols_only());
+        if self.left_out && (symbols(&self.start), made) != (symbols(at), now) {
             return false;
         }
         // Content that asked nothing of an allowance draws whatever is left of it.
@@ -185,9 +209,10 @@ type KeptCharges = [Option<ImageCharge>; 6];
 
 /// Whether draws that find the images charged as `a` and as `b` charge and show the same.
 fn same_charges(a: &KeptCharges, b: &KeptCharges) -> bool {
+    let totals = |charge: &ImageCharge| (charge.start.symbols_only(), charge.repeats.expected());
     a.iter().zip(b).all(|pair| match pair {
         (None, None) => true,
-        (Some(a), Some(b)) => a.left_out == b.left_out && (!a.left_out || (a.start, a.repeats.expected()) == (b.start, b.repeats.expected())),
+        (Some(a), Some(b)) => a.left_out == b.left_out && (!a.left_out || totals(a) == totals(b)),
         _ => false,
     })
 }
@@ -226,12 +251,17 @@ pub(super) struct WorkState {
     start: WorkStart,
     bands: BandPixels,
     charges: KeptCharges,
+    /// [`crate::RenderOptions::made_art`].
+    made_limit: Option<u64>,
 }
 
 impl RasterCharge {
     /// Whether making the raster again in a frame at `state` charges and shows the same.
     pub(super) fn repeats_in(&self, state: &WorkState) -> bool {
-        self.work.repeats_at(&state.start) && same_charges(&self.before, &state.charges) && state.bands.admits(&self.bands_in(&state.charges))
+        self.work.repeats_at(&state.start)
+            && self.work.repeats_made_at(&state.start, state.made_limit)
+            && same_charges(&self.before, &state.charges)
+            && state.bands.admits(&self.bands_in(&state.charges))
     }
 
     /// The band pixels of the raster where its content's images are charged as `charges`: an image
@@ -252,7 +282,7 @@ impl RasterCharge {
     /// The frame's symbol totals the content drew from when it left out a symbol for lack of room, or
     /// charged a repeated draw to the frame ([`WorkAsked::left_out`]).
     pub(super) fn left_out_at(&self) -> Option<(u64, u64, u64)> {
-        let WorkCounts { symbols, band_symbols, repeat_symbols } = self.work.start.now;
+        let WorkCounts { symbols, band_symbols, repeat_symbols, .. } = self.work.start.now;
         self.work.left_out.then_some((symbols, band_symbols, repeat_symbols))
     }
 }
@@ -272,10 +302,16 @@ pub(super) struct Measure {
 
 impl Renderer {
     fn work_counts(&self) -> WorkCounts {
-        WorkCounts { symbols: self.symbol_nodes, band_symbols: self.band_extra_symbol_nodes, repeat_symbols: self.repeat_symbol_nodes }
+        WorkCounts {
+            symbols: self.symbol_nodes,
+            band_symbols: self.band_extra_symbol_nodes,
+            repeat_symbols: self.repeat_symbol_nodes,
+            made: self.made_art(),
+        }
     }
 
     fn set_work_counts(&mut self, counts: WorkCounts) {
+        self.set_made_art(counts.made);
         (self.symbol_nodes, self.band_extra_symbol_nodes) = (counts.symbols, counts.band_symbols);
         self.repeat_symbol_nodes = counts.repeat_symbols;
     }
@@ -365,9 +401,17 @@ impl Renderer {
         self.work_asked.most = self.work_asked.most.max(asked);
     }
 
-    /// What a kept raster of `content` is checked against.
-    pub(super) fn work_state(&self, content: &Content) -> WorkState {
-        WorkState { start: self.work_start(content), bands: self.band_pixels.clone(), charges: content.kept_charges() }
+    /// Notes that made art was admitted where the frame had to have room for `drawn` of it
+    /// ([`Self::made_art`]).
+    pub(crate) fn note_made_admitted(&mut self, drawn: u64) {
+        let asked = WorkCounts { made: MadeArt { drawn, left_out: 0 }, ..Default::default() };
+        self.work_asked.most = self.work_asked.most.max(asked);
+    }
+
+    /// What a kept raster of `content` is checked against in a frame with the limit `made_limit` on made
+    /// art ([`crate::RenderOptions::made_art`]).
+    pub(super) fn work_state(&self, content: &Content, made_limit: Option<u64>) -> WorkState {
+        WorkState { start: self.work_start(content), bands: self.band_pixels.clone(), charges: content.kept_charges(), made_limit }
     }
 
     /// Start measuring what making a raster of `content` charges.
@@ -473,6 +517,7 @@ impl Renderer {
                 }),
             };
             kept.charge(mode).set(charge);
+            kept.made(mode).set(self.made_art());
         } else if let Some(freed) = freed {
             self.restore_shared_draw(freed);
         }
@@ -491,20 +536,20 @@ impl Renderer {
         &mut self,
         content: &Content,
         opts: &crate::RenderOptions,
-        before: &DrawWork,
+        (made, before): (MadeArt, &DrawWork),
         draw: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let (last, drawn) = (self.draw_work(), self.work_counts());
+        let (last, drawn) = (self.draw_work(), self.work_counts().symbols_only());
         self.set_draw_work(before);
         let mode = KeptMode::of(opts);
-        // The last draw charged nothing when a shadow had charged the image of a split already. When
+        // The last draw charged no symbols when a shadow had charged the image of a split already. When
         // it did charge, it made that image or one in other colors, from the totals in `before`.
-        let split = content.split.filter(|_| drawn == self.work_counts());
+        let split = content.split.filter(|_| drawn == self.work_counts().symbols_only());
         if let Some(charge) = [content.kept, split].into_iter().flatten().find_map(|k| k.charge(mode).get()) {
             self.set_work_counts(charge.start);
             self.repeat_charge = charge.repeats;
         }
-        let out = draw(self);
+        let out = self.drawing_again(made, draw);
         let last = last.with_most_work(&self.draw_work());
         self.set_draw_work(&last);
         out
@@ -512,7 +557,8 @@ impl Renderer {
 
     /// Charge a reuse of the image `kept` holds. Its symbols are charged when the draw that made it
     /// was taken back ([`Self::undo_raster_work`]). Its band pixels are charged once in each pass and
-    /// recorded in every draw that holds the image. A draw of an image made from moved rasters counts
+    /// recorded in every draw that holds the image. Its made art counts in a draw that starts from the
+    /// counts before it ([`Self::count_kept_made`]). A draw of an image made from moved rasters counts
     /// as moved.
     pub(super) fn charge_kept_image(&mut self, kept: &Kept, mode: KeptMode) {
         self.stats.moved += usize::from(kept.moved(mode).get());
@@ -533,6 +579,7 @@ impl Renderer {
                 self.repeat_work(&work, WorkStart { now: start, room: start, shared: false, repeats });
             }
         }
+        self.count_kept_made(kept.made(mode).get());
         self.replay_band_pixels(&pixels);
     }
 }

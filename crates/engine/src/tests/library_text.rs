@@ -174,7 +174,7 @@ fn a_text_item_that_cannot_be_written_keeps_its_old_text() {
     let usual = max.replace(1);
     let e = refused(&mut s);
     max.set(usual);
-    assert!(e.contains("the library's file would be larger than"), "{e}");
+    assert!(e.contains("the library's file could not be read again"), "{e}");
     assert_eq!(kept(&s), before);
     assert!(s.doc().unwrap().is_dirty());
 

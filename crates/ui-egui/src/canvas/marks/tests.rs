@@ -149,6 +149,7 @@ fn hidden_characters_off_and_a_closed_document_release_the_text_nodes() {
 /// belong to the edit in the current document.
 #[test]
 fn a_window_shows_the_marks_of_its_own_document() {
+    let _fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let mut app = app();
     text(&mut app, 20, 60, "one two");
     app.session.active_mut().unwrap().print_tiling = true;
@@ -958,12 +959,9 @@ fn kept_slices(app: &mut VectorcraftApp) -> Arc<Vec<vectorcraft_doc::SliceArea>>
     kept
 }
 
-/// With Clip to Artboard off, reading a placed file whose brush art reaches past its box lays the
-/// slices out again, in the same document revision.
-#[test]
-fn the_slices_follow_the_brush_art_of_a_placed_file_once_it_is_read() {
+/// A line drawn with a 20 pt nib, placed by its bounds, which are 1 pt wide.
+fn placed_nib(test: &str) -> (VectorcraftApp, vectorcraft_testkit::TempDir) {
     use vectorcraft_color::{Color, Paint};
-    // The file: a line drawn with a 20 pt nib, placed by its bounds, which are 1 pt wide.
     let mut file = vectorcraft_doc::Document::new(100.0, 100.0);
     let mut lib = vectorcraft_brush::library(&file);
     let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
@@ -975,14 +973,25 @@ fn the_slices_follow_the_brush_art_of_a_placed_file_once_it_is_read() {
     look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
     let line = craft_geom::shapes::line(Point::new(50.0, 40.0), Point::new(50.0, 60.0));
     let (id, layer) = (file.alloc_id(), file.layers[0].id);
-    file.insert(Some(layer), 0, Node::path(id, line, look)).unwrap();
-    let dir = vectorcraft_testkit::TempDir::new("marks-slices-placed");
+    let mut art = Node::path(id, line, look);
+    // Each fixture needs distinct file content because parsed reads are shared across tests.
+    art.name = Some(test.into());
+    file.insert(Some(layer), 0, art).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new(test);
     let path = dir.join("nib.vectorcraft");
     std::fs::write(&path, vectorcraft_format::save_file(&file)).unwrap();
 
     let mut app = app();
     let place = json!({"path": path.to_string_lossy(), "at": [200, 150], "crop": "bounding"});
     assert_eq!(app.session.execute("file.place", &place).unwrap()["linked"], true);
+    (app, dir)
+}
+
+/// With Clip to Artboard off, reading a placed file whose brush art reaches past its box lays the
+/// slices out again, in the same document revision.
+#[test]
+fn the_slices_follow_the_brush_art_of_a_placed_file_once_it_is_read() {
+    let (mut app, _dir) = placed_nib("marks-slices-placed");
     app.session.execute("object.slice.create", &json!({"x": 198, "y": 148, "width": 4, "height": 4})).unwrap();
     app.session.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
     let left = |slices: &[vectorcraft_doc::SliceArea]| slices.iter().map(|a| a.rect.x0).fold(f64::INFINITY, f64::min);
@@ -996,6 +1005,53 @@ fn the_slices_follow_the_brush_art_of_a_placed_file_once_it_is_read() {
     drop(doc.with_placed_art());
     let read = kept_slices(&mut app);
     assert!(left(&read) < 192.0, "the nib paints 10 pt left of the line: {read:?}");
+}
+
+#[test]
+fn print_tiling_follows_the_brush_art_of_a_placed_file_once_it_is_read() {
+    print_tiling_follows_placed_nib("marks-print-tiling-placed", false);
+}
+
+#[test]
+fn print_tiling_follows_hidden_placed_art_when_printing_all_layers() {
+    print_tiling_follows_placed_nib("marks-print-tiling-hidden-placed", true);
+}
+
+fn print_tiling_follows_placed_nib(test: &str, hidden: bool) {
+    let _fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    let (mut app, _dir) = placed_nib(test);
+    // Keep a visible copy to load the link independently of the print layout under test.
+    let source = app.session.active().unwrap().doc.clone();
+    if hidden {
+        app.session.execute("layer.setProps", &json!({"id": source.layers[0].id.0, "visible": false})).unwrap();
+        assert!(!app.session.active().unwrap().doc.layers[0].visible);
+    }
+    let print_layers = if hidden { "all" } else { "visiblePrintable" };
+    app.session
+        .execute(
+            "print.setup",
+            &json!({"settings": {"artboards": "ignore", "scaling": "tileFull", "autoRotate": false, "printLayers": print_layers}}),
+        )
+        .unwrap();
+    app.session.active_mut().unwrap().print_tiling = true;
+    let st = app.session.active().unwrap();
+    let (doc, revision) = (st.doc.clone(), st.revision);
+    // Evict the read made by placement and keep the first layout on the saved preview.
+    let before = vectorcraft_doc::placed_document::with_previews(|| {
+        drop(source.with_placed_art());
+        marks_of(&mut app, &view());
+        app.canvas.print_tiling.as_ref().unwrap().1.clone()
+    });
+
+    drop(source.with_placed_art());
+    marks_of(&mut app, &view());
+    assert_eq!(app.session.active().unwrap().revision, revision);
+    let after = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    assert_ne!(*before, *after, "the linked brush changes the printed area");
+    assert_eq!(*after, vectorcraft_engine::cmd::printtiling::pages(&doc).unwrap());
+    marks_of(&mut app, &view());
+    assert!(Arc::ptr_eq(&after, &app.canvas.print_tiling.as_ref().unwrap().1));
 }
 
 /// Installing a plug-in, which can change what the effects of the art draw, lays the slices out
@@ -1021,6 +1077,7 @@ fn a_plug_in_change_lays_the_slices_out_again() {
 
 #[test]
 fn ppd_tiling_refreshes_after_external_edits_and_failed_reads() {
+    let _fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let mut app = app();
     app.session.active_mut().unwrap().print_tiling = true;
     marks_of(&mut app, &view());
@@ -1250,6 +1307,7 @@ fn a_targeted_layers_slice_shows_as_the_selected_one() {
 
 #[test]
 fn ppd_tiling_failures_retry_at_bounded_intervals() {
+    let _fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let mut app = app();
     app.session.execute("print.setup", &json!({"settings": {"media": "custom", "width": 72, "height": 72, "margin": 100}})).unwrap();
     app.session.active_mut().unwrap().print_tiling = true;

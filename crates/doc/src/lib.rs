@@ -70,6 +70,7 @@ pub mod links;
 pub mod live;
 pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
 pub mod live_paint;
+pub mod lost;
 pub mod marks;
 mod mem;
 pub use mem::{appearance_heap_bytes, paint_heap_bytes};
@@ -101,7 +102,8 @@ mod raster_limit;
 #[doc(hidden)]
 pub use raster_limit::with_max_raster_alloc;
 pub use raster_limit::{
-    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, follow_memory, max_raster_alloc, raster_allowance, too_large_to_draw,
+    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, follow_memory, length_reads_in_parts, max_raster_alloc, most_decoded,
+    raster_allowance, reads_in_parts, too_large_to_draw,
 };
 pub mod rastersettings;
 mod reach;
@@ -115,6 +117,7 @@ pub mod repeater_shapes;
 pub mod repeater_sources;
 pub mod repeater_template;
 pub mod resample;
+pub mod scribble;
 pub mod segment_length;
 pub mod selection;
 pub mod separated;
@@ -413,6 +416,10 @@ pub struct Document {
     pub swatches: Shared<Vec<Swatch>>,
     #[serde(default)]
     pub swatch_groups: Shared<Vec<SwatchGroup>>,
+    /// By name, the spot swatches whose tints are mixed from an RGB color and not from the CMYK color
+    /// the swatch shows ([`Document::own_ink`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tint_sources: Shared<BTreeMap<String, vectorcraft_color::gradient::TintSource>>,
     #[serde(default)]
     pub graphic_styles: Shared<Vec<GraphicStyle>>,
     /// Materials available in this document. Applied surfaces are copied into the 3D effect.

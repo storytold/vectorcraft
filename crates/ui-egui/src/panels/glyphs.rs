@@ -8,16 +8,19 @@
 //! A character whose glyph has alternates has a triangle in its cell's lower right corner that opens
 //! a pop-up of those alternates; picking one inserts the character drawn with it
 //! ([`insert_alternate`]). In Entire Font a glyph no character maps has the triangle too, and a
-//! pick goes on the selected character as a double-click on its cell does.
+//! pick goes on the selected character or into the text as a double-click on its cell does.
 //! Show › Alternates for Selection lists that character's alternate glyphs instead (as it stands in
 //! its word), and a double-click applies the OpenType feature that draws one to that character
 //! alone, so the text stays real text that joins its neighbors. A double-click on a glyph no
 //! character maps in Entire Font does the same when the selected character's font gives that glyph
 //! as one of its alternates in its word. A glyph no feature reaches whose name does not belong to
-//! another letter is applied as a glyph choice, which may not join. Other glyphs are drawn dimmed,
-//! and their notes say why they cannot be applied to the selection.
-//! A right-click on a character offers Insert Glyph. A right-click on a glyph without a
-//! character offers Apply Alternate. Both use the same text target as double-click or Enter.
+//! another letter is applied as a glyph choice, which may not join. A glyph that a ligature gives
+//! goes in as the characters of that ligature, at the caret or over the selection, and at a caret
+//! any other glyph goes in as one character with a glyph choice ([`insertion`]). The remaining
+//! glyphs are drawn dimmed, and their notes say why they cannot be applied to the selection.
+//! A right-click on a character, or on a glyph that a double-click inserts, offers Insert Glyph. A
+//! right-click on another glyph without a character offers Apply Alternate. Both use the same text
+//! target as double-click or Enter.
 //! With Show East Asian Options, the panel menu sets the selected characters' East Asian glyph
 //! form ([`menu_rows`]).
 //! After the framework's categories, the Show menu lists the OpenType categories the browsed font
@@ -42,6 +45,10 @@ use vectorcraft_doc::{CharStyle, GlyphForm, NodeId, NodeKind};
 use vectorcraft_text::{ContextAlternate, ContextAlternates, FeatureChange, FontDb, FontFace, FontMatch};
 
 use crate::VectorcraftApp;
+
+mod insertion;
+
+use insertion::{PLACEHOLDER, Way};
 
 /// The category that lists every character and the glyphs no character maps.
 const ENTIRE_FONT: &str = "Entire Font";
@@ -460,16 +467,9 @@ impl GlyphSource for VcGlyphs {
                 info.note = match (&self.listing, &self.fit) {
                     (Some(listing), _) => listing.variants.iter().find(|v| v.gid == g).map(|v| v.tip(tl!("Double-click to replace"))),
                     (None, Some(fit)) => {
-                        let mut note = unencoded_tip(face, g);
-                        match fit.pick(face, g) {
-                            Some(Pick::Glyph(_)) => note.push_str(&format!("\n{}\n{}", tl!("Double-click to replace"), no_feature_note())),
-                            Some(_) => note.push_str(&format!("\n{}", tl!("Double-click to replace"))),
-                            None => {
-                                info.dimmed = true;
-                                note.push_str(&format!("\n{}", fit.why(face, g)));
-                            }
-                        }
-                        Some(note)
+                        let (does, applies) = fit.tip(face, g);
+                        info.dimmed = !applies;
+                        Some(format!("{}\n{does}", unencoded_tip(face, g)))
                     }
                     (None, None) => Some(unencoded_tip(face, g)),
                 };
@@ -562,11 +562,12 @@ fn cell_menu(ui: &mut Ui, source: &VcGlyphs, can_insert: bool, menu: &GlyphCellM
     let (label, enabled) = match menu.cell {
         GlyphCell::Char(c) => (tl!("Insert Glyph"), source.listing.is_none() && gid_of(face, c).is_some()),
         GlyphCell::Glyph(gid) => {
+            let action = source.fit.as_ref().and_then(|fit| fit.action(face, gid));
             let applies = match &source.listing {
                 Some(listing) => listing.variants.iter().any(|variant| variant.gid == gid),
-                None => source.fit.as_ref().is_some_and(|fit| fit.pick(face, gid).is_some()),
+                None => action.is_some(),
             };
-            (tl!("Apply Alternate"), applies)
+            (if matches!(action, Some(Action::Insert(_))) { tl!("Insert Glyph") } else { tl!("Apply Alternate") }, applies)
         }
         _ => return false,
     };
@@ -574,7 +575,7 @@ fn cell_menu(ui: &mut Ui, source: &VcGlyphs, can_insert: bool, menu: &GlyphCellM
 }
 
 /// A double-click or Enter on `cell`: insert the character (its letter for an Arabic presentation
-/// form), or put the glyph on the selected character.
+/// form), put the glyph on the selected character, or insert it.
 pub(crate) fn activate(app: &mut VectorcraftApp, cell: GlyphCell) {
     if app.ui.glyphs_panel.category == ALTERNATES {
         match (alternates_listing(app), cell) {
@@ -602,20 +603,23 @@ pub(crate) fn pick_alternate(app: &mut VectorcraftApp, cell: GlyphCell, glyph: G
     let (Some(gid), Some(picked)) = (gid_of_cell(&face, cell), gid_of_cell(&face, glyph)) else { return };
     match cell {
         GlyphCell::Char(c) => insert_alternate(app, &face, c, gid, picked),
-        // A glyph no character maps goes on the selected character as a double-click on its cell
-        // in Entire Font puts it.
+        // A glyph no character maps goes on the selected character or into the text as a
+        // double-click on its cell in Entire Font puts it.
         _ => put_on_selection(app, &face, picked),
     }
 }
 
-/// Put glyph `gid` of `face` on the selected character, or say why it cannot go there.
+/// Put glyph `gid` of `face` on the selected character or insert it ([`Fit::action`]), or say why
+/// neither can be done.
 fn put_on_selection(app: &mut VectorcraftApp, face: &FontFace, gid: u32) {
     let fit = Fit::of(app, face);
     let drawn = fit.target.as_ref().and_then(|t| t.found.as_ref()).is_some_and(|f| f.current == gid);
     let has_choice = fit.target.as_ref().is_some_and(|t| t.has_choice);
-    match fit.pick(face, gid) {
-        Some(pick) if pick.stays(drawn, has_choice) => {}
-        Some(pick) => fit.apply(app, pick),
+    match fit.action(face, gid) {
+        Some(Action::Put(pick)) if pick.stays(drawn, has_choice) => {}
+        Some(Action::Put(pick)) => fit.apply(app, pick),
+        Some(Action::Insert(Way::Choice(_))) if fit.selected_placeholder_has(app, face, gid) => {}
+        Some(Action::Insert(way)) => insertion::insert_glyph(app, face, gid, way),
         None => app.status(fit.why(face, gid)),
     }
 }
@@ -913,7 +917,8 @@ impl OnCanvas {
 /// revision), in the font's order and without the glyph the character is drawn with. A character
 /// drawn with an alternate gets its default glyph first. `None` unless the Type tool's selection
 /// is exactly one character of one type object whose font is available and gives it another glyph,
-/// and while Preferences › Type › Show Character Alternates is on.
+/// and while Preferences › Type › Show Character Alternates is on. `None` too for a [`PLACEHOLDER`]
+/// with a glyph choice.
 pub(crate) fn on_canvas(app: &mut VectorcraftApp) -> Option<OnCanvas> {
     if !app.session.prefs.show_character_alternates {
         return None;
@@ -924,7 +929,9 @@ pub(crate) fn on_canvas(app: &mut VectorcraftApp) -> Option<OnCanvas> {
     }
     let (id, byte, ch, style) = selected_target(app).map(|t| (t.id, t.byte, t.ch, t.style.clone()))?;
     let (start, end) = (a.min(b), a.max(b));
-    if byte != start || start + ch.len_utf8() != end {
+    // The default glyph of a placeholder is the font's sign for an unknown character.
+    let placeholder = ch == PLACEHOLDER && style.glyph_alternate.is_some();
+    if placeholder || byte != start || start + ch.len_utf8() != end {
         return None;
     }
     let db = FontDb::global();
@@ -956,6 +963,18 @@ struct Fit {
     target: Option<FitTarget>,
     /// The id of the face the panel browses; its glyph ids are what is applied.
     face_id: u32,
+    /// Whether the Type tool edits a text, and whether it has a caret there and no characters
+    /// selected.
+    typing: bool,
+    caret: bool,
+}
+
+/// What a double-click on a glyph no character maps does ([`Fit::action`]).
+enum Action {
+    /// Draw the selected character with the glyph.
+    Put(Pick),
+    /// Insert characters that are drawn as the glyph.
+    Insert(Way),
 }
 
 struct FitTarget {
@@ -964,6 +983,8 @@ struct FitTarget {
     ch: char,
     features: Vec<String>,
     has_choice: bool,
+    /// The glyph of its choice, and the id of the face of its text, when that face draws it.
+    chosen: Option<(u32, u32)>,
     /// The family the selected text is set in, and whether the app has it.
     family: String,
     available: bool,
@@ -977,18 +998,21 @@ impl Fit {
         let target = selected_target(app).map(|t| (t.id, t.byte, t.ch, t.style.clone())).map(|(id, byte, ch, style)| {
             let text_face = db.style_face(&style).filter(|_| db.has_family(&style.font_family));
             let found = text_face.as_ref().and_then(|f| alternates_found(app, id, byte, f.id()));
+            let choice = style.glyph_alternate.as_ref();
             FitTarget {
                 id,
                 byte,
                 ch,
-                has_choice: style.glyph_alternate.is_some(),
+                has_choice: choice.is_some(),
+                chosen: text_face.as_ref().zip(choice).filter(|(f, c)| f.draws(c, ch)).map(|(f, c)| (c.gid, f.id())),
                 features: style.features,
                 family: style.font_family,
                 available: text_face.is_some(),
                 found,
             }
         });
-        Fit { target, face_id: face.id() }
+        let editing = super::character::text_editing(app);
+        Fit { target, face_id: face.id(), typing: editing.is_some(), caret: editing.is_some_and(|(_, a, b)| a == b) }
     }
 
     /// What a double-click on glyph `gid` does to the selected character: the way to draw it with
@@ -1008,10 +1032,64 @@ impl Fit {
         face.is_unlisted_alternate(t.ch, gid).then_some(Pick::Glyph(gid))
     }
 
-    /// Why [`Self::pick`] finds nothing for glyph `gid` of `face`, in the user's words: what the
+    /// What a double-click on glyph `gid` of `face` does, `None` when it can do nothing. A glyph
+    /// that goes on the selected character ([`Self::pick`]) is put there. Another glyph is inserted
+    /// ([`Way::of`]): a ligature's characters at the Type tool's caret or over its selection, and a
+    /// character with a glyph choice at a caret or over a selected [`PLACEHOLDER`]. At a caret, a
+    /// glyph is also inserted when the character before it is drawn with that glyph already, or
+    /// when nothing in the font gives the glyph to that character.
+    fn action(&self, face: &FontFace, gid: u32) -> Option<Action> {
+        let pick = self.pick(face, gid);
+        let insert = || {
+            let way = self.typing.then(|| Way::of(face, gid)).flatten()?;
+            (way == Way::Ligature || self.caret || self.on_placeholder()).then_some(Action::Insert(way))
+        };
+        match pick {
+            Some(pick) if self.belongs(face, gid) => Some(Action::Put(pick)),
+            Some(pick) => insert().or(Some(Action::Put(pick))),
+            None => insert(),
+        }
+    }
+
+    /// Whether the selection consists of just one placeholder that draws glyph `gid` of `face`.
+    fn selected_placeholder_has(&self, app: &VectorcraftApp, face: &FontFace, gid: u32) -> bool {
+        let Some(t) = self.target.as_ref().filter(|t| t.ch == PLACEHOLDER && t.chosen == Some((gid, face.id()))) else { return false };
+        super::character::text_editing(app).is_some_and(|(id, a, b)| {
+            id == t.id && (a.min(b), a.max(b)) == (t.byte, t.byte + PLACEHOLDER.len_utf8()) && super::character::text_story(app).is_none()
+        })
+    }
+
+    /// Whether the selected character is a [`PLACEHOLDER`] with a glyph choice.
+    fn on_placeholder(&self) -> bool {
+        self.target.as_ref().is_some_and(|t| t.has_choice && t.ch == PLACEHOLDER)
+    }
+
+    /// Whether a glyph that [`Self::pick`] can put on the selected character belongs there and is
+    /// not inserted. Every glyph belongs on a selected character other than a [`PLACEHOLDER`].
+    fn belongs(&self, face: &FontFace, gid: u32) -> bool {
+        let Some((t, found)) = self.target.as_ref().and_then(|t| Some((t, t.found.as_ref()?))) else { return false };
+        let given = gid == found.default || found.alternates.iter().any(|a| a.gid == gid) || face.name_owner(gid) == Some(t.ch);
+        if self.caret { given && found.current != gid } else { given || !self.on_placeholder() }
+    }
+
+    /// What the tooltip says a double-click on glyph `gid` of `face` does, or why it does nothing,
+    /// and whether it does something.
+    fn tip(&self, face: &FontFace, gid: u32) -> (String, bool) {
+        match self.action(face, gid) {
+            Some(Action::Put(Pick::Glyph(_))) => (format!("{}\n{}", tl!("Double-click to replace"), no_feature_note()), true),
+            Some(Action::Put(_)) => (tl!("Double-click to replace").to_string(), true),
+            Some(Action::Insert(way)) => (way.tip(face, gid), true),
+            None => (self.why(face, gid), false),
+        }
+    }
+
+    /// Why [`Self::action`] finds nothing for glyph `gid` of `face`, in the user's words: what the
     /// glyph belongs to (its letter and place in a word, from the font's own substitutions) and what
     /// the selection is, or that nothing is selected.
     fn why(&self, face: &FontFace, gid: u32) -> String {
+        if !self.typing && Way::of(face, gid).is_some() {
+            return tl!("Click into text with the Type tool to insert this glyph.").to_string();
+        }
         let Some(t) = &self.target else { return tl!("Select one character with the Type tool first.").to_string() };
         if !t.available {
             return tl!("The selected character's font is not available.").to_string();

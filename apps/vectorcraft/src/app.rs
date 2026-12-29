@@ -208,10 +208,6 @@ impl App {
         // Plug-ins still loading end before the launch marker does (the macOS exit below skips
         // dropping the app).
         self.app.session.cancel_plugin_loads();
-        // An ArtCraft sign-in nobody confirmed is ended on the server, which takes a request or two.
-        if self.app.finish_artcraft(std::time::Duration::from_secs(3)) {
-            file_access::unconfined(|| save_at_exit(&self.ctx, started_up, &self.app, &self.settings, &mut self.unsaved));
-        }
         end_before_teardown(self.frames);
     }
 }
@@ -293,6 +289,7 @@ impl App {
             open_files(&mut self.app, files);
             #[cfg(not(target_os = "macos"))]
             report_not_unicode(&mut self.app, &request.rejected_names);
+            vectorcraft_ui_egui::start_notices::files_asked(&mut self.app);
         }
         let now = ctx.input(|i| i.time);
         if let Some(w) = &self.winit_window {

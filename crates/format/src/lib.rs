@@ -43,7 +43,9 @@
 //! its Pucker & Bloat amounts halved when it opens
 //! ([`vectorcraft_doc::Document::migrate_pucker_bloat`]); [`save_with`] writes a version 3 document
 //! (version 1 with the Twist angles) with them doubled back for a file version older than
-//! [`LIVE_STAR_SINCE`].
+//! [`LIVE_STAR_SINCE`]. A document before version 5 has its Scribble angles, which turned clockwise,
+//! negated when it opens ([`vectorcraft_doc::Document::migrate_scribble_angles`]), and they are
+//! negated back for the same file versions.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -64,7 +66,10 @@ use craft_vectorcraft_format::{Contents, Head, Image, ReadError, Tail};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserializer, Serialize};
 use vectorcraft_brush::stored_art::StoredArt;
-use vectorcraft_doc::source::{Source, SourceError};
+use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
+use vectorcraft_doc::lost::Lost;
+use vectorcraft_doc::node::{MAX_BUFFERED_VALUES, MAX_READ_NODES, with_node_budget_in_chunks};
+use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, Source, SourceError, free_memory};
 use vectorcraft_doc::{Document, ImageBlob};
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -81,7 +86,8 @@ pub use craft_vectorcraft_format::{
     BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INFINITE_CANVAS_SINCE, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION,
     PREVIEW_MAX, is_compressed, json_part, sniff,
 };
-use stream::Out;
+use stream::{Counted, Out};
+use unpack::Limits;
 
 /// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
 /// for live hearts, arrows and gears, which this document model does not hold: such a file is
@@ -98,28 +104,37 @@ pub const PLACED_SINCE: u32 = 4;
 /// before kept at most [`PREVIEW_MAX`] pixels, and readers take a preview of any size.
 pub const PREVIEW_SIDE: u32 = 1024;
 
-/// Most bytes the JSON of a compressed file may unpack to (a guard against decompression bombs,
-/// as are [`MAX_BLOB`] and [`MAX_BLOBS`]). A compressed save refuses a document past any of them,
-/// so every file VectorCraft writes reads back. On wasm32 the cap is a quarter of the native
+/// Bytes of a compressed file that may unpack to [`MAX_JSON`], [`MAX_BLOB`] and [`MAX_BLOBS`]. A longer
+/// file may unpack to each of them once for each of these chunks, as far as the free memory has room; the
+/// web app takes every file as one chunk ([`Chunks`]).
+const COMPRESSED_CHUNK: u64 = 16 << 20;
+/// Bytes of a file's JSON that may hold [`MAX_READ_NODES`] objects, [`MAX_READ_ANCHORS`] anchors and
+/// [`MAX_BUFFERED_VALUES`] buffered values. Longer JSON may hold that once for each of these chunks, as
+/// far as the free memory has room; the web app takes all of it as one chunk ([`Chunks`]).
+const DOCUMENT_CHUNK: u64 = 64 << 20;
+/// Most bytes the JSON of one chunk of a compressed file may unpack to (a guard against decompression
+/// bombs, as are [`MAX_BLOB`] and [`MAX_BLOBS`]). A compressed save refuses a document past any of
+/// them, so every file VectorCraft writes reads back. On wasm32 the cap is a quarter of the native
 /// one: the JSON is deserialized into a document several times its size, and the 4 GiB address
 /// space also holds the file, the JSON, the document and the app (#3587).
 pub const MAX_JSON: u64 = if cfg!(target_arch = "wasm32") { 256 << 20 } else { 1 << 30 };
 /// Most bytes one entry of the data after the JSON (an image, a placed document, the PDF, a
-/// profile) may have in a compressed file.
+/// profile) may have for each chunk of a compressed file.
 pub const MAX_BLOB: u64 = craft_vectorcraft_format::MAX_ENTRY;
-/// Most bytes the entries after the JSON may have together in a compressed file: 1 GiB in the web
-/// build, whose 4 GiB address space also holds the JSON, the document and the app, so 4 GiB of
-/// entries failed to allocate rather than being refused.
+/// Most bytes the entries after the JSON may have together for each chunk of a compressed file: 1 GiB
+/// in the web build, whose 4 GiB address space also holds the JSON, the document and the app, so 4 GiB
+/// of entries failed to allocate rather than being refused.
 pub const MAX_BLOBS: u64 = if cfg!(target_arch = "wasm32") { 1 << 30 } else { 4 << 30 };
-/// Most bytes a compressed file whose JSON isn't followed by the marker where VectorCraft puts it
-/// (hand-made or damaged files) may unpack to: it is unpacked whole.
+/// Most bytes one chunk of a compressed file whose JSON isn't followed by the marker where VectorCraft
+/// puts it (hand-made or damaged files) may unpack to: it is unpacked whole.
 const MAX_UNPACKED: u64 = 512 << 20;
 
 /// How much reading a native file may unpack: a reader that needs less than [`load`] (a thumbnail
 /// read from the embedded preview) gives smaller caps, so a file past them is refused
 /// ([`FormatError::TooBig`]) before that much is unpacked or read. A cap larger than its default
 /// ([`MAX_JSON`], [`MAX_BLOBS`]) counts as the default. The default caps apply to compressed files
-/// only (an uncompressed file is in memory already); tighter ones apply to both.
+/// only (an uncompressed file is in memory already), to each chunk of one; tighter ones apply to both
+/// kinds of file, and to the whole file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadCaps {
     /// Most bytes the JSON may unpack to.
@@ -147,6 +162,11 @@ pub fn is_native_ext(ext: &str) -> bool {
     ext.eq_ignore_ascii_case(EXTENSION) || ext.eq_ignore_ascii_case(LEGACY_EXTENSION)
 }
 
+/// Is `ext` (without the dot, any case) the extension of a native document or template, which can embed a preview?
+pub fn is_native_or_template_ext(ext: &str) -> bool {
+    is_native_ext(ext) || ext.eq_ignore_ascii_case("vctemplate")
+}
+
 /// Does the file name or path end in a native document extension?
 pub fn is_native_name(name: &str) -> bool {
     std::path::Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(is_native_ext)
@@ -166,10 +186,15 @@ pub enum FormatError {
     CompressedTooOld(u32),
     #[error("an infinite canvas can't be saved as version {0}: only version {INFINITE_CANVAS_SINCE} and later open it")]
     InfiniteCanvasTooOld(u32),
-    #[error("the compressed file unpacks to more than VectorCraft reads ({} MB of document, {} MB per image)", MAX_JSON >> 20, MAX_BLOB >> 20)]
+    #[error("the file exceeds VectorCraft's read size limit")]
     TooBig,
     #[error("the document is too large to save compressed ({0}): save it with Use Compression off")]
     TooBigToCompress(String),
+    /// The saved document would exceed the native reader's object or anchor budget, which only happens in
+    /// the web app: what VectorCraft writes for an object or an anchor takes more of the JSON than its
+    /// share of [`DOCUMENT_CHUNK`].
+    #[error("the document has more objects or path points than a VectorCraft file can hold. Save it in another format or split it.")]
+    TooMuchArt,
     #[error("can't encode the document: {0}")]
     Encode(String),
     /// The file can't be read any further, or the read was canceled.
@@ -365,9 +390,11 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     }
     // Every app that doesn't read version 5 moves an anchor half its Pucker & Bloat amount. (So do
     // VectorCraft 0.25.3 to 0.27.0, which read version 5 with the amounts as they are.) Before the
-    // conversions below, which mark the document a still earlier version.
+    // conversions below, which mark the document a still earlier version. Those apps also turn a
+    // Scribble's lines clockwise, whose conversion comes first: it leaves an earlier document alone.
     let mut limited = Limited::default();
     if version < LIVE_STAR_SINCE {
+        d.store_legacy_scribble_angles();
         limited.pucker_bloat = d.store_legacy_pucker_bloat();
     }
     // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
@@ -415,6 +442,11 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
 /// Existing mounted art keeps its owners and follows the requested display or wire order.
 pub fn put_clipping_paths(d: &mut Document, at: vectorcraft_doc::ClippingPathAt) {
     let art = StoredArt::read_all(d);
+    put_clipping_paths_with(d, art, at);
+}
+
+/// [`put_clipping_paths`] with `art`, all the stored brush art of `d` ([`StoredArt::read_all`]).
+fn put_clipping_paths_with(d: &mut Document, art: StoredArt, at: vectorcraft_doc::ClippingPathAt) {
     if art.is_empty() {
         d.put_clipping_paths(at);
         return;
@@ -513,17 +545,108 @@ const JSON_CHUNK: usize = 64 << 10;
 /// file: write to a temporary file ([`write_atomic_with`]). Returns the settings that the version
 /// written can't hold.
 pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited, FormatError> {
-    save_to_capped(doc, o, u64::MAX, w)
+    save_to_within(doc, o, Limits::default(), save_budget(), w)
 }
 
 /// [`save_to`] for a reader that uses [`load_file_capped`] with the same `max`: a compressed save fails
 /// when the document's JSON, or the images and profiles after it, take more than `max` bytes unpacked
-/// (at most [`MAX_JSON`] and [`MAX_BLOBS`]).
+/// (at most [`MAX_JSON`] and [`MAX_BLOBS`]). That reader takes the file as one chunk, so a document with
+/// more than [`MAX_READ_NODES`] objects or [`MAX_READ_ANCHORS`] anchors fails too.
 pub fn save_to_capped(doc: &Document, o: &SaveOptions, max: u64, w: impl Write) -> Result<Limited, FormatError> {
-    let (max_json, max_blobs) = (max.min(MAX_JSON), max.min(MAX_BLOBS));
+    save_to_within(doc, o, Limits::capped(max), Budget { chunk: u64::MAX, ..save_budget() }, w)
+}
+
+/// The budget a save keeps a document within: the reader's, or a smaller one of a test.
+fn save_budget() -> Budget {
+    let budget = Budget::default();
+    #[cfg(feature = "test-access")]
+    let budget = Budget { nodes: SAVE_NODE_BUDGET.get().unwrap_or(budget.nodes), ..budget };
+    budget
+}
+
+/// The most that one chunk of a document's JSON may hold, when it is read and when it is saved.
+#[derive(Clone, Copy)]
+struct Budget {
+    nodes: usize,
+    anchors: usize,
+    /// Values read before the type of the object they are of.
+    values: usize,
+    /// The bytes of JSON that make a chunk. `u64::MAX` takes every document as one.
+    chunk: u64,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self { nodes: MAX_READ_NODES, anchors: MAX_READ_ANCHORS, values: MAX_BUFFERED_VALUES, chunk: DOCUMENT_CHUNK }
+    }
+}
+
+impl Budget {
+    /// Fails when `chunks` may not hold a document of `size` objects and anchors.
+    fn check_saved(self, size: (usize, usize), chunks: Chunks) -> Result<(), FormatError> {
+        if size.0 > chunks.count(self.nodes) || size.1 > chunks.count(self.anchors) { Err(FormatError::TooMuchArt) } else { Ok(()) }
+    }
+}
+
+/// The bytes that a compressed save unpacks to.
+struct UnpackedSize {
+    json: u64,
+    /// The longest entry of the data after the JSON.
+    entry: u64,
+    entries: u64,
+}
+
+impl UnpackedSize {
+    /// Fails when a compressed file read in `chunks` may not unpack to this size.
+    fn check(&self, limits: Limits, chunks: Chunks) -> Result<(), FormatError> {
+        let (json, entry, entries) = (chunks.most(limits.json), chunks.most(limits.blob), chunks.most(limits.blobs));
+        let why = if self.json > json {
+            format!("{} MB of document, at most {} MB", self.json >> 20, json >> 20)
+        } else if self.entry > entry {
+            format!("an image of {} MB, at most {} MB", self.entry >> 20, entry >> 20)
+        } else if self.entries > entries {
+            format!("{} MB of images, at most {} MB", self.entries >> 20, entries >> 20)
+        } else {
+            return Ok(());
+        };
+        Err(FormatError::TooBigToCompress(why))
+    }
+}
+
+#[cfg(feature = "test-access")]
+std::thread_local! {
+    /// The native save node limit for the current test thread.
+    static SAVE_NODE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with a native save node limit of `max` on this thread.
+#[cfg(feature = "test-access")]
+#[doc(hidden)]
+pub fn with_save_node_budget<T>(max: usize, f: impl FnOnce() -> T) -> T {
+    /// Restore the previous budget when the scope ends.
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SAVE_NODE_BUDGET.set(self.0);
+        }
+    }
+    let _restore = Restore(SAVE_NODE_BUDGET.replace(Some(max)));
+    f()
+}
+
+/// [`save_to`] for a reader that keeps each chunk of the file within `limits` and `budget`.
+fn save_to_within(doc: &Document, o: &SaveOptions, limits: Limits, budget: Budget, w: impl Write) -> Result<Limited, FormatError> {
     o.check()?;
     let pretty = o.pretty && !o.compress;
     let Body { d, v1, blobs, linked, limited } = body(doc, o)?;
+    let art = d.native_read_size();
+    // The reader takes more of a longer file, so what doesn't fit the first chunk is only checked once
+    // it is written, unless the reader takes every file as one chunk.
+    if cfg!(target_family = "wasm") || budget.chunk == u64::MAX {
+        budget.check_saved(art, Chunks::default())?;
+    }
+    let written = std::cell::Cell::new(0);
+    let w = Counted { w, written: &written };
     let entries = Entries { blobs: &blobs, linked: &linked, include_linked: o.include_linked };
     let mut out_blobs = Tail::new(o.version);
     // Images are only referenced by image objects' `key` (wherever the objects are: layers,
@@ -577,21 +700,18 @@ pub fn save_to_capped(doc: &Document, o: &SaveOptions, max: u64, w: impl Write) 
         Ok(images.unwrap_or_else(|| entries.images(&used, &mut out_blobs)))
     })
     .map_err(encode_err)?;
-    if o.compress {
-        let json = out.written().unwrap_or(0);
-        let tail: Vec<u64> = out_blobs.parts().iter().map(|p| p.bytes.len() as u64).collect();
-        if json > max_json {
-            return Err(FormatError::TooBigToCompress(format!("{} MB of document, at most {} MB", json >> 20, max_json >> 20)));
-        }
-        if let Some(big) = tail.iter().find(|&&n| n > MAX_BLOB) {
-            return Err(FormatError::TooBigToCompress(format!("an image of {} MB, at most {} MB", big >> 20, MAX_BLOB >> 20)));
-        }
-        if out_blobs.len() > max_blobs {
-            return Err(FormatError::TooBigToCompress(format!("{} MB of images, at most {} MB", out_blobs.len() >> 20, max_blobs >> 20)));
-        }
+    let json = out.written().unwrap_or_else(|| written.get());
+    budget.check_saved(art, Chunks::of(json, budget.chunk))?;
+    let entry = out_blobs.parts().iter().map(|p| p.bytes.len() as u64).max().unwrap_or(0);
+    let size = UnpackedSize { json, entry, entries: out_blobs.len() };
+    if o.compress && (cfg!(target_family = "wasm") || limits.chunk == u64::MAX) {
+        size.check(limits, Chunks::default())?;
     }
     out_blobs.write_to_with(&mut out, |out, mime| out.packed(is_packed(mime))).map_err(encode_err)?;
     out.finish().map_err(encode_err)?;
+    if o.compress {
+        size.check(limits, Chunks::of(written.get(), limits.chunk))?;
+    }
     Ok(limited)
 }
 
@@ -649,7 +769,8 @@ pub struct NativeFile {
     pub doc: Document,
     /// What was done to bring the document within the nesting caps
     /// ([`Document::limit_depth_noting`]: a file saved before them, or a damaged one) and within
-    /// the canvas ([`Document::drop_beyond_canvas`]: a damaged or hand-made file).
+    /// the canvas ([`Document::drop_beyond_canvas`]: a damaged or hand-made file), and the settings
+    /// that objects lost because they could not be used ([`vectorcraft_doc::lost::Lost::notes`]).
     pub depth_notes: Vec<String>,
     pub info: FileInfo,
     /// ICC files by profile name (saved with Embed ICC Profiles; undecodable ones are left out).
@@ -685,15 +806,14 @@ pub fn load_info(bytes: &[u8]) -> Result<(Document, FileInfo), FormatError> {
 
 /// [`load`], with everything else the file carries.
 pub fn load_file(bytes: &[u8]) -> Result<NativeFile, FormatError> {
-    load_file_within(bytes, vectorcraft_doc::node::MAX_READ_NODES, vectorcraft_doc::node::MAX_BUFFERED_VALUES)
+    load_unpacked(unpack::Unpacked::of(Source::Borrowed(bytes))?, Budget::default())
 }
 
 /// Loads a native file and checks for changes on disk.
 /// With no blob marker, the JSON can span the whole file. If the marker is out of place,
 /// an uncompressed file on disk is buffered whole and a compressed file is unpacked whole.
 pub fn load_file_from(file: Source<'_>) -> Result<NativeFile, FormatError> {
-    let read = unpack::Unpacked::of(file)
-        .and_then(|file| load_unpacked(file, vectorcraft_doc::node::MAX_READ_NODES, vectorcraft_doc::node::MAX_BUFFERED_VALUES));
+    let read = unpack::Unpacked::of(file).and_then(|file| load_unpacked(file, Budget::default()));
     // Checked after a failure too: a file that changed can look damaged.
     file.finish()?;
     read
@@ -703,47 +823,109 @@ pub fn load_file_from(file: Source<'_>) -> Result<NativeFile, FormatError> {
 /// profiles, the preview), unpacks to more than `max` bytes (at most [`MAX_JSON`] and
 /// [`MAX_BLOBS`]), or, when it lacks the marker after its JSON, when all of it does.
 pub fn load_file_capped(bytes: &[u8], max: u64) -> Result<NativeFile, FormatError> {
-    let file = unpack::Unpacked::within_capped(bytes, max.min(MAX_JSON), max.min(MAX_UNPACKED), max.min(MAX_BLOBS))?;
-    load_unpacked(file, vectorcraft_doc::node::MAX_READ_NODES, vectorcraft_doc::node::MAX_BUFFERED_VALUES)
+    let caps = Limits::capped(max);
+    let file = unpack::Unpacked::within_capped(bytes, caps.json, caps.whole, caps.blobs)?;
+    load_unpacked(file, Budget { chunk: u64::MAX, ..Budget::default() })
 }
 
 /// [`load_file`] reading at most `max_nodes` objects and buffering at most `max_values` values
 /// before objects' types, so a test can exercise the budgets without documents that large
-/// ([`vectorcraft_doc::node::MAX_READ_NODES`], [`vectorcraft_doc::node::MAX_BUFFERED_VALUES`]).
+/// ([`MAX_READ_NODES`], [`MAX_BUFFERED_VALUES`]).
+#[cfg(test)]
 fn load_file_within(bytes: &[u8], max_nodes: usize, max_values: usize) -> Result<NativeFile, FormatError> {
-    load_unpacked(unpack::Unpacked::open(bytes, ReadCaps::default())?, max_nodes, max_values)
+    load_unpacked(unpack::Unpacked::new(bytes)?, Budget { nodes: max_nodes, values: max_values, ..Budget::default() })
 }
 
-/// The document of `file`, within the budgets of [`load_file_within`].
-fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize) -> Result<NativeFile, FormatError> {
-    // The JSON reader stops at 128 levels (a document's objects use three each), the paths read
-    // at `MAX_READ_ANCHORS` anchors together, the document at `MAX_READ_NODES` objects, and the
-    // fields read before an object's type at `MAX_BUFFERED_VALUES` values. The preview and the
-    // PDF are skipped without being kept.
-    fn within_budgets<T>(max_nodes: usize, max_values: usize, read: impl FnOnce() -> T) -> T {
-        #[cfg(test)]
-        DOCUMENT_READS.with(|n| n.set(n.get() + 1));
-        vectorcraft_doc::geom::path::with_anchor_budget(vectorcraft_doc::geom::path::MAX_READ_ANCHORS, || {
-            vectorcraft_doc::node::with_node_budget(max_nodes, || vectorcraft_doc::node::with_buffered_value_budget(max_values, read))
-        })
+/// The most of something that a read may take.
+struct Room {
+    most: usize,
+    /// Whether the free memory keeps it below what the file's chunks may hold.
+    short: bool,
+}
+
+impl Room {
+    /// Allows one chunk's `limit` without a memory check. For more items, half the free memory
+    /// above `SPARE_MEMORY` must cover all items of `size` bytes, up to the limit of all chunks.
+    fn of(limit: usize, chunks: Chunks, size: usize, free: u64) -> Self {
+        let all = chunks.count(limit);
+        if all <= limit {
+            return Self { most: all, short: false };
+        }
+        let affordable = (free.saturating_sub(SPARE_MEMORY) / 2) / size.max(1) as u64;
+        let most = limit.max(usize::try_from(affordable).unwrap_or(usize::MAX)).min(all);
+        Self { most, short: most < all }
     }
-    let read_error = |e| match e {
+
+    /// Checks whether this guard refused a read at a limit set by available memory.
+    fn ran_out(&self, why: &str, message: impl FnOnce(usize) -> String) -> bool {
+        self.short && guard_error(why, &message(self.most))
+    }
+}
+
+/// Serde's tagged variants propagate the guard errors through their fields. Buffered fields
+/// pass the same error text through `Error::custom`. JSON locations can follow the message.
+fn guard_error(why: &str, message: &str) -> bool {
+    why.strip_prefix(message).is_some_and(|rest| rest.is_empty() || rest.starts_with(" at line "))
+}
+
+/// The error of a document that could not be read: [`SourceError::Memory`] when a file of several
+/// `chunks` has more in it than the free memory has room for.
+fn document_read_error(error: ReadError, chunks: Chunks, anchors: &Room, values: &Room) -> FormatError {
+    match error {
         ReadError::Json(e) => {
-            let why = if e.to_string().contains("recursion limit") { format!("its objects are nested too deep ({e})") } else { e.to_string() };
-            FormatError::NotVectorcraft(why)
+            let why = e.to_string();
+            if chunks != Chunks::default()
+                && (guard_error(&why, &SourceError::Memory.to_string())
+                    || anchors.ran_out(&why, |max| format!("the paths have more than {max} anchors"))
+                    || values.ran_out(&why, |max| format!("an object has more than {max} values before its type")))
+            {
+                return FormatError::Source(SourceError::Memory);
+            }
+            FormatError::NotVectorcraft(if why.contains("recursion limit") { format!("its objects are nested too deep ({why})") } else { why })
         }
         ReadError::Envelope(e) => e.into(),
         e => FormatError::NotVectorcraft(e.to_string()),
+    }
+}
+
+/// A document read from its JSON, with the saved PDF preference.
+type DocumentRead = Result<(Contents<Document>, bool), ReadError>;
+
+/// The document of `file`, each chunk of it within `budget`.
+fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFile, FormatError> {
+    let chunks = Chunks::of(file.json().len() as u64, budget.chunk);
+    let free = if chunks == Chunks::default() { 0 } else { free_memory().unwrap_or(0) };
+    let anchors = Room::of(budget.anchors, chunks, size_of::<vectorcraft_doc::geom::path::Anchor>(), free);
+    let values = Room::of(budget.values, chunks, size_of::<serde_json::Value>(), free);
+    // The JSON reader stops at 128 levels (a document's objects use three each), the paths read
+    // at `MAX_READ_ANCHORS` anchors together, the document at `MAX_READ_NODES` objects, and the
+    // fields read before an object's type at `MAX_BUFFERED_VALUES` values, each for every chunk of
+    // the JSON. The preview and the PDF are skipped without being kept. `lost` is set to the
+    // settings that objects lost in the last read.
+    let lost = std::cell::Cell::new(Lost::default());
+    let within_budgets = |read: &dyn Fn(&[u8]) -> DocumentRead| {
+        #[cfg(test)]
+        DOCUMENT_READS.with(|n| n.set(n.get() + 1));
+        let (out, lost_now) = vectorcraft_doc::lost::counting(|| {
+            vectorcraft_doc::geom::path::with_anchor_budget(anchors.most, || {
+                with_node_budget_in_chunks(budget.nodes, chunks, || {
+                    vectorcraft_doc::node::with_buffered_value_budget(values.most, || read(file.json()))
+                })
+            })
+        });
+        lost.set(lost_now);
+        out
     };
+    let read_error = |e| document_read_error(e, chunks, &anchors, &values);
     // The document and the saved PDF preference come from one pass over the JSON.
-    let (mut f, pdf_compatible) = match within_budgets(max_nodes, max_values, || Contents::<Document>::read_with_pdf_preference(file.json())) {
+    let (mut f, pdf_compatible) = match within_budgets(&|json: &[u8]| Contents::<Document>::read_with_pdf_preference(json)) {
         Ok(read) => read,
         // That pass refuses a `pdfCompatible` that is not a boolean, and any other data error.
         // When it stopped at the preference, the file is read again without it, and only then is
         // its JSON scanned for the preference a second time, so such a file opens as before. Any
         // other error, such as a document past a budget, is returned without a second read.
         Err(ReadError::Json(e)) if e.is_data() && refused_preference_at(file.json(), &e) => {
-            let f = within_budgets(max_nodes, max_values, || Contents::<Document>::read(file.json())).map_err(read_error)?;
+            let (f, _) = within_budgets(&|json: &[u8]| Ok((Contents::<Document>::read(json)?, true))).map_err(read_error)?;
             let (preference, present) = pdf_members(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
             let pdf_compatible = preference.unwrap_or(present);
             (f, pdf_compatible)
@@ -791,8 +973,10 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // Saved before v3: the assigned profiles move out of `unknown`.
     doc.migrate_color_profiles();
     // A document before version 4: Pucker & Bloat amounts, which moved an anchor half as far, are
-    // halved. Before the radii, whose conversion marks the document today's version.
+    // halved. A document before version 5: Scribble angles, which turned clockwise, are negated. Both
+    // before the radii, whose conversion marks the document today's version.
     doc.migrate_pucker_bloat();
+    doc.migrate_scribble_angles();
     // A document before version 3: Color Halftone's Max Radius in points becomes pixels (#3260).
     doc.migrate_halftone_radii();
     doc.fix_next_id();
@@ -836,7 +1020,10 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.guides_into_nodes();
     // A clip's clipping path, first in the file, goes on top of its art, marked (after the ruler
     // guides become nodes: it goes under them).
-    put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
+    // The art of the stored brushes is read here, so the settings that objects in it lose count too.
+    let (brush_art, lost_in_brushes) = vectorcraft_doc::lost::counting(|| StoredArt::read_all(&doc));
+    put_clipping_paths_with(&mut doc, brush_art, vectorcraft_doc::ClippingPathAt::Top);
+    depth_notes.extend((lost.get() + lost_in_brushes).notes());
     // Plain layer art with no type, graph labels, named type styles or other stored
     // artwork has nothing for the three recursive type validators to normalize. Detect that
     // case during the required flag scan, and conservatively validate any mask or stored art.
@@ -1186,14 +1373,17 @@ fn scan_preview(mut source: impl std::io::BufRead, caps: ReadCaps) -> Result<Opt
 
 /// [`preview_checked`] unpacking no more than `caps` allow ([`FormatError::TooBig`] past them):
 /// the JSON within `caps.json`, and the data after it (read only when the preview is kept there)
-/// within `caps.blobs`.
+/// within `caps.blobs`. On desktop, the default caps let a compressed file use a blob allowance
+/// for each chunk.
 pub fn preview_checked_within(bytes: &[u8], caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
     let caps = caps.within_defaults();
     let file = unpack::Unpacked::open(bytes, caps)?;
     let Some(img) = checked_preview_member(file.json())? else { return Ok(None) };
     let png = match img.blob {
         Some([offset, length]) => {
-            if offset.saturating_add(length) > caps.blobs {
+            let per_chunk = !cfg!(target_family = "wasm") && caps == ReadCaps::default() && is_compressed(bytes);
+            let max_blobs = if per_chunk { file.blob_cap() } else { caps.blobs };
+            if offset.saturating_add(length) > max_blobs {
                 return Err(FormatError::TooBig);
             }
             file.entries(&[[offset, length]])?.pop().flatten().map(Arc::unwrap_or_clone)
@@ -1562,6 +1752,7 @@ mod tests {
         assert!(sniff(legacy.as_bytes()));
         assert_eq!(load(legacy.as_bytes()).unwrap().artboards[0].rect, d.artboards[0].rect);
         assert!(is_native_name("old/Poster.DrawCraft") && is_native_name("new.vectorcraft") && !is_native_name("x.svg"));
+        assert!(is_native_or_template_ext("VCTemplate") && is_native_or_template_ext("DrawCraft") && !is_native_or_template_ext("svg"));
         assert!(load(br#"{"format":"other","version":1,"document":{}}"#).is_err());
     }
 
@@ -1691,6 +1882,17 @@ mod tests {
         trailing.push(0);
         assert!(matches!(preview_checked_within(&trailing, room), Err(FormatError::TooBig)));
         assert_eq!(preview_checked(&trailing).unwrap(), Some(png));
+        let mut distant = serde_json::to_vec(&serde_json::json!({
+            "format": "vectorcraft", "version": 4, "document": {}, "preview": { "mime": "image/png", "blob": [MAX_BLOBS, 1] },
+        }))
+        .unwrap();
+        distant.extend_from_slice(BLOB_MAGIC);
+        assert!(matches!(preview_checked(&distant), Err(FormatError::TooBig)));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&distant).unwrap();
+        let compressed = gz.finish().unwrap();
+        assert_eq!(Chunks::of(compressed.len() as u64, COMPRESSED_CHUNK), Chunks::default());
+        assert!(matches!(preview_checked(&compressed), Err(FormatError::TooBig)));
         // Caps past the defaults are the defaults.
         let huge = ReadCaps { json: u64::MAX, blobs: u64::MAX };
         assert_eq!(huge.within_defaults(), ReadCaps::default());
@@ -1793,6 +1995,82 @@ mod tests {
         DOCUMENT_READS.with(|n| n.set(0));
         assert!(load_info(&first).is_err());
         assert_eq!(DOCUMENT_READS.with(|n| n.get()), 2);
+    }
+
+    #[test]
+    fn retrying_a_file_counts_each_unusable_mockup_once() {
+        let mut d = Document::new(100.0, 100.0);
+        d.add_layer(None);
+        let mut file: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
+        file["document"]["layers"][0]["kind"]["children"] = serde_json::json!([
+            {"id": 90, "kind": {"type": "group", "children": []}, "mockup": {}},
+            {"id": 91, "kind": {"type": "group", "children": []}, "mockup": {}}
+        ]);
+        let mut bytes = serde_json::to_vec(&file).unwrap();
+        assert_eq!(bytes.pop(), Some(b'}'));
+        bytes.extend_from_slice(br#","pdfCompatible":"yes"}"#);
+        let Err(ReadError::Json(e)) = Contents::<Document>::read_with_pdf_preference(&bytes) else {
+            panic!("the first read must refuse the preference");
+        };
+        assert!(e.is_data() && refused_preference_at(&bytes, &e));
+
+        DOCUMENT_READS.with(|n| n.set(0));
+        let loaded = load_file(&bytes).unwrap();
+        assert_eq!(DOCUMENT_READS.with(|n| n.get()), 2);
+        assert_eq!(loaded.depth_notes, Lost { mockups: 2, ..Lost::default() }.notes());
+    }
+
+    /// The Mockups in the art of stored brushes count with those of the drawing, each once: also in a brush whose art is
+    /// read twice to find its key color, and in one that the load writes back with its clipping path moved.
+    #[test]
+    fn an_unusable_mockup_in_a_stored_brush_is_in_the_warning() {
+        use std::sync::Arc;
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+        let leaf = |id| {
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()))
+        };
+        let brush = |name: &str| {
+            let art = Node::new(NodeId(1), NodeKind::Group { children: vec![leaf(2), leaf(3)], clip: true });
+            let mut value = serde_json::to_value(Brush { name: name.into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }).unwrap();
+            value["art"]["mockup"] = serde_json::json!({});
+            value
+        };
+        let mut keyless = brush("Keyless");
+        keyless["colorization"] = serde_json::json!({"method": "hueShift"});
+        let mut d = Document::new(100.0, 100.0);
+        d.add_layer(None);
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::json!([brush("Plain"), keyless]));
+        let mut wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
+        let notes = |wire: &serde_json::Value| load_file(&serde_json::to_vec(wire).unwrap()).unwrap().depth_notes;
+        assert_eq!(notes(&wire), Lost { mockups: 2, ..Lost::default() }.notes(), "the brushes alone");
+        wire["document"]["layers"][0]["kind"]["children"] = serde_json::json!([{"id": 90, "kind": {"type": "group", "children": []}, "mockup": {}}]);
+        assert_eq!(notes(&wire), Lost { mockups: 3, ..Lost::default() }.notes(), "one warning for the drawing and its brushes");
+    }
+
+    /// An image in the art of a stored brush whose distortion can't be used is in the warning too.
+    #[test]
+    fn an_unusable_distortion_in_a_stored_brush_is_in_the_warning() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_doc::{ImageObject, Node, NodeId, NodeKind};
+        let image = ImageObject {
+            key: "photo".into(),
+            width: 10,
+            height: 10,
+            xf: craft_geom::Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        let mut brush = serde_json::to_value(Brush { name: "Photo".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }).unwrap();
+        brush["art"]["image_quad"] = serde_json::json!("corners");
+        let mut d = Document::new(100.0, 100.0);
+        d.add_layer(None);
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::json!([brush]));
+        let wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
+        let loaded = load_file(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(loaded.depth_notes, Lost { distortions: 1, ..Lost::default() }.notes());
     }
 
     /// A document past a read budget is refused after one read, also in a file whose preference
@@ -2125,6 +2403,35 @@ mod tests {
         }
     }
 
+    /// A Scribble's angle turns counterclockwise since document version 5: a document from before
+    /// opens with its angle negated, one saved since as it was, and a save for an older file version
+    /// negates it back.
+    #[test]
+    fn scribble_angles_follow_the_document_version() {
+        let mut d = Document::new(100.0, 100.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut look = Appearance::default_art();
+        let params = serde_json::json!({"angle": 40.0});
+        look.effects.push(vectorcraft_doc::Effect { id: "stylize.scribble".into(), params, visible: true });
+        d.insert(Some(l), 0, Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), look)).unwrap();
+        let angle = |d: &Document| d.node(id).unwrap().appearance.effects[0].params["angle"].as_f64().unwrap();
+        for version in MIN_VERSION..=VERSION {
+            let bytes = save_with(&d, &SaveOptions { version, ..SaveOptions::default() }).unwrap();
+            let json = String::from_utf8(unpack::Unpacked::new(&bytes).unwrap().json().to_vec()).unwrap();
+            let at = json.find("\"angle\":").unwrap() + "\"angle\":".len();
+            let saved: f64 = json[at..].split([',', '}']).next().unwrap().trim().parse().unwrap();
+            assert_eq!(saved, if version < LIVE_STAR_SINCE { -40.0 } else { 40.0 }, "file version {version}");
+            let back = load(&bytes).unwrap();
+            assert_eq!((back.version, angle(&back)), (vectorcraft_doc::FORMAT_VERSION, 40.0), "file version {version} opens as it was");
+        }
+        for version in 1..5 {
+            d.version = version;
+            let old = load(&save(&d, false)).unwrap();
+            assert_eq!((old.version, angle(&old)), (vectorcraft_doc::FORMAT_VERSION, -40.0), "document version {version}");
+            assert_eq!(angle(&load(&save(&old, false)).unwrap()), -40.0, "saved again, it is not turned twice");
+        }
+    }
+
     #[test]
     fn roundtrip() {
         let mut d = Document::new(100.0, 100.0);
@@ -2314,6 +2621,170 @@ mod tests {
             panic!("one guide past the budget must be refused")
         };
         assert!(why.contains(&format!("more than {} objects", n - 1)), "{why}");
+    }
+
+    #[test]
+    fn saving_past_the_object_or_anchor_budget_writes_nothing() {
+        use craft_geom::{Point, Rect, shapes};
+        use vectorcraft_doc::{Appearance, Guide, Node, OpacityMask, Symbol};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let rect = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let triangle = shapes::polygon(Point::new(5.0, 5.0), 5.0, 3, 0.0);
+        let layer = doc.default_layer().unwrap();
+        let id = doc.alloc_id();
+        let mut path = Node::path(id, rect.clone(), Appearance::default_art());
+        let mask = Node::path(doc.alloc_id(), triangle.clone(), Appearance::default_art());
+        path.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        doc.insert(Some(layer), 0, path).unwrap();
+        let art = Arc::new(Node::path(doc.alloc_id(), triangle.clone(), Appearance::default_art()));
+        doc.symbols.push(Symbol { name: "Triangle".into(), art, dynamic: false });
+        doc.add_ruler_guide(&Guide::new(true, 20.0));
+        let nodes = 5;
+        let anchors = rect.anchor_count() + 2 * triangle.anchor_count();
+        for compress in [false, true] {
+            let options = SaveOptions { compress, ..SaveOptions::default() };
+            let mut bytes = Vec::new();
+            // One chunk whatever its length, as the web app and a capped save take it.
+            let whole = Budget { nodes, anchors, chunk: u64::MAX, ..Budget::default() };
+            for past in [Budget { nodes: nodes - 1, ..whole }, Budget { anchors: anchors - 1, ..whole }] {
+                assert!(matches!(save_to_within(&doc, &options, Limits::default(), past, &mut bytes), Err(FormatError::TooMuchArt)));
+                assert!(bytes.is_empty());
+                // The chunks are only known once the document is written.
+                let chunked = Budget { chunk: DOCUMENT_CHUNK, ..past };
+                assert!(matches!(save_to_within(&doc, &options, Limits::default(), chunked, std::io::sink()), Err(FormatError::TooMuchArt)));
+            }
+            save_to_within(&doc, &options, Limits::default(), whole, &mut bytes).unwrap();
+            assert!(load_file_within(&bytes, nodes, vectorcraft_doc::node::MAX_BUFFERED_VALUES).is_ok());
+        }
+    }
+
+    /// A document of `n` ellipses on one layer.
+    #[cfg(not(target_family = "wasm"))]
+    fn many_ellipses(n: usize) -> Document {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node};
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.default_layer().unwrap();
+        for i in 0..n {
+            let id = doc.alloc_id();
+            let x = i as f64;
+            doc.insert(Some(layer), i, Node::path(id, shapes::ellipse(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art())).unwrap();
+        }
+        doc
+    }
+
+    /// Each chunk of a document's JSON may hold the budget's objects, anchors and buffered values, so a
+    /// document past one chunk's budget is saved and opens again. Without the memory for the rest, the
+    /// error names it; as one chunk, the document is refused both ways.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn each_chunk_of_the_json_may_hold_the_budget() {
+        use vectorcraft_doc::source::with_free;
+        let doc = many_ellipses(200);
+        let (nodes, anchors) = doc.native_read_size();
+        let room = SPARE_MEMORY + (64 << 20);
+        let anchor_room = SPARE_MEMORY + 2 * (anchors * size_of::<vectorcraft_doc::geom::path::Anchor>()) as u64;
+        let cases = [
+            (Budget { nodes: nodes.div_ceil(4), ..Budget::default() }, room, SPARE_MEMORY),
+            (Budget { anchors: anchors.div_ceil(4), ..Budget::default() }, anchor_room, anchor_room - 1),
+        ];
+        for compress in [false, true] {
+            let options = SaveOptions { compress, ..SaveOptions::default() };
+            let json = unpack::Unpacked::new(&save_with(&doc, &options).unwrap()).unwrap().json().len() as u64;
+            let quarter = json.div_ceil(4);
+            for (one, enough, too_little) in cases {
+                let budget = Budget { chunk: quarter, ..one };
+                let mut bytes = Vec::new();
+                save_to_within(&doc, &options, Limits::default(), budget, &mut bytes).unwrap();
+                let read = |budget, free| with_free(Some(free), None, || load_unpacked(unpack::Unpacked::new(&bytes).unwrap(), budget));
+                assert_eq!(read(budget, enough).unwrap().doc.native_read_size(), (nodes, anchors));
+                assert!(matches!(read(budget, too_little), Err(FormatError::Source(SourceError::Memory))), "no memory for all items");
+                let whole = Budget { chunk: json, ..one };
+                assert!(matches!(read(whole, room), Err(FormatError::NotVectorcraft(_))));
+                assert!(matches!(save_to_within(&doc, &options, Limits::default(), whole, std::io::sink()), Err(FormatError::TooMuchArt)));
+            }
+        }
+    }
+
+    /// Each budget allows the first chunk and counts it toward the items that fit in half the free
+    /// memory above the reserve. A read that exceeds the memory allowance reports a memory error.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn what_a_read_may_take_past_its_first_chunk_follows_the_free_memory() {
+        let room = |chunks, free| Room::of(100, Chunks::of(chunks, 1), 32, free);
+        let of = |r: &Room| (r.most, r.short);
+        assert_eq!(of(&room(1, 0)), (100, false));
+        assert_eq!(of(&room(3, SPARE_MEMORY)), (100, true));
+        assert_eq!(of(&room(3, SPARE_MEMORY + 2 * 32 * 50)), (100, true));
+        assert_eq!(of(&room(3, SPARE_MEMORY + 2 * 32 * 300 - 1)), (299, true));
+        assert_eq!(of(&room(3, SPARE_MEMORY + 2 * 32 * 300)), (300, false));
+        assert_eq!(of(&room(3, SPARE_MEMORY + 2 * 32 * 400)), (300, false));
+        let short = room(3, SPARE_MEMORY + 2 * 32 * 150);
+        assert_eq!(of(&short), (150, true));
+        let message = |max| format!("an object has more than {max} values before its type");
+        assert!(short.ran_out("an object has more than 150 values before its type at line 1 column 9", message));
+        assert!(!short.ran_out("an object has more than 1500 values before its type", message));
+        assert!(!short.ran_out("invalid type: string \"an object has more than 150 values before its type\"", message));
+        assert!(!room(1, 0).ran_out("an object has more than 100 values before its type", message));
+    }
+
+    #[test]
+    fn a_quoted_memory_error_is_invalid_document_data() {
+        let mut wire = serde_json::to_value(Document::new(100.0, 100.0)).unwrap();
+        let message = SourceError::Memory.to_string();
+        wire["layers"][0]["kind"]["type"] = serde_json::json!(message);
+        let bytes = serde_json::to_vec(&serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": wire})).unwrap();
+        for chunk in [u64::MAX, (bytes.len() as u64).div_ceil(4)] {
+            let file = unpack::Unpacked::new(&bytes).unwrap();
+            let Err(FormatError::NotVectorcraft(why)) = load_unpacked(file, Budget { chunk, ..Budget::default() }) else {
+                panic!("the object type must be refused as invalid document data");
+            };
+            assert!(why.contains(&message), "{why}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn buffered_values_past_the_first_chunk_need_free_memory() {
+        use vectorcraft_doc::source::with_free;
+        let mut wire = serde_json::to_value(Document::new(100.0, 100.0)).unwrap();
+        wire["layers"][0]["kind"]["children"] = serde_json::json!([
+            {"id": 90, "kind": {"padding": vec![0; 48], "type": "group", "children": []}},
+        ]);
+        let bytes = serde_json::to_vec(&serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": wire})).unwrap();
+        let chunk = (bytes.len() as u64).div_ceil(4);
+        assert_eq!(Chunks::of(bytes.len() as u64, chunk).count(1), 4);
+        let budget = Budget { values: 32, chunk, ..Budget::default() };
+        let free_for = |values| SPARE_MEMORY + 2 * (values * size_of::<serde_json::Value>()) as u64;
+        let read = |budget, free| with_free(Some(free), None, || load_unpacked(unpack::Unpacked::new(&bytes).unwrap(), budget));
+        assert!(matches!(read(budget, free_for(40)), Err(FormatError::Source(SourceError::Memory))));
+        assert!(read(budget, free_for(128)).is_ok());
+        assert!(matches!(read(Budget { chunk: u64::MAX, ..budget }, free_for(128)), Err(FormatError::NotVectorcraft(_))));
+    }
+
+    /// A compressed save takes as many chunks as its reader finds in the file, so a document past one
+    /// chunk's limit is saved and opens again, and what the reader refuses is not saved.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_compressed_save_may_unpack_to_the_limits_for_each_chunk() {
+        use vectorcraft_doc::source::with_free;
+        let doc = many_ellipses(200);
+        let options = SaveOptions { compress: true, ..SaveOptions::default() };
+        let bytes = save_with(&doc, &options).unwrap();
+        let (len, json) = (bytes.len() as u64, unpack::Unpacked::new(&bytes).unwrap().json().len() as u64);
+        let limits = |chunk| Limits { json: json.div_ceil(3), chunk, ..Limits::default() };
+        let save = |chunk| save_to_within(&doc, &options, limits(chunk), Budget::default(), std::io::sink());
+        let open = |chunk| {
+            let source = Source::Borrowed(&bytes);
+            with_free(Some(SPARE_MEMORY + (64 << 20)), None, || unpack::Unpacked::of_within(source, limits(chunk)).map(|f| f.json().len() as u64))
+        };
+        assert_eq!(save(len.div_ceil(3)).unwrap(), Limited::default());
+        assert_eq!(open(len.div_ceil(3)).unwrap(), json);
+        for one_chunk in [len, u64::MAX] {
+            assert!(matches!(save(one_chunk), Err(FormatError::TooBigToCompress(_))));
+            assert!(matches!(open(one_chunk), Err(FormatError::TooBig)));
+        }
     }
 
     /// Ruler guide nodes a file holds out of place are put right as it is read: one below a layer's

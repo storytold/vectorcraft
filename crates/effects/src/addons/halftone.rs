@@ -34,7 +34,7 @@ mod seams;
 mod strokes;
 
 use outline::Boundary;
-pub use outline::{BrushPieces, art_outline};
+pub use outline::{BrushPieces, art_outline, inline_outward_contour};
 pub use strokes::{Rules, Unstroked, paint_bounds, without_white_strokes};
 
 /// Vector Halftone, the live effect.

@@ -6,6 +6,7 @@ use craft::menu::{Item, ItemRole, Platforms};
 
 use crate::closed_docs;
 use crate::i18n::LangExt as _;
+use crate::panels::action_studio;
 
 /// `label` running `id`, and with Shift+Alt held as it is chosen, `id` within the selected object's group.
 fn within_group(label: &'static str, id: &'static str) -> Node {
@@ -44,9 +45,6 @@ pub struct Listed {
     pub svg_filters: Vec<String>,
     /// Type › Recent Fonts: the font names in slot order. While the list is empty, a disabled "No Recent Fonts" row shows.
     pub recent_fonts: Vec<String>,
-    /// Whether Window leaves out Generate Image: the window has no ArtCraft account page, or Use ArtCraft in This App is
-    /// off.
-    pub hide_generate_image: bool,
     /// Whether Window moves items from Color Tools, Object Tools, Images, Output, Web and Scripting, and Artwork
     /// Libraries to its top level, along with the bars in Toolbars and Fonts and Retype in Type
     /// (User Interface › Menus › Show All Panels in One List).
@@ -63,7 +61,6 @@ impl Listed {
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
             recent_fonts: app.recent_fonts().to_vec(),
-            hide_generate_image: !crate::artcraft_generate::listed(app),
             panels_in_one_list: app.session.prefs.window_panels_in_one_list,
         }
     }
@@ -163,6 +160,16 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             vec![
                 c("Undo", "edit.undo"),
                 c("Redo", "edit.redo"),
+                c("Replay Recorded Operation", action_studio::REPLAY),
+                sub(
+                    "Recorded Operations",
+                    // The list's own rows go above these ([`super::recorded`]).
+                    vec![
+                        c("Resume Recording", action_studio::TOGGLE_RECORDING),
+                        c("History Limit…", action_studio::LIMIT),
+                        c("Open Action Studio", action_studio::OPEN_PANEL),
+                    ],
+                ),
                 Sep,
                 c("Cut", "edit.cut"),
                 c("Copy", "edit.copy"),
@@ -301,7 +308,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 ),
                 c("Vector Halftone…", "object.vectorHalftone"),
                 c("Create Trim Marks", "object.createTrimMarks"),
-                sub("Cutting", vec![c("Add Registration Marks", "cut.marks")]),
+                sub("Cutting", vec![c("Add Registration Marks", "cut.marks"), c("Export Print and Cut PDFs…", crate::dialogs::paired_pdf::CMD)]),
                 c("Flatten Transparency…", "ui.flattenTransparencyDialog"),
                 Sep,
                 c("Make Pixel Perfect", "object.makePixelPerfect"),

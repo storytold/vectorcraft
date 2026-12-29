@@ -1366,7 +1366,9 @@ fn edit_profile(s: &mut Session, p: &Value) -> Result<Value> {
         ProfileFile::NotPlain | ProfileFile::Folder => return Err(profile_error(format!("{path}: {}", crate::store::NOT_PLAIN), &path)),
         // Made new, so a dangling link put there since is not written through.
         ProfileFile::None => {
-            let bytes = vectorcraft_format::save(&shipped_profile(s, name), false);
+            let doc = shipped_profile(s, name);
+            let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
+            let bytes = vectorcraft_format::save_with(&doc, &options).map_err(|e| profile_error(format!("{path}: {e}"), &path))?;
             file.parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
                 .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&file))

@@ -200,7 +200,6 @@ pub(crate) fn show_quick_actions(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else if let Some(first) = first_selected(app) {
         if n_sel == 1 && matches!(&first.kind, NodeKind::Image(_)) {
             super::image_trace::trace_button(app, ui);
-            super::image_trace::enlarge::show_for_selection(app, ui);
         }
         quick_action_buttons(app, ui);
         let mut open = app.ui.properties_panel.quick_actions_global_edit_open;
@@ -686,6 +685,11 @@ pub(crate) fn multi_color(app: &mut VectorcraftApp) -> bool {
     multi
 }
 
+/// How many objects are selected (`n`), as the panel's heading and the status bar's Selected Objects readout show it.
+pub(crate) fn object_count(n: usize) -> String {
+    crate::i18n::tn(n as u64, "{n} Object", "{n} Objects")
+}
+
 /// The panel's heading: what the sections are for (the artboards with the Artboard tool, the
 /// selected ruler guides), No Selection with nothing selected (the Document section follows it), else the
 /// selection's kind.
@@ -694,7 +698,7 @@ fn heading(first: Option<&vectorcraft_doc::Node>, n_sel: usize, editing_artboard
         _ if editing_artboards => tl!("Artboard").to_string(),
         (None, _) if guides => tl!("Guides").to_string(),
         (None, _) => tl!("No Selection").to_string(),
-        (_, n) if n > 1 => crate::i18n::tn(n as u64, "{n} Object", "{n} Objects"),
+        (_, n) if n > 1 => object_count(n),
         (Some(n), _) if crate::panels::image_trace::is_trace(n) => tl!("Image Tracing").to_string(),
         (Some(n), _) => tl!(n.kind_label()).to_string(),
     }

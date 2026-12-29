@@ -1,13 +1,15 @@
 //! File → Export → Export for Screens: on the left the Artboards and
 //! Assets tabs (thumbnails with checkboxes, in a grid or a list), Clear Selection and file naming;
 //! on the right Select (All, a range or Full Document, Include Bleed, Include Artboard Fill), the destination (folder
-//! picker, Open Location after Export, Create Sub-folders by scale or by format; the web downloads
-//! instead), Export PDFs As (one file of every artboard or a file each), and the format rows
+//! picker, Export to the Document's Folder, Open Location after Export, Create Sub-folders by scale or by format; the
+//! web downloads instead), Export PDFs As (one file of every artboard or a file each), and the format rows
 //! ([`screen_formats::rows`]: scale, suffix, format, the iOS and Android rows, the format presets
 //! and Format Settings); below, More Options, how many items are selected and how many files the export writes.
-//! It opens on the settings the document last exported with, except that while the Artboard tool
-//! is in use the artboards it has selected are the ones chosen. On the desktop with Background
-//! Export on, the files are encoded and written on the background thread (`background`)
+//! It opens on the settings the document last exported with, and for those the document doesn't have on the ones the
+//! window was last accepted with, which the preferences keep (`Prefs::last_screen_export`; not the chosen artboards or
+//! assets), except that while the Artboard tool is in use the artboards it has selected are the ones chosen. The tab,
+//! the view and Export to the Document's Folder are those of the last accepted window in every document.
+//! On the desktop with Background Export on, the files are encoded and written on the background thread (`background`)
 //! after the dialog closes. More Options opens and closes the extended options of [`screen_extended`]; the preference
 //! `exportForScreensExtended` keeps whether they are open.
 //!
@@ -23,14 +25,16 @@
 //! Fields (`ui.dialog.set`): `tab` (artboards|assets), `select` (all|range|full), `range`,
 //! `boards` ([bool] per artboard), `assets` ([asset id] checked on the Assets tab), `includeBleed`,
 //! `includeArtboardFill`,
-//! `folder`, `openLocation`, `subfolders`, `subfolderBy` (scale|format), `folders` (none|rows|format|item|itemFormat),
+//! `folder`, `documentFolder` (the files go to the folder of the document in place of `folder`, when the document has
+//! one: [`Session::document_export_folder`](vectorcraft_engine::Session::document_export_folder)), `openLocation`,
+//! `subfolders`, `subfolderBy` (scale|format), `folders` (none|rows|format|item|itemFormat),
 //! `pdfs` (single|multiple),
 //! `prefix`, `name` (filename pattern), `counterStart` (the counter's first value, a whole number from 0 to
 //! 999999; Start at in the extended options), `preset` (""|mobile|density: where the rows came from), `formats` (rows of
-//! `document.exportForScreens`, `scale` as text), `settings` ({png|png8|jpg|webp|jxl|gif|tiff|svg|pdf:
-//! {…}}), `view` (grid|list), `exportPreset` (the format preset applied last, "" for none);
+//! `document.exportForScreens` with size as text in `scale`), `settings` (writable screen format ids mapped to objects
+//! or null), `view` (grid|list), `exportPreset` (the format preset applied last, "" for none);
 //! `__settings` names the format whose Format Settings show ("" when closed), `__savePreset` is the
-//! name being typed to save a preset (absent when not saving).
+//! name being typed to save a preset (absent when not saving). A value a field cannot hold is refused.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -72,8 +76,8 @@ use vectorcraft_engine::cmd::params::{drop_unread_format_settings, drop_unread_r
 use vectorcraft_pdf::PdfPreset;
 
 use super::screen_extended;
-use super::screen_formats::{self, PresetPick, SETTINGS};
-use super::{png_options, svg_options};
+use super::screen_formats::{self, PresetPick, settings_formats};
+use super::{drawing_options, png_options, svg_options};
 use crate::panels::asset_export;
 use crate::{VectorcraftApp, io};
 
@@ -84,13 +88,14 @@ pub const KIND: &str = "exportForScreens";
 const TABS: [&str; 2] = ["artboards", "assets"];
 
 /// The fields `ui.dialog.set` takes and `ui.inspect` lists; the other `__` keys are the dialog's own.
-const SETTABLE: [&str; 23] = [
+const SETTABLE: [&str; 24] = [
     "tab",
     "view",
     "boards",
     "select",
     "range",
     "folder",
+    "documentFolder",
     "openLocation",
     "subfolders",
     "subfolderBy",
@@ -192,19 +197,26 @@ pub fn drop_preset(app: &VectorcraftApp, gone: impl Fn(&str) -> bool) {
     });
 }
 
-/// Open the dialog on the settings the active document last exported with (else one PNG row at
-/// 1x, into the Desktop, with Create Sub-folders on), every asset checked. While the Artboard tool
-/// is in use, the artboards it has selected (the rows the Artboards panel highlights) are the ones
-/// chosen instead.
+/// The tab the dialog opens on: the one of the last accepted window, and Artboards in a document without assets
+/// (`assets`) or while the Artboard tool chooses the artboards (`artboard_tool`).
+fn first_tab(last: &Map<String, Value>, assets: bool, artboard_tool: bool) -> &'static str {
+    if assets && !artboard_tool && text(last, "tab") == "assets" { "assets" } else { "artboards" }
+}
+
+/// Open the dialog on the settings the active document last exported with, those the window was last
+/// accepted with for the ones it doesn't have (else one PNG row at 1x, into the Desktop, with Create
+/// Sub-folders on), every asset checked. While the Artboard tool is in use, the artboards it has
+/// selected (the rows the Artboards panel highlights) are the ones chosen instead.
 pub fn open(app: &mut VectorcraftApp) {
-    let (n, saved, assets) = active_doc(app)
-        .map(|doc| (doc.artboards.len(), doc.export_settings.clone(), doc.assets.iter().map(|a| a.id).collect::<Vec<_>>()))
-        .unwrap_or_default();
+    let (n, assets) = active_doc(app).map(|doc| (doc.artboards.len(), doc.assets.iter().map(|a| a.id).collect::<Vec<_>>())).unwrap_or_default();
+    let saved = app.session().screen_export_settings().into_owned();
+    let last = app.session().prefs.last_screen_export.clone();
     let get = |k: &str| saved.get(k).filter(|v| !v.is_null());
     let flag = |k: &str, default: bool| get(k).and_then(Value::as_bool).unwrap_or(default);
     // The artboards are those the Artboard tool has selected while it is in use, else Full
     // Document, a range (or a list of them), else all.
     let picked = (app.session().tool_id() == "artboard").then(|| crate::panels::artboards::picked(app, n));
+    let tab = first_tab(&last, !assets.is_empty(), picked.is_some());
     let full = picked.is_none() && flag("fullDocument", false);
     let chosen = picked.or_else(|| ArtboardPick::deserialize(&Value::Object(saved.clone())).ok().and_then(|p| p.resolve(n).ok().flatten()));
     let select = match (full, &chosen) {
@@ -216,10 +228,16 @@ pub fn open(app: &mut VectorcraftApp) {
     let (rows, preset) = saved_rows(&saved);
     // Every format's settings: its defaults, then the saved ones.
     let mut settings = Map::new();
-    for (id, _) in SETTINGS {
+    for (id, _) in settings_formats() {
         settings.insert(id.into(), Value::Object(saved_options(app, &saved, id)));
     }
-    let folder = get("folder").and_then(Value::as_str).filter(|f| !f.is_empty()).map(str::to_string).or_else(fileio::export_folder);
+    // After an export to the document's folder the document remembers that one, and the window the one its row had. A
+    // document that remembers another folder keeps it.
+    let doc_folder = app.session().document_export_folder();
+    let own = get("folder").and_then(Value::as_str);
+    let row = last.get("folder").and_then(Value::as_str).filter(|_| self::flag(&last, "documentFolder") && own == doc_folder.as_deref());
+    let folder = [row, own].into_iter().flatten().find(|f| !f.is_empty());
+    let folder = folder.map(str::to_string).or_else(fileio::export_folder);
     // Create Sub-folders is on until an export turns it off; a folder per format is the saved
     // `folders: "format"`, any other sorting a folder per scale.
     let folders = get("folders").and_then(Value::as_str);
@@ -230,7 +248,7 @@ pub fn open(app: &mut VectorcraftApp) {
         None => flag("subfolders", saved.is_empty() || preset.is_some()),
     };
     let fields = json!({
-        "tab": "artboards",
+        "tab": tab,
         "select": select,
         "range": range_text(&boards),
         "boards": boards,
@@ -238,6 +256,7 @@ pub fn open(app: &mut VectorcraftApp) {
         "includeBleed": flag("includeBleed", false),
         "includeArtboardFill": flag("includeArtboardFill", true),
         "folder": folder.unwrap_or_default(),
+        "documentFolder": self::flag(&last, "documentFolder"),
         "openLocation": flag("openLocation", true),
         "subfolders": subfolders,
         "subfolderBy": if folders == Some("format") { "format" } else { "scale" },
@@ -248,7 +267,7 @@ pub fn open(app: &mut VectorcraftApp) {
         "preset": preset.unwrap_or_default(),
         "formats": rows,
         "settings": settings,
-        "view": "grid",
+        "view": if text(&last, "view") == "list" { "list" } else { "grid" },
         "__settings": "",
         "exportPreset": "",
     });
@@ -268,6 +287,8 @@ pub fn open(app: &mut VectorcraftApp) {
     let dialog = ExportForScreensDialog {
         fields,
         doc,
+        doc_path: app.session().active().and_then(|st| st.path.clone()),
+        doc_folder,
         web: io::is_web(app),
         thumbs,
         presets: export_presets(app),
@@ -312,11 +333,13 @@ pub fn open(app: &mut VectorcraftApp) {
 /// The options format `id` starts with in Format Settings: the raster options dialogs' defaults
 /// (without image maps, a map being another file, and without quality but WebP's: JPEG rows choose
 /// their quality), the SVG Options' first-use ones (without artboards and images: a linked image is
-/// another file), or the default PDF preset.
+/// another file), the default PDF preset, or the defaults of DXF Options, DWG Options and HP-GL Options.
 fn defaults(app: &VectorcraftApp, id: &str) -> Map<String, Value> {
     let mut o = match (id, fileio::format(id)) {
         ("svg", _) => svg_options::first_use(),
         ("pdf", _) => Map::from_iter([("preset".to_string(), json!(vectorcraft_pdf::default_preset_name(vectorcraft_pdf::APP)))]),
+        ("dxf" | "dwg", _) => drawing_options::dxf_defaults(id == "dwg"),
+        ("hpgl", _) => drawing_options::hpgl_defaults(),
         (_, Some(f)) => png_options::defaults(app, f),
         _ => Map::new(),
     };
@@ -340,8 +363,8 @@ pub fn saved_options(app: &VectorcraftApp, saved: &Map<String, Value>, id: &str)
     }
     if let Some(o) = saved.get("settings").and_then(|v| v.get(id)).and_then(Value::as_object) {
         let mut o = o.clone();
-        drop_unread_format_settings(&mut o);
-        options.extend(o);
+        drop_unread_format_settings(id, &mut o);
+        fileio::dxf::merge_format_settings(id, &mut options, &o);
     }
     options
 }
@@ -356,7 +379,11 @@ pub fn drop_unread_screen_settings(settings: &mut Map<String, Value>) {
     if let Some(all) = settings.get_mut("settings").and_then(Value::as_object_mut) {
         let formats = vectorcraft_engine::cmd::params::screen_formats();
         all.retain(|id, _| formats.contains(&id.as_str()));
-        all.values_mut().filter_map(Value::as_object_mut).for_each(drop_unread_format_settings);
+        for (id, options) in all.iter_mut() {
+            if let Some(options) = options.as_object_mut() {
+                drop_unread_format_settings(id, options);
+            }
+        }
     }
 }
 
@@ -410,7 +437,8 @@ pub fn export_presets(app: &mut VectorcraftApp) -> Value {
 /// for everything else. At least one is there.
 #[derive(Debug)]
 pub struct Exports {
-    pub(crate) meshes: Option<Value>,
+    /// The params of `assets.export3D`.
+    pub meshes: Option<Value>,
     /// The params of `document.exportForScreens`.
     pub pictures: Option<Value>,
 }
@@ -423,12 +451,13 @@ pub fn params(app: &VectorcraftApp, fields: &Map<String, Value>) -> Result<Expor
     let folder = if io::is_web(app) {
         None
     } else {
-        let folder = text(fields, "folder").trim();
+        let folder = document_folder(app, fields).unwrap_or_else(|| text(fields, "folder").trim().to_string());
         if folder.is_empty() {
             return Err("choose a folder to export to".into());
         }
         Some((folder, flag(fields, "openLocation")))
     };
+    let folder = folder.as_ref().map(|(folder, open_location)| (folder.as_str(), *open_location));
     let pictures = pictures.map(|mut p| {
         if let Some((folder, open_location)) = folder {
             p.insert("folder".into(), json!(folder));
@@ -443,14 +472,87 @@ pub fn params(app: &VectorcraftApp, fields: &Map<String, Value>) -> Result<Expor
     Ok(Exports { meshes, pictures })
 }
 
-/// Runs the exports the dialog's `fields` describe. After 3D assets alone the document remembers the folder and Open
-/// Location, and its other export settings, which do not apply to a mesh file, stay as they were.
+/// The folder the files go to in place of `folder`: the active document's, while `fields` have Export to the Document's
+/// Folder on and it has one.
+fn document_folder(app: &VectorcraftApp, fields: &Map<String, Value>) -> Option<String> {
+    flag(fields, "documentFolder").then(|| app.session().document_export_folder()).flatten()
+}
+
+/// Whether a field of [`SETTABLE`] accepts the given JSON value before applying it: a value of the field's type and, for a
+/// field with a list of values, one of them. `settings` maps writable screen format ids to objects or null.
+/// `counterStart`, `folders` and the preset name of `exportPreset` are checked where they are applied.
+fn accepts_field_value(field: &str, value: &Value) -> bool {
+    match field {
+        "tab" => value.as_str().is_some_and(|tab| TABS.contains(&tab)),
+        "view" => matches!(value.as_str(), Some("grid" | "list")),
+        "select" => matches!(value.as_str(), Some("all" | "range" | "full")),
+        "subfolderBy" => matches!(value.as_str(), Some("scale" | "format")),
+        "pdfs" => matches!(value.as_str(), Some("single" | "multiple")),
+        "preset" => value.as_str().is_some_and(|id| id.is_empty() || fileio::screen_preset_rows(id).is_some()),
+        "__settings" => value.as_str().is_some_and(|id| id.is_empty() || settings_formats().any(|(format, _)| format == id)),
+        "range" | "folder" | "prefix" | "name" | "exportPreset" | "__savePreset" => value.is_string(),
+        "openLocation" | "documentFolder" | "subfolders" | "includeBleed" | "includeArtboardFill" => value.is_boolean(),
+        "boards" => value.as_array().is_some_and(|boards| boards.iter().all(Value::is_boolean)),
+        "assets" => value.as_array().is_some_and(|assets| assets.iter().all(Value::is_u64)),
+        "formats" => value.as_array().is_some_and(|rows| rows.iter().all(is_format_row)),
+        // A preset can hold null for a format, which stands for no settings.
+        "settings" => value.as_object().is_some_and(|settings| {
+            let formats = vectorcraft_engine::cmd::params::screen_formats();
+            settings.iter().all(|(id, options)| formats.contains(&id.as_str()) && (options.is_object() || options.is_null()))
+        }),
+        _ => true,
+    }
+}
+
+/// Whether `row` is a dialog format row. `format`, `scale`, `suffix` and `folder` accept text, null or omission.
+/// `width`, `height` and `ppi` must be null or omitted. The export checks the size text and the format's own options.
+fn is_format_row(row: &Value) -> bool {
+    let text_or_null = |key: &str| row.get(key).is_none_or(|value| value.is_null() || value.is_string());
+    let null_or_absent = |key: &str| row.get(key).is_none_or(Value::is_null);
+    row.is_object()
+        && ["format", "scale", "suffix", "folder"].into_iter().all(text_or_null)
+        && ["width", "height", "ppi"].into_iter().all(null_or_absent)
+}
+
+/// Runs the exports the dialog's `fields` describe, and keeps its choices for the next window. After 3D assets alone the
+/// document remembers the folder and Open Location, and its other export settings, which do not apply to a mesh file,
+/// stay as they were.
 fn export(app: &mut VectorcraftApp, fields: &Map<String, Value>) -> Result<(), String> {
     let Exports { meshes, pictures } = params(app, fields)?;
+    let kept = kept_choices(app, fields, pictures.is_some());
     if let (Some(meshes), None, false) = (&meshes, &pictures, io::is_web(app)) {
-        return io::export::export_screen_meshes(app, meshes.clone()).map(drop);
+        io::export::export_screen_meshes(app, meshes.clone()).map(drop)?;
+    } else {
+        asset_export::write_assets(app, meshes, pictures.map(|p| ("document.exportForScreens", p)))?;
     }
-    asset_export::write_assets(app, meshes, pictures.map(|p| ("document.exportForScreens", p)))
+    app.session_mut().keep_screen_export(kept);
+    Ok(())
+}
+
+/// The choices of `fields` that the next window opens on ([`Session::keep_screen_export`]): not which artboards or assets
+/// are chosen, and those of the picture files only with `pictures`.
+///
+/// [`Session::keep_screen_export`]: vectorcraft_engine::Session::keep_screen_export
+fn kept_choices(app: &VectorcraftApp, fields: &Map<String, Value>, pictures: bool) -> Map<String, Value> {
+    let mut keys = vec!["tab", "view"];
+    if !io::is_web(app) {
+        keys.extend(["documentFolder", "openLocation"]);
+        // The folder in the row, also when the files went to the document's.
+        if !text(fields, "folder").trim().is_empty() {
+            keys.push("folder");
+        }
+    }
+    if pictures {
+        keys.extend(["includeBleed", "includeArtboardFill", "pdfs", "prefix", "formats", "settings"]);
+        keys.extend(NAMING_KEYS);
+    }
+    let mut kept: Map<String, Value> = keys.into_iter().filter_map(|key| Some((key.to_string(), fields.get(key)?.clone()))).collect();
+    if pictures {
+        let folders = folders(fields);
+        kept.insert("folders".into(), json!(folders));
+        kept.insert("subfolders".into(), json!(folders == "rows"));
+    }
+    kept
 }
 
 /// How many picture files an export with the settings `p` ([`Chosen::pictures`]) writes: the files the
@@ -515,7 +617,7 @@ fn selection_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Resu
         }
     };
     // Export PDFs As › Single file: every chosen artboard in one PDF per PDF row.
-    let single = artboards && pieces > 1 && text(fields, "select") != "full" && text(fields, "pdfs") == "single";
+    let single = artboards && text(fields, "select") != "full" && text(fields, "pdfs") == "single";
     p.insert("includeBleed".into(), json!(flag(fields, "includeBleed")));
     p.insert("includeArtboardFill".into(), json!(flag(fields, "includeArtboardFill")));
     let folders = folders(fields);
@@ -557,7 +659,7 @@ pub(crate) fn folders(fields: &Map<String, Value>) -> &'static str {
 /// Whether the Format Settings of a format show in place of the export options.
 fn settings_shown(fields: &Map<String, Value>) -> bool {
     let wanted = text(fields, "__settings");
-    SETTINGS.iter().any(|(id, _)| *id == wanted)
+    settings_formats().any(|(id, _)| id == wanted)
 }
 
 /// Whether the export settings contain a PDF row.
@@ -751,6 +853,10 @@ pub struct ExportForScreensDialog {
     fields: Map<String, Value>,
     /// The active document, from the pump.
     doc: Option<Shown>,
+    /// The file of the document `doc_folder` was looked up for.
+    doc_path: Option<String>,
+    /// The folder Export to the Document's Folder exports to, from the pump; `None` for a document that has none.
+    doc_folder: Option<String>,
     /// The web build: the files download.
     web: bool,
     /// The artboards' thumbnails, from the pump.
@@ -883,6 +989,16 @@ impl ExportForScreensDialog {
     /// Whether the format whose Format Settings show writes CMYK colors.
     pub fn settings_write_cmyk(&self) -> bool {
         screen_formats::settings_write_cmyk(&self.fields)
+    }
+
+    /// Looks up the folder Export to the Document's Folder exports to again when the document has another file: a save
+    /// that finishes while the dialog is open gives it one without an edit.
+    fn update_document_folder(&mut self, session: &vectorcraft_engine::Session) {
+        let path = session.active().and_then(|st| st.path.as_deref());
+        if self.doc_path.as_deref() != path {
+            self.doc_path = path.map(str::to_string);
+            self.doc_folder = session.document_export_folder();
+        }
     }
 
     /// Counts the files the export writes when the export settings, the document or the export
@@ -1254,9 +1370,9 @@ impl ExportForScreensDialog {
             let n = self.doc.as_ref().map_or(0, |s| s.doc.artboards.len());
             crate::panels::section(tl!("Select:")).show(ui, |ui, _| select_options(ui, fields, n));
         }
-        let web = self.web;
+        let (web, doc_folder) = (self.web, self.doc_folder.as_deref());
         let off = only_3d.then(asset_export::only_3d_names_reason);
-        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web, extended, off));
+        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web, doc_folder, extended, off));
     }
 
     /// Export PDFs As, the Preset list (with More Options), the format rows and, while `naming`, Save Preset's name. The
@@ -1486,22 +1602,38 @@ fn check(ui: &mut Ui, fields: &mut Map<String, Value>, key: &str, label: &'stati
     }
 }
 
-/// Export to: the folder (typed or picked), Open Location after Export, and Create Sub-folders,
-/// a folder per scale or per format; the web downloads instead. With the `extended` options, the
+/// The folder the files go to (typed or picked) and Export to the Document's Folder, which shows the document's folder
+/// `doc_folder` in the disabled row; the row stays the user's in a document without one.
+fn export_folder_row(ui: &mut Ui, fields: &mut Map<String, Value>, doc_folder: Option<&str>) {
+    let own = doc_folder.filter(|_| flag(fields, "documentFolder"));
+    let mut folder = own.unwrap_or_else(|| text(fields, "folder")).to_string();
+    let row = PathRow::new(tl!("Export to:"), Bind::bound(&mut folder)).pick(PickRequest::folder("export-for-screens"));
+    let row = ui.add_enabled_ui(own.is_none(), |ui| row.show(ui)).inner;
+    let changed = row.picked.or_else(|| own.is_none().then_some(folder));
+    if let Some(folder) = changed.filter(|folder| folder != text(fields, "folder")) {
+        fields.insert("folder".into(), json!(folder));
+    }
+    let mut on = flag(fields, "documentFolder");
+    Checkbox::new(Bind::bound(&mut on))
+        .label(tl!("Export to the Document's Folder"))
+        .tooltip(tl!(
+            "Exports to the folder the document is saved in. A document that was never saved, or was opened from a temporary or cloud storage folder, exports to the folder above."
+        ))
+        .show(ui);
+    if on != flag(fields, "documentFolder") {
+        fields.insert("documentFolder".into(), json!(on));
+    }
+}
+
+/// Export to: the folder with Export to the Document's Folder ([`export_folder_row`]), Open Location after Export, and
+/// Create Sub-folders, a folder per scale or per format; the web downloads instead. With the `extended` options, the
 /// Folders list of every folder mode takes the place of Create Sub-folders. With `off` the sub-folder
 /// controls are disabled for that reason.
-fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended: bool, off: Option<&'static str>) {
+fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, doc_folder: Option<&str>, extended: bool, off: Option<&'static str>) {
     if web {
         Text::new(tl!("Your browser downloads the files (several as one .zip).")).shade(Shade::Muted).show(ui);
     } else {
-        let mut folder = text(fields, "folder").to_string();
-        let row = PathRow::new(tl!("Export to:"), Bind::bound(&mut folder)).pick(PickRequest::folder("export-for-screens")).show(ui);
-        if let Some(picked) = row.picked {
-            folder = picked;
-        }
-        if folder != text(fields, "folder") {
-            fields.insert("folder".into(), json!(folder));
-        }
+        export_folder_row(ui, fields, doc_folder);
         check(ui, fields, "openLocation", tl!("Open Location after Export"), None);
     }
     if extended {
@@ -1611,7 +1743,7 @@ impl StackDialog for ExportForScreensDialog {
         if !SETTABLE.contains(&field) {
             return Err(FieldRefusal::Unknown.message(field));
         }
-        if (field == "name" && !value.is_string()) || (field == "openLocation" && !value.is_boolean()) {
+        if !accepts_field_value(field, &value) {
             return Err(FieldRefusal::Rejects(&value).message(field));
         }
         if field == "counterStart" {
@@ -1736,6 +1868,7 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &Context) {
             d.extended = extended;
             ctx.request_repaint();
         }
+        d.update_document_folder(app.session());
         d.update_file_count(app.session(), ctx);
         if extended {
             d.update_example(app.session(), ctx);

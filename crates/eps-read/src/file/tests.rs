@@ -2,10 +2,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use vectorcraft_doc::cancel::{self, CancelToken};
-use vectorcraft_doc::source::{OpenFile, READ_STEP, Source, SourceError};
+use vectorcraft_doc::source::{OpenFile, READ_STEP, Source, SourceError, with_art_chunk, with_free};
 use vectorcraft_testkit::TempDir;
 
-use super::{EpsFile, Marks, ReadError, STEP};
+use super::{BufRead as _, DataLines, EpsFile, LINE_PIECE, Marks, ReadError, STEP};
 use crate::ps::{deflate, push_ascii85_comments};
 use crate::{BEGIN_DATA, END_DATA, NATIVE, THUMBNAIL};
 
@@ -77,6 +77,12 @@ fn a_mark_is_found_wherever_a_step_ends_in_it() {
         // A bitmap starts a line.
         format!("{HEADER}x%%BeginPreview: 8 1 1 1\n"),
         HEADER.to_string(),
+        // Blanks before a section's name.
+        format!("{HEADER}{BEGIN_DATA} \t{NATIVE}\n"),
+        format!("{HEADER}{BEGIN_DATA}\n{NATIVE}\n"),
+        // As many blanks as a step can end in, and one more.
+        format!("{HEADER}{BEGIN_DATA}{}{NATIVE}\n", " ".repeat(34)),
+        format!("{HEADER}{BEGIN_DATA}{}{NATIVE}\n", " ".repeat(35)),
     ];
     let mut found = vec![];
     for program in &programs {
@@ -98,6 +104,10 @@ fn a_mark_is_found_wherever_a_step_ends_in_it() {
         (false, true, false, false, false),
         (false, false, false, true, true),
         (false, false, false, false, false),
+        (false, false, false, false, false),
+        (true, false, false, false, false),
+        (false, false, false, false, false),
+        (true, false, false, false, false),
         (false, false, false, false, false),
     ];
     assert_eq!(found, expected);
@@ -151,7 +161,16 @@ fn a_native_document_is_unpacked_from_its_section() {
     let no_end = whole.replace(END_DATA, "%end");
     let damaged = format!("{HEADER}{}", section(NATIVE, packed.get(..packed.len() / 2).unwrap()));
     let not_a_line = format!("{HEADER}x{}", section(NATIVE, &packed));
-    let cases = [(&whole, true, true), (&crlf, true, true), (&no_end, true, false), (&damaged, true, false), (&not_a_line, true, false)];
+    let spaced = whole.replace(&format!("{BEGIN_DATA}{NATIVE}"), &format!("{BEGIN_DATA} {NATIVE}"));
+    assert_ne!(spaced, whole);
+    let cases = [
+        (&whole, true, true),
+        (&crlf, true, true),
+        (&spaced, true, true),
+        (&no_end, true, false),
+        (&damaged, true, false),
+        (&not_a_line, true, false),
+    ];
     for (program, has, reads) in cases {
         let (_dir, open) = on_disk(program.as_bytes());
         let eps = EpsFile::open(Source::File(&open)).unwrap();
@@ -164,6 +183,27 @@ fn a_native_document_is_unpacked_from_its_section() {
     assert_eq!(crate::thumbnail(whole.as_bytes()).as_deref(), Some(b"png".as_slice()));
     assert_eq!(crate::thumbnail(no_end.as_bytes()), None);
     assert_eq!(EpsFile::open(Source::Borrowed(HEADER.as_bytes())).unwrap().native().unwrap(), None);
+}
+
+/// The largest native document is one for each chunk of the program. One larger than a chunk's needs free
+/// memory, and a file without it isn't one with a damaged document.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_native_document_larger_than_one_chunk_holds_needs_memory() {
+    let document = b"a native document ".repeat(5000);
+    let program = format!("{HEADER}{}", section(NATIVE, &deflate(&document)));
+    let read = |chunk, free, most| {
+        let old = super::TEST_MAX_NATIVE.replace(most);
+        let native = with_free(free, None, || with_art_chunk(chunk, || EpsFile::open(Source::Borrowed(program.as_bytes())).unwrap().native()));
+        super::TEST_MAX_NATIVE.set(old);
+        native.map(|native| native.map(|native| native == document))
+    };
+    let size = document.len() as u64;
+    assert!(matches!(read(1 << 20, Some(1 << 40), size), Ok(Some(true))), "all that one chunk holds");
+    assert!(matches!(read(1 << 20, Some(1 << 40), size - 1), Ok(None)), "one chunk");
+    assert!(matches!(read(10, None, size - 1), Ok(None)), "memory that isn't known");
+    assert!(matches!(read(10, Some(1 << 40), size / 5), Ok(Some(true))), "several chunks");
+    assert!(matches!(read(10, Some(0), size - 1), Err(SourceError::Memory)), "no memory");
 }
 
 /// A file that can't be read isn't one with a damaged document.
@@ -190,6 +230,54 @@ fn the_plates_of_a_dcs_file_are_found_in_a_long_header() {
     for source in [Source::Borrowed(plain.as_bytes()), Source::File(&open)] {
         assert!(!EpsFile::open(source).unwrap().is_dcs().unwrap());
     }
+}
+
+/// A data section on one long line is read in pieces. Only the start of a line can hold its `%` or
+/// end the section.
+#[test]
+fn a_long_data_line_is_held_in_pieces() {
+    // The second piece starts with what would end the section, and the third with a `%`.
+    let filler = LINE_PIECE - 1;
+    let line = format!("{}{END_DATA}{}", "!".repeat(filler), "%".repeat(3 * LINE_PIECE));
+    let text = format!("{HEADER}{BEGIN_DATA}{NATIVE}\n%{line}\r\n{END_DATA}\nafter");
+    let mut lines = DataLines::find(text.as_bytes(), NATIVE).unwrap().unwrap();
+    let (mut read, mut longest) = (vec![], 0);
+    loop {
+        let piece = lines.fill_buf().unwrap();
+        if piece.is_empty() {
+            break;
+        }
+        longest = piece.len().max(longest);
+        read.extend_from_slice(piece);
+        let used = piece.len();
+        lines.consume(used);
+    }
+    assert!(lines.ended);
+    assert_eq!(longest, LINE_PIECE);
+    assert!(read == line.as_bytes(), "{} of {} bytes", read.len(), line.len());
+
+    // The line that starts a section is matched whole, however many blanks are around the name.
+    let blanks = " ".repeat(LINE_PIECE);
+    let first_line = |name: &str| {
+        let text = format!("{BEGIN_DATA}{name}\n%one\n{END_DATA}\n{BEGIN_DATA}{NATIVE}\n%two\n{END_DATA}\n");
+        let mut lines = DataLines::find(text.as_bytes(), NATIVE).unwrap().unwrap();
+        String::from_utf8(lines.fill_buf().unwrap().to_vec()).unwrap()
+    };
+    for (name, line) in [
+        (format!("{blanks}{NATIVE}{blanks}"), "one"),
+        (format!("{NATIVE}{blanks}x"), "two"),
+        (format!("nat{blanks}ive"), "two"),
+        (THUMBNAIL.to_string(), "two"),
+    ] {
+        assert_eq!(first_line(&name), line, "{}", name.trim());
+    }
+
+    // The document of a section whose lines were joined still opens.
+    let bytes: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let joined = crate::ps::ascii85(&bytes).replace(['\n', '\r'], "");
+    assert!(joined.len() > 3 * LINE_PIECE);
+    let text = format!("{BEGIN_DATA}{NATIVE}\n%{joined}\n{END_DATA}\n");
+    assert_eq!(super::section(text.as_bytes(), NATIVE), Some(bytes));
 }
 
 /// DCS detection reads a long header once and stops before the program body.
@@ -221,6 +309,8 @@ fn dcs_detection_reads_header_lines_in_order() {
         (b"%!PS\n%%CyanPlate:\xc2\xa0".to_vec(), false),
         (b"%!PS\n%%CyanPlate:\xc2\xa0\xa0".to_vec(), true),
         (format!("%!PS\n%%PlateFile:{}(Cyan) EPS Local art.C\n", " ".repeat(5000)).into_bytes(), true),
+        (format!("%!PS\n%%PlateFile:{}(Cyan) EPS Local art.C\n", " ".repeat(64 << 10)).into_bytes(), true),
+        (format!("%!PS\n%%PlateFile: (Cyan){}EPS Local art.C\n", "\t ".repeat(1 << 20)).into_bytes(), true),
         (format!("%!PS\r{}%%CyanPlate: art.C", "%\n\n".repeat(9998)).into_bytes(), true),
         (format!("%!PS\r{}%%CyanPlate: art.C", "%\n\n".repeat(9999)).into_bytes(), false),
     ] {

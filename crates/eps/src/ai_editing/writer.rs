@@ -839,6 +839,8 @@ pub(super) struct Writer<'a> {
     pub(super) effect_pixels: bool,
     /// How many more pixels of them the looks may hold.
     look_pixels_left: usize,
+    /// How many more pixels may be drawn for looks that are then nested too deep to be written.
+    unwritten_pixels_left: usize,
     /// The document they are drawn in, made for the first of them.
     effect_stage: Option<Box<effect_looks::EffectStage>>,
     /// How many parts of art drawn for an object (a live object's art, a symbol instance's art, a
@@ -1170,6 +1172,7 @@ impl<'a> Writer<'a> {
             styled_around: 0,
             effect_pixels: false,
             look_pixels_left: effect_looks::MAX_LOOK_PIXELS,
+            unwritten_pixels_left: effect_looks::MAX_LOOK_PIXELS,
             effect_stage: None,
             drawn: 0,
             wrap_moved: false,
@@ -4086,7 +4089,8 @@ impl<'a> Writer<'a> {
             && let Some((full, spot)) = ai_ops::full_color(self.doc, name)
         {
             let mut s = String::new();
-            self.named(&mut s, name, full, *tint, spot, stroke);
+            let rgb = ai_ops::rgb_ink(self.doc, name).filter(|_| ai_ops::given_in_rgb(*color, *tint));
+            self.named(&mut s, name, (full, spot), rgb, *tint, stroke);
             return self.body.push_str(&s);
         }
         self.plain_color(*color, stroke);
@@ -4123,12 +4127,18 @@ impl<'a> Writer<'a> {
     /// `s`: its CMYK equivalent (from its RGB or Lab values as written), its RGB or Lab values
     /// (clamped as [`ai_ops::as_written`] clamps them), the name, how much lighter than the full
     /// color, and for any but a CMYK spot color (`x`) the model (0 CMYK, 1 RGB, 2 Lab) before `Xx`
-    /// (spot) or `Xk` (global process).
-    fn named(&self, s: &mut String, name: &str, full: Color, tint: f32, spot: bool, stroke: bool) {
+    /// (spot) or `Xk` (global process). A CMYK spot color with `rgb`, the RGB color its tints are mixed
+    /// from ([`ai_ops::rgb_ink`]), has those RGB values beside its CMYK ones, as an RGB spot color does.
+    /// Below 100%, the CMYK values of an RGB-defined spot show its RGB tint.
+    fn named(&self, s: &mut String, name: &str, (full, spot): (Color, bool), rgb: Option<Color>, tint: f32, stroke: bool) {
         let full = ai_ops::as_written(full);
-        let cmyk = self.cms.to_cmyk(&self.doc.linked_color(full, spot), self.cms.settings().intent).map(unit);
+        let shown = match rgb.unwrap_or(full) {
+            rgb @ Color::Rgb { .. } if spot && tint < 1.0 => rgb.tinted(tint),
+            _ => self.doc.linked_color(full, spot),
+        };
+        let cmyk = self.cms.to_cmyk(&shown, self.cms.settings().intent).map(unit);
         ps::push_nums(s, &cmyk.map(f64::from));
-        let model = match full {
+        let model = match rgb.unwrap_or(full) {
             Color::Rgb { r, g, b } => {
                 ps::push_nums(s, &[r, g, b].map(|v| f64::from(unit(v))));
                 Some(1)
@@ -4204,7 +4214,7 @@ impl<'a> Writer<'a> {
         match &sw.paint {
             Paint::Solid { color, swatch, .. } => {
                 if swatch.is_none() && (sw.global || sw.spot) {
-                    self.named(s, &sw.name, *color, 1.0, sw.spot, false);
+                    self.named(s, &sw.name, (*color, sw.spot), ai_ops::rgb_ink(self.doc, &sw.name), 1.0, false);
                 } else {
                     let body = std::mem::take(&mut self.body);
                     self.plain_color(*color, false);

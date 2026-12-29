@@ -12,15 +12,51 @@
 //! its glyphs do not draw. The retained font can draw a glyph such as `fi` when the PDF maps it
 //! to several characters.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use kurbo::BezPath;
 use vectorcraft_doc::{FILE_FONT_MIME, ImageBlob};
+use vectorcraft_text::embed::stricter_fs_type;
 use vectorcraft_text::{FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_merged_file_font};
 
 /// The most glyphs gathered from one file, in all its fonts (an outline is some hundreds of bytes;
 /// a CJK document uses a few thousand characters).
 const MAX_GLYPHS: usize = 200_000;
+
+#[cfg(test)]
+thread_local! {
+    /// [`MAX_GLYPHS`] on this thread, lowered by tests that need more glyphs than it.
+    pub(crate) static TEST_MAX_GLYPHS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_GLYPHS) };
+}
+
+/// [`MAX_GLYPHS`], or its test value on this thread.
+fn max_glyphs() -> usize {
+    #[cfg(test)]
+    let max = TEST_MAX_GLYPHS.get();
+    #[cfg(not(test))]
+    let max = MAX_GLYPHS;
+    max
+}
+
+/// Can a kept font hold a glyph with this outline and advance? It holds a finite negative advance
+/// as 0, and the spacing of the line makes up for it.
+fn can_write(outline: &BezPath, advance: f64) -> bool {
+    vectorcraft_text::can_write_file_glyph(outline) && advance.is_finite() && (advance < 0.0 || vectorcraft_text::can_write_file_advance(advance))
+}
+
+/// Glyphs that the kept fonts don't have yet, checked together before any of them is gathered
+/// ([`FileFontGlyphs::fits_with`]). Fonts are told apart by family and style, since all programs of
+/// one family and style share a kept font.
+#[derive(Default)]
+pub(crate) struct NewGlyphs<'a> {
+    /// The first outline and advance of each character of a font.
+    first: HashMap<(&'a str, &'a str, char), (BezPath, f64)>,
+    /// How many more glyphs each font needs room for.
+    fonts: HashMap<(&'a str, &'a str), usize>,
+    /// How many more glyphs all fonts need room for.
+    all: usize,
+}
 
 /// The glyphs gathered so far.
 #[derive(Default)]
@@ -32,11 +68,23 @@ pub(crate) struct FileFontGlyphs {
     count: usize,
 }
 
+/// A font program of the file whose type is drawn in a font kept with the document.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FileProgram {
+    /// The font its glyphs go into, by its index ([`FileFontGlyphs::font`]).
+    pub font: usize,
+    /// Its license flags (OS/2 `fsType`), when it has them.
+    pub fs_type: Option<u16>,
+}
+
 /// The glyphs of one family and style.
 struct Gathered {
     family: String,
     style: String,
     info: FileFontInfo,
+    /// Whether a stored glyph with ink or a line of type has set its license flags. Until then it
+    /// has the flags of the program it was made for.
+    licensed: bool,
     /// The other PostScript names of the file's fonts of this family and style, each once (at most
     /// [`MAX_MERGED_NAMES`]).
     others: Vec<String>,
@@ -52,32 +100,55 @@ struct Gathered {
 }
 
 impl FileFontGlyphs {
-    /// Store the glyph or check that the kept font already holds the same glyph for `text`.
-    pub fn gather_or_match(&mut self, font: usize, text: &str, outline: &BezPath, advance: f64) -> bool {
+    /// Store the glyph of `program` or check that the kept font already holds the same glyph for
+    /// `text`. A font that stores a glyph with ink takes the program's license flags
+    /// ([`Self::restrict`]). Every glyph with ink can also contribute its program's flags through
+    /// the line it belongs to ([`Self::license_line`]).
+    pub fn gather_or_match(&mut self, program: FileProgram, text: &str, outline: &BezPath, advance: f64) -> bool {
+        let font = program.font;
+        let writes = || can_write(outline, advance);
         let mut chars = text.chars();
         if let (Some(ch), None) = (chars.next(), chars.next()) {
-            if self.wants(font, ch) && vectorcraft_text::can_write_file_glyph(outline) {
-                self.add(font, FileGlyph { ch, outline: outline.clone(), advance });
-                return true;
+            if !self.wants(font, ch) || !writes() {
+                return !self.conflicts(font, ch, outline, advance);
             }
-            return !self.conflicts(font, ch, outline, advance);
-        }
-        if self.wants_ligature(font, text) && vectorcraft_text::can_write_file_glyph(outline) {
+            self.add(font, FileGlyph { ch, outline: outline.clone(), advance });
+        } else {
+            if !self.wants_ligature(font, text) || !writes() {
+                return self.has_ligature(font, text) && !self.ligature_conflicts(font, text, outline, advance);
+            }
             self.add_ligature(font, FileLigature { text: text.to_owned(), outline: outline.clone(), advance });
-            return true;
         }
-        self.has_ligature(font, text) && !self.ligature_conflicts(font, text, outline, advance)
+        if !outline.elements().is_empty() {
+            self.restrict(program);
+        }
+        true
     }
 
-    /// The font of `family` and `style` (made with `info` the first time): its index.
+    /// Apply the license flags of the programs of a line's glyphs with ink, including invisible
+    /// glyphs and conflicts. The line comes in as type or can become type on a second reading.
+    pub fn license_line(&mut self, programs: HashSet<FileProgram>) {
+        programs.into_iter().for_each(|program| self.restrict(program));
+    }
+
+    /// The font of `program` takes the stricter of the program's license flags and its own. The
+    /// first program that contributes a glyph with ink or is used by a line of type sets them.
+    fn restrict(&mut self, program: FileProgram) {
+        if let Some(f) = self.fonts.get_mut(program.font) {
+            f.info.fs_type = if f.licensed { stricter_fs_type(f.info.fs_type, program.fs_type) } else { program.fs_type };
+            f.licensed = true;
+        }
+    }
+
+    /// The font of `family` and `style` (made with `info` the first time): its index. A program's
+    /// flags count when the font stores an inked glyph of that program or such a glyph belongs to
+    /// a line that comes in as type or may become type on a second reading
+    /// ([`Self::gather_or_match`], [`Self::license_line`]).
     pub fn font(&mut self, family: &str, style: &str, info: impl FnOnce() -> FileFontInfo) -> usize {
         if let Some(i) = self.font_index(family, style) {
-            // Two programs of one family and style share one font here: it takes the stricter
-            // of their licence flags, so a restricted one's glyphs never read as permitted, and
-            // keeps the name of each.
+            // Two programs of one family and style share one font here: it keeps the name of each.
             if let Some(g) = self.fonts.get_mut(i) {
-                let FileFontInfo { fs_type, postscript, .. } = info();
-                g.info.fs_type = vectorcraft_text::embed::stricter_fs_type(g.info.fs_type, fs_type);
+                let FileFontInfo { postscript, .. } = info();
                 if !postscript.is_empty() && postscript != g.info.postscript && g.others.len() < MAX_MERGED_NAMES && !g.others.contains(&postscript) {
                     g.others.push(postscript);
                 }
@@ -89,6 +160,7 @@ impl FileFontGlyphs {
             family: family.to_string(),
             style: style.to_string(),
             info: info(),
+            licensed: false,
             others: vec![],
             glyphs: vec![],
             chars: HashMap::new(),
@@ -109,8 +181,38 @@ impl FileFontGlyphs {
     pub fn wants(&self, font: usize, ch: char) -> bool {
         self.fonts.get(font).is_some_and(|f| {
             let needed = usize::from(!f.reserved.contains(&ch));
-            !f.chars.contains_key(&ch) && self.count + needed <= MAX_GLYPHS && f.room(needed)
+            !f.chars.contains_key(&ch) && self.count + needed <= max_glyphs() && f.room(needed)
         })
+    }
+
+    /// Can the kept font of `family` and `style` draw `glyph` once it also has the glyphs in `new`?
+    /// `font` is the index of that font, or `None` when it isn't made yet. A glyph that fits goes into
+    /// `new` when the font has none for its character. It must be the same glyph as the one the font or
+    /// `new` has for its character. A new glyph needs an outline and a width that can be written, and
+    /// room beside all of `new`.
+    pub fn fits_with<'a>(&self, font: Option<usize>, (family, style): (&'a str, &'a str), glyph: FileGlyph, new: &mut NewGlyphs<'a>) -> bool {
+        let FileGlyph { ch, outline, advance } = glyph;
+        let gathered = font.and_then(|font| self.fonts.get(font));
+        if let Some(held) = gathered.and_then(|f| f.chars.get(&ch).and_then(|&i| f.glyphs.get(i))) {
+            return held.outline == outline && held.advance == advance;
+        }
+        let first = match new.first.entry((family, style, ch)) {
+            Entry::Occupied(first) => return *first.get() == (outline, advance),
+            Entry::Vacant(first) => first,
+        };
+        if !can_write(&outline, advance) {
+            return false;
+        }
+        // A character of a ligature has its room already.
+        let needed = usize::from(!gathered.is_some_and(|f| f.reserved.contains(&ch)));
+        let in_font = new.fonts.entry((family, style)).or_default();
+        let (in_new, all) = (*in_font + needed, new.all + needed);
+        let fits = self.count + all <= max_glyphs() && gathered.map_or(in_new <= MAX_FILE_GLYPHS, |f| f.room(in_new));
+        if fits {
+            first.insert((outline, advance));
+            (*in_font, new.all) = (in_new, all);
+        }
+        fits
     }
 
     /// Does font `font` still want a ligature for `text` (several characters, at most
@@ -120,14 +222,14 @@ impl FileFontGlyphs {
         (2..=MAX_LIGATURE_CHARS).contains(&n)
             && !text.chars().any(char::is_control)
             && vectorcraft_text::has_single_ligature_segment(text)
-            && self.count < MAX_GLYPHS
+            && self.count < max_glyphs()
             && self.fonts.get(font).is_some_and(|f| {
                 if f.texts.contains_key(text) || !f.room(1) {
                     return false;
                 }
                 let missing: HashSet<_> = text.chars().filter(|ch| !f.chars.contains_key(ch) && !f.reserved.contains(ch)).collect();
                 let needed = 1 + missing.len();
-                self.count + needed <= MAX_GLYPHS && f.room(needed)
+                self.count + needed <= max_glyphs() && f.room(needed)
             })
     }
 
@@ -245,26 +347,47 @@ mod tests {
     }
 
     /// Two programs of one family and style are one font here, and its flags are the stricter
-    /// of theirs whichever came first (CodeRabbit, #4569).
+    /// of theirs whichever came first (CodeRabbit, #4569). A program counts once the font stores a
+    /// glyph of it with ink, or a line with an inked glyph of it comes in as type.
     #[test]
     fn two_programs_of_one_font_keep_the_stricter_licence() {
-        for (first, second, want) in [
-            (Some(4), Some(2), Some(2)),
-            (Some(2), Some(4), Some(2)),
-            (None, Some(0x0200), Some(0x0200)),
-            (Some(4), Some(0x0108), Some(0x0108)),
-            (Some(0x0108), Some(2), Some(2)),
-            (Some(8), Some(4), Some(8)),
-            (None, None, None),
+        use kurbo::Shape;
+        let block = |w: f64| kurbo::Rect::new(0.0, 0.0, w, 500.0).to_path(0.1);
+        let (a, b, other_a, space) = (("a", block(400.0)), ("b", block(300.0)), ("a", block(200.0)), (" ", BezPath::new()));
+        let ligature = ("fi", block(600.0));
+        // The flags and glyph of each program, and whether the second one's line comes in as outlines.
+        for (first, second, outlined, want) in [
+            ((Some(4), &a), (Some(2), &b), false, Some(2)),
+            ((Some(4), &a), (Some(2), &b), true, Some(2)),
+            ((Some(2), &a), (Some(4), &b), false, Some(2)),
+            ((Some(8), &a), (Some(4), &b), false, Some(4)),
+            ((None, &a), (None, &b), false, None),
+            ((Some(4), &a), (Some(2), &ligature), false, Some(2)),
+            // The glyph the font has already.
+            ((Some(4), &a), (Some(2), &a), false, Some(2)),
+            ((Some(4), &a), (Some(2), &a), true, Some(4)),
+            ((Some(4), &ligature), (Some(2), &ligature), false, Some(2)),
+            // Another glyph for its character.
+            ((Some(4), &a), (Some(2), &other_a), true, Some(4)),
+            ((Some(4), &a), (Some(2), &other_a), false, Some(2)),
+            // Nothing but a space, after the type and before it.
+            ((Some(4), &a), (Some(2), &space), false, Some(4)),
+            ((Some(2), &space), (Some(4), &a), false, Some(4)),
         ] {
             let mut g = FileFontGlyphs::default();
-            let info = |fs_type| {
-                move || FileFontInfo { family: "F".into(), style: "R".into(), postscript: "F-R".into(), ascent: 800.0, descent: -200.0, fs_type }
-            };
-            let a = g.font("F", "R", info(first));
-            let b = g.font("F", "R", info(second));
-            assert_eq!(a, b);
-            assert_eq!(g.fonts[a].info.fs_type, want, "{first:?} then {second:?}");
+            let programs = [first, second].map(|(fs_type, glyph)| {
+                let font = g.font("F", "R", || FileFontInfo { family: "F".into(), style: "R".into(), fs_type, ..Default::default() });
+                (FileProgram { font, fs_type }, glyph)
+            });
+            assert_eq!(programs[0].0.font, programs[1].0.font);
+            for ((program, (text, outline)), outlined) in programs.into_iter().zip([false, outlined]) {
+                let taken = g.gather_or_match(program, text, outline, 500.0);
+                assert_eq!(taken, !std::ptr::eq(outline, &other_a.1), "{first:?} then {second:?}");
+                if !outlined && !outline.elements().is_empty() {
+                    g.license_line(HashSet::from([program]));
+                }
+            }
+            assert_eq!(g.fonts[programs[0].0.font].info.fs_type, want, "{first:?} then {second:?}");
         }
     }
 
@@ -378,15 +501,87 @@ mod tests {
     }
 
     #[test]
-    fn a_glyph_the_font_cannot_write_is_not_gathered() {
+    fn a_ligature_needs_room_for_its_missing_glyphs_in_the_file() {
+        let mut g = FileFontGlyphs::default();
+        let first = g.font("F", "Regular", FileFontInfo::default);
+        let font = g.font("G", "Regular", FileFontInfo::default);
+        let outline = BezPath::new();
+        assert!(g.gather_or_match(FileProgram { font: first, fs_type: None }, "i", &outline, 500.0));
+        let count = g.count;
+        TEST_MAX_GLYPHS.set(count + 1);
+        let program = FileProgram { font, fs_type: None };
+        assert!(!g.gather_or_match(program, "fi", &outline, 500.0));
+        assert!(!g.has_ligature(font, "fi"));
+        assert_eq!(g.count, count);
+        assert!(g.gather_or_match(program, "f", &outline, 500.0));
+        assert_eq!(g.count, max_glyphs());
+        TEST_MAX_GLYPHS.set(MAX_GLYPHS);
+    }
+
+    /// Glyphs checked together share the room that is left in their font and in the whole file. A
+    /// character that a ligature reserved room for, or one checked before, needs no more of it.
+    #[test]
+    fn glyphs_checked_together_share_the_room_left() {
+        let glyph = |ch| FileGlyph { ch, outline: BezPath::new(), advance: 500.0 };
+        let mut g = FileFontGlyphs::default();
+        let full = g.font("F", "Regular", FileFontInfo::default);
+        g.add_ligature(full, FileLigature { text: "ff".into(), outline: BezPath::new(), advance: 0.0 });
+        g.fonts[full].glyphs.resize_with(MAX_FILE_GLYPHS - 3, || glyph('i'));
+        let fits = |g: &FileFontGlyphs, glyphs: &[(&'static str, char)]| {
+            let mut new = NewGlyphs::default();
+            glyphs
+                .iter()
+                .map(|&(family, ch)| g.fits_with(g.font_index(family, "Regular"), (family, "Regular"), glyph(ch), &mut new))
+                .collect::<Vec<_>>()
+        };
+        // The font has room for one more glyph. One that didn't fit doesn't fit when checked again.
+        assert_eq!(fits(&g, &[("F", 'f'), ("F", 'a'), ("F", 'a'), ("F", 'b'), ("F", 'b')]), [true, true, true, false, false]);
+        // Another font has room of its own, up to the limit of the file.
+        assert_eq!(fits(&g, &[("F", 'a'), ("Other", 'a'), ("Other", 'b')]), [true; 3]);
+        TEST_MAX_GLYPHS.set(g.count + 2);
+        assert_eq!(fits(&g, &[("F", 'a'), ("Other", 'a'), ("Other", 'b')]), [true, true, false]);
+        TEST_MAX_GLYPHS.set(MAX_GLYPHS);
+    }
+
+    /// A glyph wider than the font can store, alone, as a ligature and among glyphs checked together.
+    #[test]
+    fn a_glyph_too_wide_for_the_font_is_not_gathered() {
         let mut g = FileFontGlyphs::default();
         let font = g.font("F", "Regular", FileFontInfo::default);
+        let program = FileProgram { font, fs_type: None };
+        for (text, ch, advance, fits) in [
+            ("ab", 'a', 32_767.0, true),
+            ("cd", 'c', 32_768.0, false),
+            ("ef", 'e', -100.0, true),
+            ("gh", 'g', f64::NEG_INFINITY, false),
+            ("ij", 'i', f64::NAN, false),
+        ] {
+            let glyph = FileGlyph { ch, outline: BezPath::new(), advance };
+            assert_eq!(g.fits_with(Some(font), ("F", "Regular"), glyph, &mut NewGlyphs::default()), fits, "{advance}");
+            assert_eq!(g.gather_or_match(program, text, &BezPath::new(), advance), fits, "{text} at {advance}");
+            assert_eq!(g.has_ligature(font, text), fits, "{text} at {advance}");
+            assert_eq!(g.gather_or_match(program, &ch.to_string(), &BezPath::new(), advance), fits, "{ch} at {advance}");
+            assert_eq!(g.fonts[font].chars.contains_key(&ch), fits, "{ch} at {advance}");
+        }
+    }
+
+    #[test]
+    fn a_glyph_the_font_cannot_write_is_not_gathered() {
+        use kurbo::Shape;
+
+        let mut g = FileFontGlyphs::default();
+        let font = g.font("F", "Regular", FileFontInfo::default);
+        let valid = kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1);
+        assert!(g.gather_or_match(FileProgram { font, fs_type: Some(8) }, "a", &valid, 500.0));
         let mut invalid = BezPath::new();
         invalid.move_to((0.0, 0.0));
         invalid.line_to((f64::NAN, 10.0));
-        assert!(!g.gather_or_match(font, "fi", &invalid, 600.0));
+        let program = FileProgram { font, fs_type: Some(2) };
+        assert!(!g.gather_or_match(program, "fi", &invalid, 600.0));
         assert!(!g.has_ligature(font, "fi"));
-        assert!(g.gather_or_match(font, "a", &BezPath::new(), 500.0));
+        assert!(!g.gather_or_match(program, "b", &invalid, 500.0));
+        assert!(!g.fonts[font].chars.contains_key(&'b'));
+        assert_eq!(g.fonts[font].info.fs_type, Some(8));
         assert_eq!(g.count, 1);
     }
 }

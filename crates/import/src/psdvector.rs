@@ -6,12 +6,13 @@
 //! (<https://github.com/Agamnentzar/ag-psd>, `src/additionalInfo.ts`) read them.
 //!
 //! The file is untrusted: the knots are counted before a path is made of them, the ones of paths
-//! that need combining against an allowance for the whole file, and a point past the document's
-//! coordinate limit makes the mask unreadable.
+//! that need combining against an allowance that is renewed while there is memory, and a point past the
+//! document's coordinate limit makes the mask unreadable.
 
 use craft_geom::{BezPath, FillRule, PathData, PathEl, Point};
 use craft_psd::path::{PathRecord, PsdKnot, RECORD_LEN, VectorMaskBlock, selector};
 use image::GrayImage;
+use vectorcraft_doc::source::need_memory;
 
 /// The version of a vector mask block.
 const VERSION: u32 = 3;
@@ -19,8 +20,11 @@ const VERSION: u32 = 3;
 const HEADER: usize = 8;
 /// The most knots one vector mask has.
 const MAX_KNOTS: usize = 200_000;
-/// The most knots the vector masks of one file whose subpaths need combining have together.
+/// The most knots that one vector mask whose subpaths need combining has, and that such masks of one
+/// file have together before the free memory is looked at ([`take`]).
 pub(super) const MAX_COMBINED: usize = 100_000;
+/// The memory that combining the subpaths of [`MAX_COMBINED`] knots is taken to need.
+const COMBINED_MEMORY: u64 = 256 << 20;
 
 /// A mask's gray values at their place (left and top), with the value outside them.
 pub(super) type Gray = (i64, i64, GrayImage, u8);
@@ -251,6 +255,20 @@ fn subpath(outline: &mut BezPath, knots: &[PsdKnot], closed: bool, frame: Frame)
     Ok(())
 }
 
+/// Charges one mask's knots to the allowance.
+/// Starts a new chunk only when the mask fits in it and free memory is sufficient.
+fn take(knots: usize, allowance: &mut usize) -> Result<(), ()> {
+    if knots > MAX_COMBINED {
+        return Err(());
+    }
+    if knots > *allowance {
+        need_memory(COMBINED_MEMORY).map_err(|_| ())?;
+        *allowance = MAX_COMBINED;
+    }
+    *allowance -= knots;
+    Ok(())
+}
+
 /// `parts` as one path, its fill rule, and whether the mask shows outside it. Without components the
 /// path is empty, and the mask shows everything when `full`. A first component that subtracts or
 /// intersects changes a mask that shows everything; any other one a mask that shows nothing.
@@ -262,7 +280,7 @@ fn combined(parts: Vec<Component>, full: bool, allowance: &mut usize) -> Result<
     }
     let paths: Vec<PathData> = parts.iter().map(|p| PathData::from_bezpath(&p.outline)).collect();
     let knots = paths.iter().flat_map(|p| &p.subpaths).map(|s| s.anchors.len()).sum::<usize>().saturating_add(parts.len());
-    *allowance = allowance.checked_sub(knots).ok_or(())?;
+    take(knots, allowance)?;
     // How many components before each one intersect: a point outside such a component is hidden.
     let mut cuts = Vec::with_capacity(parts.len() + 1);
     cuts.push(0usize);
