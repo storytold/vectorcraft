@@ -4,7 +4,7 @@
 
 use super::shown_links::DEPTH;
 use super::{
-    Edits, Found, HashMap, HashSet, OBJECTS, OWN_LOOK, XNode, css, end_of_root, id_styles, is_drawn, is_holder, prefix_of, roxmltree,
+    Edits, Found, HashMap, HashSet, OBJECTS, OWN_LOOK, XNode, css, css_transform, end_of_root, id_styles, is_drawn, is_holder, prefix_of, roxmltree,
     rules_reach_styles,
 };
 use crate::import::{
@@ -179,9 +179,14 @@ impl<'a, 'i> ClipReader<'a, 'i> {
     }
 }
 
-/// Does `n` have a transform that usvg leaves it out for, such as `scale(0)`?
+/// Does `n` have a transform that usvg leaves it out for, such as `scale(0)`? usvg gets a declaration in
+/// CSS syntax, such as `scaleX(0)`, in SVG syntax ([`css_transform::rewrites`]), and an attribute as it is.
 fn is_scaled_away(n: XNode, css: &css::Styles) -> bool {
-    let transform = css.own_as(n, "transform", |v| v.parse::<svgtypes::Transform>().ok());
+    let read = |v: &str| v.parse::<svgtypes::Transform>().ok();
+    let transform = match css.declared(n).get("transform") {
+        Some(v) => read(css_transform::to_svg(v).as_deref().unwrap_or(v)),
+        None => n.attribute("transform").and_then(read),
+    };
     transform.is_some_and(|t| !usvg::Transform::from_row(t.a as f32, t.b as f32, t.c as f32, t.d as f32, t.e as f32, t.f as f32).is_valid())
 }
 

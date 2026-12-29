@@ -436,6 +436,8 @@ fn a_layer_is_empty_when_nothing_shows_through_chains_of_clip_paths_and_uses() {
         (r#"transform="scale(0)""#, shape, "L[]"),
         ("", r#"<rect width="50" height="50" transform="scale(0 1)"/>"#, "L[]"),
         ("", r#"<rect width="50" height="50" style="transform:scale(0)"/>"#, "L[]"),
+        ("", r#"<rect width="50" height="50" style="transform:scaleX(0)"/>"#, "L[]"),
+        ("", r#"<rect width="50" height="50" style="transform:rotate(45deg) scale(0)"/>"#, "L[]"),
         (r#"transform="scale(2)""#, shape, "L[o o]"),
         ("", r##"<rect width="50" height="50" clip-path="url(#Loop)"/>"##, "L[o o]"),
         (r##"clip-path="url(#Clip)""##, "", "L[]"),
@@ -466,6 +468,7 @@ fn a_layer_that_shows_nothing_stays_beside_art_that_is_not_drawn() {
         format!(r#"{layers}<rect width="10" height="10" requiredExtensions="urn:none"/>"#),
         format!(r##"{layers}<use href="#Gone"/>"##),
         format!(r#"{layers}<rect width="10" height="10" transform="scale(0)"/>"#),
+        format!(r#"{layers}<rect width="10" height="10" style="transform:scaleX(0)"/>"#),
         format!(
             r##"{layers}<clipPath id="Flat"><path d="" transform="translate(0 0)"/></clipPath><rect width="10" height="10" clip-path="url(#Flat)"/>"##
         ),
