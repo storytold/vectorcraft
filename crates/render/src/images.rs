@@ -362,15 +362,16 @@ impl ImageStore {
         if known.bytes() > self.budget / RESTARTS_SHARE {
             known = before;
         }
-        self.restarts.retain(|(of, _)| of.strong_count() > 0 && of.as_ptr() != Arc::as_ptr(file));
+        self.restarts.retain(|(of, _)| of.as_ptr() != Arc::as_ptr(file));
         if known.bytes() > 0 {
             self.restarts.push((Arc::downgrade(file), known));
         }
         self.drop_restarts();
     }
 
-    /// Drop the places of the files read longest ago until the rest are within the [`RESTARTS_SHARE`].
+    /// Drop the places of files that are gone, and then those of the files read longest ago until the rest are within the [`RESTARTS_SHARE`].
     fn drop_restarts(&mut self) {
+        self.restarts.retain(|(of, _)| of.strong_count() > 0);
         let mut left = self.budget / RESTARTS_SHARE;
         let kept =
             self.restarts.iter().rev().take_while(|(_, places)| left.checked_sub(places.bytes()).inspect(|rest| left = *rest).is_some()).count();

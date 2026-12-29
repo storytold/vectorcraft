@@ -913,6 +913,13 @@ fn places_in_files_stay_within_a_part_of_the_budget() {
     assert_eq!(both.use_restarts(&files[0]).bytes(), bytes);
     both.set_budget(16 * bytes);
     assert_eq!(files.each_ref().map(|file| both.restarts(file).bytes()), [bytes, 0]);
+    // Those of a file that is gone don't count.
+    both.set_budget(16 * bytes * 2);
+    let gone = Arc::new(files[1].to_vec());
+    both.keep_restarts(&gone, places[1].clone());
+    drop(gone);
+    both.set_budget(16 * bytes);
+    assert_eq!(both.restarts(&files[0]).bytes(), bytes);
     store.set_budget(16 * bytes - 1);
     assert_eq!(store.restarts(&files[1]).bytes(), 0);
     // A file with one place, where the others have two.
