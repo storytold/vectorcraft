@@ -1270,7 +1270,7 @@ fn script_reports_name_at_most_4096_written_files() {
 /// that did not call it is withdrawn at the call.
 #[test]
 fn script_file_grants_are_withdrawn_when_the_run_calls_an_engine_they_were_not_kept_for() {
-    let base = folder("grantengine");
+    let base = folder("grantenginecall");
     let granted = base.join("picked/s.txt");
     write(&granted, b"mine");
     let text = format!(

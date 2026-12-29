@@ -954,8 +954,13 @@ impl Interp {
     }
 
     pub(crate) fn host_function(&mut self, f: HostFunction, name: &str, read: ArgRead) -> ObjId {
+        self.host_function_named(f, name.into(), read)
+    }
+
+    /// [`Interp::host_function`] with a `name` that `read` or `f` may share.
+    pub(crate) fn host_function_named(&mut self, f: HostFunction, name: Rc<str>, read: ArgRead) -> ObjId {
         let proto = self.intrinsics.function_proto;
-        self.heap.alloc_object(Object::new(Class::Function(Func::Data { f, name: name.into(), read }), Some(proto)))
+        self.heap.alloc_object(Object::new(Class::Function(Func::Data { f, name, read }), Some(proto)))
     }
 }
 

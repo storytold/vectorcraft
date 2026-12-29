@@ -296,10 +296,21 @@ fn a_script_that_shares_names_between_engines_is_a_script() {
         "export BridgeTalk, ExternalObject, app;",
         "function collect() { import File.openDialog; export BridgeTalk, ExternalObject; }",
         "export File\n[1].map(function (n) { return n; });",
+        "import if.value;",
+        "export \\u0064efault;",
+        "export /* name */ l\\u0065t\na;",
+        "export let\nvar a = 1;",
+        "export let\nexport a;",
     ] {
         let r = report(src);
         assert_eq!(r.kind, Kind::Script, "{src}");
         assert!(r.problems.is_empty() && r.features.is_empty() && r.needs.is_empty(), "{src}: {r:?}");
+    }
+    // An unfinished statement in a function makes no module, so the bracket is reported.
+    for src in ["function f(){ import", "function f(){ import Acme", "function f(){ export"] {
+        let r = report(src);
+        assert_eq!(r.kind, Kind::Script, "{src}");
+        assert_eq!(r.problems.iter().map(|p| p.code).collect::<Vec<_>>(), [crate::report::UNCLOSED_BRACKET], "{src}");
     }
     let expected = report("\nFile.openDialog();");
     for src in

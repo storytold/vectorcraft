@@ -939,7 +939,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.module |= top;
                 ModuleStart::None
             }
-            ModuleStart::ExportLet if ident || punct(&["[", "{"]) => {
+            ModuleStart::ExportLet if (ident && !(t.nl && starts_after_let(t.text))) || punct(&["[", "{"]) => {
                 self.module |= top;
                 ModuleStart::None
             }
@@ -977,6 +977,17 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
 /// The words after `export` that make it a module's declaration.
 const DECLARES: [&str; 5] = ["default", "function", "class", "var", "const"];
+
+/// Whether `word` after `export` makes it a module's declaration, or may with what follows (`let`).
+pub(super) fn declares(word: &str) -> bool {
+    word == "let" || DECLARES.contains(&word)
+}
+
+/// Whether `word` on the line after `export let` starts a statement, so that `let` is the name a
+/// script exports: no `let` declaration can bind it.
+fn starts_after_let(word: &str) -> bool {
+    RESERVED.contains(&word) || matches!(word, "class" | "const" | "debugger" | "export" | "import" | "let")
+}
 
 /// How far a statement that may be a module's `import` or `export` was read.
 #[derive(Clone, Copy, Default)]

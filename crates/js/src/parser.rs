@@ -743,7 +743,9 @@ impl<'s> Parser<'s> {
                 Ok(self.ast.push_stmt(Stmt::Debugger, self.span_from(start)))
             }
             Keyword::Default if self.at_default_xml_namespace() => self.parse_default_xml_namespace(start),
-            Keyword::Export | Keyword::Import if self.at_engine_statement() => self.parse_engine_statement(k == Keyword::Export, start),
+            Keyword::Export | Keyword::Import if self.at_engine_statement(k == Keyword::Export) => {
+                self.parse_engine_statement(k == Keyword::Export, start)
+            }
             // A class declaration stands only in a statement list, and an expression statement
             // cannot start with `class` (ECMA-262 2015 sections 13 and 13.5).
             Keyword::Class if self.es2015 => Err(self.error_at_token(&self.tok, "a class declaration cannot stand here; put it in a block")),

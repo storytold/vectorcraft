@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::{Abrupt, ErrorType, Interp, JsResult, internal};
 use crate::engines::{EngineCall, EngineLinks, Exported, MAX_EXPORTS};
-use crate::heap::{Env, Key, OBJECT_BYTES, Prop, key, string_bytes};
+use crate::heap::{Env, Key, OBJECT_BYTES, Prop, imported_bytes, key, string_bytes};
 use crate::host::{ArgRead, Data, HostError, HostFunction};
 use crate::value::Value;
 
@@ -79,11 +79,12 @@ impl Interp {
             Exported::Function => {
                 let call = self.links()?.call;
                 let (engine, exported, meter): (Rc<str>, Rc<str>, _) = (engine.into(), name.into(), self.meter.clone());
+                self.reserve_heap(OBJECT_BYTES.saturating_add(imported_bytes(&engine, &exported)))?;
                 let read = ArgRead::Exported { engine: engine.clone(), name: exported.clone() };
+                let shown = exported.clone();
                 let f: HostFunction =
                     Rc::new(move |args| call(EngineCall { engine: engine.clone(), name: exported.clone(), args, meter: meter.clone() }));
-                self.reserve_heap(OBJECT_BYTES.saturating_add(string_bytes(name.len())))?;
-                Ok(Value::Object(self.host_function(f, name, read)))
+                Ok(Value::Object(self.host_function_named(f, shown, read)))
             }
         }
     }
@@ -140,11 +141,26 @@ impl Interp {
         if args.iter().any(|arg| matches!(arg, Data::Array(_) | Data::Object(_))) {
             return Err(self.type_error("objects cannot pass between script engines"));
         }
-        let args = args.into_iter().map(|d| self.write_data(d, 0, false)).collect::<JsResult<Vec<Value>>>()?;
-        if let Some(v) = self.start_call(f, Value::Undefined, args)? {
+        // Each argument stays reachable, and so counted, while the next one is made and the call
+        // starts: both can collect.
+        let mark = self.temp_roots.len();
+        let started = self.write_rooted(args).and_then(|args| self.start_call(f, Value::Undefined, args));
+        self.temp_roots.truncate(mark);
+        if let Some(v) = started? {
             self.end_with(v);
         }
         Ok(())
+    }
+
+    /// The values of `args`, each of them in `temp_roots` too, which the caller cuts back.
+    fn write_rooted(&mut self, args: Vec<Data>) -> JsResult<Vec<Value>> {
+        let mut values = Vec::with_capacity(args.len());
+        for d in args {
+            let v = self.write_data(d, 0, false)?;
+            self.temp_roots.push(v.clone());
+            values.push(v);
+        }
+        Ok(values)
     }
 
     /// Has the call that waited throw `thrown`. A built-in that waited with the call fails first. A

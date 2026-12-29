@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use crate::script::{DialogAnswer, PANIC_IN_SLICE};
+use crate::script::{CallStep, DialogAnswer, PANIC_IN_CALL, PANIC_IN_SLICE};
 use crate::*;
 
 include!("support/script_engines.rs");
@@ -169,10 +169,13 @@ fn an_imported_function_opens_a_dialog_of_the_run() {
         assert!(s.script_answer(DialogAnswer::Confirm(answer)));
     }
     assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!([["library", "no"]]));
-    framed(&mut s, "import library.ask;\n[1].map(function () { ask('Go?'); });");
+    // This run ends in its first slice.
+    let source = "import library.ask;\n[1].map(function () { ask('Go?'); });";
+    assert_eq!(s.execute("script.run", &json!({"source": source, "name": "d.js"})).unwrap()["running"], true);
     assert!(pump(&mut s).expect("no dialog opens").is_err());
     s.script_frames = false;
-    let answered = headless(&mut s, "import library.ask;\nvc.log([1, 2].map(function (n) { return ask('' + n); }));", json!([true, false]));
+    let answers = json!([{"kind": "confirm", "value": true}, {"kind": "confirm", "value": false}]);
+    let answered = headless(&mut s, "import library.ask;\nvc.log([1, 2].map(function (n) { return ask('' + n); }));", answers);
     assert_eq!(answered.unwrap()["log"], json!([["library", "no"]]));
 }
 
@@ -301,6 +304,35 @@ fn an_internal_error_in_an_imported_function_drops_the_engine_it_ran_in() {
     assert_eq!(first(&mut s, "#engine caller\nvc.log(mine);"), json!(1));
     let e = error(&mut s, "#engine caller\nspin();");
     assert!(e.contains("there is no script engine named"), "{e}");
+}
+
+/// A panic in the called engine loses that engine only, whether the script's own code or a callback
+/// of a built-in function made the call.
+#[test]
+fn a_panic_in_an_imported_function_keeps_the_engine_that_called_it() {
+    for step in [CallStep::Ready, CallStep::Finish] {
+        for call in ["give();", "[1].map(function () { return give(); });"] {
+            let mut s = with_library("export give;\nfunction give() { return 1; }");
+            run(&mut s, "#engine caller\nvar mine = 1;\nimport library.give;").unwrap();
+            PANIC_IN_CALL.set(Some(step));
+            let e = error(&mut s, &format!("#engine caller\nmine = 2;\n{call}"));
+            assert_eq!(PANIC_IN_CALL.take(), None, "{step:?} {call}: no call was made");
+            assert!(e.contains("the called engine failed"), "{step:?} {call}: {e}");
+            assert_eq!(names(&mut s), ["caller"], "{step:?} {call}");
+            assert_eq!(first(&mut s, "#engine caller\nvc.log([mine, $.engineName]);"), json!([2, "caller"]), "{step:?} {call}");
+        }
+    }
+}
+
+/// What a called function used before it panicked counts as the run's.
+#[test]
+fn a_panic_in_a_callback_counts_the_fuel_the_imported_function_used() {
+    let mut s = with_library("export spin;\nfunction spin() { for (var i = 0; i < 10000; i++) {} }");
+    PANIC_IN_CALL.set(Some(CallStep::Finish));
+    let e = error(&mut s, "import library.spin;\n[1].map(function () { spin(); });");
+    assert!(e.contains("the called engine failed"), "{e}");
+    let used = s.script_report().unwrap()["fuelUsed"].as_u64().unwrap();
+    assert!(used > 10_000, "{used}");
 }
 
 /// The report lists the rejections an imported function left without a handler with the run's own.

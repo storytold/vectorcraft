@@ -9,9 +9,12 @@ use crate::ast::{EngineImport, Name, Stmt, StmtId};
 use crate::token::{Punct, Span, TokenKind};
 
 impl Parser<'_> {
-    /// The current `import` or `export` keyword starts an engine statement: a name follows it.
-    pub(super) fn at_engine_statement(&self) -> bool {
-        self.engine_statements && !self.module && self.peek().is_some_and(|t| matches!(t.kind, TokenKind::Ident(_)))
+    /// The current `import` or `export` keyword starts an engine statement: a name follows it. The
+    /// name after `import` is an engine's, which may be a reserved word.
+    pub(super) fn at_engine_statement(&self, export: bool) -> bool {
+        self.engine_statements
+            && !self.module
+            && self.peek().is_some_and(|t| if export { matches!(t.kind, TokenKind::Ident(_)) } else { t.identifier_name().is_some() })
     }
 
     /// An engine statement, from its keyword. An imported name is declared as a `var` is.
@@ -33,7 +36,7 @@ impl Parser<'_> {
     fn imported_names(&mut self) -> Result<Vec<EngineImport>> {
         let mut imports = Vec::new();
         loop {
-            let engine = self.engine_identifier()?;
+            let engine = self.engine_name()?;
             self.expect(Punct::Dot)?;
             let name = if self.eat(Punct::Star)? {
                 None
@@ -51,10 +54,17 @@ impl Parser<'_> {
 
     /// An identifier that is read as a name and not declared.
     fn engine_identifier(&mut self) -> Result<Name> {
-        let TokenKind::Ident(name) = &self.tok.kind else {
+        if !matches!(self.tok.kind, TokenKind::Ident(_)) {
+            return Err(self.error_at_token(&self.tok, format!("expected an identifier but found {}", describe(&self.tok))));
+        }
+        self.engine_name()
+    }
+
+    /// The name of an engine: an identifier or a reserved word, as an `#engine` line may give.
+    fn engine_name(&mut self) -> Result<Name> {
+        let Some(name) = self.tok.identifier_name().map(str::to_string) else {
             return Err(self.error_at_token(&self.tok, format!("expected an identifier but found {}", describe(&self.tok))));
         };
-        let name = name.clone();
         let token = self.bump()?;
         Ok(Name { name, span: token.span })
     }

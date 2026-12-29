@@ -73,6 +73,8 @@ pub mod palettes;
 pub mod scriptui;
 pub(crate) mod user_text;
 
+#[cfg(test)]
+pub(crate) use calls::Step as CallStep;
 pub use vectorcraft_script::{
     API_FEATURES, API_VERSION, DEFAULT_FUEL, DialogAnswer, DialogKind, GROWTH_BYTES, GROWTH_OBJECTS, HEAP_BYTES, KEPT_MAP_BYTES, MAX_ARGS_BYTES,
     MAX_CONTINUES, MAX_ENGINE_CODE, MAX_FUEL, MAX_HOST_CALLS, MAX_LOG_BYTES, MAX_LOG_LINES, MAX_SOURCE_BYTES, MAX_WRITTEN, SLICE_FUEL,
@@ -2551,6 +2553,9 @@ pub(crate) fn forget_job(s: &Session) -> bool {
 thread_local! {
     /// Tests: makes the next slice panic.
     pub(crate) static PANIC_IN_SLICE: Cell<bool> = const { Cell::new(false) };
+    /// Tests: makes the next call to another engine panic there, as its realm is readied or as the
+    /// call ends.
+    pub(crate) static PANIC_IN_CALL: Cell<Option<calls::Step>> = const { Cell::new(None) };
     /// Tests: makes settling the open edits before a run fail.
     pub(crate) static SETTLE_FAILS: Cell<bool> = const { Cell::new(false) };
     /// Tests: makes the next command a member runs past the script fence panic before it runs.

@@ -8347,14 +8347,15 @@ vc.log(version, random(6));
 - `export` may come before the names have values. The engine keeps what it exports between runs, at most 4,096 names.
   `export` throws an error in a script without a named engine.
 - `import library.name` declares the variable `name` with what the engine `library` exports. `import library.*` declares
-  a global variable for each exported name that has a value. The engine is written as an identifier. An engine that does
-  not exist, a name it does not export and a name that has no value yet throw an error.
+  a global variable for each exported name that has a value. The engine is written as an identifier or a reserved word.
+  An engine that does not exist, a name it does not export and a name that has no value yet throw an error.
 - A value is copied when `import` runs. A value the exporting script sets later is seen after another `import`.
 - An imported function runs in its own engine, with that engine's globals, and looks up the exported function each time
   it is called. It uses the calling run's fuel, host calls, documents, console, dialogs, file access and `vc.args`.
   `$.engineName` is its own engine's, and the palettes it shows belong to that engine.
-- Objects do not pass between engines. Importing an exported object, giving an object to an imported function and
-  returning an object from one throw a `TypeError`. Pass `toSource()` text and read it with `eval`.
+- Objects and symbols do not pass between engines. Importing an exported one, giving one to an imported function and
+  returning one from it throw a `TypeError`. For an array or a plain object that `toSource()` can write (see
+  `toSource(value)` above), pass that text and read it with `eval`.
 - A thrown symbol reaches the caller as an `Error` with its description in the message. Other thrown primitives reach
   the caller unchanged. A `TypeError`, `RangeError`, `SyntaxError` or `Error` reaches it as a new error of the same
   type and message, and any other error as an `Error` with its name in the message. An unpaired surrogate in an error

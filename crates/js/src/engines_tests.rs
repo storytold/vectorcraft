@@ -17,7 +17,12 @@ fn limits() -> Limits {
 /// Two realms: `library`, which has run `source`, and one that imports from it as the engine
 /// `library` and runs each call to its end inside the host function.
 fn linked(source: &str) -> (Rc<RefCell<Realm>>, Realm) {
-    let mut library = Realm::with_options(options(), limits());
+    linked_with(options(), source)
+}
+
+/// [`linked`] with a `library` that has the options `with`.
+fn linked_with(with: Options, source: &str) -> (Rc<RefCell<Realm>>, Realm) {
+    let mut library = Realm::with_options(with, limits());
     library.set_engine_links(EngineLinks {
         export: Rc::new(|| Ok(())),
         import: Rc::new(|_, _| Err(HostError::Error("no other engine".into()))),
@@ -78,6 +83,7 @@ fn the_statements_are_read_only_with_their_option_and_never_in_a_module() {
         "import lib.*\nvar x;",
         "function f() { import lib.a; return a; }",
         "if (1) import lib.a; else export b;",
+        "import if.a, null.*;",
     ];
     for source in valid {
         assert!(parse(source, &options()).is_ok(), "{source}");
@@ -89,6 +95,8 @@ fn the_statements_are_read_only_with_their_option_and_never_in_a_module() {
         "export *;",
         "export {a};",
         "export default 1;",
+        "export null;",
+        "export a, if;",
         "export var a;",
         "export a.b;",
         "export a,;",
@@ -222,12 +230,8 @@ fn a_thrown_value_keeps_its_kind_and_whose_text_it_is() {
 
 #[test]
 fn a_thrown_symbol_reaches_the_caller_as_an_error() {
-    let (library, mut importer) = linked("export fail;");
-    {
-        let mut library = library.borrow_mut();
-        library.set_es2015(true);
-        library.run("function fail() { throw Symbol('stop'); }").unwrap();
-    }
+    let es2015 = Options { es2015: true, ..options() };
+    let (_library, mut importer) = linked_with(es2015, "export fail;\nfunction fail() { throw Symbol('stop'); }");
     let source = "import lib.fail;\nvar caught;\ntry { fail(); } catch (e) { caught = [e instanceof Error, e.name, e.message].join(); }\ncaught";
     assert_eq!(text(importer.run(source)), "true,Error,Symbol(stop)");
 }
@@ -328,6 +332,43 @@ fn the_calls_of_a_run_parse_a_limited_amount_of_source_together() {
         library.advance(100_000).is_ok()
     };
     assert_eq!([call(true), call(false), call(true)], [true, false, true]);
+}
+
+/// The arguments of a call count together in the heap of the engine that runs it, also when making
+/// one of them collects garbage.
+#[test]
+fn the_arguments_of_a_call_count_together_in_the_heap() {
+    let (library, _) = linked("export total;\nfunction total(a, b) { return a.length + b.length; }");
+    let mut library = library.borrow_mut();
+    let mut call = |spare: usize| {
+        let heap_bytes = library.collect_garbage() + spare;
+        library.set_limits(Limits { heap_bytes, ..limits() });
+        // 2 MiB each.
+        let args = vec![Data::String("a".repeat(1 << 20)), Data::String("b".repeat(1 << 20))];
+        library.start_call("total", args, 100_000, 0).map_err(|e| e.kind)?;
+        library.advance(100_000).map_err(|e| e.kind)?;
+        Ok(library.returned())
+    };
+    assert_eq!(call(3 << 20), Err(RunErrorKind::Limit(LimitKind::Heap)));
+    assert_eq!(call(5 << 20), Ok(Some(Data::Number(2_097_152.0))));
+}
+
+/// The names an imported function holds count in the heap as it is made and after a collection.
+#[test]
+fn the_names_of_imported_functions_count_in_the_heap() {
+    let name = "f".repeat(10_000);
+    let (_library, mut importer) = linked(&format!("export {name};\nfunction {name}() {{}}"));
+    importer.run(&format!("var kept = [];\nimport lib.{name};")).unwrap();
+    let before = importer.collect_garbage();
+    let source = format!("for (var i = 0; i < 50; i++) {{ import lib.{name}; kept.push({name}); }}");
+    importer.run(&source).unwrap();
+    let counted = importer.interp().settled_heap_bytes();
+    let live = importer.collect_garbage();
+    assert!(live > before + 40 * name.len(), "{live} bytes live after {before}");
+    assert!(counted >= live, "{counted} bytes counted with {live} live");
+    importer.set_limits(Limits { heap_bytes: live + 30 * name.len(), ..limits() });
+    let e = importer.run(&source).unwrap_err();
+    assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Heap));
 }
 
 /// A built-in function an engine exports runs as the call starts, and the run ends with its result.

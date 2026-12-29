@@ -17,12 +17,14 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use serde_json::Value;
-use vectorcraft_js::{Data, DataLimits, EngineCall, EngineLinks, Exported, HostError, LimitKind, Limits, Progress, Realm, RunError, RunErrorKind};
+use vectorcraft_js::{
+    CallMeter, Data, DataLimits, EngineCall, EngineLinks, Exported, HostError, LimitKind, Limits, Progress, Realm, RunError, RunErrorKind,
+};
 use vectorcraft_script::files::code_hash;
 use vectorcraft_script::{EngineView, SLICE_HOST_CALLS, bridge_bytes, data_size, dollar, located, rejections_report};
 
 use super::{EnginesKey, Host, Job, Link, NO_ENGINES_ON_WEB, current, engine_heap, with_engines};
-use crate::Session;
+use crate::{Session, guard};
 
 /// The most unhandled rejections a run's report lists.
 const MAX_REJECTIONS: usize = 20;
@@ -203,18 +205,22 @@ fn enter(host: &Rc<Host>, engine: &str) -> Result<(Realm, EngineView), HostError
         host.disk.borrow_mut().saw_engine_code(&maps.code, maps.code_full);
     }
     host.engine_calls.called.borrow_mut().push(Called { engine: engine.to_string(), link });
-    match ready(host, &mut realm) {
-        Ok(()) => Ok((realm, view)),
-        Err(e) => {
-            leave(&host.session.borrow().script_engines, host, engine, view, Some(realm));
-            Err(ending_error(host, e, None))
-        }
-    }
+    // A panic there loses the called engine only: the caller's realm gets an error, as for a panic
+    // in [`run_nested`].
+    let (kept, error) = match guard::catch_panic(|| ready(host, &mut realm)) {
+        Ok(Ok(())) => return Ok((realm, view)),
+        Ok(Err(e)) => (Some(realm), ending_error(host, e, None)),
+        Err(message) => (None, HostError::Abort(message)),
+    };
+    leave(&host.session.borrow().script_engines, host, engine, view, kept);
+    Err(error)
 }
 
 /// Readies the realm of an engine for the calls of the run of `host`, as the start of a run readies
 /// its own.
 fn ready(host: &Host, realm: &mut Realm) -> Result<(), RunError> {
+    #[cfg(test)]
+    panic_at(Step::Ready);
     let es2015 = host.files.borrow().options().es2015;
     realm.set_limits(Limits { fuel: host.engine_calls.fuel, heap_bytes: engine_heap(), ..Limits::default() });
     realm.set_es2015(es2015);
@@ -250,6 +256,8 @@ fn leave(engines: &EnginesKey, host: &Host, engine: &str, view: EngineView, real
 /// What the ended call `r` to `name` of `engine`, in `realm`, gives its caller. The engine's
 /// palettes show their controls as the call left them.
 fn finish(host: &Host, realm: &mut Realm, (engine, name): (&str, &str), r: Result<(), RunError>) -> Result<Data, Failed> {
+    #[cfg(test)]
+    panic_at(Step::Finish);
     let returned = realm.returned();
     let r = match r {
         Ok(()) => realm.refresh_script_ui(),
@@ -316,14 +324,53 @@ fn ending_error(host: &Host, e: RunError, realm: Option<&Realm>) -> HostError {
     }
 }
 
-/// Runs the call `c` to its end where the run cannot stop at it. The run's fuel goes through the
-/// call's meter.
+/// Tests: where [`super::PANIC_IN_CALL`] makes a call panic.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Step {
+    /// The called engine's realm is readied for the run.
+    Ready,
+    /// The call has ended and its result is read.
+    Finish,
+}
+
+#[cfg(test)]
+fn panic_at(step: Step) {
+    if super::PANIC_IN_CALL.get() == Some(step) {
+        super::PANIC_IN_CALL.set(None);
+        panic!("the called engine failed");
+    }
+}
+
+/// Runs the call `c` to its end where the run cannot stop at it. A panic there ends the run and
+/// loses the called engine, as an internal error does: it does not reach the realm of the caller,
+/// whose native code runs this, so the caller's engine keeps its globals.
 fn run_nested(host: &Rc<Host>, c: EngineCall) -> Result<Data, HostError> {
     let EngineCall { engine, name, args, meter } = c;
     let (engine, name) = resolve(host, engine, name)?;
     let (mut realm, view) = enter(host, &engine)?;
+    let ran = guard::catch_panic(|| run_entered(host, &mut realm, (&engine, &name), args, &meter));
+    let (r, lost) = ran.unwrap_or_else(|message| {
+        // A panic in a member that opened the fence for one command skips its own reset.
+        host.session.borrow_mut().script_unfenced = None;
+        settle(&meter, &realm);
+        (Err(HostError::Abort(message)), true)
+    });
+    leave(&host.session.borrow().script_engines, host, &engine, view, (!lost).then_some(realm));
+    r
+}
+
+/// Gives `meter` the fuel the call in `realm` left and the source it parsed.
+fn settle(meter: &CallMeter, realm: &Realm) {
+    meter.fuel.set(realm.fuel_left());
+    meter.parsed.set(realm.source_parsed());
+}
+
+/// Runs `name` of `engine` in `realm`, which [`enter`] gave, to its end. The run's fuel goes through
+/// `meter`. → the result, and whether an internal error lost the realm.
+fn run_entered(host: &Host, realm: &mut Realm, (engine, name): (&str, &str), args: Vec<Data>, meter: &CallMeter) -> (Result<Data, HostError>, bool) {
     realm.set_source_parsed(meter.parsed.get());
-    let started = realm.start_call(&name, args, meter.fuel.get(), meter.depth.get());
+    let started = realm.start_call(name, args, meter.fuel.get(), meter.depth.get());
     host.script_tag.set(realm.script_tag());
     let mut paused = false;
     let ended = started.and_then(|()| {
@@ -332,13 +379,12 @@ fn run_nested(host: &Rc<Host>, c: EngineCall) -> Result<Data, HostError> {
         }
         Ok(())
     });
-    let r = finish(host, &mut realm, (&engine, &name), ended);
+    let r = finish(host, realm, (engine, name), ended);
     // The caller pauses where the call could not.
     if paused || slice_ends(host) {
         host.pause.set(true);
     }
-    meter.fuel.set(realm.fuel_left());
-    meter.parsed.set(realm.source_parsed());
+    settle(meter, realm);
     let mut lost = false;
     let r = r.map_err(|failed| match failed {
         Failed::Thrown(e) => e,
@@ -348,11 +394,10 @@ fn run_nested(host: &Rc<Host>, c: EngineCall) -> Result<Data, HostError> {
                 host.end_files();
                 realm.refresh_script_ui_after_error();
             }
-            ending_error(host, e, Some(&realm))
+            ending_error(host, e, Some(realm))
         }
     });
-    leave(&host.session.borrow().script_engines, host, &engine, view, (!lost).then_some(realm));
-    r
+    (r, lost)
 }
 
 /// Advances the run of `host` by about `slice` fuel, as [`Realm::advance`] does. `realm` is the
