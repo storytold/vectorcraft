@@ -31,6 +31,7 @@ mod cache;
 mod clipped;
 mod fill_area;
 mod live_paint;
+mod live_paint_masks;
 mod lookup;
 mod map;
 mod mask;
@@ -50,11 +51,12 @@ pub use live_paint::{
     LivePaintBucketTool, LivePaintSelectionTool,
 };
 use live_paint::{check_live_paint_options, lp_color, lp_rgb_color};
+pub use live_paint_masks::{live_paint_masks, made_face_shows, shown_edge_near, shown_edges_along, shown_face_at, shown_stretches};
 pub use lookup::{
     EDGE_NAME, FACE_NAME, Face, LIVE_PAINT_NAME, LIVE_PAINT_PREFIX, LP_JOIN_TOL, SOURCES_NAME, builder_members, connected_edges,
     connected_edges_through, drawn_outlines, edge_near, edges, face_at, faces, fill_closes, flood_faces, has_live_paint_outline, is_live_group,
     is_live_paint, live_paint_at, live_paint_takes, lp_stroke_paint, node_outline, outline_snap, path_contains, same_lp_paint, shape_builder_shapes,
-    shapes_for, sources, visible_edge_near, visible_edge_near_where, visible_edges_along, visible_face_at,
+    shapes_for, sources, visible_edge_near, visible_edges_along, visible_face_at,
 };
 pub use map::{
     BuilderMap, HATCH, HIGHLIGHT_RED, Hit, MergeGeometry, MergeInput, PreparedMerge, Rest, Touched, gap_search_limited, gap_searches, hatch,

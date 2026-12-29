@@ -83,7 +83,7 @@ pub(super) fn shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks: &m
 }
 
 /// Cut `shape` to its masks, reporting a failed cut separately from a hidden shape.
-fn try_shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks: &mut Masks) -> Result<Option<po::Shape>, Uncut> {
+pub(super) fn try_shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks: &mut Masks) -> Result<Option<po::Shape>, Uncut> {
     let Some((_, around)) = line.split_last() else { return Ok(Some(shape)) };
     let mut out = shape;
     for a in around {
@@ -132,7 +132,7 @@ pub fn first_showing(doc: &Document, places: &[&Node], path: &PathData) -> Optio
 
 /// The path could not be cut to its clipping mask.
 #[derive(Debug)]
-struct Uncut;
+pub(super) struct Uncut;
 
 /// `shape` cut to `mask` as [`clip_to_with`] cuts it, but unchanged when the mask shows all of it. A
 /// subpath whose crossings with the mask cannot be found at once is cut in parts. None when the mask
