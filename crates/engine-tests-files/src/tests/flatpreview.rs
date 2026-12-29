@@ -405,7 +405,7 @@ fn a_report_on_the_document_leaves_out_live_objects_of_template_art() {
                     }
                     "envelope" => NodeKind::Envelope {
                         content: children,
-                        kind: Box::new(EnvelopeKind::TopObject { path: square(20.0), corners: None }),
+                        kind: Box::new(EnvelopeKind::TopObject { path: square(20.0), corners: None, axes: None }),
                         fidelity: 50.0,
                         editing: false,
                         options: EnvelopeOptions::default(),

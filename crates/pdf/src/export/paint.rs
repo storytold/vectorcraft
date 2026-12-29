@@ -664,12 +664,28 @@ impl Exporter<'_> {
         match link.and_then(|n| self.separation(n)) {
             Some(space) => SepColor::new_f32(tint, space).into(),
             None => {
+                if self.knocks_out_white(c) {
+                    return color(&self.page_color(c));
+                }
                 if self.out.standard == Standard::PdfA2b && self.keeps_inks_below() && self.leaves_an_ink_out([*c]) != Some(false) {
                     self.warn(PDFA_KNOCKS_OUT);
                 }
-                self.col(c)
+                match *c {
+                    Color::Gray { k } if self.overprints_as_ink() => color(&Color::cmyk(0.0, 0.0, 0.0, k)),
+                    _ => self.col(c),
+                }
             }
         }
+    }
+
+    /// Is a solid gray that is drawn now written as black ink, to overprint ([`Self::keeps_inks_below`])?
+    /// With the overprint mode of the file (`/OPM 1`), only a DeviceCMYK color leaves the inks it has
+    /// none of as they are: a DeviceGray one sets them to none. An RGB file has no inks to keep, and in
+    /// one whose CMYK colors are tagged with a profile no color overprints that way.
+    fn overprints_as_ink(&self) -> bool {
+        self.keeps_inks_below()
+            && (!self.out.tagged || self.out.device_cmyk())
+            && self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
     }
 
     /// Where inkless paint covers earlier art, use the same color as solid paper white.
@@ -704,6 +720,16 @@ impl Exporter<'_> {
     /// art, which has no inks to overprint, or a plain RGB file ([`Exporter::plain_rgb`]), which has no plates.
     pub(super) fn keeps_inks_below(&self) -> bool {
         self.overprint && self.tiles_overprint && !self.overprint_blends && !self.plain_rgb
+    }
+
+    /// Is `c` a gray without ink that knocks out where the art around it overprints, such as a brush on an
+    /// overprinting stroke? With Discard White Overprint, paper white does. As DeviceCMYK it would keep the
+    /// inks below it. In PDF/A every color knocks out.
+    fn knocks_out_white(&self, c: &Color) -> bool {
+        matches!(*c, Color::Gray { k } if k <= 0.0)
+            && self.doc.setup.discard_white_overprint
+            && self.keeps_inks_below()
+            && self.out.standard != Standard::PdfA2b
     }
 
     /// Whether gradients of process colors in the brush art or pattern tiles being drawn knock out: the
@@ -954,11 +980,14 @@ impl Exporter<'_> {
         }
         let spot = link.is_some_and(|n| self.doc.swatch(n).is_some_and(|w| w.spot));
         if !spot {
-            // DeviceGray, DeviceRGB and Lab colors set every process plate themselves.
+            // DeviceGray, DeviceRGB and Lab colors set every process plate themselves. A gray written as
+            // black ink leaves the other plates as they are.
             let every = plates.process == [true; 4] && plates.spots.is_empty();
             let keeps = match self.page_color(color) {
                 Color::Cmyk { .. } => true,
-                Color::Gray { .. } => !every,
+                Color::Gray { .. } => {
+                    !every || matches!(self.solid(color, None, 0.0), krilla::color::Color::Regular(krilla::color::RegularColor::Cmyk(_)))
+                }
                 Color::Rgb { .. } | Color::Lab { .. } => !every && vectorcraft_doc::overprint::is_white(paint),
             };
             if !keeps {
