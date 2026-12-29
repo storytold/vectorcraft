@@ -812,6 +812,27 @@ fn embed_handoff_keeps_the_missing_preview_linked() {
     });
 }
 
+/// Each image given back gets the color it had in the first read, which another file under the same name
+/// had taken off.
+#[test]
+fn giving_back_a_missing_file_gives_each_image_its_own_color() {
+    use vectorcraft_color::{Color, Paint};
+    let dir = Folder::new("give-back-colors");
+    let (mut s, ids) = placed_in_folders(&dir);
+    let mut now = (*s.doc().unwrap().doc).clone();
+    let colors = [Color::rgb8(255, 0, 0), Color::BLACK].map(Paint::solid);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    for (id, color) in ids.into_iter().zip(&colors) {
+        doc.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(color.clone()));
+    }
+    let mut links = crate::cmd::links::Resolved { missing: vec![json!({"ids": ids.map(|id| id.0)})], ..Default::default() };
+    // Both name one file, so either can be the source of the other's pixels.
+    let given = crate::cmd::links::give_back(&mut now, &s.doc().unwrap().doc, |_| ids, &mut links, false, None);
+    assert!(!given.is_empty());
+    let shown = ids.map(|id| now.node(id).unwrap().extras().colorize.as_deref().cloned());
+    assert_eq!(shown, colors.map(Some));
+}
+
 /// Giving back the content of one missing file leaves an object with another relative path linked as
 /// it was, and listed as missing.
 #[test]

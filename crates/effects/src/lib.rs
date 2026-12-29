@@ -107,9 +107,10 @@ pub use bake::{
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints,
-    clipped_warp_piece, expand_clipping, expanded_clip, geometric_clip_outline, knockout_outline_box, knockout_silhouette, outline_clip_glyphs,
-    reshaped_clip_outline, shows_linked_stand_in, unread_warp_pieces, warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
+    ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
+    clip_paint_effects, clip_paints, clipped_warp_piece, expand_clipping, expanded_clip, geometric_clip_outline, knockout_outline_box,
+    knockout_silhouette, outline_clip_glyphs, paints_within_knockout_outline, reshaped_clip_outline, shows_linked_stand_in, unread_warp_pieces,
+    warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
 };
 pub use distort::{
     TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps,
@@ -167,7 +168,7 @@ pub use reshape::{
     placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
     reshape_type_rows_as, reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip,
     split_type_rows, stroke_boundary, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits, unmark_inlines,
-    unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_under,
+    unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_of,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -186,8 +187,8 @@ pub use solids::{
 };
 pub use solids::{
     GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, MAX_THREE_D_MEMBERS, SymbolArt, any_placed_document, appearance_graphic_symbols,
-    exports_three_d, graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol,
-    shown_graphic_symbols, shows_placed_document, takes_three_d_art, three_d_document,
+    draws_mapped_symbols, exports_three_d, graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after,
+    rename_appearance_graphic_symbol, shown_graphic_symbols, shows_placed_document, takes_three_d_art, three_d_document,
 };
 pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MAX_RUN_SURFACES, MapSurface,

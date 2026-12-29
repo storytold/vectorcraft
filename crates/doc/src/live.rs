@@ -88,7 +88,8 @@ pub use expand::{
     with_placement_work, with_placement_work_limiting_copies, without_second_charge, work_left,
 };
 pub use expand::{
-    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, grown_cell_overlap, shows_hidden_members, with_distorted_repeater_work,
+    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, cut_outline, grown_cell_overlap, shows_hidden_members,
+    with_distorted_repeater_work,
 };
 pub(crate) use expand::{
     TileWork, blend_as_group, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach,
@@ -1605,7 +1606,24 @@ mod tests {
         let plain = mesh_quad_nodes(&m, 8);
         assert!(!plain.is_empty());
         assert!(plain.iter().all(|n| n.extras().mesh_ink_sources.is_none()));
-        let tracked = crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8));
+        let inks_only = crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8));
+        assert!(!inks_only.is_empty());
+        assert!(inks_only.iter().all(|n| n.appearance.fill().unwrap().mesh_source.is_none()));
+        let tracked = crate::with_mesh_sources(|| crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)));
+        // Each piece names the mesh, and the mesh the colors of its pieces, until a piece is recolored.
+        let source = |n: &Node, recolor: Option<Paint>| match n.appearance.items.as_slice() {
+            [AppearanceItem::Fill(f)] => f.mesh_source.as_ref()?.of(recolor.as_ref().unwrap_or(&f.paint)).cloned(),
+            items => panic!("one fill: {items:?}"),
+        };
+        let cut = source(&tracked[0], None).unwrap();
+        assert_eq!(cut.mesh, m);
+        for n in &tracked {
+            assert!(source(n, None).is_some_and(|other| Arc::ptr_eq(&other, &cut)), "one mesh for all pieces");
+            let color = n.appearance.fill().unwrap().paint.color().unwrap();
+            assert!(cut.colors().iter().any(|(own, _)| *own == color), "{color:?}");
+            assert!(source(n, Some(Paint::solid(Color::BLACK))).is_none());
+        }
+        assert!(source(&plain[0], None).is_none());
         let uses_ink = |n: &Node| n.extras().mesh_ink_sources.as_ref().is_some_and(|s| s.iter().any(|(_, name)| name.as_deref() == Some("Ink")));
         assert!(tracked.iter().any(uses_ink));
         let process: Vec<_> = tracked.iter().filter(|n| n.geometric_bounds().unwrap().x1 <= 200.0).collect();
@@ -1626,6 +1644,38 @@ mod tests {
         assert!(zero.iter().all(|n| n.extras().mesh_ink_sources.is_none()), "zero tint loses no ink");
         m.points.pop();
         assert!(crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)).is_empty(), "malformed meshes have no sources");
+    }
+
+    /// Pieces recolored with their mesh name it in its new colors. One that had another color before does not.
+    #[test]
+    fn recolored_mesh_pieces_name_their_mesh_in_its_new_colors() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::WHITE, MeshAppearance::Flat, 0.0).unwrap();
+        m.points[0].color = Color::BLACK;
+        let mut pieces = crate::with_mesh_sources(|| mesh_quad_nodes(&m, 8));
+        assert!(pieces.len() > 2);
+        pieces[0].appearance.fill_mut().unwrap().paint = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let mut art = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
+        crate::recolor_with_mesh_sources(&mut art, |n| {
+            crate::inks::visit_node_colors(n, &mut |c, _, _, _| {
+                let Color::Rgb { r, .. } = *c else { panic!("{c:?} is no RGB color") };
+                *c = Color::gray(1.0 - r);
+            });
+        });
+        let source = |n: &Node| {
+            let fill = n.appearance.fill().unwrap();
+            fill.mesh_source.as_ref().and_then(|s| s.of(&fill.paint)).cloned()
+        };
+        let (first, others) = art.children().unwrap().split_first().unwrap();
+        assert!(source(first).is_none());
+        let cut = source(&others[0]).unwrap();
+        let colors: Vec<Color> = cut.mesh.points.iter().map(|p| p.color).collect();
+        assert_eq!((colors[0], &colors[1..]), (Color::gray(1.0), &[Color::gray(0.0); 5][..]));
+        for n in others {
+            assert!(source(n).is_some_and(|other| Arc::ptr_eq(&other, &cut)), "one mesh for all pieces");
+            let color = n.appearance.fill().unwrap().paint.color().unwrap();
+            assert!(cut.colors().iter().any(|(own, _)| *own == color), "{color:?}");
+        }
     }
 
     /// The pieces of a patch keep its corners and how much of each they show, during a separation and
@@ -1828,6 +1878,46 @@ mod tests {
                 let got = warp_piece_corners(&piece).unwrap();
                 let off = [0, 1, 2].map(|i| got[i].distance(want[i])).into_iter().fold(0.0, f64::max);
                 assert!(off < 1e-6, "{cells} cells, piece {at}: {got:?} {want:?}");
+            }
+        }
+    }
+
+    /// The triangle a piece was cut with stays its clip while the piece is scaled out of proportion or
+    /// moved through a point map, for a warped image and for a distorted one. It follows an image that is
+    /// moved inside the piece.
+    #[test]
+    fn pieces_hold_the_triangle_they_were_cut_with() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 100,
+            height: 50,
+            xf: Affine::scale(4.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        let bend = |p: Point| Point::new(p.x, p.y + p.x * p.x / 300.0);
+        let off = |piece: &Node| {
+            let clipped = warp_piece_corners(piece).unwrap();
+            let NodeKind::Image(own) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+            let cut = cut_outline(piece, own).unwrap();
+            [0, 1, 2].map(|i| cut[i].distance(clipped[i])).into_iter().fold(0.0, f64::max)
+        };
+        for overlap in [None, Some(0.5)] {
+            let mut g = warp_image_pieces(&n, &im, &|p| p, (4, None), (false, false), overlap, None);
+            g.transform(Affine::scale_non_uniform(5.0, 0.5), true);
+            let pieces = g.children().unwrap();
+            assert_eq!(pieces.len(), 32);
+            for (at, piece) in pieces.iter().enumerate() {
+                assert!(off(piece) < 1e-2, "{overlap:?}, piece {at}, scaled: {}", off(piece));
+                let mut moved = (**piece).clone();
+                move_warp_piece(&mut moved, &bend);
+                assert!(off(&moved) < 1e-2, "{overlap:?}, piece {at}, bent: {}", off(&moved));
+                let image = Arc::make_mut(&mut moved.children_mut().unwrap()[1]);
+                let NodeKind::Image(own) = &mut image.kind else { panic!("an image") };
+                own.xf = Affine::translate((30.0, 0.0)) * own.xf;
+                assert!((off(&moved) - 30.0).abs() < 1e-2, "{overlap:?}, piece {at}, image moved: {}", off(&moved));
             }
         }
     }
