@@ -29,26 +29,47 @@ pub struct GateGroup {
 ///
 /// In CI run 51994595077 of 2026-12-26 the library of vectorcraft-engine was ready after 10 minutes of
 /// the build, and that of vectorcraft-ui-egui 8 minutes later. Every group waits for the first when a
-/// change reaches it, and `interface` and `rest` also for the second.
+/// change reaches it (`formats` through vectorcraft-testkit, a dev-dependency of its crates), and
+/// `interface`, `interface-tests` and `rest` also for the second. The test executables of vectorcraft-engine's and vectorcraft-ui-egui's own unit tests are the
+/// largest, so each of the two crates has a group without its test crates.
 pub const GATE_GROUPS: &[GateGroup] = &[
+    GateGroup { name: "interface", group: Group::Targets(&[(Targets::All, &["vectorcraft-ui-egui"])]) },
     GateGroup {
-        name: "interface",
+        name: "interface-tests",
         group: Group::Targets(&[(
             Targets::All,
-            &["vectorcraft-ui-egui", "vectorcraft-ui-egui-tests-canvas", "vectorcraft-ui-egui-tests-dialogs", "vectorcraft-ui-egui-tests-panels"],
+            &["vectorcraft-ui-egui-tests-canvas", "vectorcraft-ui-egui-tests-dialogs", "vectorcraft-ui-egui-tests-panels"],
         )]),
     },
+    GateGroup { name: "engine", group: Group::Targets(&[(Targets::All, &["vectorcraft-engine"])]) },
     GateGroup {
-        name: "engine",
+        name: "engine-tests",
         group: Group::Targets(&[(
             Targets::All,
             &[
-                "vectorcraft-engine",
                 "vectorcraft-engine-test-support",
                 "vectorcraft-engine-tests-draw",
                 "vectorcraft-engine-tests-files",
                 "vectorcraft-engine-tests-paint",
                 "vectorcraft-engine-tests-session",
+            ],
+        )]),
+    },
+    // None of these crates needs vectorcraft-ui-egui.
+    GateGroup {
+        name: "formats",
+        group: Group::Targets(&[(
+            Targets::All,
+            &[
+                "vectorcraft-effects",
+                "vectorcraft-eps",
+                "vectorcraft-eps-read",
+                "vectorcraft-js",
+                "vectorcraft-pdf",
+                "vectorcraft-render",
+                "vectorcraft-svg",
+                "vectorcraft-three-d",
+                "vectorcraft-trace",
             ],
         )]),
     },
@@ -224,7 +245,7 @@ fn field<'a, 'b>(job: &'a [&'b str], key: &str) -> &'a [&'b str] {
 /// Checks that ci.yml's `workflow` runs every group of `groups`. Each group has a job with its name
 /// as the id. Every job repeats the first job's env, outputs and steps. The steps list the groups'
 /// crates and names in order and use the job id to build and test its group.
-/// The `gate` job waits for every group.
+/// The `gate` job waits for every group, and so does the `earlier-names` job while there is one.
 fn workflow(workflow: &str, groups: &[GateGroup]) -> Result<(), String> {
     const WHERE: &str = ".github/workflows/ci.yml does not match xtask/src/gate_groups.rs › GATE_GROUPS";
     let names: Vec<&str> = groups.iter().map(|g| g.name).collect();
@@ -265,17 +286,28 @@ fn workflow(workflow: &str, groups: &[GateGroup]) -> Result<(), String> {
             }
         }
     }
+    let needs = format!("needs: [turn, {}]", names.join(", "));
+    let has = |id: &str, job: &[&str], text: &str| {
+        if job.iter().any(|l| l.trim() == text) { Ok(()) } else { Err(format!("{WHERE}: the `{id}` job has no `{text}`")) }
+    };
     let gate = job(workflow, "gate").unwrap_or_default();
-    for text in [format!("needs: [turn, {}]", names.join(", ")), format!("for group in {}; do", names.join(" "))] {
-        if !gate.iter().any(|l| l.trim() == text) {
-            return Err(format!("{WHERE}: the `gate` job has no `{text}`"));
-        }
+    has("gate", &gate, &needs)?;
+    has("gate", &gate, &format!("for group in {}; do", names.join(" ")))?;
+    // This job goes away when the signing policy no longer names its checks.
+    if let Some(earlier) = job(workflow, "earlier-names") {
+        has("earlier-names", &earlier, &needs)?;
+        // The row of the check that stands for every group.
+        let row =
+            earlier.iter().position(|l| l.trim() == "- check: gate / select legs").map_or(&[][..], |at| &earlier[at..earlier.len().min(at + 2)]);
+        has("earlier-names", row, &format!("groups: {}", names.join(" ")))?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     const CI: &str = include_str!("../../.github/workflows/ci.yml");
@@ -308,7 +340,37 @@ mod tests {
     fn a_name_that_is_no_group_is_refused() {
         for name in ["", "engines", "Engine", "gate"] {
             let e = assigned(name).unwrap_err();
-            assert!(e.contains(&format!("`{name}` is not a group")) && e.contains("the groups are interface, engine, rest"), "{e}");
+            assert!(e.contains(&format!("`{name}` is not a group")) && e.contains("the groups are interface, interface-tests, engine,"), "{e}");
+        }
+    }
+
+    /// The workspace crates that a build of the tests of `tested` compiles. A dev-dependency counts
+    /// only for the crates that are tested.
+    fn compiled<'a>(meta: &'a Value, tested: &'a [String]) -> BTreeSet<&'a str> {
+        let packages: BTreeMap<&str, &Value> = meta["packages"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p)).collect();
+        let mut reached: BTreeSet<&str> = BTreeSet::new();
+        let mut open: Vec<&str> = tested.iter().map(String::as_str).collect();
+        while let Some(name) = open.pop() {
+            let Some(package) = packages.get(name).filter(|_| reached.insert(name)) else { continue };
+            let dev = tested.iter().any(|t| t == name);
+            let used = package["dependencies"].as_array().unwrap().iter().filter(|d| dev || d["kind"] != "dev");
+            open.extend(used.filter_map(|d| d["name"].as_str()));
+        }
+        reached
+    }
+
+    /// The jobs' build times depend on this: the unit tests of the two large crates build apart from
+    /// their test crates, and three of the groups do not wait for the library of vectorcraft-ui-egui.
+    #[test]
+    fn the_large_crates_have_groups_of_their_own_and_three_groups_do_not_compile_the_interface() {
+        let (meta, _) = real();
+        let names = |group: &str| assigned(group).unwrap().into_iter().map(|m| m.name).collect::<Vec<_>>();
+        assert_eq!((names("engine"), names("interface")), (vec!["vectorcraft-engine".to_owned()], vec!["vectorcraft-ui-egui".to_owned()]));
+        assert!(compiled(&meta, &names("interface-tests")).contains("vectorcraft-ui-egui"));
+        for group in ["engine", "engine-tests", "formats"] {
+            let tested = names(group);
+            let compiled = compiled(&meta, &tested);
+            assert!(compiled.contains("vectorcraft-doc") && !compiled.contains("vectorcraft-ui-egui"), "{group}: {compiled:?}");
         }
     }
 
@@ -391,8 +453,8 @@ mod tests {
         assert_eq!(workflow(&lf.replace('\n', "\r\n"), GATE_GROUPS), Ok(()));
         for (id, from, to, why) in [
             ("interface", " vectorcraft-engine-tests-session\n", "\n", "the `interface` job's shard-members"),
-            ("interface", "groups=(interface engine rest)", "groups=(interface rest engine)", "the `interface` job has no `groups=(interface"),
-            ("interface", "groups=(interface engine rest)", "groups=(interface engine)", "the `interface` job has no `groups=(interface"),
+            ("interface", " formats rest)\n", " rest formats)\n", "the `interface` job has no `groups=(interface"),
+            ("interface", " formats rest)\n", " formats)\n", "the `interface` job has no `groups=(interface"),
             (
                 "interface",
                 "ci group ${{ github.job }} build\n",
@@ -414,8 +476,10 @@ mod tests {
                 "the `engine` job differs from `interface` in `steps`\n  found:    \"          fetch-depth: 1\"",
             ),
             ("rest", "            (rest)\n", "            (other)\n", "the `rest` job differs from `interface` in `steps`"),
-            ("gate", "for group in interface engine rest; do", "for group in interface rest; do", "the `gate` job has no `for group in"),
-            ("gate", "needs: [turn, interface, engine, rest]\n", "needs: [turn, interface, engine]\n", "the `gate` job has no `needs:"),
+            ("gate", " formats rest; do", " rest; do", "the `gate` job has no `for group in"),
+            ("gate", " formats, rest]\n", " formats]\n", "the `gate` job has no `needs:"),
+            ("earlier-names", " formats, rest]\n", " formats]\n", "the `earlier-names` job has no `needs:"),
+            ("earlier-names", " formats rest\n", " formats\n", "the `earlier-names` job has no `groups: interface"),
         ] {
             let at = lf.find(&format!("\n  {id}:\n")).unwrap();
             let changed = format!("{}{}", &lf[..at], lf[at..].replacen(from, to, 1));
@@ -423,5 +487,13 @@ mod tests {
             let e = workflow(&changed, GATE_GROUPS).unwrap_err();
             assert!(e.contains(why), "{why}: {e}");
         }
+        // The full list under another check does not stand for the row of `gate / select legs`.
+        let every = GATE_GROUPS.iter().map(|g| g.name).collect::<Vec<_>>().join(" ");
+        let (rows, moved) = (format!("groups: {every}\n"), "groups: engine engine-tests formats rest\n");
+        assert_eq!((lf.matches(&rows).count(), lf.matches(moved).count()), (1, 1));
+        let swapped = lf.replace(&rows, "groups: rest\n").replace(moved, &rows);
+        assert!(workflow(&swapped, GATE_GROUPS).unwrap_err().contains("the `earlier-names` job has no `groups: interface"));
+        // Without the job nothing asks for it.
+        assert_eq!(workflow(&lf.replace("\n  earlier-names:\n", "\n  later-names:\n"), GATE_GROUPS), Ok(()));
     }
 }
