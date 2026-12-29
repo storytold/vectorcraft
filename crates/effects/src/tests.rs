@@ -214,6 +214,39 @@ fn a_fill_of_closed_subpaths_keeps_to_them_in_art_with_the_effects_of_the_object
     }
 }
 
+/// A solid takes one path while its fill keeps the closed subpaths the whole path no longer identifies.
+#[test]
+fn a_solid_member_keeps_its_path_whole_and_only_keeps_needed_fill_parts() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{AppearanceItem, NodeId};
+
+    let closed = closed_by_its_effect(vec![]);
+    let mut moved = closed.clone();
+    moved.appearance.effects = vec![fx("distort.transform", json!({"moveH": 20}))];
+
+    for (member, needs_part) in [(closed, true), (moved, false)] {
+        let mut art = Node::group(NodeId(8), vec![Arc::new(member)]);
+        crate::group::members_before_plane(None, &mut art, false, true);
+        let mut paths = vec![];
+        art.walk(&mut |c| {
+            if c.path_data().is_some() {
+                paths.push(c.clone());
+            }
+        });
+        let [path] = paths.as_slice() else { panic!("one path supplies the solid") };
+        let geometry = path.path_data().unwrap();
+        assert_eq!(geometry.subpaths.len(), 2);
+        assert_eq!(geometry.subpaths.iter().all(|sp| sp.closed), needs_part);
+        let AppearanceItem::Fill(fill) = &path.appearance.items[0] else { panic!("the fill comes first") };
+        assert_eq!(fill.part.is_some(), needs_part);
+        if needs_part {
+            assert_eq!(parted_fills(path), [square().subpaths]);
+        } else {
+            assert!(geometry.bounds().unwrap().x0 > 0.0, "the object effect moves the path");
+        }
+    }
+}
+
 /// The pieces of a path whose fill holds the subpaths it paints count toward the budget of the art. A
 /// path without room for them stays whole, and its fill paints the same.
 #[test]

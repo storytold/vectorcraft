@@ -5541,9 +5541,13 @@ fn the_art_of_an_instance_in_perspective_is_drawn_on_its_plane_with_its_effects(
     let grown = || with_effect(around(square_at_100()), offset_10());
     let solid = with_effect(square_at_100(), extrude());
     let halved = with_effect(around(with_effect(square_at_100(), scaled(50.0))), extrude());
+    // Its own stroke builds no solid, so it adds no shape.
+    let mut stroked = grown();
+    stroked.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 2.0)));
     // The left and right sides of the flat shapes, and how far they reach above and below the square.
     type Shapes<'a> = (&'a [(f64, f64)], f64);
     let cases: [(&str, Node, Shapes); _] = [
+        ("a group with a stroke and an effect in one with a 3D effect", with_effect(around(stroked), extrude()), (&[(90.0, 210.0)], 10.0)),
         ("an envelope", envelope, (&[(100.0, 200.0)], 0.0)),
         ("a placed document", Node::new(NodeId(12), placed_square("in-a-symbol-in-perspective")), (&[(100.0, 200.0)], 0.0)),
         ("a repeat in a group with a Pathfinder effect", with_effect(around(pair()), effect("pathfinder.add", empty())), (&[(100.0, 310.0)], 0.0)),
@@ -5600,9 +5604,9 @@ fn the_effect_of_a_groups_own_fill_in_a_symbol_runs_before_the_plane() {
 
 /// The objects that the Transform effect of a group of two squares adds before a plane takes it. The group and
 /// its three copies count as four groups of three objects each, in one group: 17 objects, 14 more than before.
-/// A group that keeps its effect past the plane adds none.
+/// A group with a 3D effect keeps its effects past the plane and adds none.
 #[test]
-fn copies_before_a_plane_leave_out_the_groups_that_keep_their_effects() {
+fn copies_before_a_plane_leave_out_the_groups_with_a_3d_effect() {
     let copied = |second: Node, own: Appearance| {
         let mut group = Node::group(NodeId(13), vec![Arc::new(square_at_100()), Arc::new(second)]);
         group.appearance = own.into();
@@ -5613,18 +5617,62 @@ fn copies_before_a_plane_leave_out_the_groups_that_keep_their_effects() {
     let mut grown = white_square(14);
     grown.appearance.items[0].effects_mut().push(offset_10());
     let solid = |n: Node| with_effect(Node::group(NodeId(15), vec![Arc::new(n)]), effect("threeD.extrude", serde_json::json!({})));
-    // The copies counted, first without and then with groups that paint apart kept as they are.
     let cases = [
-        ("a group", vec![plain()], [14, 14]),
-        ("a group with a stroke", vec![stroked()], [14, 0]),
-        ("a group around a fill with an effect", vec![copied(grown, Appearance::default())], [14, 0]),
-        ("a group and one with a stroke", vec![plain(), stroked()], [28, 14]),
-        ("a group in one with a 3D effect", vec![solid(plain())], [14, 14]),
-        ("a group with a stroke in one with a 3D effect", vec![solid(stroked())], [0, 0]),
+        ("a group", vec![plain()], 14),
+        ("a group with a stroke", vec![stroked()], 14),
+        ("a group around a fill with an effect", vec![copied(grown, Appearance::default())], 14),
+        ("a group and one with a stroke", vec![plain(), stroked()], 28),
+        ("a group in one with a 3D effect", vec![solid(plain())], 14),
+        ("a group with a stroke in one with a 3D effect", vec![solid(stroked())], 14),
+        ("a group with a 3D effect of its own", vec![with_effect(plain(), effect("threeD.extrude", serde_json::json!({})))], 0),
     ];
     for (what, members, want) in cases {
         let art = Node::group(NodeId(16), members.into_iter().map(Arc::new).collect());
-        assert_eq!([false, true].map(|keep| crate::reshape::shown_copies(&art, keep)), want, "{what}");
+        assert_eq!(crate::reshape::shown_copies(&art), want, "{what}");
+    }
+}
+
+/// Three copies of a group of two squares in an instance in perspective count as 14 more objects for print.
+/// With room for 1000 all are made, eight squares in all. With room for 13, none is made.
+#[test]
+fn print_copies_before_a_plane_past_the_artwork_limit_are_refused_before_any_is_made() {
+    use crate::distort::COPIES_MADE;
+    let copies = effect("distort.transform", serde_json::json!({"moveH": 1, "copies": 3}));
+    let pair = Node::group(NodeId(13), vec![Arc::new(square_at_100()), Arc::new(white_square(14))]);
+    let flat = Node::group(NodeId(16), vec![Arc::new(with_effect(pair, copies))]);
+    let run = |mut left: usize| {
+        let mut art = flat.clone();
+        COPIES_MADE.set(0);
+        let drawn = crate::reshape::draw_print_members(&mut art, &on_plane(instance_of(6, "s")), None, &mut left);
+        let mut squares = 0;
+        art.walk(&mut |c| squares += usize::from(c.path_data().is_some()));
+        (drawn, COPIES_MADE.get(), squares)
+    };
+    let (drawn, made, squares) = run(1000);
+    assert!(drawn, "room for 1000 objects");
+    assert_eq!(squares, 8);
+    assert!(made >= 3, "{made} copies made");
+    assert_eq!(run(13), (false, 0, 2), "room for 13 objects");
+}
+
+/// The Transform effects of nested groups with strokes of their own, in a group with a 3D effect, all run
+/// before the plane, and each group is looked at a few times for each level.
+#[test]
+fn nested_groups_in_a_solid_are_walked_a_few_times_for_each_level_before_a_plane() {
+    for levels in [2, 4, 12] {
+        let mut nested = white_square(1);
+        for level in 0..levels {
+            nested = Node::group(NodeId(100 + level), vec![Arc::new(nested)]);
+            nested.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            nested = with_effect(nested, moved_by_1());
+        }
+        let mut art = Node::group(NodeId(16), vec![Arc::new(nested)]);
+        let most = 6 * art.count() * levels as usize;
+        let ((), walked) = counting_walked(|| members_before_plane(None, &mut art, false, true));
+        let left = levels as f64;
+        let got = art.geometric_bounds().unwrap();
+        assert!(near(got, Rect::new(left, 0.0, left + 10.0, 10.0)), "{levels} levels: {got:?}");
+        assert!(walked <= most, "{levels} levels: {walked}, at most {most}");
     }
 }
 
@@ -9340,6 +9388,27 @@ fn a_nested_clip_groups_own_pathfinder_effect_does_nothing() {
     let (got, _) = combined(vec![Arc::new(nested), sq(3, 3.0, Color::BLACK)], "pathfinder.add");
     // 0 to 15. Its Subtract would leave 0 to 5, which makes 130 with the square from 3 to 13.
     assert!((got - 150.0).abs() < 0.01, "{got}");
+}
+
+/// The fill of a clip group whose clipping type has a stroke is on the clip group inside once that type is
+/// outlined. It stays there when the effects of the group run for a 3D effect around it.
+#[test]
+fn a_clip_group_with_stroked_type_keeps_its_fill_in_a_solid() {
+    let mut text = type_h();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+    for r in &mut t.runs {
+        (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
+    }
+    let mut clip = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(text), Arc::new(square_at_100())], clip: true });
+    clip.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+    clip.appearance.effects.push(moved_by_1());
+    crate::reshape::paint_type_clip(None, &mut clip);
+    assert_eq!(clip.appearance.items.len(), 0, "the clip group inside has the fill");
+
+    let art = evaluate_for_solid(None, &clip).unwrap();
+    let inner = crate::reshape::painted_clip_inner(&art).expect("the stroke is art beside the clip");
+    let fills: Vec<_> = inner.appearance.items.iter().map(|i| i.paint().clone()).collect();
+    assert_eq!((fills, art.appearance.items.len()), (vec![Paint::solid(Color::WHITE)], 0));
 }
 
 /// A clip group whose clipping type has a stroke becomes a plain group of the clip and the stroke

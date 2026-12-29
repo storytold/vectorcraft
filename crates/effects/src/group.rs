@@ -1090,7 +1090,7 @@ fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, node
     let mut art = instance_art(doc, n, hook, nodes)?;
     if n.projection().is_some() {
         let left = nodes.left();
-        if crate::reshape::shown_copies(&art, false) > left {
+        if crate::reshape::shown_copies(&art) > left {
             return None;
         }
         let before = art.count_with_masks() as u64;
@@ -2262,29 +2262,68 @@ thread_local! {
     /// Is the art being made what an object takes part in a Pathfinder operation or a compound shape
     /// as ([`OperandArt`])?
     static OPERAND_ART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Is the art being made what a 3D effect around it builds from ([`SolidShapes`])?
+    static SOLID_SHAPES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Until it is dropped, [`members_as_drawn`] gives a compound shape as the one path it takes part in
 /// an operation as ([`compound_shape_operand`]), not as the art it draws. [`leaves`] and [`shape_art`]
 /// hold it for all the art they make, the inline graphics of type and the live objects in a symbol
-/// included. The art of an opacity mask is no operand ([`as_painted`]).
-struct OperandArt(bool);
+/// included. The art of an opacity mask is no operand ([`as_painted`]). Neither of them holds the shapes
+/// of a solid ([`SolidShapes`]).
+struct OperandArt {
+    operand: bool,
+    solid: bool,
+}
 
 impl OperandArt {
     fn enter() -> Self {
-        Self(OPERAND_ART.replace(true))
+        Self { operand: OPERAND_ART.replace(true), solid: SOLID_SHAPES.replace(false) }
     }
 
     /// The other way round: until it is dropped, a compound shape is given as the art it draws.
     fn leave() -> Self {
-        Self(OPERAND_ART.replace(false))
+        Self { operand: OPERAND_ART.replace(false), solid: SOLID_SHAPES.replace(false) }
     }
 }
 
 impl Drop for OperandArt {
     fn drop(&mut self) {
-        OPERAND_ART.set(self.0);
+        OPERAND_ART.set(self.operand);
+        SOLID_SHAPES.set(self.solid);
     }
+}
+
+/// Until it is dropped, [`members_as_drawn`] gives the shapes that a 3D effect around them builds from.
+/// That effect builds from each object once, in all its fills and strokes and without the geometry effects
+/// on those, and builds nothing from the own fills and strokes of a group. So a path stays one path under
+/// its own effects ([`crate::reshape::own_effects_art`]), and the effects of a group or layer make no art
+/// of its fills and strokes ([`evaluate_for_solid`]). The fills and strokes stay on their object with the
+/// effects they have, and draw where no solid can be built. A compound shape with paint of its own is the
+/// one path of its area ([`compound_shape_operand`]).
+struct SolidShapes(bool);
+
+impl SolidShapes {
+    fn enter() -> Self {
+        Self(SOLID_SHAPES.replace(true))
+    }
+
+    /// The other way round: until it is dropped, members are given as the art they draw.
+    fn leave() -> Self {
+        Self(SOLID_SHAPES.replace(false))
+    }
+}
+
+impl Drop for SolidShapes {
+    fn drop(&mut self) {
+        SOLID_SHAPES.set(self.0);
+    }
+}
+
+/// Is the art being made what a 3D effect around it builds from ([`SolidShapes`])?
+pub(crate) fn makes_solid_shapes() -> bool {
+    SOLID_SHAPES.get()
 }
 
 /// Do the distorted images in the art being made stay images? They do in what an object takes part in a
@@ -2364,9 +2403,10 @@ fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
     true
 }
 
-/// While the art of an operand is made ([`OperandArt`]): compound shape `n` as one path of its area,
-/// reshaped by its own geometry effects, with its fills and strokes, its opacity mask and its other
-/// attributes, for the effects around it to reshape. [`evaluate_container`] gives the area without
+/// While the art of an operand is made ([`OperandArt`]), and for one with paint of its own while the shapes
+/// of a solid are ([`SolidShapes`]): compound shape `n` as one path of its area, reshaped by its own
+/// geometry effects, with its fills and strokes, its opacity mask and its other attributes, for the
+/// effects around it to reshape. [`evaluate_container`] gives the area without
 /// paint and a path for each fill and stroke instead, and each of them would be a shape of its own in
 /// the operation. A live-effect plug-in in its own effect list that paints its pieces gives a group of
 /// them ([`gives_pieces`], [`crate::reshape::own_effects_art`]); one on a fill or stroke stays on it.
@@ -2380,11 +2420,16 @@ fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
 /// Past the budget ([`compound_shape_area`]), its members take part as those of a group do, without the
 /// fills and strokes of the compound shape.
 fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    if !OPERAND_ART.get() || !n.is_compound_shape() {
+    let one_path = OPERAND_ART.get() || makes_solid_shapes() && n.appearance.items.iter().any(paints);
+    if !one_path || !n.is_compound_shape() {
         return None;
     }
     let effects = own_effects_of_area(n);
-    let hook = |c: &Node| member_art(doc, c);
+    // The members are combined as they are drawn, also when the area is the shape of a solid.
+    let hook = |c: &Node| {
+        let _drawn = SolidShapes::leave();
+        member_art(doc, c)
+    };
     let (placed, nested, refusals) = (PlacedTotal::placed(), crate::bake::nested_counts(), generation_refusals());
     let area = compound_shape_area(doc, n, Some(&hook));
     let mut m = n.clone();
@@ -4314,6 +4359,30 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
     keeping_refused(n, || evaluate_container_carrying(doc, n, None, keep, false).map(|(art, _)| art))
 }
 
+/// Group or layer `n` as the shapes of a solid ([`SolidShapes`]): its members after its Pathfinder and
+/// geometry effects, which read its stroke as they do in [`evaluate_container`]. Its fills and strokes stay
+/// on it, and their gradients follow the effects. Those of a clip group whose clipping type paints strokes
+/// stay on the clip group in it ([`crate::reshape::painted_clip_inner`]). `None` when `n` has no such effects.
+fn evaluate_for_solid(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    use crate::reshape::painted_clip_inner;
+
+    let own = painted_clip_inner(n).filter(|_| n.appearance.items.is_empty()).unwrap_or(n);
+    keeping_refused(n, || {
+        let (mut art, carry) = evaluate_container_carrying(doc, n, None, |_| false, false)?;
+        let inner = painted_clip_inner(&art).map(|inner| inner.id);
+        let painted = match inner {
+            Some(id) => art.children_mut()?.iter_mut().find(|c| c.clips() && c.id == id).map(Arc::make_mut)?,
+            None => &mut art,
+        };
+        painted.appearance.items.clone_from(&own.appearance.items);
+        painted.appearance.contents_index = own.appearance.contents_index;
+        if carry.moves(&painted.appearance) {
+            carry.apply(&mut painted.appearance);
+        }
+        Some(art)
+    })
+}
+
 /// The art that `evaluate` makes of group or layer `n`. A live object in `n` that the generation budget
 /// refuses stays live and draws without the effects around it ([`put_back_refused`]), except in art of
 /// which the shapes alone are taken: an operand or part of a clipping path.
@@ -4845,7 +4914,8 @@ fn draw_member_art(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
         if !container {
             crate::reshape::own_effects_art(doc, c)
         } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
-            compound_shape_operand(doc, c).or_else(|| evaluate_container(doc, c))
+            let evaluate = if makes_solid_shapes() { evaluate_for_solid } else { evaluate_container };
+            compound_shape_operand(doc, c).or_else(|| evaluate(doc, c))
         } else {
             None
         }
@@ -4930,6 +5000,8 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
 }
 
 fn draw_clip_path(path: &mut Arc<Node>) {
+    // Its region is the one it clips to on the canvas, also around the shapes of a solid.
+    let _drawn = SolidShapes::leave();
     if let Some(applied) = replaced(path, || crate::clip::with_clip_effects_applied_while(path, DrawnFrame::take_member)) {
         *path = Arc::new(applied);
     }
@@ -5345,14 +5417,14 @@ pub(crate) fn instance_members_as_drawn(doc: Option<&Document>, n: &Node, art: &
 /// members run before the projection. The Rasterize images of the members get no places
 /// ([`crate::member_images`]), which hold affine maps only. An object with a 3D effect makes its solid from
 /// what the plane draws, so that effect stays, also under the effects of a group around it, and only the
-/// members of a group or layer with one are drawn ([`draw_members_of_solids`]). With `keep_separate_paint`
-/// on, members whose fills and strokes paint apart stay as they are. With `masks` off, the opacity
-/// masks of the members stay as they are ([`members_as_drawn_beside_masks`]).
-pub(crate) fn members_before_plane(doc: Option<&Document>, art: &mut Node, masks: bool, keep_separate_paint: bool) {
+/// members of a group or layer with one are drawn ([`draw_members_of_solids`]). With `solid`, for a 3D
+/// effect around `art`, the members become the shapes which that effect builds from ([`SolidShapes`]). With
+/// `masks` off, the opacity masks of the members stay as they are ([`members_as_drawn_beside_masks`]).
+pub(crate) fn members_before_plane(doc: Option<&Document>, art: &mut Node, masks: bool, solid: bool) {
     let draw = || {
         // The effects of the members of a 3D group run before those of the groups around it.
         draw_members_of_solids(doc, art, masks);
-        if keep_separate_paint {
+        if solid {
             draw_solid_members(doc, art, masks);
         } else {
             draw_members(doc, art, masks);
@@ -5394,45 +5466,20 @@ fn draw_members_of_solids(doc: Option<&Document>, n: &mut Node, masks: bool) {
     }
 }
 
-/// [`draw_members`] of `n`, keeping objects whose fills and strokes paint apart ([`paints_apart`]) as
-/// they are, along with the effects of the groups around them.
+/// [`draw_members`] of `n`, which gives the shapes that a 3D effect on or around `n` builds from.
 fn draw_solid_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
-    if !paints_apart(n) {
-        draw_members(doc, n, masks);
-        return;
-    }
-    let clip = n.clipping_path_index();
-    let Some(children) = n.children_mut() else { return };
-    if let Some(path) = clip.and_then(|k| children.get_mut(k))
-        && vectorcraft_doc::live::reserve_placement_work(|| 0)
-        && let Some(_frame) = DrawnFrame::enter()
-    {
-        draw_clip_path(path);
-    }
-    for (_, c) in children.iter_mut().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
-        let mut apart = Node::group(c.id, vec![Arc::clone(c)]);
-        if !paints_apart(&apart) {
-            draw_members(doc, &mut apart, masks);
-            if let Some(drawn) = apart.children().and_then(|members| members.first()) {
-                *c = Arc::clone(drawn);
-            }
-        } else if is_container(c) {
-            draw_solid_members(doc, Arc::make_mut(c), masks);
-        }
-    }
+    let _shapes = SolidShapes::enter();
+    draw_members(doc, n, masks);
 }
 
 /// Does `n` hold a visible group or layer with a fill or stroke of its own that draws, or a visible object
-/// whose fills or strokes have geometry effects? [`members_as_drawn`] makes separate paths of these fills and
-/// strokes, and each path would be a solid of its own under a 3D effect around `n`.
-pub(crate) fn paints_apart(n: &Node) -> bool {
-    n.children().into_iter().flatten().any(|c| c.visible && (own_paint_apart(c) || paints_apart(c)))
-}
-
-/// Is `n`, without the objects in it, one that [`paints_apart`] looks for?
-pub(crate) fn own_paint_apart(n: &Node) -> bool {
-    let reshaped = || n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
-    has_own_paint(n) || reshaped() || crate::reshape::has_item_geometry(n)
+/// whose fills or strokes have geometry effects?
+fn paints_apart(n: &Node) -> bool {
+    let own = |c: &Node| {
+        let reshaped = || c.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
+        has_own_paint(c) || reshaped() || crate::reshape::has_item_geometry(c)
+    };
+    n.children().into_iter().flatten().any(|c| c.visible && (own(c) || paints_apart(c)))
 }
 
 /// Does the linked opacity mask of `n` hold, at any depth, art other than paths, groups and

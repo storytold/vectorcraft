@@ -462,6 +462,11 @@ impl OutlineDepth<'_> {
             in_live: self.in_live,
         }
     }
+
+    /// Does the art of an instance in perspective stay flat here, for the envelope around it to draw?
+    fn leaves_flat(self) -> bool {
+        self.in_envelope && !self.in_live
+    }
 }
 
 type ReachCache<'a> = HashMap<(&'a str, usize, u32, CharacterScan), bool>;
@@ -754,9 +759,8 @@ impl<'a> CharacterOutlines<'a> {
             _ => return self.outline_children(node, depth, inline_depth, rows),
         };
         if let Some(mut art) = art {
-            // An object with a 3D effect draws the solid of its flat art.
-            let projection = node.projection().filter(|_| !(effects::has_solid(node) || effects::has_revolve(node)));
-            let flat = depth.in_envelope && !depth.in_live;
+            let projection = drawn_projection(node);
+            let flat = depth.leaves_flat();
             if let Some(projection) = projection.filter(|_| !flat) {
                 let _fitted = effects::FittedGradients::enter(depth.in_envelope);
                 // The live objects in the art and in linked masks are evaluated for projection, so
@@ -769,10 +773,7 @@ impl<'a> CharacterOutlines<'a> {
                         false
                     }
                 };
-                let mut left = self.remaining.get();
-                let drawn = effects::draw_print_members(&mut art, node, Some(self.doc), &mut left);
-                self.remaining.set(left);
-                if !drawn || !effects::project_leaves_reserving(&mut art, &projection, Some(self.doc), &reserve) {
+                if !effects::project_leaves_reserving(&mut art, &projection, Some(self.doc), &reserve) {
                     return Err(failure.into_inner().unwrap_or_else(|| self.row_effect_error()));
                 }
             }
@@ -927,22 +928,80 @@ impl<'a> CharacterOutlines<'a> {
                 .map(std::ptr::from_ref)
                 .collect()
         };
-        let groups = clip_groups(&placed);
-        let rows = self.with_row_transfer(depth, inline_depth, |reserve, outline| {
-            self.row_effects.transfer_instance(node, &mut placed, reserve, outline, &groups)
-        })?;
         let mut placed = Arc::new(placed);
-        // Resolve identities after the placement's mutations. A clipping text split can shift
-        // child indices while keeping the original Arc of each child it visits.
-        let clip_groups = clip_groups(&placed);
-        let depth = OutlineDepth { clip_groups: (!clip_groups.is_empty()).then_some(&clip_groups), ..depth };
-        // The instance's effects go on the group around its art.
-        let _shapes = effects::TypeOnOnePath::in_members_of(node);
-        self.outline(&mut placed, depth, inline_depth, &rows)?;
+        let on_plane = drawn_projection(node).is_some() && !depth.leaves_flat();
+        let transfer = |placed: &mut Arc<Node>, groups: &HashSet<_>| {
+            self.with_row_transfer(depth, inline_depth, |reserve, outline| {
+                self.row_effects.transfer_instance(node, Arc::make_mut(placed), reserve, outline, groups)
+            })
+        };
+        // Before a plane takes the art, the effects of its members run on it without the effects that the
+        // instance's fill and stroke pass on, as on the canvas. A symbol that shows itself takes those first,
+        // as the instances of it inside must be left out while they are instances.
+        let passes_on = effects::has_item_geometry(node) || effects::has_instance_row_raster(node);
+        if on_plane && !(passes_on && self.shows_itself(name)?) {
+            let groups = clip_groups(&placed);
+            self.outline_placed(node, &mut placed, &groups, depth, inline_depth, &effects::InstanceRowEffects::default())?;
+            self.draw_members(node, &mut placed, depth)?;
+            // The groups are only read for the depth of type, and all drawn type is outlined here.
+            transfer(&mut placed, &HashSet::new())?;
+        } else {
+            let groups = clip_groups(&placed);
+            let rows = transfer(&mut placed, &groups)?;
+            // Resolve identities after the placement's mutations. A clipping text split can shift
+            // child indices while keeping the original Arc of each child it visits.
+            let groups = clip_groups(&placed);
+            self.outline_placed(node, &mut placed, &groups, depth, inline_depth, &rows)?;
+            if on_plane {
+                self.draw_members(node, &mut placed, depth)?;
+            }
+        }
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;
         Ok(Some(group))
     }
+
+    /// Does the art of the symbol named `name` show that symbol again?
+    fn shows_itself(&self, name: &str) -> Result<bool> {
+        let reserve = |nodes| self.charge(nodes).is_ok();
+        self.row_effects.shows_itself(name, &reserve).ok_or_else(|| self.row_effect_error())
+    }
+
+    /// Outline `placed`, the art of symbol instance `node`, whose `groups` were made for its 9-slice guides.
+    fn outline_placed(
+        &self,
+        node: &Node,
+        placed: &mut Arc<Node>,
+        groups: &HashSet<*const Node>,
+        depth: OutlineDepth,
+        inline_depth: u32,
+        rows: &effects::InstanceRowEffects,
+    ) -> Result<()> {
+        let depth = OutlineDepth { clip_groups: (!groups.is_empty()).then_some(groups), ..depth };
+        // The instance's effects go on the group around its art.
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
+        self.outline(placed, depth, inline_depth, rows)
+    }
+
+    /// Run the effects of the members of `placed`, the flat outlined art of symbol instance `node`, for a
+    /// plane that takes it next. What they make comes out of the artwork limit.
+    fn draw_members(&self, node: &Node, placed: &mut Arc<Node>, depth: OutlineDepth) -> Result<()> {
+        let _fitted = effects::FittedGradients::enter(depth.in_envelope);
+        let art = std::mem::replace(placed, Arc::new(Node::group(node.id, vec![])));
+        let mut group = Node::group(node.id, vec![art]);
+        let mut left = self.remaining.get();
+        let drawn = effects::draw_print_members(&mut group, node, Some(self.doc), &mut left);
+        self.remaining.set(left);
+        let art = group.children_mut().and_then(Vec::pop).filter(|_| drawn);
+        *placed = art.ok_or_else(|| self.row_effect_error())?;
+        Ok(())
+    }
+}
+
+/// The projection that the art of `node` is drawn through. `None` for an object with a 3D effect, which draws
+/// the solid of its flat art.
+fn drawn_projection(node: &Node) -> Option<craft_geom::Homography> {
+    node.projection().filter(|_| !(effects::has_solid(node) || effects::has_revolve(node)))
 }
 
 /// A clipping text's glyph region and painted artwork must be processed separately.

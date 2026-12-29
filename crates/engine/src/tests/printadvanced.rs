@@ -2050,14 +2050,16 @@ fn simulated_character_outlines_project_the_live_objects_beside_the_type() {
     }
 }
 
-/// The Offset Path of a group beside that type runs before the plane: the 40 pt chip grows to 60 pt first. With
-/// an effect on the stroke of the instance, a group that has a stroke of its own keeps its Offset Path, and the
-/// plane draws the 40 pt chip.
+/// The Offset Path of a group beside that type runs before the plane: the 40 pt chip grows to 60 pt first,
+/// also in a group with a stroke of its own, and when the instance has an effect on its fill, which the chip
+/// takes, or on its stroke, which the stroke of the group takes.
 #[test]
 fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before_the_plane() {
     use vectorcraft_render::effects::new_effect;
 
-    for (stroke_effect, group_stroke) in [(false, false), (true, false), (true, true)] {
+    // The move is down the page, where the plane leaves the sides of the chip.
+    let moved = || new_effect("distort.transform", &json!({"moveV": 5})).unwrap();
+    for (effect_on, group_stroke) in [("nothing", false), ("fill", false), ("stroke", false), ("fill", true), ("stroke", true)] {
         let mut doc = Document::new(300.0, 100.0);
         let chip = patch(&mut doc, "Grown chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(chip)]);
@@ -2069,9 +2071,12 @@ fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before
         let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(group)]);
         define(&mut doc, "Grown", art);
         let mut placed = instance(&mut doc, "Projected", "Grown", Affine::IDENTITY);
-        if stroke_effect {
+        if effect_on == "stroke" {
             placed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
-            placed.appearance.stroke_mut().unwrap().effects.push(new_effect("distort.transform", &json!({"moveH": 5})).unwrap());
+            placed.appearance.stroke_mut().unwrap().effects.push(moved());
+        } else if effect_on == "fill" {
+            placed.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            placed.appearance.fill_mut().unwrap().effects.push(moved());
         }
         attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
         insert(&mut doc, placed);
@@ -2079,10 +2084,10 @@ fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before
 
         let mut offsets = 0;
         doc.layers[0].walk(&mut |n| offsets += usize::from(n.appearance.effects.iter().any(|e| e.id == "path.offsetPath")));
-        let what = format!("instance stroke effect: {stroke_effect}, group stroke: {group_stroke}");
-        assert_eq!(offsets, usize::from(group_stroke), "{what}");
+        let what = format!("instance effect on: {effect_on}, group stroke: {group_stroke}");
+        assert_eq!(offsets, 0, "{what}");
         let chip = named(&doc.layers[0], "Grown chip").expect("the symbol art").geometric_bounds().unwrap();
-        let (left, right) = if group_stroke { (20.0 / 1.1, 60.0 / 1.3) } else { (10.0 / 1.05, 70.0 / 1.35) };
+        let (left, right) = (10.0 / 1.05, 70.0 / 1.35);
         assert!((chip.x0 - left).abs() < 0.05 && (chip.x1 - right).abs() < 0.05, "{what}: {chip:?}, expected {left} to {right}");
     }
 }
