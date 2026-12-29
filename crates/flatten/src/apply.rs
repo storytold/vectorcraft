@@ -1521,8 +1521,9 @@ pub fn split_placed_source_groups(
     }
     let target_clip_layers: HashSet<NodeId> = target_clip_layers.iter().copied().collect();
     let mut run = Run::default();
+    let on_page = src.layers_in_knockout_page();
     for layer in &src.layers {
-        visit(layer, src.in_knockout_page(layer.id), &selected, &ancestors, &mut runs, &mut run, &target_clip_layers);
+        visit(layer, on_page(layer.id), &selected, &ancestors, &mut runs, &mut run, &target_clip_layers);
     }
     let mut split = vec![];
     for group in groups {

@@ -67,7 +67,7 @@ pub fn held_reads(doc: &Document) -> Vec<u64> {
     let Ok(set) = settings("print.tiling", doc, &json!({})) else {
         return Vec::new();
     };
-    let mut selected = doc.clone();
+    let mut selected = doc.without_edit_modes().into_owned();
     vectorcraft_pdf::keep_layers(&mut selected.layers, set.print_layers);
     vectorcraft_brush::scope_placed_brushes(&mut selected);
     selected.placed_swatches(PlacedFiles::Read).read

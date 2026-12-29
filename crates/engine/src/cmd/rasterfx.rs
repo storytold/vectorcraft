@@ -227,11 +227,14 @@ fn render_with<R>(
     struct RestoreLayers<'a> {
         doc: &'a mut Document,
         original: Vec<Arc<Node>>,
+        original_page_knockout: bool,
     }
 
     impl Drop for RestoreLayers<'_> {
         fn drop(&mut self) {
-            std::mem::swap(&mut self.doc.layers, &mut self.original);
+            let Document { layers, page_knockout, .. } = &mut *self.doc;
+            std::mem::swap(layers, &mut self.original);
+            *page_knockout = self.original_page_knockout;
         }
     }
 
@@ -243,7 +246,9 @@ fn render_with<R>(
     // Keep the same resource tables, including images made by earlier effects, without
     // copying them for each render. Restore the original layers even if rendering unwinds.
     let original = std::mem::replace(&mut doc.layers, vec![Arc::new(layer)]);
-    let scoped = RestoreLayers { doc, original };
+    // The node holds the knockout it takes from around it, and it is in no layer of the page.
+    let original_page_knockout = std::mem::take(&mut doc.page_knockout);
+    let scoped = RestoreLayers { doc, original, original_page_knockout };
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
     if let Some(root) = root {
@@ -2974,7 +2979,8 @@ fn without_art(mut n: Node) -> Node {
 /// placements make, in place of its art. `None` when the image cannot be made.
 fn staged_image(out: &mut Document, n: &Node, mut v: Node, report: &mut FlattenReport) -> Option<Node> {
     let undecoded = vectorcraft_render::decode_failures();
-    let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;
+    let settled = with_taken_knockout(n, report.knocked_out);
+    let image = raster_image_as(out, &settled, false, false, report.stored, None, Some(report))?;
     report.record_lost(n, undecoded);
     // The placements share one image: its resolution is the first one's.
     let first = match &image.kind {
