@@ -167,7 +167,7 @@ pub use reshape::{
     placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
     reshape_type_rows_as, reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip,
     split_type_rows, stroke_boundary, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits, unmark_inlines,
-    unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_under,
+    unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_of,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,

@@ -2102,7 +2102,7 @@ pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
     if path.subpaths.iter().any(|part| !part.closed) {
         return None;
     }
-    let mut contours: Vec<_> = path
+    let contours: Vec<_> = path
         .subpaths
         .iter()
         .map(|part| {
@@ -2111,11 +2111,7 @@ pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
             (curve.area(), curve.bounding_box())
         })
         .collect();
-    contours.sort_unstable_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
-    let overlaps = contours.iter().enumerate().any(|(i, (a, box_a))| {
-        contours[i + 1..].iter().take_while(|(_, box_b)| box_b.x0 < box_a.x1).any(|(b, box_b)| a * b > 0.0 && box_a.intersect(*box_b).area() > 0.0)
-    });
-    if !overlaps {
+    if !same_way_boxes_overlap(&contours) {
         return None;
     }
     let mut boundary = craft_pathops::try_normalize(&path, FillRule::NonZero).ok()?.to_bezpath();
@@ -2131,6 +2127,33 @@ pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
         part.to_bezpath_into(&mut boundary);
     }
     Some(boundary)
+}
+
+/// Do the boxes of two of `contours`, each a signed area and a box, overlap where both areas have the
+/// same sign? The boxes are swept from left to right. Those open at once with one sign lie above one
+/// another, so each box is compared only with its neighbors there, however many are open.
+fn same_way_boxes_overlap(contours: &[(f64, Rect)]) -> bool {
+    let encloses = |(area, b): &&(f64, Rect)| area.abs() > 0.0 && b.area() > 0.0;
+    let mut boxes: Vec<(bool, Rect)> = contours.iter().filter(encloses).map(|(area, b)| (*area > 0.0, *b)).collect();
+    boxes.sort_unstable_by(|(_, a), (_, b)| a.y0.total_cmp(&b.y0));
+    let mut from_left: Vec<_> = boxes.iter().enumerate().map(|(at, (forward, b))| (at, *forward, *b)).collect();
+    from_left.sort_unstable_by(|(_, _, a), (_, _, b)| a.x0.total_cmp(&b.x0));
+    // By their place in `boxes`, from the lowest `y0`.
+    let (mut forward_open, mut backward_open) = (BTreeMap::<usize, Rect>::new(), BTreeMap::<usize, Rect>::new());
+    for (at, forward, b) in from_left {
+        let open = if forward { &mut forward_open } else { &mut backward_open };
+        loop {
+            let before = open.range(..at).next_back().filter(|(_, o)| o.y1 > b.y0);
+            let beside = before.or_else(|| open.range(at..).next().filter(|(_, o)| o.y0 < b.y1));
+            let Some((beside, right)) = beside.map(|(beside, o)| (*beside, o.x1)) else { break };
+            if right > b.x0 {
+                return true;
+            }
+            open.remove(&beside);
+        }
+        open.insert(at, b);
+    }
+    false
 }
 
 /// Do all `anchors` and their handles lie at one point or on one straight line, but for rounding?
@@ -2156,18 +2179,24 @@ pub fn type_outline(glyph: &kurbo::BezPath, stroked: bool) -> Cow<'_, kurbo::Bez
 /// strokes `items` paint: every glyph, ruby glyph and underline and strikethrough bar in `bars`
 /// ([`vectorcraft_text::decorations`]).
 pub fn whole_type_outline(layout: &vectorcraft_text::TextLayout, bars: &[(usize, kurbo::BezPath)], items: &[AppearanceItem]) -> TypePaths {
-    whole_type_outline_under(layout, bars, items, &[])
+    outline_of_all(layout, bars, follows_a_stroke(items, false))
 }
 
-/// [`whole_type_outline`] for the `effects` of the object to reshape: an Outline Stroke effect among
-/// them takes a hidden stroke in `items` too.
-pub fn whole_type_outline_under(
+/// [`whole_type_outline`] for `items`, those of type with `appearance` below or above its characters,
+/// that the effects of the type and those around it go on to reshape. An Outline Stroke effect among
+/// them ([`OutlinedMembers`]) takes the strokes of the type that show nothing too.
+pub fn whole_type_outline_of(
     layout: &vectorcraft_text::TextLayout,
     bars: &[(usize, kurbo::BezPath)],
     items: &[AppearanceItem],
-    effects: &[Effect],
+    appearance: &Appearance,
 ) -> TypePaths {
-    let stroked = paints_a_stroke(items, outlines_stroke(effects));
+    let outlines = outlines_stroke(&appearance.effects) || OutlinedMembers::on();
+    outline_of_all(layout, bars, follows_a_stroke(if outlines { &appearance.items } else { items }, outlines))
+}
+
+/// The glyphs, ruby glyphs and `bars` of `layout`, with a stroke on them when `stroked`.
+fn outline_of_all(layout: &vectorcraft_text::TextLayout, bars: &[(usize, kurbo::BezPath)], stroked: bool) -> TypePaths {
     let mut all = TypePaths::default();
     for outline in layout.glyphs.iter().chain(&layout.ruby).map(|g| &g.outline).chain(bars.iter().map(|(_, bar)| bar)) {
         all.push(outline, stroked);
@@ -2175,9 +2204,14 @@ pub fn whole_type_outline_under(
     all
 }
 
-/// Does a stroke paint, or does the object's Outline Stroke effect take the top stroke's settings?
-fn paints_a_stroke(items: &[AppearanceItem], outlines: bool) -> bool {
-    items.iter().any(|i| !i.is_fill() && crate::paints(i)) || (outlines && items.iter().rfind(|i| !i.is_fill()).is_some_and(crate::paints_when_shown))
+/// Does a stroke among `items` show, or does an Outline Stroke effect take the settings of the top one,
+/// hidden or at 0% opacity as it can be? The effect is on the object or around it (`outlines`), or on a
+/// fill that shows.
+fn follows_a_stroke(items: &[AppearanceItem], outlines: bool) -> bool {
+    let shows = |i: &AppearanceItem| crate::paints(i) && i.opacity() > 0.0;
+    let outlined = || outlines || items.iter().any(|i| i.is_fill() && shows(i) && outlines_stroke(i.effects()));
+    let taken = || items.iter().rfind(|i| !i.is_fill()).is_some_and(crate::paints_when_shown);
+    items.iter().any(|i| !i.is_fill() && shows(i)) || (outlined() && taken())
 }
 
 /// Collect the paths of each painted run, reserving one when its first contour is encountered, and
@@ -3241,6 +3275,8 @@ struct LetterOutlines {
     runs: Vec<TypePaths>,
     /// The paths of all runs together, in text space.
     all: TypePaths,
+    /// Does an Outline Stroke effect of the type or around it take the paths?
+    outlines: bool,
     /// What the type's Pathfinder effects make of the letters.
     combined: Option<CombinedLetters>,
 }
@@ -3256,19 +3292,21 @@ impl LetterOutlines {
         reserve: &impl Fn(usize) -> Result<(), E>,
     ) -> Result<Self, E> {
         let combined = if drawn { combined_letters(n, t, layout, db) } else { None };
+        let outlines = outlines_stroke(&n.appearance.effects) || OutlinedMembers::on();
         // The combined shapes have no contours that overlap inside them.
         if combined.as_ref().is_some_and(|letters| letters.outline.is_some()) {
-            return Ok(Self { runs: vec![], all: TypePaths::default(), combined });
+            return Ok(Self { runs: vec![], all: TypePaths::default(), outlines, combined });
         }
         // Hidden strokes keep the weights that an Outline Stroke effect takes ([`try_paint_run_piece`]).
         let hidden = n.extras().hidden_text_strokes;
         // Type clips by the contours of its fonts. An Outline Stroke effect takes the outside of its letters.
-        let outlines = outlines_stroke(&n.appearance.effects);
-        let outside = drawn || outlines || OutlinedMembers::on();
+        let outside = drawn || outlines;
         let stroked = |style: &vectorcraft_doc::CharStyle| outside && (style.has_stroke() || (hidden && style.stroke_width > 0.0));
-        let all_stroked = outside && paints_a_stroke(&n.appearance.items, outlines);
-        let (runs, all) = collect_glyph_outlines(t, db, layout, (stroked, all_stroked), drawn, reserve)?;
-        Ok(Self { runs, all, combined })
+        let (below, above) = n.appearance.split_contents();
+        let own_stroked =
+            if outlines { follows_a_stroke(&n.appearance.items, true) } else { follows_a_stroke(below, false) || follows_a_stroke(above, false) };
+        let (runs, all) = collect_glyph_outlines(t, db, layout, (stroked, outside && own_stroked), drawn, reserve)?;
+        Ok(Self { runs, all, outlines, combined })
     }
 
     /// The paths of run `i`, when it has any.
@@ -3276,9 +3314,10 @@ impl LetterOutlines {
         self.runs.get(i).filter(|paths| !paths.is_empty())
     }
 
-    /// `items`, fills and strokes of type `id` itself, on the outline of all its letters placed by `xf`.
-    /// Unplaced gradients are fixed to `bounds`. They are one path with `one_path` and on what a
-    /// Pathfinder effect leaves of the letters, or else one for each of [`TypePaths::rows`].
+    /// `items`, fills and strokes of type `id` itself, those below its characters or those above, on the
+    /// outline of all its letters placed by `xf`. Unplaced gradients are fixed to `bounds`. They are one
+    /// path with `one_path` and on what a Pathfinder effect leaves of the letters, or else one for each
+    /// of [`TypePaths::rows`]. Without a stroke among them, that path has the contours of the fonts.
     fn paint_rows<E>(
         &self,
         id: NodeId,
@@ -3292,12 +3331,14 @@ impl LetterOutlines {
             return Ok(vec![]);
         }
         reserve(1)?;
-        let path = combined.cloned().unwrap_or_else(|| PathData::from_bezpath(self.all.stroke()).transformed(xf));
+        let stroked = self.outlines || follows_a_stroke(items, false);
+        let all = if stroked { self.all.stroke() } else { self.all.fill() };
+        let path = combined.cloned().unwrap_or_else(|| PathData::from_bezpath(all).transformed(xf));
         let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
         ap.pin_gradients(bounds);
         let mut piece = Node::path(id, path, ap);
         keep_source(&mut piece, None, !paints_a_fill(items));
-        if one_path || combined.is_some() { Ok(vec![Arc::new(piece)]) } else { row_pieces(piece, &self.all, xf, reserve) }
+        if one_path || !stroked || combined.is_some() { Ok(vec![Arc::new(piece)]) } else { row_pieces(piece, &self.all, xf, reserve) }
     }
 
     /// Whether the outlines that [`Self::paint_rows`] copies for `parts`, the fills and strokes below
