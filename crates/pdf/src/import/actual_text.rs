@@ -680,7 +680,8 @@ pub(super) struct Waiting {
     bytes: usize,
     /// How many of [`Self::changes`] can end the open line ([`SpanGlyph::stretch`]).
     stretch: usize,
-    /// How many of [`Self::glyphs`] are drawn up to the last one that may show something.
+    /// How many of [`Self::glyphs`] are drawn up to the last one that leaves something in the art:
+    /// one that isn't [blank](SpanGlyph::blank), or a [space with ink](Builder::keeps_space_ink).
     shown: usize,
     /// One of [`Self::glyphs`] has a stroke.
     stroked: bool,
@@ -698,7 +699,7 @@ pub(super) struct Waiting {
     /// any flush at the opening. Completing a pair or closing a clip clears the entry.
     last_clip: Option<(usize, usize)>,
     /// The clip that began or ended last among [`Self::changes`] is the inner one of a pair, which ended
-    /// with no glyph in it that may show something. `None`: no clip begins or ends among them.
+    /// with no glyph in it that [leaves something in the art](Self::shown). `None`: no clip begins or ends among them.
     empty_pair: Option<bool>,
     /// How many of the clips that begin before [`Self::changes`] end there.
     ended: usize,
@@ -1381,16 +1382,25 @@ impl Builder<'_> {
             bytes = g.own.len().saturating_add(g.look_bytes());
         }
         self.actual.waiting_unseen |= self.actual.gathering && g.paint().is_none();
+        let shows = !g.blank() || self.keeps_space_ink(&g);
         let waiting = &mut self.actual.waiting;
         g.stretch = waiting.stretch;
         waiting.bytes = bytes;
         waiting.stroked |= g.look.stroke.is_some();
-        // A space may have an outline, and in a Type 3 font any art.
-        let inked = || g.outline.as_ref().is_some_and(|o| !o.glyph.outline().elements().is_empty());
-        if !g.blank() || g.letter.is_some() || inked() {
+        if shows {
             waiting.shown = waiting.glyphs.len().saturating_add(1);
         }
         waiting.glyphs.push(g);
+    }
+
+    /// Whether `g` is a space that paints ink in a font kept with the document: it comes in as an outline where
+    /// it has no text. One in another font, a Type 3 font included, leaves nothing in the art there.
+    fn keeps_space_ink(&self, g: &SpanGlyph) -> bool {
+        let Some(o) = g.outline.as_deref().filter(|_| g.space() && g.paint().is_some()) else { return false };
+        if o.glyph.outline().elements().is_empty() {
+            return false;
+        }
+        self.file_fonts.get(&g.font).map_or_else(|| self.keeps_file_font(g.font, &o.glyph, &g.look), Option::is_some)
     }
 
     /// The open span holds too much to wait on: [place](Self::place_span) its glyphs so far. They take all
@@ -1496,7 +1506,7 @@ impl Builder<'_> {
                     && waiting.empty_pair.is_none()
                     && self.text.is_none()
                     && self.stack.last().is_some_and(|frame| matches!(frame.kind, FrameKind::Repeated(_)) && frame.children.is_empty())
-                    && waiting.glyphs.iter().all(SpanGlyph::blank);
+                    && waiting.shown == 0;
                 let empty = inner.is_some_and(|before| waiting.shown <= before) || empty_repeated_frame;
                 let after_empty = waiting.empty_pair.replace(empty).unwrap_or_else(|| self.clip_pair.ended_empty());
                 waiting.last_clip = None;

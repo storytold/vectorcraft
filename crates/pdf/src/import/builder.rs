@@ -2964,6 +2964,8 @@ impl<'p> Builder<'p> {
                     }
                 } else if let Some(g) = &h.glyph {
                     line.note_raised(g.reach(), || g.ink(), &mut self.line_pairs_left);
+                } else {
+                    line.note_blank_stroke();
                 }
                 // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);

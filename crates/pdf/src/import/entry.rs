@@ -124,9 +124,10 @@ pub(crate) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement tex
      and they show through each other only where they are on different type objects";
 
 /// Warning: a span with replacement text has more glyphs, or keeps more for them, than wait for its end to
-/// divide the text over its lines ([`super::actual_text`]).
+/// divide the text over its lines ([`super::actual_text`]). Lines in a font kept with the document come in as
+/// outlines and aren't left out.
 pub(crate) const SPAN_TEXT_ON_FIRST_LINES: &str = "some text with replacement text is too long to divide over its lines: \
-     its first lines have all of the text, and the lines after them were left out";
+     its first lines have all of the text, and lines after them were left out";
 
 /// Warning: the objects of a see-through group over other art of its knockout group became elements of
 /// that group.
