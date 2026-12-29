@@ -2483,7 +2483,7 @@ fn raster_settings_keeps_the_warning_of_another_selected_object() {
 /// Raster Settings changes the compound path that draws the selected member in one undo step.
 #[test]
 fn raster_settings_updates_the_selected_members_compound_path() {
-    use craft::ui::dialog::dialog_id;
+    use craft::ui::dialog::{HeldOk, dialog_id};
 
     use crate::tests::panel_harness::Panel;
 
@@ -2503,9 +2503,11 @@ fn raster_settings_updates_the_selected_members_compound_path() {
     let (dialog, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
     let dialogs = panel.app().dialogs().unwrap();
     dialogs.with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(144))).unwrap();
-    assert!(dialogs.with(|host| host.confirm_by_id(&ctx, dialog)));
+    assert!(!dialogs.with(|host| host.confirm_by_id(&ctx, dialog)), "OK waits for the app to accept the answer");
+    assert_eq!(dialogs.with(|host| host.held_state(dialog)), Some(HeldOk::Waiting));
     panel.frame();
     panel.frame();
+    assert_eq!(dialogs.with(|host| host.open_dialogs().len()), 0, "the accepted OK closes the dialog");
     let app = panel.app();
     assert_eq!(render_of(&app, compound)["resolution"].as_f64(), Some(144.0));
     assert!(effects_of(&app, member).is_empty());
