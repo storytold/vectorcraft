@@ -343,6 +343,12 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
             .collect();
         plots.push((lines, warnings, off_page));
     }
+    // An oversized file is not measured, so its art may lie on any plot.
+    if placed.any_oversized() {
+        for (_, warnings, _) in &mut plots {
+            warn(warnings, LIVE_LEFT_OUT);
+        }
+    }
     let mut pen_warnings = vec![];
     let colors: Vec<[u8; 3]> = plots.iter().flat_map(|(lines, ..)| lines.iter().map(|(c, _)| *c)).collect();
     let (pens, of_line) = assign_pens(&colors, &opts.pens, &mut pen_warnings);
@@ -798,11 +804,9 @@ impl<'a> Walk<'a> {
     /// Can `n` draw past [`Walk::reach`], so that it is not skipped by that box? Bounds don't measure the
     /// effects in the art of symbols and placed files, which apply only once that art is placed, nor a
     /// placed file that draws past its box in a live object or clipped group.
-    /// An oversized placed file, alone or in a plain group, gives its warning even off the region
-    /// without spending any of the generation budget.
     fn unmeasured(&self, n: &Node) -> bool {
         let effects = !self.effect_symbols.is_empty() && holds_instance_of(n, &self.effect_symbols, &self.symbols, &self.placed);
-        effects || self.placed.hides_art(&self.symbols, n) || self.placed.holds_oversized(self.doc, n)
+        effects || self.placed.hides_art(&self.symbols, n)
     }
 
     /// Can art in the box `b` show on the region through the clipping masks around it?

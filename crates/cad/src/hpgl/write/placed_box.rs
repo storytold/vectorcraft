@@ -73,17 +73,9 @@ impl PlacedBoxes {
         }
     }
 
-    /// Is `n` a placed file with too many objects to be drawn, or does it hold one in a group without
-    /// a clipping path?
-    pub(super) fn holds_oversized(&self, doc: &Document, n: &Node) -> bool {
-        if !self.any {
-            return false;
-        }
-        match &n.kind {
-            NodeKind::PlacedDocument(p) => self.never_fits(doc, p),
-            NodeKind::Group { clip: false, .. } => n.children().into_iter().flatten().any(|c| self.holds_oversized(doc, c)),
-            _ => false,
-        }
+    /// Has any checked file exceeded the object limit for plotting?
+    pub(super) fn any_oversized(&self) -> bool {
+        self.oversized.borrow().values().any(|&oversized| oversized)
     }
 
     /// Is `n`, or does it hold, a placed file that draws past its box?

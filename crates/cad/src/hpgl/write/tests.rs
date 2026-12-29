@@ -908,9 +908,9 @@ fn place_in_box(d: &mut Document, key: &str, x: f64, file: Document, art: Vec<No
     Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
 }
 
-/// An oversized placed file gives a warning even when its box is off the plot, whether placed directly
-/// or in a plain group. It leaves the generation budget for the other files, whose measured art
-/// determines whether they are plotted.
+/// An oversized placed file gives a warning even when its box is off the plot, whether placed directly,
+/// in a plain group, or in a symbol instance. It leaves the generation budget for the other files,
+/// whose measured art determines whether they are plotted.
 #[test]
 fn a_placed_file_with_too_many_objects_leaves_the_others_in_the_plot() {
     let lines = |d: &mut Document, key: &str, x: f64, count: usize| {
@@ -920,10 +920,19 @@ fn a_placed_file_with_too_many_objects_leaves_the_others_in_the_plot() {
     };
     let alone = doc_with(|d| vec![lines(d, "on by itself", -35.0, 600)]);
     let want = plot(&alone, &opts(&alone));
-    for (case, grouped) in [("direct", false), ("plain group", true)] {
+    type Holder = fn(&mut Document, Node) -> Node;
+    let cases: [(&str, Holder); 3] = [
+        ("direct", |_, n| n),
+        ("plain group", |d, n| Node::group(d.alloc_id(), vec![Arc::new(n)])),
+        ("symbol", |d, n| {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "holder".into(), art: Arc::new(n) });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "holder".into(), xf: Affine::IDENTITY })
+        }),
+    ];
+    for (case, holder) in cases {
         let d = doc_with(|d| {
             let large = lines(d, "too many", -35.0, 1_100);
-            let large = if grouped { Node::group(d.alloc_id(), vec![Arc::new(large)]) } else { large };
+            let large = holder(d, large);
             vec![lines(d, "first off", -535.0, 600), large, lines(d, "second off", -535.0, 600), lines(d, "on", -35.0, 600)]
         });
         let out = plot(&d, &opts(&d));

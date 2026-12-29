@@ -13,7 +13,7 @@ use super::reader::{Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption};
 use crate::EngineError;
 use crate::cmd::links::LinkBase;
-use crate::cmd::place::document::{full_documents, measured_full};
+use crate::cmd::place::document::measured_full;
 
 const C: &str = "document.export";
 
@@ -124,13 +124,11 @@ pub fn check(doc: &Document, p: &Value, base: LinkBase<'_>) -> std::result::Resu
 }
 
 /// The pen table an export of `doc` with the options and artboard choice in `p`, and no `pens`,
-/// uses: pen 1's color first, as `#rrggbb` colors. The files of links are looked for from `base`, as
-/// the export does. Empty when nothing is plotted; an error when the options or the artboard choice
-/// are refused.
+/// uses: pen 1's color first, as `#rrggbb` colors. Placed documents are resolved from `base`, as in
+/// the export. Linked images are not opened. Empty when nothing is plotted; an error when the
+/// options or the artboard choice are refused.
 pub fn automatic_pens(doc: &Document, p: &Value, base: LinkBase<'_>) -> std::result::Result<Vec<String>, String> {
-    let (full, _) = full_documents(doc, base);
-    let _reads = full.use_prepared_placed_reads();
-    used_pens(&full, p).map(|(pens, _)| pens).map_err(|e| e.to_string())
+    measured_full(doc, base, |full| used_pens(full, p)).map(|(pens, _)| pens).map_err(|e| e.to_string())
 }
 
 /// [`automatic_pens`] of `doc`, whose links have their files back, and whether the art has more colors
