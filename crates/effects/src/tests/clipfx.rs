@@ -3197,6 +3197,44 @@ fn crop_marks_of_clipping_pieces_go_around_reshaped_fills_and_group_strokes() {
     }
 }
 
+#[test]
+fn crop_marks_beside_drawn_strokes_turn_about_the_drawn_pieces() {
+    let d = Document::new(800.0, 800.0);
+    let square = |id: u64, x: f64, look: Appearance| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), look);
+    let clip = |offset_fill: bool| {
+        let mut fill = Appearance::basic(blue(), Paint::None, 0.0);
+        if offset_fill {
+            let item = fill.items.iter_mut().find(|i| i.is_fill()).expect("the square has a fill");
+            item.effects_mut().push(fx("path.offsetPath", json!({"offset": 30})));
+        }
+        let filled = square(4, 0.0, fill);
+        let stroked = square(5, 120.0, Appearance::basic(Paint::None, green(), 4.0));
+        let mut group = Node::group(NodeId(3), vec![Arc::new(filled), Arc::new(stroked)]);
+        group.extras_mut().clip_pieces = true;
+        group.appearance.effects =
+            vec![fx("distort.transform", json!({"rotate": 90, "reference": 4, "moveH": 300, "copies": 1})), fx(crate::CROP_MARKS, json!({}))];
+        group
+    };
+    let marks_bounds = |n: &Node| {
+        let art = crate::crop_marks_art(Some(&d), n).expect("the group produces crop marks");
+        let [_, marks] = art.children().expect("the crop marks art is a group").as_slice() else {
+            panic!("the crop marks group contains the object and its marks");
+        };
+        marks.geometric_bounds().expect("the crop marks have geometric bounds")
+    };
+    let plain = clip(false);
+    let offset = clip(true);
+    let beside_strokes = |n: &Node| marks_bounds(&n.clip_paint().stroke.expect("the clip group draws a stroke"));
+    let alone = |n: &Node| marks_bounds(&n.clip_crop_marks().expect("the clip group provides standalone crop marks"));
+    let (plain_beside, offset_beside) = (beside_strokes(&plain), beside_strokes(&offset));
+    assert!(
+        near_rect(plain_beside, offset_beside),
+        "offsetting the hidden fill keeps the marks beside the drawn stroke in place: {plain_beside:?} and {offset_beside:?}"
+    );
+    let (plain_alone, offset_alone) = (alone(&plain), alone(&offset));
+    assert!(!near_rect(plain_alone, offset_alone), "offsetting the hidden fill changes the standalone marks: {plain_alone:?} and {offset_alone:?}");
+}
+
 /// A group of clipping pieces shows its fill and strokes while the pieces have a region in common. Apart,
 /// it shows its Crop Marks alone, or nothing.
 #[test]
