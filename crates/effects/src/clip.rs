@@ -1324,20 +1324,7 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
         *r = rule;
     }
     if let Some(whole) = whole {
-        // Reshape the overlap once, using all the pieces for the reference boxes. The resulting
-        // group of copies clips by their union.
-        p.extras_mut().measured_as = Some(crate::group::measured_members_as_drawn(None, whole));
-        // Geometry effects read the group's stroke settings from a temporary hidden stroke.
-        if crate::reshape::keeps_strokes(&n.appearance.effects)
-            && let Some(stroke) = crate::GeomContext::of(n).stroke
-        {
-            p.appearance.items.push(crate::reshape::hidden_stroke(stroke));
-        }
-        crate::reshape::reshape_leaves(&mut p, &crate::reshape::geometry_effects(n), &n.appearance.effects, None);
-        crate::reshape::for_each_leaf(&mut p, &mut |piece| {
-            piece.appearance.items.clear();
-            piece.appearance.contents_index = None;
-        });
+        reshape_overlap(&mut p, n, whole);
     }
     p.visible = n.visible;
     p.set_clipping_path(n.is_clipping_path());
@@ -1346,6 +1333,26 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     }
     let _ = p.take_text_wrap(n);
     Some(p)
+}
+
+/// Apply the geometry effects of `n`, a group that clips by the overlap of its pieces, to `p`, that
+/// overlap, with the reference boxes that they have for `whole`, the group with all its pieces. The group
+/// of copies that a Transform effect makes of `p` clips by their union.
+fn reshape_overlap(p: &mut Node, n: &Node, whole: &Node) {
+    p.extras_mut().measured_as = Some(crate::group::measured_members_as_drawn(None, whole));
+    // Geometry effects read the group's stroke settings from a temporary hidden stroke.
+    if crate::reshape::keeps_strokes(&n.appearance.effects)
+        && let Some(stroke) = crate::GeomContext::of(n).stroke
+    {
+        p.appearance.items.push(crate::reshape::hidden_stroke(stroke));
+    }
+    crate::reshape::reshape_leaves(p, &crate::reshape::geometry_effects(n), &n.appearance.effects, None);
+    // It is still there when no effect ran.
+    crate::reshape::MeasuredArt::take(p);
+    crate::reshape::for_each_leaf(p, &mut |piece| {
+        piece.appearance.items.clear();
+        piece.appearance.contents_index = None;
+    });
 }
 
 /// Clipping type `cur`, `n` with the effects of its members applied, as the glyphs it clips by after the

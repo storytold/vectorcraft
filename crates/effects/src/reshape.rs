@@ -9305,8 +9305,9 @@ fn reshape_linked_leaves(
         let Some(bounds) = measure(art) else { break };
         let index = owner.iter().position(|x| std::ptr::eq(x, *e));
         let as_listed: &Effect = index.and_then(|i| applied.get(i)).unwrap_or(e);
-        let (bounds, params) =
-            measured.reference(&applied, as_listed, seed, doc).unwrap_or_else(|| (bounds, params_on(&applied, as_listed, art, seed, measure)));
+        let (bounds, params) = measured
+            .reference(&applied, as_listed, seed, doc, letters_box)
+            .unwrap_or_else(|| (bounds, params_on(&applied, as_listed, art, seed, measure)));
         // Where a live-effect plug-in sits, which it is listed by when it is deferred.
         let effect = index.or_else(|| listed.iter().position(|x| std::ptr::eq(*x, *e)));
         // Its index when it is a Transform effect that moves the art once.
@@ -9317,6 +9318,7 @@ fn reshape_linked_leaves(
         // Art with linked masks keeps its shape under an effect that a mask in it could not take
         // as the art it masks did, so no mask is left apart from its art.
         let before = masked.then(|| (art.clone(), used, crate::member_images::places_counted()));
+        let before_copies = measured.before_copies(e, art);
         let ran = step.run(art, max, &mut used, copy_whole || pieces, Some(&mut warped), None, 0);
         pieces = pieces || (!copy_whole && works_on_art(e) && pieces_copy_whole(art));
         if !ran.complete()
@@ -9350,6 +9352,7 @@ fn reshape_linked_leaves(
             whole.skip(i);
         } else if i + 1 < fx.len() {
             measured.follow(e, &applied, doc);
+            measured.keep_with_equal_copies(before_copies, art);
         }
         if let Some(carry) = ran.whole {
             whole.push(carry);
@@ -9392,11 +9395,40 @@ impl MeasuredArt {
         }
     }
 
-    /// The reference box and the params of effect `e` of `list` ([`params_on`]). `None` without the art or
-    /// when it is empty.
-    fn reference(&self, list: &[Effect], e: &Effect, seed: u64, doc: Option<&Document>) -> Option<(Rect, serde_json::Value)> {
+    /// Is there art to measure in place of the group's own?
+    pub(crate) fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// The anchors in `drawn` and in the art ([`path_anchors`]) before `e` runs on them. `None` without the
+    /// art or when `e` makes no copies.
+    pub(crate) fn before_copies(&self, e: &Effect, drawn: &Node) -> Option<(u128, u128)> {
+        let whole = self.0.as_deref().filter(|_| crate::raster::holds_back(e))?;
+        Some((path_anchors(drawn), path_anchors(whole)))
+    }
+
+    /// Drops the art when the effect that ran since `before` ([`Self::before_copies`]) made another number
+    /// of copies of it than of `drawn`: a limit on copies can stop at one of them earlier. The effects after
+    /// it then use the bounds of `drawn`.
+    pub(crate) fn keep_with_equal_copies(&mut self, before: Option<(u128, u128)>, drawn: &Node) {
+        if let Some((drawn_before, whole_before)) = before
+            && let Some(whole) = self.0.as_deref()
+            // Each copy adds the anchors of the art once more.
+            && path_anchors(drawn).saturating_mul(whole_before) != path_anchors(whole).saturating_mul(drawn_before)
+        {
+            self.0 = None;
+        }
+    }
+
+    /// The reference box and the params of effect `e` of `list` ([`params_on`]), measured as
+    /// [`reshape_linked_leaves`] measures the drawn art. `None` without the art or when it is empty.
+    fn reference(&self, list: &[Effect], e: &Effect, seed: u64, doc: Option<&Document>, letters_box: bool) -> Option<(Rect, serde_json::Value)> {
         let whole = self.0.as_deref()?;
-        let measure = |n: &Node| WarpedImages::new().bounds(doc, n);
+        let measure = |n: &Node| {
+            let warped = WarpedImages::new();
+            let letters = if letters_box { letter_bounds(n, |letters| warped.bounds(doc, letters)) } else { None };
+            letters.or_else(|| warped.reference_bounds(doc, n))
+        };
         let bounds = measure(whole)?;
         Some((bounds, params_on(list, e, whole, seed, measure)))
     }
@@ -9407,6 +9439,18 @@ impl MeasuredArt {
             crate::marks::outside_copy_room(|| reshape_leaves(Arc::make_mut(whole), &[e], owner, doc));
         }
     }
+}
+
+/// The anchors of the paths in `n`, which each copy that a Transform effect makes of all of them adds once
+/// more. Guides are not copied and do not count.
+fn path_anchors(n: &Node) -> u128 {
+    let mut anchors = 0u128;
+    n.walk(&mut |c| {
+        if let NodeKind::Path { path, guide: false, .. } = &c.kind {
+            anchors = anchors.saturating_add(path.anchor_count() as u128);
+        }
+    });
+    anchors
 }
 
 /// Mark each object with a linked mask that [`each_linked_mask`] reaches in `n` with

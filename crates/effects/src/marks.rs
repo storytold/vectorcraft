@@ -522,6 +522,23 @@ pub fn remove_measured_paint(n: &mut Node) {
     }
 }
 
+/// Remove from the groups in `n` the copies whose bounds their effects use
+/// ([`vectorcraft_doc::NodeExtras::measured_as`]), for art that becomes objects of a document: the
+/// objects can be edited, and those copies would stay as they were.
+pub fn remove_measured_groups(n: &mut Node) {
+    fn holds(n: &Node) -> bool {
+        n.extras().measured_as.is_some() || n.children().into_iter().flatten().any(|c| holds(c))
+    }
+    if n.extras().measured_as.is_some() {
+        n.extras_mut().measured_as = None;
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        if holds(child) {
+            remove_measured_groups(Arc::make_mut(child));
+        }
+    }
+}
+
 /// The art of an object with Crop Marks: a group (with the object's id, name and transparency) of
 /// the object itself, without the effect, and the marks around its visual bounds (the last Crop
 /// Marks effect's style). Marks listed after a Transform effect that makes copies go around all the

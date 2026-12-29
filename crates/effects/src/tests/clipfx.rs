@@ -3341,10 +3341,13 @@ fn crop_marks_of_clipping_pieces_go_around_reshaped_fills_and_group_strokes() {
 fn effects_on_clipping_pieces_place_the_region_the_fills_and_the_strokes_alike() {
     let d = Document::new(800.0, 800.0);
     let square = |id: u64, x: f64, look: Appearance| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), look);
+    // Each piece has one row, as those that effects leave: the fills hold one square, the strokes the other.
     let mut wide = Appearance::basic(blue(), Paint::None, 0.0);
+    wide.items.retain(|i| i.is_fill());
     wide.effects = vec![fx("path.offsetPath", json!({"offset": 30}))];
-    let pieces =
-        Node::group(NodeId(3), vec![Arc::new(square(4, 0.0, wide)), Arc::new(square(5, 120.0, Appearance::basic(Paint::None, green(), 4.0)))]);
+    let mut lined = Appearance::basic(Paint::None, green(), 4.0);
+    lined.items.retain(|i| !i.is_fill());
+    let pieces = Node::group(NodeId(3), vec![Arc::new(square(4, 0.0, wide)), Arc::new(square(5, 120.0, lined))]);
     let turned = || fx("distort.transform", json!({"rotate": 90, "reference": 4, "moveH": 300, "copies": 1}));
     let halved = fx("distort.transform", json!({"scaleH": 50, "reference": 0}));
     let marks = || fx(crate::CROP_MARKS, json!({}));
@@ -3358,6 +3361,8 @@ fn effects_on_clipping_pieces_place_the_region_the_fills_and_the_strokes_alike()
                 found.extend(c.geometric_bounds());
             }
         });
+        // The copies of one path are listed after it, and those of a group before it.
+        found.sort_by(|a, b| a.x0.total_cmp(&b.x0));
         found
     };
     let same = |a: &[Rect], b: &[Rect]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| near_rect(*a, *b));
@@ -3389,6 +3394,43 @@ fn effects_on_clipping_pieces_place_the_region_the_fills_and_the_strokes_alike()
             let region = bounds(&clip);
             assert!(near_rect(region, all), "{what}, nested: {nested}, the region: {region:?}, not {all:?}");
         }
+    }
+}
+
+/// The effects after a Transform effect that makes copies use the bounds of all the clipping pieces while
+/// a limit on copies leaves as many of the drawn pieces as of all of them, and otherwise the bounds of the
+/// drawn pieces.
+#[test]
+fn effects_after_limited_copies_of_clipping_pieces_use_what_is_drawn() {
+    let square = |id: u64, x: f64, fill: bool| {
+        let mut look = Appearance::basic(blue(), green(), 4.0);
+        look.items.retain(|i| i.is_fill() == fill);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), look))
+    };
+    let effects = vec![
+        fx("distort.transform", json!({"moveH": 300, "reference": 4, "copies": 2})),
+        fx("distort.transform", json!({"scaleH": 50, "reference": 4})),
+    ];
+    let mut clip = Node::group(NodeId(3), vec![square(4, 0.0, true), square(5, 120.0, false)]);
+    clip.extras_mut().clip_pieces = true;
+    clip.appearance.effects = effects.clone();
+    let strokes = clip.clip_paint().stroke.expect("a piece has a stroke");
+    let listed: Vec<&Effect> = effects.iter().collect();
+    // Room for all the copies, for none, and for one copy of the drawn square, which has 4 anchors: the
+    // squares are half as wide about the center of 0..820, 0..220 and 120..520.
+    for (room, expected) in [(1000, vec![265.0, 415.0, 565.0]), (0, vec![115.0]), (4, vec![220.0, 370.0])] {
+        let mut art = strokes.clone();
+        vectorcraft_doc::live::with_copy_room(room, || crate::reshape::reshape_leaves(&mut art, &listed, &effects, None));
+        let mut found = vec![];
+        art.walk(&mut |c| {
+            if matches!(c.kind, NodeKind::Path { .. }) {
+                found.extend(c.geometric_bounds());
+            }
+        });
+        found.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let wanted: Vec<Rect> = expected.into_iter().map(|x| Rect::new(x, 0.0, x + 50.0, 100.0)).collect();
+        assert_eq!(found.len(), wanted.len(), "room for {room} anchors: {found:?}, not {wanted:?}");
+        assert!(found.iter().zip(&wanted).all(|(a, b)| near_rect(*a, *b)), "room for {room} anchors: {found:?}, not {wanted:?}");
     }
 }
 

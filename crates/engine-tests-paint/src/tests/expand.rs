@@ -1828,8 +1828,8 @@ fn a_painted_clipping_piece_selected_on_its_own_keeps_its_paint() {
 }
 
 /// Expand Appearance of a clip group whose clipping pieces are a filled and a stroked square, with Crop
-/// Marks that each copy carries: the marks of both copies go around the filled square too, and none of
-/// the hidden fills that place them is left.
+/// Marks that each copy carries: the marks of both copies go around the filled square as the Offset Path
+/// effect of its fill widens it, and none of the hidden fills that place them is left.
 #[test]
 fn expanded_clipping_pieces_keep_their_crop_marks_without_the_fills_that_place_them() {
     let mut s = session();
@@ -1841,11 +1841,15 @@ fn expanded_clipping_pieces_keep_their_crop_marks_without_the_fills_that_place_t
     run(&mut s, "object.move", json!({"dx": 40, "dy": 0}));
     let group = s
         .edit("Clip by painted pieces", |d, _| {
+            let widen = vectorcraft_render::effects::new_effect("path.offsetPath", &json!({"offset": 20})).unwrap();
+            for item in d.node_mut(filled).unwrap().appearance.items.iter_mut().filter(|i| i.is_fill()) {
+                item.effects_mut().push(widen.clone());
+            }
             let mask = d.alloc_id();
             d.wrap(&[filled, stroked], |children| {
                 let mut n = Node::group(mask, children);
                 n.extras_mut().clip_pieces = true;
-                for (id, params) in [("cropMarks", json!({})), ("distort.transform", json!({"moveV": 300, "copies": 1}))] {
+                for (id, params) in [("cropMarks", json!({})), ("distort.transform", json!({"rotate": 90, "moveV": 300, "copies": 1}))] {
                     n.appearance.effects.push(vectorcraft_render::effects::new_effect(id, &params).unwrap());
                 }
                 n
@@ -1866,11 +1870,13 @@ fn expanded_clipping_pieces_keep_their_crop_marks_without_the_fills_that_place_t
             hidden += n.appearance.items.iter().filter(|i| i.measure_for_marks()).count();
         });
     }
-    let [low, high] = marks.as_slice() else { panic!("the marks of both copies: {marks:?}") };
-    assert!((low.width() - high.width()).abs() < 0.5 && ((low.y0 - high.y0).abs() - 300.0).abs() < 0.5, "{low:?} {high:?}");
-    // The fill is 50..150 across and the 4 pt stroke 88..192, and both are within 48..152 down.
-    let wider = low.width() - low.height();
-    assert!((wider - 38.0).abs() < 1.0, "the marks go around both squares: {low:?}");
+    marks.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+    let [first, turned] = marks.as_slice() else { panic!("the marks of both copies: {marks:?}") };
+    // The wider fill is 30..170 across and the 4 pt stroke 88..192, and both are within 30..170 down.
+    let wider = first.width() - first.height();
+    assert!((wider - 22.0).abs() < 1.0, "the marks go around both squares: {first:?}");
+    assert!((turned.height() - first.width()).abs() < 1.0 && (turned.width() - first.height()).abs() < 1.0, "{first:?} {turned:?}");
+    assert!((turned.center().y - first.center().y - 300.0).abs() < 2.0, "{first:?} {turned:?}");
     assert_eq!(hidden, 0, "no hidden fill is left");
 }
 

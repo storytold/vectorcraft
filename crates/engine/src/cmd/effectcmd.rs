@@ -2374,7 +2374,8 @@ impl AppearanceSkip {
 /// With `splits`, its own fill and stroke shadows and outer glows become images. Return an
 /// error when those pieces cannot finish expanding, or when a partially expanded member
 /// still holds a random Transform effect that renumbering would give a different seed. The hidden
-/// fills and strokes that were in `m` to place its Crop Marks are left out.
+/// fills and strokes that were in `m` to place its Crop Marks, and the copies of its groups whose bounds
+/// the effects of those groups use, are left out.
 fn expand_pieces(
     d: &mut Document,
     m: &mut Node,
@@ -2385,6 +2386,7 @@ fn expand_pieces(
     raster: &mut RasterBudget,
 ) -> std::result::Result<std::collections::HashMap<NodeId, Vec<Listed>>, OverBudget> {
     effects::remove_measured_paint(m);
+    effects::remove_measured_groups(m);
     let id = m.id;
     let mut seen = std::collections::HashSet::from([id]);
     let mut expanded = std::collections::HashMap::new();

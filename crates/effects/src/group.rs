@@ -4023,16 +4023,23 @@ fn closed_shapes(doc: Option<&Document>, n: &Node, mut m: Node) -> Vec<(PathData
     // that draws the members.
     let mut ran = n.appearance.effects.clone();
     let mut measured = MeasuredArt::take(&mut m);
+    // With art to measure, each effect that makes copies runs apart, so that its copies can be counted.
+    let counted = measured.is_some();
+    let apart = |e: &vectorcraft_doc::Effect| counted && crate::raster::holds_back(e);
     let mut reshape = |m: &mut Node, fx: &[&vectorcraft_doc::Effect]| {
         let place = |e: &&vectorcraft_doc::Effect| n.appearance.effects.iter().position(|x| std::ptr::eq(x, *e));
-        let places: Vec<usize> = fx.iter().filter_map(place).collect();
-        let fx: Vec<_> = places.iter().filter_map(|&i| ran.get(i)).collect();
-        measured.lend(m);
-        let carry = crate::reshape::reshape_leaves_carrying(m, &fx, &ran, doc);
-        carry.hide_skipped(&mut ran);
-        // The Transform effects left out are hidden now.
-        for e in places.iter().filter_map(|&i| ran.get(i)).filter(|e| e.visible) {
-            measured.follow(e, &ran, doc);
+        for fx in fx.chunk_by(|a, b| !apart(a) && !apart(b)) {
+            let places: Vec<usize> = fx.iter().filter_map(place).collect();
+            let fx: Vec<_> = places.iter().filter_map(|&i| ran.get(i)).collect();
+            measured.lend(m);
+            let before = fx.first().and_then(|e| measured.before_copies(e, m));
+            let carry = crate::reshape::reshape_leaves_carrying(m, &fx, &ran, doc);
+            carry.hide_skipped(&mut ran);
+            // The Transform effects left out are hidden now.
+            for e in places.iter().filter_map(|&i| ran.get(i)).filter(|e| e.visible) {
+                measured.follow(e, &ran, doc);
+            }
+            measured.keep_with_equal_copies(before, m);
         }
     };
     reshape(&mut m, before);
@@ -4841,6 +4848,7 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
 pub(crate) fn measured_members_as_drawn(doc: Option<&Document>, whole: &Node) -> Arc<Node> {
     Arc::new(crate::marks::outside_copy_room(|| {
         let mut art = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, whole));
+        crate::reshape::restore_clip_appearance(&mut art);
         counting_own_members(|| draw_members(doc, &mut art, true));
         art
     }))
