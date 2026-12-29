@@ -11,6 +11,7 @@ use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind, OpacityMask};
 
+use crate::export::CMYK_KEPT_BESIDE_SPOT;
 use crate::*;
 
 /// A document of `mode` with a rectangle filled with each of `fills`, side by side.
@@ -872,18 +873,49 @@ fn spot_gradients_to_rgb_and_lab_stops_keep_the_ink() {
     }
 }
 
-/// A CMYK stop beside a spot ink keeps its own inks when the export converts colors to RGB.
+/// A CMYK stop beside a spot ink keeps its own inks when the export converts colors to RGB, with a
+/// warning. A stop of paper white has no ink to convert, a gray one is black ink with any destination,
+/// and nothing is converted without a destination.
 #[test]
 fn spot_gradients_to_cmyk_stops_keep_the_inks_with_an_rgb_destination() {
     let cyan = Color::cmyk(0.6, 0.0, 0.0, 0.0);
+    let to_rgb = json!({"output": {"conversion": "destination", "destination": SRGB}});
+    let reported = |warnings: &[String]| warnings.iter().filter(|w| *w == CMYK_KEPT_BESIDE_SPOT).count();
     for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
         for perceptual in [false, true] {
-            let (text, warnings) = gold_to(mode, cyan, perceptual, json!({"output": {"conversion": "destination", "destination": SRGB}}));
+            let (text, warnings) = gold_to(mode, cyan, perceptual, to_rgb.clone());
             let what = format!("{mode:?}, perceptual {perceptual}");
             assert!(text.contains("[/DeviceN[/Cyan/Gold]") && !text.contains("/Subtype/Image"), "{what}: {text}");
             assert!(has_tints(&text, "/C1", &[0.6, 0.0]), "{what}: {text}");
             assert!(!warnings.iter().any(|w| w.contains(SEPARATED)), "{what}: {warnings:?}");
+            assert_eq!(reported(&warnings), 1, "{what}: {warnings:?}");
+            let (_, warnings) = gold_to(mode, Color::cmyk(0.0, 0.0, 0.0, 0.0), perceptual, to_rgb.clone());
+            assert_eq!(reported(&warnings), 0, "{what}, to paper: {warnings:?}");
+            let (text, warnings) = gold_to(mode, Color::gray(0.5), perceptual, to_rgb.clone());
+            assert!(text.contains("[/DeviceN[/Black/Gold]") && has_tints(&text, "/C1", &[0.5, 0.0]), "{what}, to gray: {text}");
+            assert_eq!(reported(&warnings), 0, "{what}, to gray: {warnings:?}");
+            let (_, warnings) = gold_to(mode, cyan, perceptual, json!({}));
+            assert_eq!(reported(&warnings), 0, "{what}, not converted: {warnings:?}");
         }
+    }
+}
+
+/// The process plates that a spot stop prints with its tint stay as they are when the export converts
+/// colors to RGB, with the same warning. Plates without ink give none.
+#[test]
+fn the_process_plates_of_a_spot_stop_stay_with_an_rgb_destination() {
+    for (plates, count) in [([0.1, 0.2, 0.3, 0.4], 1), ([0.0; 4], 0)] {
+        let mut d = doc(ColorMode::Cmyk, &[]);
+        d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+        let stops = vec![GradientStop { plates: Some(plates), ..gold_stop(0.0, 0.6) }, gold_stop(1.0, 1.0)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let l = d.layers[0].id;
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
+        d.insert(Some(l), 0, n).unwrap();
+        let r = pdf(&d, json!({"output": {"conversion": "destination", "destination": SRGB}}));
+        let text = String::from_utf8_lossy(&r.bytes).into_owned();
+        assert_eq!(has_tints(&text, "/C0", &[0.1, 0.2, 0.3, 0.4, 0.6]), count == 1, "{plates:?}: {text}");
+        assert_eq!(r.warnings.iter().filter(|w| *w == CMYK_KEPT_BESIDE_SPOT).count(), count, "{plates:?}: {:?}", r.warnings);
     }
 }
 
