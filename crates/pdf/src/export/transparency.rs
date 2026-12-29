@@ -526,7 +526,7 @@ impl<'s, 'a> Search<'s, 'a> {
                     _ => true,
                 };
         }
-        if (self.sought != Sought::Transparency && isolates(&self.ex.symbols, n)) || !draws_art(n) {
+        if (self.sought != Sought::Transparency && self.keeps_apart(n)) || !draws_art(n) {
             return false;
         }
         let inside = at.inside();
@@ -598,11 +598,16 @@ impl<'s, 'a> Search<'s, 'a> {
             // The art of symbols is searched where it is drawn ([`Self::relocated`]).
             Sought::Blending => own_blending(&self.ex.symbols, n),
             Sought::Mixing => {
-                let symbols = &self.ex.symbols;
-                own_blending(symbols, n)
-                    || (!draws_members(n) && if isolates(symbols, n) { n.opacity >= 1.0 && self.overprints_whole(n) } else { self.overprints(n) })
+                own_blending(&self.ex.symbols, n)
+                    || (!draws_members(n) && if self.keeps_apart(n) { n.opacity >= 1.0 && self.overprints_whole(n) } else { self.overprints(n) })
             }
         }
+    }
+
+    /// Whether what is sought inside the object stays inside it. In a PDF 1.3 file, which has no
+    /// transparency groups, paint in an object that isolates blending overprints the art below the object.
+    fn keeps_apart(&self, n: &Node) -> bool {
+        isolates(&self.ex.symbols, n) && !(self.ex.pdf13 && self.sought == Sought::Mixing)
     }
 
     /// Whether the object is an image that overprints as a whole in the file.
