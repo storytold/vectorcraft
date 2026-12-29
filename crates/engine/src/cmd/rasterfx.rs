@@ -2434,8 +2434,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let src = baked.as_ref().unwrap_or(doc);
     let mut out = src.clone();
     // The images can reach past the art of a symbol, or fall short of it. Type that shows the symbol
-    // inline keeps its layout. The art of placed files is mounted by now, and only staging, which
-    // keeps the sizes itself, has changed the art of symbols.
+    // inline keeps its layout. The art of placed files is mounted by now, and only sizing and staging,
+    // which keep the sizes themselves, have changed the art of symbols.
     out.keep_inline_sizes_of(src);
     inks_for(&mut out, which);
     report.knocked_out = doc.page_knockout;

@@ -24,8 +24,12 @@ pub(super) const OPTIONS: &[FormatOption] = &[super::ARTBOARD, super::ARTBOARDS,
 /// Encode `doc` as `kind`: the chosen artboard (default the first), or with `use_artboards` one
 /// picture per chosen artboard (default all).
 pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, kind: Kind) -> Result<Encoded> {
-    let flatten = if kind == Kind::Emf { flatten_raster_effects_in_rgb } else { flatten_raster_effects_in_rgb_unclipped };
-    encode_flattening(doc, p, use_artboards, kind, flatten)
+    encode_flattening(doc, p, use_artboards, kind, flattener(kind))
+}
+
+/// What prepares the raster effects of a document for `kind`: a WMF or PICT can't clip art.
+fn flattener(kind: Kind) -> fn(&Document) -> (Option<Document>, LostImages) {
+    if kind == Kind::Emf { flatten_raster_effects_in_rgb } else { flatten_raster_effects_in_rgb_unclipped }
 }
 
 /// Checks whether the writer for `kind` accepts each region.
@@ -75,7 +79,7 @@ pub(super) fn encode_flattening(
             super::export::HiddenArtwork::Omitted,
             || flatten(doc),
             |_| None,
-            |d| flatten_raster_effects_in_rgb(d).0,
+            |d| flattener(kind)(d).0,
         );
         (prepared, lost) = (warnings, missed);
         vectorcraft_metafile::export_regions(flat.as_ref().unwrap_or(doc), &rects, kind)

@@ -73,6 +73,9 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
         anchors_left,
         cut: false,
     };
+    // A turned instance is measured by the turned box of its art, art that is turned already by its own
+    // outline: type that shows a symbol with such an instance inline keeps the size it had, and its layout.
+    sizing.out.keep_inline_sizes_of(doc);
     let mut changed = false;
     let mut all = |sizing: &mut Sizing, nodes: &[Arc<Node>]| {
         let sized = sizing.nodes(nodes);
