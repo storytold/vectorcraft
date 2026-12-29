@@ -57,7 +57,7 @@ pub use self::designs::{Designs, definition, pattern_placement};
 pub use self::inks::{EditingForm, series_patterns};
 pub(crate) use self::inks::{SeriesInks, place_as_kept};
 pub(crate) use self::labels::{CATEGORIES, LEGEND, PerKind, VALUES, drawn_styles};
-pub(crate) use self::marks::{DrawnPaint, Overprints, SeriesForm, SeriesMarks, SeriesStroke, keep_band_fill};
+pub(crate) use self::marks::{BandForm, DrawnPaint, Overprints, SeriesForm, SeriesMarks, SeriesStroke, keep_band_fill};
 pub(crate) use self::series::{MAX_CUSTOMIZATIONS, MAX_SWATCH_NAME, default_look, default_series_fill};
 use crate::ai_ops::{as_written, in_mode, paint_in_mode, plain_stroke};
 use crate::ps;
@@ -1190,6 +1190,7 @@ fn series_groups(
     let step = columns_per_series(g.kind);
     let mut tags = HashMap::new();
     let mut seen = vec![false; right.len()];
+    let cells = if g.filled_lines { g.cells() } else { vec![] };
     for c in children {
         let Some(s) = c.extras().series_index else { continue };
         let s = usize::try_from(s).ok()?;
@@ -1203,7 +1204,8 @@ fn series_groups(
         (as_drawn(c) && *c.appearance == Appearance::default() && !paths.is_empty()).then_some(())?;
         let design = draws_design(g, s);
         let inks = SeriesInks::of(paths.iter().map(|p| &**p), file_unit);
-        let mut marks = SeriesMarks::new(SeriesForm { line, bands: line && g.filled_lines, design }, cmyk.map(|_| 0.0));
+        let bands = BandForm::of(g, &cells, s);
+        let mut marks = SeriesMarks::new(SeriesForm { line, bands, design }, cmyk.map(|_| 0.0));
         for p in paths {
             as_drawn(p).then_some(())?;
             if design && matches!(p.kind, NodeKind::Group { .. }) {
@@ -1931,6 +1933,12 @@ pub mod sample {
         let stroked = |fill: &Paint| Appearance::basic(fill.clone(), blue.clone(), 2.0);
         let bare = |fill: &Paint| Appearance::basic(fill.clone(), Paint::None, 0.0);
         let bands = |fill: &Paint, mark: Appearance| repainted(one(), &|line| if line { band(fill) } else { mark.clone() });
+        // The two points are 60 pt apart on a level line, so the band is a square.
+        let mut level = one();
+        (level.line_width, level.categories) = (Some(60.0), vec!["Q1".into(), "Q2".into()]);
+        level.set_cells(vec![vec![Some(5.0)]; 2]);
+        let square_band = repainted(level, &|line| if line { band(&Paint::None) } else { bare(&default()) });
+        let unfilled_bands = SeriesPaint { band_fill: Some(Paint::None), ..SeriesPaint::default() };
         let blue_stroke = SeriesPaint { stroke: Some(blue.clone()), stroke_width: Some(2.0), ..SeriesPaint::default() };
         let hollow = SeriesPaint { fill: Some(Paint::None), ..blue_stroke.clone() };
         let mut cases: Vec<_> = [("columns", GraphKind::Column), ("areas", GraphKind::Area), ("wedges", GraphKind::Pie)]
@@ -1960,7 +1968,8 @@ pub mod sample {
                 bands(&red, stroked(&default())),
                 SeriesPaint { band_fill: Some(red.clone()), ..blue_stroke.clone() },
             ),
-            ("bands without a fill", bands(&Paint::None, bare(&default())), SeriesPaint { band_fill: Some(Paint::None), ..SeriesPaint::default() }),
+            ("bands without a fill", bands(&Paint::None, bare(&default())), unfilled_bands.clone()),
+            ("a square band without a fill", square_band, unfilled_bands),
             ("bands and marks without a fill", bands(&Paint::None, stroked(&Paint::None)), hollow),
             ("bands with an overprinted outline", overprinted, SeriesPaint { fill: Some(red), band_overprint: Some(true), ..blue_stroke }),
         ]);
@@ -3184,8 +3193,9 @@ mod tests {
     #[test]
     fn what_a_series_keeps_for_its_bands_is_in_the_records_only_with_filled_lines() {
         let blue = Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
-        let overprinted = SeriesPaint { stroke: blue, stroke_width: Some(2.0), band_overprint: Some(true), ..SeriesPaint::default() };
-        let filled = SeriesPaint { band_fill: Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0))), ..SeriesPaint::default() };
+        let stroked = SeriesPaint { stroke: blue, stroke_width: Some(2.0), ..SeriesPaint::default() };
+        let overprinted = SeriesPaint { band_overprint: Some(true), ..stroked.clone() };
+        let filled = SeriesPaint { band_fill: Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0))), ..stroked };
         for (what, paint) in [("overprint", overprinted), ("fill", filled)] {
             let left_out = |filled_lines, first: Option<GraphKind>| {
                 let mut g = sample::spec(GraphKind::Line);
