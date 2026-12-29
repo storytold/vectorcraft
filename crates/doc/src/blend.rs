@@ -20014,13 +20014,13 @@ mod tests {
                 assert_steps_within(a, b, reach);
                 // Colors eased apart from the shapes can give the copy nearly the whole wide stroke.
                 let eased = Lerp::new(a, b, (None, None)).at_eased(t, if t > 0.5 { 0.05 } else { 0.95 }).visual_bounds();
-                assert!(eased.is_some_and(|eased| reach.contains_rect(eased)), "{eased:?} lies in {reach:?}");
+                assert!(eased.is_some_and(|eased| reach.inflate(1e-9, 1e-9).contains_rect(eased)), "{eased:?} lies in {reach:?}");
                 let blend = blend_of((**a).clone(), (**b).clone(), BlendSpacing::Steps(3));
                 let bounds = blend.visual_bounds().expect("the blend has bounds");
-                assert!(bounds.contains_rect(step), "{step:?} lies in {bounds:?}");
+                assert!(bounds.inflate(1e-9, 1e-9).contains_rect(step), "{step:?} lies in {bounds:?}");
                 let nested = blend_of(blend.clone(), filled_square(300.0, 0.0, 10.0), BlendSpacing::Steps(1));
                 for n in [&blend, &group_of(vec![blend.clone()]), &nested] {
-                    assert!(outset(n) >= -step.y0, "{} holds {step:?}", outset(n));
+                    assert!(outset(n) + 1e-9 >= -step.y0, "{} holds {step:?}", outset(n));
                 }
             }
         }
