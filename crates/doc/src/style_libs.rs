@@ -46,15 +46,16 @@ impl StyleLibrary {
     }
 
     /// The document's styles `names` (empty: all of them, in panel order) as a library named
-    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with, whose
-    /// art keeps the document's links until [`Self::unlink_tiles`]. Its `brushes` are left empty for
-    /// the caller, which can read brush definitions, to fill in.
+    /// `name`, standing alone ([`GraphicStyle::standalone_with_inks`]) with the patterns they paint with,
+    /// whose art keeps the document's links until [`Self::unlink_tiles`]. Its `brushes` are left empty for
+    /// the caller, which can read brush definitions, to fill in. Call it with the document's color
+    /// settings active, which a gradient of two spot inks in a CMYK document separates with.
     pub fn from_document(d: &Document, names: &[String], name: String) -> Result<Self, String> {
         if let Some(n) = names.iter().find(|n| d.graphic_style(n).is_none()) {
             return Err(format!("no graphic style `{n}`"));
         }
-        let styles: Vec<GraphicStyle> =
-            d.graphic_styles.iter().filter(|g| names.is_empty() || names.contains(&g.name)).map(GraphicStyle::standalone).collect();
+        let picked = d.graphic_styles.iter().filter(|g| names.is_empty() || names.contains(&g.name));
+        let styles: Vec<GraphicStyle> = picked.map(|g| g.standalone_with_inks(Some(d))).collect();
         let mut patterns: Vec<PatternDef> = vec![];
         for p in styles.iter().flat_map(GraphicStyle::patterns) {
             if !patterns.iter().any(|x| x.name == p)
@@ -82,9 +83,15 @@ impl GraphicStyle {
 
     /// The style as a library holds it: no id, and its paints unlinked from swatches.
     pub fn standalone(&self) -> GraphicStyle {
+        self.standalone_with_inks(None)
+    }
+
+    /// [`Self::standalone`] for a style of `doc`: a gradient that shows two of its spot inks printed over each other
+    /// takes the in-between stops of that mix.
+    pub fn standalone_with_inks(&self, doc: Option<&Document>) -> GraphicStyle {
         let mut g = GraphicStyle { id: 0, ..self.clone() };
         for it in &mut g.appearance.items {
-            unlink_paint(it.paint_mut());
+            unlink_shown_paint(it.paint_mut(), doc, false);
         }
         g
     }
@@ -169,17 +176,25 @@ pub fn unlink_art(n: &mut Node) {
 /// in-between stops of that mix.
 pub fn unlink_art_with_inks(n: &mut Node, doc: Option<&Document>) {
     map_node_paints_in(n, &mut |p, in_mask| {
-        let mut plain = tile_spot_mix(p, doc, in_mask).unwrap_or_else(|| p.clone());
-        unlink_paint(&mut plain);
+        let mut plain = p.clone();
+        unlink_shown_paint(&mut plain, doc, in_mask);
         (plain != *p).then_some(plain)
     });
     unlink_recipe_paints(n, doc, false);
     drop_style_links(n);
 }
 
+/// Unlink `paint` ([`unlink_paint`]) as `doc` shows it, in an opacity mask when `in_mask` ([`spot_mix`]).
+fn unlink_shown_paint(paint: &mut Paint, doc: Option<&Document>, in_mask: bool) {
+    if let Some(shown) = spot_mix(paint, doc, in_mask) {
+        *paint = shown;
+    }
+    unlink_paint(paint);
+}
+
 /// `paint` as `doc` shows it when it is a gradient that mixes inks ([`crate::inks::shown_gradient_in`]); `None` when it
 /// shows as it is.
-fn tile_spot_mix(paint: &Paint, doc: Option<&Document>, in_mask: bool) -> Option<Paint> {
+fn spot_mix(paint: &Paint, doc: Option<&Document>, in_mask: bool) -> Option<Paint> {
     let Paint::Gradient(g) = paint else { return None };
     let gradient = crate::inks::shown_gradient_in(doc?, &g.gradient, in_mask)?;
     Some(Paint::Gradient(Box::new(GradientPaint { gradient, ..g.as_ref().clone() })))
@@ -193,10 +208,7 @@ fn unlink_recipe_paints(n: &mut Node, doc: Option<&Document>, in_mask: bool) {
         }
         if let Some(spec) = e.shaper.as_deref_mut() {
             for paint in spec.looks_mut().flat_map(|look| look.items.iter_mut()).map(AppearanceItem::paint_mut) {
-                if let Some(shown) = tile_spot_mix(paint, doc, in_mask) {
-                    *paint = shown;
-                }
-                unlink_paint(paint);
+                unlink_shown_paint(paint, doc, in_mask);
             }
         }
     }

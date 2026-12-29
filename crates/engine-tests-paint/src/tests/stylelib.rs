@@ -473,6 +473,78 @@ fn a_style_with_a_linked_pattern_tile_is_reused_and_comes_in_unlinked() {
     assert_eq!(tile, Paint::solid(ink.color().unwrap()));
 }
 
+/// A gradient between two spot inks, which are added to the document's swatches.
+fn two_ink_gradient(s: &mut Session) -> Paint {
+    let inks = [("Warm Ink", Color::rgb(1.0, 0.2, 0.0)), ("Cool Ink", Color::rgb(0.2, 0.6, 1.0))];
+    s.edit("Spot inks", |d, _| {
+        for (name, color) in inks {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        }
+        Ok(())
+    })
+    .unwrap();
+    let stops = inks
+        .into_iter()
+        .zip([0.0, 1.0])
+        .map(|((name, color), offset)| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color) })
+        .collect();
+    Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+}
+
+/// The stops of gradient paint `p`.
+fn stops(p: &Paint) -> Vec<GradientStop> {
+    let Paint::Gradient(g) = p else { panic!("a gradient") };
+    g.gradient.stops.clone()
+}
+
+/// A gradient between two spot inks in a style's own fill, or in the art of the brush it strokes with, keeps the colors
+/// of the inks printed over each other, without the links, in a library file and in a library loaded from the document.
+/// The document finds its own brush in the library again.
+#[test]
+fn a_style_library_fill_and_brush_keep_the_overlap_of_two_spot_inks() {
+    use vectorcraft_color::cms;
+    for mode in ["rgb", "cmyk"] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": mode}));
+        let paint = two_ink_gradient(&mut s);
+        let art = rect(&mut s, 0.0, 0.0, 40.0, 10.0);
+        run(&mut s, "brush.new", json!({"type": "art", "name": "Slab", "ids": [art.0]}));
+        let filled = rect(&mut s, 0.0, 20.0, 40.0, 40.0);
+        let inked = rect(&mut s, 0.0, 80.0, 40.0, 40.0);
+        run(&mut s, "brush.apply", json!({"ids": [inked.0], "name": "Slab"}));
+        s.edit("Gradient", |d, _| {
+            d.node_mut(filled).unwrap().appearance.set_fill(paint.clone());
+            let mut brushes = vectorcraft_brush::library(d);
+            brushes.iter_mut().find(|b| b.name == "Slab").unwrap().art_mut()[0].appearance.set_fill(paint.clone());
+            vectorcraft_brush::store(d, &brushes);
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "graphicStyle.new", json!({"name": "Filled", "id": filled.0}));
+        run(&mut s, "graphicStyle.new", json!({"name": "Inked", "id": inked.0}));
+        let d = doc(&s);
+        let colors = cms::for_document(d.color_profiles.rgb.as_deref(), d.color_profiles.cmyk.as_deref());
+        let mut shown = cms::with_active(colors, || vectorcraft_doc::inks::shown_paint(d, &paint).into_owned());
+        vectorcraft_doc::style_libs::unlink_paint(&mut shown);
+        let expected = stops(&shown);
+        assert!(expected.len() > stops(&paint).len(), "{mode}");
+
+        let file = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Filled", "Inked"], "name": "Kit"}))["data"].clone();
+        let document = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+        for source in [json!({"data": file, "name": "Kit.vcstyles"}), json!({"dataBase64": document, "name": "Inks.vectorcraft"})] {
+            let name = source["name"].clone();
+            let library = run(&mut s, "graphicStyle.loadLibrary", source)["library"].clone();
+            let (_, lib) = cmd::stylelib::library(&s, library.as_str().unwrap()).unwrap();
+            assert_eq!(stops(&lib.style("Filled").unwrap().appearance.fill_paint()), expected, "{mode}, {name}: the fill");
+            let brush = lib.brushes.iter().find(|b| b["name"] == "Slab").unwrap_or_else(|| panic!("{mode}, {name}: the brush"));
+            let brush = vectorcraft_brush::Brush::from_json(brush.clone()).unwrap();
+            assert_eq!(stops(&brush.art()[0].appearance.fill_paint()), expected, "{mode}, {name}: the brush");
+            let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Inked"}));
+            assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Inked"])), "{mode}, {name}");
+        }
+    }
+}
+
 /// A pattern tile with a gradient between two spot inks keeps, in a library loaded from its document, the colors of the
 /// inks printed over each other, without the links. The document finds its own tile again; another one takes the
 /// library's.
@@ -480,18 +552,8 @@ fn a_style_with_a_linked_pattern_tile_is_reused_and_comes_in_unlinked() {
 fn a_style_library_tile_keeps_the_overlap_of_two_spot_inks() {
     let mut s = session();
     add_pattern(&mut s, "Dots", 4.0);
-    let inks = [("Warm Ink", Color::rgb(1.0, 0.2, 0.0)), ("Cool Ink", Color::rgb(0.2, 0.6, 1.0))];
-    let stops = inks
-        .into_iter()
-        .zip([0.0, 1.0])
-        .map(|((name, color), offset)| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color) })
-        .collect();
-    let gradient = Gradient::new(GradientKind::Linear, stops);
-    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient.clone())));
-    s.edit("Spot inks", |d, _| {
-        for (name, color) in inks {
-            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
-        }
+    let paint = two_ink_gradient(&mut s);
+    s.edit("Tile", |d, _| {
         Arc::make_mut(&mut d.patterns[0].art[0]).appearance.set_fill(paint.clone());
         Ok(())
     })
@@ -504,9 +566,9 @@ fn a_style_library_tile_keeps_the_overlap_of_two_spot_inks() {
     let library = loaded["library"].as_str().unwrap();
     let (_, lib) = cmd::stylelib::library(&s, library).unwrap();
     let tile = lib.patterns[0].art[0].appearance.fill_paint();
-    let Paint::Gradient(shown) = &tile else { panic!("a gradient fill") };
-    assert!(shown.gradient.stops.len() > gradient.stops.len());
-    assert_eq!(shown.gradient.stops.iter().filter_map(|stop| stop.swatch.as_deref()).collect::<Vec<_>>(), [""; 0], "no links");
+    let shown = stops(&tile);
+    assert!(shown.len() > stops(&paint).len());
+    assert_eq!(shown.iter().filter_map(|stop| stop.swatch.as_deref()).collect::<Vec<_>>(), [""; 0], "no links");
     let mut expected = vectorcraft_doc::inks::shown_paint(doc(&s), &paint).into_owned();
     vectorcraft_doc::style_libs::unlink_paint(&mut expected);
     assert_eq!(tile, expected);
