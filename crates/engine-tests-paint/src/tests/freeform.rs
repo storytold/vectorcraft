@@ -763,6 +763,70 @@ fn connect_points_line_keeps_the_active_line_through_a_shared_point() {
         assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
         assert_eq!(points(&s, id), before, "{cmd} {p}");
     }
+    // With no point selected, `line: true` (with or without a line index) is refused and adds
+    // no loose point.
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": null}));
+    let before = points(&s, id);
+    for p in [json!({"at": [150.0, 150.0], "line": true, "lineIndex": 1}), json!({"at": [150.0, 150.0], "line": true})] {
+        assert!(s.execute("paint.freeform.addPoint", &p).is_err(), "{p}");
+        assert_eq!((points(&s, id), s.selected_freeform_point()), (before.clone(), None), "{p}");
+    }
+}
+
+/// Undoing a connection made by clicking a point selects the point the line started from, so the
+/// next click continues from it.
+#[test]
+fn undo_of_a_clicked_connection_selects_the_point_it_started_from() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b, c) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]), add(&mut s, [150.0, 180.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, x: f64, y: f64| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, x, y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, x, y), v).unwrap();
+    };
+    click(&mut s, 120.0, 120.0);
+    click(&mut s, 180.0, 120.0);
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    assert_eq!(s.selected_freeform_point(), Some(b));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(points(&s, id).lines, Vec::<Vec<usize>>::new());
+    assert_eq!(s.selected_freeform_point(), Some(a), "undo selects the point the connection started from");
+    click(&mut s, 150.0, 180.0);
+    assert_eq!(points(&s, id).lines, vec![vec![a, c]]);
+    assert_eq!(s.selected_freeform_point(), Some(c));
+}
+
+/// A command from outside the tool that deletes a point while a click joining it is held drops
+/// the press: its release connects nothing to the point that shifted into the deleted index.
+#[test]
+fn an_outside_delete_during_a_held_join_drops_the_press() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    add(&mut s, [150.0, 180.0]);
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    // Open a line from A.
+    s.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 120.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 120.0, 120.0), v).unwrap();
+    // Press on B: the join from A to B is prepared and A stays selected.
+    s.pointer(&PointerEvent::new(PointerKind::Down, 180.0, 120.0), v).unwrap();
+    assert_eq!(s.selected_freeform_point(), Some(a));
+    // Delete B from outside the tool while the button is held.
+    run(&mut s, "paint.freeform.deletePoint", json!({"index": b}));
+    assert_eq!(s.selected_freeform_point(), Some(a));
+    // Release: the dropped press dispatches no connection to the point now numbered B.
+    s.pointer(&PointerEvent::new(PointerKind::Up, 180.0, 120.0), v).unwrap();
+    assert_eq!(points(&s, id).lines, Vec::<Vec<usize>>::new());
+    assert_eq!(s.selected_freeform_point(), Some(a));
 }
 
 /// Split Line refuses a `t` that is not a number, and the point commands and the query a `stroke`

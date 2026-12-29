@@ -928,9 +928,24 @@ impl Tool for GradientTool {
         self.lines.mark_history_moved();
     }
 
+    /// An open line or a held press names freeform points and lines by index, which a command
+    /// from outside the tool can renumber ([`Self::after_command`]).
+    fn holds_numbered_points(&self) -> bool {
+        self.free.is_some() || self.lines.active()
+    }
+
+    /// A command from outside the tool may have changed the gradient a held press captured its
+    /// point and line indices on: drop the press so its release connects nothing stale. The
+    /// active line is checked against the gradient as well.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         if let Some(a) = FreeformAnnotator::of(cx) {
-            self.lines.sync(a.owner(cx), &a.freeform.lines);
+            let owner = a.owner(cx);
+            if self.free.as_ref().is_some_and(|g| !g.still_matches(&a, owner)) {
+                self.free = None;
+            }
+            self.lines.sync(owner, &a.freeform.lines);
+        } else if self.free.is_some() {
+            self.free = None;
         }
         vec![]
     }

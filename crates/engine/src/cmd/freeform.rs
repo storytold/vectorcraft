@@ -466,7 +466,10 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     let at = point_param(p, "at").ok_or_else(|| bad(C, "missing `at` [x, y]"))?;
     let join = match p.get("line") {
         None | Some(Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => s.freeform_point.filter(|(_, held)| *held == owner).map(|(i, _)| i),
+        Some(Value::Bool(true)) => match s.freeform_point.filter(|(_, held)| *held == owner) {
+            Some((i, _)) => Some(i),
+            None => return Err(bad(C, "`line: true` needs a selected point")),
+        },
         Some(_) => return Err(bad(C, "`line` must be true or false")),
     };
     let line_index = index_opt(p, "lineIndex", C)?;
@@ -489,8 +492,10 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(format!("no line {l} (the gradient has {})", f.lines.len()));
         }
         let i = f.add_point(pt);
-        if let Some(from) = join {
-            f.connect_on(from, i, line_index);
+        if let Some(from) = join
+            && f.connect_on(from, i, line_index).is_none()
+        {
+            return Err(format!("no point {from}"));
         }
         Ok(i)
     })?;
