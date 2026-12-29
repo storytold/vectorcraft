@@ -425,7 +425,7 @@ pub(super) fn inkscape_pages(xml: &roxmltree::Document, user: Affine) -> Option<
     (!pages.is_empty()).then_some(pages)
 }
 
-/// The most ruler guides read from a file's settings (untrusted input).
+/// The most ruler guides read from a file's settings for each chunk of the file (untrusted input).
 const MAX_GUIDES: usize = 10_000;
 
 /// A ruler guide our export kept in `<vectorcraft:settings>`: in document points, whether it was an
@@ -501,13 +501,13 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
         let pos = if vertical { p.x } else { p.y };
         (pos.is_finite() && pos.abs() <= vectorcraft_doc::MAX_COORD).then_some(Ok((g, vertical, pos, 0.0)))
     });
-    let mut guides = Vec::new();
+    let (mut guides, most) = (Vec::new(), crate::chunks::count(MAX_GUIDES));
     let (mut truncated, mut skipped_direction) = (false, false);
     for entry in valid {
         match entry {
             Err(()) => skipped_direction = true,
             Ok((g, vertical, pos, angle)) => {
-                if guides.len() == MAX_GUIDES {
+                if guides.len() == most {
                     truncated = true;
                 } else {
                     guides.push(SavedGuide {
@@ -528,7 +528,7 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
         }
     }
     if truncated {
-        warnings.push(format!("Only the first {MAX_GUIDES} valid ruler guides in the SVG settings were imported; additional guides were left out."));
+        warnings.push(format!("Only the first {most} valid ruler guides in the SVG settings were imported; additional guides were left out."));
     }
     if skipped_direction {
         warnings.push("Ruler guides that the root transform makes diagonal or collapses were left out.".into());
