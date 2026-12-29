@@ -524,7 +524,8 @@ pub fn remove_measured_paint(n: &mut Node) {
 
 /// Remove from the groups in `n` the copies whose bounds their effects use
 /// ([`vectorcraft_doc::NodeExtras::measured_as`]), for art that becomes objects of a document: the
-/// objects can be edited, and those copies would stay as they were.
+/// objects can be edited, and those copies would stay as they were. The effects that are to run on the
+/// art before that need the copies.
 pub fn remove_measured_groups(n: &mut Node) {
     fn holds(n: &Node) -> bool {
         n.extras().measured_as.is_some() || n.children().into_iter().flatten().any(|c| holds(c))

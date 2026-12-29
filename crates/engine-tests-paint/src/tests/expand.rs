@@ -1880,6 +1880,102 @@ fn expanded_clipping_pieces_keep_their_crop_marks_without_the_fills_that_place_t
     assert_eq!(hidden, 0, "no hidden fill is left");
 }
 
+/// Clips `art` by a group of clipping pieces with a 1 pt stroke of its own. A group in it holds `pieces`
+/// and has a Transform effect with a copy turned by 90°. Returns the clip group and the clipping path.
+fn clip_by_turned_pieces(s: &mut Session, pieces: &[NodeId], art: NodeId) -> (NodeId, NodeId) {
+    s.edit("Clip by turned pieces", |d, _| {
+        let turned = d.alloc_id();
+        d.wrap(pieces, |children| {
+            let mut n = Node::group(turned, children);
+            let copy = vectorcraft_render::effects::new_effect("distort.transform", &json!({"rotate": 90, "copies": 1}));
+            n.appearance.effects.push(copy.unwrap());
+            n
+        })?;
+        let mask = d.alloc_id();
+        d.wrap(&[turned], |children| {
+            let mut n = Node::group(mask, children);
+            n.extras_mut().clip_pieces = true;
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black, 1.0)));
+            n
+        })?;
+        let group = d.alloc_id();
+        d.wrap(&[mask, art], |children| Node::new(group, NodeKind::Group { children, clip: true }))?;
+        Ok((group, mask))
+    })
+    .unwrap()
+}
+
+/// How many objects of the document hold a copy of a group to measure in its place.
+fn measured_copies(s: &Session) -> usize {
+    let mut held = 0;
+    for l in &s.doc().unwrap().doc.layers {
+        l.walk(&mut |n| held += usize::from(n.extras().measured_as.is_some()));
+    }
+    held
+}
+
+/// Expand Appearance of clipping pieces in a group with a Transform effect, inside a group with a stroke
+/// of its own: the copies turn about the center of all the pieces, as on the canvas, and not about that
+/// of the filled or the stroked piece. No object keeps the copy of the group that gives that center.
+#[test]
+fn expanded_copies_of_nested_clipping_pieces_stay_where_the_canvas_draws_them() {
+    for whole in [true, false] {
+        let mut s = session();
+        let art = backdrop(&mut s);
+        let filled = square(&mut s);
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let stroked = square(&mut s);
+        run(&mut s, "paint.setFill", json!({"none": true}));
+        run(&mut s, "object.move", json!({"dx": 40, "dy": 0}));
+        let (group, mask) = clip_by_turned_pieces(&mut s, &[filled, stroked], art);
+        let before = render(&s);
+        let target = if whole { group } else { mask };
+        run(&mut s, "select.set", json!({"ids": [target.0]}));
+        run(&mut s, "effect.expandAppearance", json!({"ids": [target.0]}));
+        let changed = differing(&before, &render(&s), 24);
+        assert!(changed < 120, "whole {whole}: {changed} pixels differ");
+        let mut squares = vec![];
+        for l in &s.doc().unwrap().doc.layers {
+            l.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Path { .. }) && n.appearance.painted_strokes().any(|st| st.width > 3.0) {
+                    squares.extend(n.geometric_bounds());
+                }
+            });
+        }
+        squares.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let [turned, first] = squares.as_slice() else { panic!("whole {whole}: the stroked square and its copy: {squares:?}") };
+        // The pieces are 50..190 across and 50..150 down, so a turn moves the square at 90 by (-20, 20).
+        let moved = turned.center() - first.center();
+        assert!((moved - craft_geom::Vec2::new(-20.0, 20.0)).hypot() < 2.5, "whole {whole}: {first:?} {turned:?}");
+        assert_eq!(measured_copies(&s), 0, "whole {whole}");
+    }
+}
+
+/// Clipping pieces that Expand Appearance refuses to expand stay as they were, and none of their groups
+/// keeps a copy of itself to measure.
+#[test]
+fn refused_clipping_pieces_keep_no_copy_to_measure() {
+    let (mut s, path) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
+    run(&mut s, "paint.setFill", json!({"ids": [path.0], "none": true}));
+    let art = backdrop(&mut s);
+    s.edit("Set the live outline", |d, _| {
+        let outline = vectorcraft_render::effects::new_effect("path.outlineStroke", &json!({})).unwrap();
+        d.node_mut(path).unwrap().appearance.effects.push(outline);
+        Ok(())
+    })
+    .unwrap();
+    let (group, _) = clip_by_turned_pieces(&mut s, &[path], art);
+    let before = node(&s, group);
+    // The offset square expands, so the command changes the document around the pieces.
+    let other = small_square(&mut s, 70.0);
+    apply(&mut s, other, OFFSET);
+    let out = run(&mut s, "effect.expandAppearance", json!({"ids": [group.0, other.0]}));
+    assert_eq!(out["ids"], json!([other.0]));
+    assert_eq!(node(&s, group), before);
+    assert_eq!(measured_copies(&s), 0);
+}
+
 /// A failed clipping path outline stays live, and the clipped art still expands with its group.
 #[test]
 fn a_clipping_path_with_a_failed_outline_stays_live() {
