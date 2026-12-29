@@ -18,16 +18,16 @@ pub(crate) use vectorcraft_flatten::{
     Clips, FlattenedArt, GAPS_COVERED, GRADIENTS_RASTERIZED, LayersShow, LiveClipWork, OutputNotes, SPOTS_IN_PROCESS, SeparateClippingPiecesError,
     brush_art_shows_transparency, carry, carry_with_wrap, clips_by, expand_tiles_noting, flatten_document_noting_in,
     flatten_document_noting_undecoded, flatten_expanded_noting_in, flatten_source_noting_in, holds_graphics, in_clipping_path, is_live_group,
-    live_instance_warning, mask_drops_on, needs_graphics_art, outline_text_in_place, painted_clipping_piece, placed_art_shows_transparency,
-    raster_scale, see_through_images, separate_clipping_pieces, separate_clipping_type, shown_art, shows_faces, symbol_art_shows_transparency,
-    with_three_d_art,
+    live_instance_warning, mask_drops_on, needs_graphics_art, outline_text_in_place, painted_clipping_piece, painted_piece_holder,
+    placed_art_shows_transparency, raster_scale, see_through_images, separate_clipping_pieces, separate_clipping_type, shown_art, shows_faces,
+    symbol_art_shows_transparency, with_three_d_art,
 };
 pub use vectorcraft_flatten::{FlattenOptions, FlattenReport, FlattenerPreset, Highlight, OverWhite, Overprints, PRESET_EXTS, PRESET_FORMAT, report};
 #[cfg(feature = "craft-objects")]
 pub(crate) use vectorcraft_flatten::{draws_faces, instance_group, outlined_text, outlined_text_with_marked_graphics};
 
 use super::edit::{outermost, roots_of};
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, named_ids, str_param, switch_or, targets, unique_name};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, named_ids, str_param, switch_or, targets, unique_name_from};
 
 mod commands;
 mod options;

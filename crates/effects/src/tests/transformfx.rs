@@ -8,7 +8,7 @@ use vectorcraft_doc::arrow::stroke_pieces;
 use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, Node, NodeId, NodeKind};
 
 use crate::distort::{TransformOptions, transform_map, transform_move};
-use crate::{bake_document, expand_outlined, has_transform_art, has_transform_options, reshape};
+use crate::{bake_document, expand_outlined, has_transform_art, has_transform_options, reshape, transform_places};
 
 fn transform(params: Value) -> Effect {
     Effect { id: "distort.transform".into(), params, visible: true }
@@ -110,6 +110,54 @@ fn each_copy_scales_its_stroke_once_more() {
     // Without the option the copies keep the original's weight.
     let plain = stroked(json!({"scaleH": 200, "scaleV": 200, "copies": 2}));
     assert!(!has_transform_art(&plain));
+}
+
+/// The places of an object are where its art draws it, the original first and each copy with its
+/// stroke's weight: about the reference point, and for a second Transform about all that the first draws.
+#[test]
+fn transform_places_are_where_the_art_draws_each_copy() {
+    let first = json!({"scaleH": 50, "rotate": 90, "moveH": 30, "reference": 0, "copies": 2, "strokes": true});
+    let second = json!({"scaleH": 150, "scaleV": 120, "reflectX": true, "copies": 1, "strokes": true});
+    let once = json!({"scaleH": 50, "scaleV": 50, "moveV": 30, "strokes": true});
+    let kept = json!({"scaleH": 50, "scaleV": 50, "moveH": 40, "copies": 3, "objects": false, "strokes": true});
+    // About a corner of the box of art that a placement turned.
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let turned = json!({"rotate": 45, "scaleH": 50, "reference": 0, "copies": 2, "strokes": true, "referenceMap": [cos, sin, -sin, cos]});
+    for (list, count) in [(vec![first.clone()], 3), (vec![first, second], 6), (vec![once], 1), (vec![kept], 1), (vec![turned], 3)] {
+        let mut n = stroked(json!({}));
+        n.appearance.effects = list.iter().cloned().map(transform).collect();
+        let art = reshape(None, &n, None).unwrap();
+        let in_order = |mut rows: Vec<[f64; 5]>| {
+            rows.sort_by(|a, b| a.iter().zip(b).map(|(a, b)| a.total_cmp(b)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+            rows
+        };
+        // Adding zero makes a negative zero sort as zero.
+        let row = |b: Rect, width: f64| [b.x0, b.y0, b.x1, b.y1, width].map(|v| (v * 1e6).round() / 1e6 + 0.0);
+        let drawn = in_order(leaves(&art).iter().map(|p| row(p.geometric_bounds().unwrap(), stroke_of(p).0)).collect());
+        assert!(transform_places(&n, count - 1).is_none(), "more than are asked for: {list:?}");
+        let places = transform_places(&n, count).unwrap();
+        assert_eq!(places.len(), count, "{list:?}");
+        let placed = in_order(places.iter().map(|(map, by)| row(n.path_data().unwrap().transformed(*map).bounds().unwrap(), 2.0 * by)).collect());
+        assert_eq!(placed, drawn, "{list:?}");
+    }
+}
+
+/// The copies of a group are placed where its Transform only moves them, whether patterns and strokes
+/// go along or not, and nothing is placed where another effect reshapes it.
+#[test]
+fn transform_places_of_a_group_are_known_for_moves() {
+    let places = |effects: Vec<Effect>| {
+        let mut g = Node::group(NodeId(9), vec![std::sync::Arc::new(stroked(json!({})))]);
+        g.appearance.effects = effects;
+        transform_places(&g, 3).map(|p| p.iter().map(|(map, by)| (map.translation().x, map.translation().y, *by)).collect::<Vec<_>>())
+    };
+    for on in [false, true] {
+        let params = json!({"moveH": 3, "moveV": 4, "copies": 2, "patterns": on, "strokes": on});
+        assert_eq!(places(vec![transform(params)]), Some(vec![(0.0, 0.0, 1.0), (3.0, 4.0, 1.0), (6.0, 8.0, 1.0)]), "{on}");
+    }
+    assert_eq!(places(vec![transform(json!({"moveH": 3, "rotate": 10, "copies": 2}))]), None);
+    let twist = Effect { id: "distort.twist".into(), params: json!({"angle": 30}), visible: true };
+    assert_eq!(places(vec![transform(json!({"moveH": 3})), twist]), None);
 }
 
 #[test]

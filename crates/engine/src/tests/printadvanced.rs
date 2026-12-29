@@ -1411,6 +1411,160 @@ fn simulated_character_outlines_respect_nested_envelope_inline_depth() {
     });
 }
 
+/// The inline graphics of type in a blend with Offset Path draw as deep as those of the same type in a
+/// plain group, and no deeper.
+#[test]
+fn simulated_character_outlines_respect_inline_depth_in_a_blend_with_effects() {
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    let draws_chip = |parents: usize, blended: bool| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Blend chip", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+        define(&mut doc, "Chip", chip);
+        let keys = vec![Arc::new(text(&mut doc, false, &["Chip"])), Arc::new(text(&mut doc, false, &["Chip"]))];
+        let mut member = if blended {
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+            Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec })
+        } else {
+            Node::group(doc.alloc_id(), keys)
+        };
+        if blended {
+            member.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true });
+        }
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(member)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        let art = nested_instances(&mut doc, placed, parents);
+        insert(&mut doc, art);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        named(&doc.layers[0], "Blend chip").is_some()
+    };
+    with_deep_stack(|| {
+        let mut seen = [false; 2];
+        for parents in MAX_DRAWN_DEPTH - 9..MAX_DRAWN_DEPTH - 2 {
+            let drawn = draws_chip(parents, false);
+            assert_eq!(draws_chip(parents, true), drawn, "{parents} instances around");
+            seen[usize::from(drawn)] = true;
+        }
+        assert_eq!(seen, [true; 2], "the depths reach both sides of the limit");
+    });
+}
+
+#[test]
+fn simulated_character_outlines_limit_inline_depth_through_live_art() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, RepeatSpec};
+
+    for (blend_name, blend_key, carrier_name, carrier_child) in [("S1", "S2", "S2", "S3"), ("S2", "S3", "S1", "S2")] {
+        let mut doc = Document::new(300.0, 100.0);
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let fifth = patch(&mut doc, "Fifth", Color::BLACK, rect);
+        define(&mut doc, "S5", fifth);
+        let fourth = patch(&mut doc, "Fourth", Color::BLACK, rect);
+        let carrier = text(&mut doc, false, &["S5"]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(fourth), Arc::new(carrier)]);
+        define(&mut doc, "S4", art);
+        for (name, child) in [("S3", "S4"), (carrier_name, carrier_child)] {
+            let art = text(&mut doc, false, &[child]);
+            define(&mut doc, name, art);
+        }
+        let children = vec![Arc::new(text(&mut doc, false, &[blend_key])), Arc::new(text(&mut doc, false, &[blend_key]))];
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec });
+        define(&mut doc, blend_name, blend);
+
+        let carrier = Arc::new(text(&mut doc, true, &["S1"]));
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![carrier], 2.0, 2.0)));
+        repeat.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 1}), visible: true });
+        define(&mut doc, "Artwork", repeat);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert!(named(&doc.layers[0], "Fourth").is_some(), "the fourth inline draws with the blend in {blend_name}");
+        assert!(named(&doc.layers[0], "Fifth").is_none(), "the fifth inline is outside the limit with the blend in {blend_name}");
+    }
+}
+
+#[test]
+fn simulated_character_outlines_offset_instances_in_an_inline_blend() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, RepeatSpec};
+
+    let color = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    let printed_width = |offset| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Chip", color, Rect::new(0.0, 0.0, 12.0, 12.0));
+        define(&mut doc, "Chip", chip);
+        let children = [0.0, 20.0].map(|x| Arc::new(instance(&mut doc, "Key", "Chip", Affine::translate((x, 0.0))))).into();
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec });
+        define(&mut doc, "Blend", blend);
+
+        let carrier = Arc::new(text(&mut doc, true, &["Blend"]));
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![carrier], 2.0, 2.0)));
+        repeat.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": offset}), visible: true });
+        define(&mut doc, "Artwork", repeat);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut width = 0.0_f64;
+        doc.layers[0].walk(&mut |node| {
+            if node.appearance.fill().is_some_and(|fill| fill.paint == Paint::solid(color))
+                && let Some(bounds) = node.path_data().and_then(|path| path.bounds())
+            {
+                width = width.max(bounds.width());
+            }
+        });
+        width
+    };
+    let narrow = printed_width(1);
+    let wide = printed_width(3);
+    assert!(narrow > 0.0 && wide > narrow + 2.0, "a larger offset widens the printed chips: {narrow}, {wide}");
+}
+
+/// A symbol instance in perspective in an inline graphic of type in a Repeat with Offset Path prints on
+/// its plane.
+#[test]
+fn simulated_character_outlines_project_inline_instances_in_live_art_with_effects() {
+    use vectorcraft_doc::{Effect, RepeatSpec};
+
+    let color = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    let printed_width = |projected: bool| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Chip", color, Rect::new(0.0, 0.0, 40.0, 12.0));
+        define(&mut doc, "Chip", chip);
+        let mut key = instance(&mut doc, "Key", "Chip", Affine::IDENTITY);
+        if projected {
+            // The plane takes the right side of the chip to 40 / 1.4.
+            attach_projection(&mut key, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.01, 0.0, 1.0]]).to_array());
+        }
+        let graphic = Node::group(doc.alloc_id(), vec![Arc::new(key)]);
+        define(&mut doc, "Graphic", graphic);
+
+        let carrier = Arc::new(text(&mut doc, true, &["Graphic"]));
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![carrier], 2.0, 2.0)));
+        repeat.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 1}), visible: true });
+        define(&mut doc, "Artwork", repeat);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut width = 0.0_f64;
+        doc.layers[0].walk(&mut |node| {
+            if node.appearance.fill().is_some_and(|fill| fill.paint == Paint::solid(color))
+                && let Some(bounds) = node.path_data().and_then(|path| path.bounds())
+            {
+                width = width.max(bounds.width());
+            }
+        });
+        width
+    };
+    let (flat, projected) = (printed_width(false), printed_width(true));
+    assert!(projected > 0.0 && projected < 0.85 * flat, "the plane narrows the chip: {projected}, from {flat}");
+}
+
 #[test]
 fn simulated_character_outlines_report_sliced_envelope_depth_exhaustion() {
     use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
