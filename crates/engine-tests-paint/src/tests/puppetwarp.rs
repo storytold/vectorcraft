@@ -320,6 +320,24 @@ fn pin_reply_counts_placed_pins_outside_the_mesh_after_a_symbol_edit() {
     assert_eq!(reply["auto"], json!(false));
 }
 
+/// Pins given again as they are, and an empty list where there are none, add no undo step after an
+/// edit of the symbol that changes the bounds of the art.
+#[test]
+fn the_same_pins_after_a_symbol_edit_add_no_undo_step() {
+    for pins in [json!([]), json!([[150, 130]])] {
+        let mut s = far_art_session();
+        let id = add_node(&mut s, far_instance);
+        let params = json!({"id": id.0, "rest": true, "pins": pins, "moved": pins});
+        s.execute("object.puppetWarp", &params).unwrap();
+        let steps = s.doc().unwrap().history.undo.len();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let narrow = craft_geom::shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 60.0));
+        d.symbols[0].art = std::sync::Arc::new(Node::path(d.alloc_id(), narrow, Appearance::default_art()));
+        s.execute("object.puppetWarp", &params).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{pins}");
+    }
+}
+
 /// Puts the object `make` builds on top of the first layer.
 fn add_node(s: &mut Session, make: impl FnOnce(&mut vectorcraft_doc::Document) -> Node) -> NodeId {
     let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);

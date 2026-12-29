@@ -162,16 +162,8 @@ impl PinSet {
         let placed = pins.len();
         let mut kept = vec![];
         if !auto && !warped {
-            pins = pins
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, q)| {
-                    mesh.contains(q.rest).then(|| {
-                        kept.push(i);
-                        q
-                    })
-                })
-                .collect();
+            kept.extend((0..placed).filter(|i| mesh.contains(pins[*i].rest)));
+            pins.retain(|q| mesh.contains(q.rest));
         }
         let left_out = placed - pins.len();
         let deformed = if warped { arap::deform(&mesh, &solver_pins(&pins)) } else { mesh.verts.clone() };
@@ -616,8 +608,10 @@ impl Tool for PuppetWarpTool {
         }
     }
     fn options(&self) -> Value {
-        let pins = self.last_pins().map(|c| c.set.pins.iter().map(|q| json!([q.at.x, q.at.y])).collect::<Vec<_>>()).unwrap_or_default();
-        json!({"showMesh": self.show_mesh, "expand": self.expand, "pins": pins, "selected": self.selected})
+        let last = self.last_pins();
+        let pins: Vec<Value> = last.iter().flat_map(|c| &c.set.pins).map(|q| json!([q.at.x, q.at.y])).collect();
+        let selected = if last.is_some_and(|c| self.selection_matches(&c)) { self.selected.as_slice() } else { &[] };
+        json!({"showMesh": self.show_mesh, "expand": self.expand, "pins": pins, "selected": selected})
     }
     fn set_option(&mut self, key: &str, value: &Value) {
         match key {
@@ -982,6 +976,7 @@ mod tests {
         assert!(!r.claims(ToolKey::Delete));
         assert!(r.overlays().iter().any(|o| matches!(o, Overlay::Anchor { p, filled: false, .. } if *p == pins[1].at)));
         assert!(!r.overlays().iter().any(|o| matches!(o, Overlay::Anchor { filled: true, .. })));
+        assert_eq!(r.tool.options()["selected"], json!([]));
         assert!(r.key(ToolKey::Delete).is_empty());
         assert!(r.tool.selected.is_empty());
         assert_eq!(shown(&r), pins[1..]);

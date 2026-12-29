@@ -281,7 +281,7 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
     affine_near_axes(f, p, eps, eps)
 }
 
-/// The affine approximation of `f` at `p` with a step for each axis.
+/// The affine approximation of `f` at `p` with a step for each axis. The steps are finite and above 0.
 pub fn affine_near_axes(f: &dyn Fn(Point) -> Point, p: Point, dx: f64, dy: f64) -> Affine {
     let o = f(p);
     let ex = (f(p + Vec2::new(dx, 0.0)) - f(p - Vec2::new(dx, 0.0))) / (2.0 * dx);

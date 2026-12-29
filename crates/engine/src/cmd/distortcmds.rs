@@ -1129,7 +1129,11 @@ fn puppet_warp(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.doc()?.doc.clone();
         super::overprint::edit_counted(s, "Puppet Warp", |d| {
             warp_from_rest(d, &ids, pins, expand).map_err(|e| bad(C, e))?;
-            Ok(usize::from(d.puppet != before.puppet || ids.iter().any(|id| d.node(*id) != before.node(*id))))
+            let same = match (&d.puppet, &before.puppet) {
+                (Some(now), Some(then)) => now.same_warp(then),
+                (now, then) => now.is_none() && then.is_none(),
+            };
+            Ok(usize::from(!same || ids.iter().any(|id| d.node(*id) != before.node(*id))))
         })?;
         return Ok(ids_json);
     }

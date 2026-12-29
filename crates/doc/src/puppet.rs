@@ -44,6 +44,12 @@ impl PuppetPins {
             && self.ids.len() == self.result.len()
             && ids.iter().zip(&self.result).all(|(id, r)| doc.node_arc(*id).is_some_and(|a| Arc::ptr_eq(a, r)))
     }
+
+    /// The same pins on the same rest shape and result. [`Self::boxes`] and [`Self::rest_boxes`], which
+    /// a symbol edit changes, are not compared.
+    pub fn same_warp(&self, other: &Self) -> bool {
+        self.ids == other.ids && self.pins == other.pins && self.rest == other.rest && self.result == other.result
+    }
 }
 
 #[cfg(test)]
