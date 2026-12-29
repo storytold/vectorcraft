@@ -560,6 +560,33 @@ fn distorted_image(d: &mut Document, q: [Point; 4], px: u32) -> Node {
     n
 }
 
+/// The link and the data attribute of a distorted image are written once: for the image alone, and for
+/// one in a group whose Transform effect makes the group's art.
+#[test]
+fn a_distorted_image_is_written_with_its_attributes_once() {
+    let q = [(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| Point::new(x, y));
+    let url = "https://example.com/picture";
+    for grouped in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut n = distorted_image(&mut d, q, 4);
+        n.edit_attrs(|a| {
+            a.url = url.into();
+            a.data = vec![("role".into(), "photo".into())];
+        });
+        if grouped {
+            n = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]);
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 4}), visible: true });
+        }
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let links: Vec<_> =
+            xml.descendants().filter(|n| n.has_tag_name("a")).map(|n| n.attribute(("http://www.w3.org/1999/xlink", "href"))).collect();
+        assert_eq!(links, [Some(url)], "grouped {grouped}: {svg}");
+        assert_eq!(svg.matches(" data-role=\"photo\"").count(), 1, "grouped {grouped}: {svg}");
+    }
+}
+
 /// A distorted image in a symbol instance that scales it is cut into as many pieces as the same
 /// image placed directly at that size.
 #[test]

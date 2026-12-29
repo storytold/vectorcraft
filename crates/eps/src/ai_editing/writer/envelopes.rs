@@ -20,8 +20,8 @@ use std::sync::Arc;
 use craft_geom::{Affine, PathData};
 use kurbo::{CubicBez, ParamCurve, Point, Vec2};
 use vectorcraft_doc::live::{
-    Coons, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET, envelope_content_boxes,
-    envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
+    Coons, CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET,
+    envelope_content_boxes, envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
 };
 use vectorcraft_doc::{Node, NodeKind};
 
@@ -136,7 +136,7 @@ fn record(
             }
             (2, Some((r, c, pts)))
         }
-        EnvelopeKind::TopObject { path, corners } => (3, Some(top_object_grid(path, *corners)?)),
+        EnvelopeKind::TopObject { path, corners, axes } => (3, Some(top_object_grid(path, *corners, axes.and_then(CornerAxes::frame))?)),
     };
     if options.distort_appearance {
         let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY)?;
@@ -224,15 +224,16 @@ fn split_to(pieces: &[CubicBez], n: usize) -> Option<Vec<CubicBez>> {
     Some(out)
 }
 
-/// The grid a top object with outline `path` and corners `corners` is written with: its edge runs
+/// The grid a top object with outline `path` and corners `corners` (found in the axes `corner_frame`)
+/// is written with: its edge runs
 /// through the outline's anchors in corner order from the top left corner, one grid edge to a segment,
 /// the points inside blending the sides. The top and bottom sides need as many grid edges as each
 /// other, as do the left and right sides, so where one side of a pair has fewer segments than the
 /// other, its segments are split ([`split_to`]) without changing its shape. `None` where that
 /// grid's edge, read back as the top object's outline, doesn't give the same patch
 /// ([`Coons::from_top_object`]) at every place checked.
-fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>) -> Option<(usize, usize, Vec<GridPoint>)> {
-    let coons = Coons::from_top_object(path, corners)?;
+fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>, corner_frame: Option<Affine>) -> Option<(usize, usize, Vec<GridPoint>)> {
+    let coons = Coons::from_top_object_in(path, corners, corner_frame)?;
     // The outline, as the patch takes it: the largest subpath.
     let mut sp = path.subpaths.get(top_object_subpath(path)?)?.clone();
     let count = sp.anchors.len();
@@ -601,7 +602,7 @@ mod tests {
     #[test]
     fn a_top_object_with_two_segments_a_side_gets_its_middle_point_from_the_sides() {
         let path = outline(&[(30.0, 10.0), (100.0, 0.0), (170.0, 10.0), (180.0, 50.0), (170.0, 90.0), (100.0, 90.0), (30.0, 90.0), (30.0, 50.0)]);
-        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 2, 4, 6])) else { panic!("the outline is written as a grid") };
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 2, 4, 6]), None) else { panic!("the outline is written as a grid") };
         assert_eq!((rows, cols), (2, 2));
         // (100, 0) and (100, 90) halved, (30, 50) and (180, 50) halved, less the corners' mean.
         assert_near(pts.get(4).map(|q| q.0), (105.0, 45.0));
@@ -623,7 +624,7 @@ mod tests {
             (0.0, 80.0),
             (-4.0, 40.0),
         ]);
-        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 3, 5, 8])) else { panic!("the outline is written as a grid") };
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 3, 5, 8]), None) else { panic!("the outline is written as a grid") };
         assert_eq!((rows, cols), (2, 3));
         assert_near(pts.get(5).map(|q| q.0), (39.0 + 1.0 / 3.0, 39.0));
         assert_near(pts.get(6).map(|q| q.0), (82.0 + 2.0 / 3.0, 45.0));

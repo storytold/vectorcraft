@@ -117,7 +117,7 @@ struct Skipped {
 }
 
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
-    let label = p.get("label").and_then(Value::as_str).unwrap_or("Edit").to_owned();
+    let label = super::text_param(p, "label", CMD)?.unwrap_or("Edit").to_owned();
     let mut ops = parse(p)?;
     let keep = p.get("keep").filter(|keep| !keep.is_null()).map(Touched::parse).transpose()?;
     // The document the client's copy came from, as `document.inspect` or its last patch gave
@@ -282,7 +282,7 @@ fn parse(p: &Value) -> Result<Ops> {
             Ok(ImageBlob::new(mime, data))
         })
         .collect::<Result<Vec<_>>>()?;
-    let edit_locked = p.get("editLocked").and_then(Value::as_bool).unwrap_or(false);
+    let edit_locked = super::switch_or(p, "editLocked", false, CMD)?;
     Ok(Ops { remove, inserts, replaces, orders, threads, patterns, symbols, images, dropped: HashSet::new(), edit_locked })
 }
 
@@ -708,6 +708,10 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // The same snapshot while it's unchanged: a canceled interaction is known by it.
     if *it.selection != base_selection {
         it.selection = Arc::new(base_selection);
+    }
+    // A preview on show was patched as it is. A queued one runs on the patched document.
+    if it.preview_queued {
+        it.keep_preview_on_canvas();
     }
     st.doc = preview;
     st.selection = selection;
