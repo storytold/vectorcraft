@@ -236,7 +236,7 @@ impl Writer<'_> {
         let blurs = blurs.map(|blurs| filter(self, "", &blurs));
         let mark = match &blurs {
             Some((_, blurs_text)) => silhouette.mark(FEATHER, &[&fades_text, &mask_text, blurs_text]),
-            // Import has no live effect for the wide fade, so the mask stays one there.
+            // Import does not turn the mask of a wide fade back into the effect: it stays an opacity mask.
             None => format!(" {OUTLINED}=\"{KEPT}\""),
         };
         self.open_effect(n, &format!("{mark} mask=\"url(#{mask})\""), fade.take(), mixes);
