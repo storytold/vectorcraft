@@ -2414,6 +2414,32 @@ fn distort_refuses_corners_type_and_symbol_instances_cannot_follow() {
     }
 }
 
+/// A repeat moves as a whole about its center. A distort whose horizon that center is past is refused,
+/// and nothing changes. One close in front of the horizon moves by the warp's own slope at its center.
+#[test]
+fn distort_refuses_a_repeat_whose_center_is_past_the_horizon() {
+    let mut s = session();
+    // The box (0, 0)-(100, 100) widens toward its bottom, with the warp's horizon at y = 200. The warp
+    // takes (50, y) to (50, 100 y / (200 - y)).
+    let p = |id: NodeId| json!({"ids": [id.0], "from": [0, 0, 100, 100], "corners": [[0, 0], [100, 0], [150, 100], [-50, 100]]});
+    let grid = |s: &mut Session, y: f64| {
+        let source = rect(s, 49.9, y - 0.1, 0.2, 0.2);
+        let made = s.execute("object.repeat.grid", &json!({"ids": [source.0], "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10}));
+        NodeId(made.unwrap()["id"].as_u64().unwrap())
+    };
+    let past = grid(&mut s, 250.0);
+    let near = grid(&mut s, 199.5);
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let e = s.execute("object.distort", &p(past)).unwrap_err().to_string();
+    assert!(e.contains(&format!("object {}", past.0)) && e.contains("horizon"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), undo);
+    s.execute("object.distort", &p(near)).unwrap();
+    // The slope of 100 y / (200 - y) is 20000 / (200 - y)², which is 80000 at y = 199.5.
+    let b = stored_node(&s, near).geometric_bounds().unwrap();
+    assert!((b.center().y - 39900.0).abs() < 1e-3 && (b.height() - 16000.0).abs() < 1e-3, "{b:?}");
+}
+
 /// Projective distort refuses type being edited flat without changing the document or history;
 /// the same warp works after Edit Text ends.
 #[test]
