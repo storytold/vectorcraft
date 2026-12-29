@@ -1574,11 +1574,13 @@ fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<Node
 }
 
 /// `doc` with only objects `ids`, each in the layers and groups that hold it ([`enclosed`], made
-/// visible), to measure them. A template layer that holds one of them shows it. It has all resources
-/// of `doc`: a file of the objects is a [`cut_out`].
+/// visible), to measure them. Hidden and template layers in `ids` are editing data and are left out.
+/// A template layer that holds one of the other objects shows it. It has all resources of `doc`:
+/// a file of the objects is a [`cut_out`].
 pub(super) fn alone(doc: &Document, ids: &[NodeId]) -> Document {
     let mut d = doc.clone();
-    d.layers = enclosed(doc, &ids.iter().copied().collect(), true);
+    let keep = ids.iter().copied().filter(|id| !doc.node(*id).is_some_and(|n| n.is_layer() && (!n.visible || n.is_template()))).collect();
+    d.layers = enclosed(doc, &keep, true);
     d
 }
 
@@ -1851,7 +1853,20 @@ impl OutputCrops {
 
     /// [`Self::isolated`] with the crop of `kind`.
     pub(super) fn isolated_as(&self, ids: &[NodeId], name: &str, kind: CropKind) -> Option<(Document, craft_geom::Rect)> {
-        let bounds = self.crop_as(ids, kind)?;
+        self.isolated_on(ids, name, kind, |_| None)
+    }
+
+    /// [`Self::isolated_as`], on the artboard that `page` gives for the crop instead of the crop itself
+    /// when it gives one.
+    pub(super) fn isolated_on(
+        &self,
+        ids: &[NodeId],
+        name: &str,
+        kind: CropKind,
+        page: impl FnOnce(craft_geom::Rect) -> Option<craft_geom::Rect>,
+    ) -> Option<(Document, craft_geom::Rect)> {
+        let crop = self.crop_as(ids, kind)?;
+        let bounds = page(crop).unwrap_or(crop);
         Some((cut_out(&self.doc, ids, bounds, name), bounds))
     }
 }
@@ -1861,7 +1876,7 @@ pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str) -> Option<(Do
     OutputCrops::of(doc, ids).isolated(ids, name)
 }
 
-/// `doc`, objects alone ([`isolated`]), without the template sublayers that the crop leaves out, when
+/// `doc`, objects alone ([`isolated`]), with its template layers emptied ([`Document::without_template_layers_for_output`]), when
 /// the file that command `cmd` writes in format `f` with options `p` is a legacy version 7 `.ai`
 /// file: it draws the art of template layers and has no editing data. `None` when `doc` is written as
 /// it is.
@@ -1869,7 +1884,7 @@ pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Do
     if !super::save::legacy_file(cmd, f, p) {
         return None;
     }
-    match doc.without_template_sublayers() {
+    match doc.without_template_layers_for_output() {
         Cow::Owned(d) => Some(d),
         Cow::Borrowed(_) => None,
     }
