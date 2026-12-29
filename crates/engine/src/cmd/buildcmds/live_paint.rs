@@ -724,6 +724,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let close = switch_or(p, "closeGaps", false, C)?;
     let targets = live_targets(s, p)?;
+    check_named_editable(s, p, &targets, C)?;
     let with_params = |mut options: GapOptions| {
         options.detect = detect.unwrap_or(options.detect);
         options.size = size.unwrap_or(options.size);

@@ -148,13 +148,13 @@ fn is_taken(path: &str) -> bool {
 fn save_timestamped_copy(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.document.saveTimestampedCopy";
     let st = s.doc()?;
-    let format = match crate::cmd::text_param(p, "format", C)? {
+    let format = match crate::cmd::recorded_text(p, "format", C)? {
         Some(f) => fileio::save_format(Some(f), None),
         // A document opened from a format Save doesn't write (a picture, a drawing) copies as native.
         None => fileio::save_format(Some(st.format), None).or_else(|_| fileio::save_format(None, None)),
     }
     .map_err(|e| bad(C, e))?;
-    let folder = match crate::cmd::text_param(p, "folder", C)?.filter(|f| !f.trim().is_empty()) {
+    let folder = match crate::cmd::recorded_text(p, "folder", C)?.filter(|f| !f.trim().is_empty()) {
         Some(f) => f.to_string(),
         None => st
             .path
@@ -189,7 +189,7 @@ fn copy_options(format: &str) -> Value {
 
 fn export_all_open(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.document.exportAllOpen";
-    let format = crate::cmd::text_param(p, "format", C)?.unwrap_or("pdf");
+    let format = crate::cmd::recorded_text(p, "format", C)?.unwrap_or("pdf");
     let format = fileio::save_format(Some(format), None).map_err(|e| bad(C, e))?;
     let folder = str_param(p, "folder").map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| bad(C, "give `folder`"))?.to_string();
     let ext = format.extensions.first().copied().ok_or_else(|| bad(C, "the format has no file extension"))?;
