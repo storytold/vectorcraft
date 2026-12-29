@@ -5,8 +5,9 @@
 //! each frame, and a texture that is freed before the frame is painted shows nothing.
 //!
 //! In code that ships, the rule reports `list.clear()` anywhere in the then block of an `if` that tests
-//! whether `list.len()` exceeds or reaches a limit. The function must add a texture to the list, or
-//! the list's declaration must name a `Texture`. The rule recognizes calls to `load_texture` that keep
+//! whether `list.len()` exceeds, reaches, or equals a limit. Equality with a literal zero is left out.
+//! The function must add a texture to the list, or the list's declaration must name a `Texture`.
+//! The rule recognizes calls to `load_texture` that keep
 //! the texture and added values with a declared type that names a `Texture`. It does not find a
 //! limit that another function checks, a map that is replaced with a new one, a texture
 //! added through `entry`, or a texture type that has another name in the file.
@@ -16,8 +17,8 @@ use super::loops::{constant, is_word, shipped};
 use super::name_scan::GROWS;
 use super::shared_process::type_head;
 use super::{
-    File, Hit, Rule, angle_end, block_close, calls_at, contains, enclosing_open, is_ident, matching, norm, skip_turbofish, skip_ws, statement_start,
-    words,
+    File, Hit, Rule, angle_end, block_close, boolean_operands, calls_at, conditional_body, contains, enclosing_open, integer_literal, is_ident,
+    matching, norm, skip_turbofish, skip_ws, unparenthesized, words,
 };
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -91,11 +92,21 @@ fn limit_of(m: &[u8], at: usize, list: &str, body: usize) -> Option<usize> {
     let length = format!("{list}.len()");
     let opens = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open));
     opens.take_while(|&open| open > body).filter(|&open| m[open] == b'{').find_map(|open| {
-        let parent = enclosing_open(m, open);
-        let start = words(m, b"if", statement_start(m, body, open), open).into_iter().rfind(|&at| enclosing_open(m, at) == parent)?;
-        let condition = unlocked(&m[start + "if".len()..open]);
+        let parent = enclosing_open(m, open)?;
+        let start = words(m, b"if", parent + 1, open).into_iter().rfind(|&at| enclosing_open(m, at) == Some(parent) && !m[..at].ends_with(b"r#"))?;
+        let head = start + "if".len();
+        if conditional_body(m, head) != Some(open) {
+            return None;
+        }
+        let condition = unlocked(&m[head..open]);
         let limits = condition.match_indices(&length).any(|(at, _)| {
-            let (before, after) = (&condition[..at], &condition[at + length.len()..]);
+            let (mut before, mut after) = (&condition[..at], &condition[at + length.len()..]);
+            while let (Some(left), Some(right)) = (before.strip_suffix('('), after.strip_prefix(')')) {
+                if left.bytes().last().is_some_and(|c| is_ident(c) || matches!(c, b')' | b']')) {
+                    break;
+                }
+                (before, after) = (left, right);
+            }
             // `other.tiles.len()` is the length of another list.
             let whole = !before.bytes().last().is_some_and(|c| is_ident(c) || matches!(c, b'.' | b'!'));
             let greater = after.starts_with('>') && !after.starts_with(">>");
@@ -105,7 +116,18 @@ fn limit_of(m: &[u8], at: usize, list: &str, body: usize) -> Option<usize> {
                 && (greater || less)
                 && !before.match_indices("!(").any(|(not, _)| matching(condition.as_bytes(), not + 1).is_some_and(|close| at < close))
         });
-        limits.then_some(start)
+        (limits || equals_limit(&condition, &length)).then_some(start)
+    })
+}
+
+/// Whether `condition` needs `length` to be equal to a limit other than a literal zero.
+fn equals_limit(condition: &str, length: &str) -> bool {
+    let mut operands = vec![];
+    boolean_operands(condition, true, 0, &mut operands);
+    operands.into_iter().filter(|(positive, _, _)| *positive).any(|(_, _, term)| {
+        let Some((left, right)) = term.split_once("==") else { return false };
+        let (left, right) = (unparenthesized(left), unparenthesized(right));
+        (left == length && integer_literal(right) != Some(0)) || (right == length && integer_literal(left) != Some(0))
     })
 }
 
@@ -181,6 +203,11 @@ mod tests {
     fn a_texture_cache_emptied_at_a_limit_is_reported() {
         for (body, line) in [
             (PLAIN, 4),
+            ("if c.len() > MAX && ready.iter().any(|item| { item.visible() }) {\nc.clear();\n}\nc.push(made);", 4),
+            ("if c.len() > MAX && { ready() } {\nc.clear();\n}\nc.push(made);", 4),
+            ("if ((c.len())) > MAX {\nc.clear();\n}\nc.push(made);", 4),
+            ("if c.len() == MAX {\nc.clear();\n}\nc.push(made);", 4),
+            ("if ready() && MAX == (c.len()) {\nc.clear();\n}\nc.push(made);", 4),
             ("CACHE.with(|c| {\nlet mut c = c.borrow_mut();\nif c.len() >= MAX {\nc.clear();\n}\nc.insert(key, made);\n});", 6),
             ("if CACHE.borrow().len() > MAX {\nCACHE.borrow_mut().clear();\n}\nCACHE.borrow_mut().insert(key, made);", 4),
             ("if !cache.contains_key(&key) && MAX <= cache.len() {\ncache.clear();\n}\ncache.insert(key, (tries, made.clone()));", 4),
@@ -228,8 +255,15 @@ mod tests {
             "if c.generation != now {\nc.clear();\n}\nc.insert(key, made);",
             "c.clear();\nc.insert(key, made);",
             "if c.len() > MAX {\nreturn;\n} else {\nc.clear();\n}\nc.push(made);",
+            "if c.len() > MAX && { ready() } {\nreturn;\n} else {\nc.clear();\n}\nc.push(made);",
+            "if c.len() > MAX {\nreturn;\n}\n{\nc.clear();\n}\nc.push(made);",
             "if c.len() > MAX {\nfn sweep(c: &mut Vec<TextureHandle>) {\nc.clear();\n}\n}",
             "if !(c.len() > LIMIT) {\nc.clear();\n}\nc.push(made);",
+            "if c.len() != MAX {\nc.clear();\n}\nc.push(made);",
+            "if c.len() == 0 && ready() {\nc.clear();\n}\nc.push(made);",
+            "if ready() && (0usize) == (c.len()) {\nc.clear();\n}\nc.push(made);",
+            "if !(c.len() == MAX) {\nc.clear();\n}\nc.push(made);",
+            "if adjust(c.len()) > MAX {\nc.clear();\n}\nc.push(made);",
             "if (c.len() >> SHIFT) != 0 {\nc.clear();\n}\nc.push(made);",
             "if (MASK << c.len()) != 0 {\nc.clear();\n}\nc.push(made);",
             // The list holds numbers, in a function that also makes a texture.
@@ -251,6 +285,15 @@ mod tests {
         assert!(hits_in(FILE, &names).is_empty());
         let test = format!("#[test]\nfn t() {{\nlet made = ctx.load_texture(name, image, options);\n{PLAIN}\n}}\n");
         assert!(hits_in(FILE, &test).is_empty());
+    }
+
+    #[test]
+    fn a_module_that_only_ships_in_test_builds_is_left_out() {
+        let src = format!("fn tile(ctx: &Context) {{\nlet made = ctx.load_texture(name, image, options);\n{PLAIN}\n}}\n");
+        let count = |ctx: &Ctx| lint_file(FILE, &src, ctx).into_iter().filter(|h| h.rule.id() == "cleared-cache").count();
+        assert_eq!(count(&Ctx::default()), 1);
+        let ctx = Ctx { module_cfgs: [(FILE.to_owned(), vec!["test".to_owned()])].into(), ..Ctx::default() };
+        assert_eq!(count(&ctx), 0);
     }
 
     #[test]

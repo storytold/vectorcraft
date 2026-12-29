@@ -774,7 +774,7 @@ The rule does not report a copy of part of the bytes. It does not find a copy na
 
 ### Texture caches emptied when they are full
 
-`cleared-cache` also reads the code that ships. It reports a `clear()` anywhere in the then block of a fullness check such as `if cache.len() > 256`, including inside nested blocks and closures. A window that shows more pictures than the limit then makes all of them again on each frame, also when nobody touches the app. Keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that the frame has not drawn.
+`cleared-cache` also reads the code that ships. It reports a `clear()` anywhere in the then block of a fullness check such as `if cache.len() > 256` or `if (cache.len()) == MAX`, including inside nested blocks and closures. Equality with a literal zero is left out. A window that shows more pictures than the limit then makes all of them again on each frame, also when nobody touches the app. Keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that the frame has not drawn.
 
 The rule reads a list as a texture cache when its declaration in scope names a texture type or the function adds a texture to it. An added value counts if its type names a texture or it keeps the result of a `load_texture` call. This includes a texture loaded inside `map` and stored in a local. It does not find a limit that another function checks, a texture added through `entry`, or a map that is replaced with a new one. When the cache can be emptied, write `// test-lint: allow cleared-cache <reason>` on the line above the `clear()`.
 
@@ -1036,7 +1036,7 @@ in the code:
 | `while x < end { x += step }` on floats (`while_float`, a nursery lint) | count the passes first and loop over the count, or `#[allow(clippy::while_float, reason = "…")]` on the loop with what limits its passes |
 | `std::env::args()` (`disallowed-methods` in `clippy.toml`) | `std::env::args_os()`: `args` panics on an argument that is not Unicode |
 | `TcpStream::try_clone()` (`disallowed-methods` in `clippy.toml`) | read and write through one handle: `&TcpStream` implements `Read` and `Write`, and `BufReader::get_ref` returns the stream it reads. On Windows, child processes inherit the copy and hold the connection open after it is closed |
-| `egui_extras::install_image_loaders`, `egui::Image::new`, `from_uri` and `from_bytes`, `Ui::image`, `egui::Button::image`, `egui::Button::image_and_text` and `egui::include_image!` (`disallowed-methods` and `disallowed-macros` in `clippy.toml`) | the icons of `craft_ui`, or `egui::Image::from_texture`. egui's loaders judge the age of an image by the passes of one window, so with several windows open they make the same images again on every frame |
+| egui image loaders, image constructors, image widgets and buttons, and `include_image!` (`disallowed-methods` and `disallowed-macros` in `clippy.toml`) | the icons of `craft_ui`, or `egui::Image::from_texture`. egui's loaders judge the age of an image by the passes of one window, so with several windows open they make the same images again on every frame |
 
 The last four also apply to tests and examples.
 

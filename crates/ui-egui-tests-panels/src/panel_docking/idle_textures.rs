@@ -64,6 +64,36 @@ impl Drop for Painter {
     }
 }
 
+#[test]
+fn a_texture_free_waits_for_paint() {
+    let ctx = Context::default();
+    let texture = ctx.load_texture("tile", egui::ColorImage::filled([2, 2], egui::Color32::RED), Default::default());
+    let id = texture.id();
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(2.0, 2.0));
+    let uv = Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0));
+    let mut mesh = egui::Mesh::with_texture(id);
+    mesh.add_rect_with_uv(rect, uv, egui::Color32::WHITE);
+    let shown = [egui::ClippedPrimitive { clip_rect: rect, primitive: Primitive::Mesh(mesh) }];
+    let mut painter = Painter::default();
+    let delta = ctx.tex_manager().write().take_delta();
+    painter.add(&ctx, delta);
+    painter.paint(&shown);
+    assert_eq!(painter.missing, 0);
+
+    drop(texture);
+    let delta = ctx.tex_manager().write().take_delta();
+    painter.add(&ctx, delta);
+    assert!(painter.held.contains(&id));
+    assert!(painter.queue.free.contains(&id));
+
+    painter.paint(&shown);
+    assert_eq!(painter.missing, 0);
+    assert!(painter.queue.free.is_empty());
+    assert!(!painter.held.contains(&id));
+    painter.paint(&shown);
+    assert_eq!(painter.missing, 1);
+}
+
 /// What the painter did in [`IDLE`] passes.
 #[derive(Debug, PartialEq)]
 struct Work {
