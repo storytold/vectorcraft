@@ -213,7 +213,8 @@ fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
         Effect { id: "stylize.dropShadow".into(), params, visible: true }
     };
     // What draws an object, or a group around it, apart from what is below.
-    let apart: [(&str, &dyn Fn(&mut Node)); 7] = [
+    type Change<'a> = &'a dyn Fn(&mut Node);
+    let apart: [(&str, Change); 7] = [
         ("as it is", &|_| {}),
         ("see-through", &|n| n.opacity = 0.5),
         ("masked", &|n| n.extras_mut().mask = Some(Box::new(OpacityMask::new(wide(910, Paint::solid(Color::WHITE)), true)))),
@@ -266,10 +267,10 @@ fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
             shown.pixels.as_chunks::<4>().0.iter().map(|p| 255 - p[0]).collect()
         };
         let [yellow, magenta, red] = ["Yellow", "Magenta", "Red Ink"].map(ink);
-        let most = yellow.iter().copied().max().unwrap();
-        // The least of the ink below where the yellow shows on a half of the page, away from the edge between them.
+        // The least of the ink below where the yellow shows on a half of the page, away from the edge between them. See
+        // through, it is half there.
         let least = |below: &[u8], columns: std::ops::Range<usize>| {
-            let on = (0..below.len()).filter(|i| columns.contains(&(i % 100)) && most > 100 && yellow[*i] == most);
+            let on = (0..below.len()).filter(|i| columns.contains(&(i % 100)) && yellow[*i] > 100);
             on.map(|i| below[i]).min()
         };
         let least = [least(&magenta, 0..48), least(&red, 52..100)];
