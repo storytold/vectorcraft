@@ -2268,6 +2268,8 @@ fn a_switch_in_the_section_saves_only_its_own_option() {
         ("polarGrid", "Create Compound Path From Ellipses", "compound"),
         ("arc", "Fill Arc", "fillArc"),
         ("lineSegment", "Fill Line", "fillLine"),
+        ("arc", "Join to Open Path Ends", "join"),
+        ("lineSegment", "Join to Open Path Ends", "join"),
         ("flare", "Rays", "raysOn"),
         (vectorcraft_tools::addons::anchor_eraser::ID, "Pressure", "pressure"),
         (vectorcraft_tools::addons::tangent_circle::ID, "Ask For Circle Radius", "askRadius"),
