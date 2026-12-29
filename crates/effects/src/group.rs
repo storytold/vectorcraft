@@ -4886,8 +4886,7 @@ fn placed_member_has_room(doc: Option<&Document>, n: &Node) -> bool {
 /// effects around it only move that image, the art names a place for `c`
 /// ([`crate::member_images::name_own_images`]). When raster effects are listed after those Transform
 /// effects, that art is in a group that has them ([`crate::member_images::group_around_image`]).
-/// The group counts as one more object, under [`DrawnPlaced`] for images and under the same limit
-/// as the enclosed art for instances.
+/// The group counts as one more object alongside the enclosed art.
 fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
     use crate::member_images::{group_around_image, name_own_images, own_images};
 
@@ -4902,26 +4901,16 @@ fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
         None => (n, images_of(n)),
     };
     let is_image = matches!(n.kind, NodeKind::Image(_));
+    let wrapper_nodes = u64::from(around.is_some());
     let draw = || {
         replaced(n, || {
             let art = if is_image {
-                drawn_image(doc, source, masks)?
+                drawn_image(doc, source, masks, wrapper_nodes)?
             } else {
                 let symbols = source.extras().inside_symbols.clone().unwrap_or_default();
-                in_symbols(&symbols, || drawn_instance(doc?, source, masks))?
+                in_symbols(&symbols, || drawn_instance(doc?, source, masks, wrapper_nodes))?
             };
             let Some((group, ..)) = &around else { return Some(art) };
-            let fits = if is_image {
-                let fits = DrawnPlaced::has_image_room(1);
-                DrawnPlaced::take(1);
-                fits
-            } else {
-                vectorcraft_doc::live::counts_work() || DrawnPlaced::reaches(DrawnPlaced::state().0.saturating_add(1))
-            };
-            if !fits {
-                crate::reshape::note_inline_art_left(|| true);
-                return None;
-            }
             let mut group = group.clone();
             *group.children_mut()? = vec![Arc::new(art)];
             let mut extras = group.extras_mut();
@@ -4960,7 +4949,7 @@ fn draw_plain_instance(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) -
         return false;
     }
     let around = n.extras().inside_symbols.clone().unwrap_or_default();
-    let Some(art) = replaced(n, || in_symbols(&around, || drawn_instance(doc, n, masks))) else { return false };
+    let Some(art) = replaced(n, || in_symbols(&around, || drawn_instance(doc, n, masks, 0))) else { return false };
     *c = Arc::new(art);
     true
 }
@@ -5046,9 +5035,10 @@ pub(crate) fn probing_art<T>(probe: impl FnOnce() -> T) -> T {
 /// would pass the total of [`DrawnPlaced`]: checked before it is made
 /// ([`crate::reshape::image_art_nodes`]) and again after, as the effects of its fills and strokes and
 /// those in its mask can make more objects. Art that is made counts toward the total even when it does
-/// not fit, so the images after it do not make more. `None` too when the art of its mask is not made
+/// not fit, so the images after it do not make more. Both checks include any raster-effect wrapper
+/// (`wrapper_nodes`). `None` too when the art of its mask is not made
 /// ([`drawn_mask`]). With `masks` off, its mask stays as it is.
-fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
+fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool, wrapper_nodes: u64) -> Option<Node> {
     let fits = |nodes: u64| {
         let fits = DrawnPlaced::has_image_room(nodes);
         if !fits {
@@ -5056,7 +5046,7 @@ fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
         }
         fits
     };
-    if !fits(crate::reshape::image_art_nodes(n)) {
+    if !fits(crate::reshape::image_art_nodes(n).saturating_add(wrapper_nodes)) {
         return None;
     }
     let mut source = std::borrow::Cow::Borrowed(n);
@@ -5064,7 +5054,7 @@ fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
         return None;
     }
     let art = crate::reshape::own_effects_art(doc, &source)?;
-    let nodes = art.count_with_masks() as u64;
+    let nodes = (art.count_with_masks() as u64).saturating_add(wrapper_nodes);
     let fits = fits(nodes);
     DrawnPlaced::take(nodes);
     fits.then_some(art)
@@ -5079,7 +5069,8 @@ fn source_nodes(doc: &Document, symbol: &str) -> usize {
 /// ([`crate::reshape::drawn_object_art`]), its linked opacity mask drawn as those of other members are
 /// ([`has_undrawn_mask`]). The art that its symbol places counts toward the total of
 /// [`DrawnPlaced`] before it is made, and what the instance's effects make of it after, with the
-/// instances nested in the symbol counting their own art. `None`, for an instance that stays as it is
+/// instances nested in the symbol counting their own art. Both checks include any raster-effect
+/// wrapper (`wrapper_nodes`). `None`, for an instance that stays as it is
 /// with its effects and those in its mask, when `doc` has no such symbol, when the art would pass
 /// that total, with what the nested instances past the depth limit place
 /// ([`crate::reshape::nested_art_nodes`]), which then takes no more art, and when an effect around the
@@ -5088,9 +5079,10 @@ fn source_nodes(doc: &Document, symbol: &str) -> usize {
 /// limit of an export on such art ([`crate::bake::nested_reaches`]). A limit on the work
 /// ([`vectorcraft_doc::live::counts_work`]) stands in for both: it takes the symbol's art before that is
 /// made and each copy as it is made, so copies that the effects ask for and do not make do not count.
+/// [`replaced`] charges the resulting art with its wrapper.
 /// `None` too when the art of its mask is not made ([`drawn_mask`]). With `masks` off, the instance's
 /// mask stays as it is.
-fn drawn_instance(doc: &Document, n: &Node, masks: bool) -> Option<Node> {
+fn drawn_instance(doc: &Document, n: &Node, masks: bool, wrapper_nodes: u64) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let (cycle, inside) = SHOWN.with_borrow(|shown| (shown.contains(symbol), !shown.is_empty()));
     if cycle {
@@ -5105,6 +5097,7 @@ fn drawn_instance(doc: &Document, n: &Node, masks: bool) -> Option<Node> {
         if work {
             return true;
         }
+        let count = count.saturating_add(wrapper_nodes);
         let nested_total = nested.map(|nested| nested.saturating_add(count));
         let nested_room = made || nested_total.is_none_or(crate::bake::nested_has_room);
         let placed = nested_room && DrawnPlaced::reaches(before.saturating_add(count));
@@ -5119,7 +5112,11 @@ fn drawn_instance(doc: &Document, n: &Node, masks: bool) -> Option<Node> {
     let nodes = if work || DrawnPlaced::has_room(1) { crate::reshape::instance_art_nodes(doc, n)? } else { u64::MAX };
     // An instance whose nested instances place more than the total is not made in part: the depth
     // limit would leave thousands of them in the art, each drawn and measured on its own.
-    let nodes = if work || nodes == u64::MAX || DrawnPlaced::has_room(crate::reshape::nested_art_nodes(doc, n)) { nodes } else { u64::MAX };
+    let nodes = if work || nodes == u64::MAX || DrawnPlaced::has_room(crate::reshape::nested_art_nodes(doc, n).saturating_add(wrapper_nodes)) {
+        nodes
+    } else {
+        u64::MAX
+    };
     if !fits(nodes, false) {
         return None;
     }

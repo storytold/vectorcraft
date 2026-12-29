@@ -3218,7 +3218,7 @@ fn a_probe_returns_work_and_leaves_effects_complete() {
     });
 }
 
-/// A shadow around a placed instance's rasterized art needs one more object than the art alone.
+/// A shadow around a placed instance's rasterized art takes one more object from both limits.
 #[test]
 fn a_placed_instance_needs_room_for_the_group_with_its_raster_effect() {
     let doc = doc_with_symbols(vec![("s", square_at_100())]);
@@ -3243,6 +3243,15 @@ fn a_placed_instance_needs_room_for_the_group_with_its_raster_effect() {
     let least = |member: &Node| (0..100).find(|&room| draws(member, room));
     let alone = least(&instance).unwrap();
     assert_eq!(least(&shadowed), Some(alone + 1));
+
+    let exported = |member| {
+        let (drawn, counted) = crate::bake::counting_nested(|| in_symbols(&["outer".into()], || draws(member, 100)));
+        assert!(drawn);
+        counted
+    };
+    let (nodes, dropped) = exported(&instance);
+    assert!(nodes > 0);
+    assert_eq!(exported(&shadowed), (nodes + 1, dropped));
 }
 
 /// Measuring an instance requires room for its symbol's art, masks, and enclosing group.
