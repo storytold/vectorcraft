@@ -97,6 +97,16 @@ impl FilePaints {
         self.room.fetch_add(size, Relaxed);
     }
 
+    /// What `f` makes, with the copies of the paints it takes not counted once it returns: `f` makes type
+    /// that is measured and dropped. The copies of `f` are held to the room that is left.
+    fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
+        let (room, left_out) = (self.room.load(Relaxed), self.left_out.load(Relaxed));
+        let out = f();
+        self.room.store(room, Relaxed);
+        self.left_out.store(left_out, Relaxed);
+        out
+    }
+
     /// Spends `size` bytes of the room, when that many are left. Whether they were.
     fn take(&self, size: usize) -> bool {
         let taken = self.room.try_update(Relaxed, Relaxed, |left| left.checked_sub(size)).is_ok();
@@ -136,7 +146,7 @@ impl TypePaint {
         Arc::new(Self { kind: Kind::Gradient(Box::new(instance)), file: file.clone(), size: OnceLock::new() })
     }
 
-    /// Is it a gradient? Type in a symbol doesn't take one (`ate::Story::symbol_node`).
+    /// Is it a gradient? The later frames of a thread, which hold no text, take none.
     pub(crate) fn is_gradient(&self) -> bool {
         matches!(self.kind, Kind::Gradient(_) | Kind::Read(Paint::Gradient(_)))
     }
@@ -161,6 +171,12 @@ impl TypePaint {
             Kind::Read(Paint::Pattern { xf, .. }) => pattern_places(&keep_read_flat(*xf, to_page * *xf)),
             _ => self.is_gradient() && self.size().is_some(),
         }
+    }
+
+    /// What `f` makes, its copies of the file's paints not counted once it returns
+    /// ([`FilePaints::measured`]).
+    pub(crate) fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.file.measured(f)
     }
 
     /// Has a run of the file gone without its paint for want of room ([`MAX_TYPE_PAINT`])?

@@ -643,6 +643,7 @@ pub(super) fn build_weighing(
         template_layers_flagged: _,
         xml_ids,
         mut text_looks,
+        looks_beside,
         type_left_plain,
         bindings,
         bindings_skipped,
@@ -1079,7 +1080,8 @@ pub(super) fn build_weighing(
     // Before a graph variable binds a graph, which may be plain art after all, and before the document is
     // scaled: a graph's data keeps the file's units.
     ai::settle_label_styles(&mut doc, graph_labels, &mut notes);
-    let (skipped, bound) = bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids]);
+    let redirected = [&text_looks, &retyped_ids, &looks_beside];
+    let (skipped, bound) = bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, redirected);
     settle_typed_blends(typed_blends, &mut doc, &filled, &mut notes);
     // The bindings of the key objects of a blend that keeps its drawn steps go with those objects.
     let gone = bound.iter().filter(|b| !is_bound(&doc, b)).count();
@@ -1622,8 +1624,9 @@ fn to_placed_documents(
 /// place of the type: the group is what is hidden or shown. A text variable binds, where that
 /// hidden text object went for a live envelope's type, the type in the envelope's contents (the
 /// second map). The two don't meet on one slot: a slot bound to a visibility variable doesn't open
-/// as a live envelope's type ([`settle_warped_type`]). An object is bound when it is of the
-/// variable's kind: type for a text variable, a linked image for an image variable, a graph that
+/// as a live envelope's type ([`settle_warped_type`]). A visibility variable also binds the look beside
+/// a text object that shares no group with it (the third map, by slot). An object is bound when it is
+/// of the variable's kind: type for a text variable, a linked image for an image variable, a graph that
 /// came in with its data for a graph variable, any object or layer for a visibility variable.
 /// Locked and hidden objects, objects in locked or hidden layers and groups, and objects on locked
 /// artboards keep their bindings. Variables of unknown kind bind nothing. Returns how many bindings
@@ -1635,9 +1638,9 @@ fn bind_variables<'a>(
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
-    redirected: [&std::collections::HashMap<NodeId, NodeId>; 2],
+    redirected: [&std::collections::HashMap<NodeId, NodeId>; 3],
 ) -> (usize, Vec<(Vec<NodeId>, &'a str)>) {
-    let [text_looks, retyped] = redirected;
+    let [text_looks, retyped, looks_beside] = redirected;
     let mut skipped = skipped;
     let mut bound = vec![];
     for b in bindings {
@@ -1659,7 +1662,8 @@ fn bind_variables<'a>(
             _ => vec![],
         };
         // Those still in the document: a part of a slot can have been taken out since.
-        let targets: Vec<NodeId> = targets.into_iter().filter(|id| doc.node(*id).is_some()).collect();
+        let beside = target.filter(|_| kind == Some(VariableKind::Visibility)).and_then(|id| looks_beside.get(&id).copied());
+        let targets: Vec<NodeId> = targets.into_iter().chain(beside).filter(|id| doc.node(*id).is_some()).collect();
         let fits = |id: &NodeId| {
             doc.node(*id).is_some_and(|n| match (kind, &n.kind) {
                 (Some(VariableKind::Visibility), _) => true,
@@ -5046,10 +5050,13 @@ pub(super) fn clear_compact_masks(doc: &mut Document) {
 pub(crate) fn place_instances_by(n: &mut Arc<Node>, m: Affine) {
     let mut holds = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| holds |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
-    if !holds {
-        return;
+    if holds {
+        place_instances_in(Arc::make_mut(n), m);
     }
-    let n = Arc::make_mut(n);
+}
+
+/// [`place_instances_by`] for an object that isn't shared.
+pub(crate) fn place_instances_in(n: &mut Node, m: Affine) {
     if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
         *xf *= m;
     }
@@ -6401,7 +6408,6 @@ mod candidate_tests {
             look: None,
             group: None,
             key,
-            in_symbol: false,
         };
         let held = |key_text: usize, own_text: usize, pieces: usize| {
             let (mut doc, mut notes) = (Document::new(100.0, 100.0), vec![]);
@@ -7772,7 +7778,8 @@ mod candidate_tests {
             bind("v_graph", "group"),
             bind("v_graph", "graph"),
         ];
-        let (skipped, held) = bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()]);
+        let none = std::collections::HashMap::new();
+        let (skipped, held) = bind_variables(&mut doc, &refs, 3, &ids, &filled, [&none; 3]);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v
@@ -7785,6 +7792,12 @@ mod candidate_tests {
         // Of the bindings made, one is lost with its object.
         doc.variables.bindings.remove(&made);
         assert_eq!(held.iter().filter(|b| !is_bound(&doc, b)).map(|(targets, _)| targets.clone()).collect::<Vec<_>>(), [vec![made]]);
+        // Type with its look beside it shows and hides with the look, and its text is the type's alone.
+        let beside = std::collections::HashMap::from([(slot, path)]);
+        let refs = [bind("v_shown", "slot"), bind("v_text", "slot")];
+        let (skipped, held) = bind_variables(&mut doc, &refs, 0, &ids, &filled, [&none, &none, &beside]);
+        assert_eq!(held, [(vec![made, path], "v_shown"), (vec![made], "v_text")]);
+        assert_eq!(skipped, 0);
     }
 
     /// What took the place of the assets' objects is looked up in one walk of the document, however much of it
@@ -10471,7 +10484,6 @@ mod candidate_tests {
             look: None,
             group: None,
             key,
-            in_symbol: false,
         };
         let broken = |infos: &[SlotInfo]| stories_broken_by_keys(infos, &[]).into_iter().collect::<Vec<_>>();
         assert_eq!(broken(&[slot(1, 0, true), slot(1, 1, false)]), [1]);

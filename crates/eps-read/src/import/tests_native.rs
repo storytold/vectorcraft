@@ -3511,6 +3511,43 @@ fn a_dynamic_symbol_whose_instances_hide_its_type_stays_with_type_asked_for_as_o
     }
 }
 
+/// With type asked for as outlines, a symbol whose type has neither a fill nor a stroke keeps its type
+/// and its instances, as the page draws nothing of the type. One whose type has a stroke alone is left
+/// out where it shows.
+#[test]
+fn a_symbol_whose_type_has_no_paint_stays_with_type_asked_for_as_outlines() {
+    let black = "<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> >>";
+    let yellow = symbol_square(-2.0, -2.0, 2.0, 2.0).replace("0 1 1 0 1 0 0 Xa", "0 0 1 0 k");
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Label", &(yellow + &text_object(0)), 5));
+    let layers = layer("Art", true, &format!("{}\n{}", square(10, 10), placed_symbol("Label", 20, 50)));
+    let frame = "<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 5 12 ] >> >> >>".to_string();
+    for (what, style, stays) in
+        [("no paint", "/1 8.0 /56 false".to_string(), true), ("a stroke alone", format!("/1 8.0 /56 false /57 true /54 {black} /63 1.0"), false)]
+    {
+        let doc = document_of(std::slice::from_ref(&frame), &[story("Point\\r", &[0], "/0 0", &style)]);
+        let art = native_with_text(&format!("{defs}{layers}"), &doc);
+        // The square of the instance, and the outlines of "Point" where it is painted.
+        let mut page = pdf_part(10.0, 86.0);
+        let front = page.layers[0].id;
+        for bar in [Some((18.0, 48.0, 22.0, 52.0)), (!stays).then_some((27.0, 57.0, 40.0, 61.0))].into_iter().flatten() {
+            let bar = page_bar(&mut page, bar);
+            page.insert(Some(front), usize::MAX, bar).unwrap();
+        }
+        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], true, false, 1.0).unwrap();
+        assert!(read, "{what}: {w:?}");
+        assert_eq!(symbol_names(&d), if stays { vec!["Label"] } else { vec![] }, "{what}: {w:?}");
+        assert_eq!(left_out_symbols(&w).len(), usize::from(!stays), "{what}: {w:?}");
+        let objects = d.layers[0].children().unwrap();
+        assert_eq!(objects.len(), 2, "{what}: {w:?}");
+        assert_eq!(matches!(objects[1].kind, NodeKind::SymbolInstance { .. }), stays, "{what}: {:?}", objects[1].kind);
+        if stays {
+            let mut texts = vec![];
+            symbol_texts(&d.symbols[0].art, &mut texts);
+            assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{what}: {w:?}");
+        }
+    }
+}
+
 /// Symbol instance `instance` ([`placed_symbol`]) with VectorCraft's own entry of overrides, `changes`.
 /// Its dictionary comes before its state block, as an art state ends what follows an object.
 fn with_overrides(instance: &str, changes: &[vectorcraft_doc::SymbolOverride]) -> String {
@@ -7587,6 +7624,88 @@ fn type_painted_with_a_pattern_in_a_symbol_has_it_in_the_symbols_space() {
     let notes = text_of(&r.document.layers[1]);
     assert_eq!(notes.len(), 1, "{:?}", r.warnings);
     near(tiles(notes[0]), Point::new(-8136.5, 100.0 - 8229.5));
+}
+
+/// The gradient of the art style that type's paint names goes where the type's own place goes too: in a
+/// symbol's art to the symbol's space, and on a layer to the document.
+#[test]
+fn type_painted_with_a_gradient_in_a_symbol_has_it_in_the_symbols_space() {
+    use craft_geom::Point;
+    use vectorcraft_color::Paint;
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    // From (-8136.5, 8225.5) in art space to 40 right of it.
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 1) /Name ,\n/SimpleStyle :\n0 O\n\
+        Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n40 0 0 40 -8136.5 8225.5 Xm\n0 BB\n\
+        0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n";
+    let black = "<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >>";
+    let style = format!("/1 8.0 /53 {black} /57 true /54 {black} /63 1.0");
+    let frame = |x: f64, y: f64| format!("<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 {x} {y} ] >> >> >>");
+    let stories = [story("Tag\\r", &[0], "/0 0", &style), story("Notes\\r", &[1], "/0 0", &style)];
+    let doc = document_of(&[frame(5.0, 12.0), frame(8200.0, 8180.0)], &stories);
+    let tag = symbol_square(-2.0, -2.0, 2.0, 2.0) + &text_object(0);
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", &tag, 5));
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(1));
+    let art = with_ruler_origin(&native_with_text(&format!("{sky}{styles}{defs}{layers}"), &doc), (8148.5, 8252.5));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(symbol_names(&r.document), ["Tag"], "{:?}", r.warnings);
+    // Where the gradient of the fill and of the stroke of the type's one run starts and ends.
+    let near = |t: &vectorcraft_doc::TextObject, start: Point| {
+        assert_eq!(t.runs.len(), 1, "{:?}", t.runs);
+        for paint in [&t.runs[0].style.fill, &t.runs[0].style.stroke] {
+            let Paint::Gradient(g) = paint else { panic!("not the gradient: {paint:?}") };
+            let geom = g.geom.expect("a placed gradient");
+            for (at, want) in [(geom.start, start), (geom.end, start + (40.0, 0.0))] {
+                assert!((t.xf * at - want).hypot() < 1e-6, "{geom:?} for {want:?}");
+            }
+        }
+    };
+    let mut tags = vec![];
+    symbol_texts(&r.document.symbols[0].art, &mut tags);
+    assert_eq!(tags.iter().map(vectorcraft_doc::TextObject::plain_text).collect::<Vec<_>>(), ["Tag"]);
+    near(&tags[0], Point::new(5.0, 16.0));
+    let notes = text_of(&r.document.layers[1]);
+    assert_eq!(notes.len(), 1, "{:?}", r.warnings);
+    near(notes[0], Point::new(-8136.5, 100.0 - 8225.5));
+}
+
+/// The type of a symbol that is left out is made only for its box, so the gradient it takes leaves the
+/// file's room for the type that comes in.
+#[test]
+fn the_type_of_a_symbol_left_out_takes_none_of_the_room_for_gradients() {
+    use vectorcraft_color::Paint;
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 1) /Name ,\n/SimpleStyle :\n0 O\n\
+        Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n40 0 0 40 0 0 Xm\n0 BB\n\
+        0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n";
+    let style = "/1 8.0 /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >>";
+    let point = |x: f64, y: f64| format!("<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 {x} {y} ] >> >> >>");
+    let frames = [area_frame(10.0, 20.0, 50.0, 40.0), area_frame(50.0, 60.0, 80.0, 80.0), point(12.0, 24.0), point(8200.0, 8180.0)];
+    let stories = [story("A story\\r", &[0, 1], "/0 0", "/1 8.0"), story("Tag\\r", &[2], "/0 0", style), story("Notes\\r", &[3], "/0 0", style)];
+    // The first story flows through two frames, so the symbol's type isn't made.
+    let bad = symbol_square(-2.0, -2.0, 2.0, 2.0) + &symbol_area_object(0, (10.0, 20.0, 50.0, 40.0)) + &text_object(1);
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Bad", &bad, 5));
+    let shown = layer("Art", true, &format!("{}\n{}", square(10, 80), placed_symbol("Bad", 20, 50)));
+    let layers = shown + &layer("Spare", false, &text_object(2));
+    let art = native_with_text(&format!("{sky}{styles}{defs}{layers}"), &document_of(&frames, &stories));
+    let page = format!("{} {}", page_square(10, 80), page_square(18, 48).replace("0 0 1 0 setcmykcolor", "0 1 1 0 setcmykcolor"));
+    let file = eps(&page, &art);
+    // The bytes of the gradient of the layers' type, when it has it.
+    let read = |room: usize| {
+        let r = crate::import::with_type_paint_limit(room, || import(&file)).unwrap();
+        assert_eq!(names(&r.document), ["Art", "Spare"], "{:?}", r.warnings);
+        assert_eq!(left_out_symbols(&r.warnings).len(), 1, "{:?}", r.warnings);
+        let notes = text_of(&r.document.layers[1]);
+        assert_eq!(notes.len(), 1, "{:?}", r.warnings);
+        let warned = r.warnings.iter().any(|w| w == crate::import::TYPE_PAINTS_LEFT_OUT);
+        let size = if let Paint::Gradient(g) = &notes[0].runs[0].style.fill { Some(crate::import::ai::gradient_size(g)) } else { None };
+        (size, warned)
+    };
+    let (size, warned) = read(1 << 20);
+    let size = size.expect("a gradient with room for it");
+    assert!(!warned);
+    assert_eq!(read(size), (Some(size), false), "room for one gradient");
+    assert_eq!(read(size - 1), (None, true), "no room for it");
 }
 
 /// Whether the pattern of type's art style places is told at the type's size on the page: a matrix

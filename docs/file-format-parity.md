@@ -154,7 +154,7 @@ private editing data. VectorCraft:
   art, the pattern is placed in the symbol's space, as the type itself is. A pattern the file
   doesn't define, or a style that isn't a pattern, keeps the colour as before. Type filled or stroked with a linear or
   radial gradient opens the same way: the style holds the gradient as a path's fill would, with the matrix that places it
-  in the document, and type in a symbol, or whose style names a gradient the file doesn't define, keeps the color. The paints that styles give a file's type take up to
+  in the document, or in the symbol's space for type in a symbol. Type whose style names a gradient the file doesn't define keeps the color. The paints that styles give a file's type take up to
   67,108,864 bytes in all, each text run's copy counted; type past that keeps the color, with a warning. When a thread's
   frames are turned differently, its patterns and gradients keep their place in the document in each frame the story flows into. Type set in a spot ink or a global process
   colour keeps it, at its tint: that style holds the ink's name and tint (the text document keeps only its process values), and

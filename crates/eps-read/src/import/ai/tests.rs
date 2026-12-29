@@ -25905,6 +25905,39 @@ fn a_blend_in_art_that_can_take_its_place_in_the_layers_later_is_held_to_their_s
     }
 }
 
+/// On a large canvas the symbols are drawn ten times as large, and an instance in art that takes its
+/// place in the layers only later (the contents of an envelope of type, and the saved look of type
+/// with a Warp) is placed as one on the layers with the same matrix is.
+#[test]
+fn instances_in_art_kept_beside_the_layers_stay_as_large_when_their_symbols_grow() {
+    fn placed(n: &Node) -> Vec<Affine> {
+        let mut found = vec![];
+        n.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                found.push(*xf);
+            }
+        });
+        found
+    }
+    let (mesh, _, drawn) = flat_mesh();
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let dot = instance("Dot", [1.0, 0.0, 0.0, -1.0, 50.0, 50.0]);
+    let envelope = mesh_envelope(&mesh, false, &format!("{}{dot}", slot_object(0)), &drawn);
+    let warped = warped_type_drawn_as(&format!("{blend}{dot}"));
+    let styles = warped_style(40.0, WarpOn::Object);
+    let body = format!("{styles}{}{}", symbols(&symbol("Dot", &self::dot(), 5)), layer(&format!("{envelope}{warped}{dot}")));
+    let data = stream(&body).replacen("%%EndComments", "%AI24_LargeCanvasScale: 10\n%%EndComments", 1);
+    let mut s = super::read(data.as_bytes(), true).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((s.warped_type.envelope_count(), s.warped_type.looks.len()), (1, 1), "{:?}", s.warnings);
+    let symbol = s.doc.symbols[0].art.geometric_bounds().expect("a box");
+    assert!((symbol.width() - 40.0).abs() < 1e-6, "the symbol is ten times as large: {symbol:?}");
+    let on_layer = placed(&s.doc.layers[0]);
+    let [xf] = on_layer.as_slice() else { panic!("one instance on the layer: {on_layer:?}") };
+    assert!((xf.as_coeffs()[0] - 1.0).abs() < 1e-9, "a tenth of the layers' scale: {xf:?}");
+    let beside: Vec<Affine> = crate::import::native::waiting_art(&mut s.warped_type, &mut s.envelopes_drawn).flat_map(|n| placed(n)).collect();
+    assert_eq!(beside, [*xf; 2]);
+}
+
 /// A blend in a drawn look that stays keeps its key objects, which the file writes on `%_` lines as
 /// it does the object the look is of.
 #[test]
@@ -30391,6 +30424,25 @@ fn hidden_styled_text_look_wrapper_group_showing_reveals_inner_text() {
             assert!(!child.locked, "inner child must not be locked: {object}");
         }
         assert_eq!(fills_when_shown(group), [Color::rgb(1.0, 0.0, 0.0)], "{object}");
+    }
+}
+
+/// The opaque drawn look of hidden, locked type, which stays beside the type and in no group with it, is
+/// hidden and locked too, wherever the file writes that state. What the look draws shows with it.
+#[test]
+fn the_opaque_look_beside_hidden_locked_type_is_hidden_and_locked() {
+    let own = commented(&slot_object(7));
+    let copy = "/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let look = format!("0 Ae\nu\n{copy}{RED}{}f\nU\n0 0 Xd\n6 () XW\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let state = "1 Xw\n1 A\n";
+    for object in [format!("{look}{state}{own}"), format!("{state}{look}{own}")] {
+        let r = read_ok(&layer(&format!("{object}1 (Unlisted) XW\n0 Xw\n0 A\n")));
+        let a = art(&r.doc);
+        let [look, text] = a.as_slice() else { panic!("a look and its type: {a:#?}") };
+        assert_eq!(slot_of(text.name.as_deref()), Some(Some(7)), "{object}");
+        assert_eq!([look, text].map(|n| (n.visible, n.locked)), [(false, true); 2], "{object}");
+        assert_eq!(r.looks_beside.get(&text.id), Some(&look.id), "a variable that shows the type finds its look");
+        assert_eq!(fills_when_shown(look), [Color::rgb(1.0, 0.0, 0.0)], "{object}");
     }
 }
 

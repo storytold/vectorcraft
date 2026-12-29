@@ -692,15 +692,6 @@ pub fn held_leader(text: &str) -> String {
     text.chars().take(TabStop::MAX_LEADER).filter(|c| !c.is_control()).collect()
 }
 
-/// How [`Story::made_node`] makes a text object.
-#[derive(Clone, Copy)]
-struct Making {
-    /// A blank story in an area frame or on a path is made too.
-    blank_frame: bool,
-    /// Its characters take their gradients.
-    gradients: bool,
-}
-
 /// The text of one story, in the units of the text document.
 #[derive(Clone, Debug)]
 pub(super) struct Story {
@@ -1069,6 +1060,15 @@ impl Texts {
     /// ([`TypePaint::copy`]).
     pub(super) fn with_paints(self, paints: HashMap<String, Arc<TypePaint>>) -> Texts {
         Texts { paints, ..self }
+    }
+
+    /// What `f` makes from the stories, the type it makes being measured and dropped: the paints that
+    /// type takes leave the file's room as it was ([`TypePaint::measured`]).
+    pub(super) fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
+        match self.paints.values().next() {
+            Some(paint) => paint.measured(f),
+            None => f(),
+        }
     }
 
     /// The text document with `default_black`, the black of the document it is read into, as the
@@ -2937,25 +2937,19 @@ impl Story {
     }
 
     /// The story as the text object of its frame `frame` (`to_doc` takes the art's units onto the
-    /// document), or `None` for a story of only spaces and line ends, or a frame [`frame_turn`]
-    /// refuses. The first frame of threaded type holds the whole story, and the others no text.
+    /// document, or into a symbol's space for type in a symbol), or `None` for a story of only spaces
+    /// and line ends, or a frame [`frame_turn`] refuses. The first frame of threaded type holds the
+    /// whole story, and the others no text.
     pub(super) fn node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine) -> Option<Node> {
-        self.made_node(id, frame, template, to_doc, Making { blank_frame: false, gradients: true })
-    }
-
-    /// [`Self::node`] for type in a symbol, with its gradients' characters in the colours key 0 of
-    /// their paints keeps. Gradients are placed in the document ([`Texts::with_paints`]), which type
-    /// in a symbol's space isn't drawn in.
-    pub(super) fn symbol_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_symbol: Affine) -> Option<Node> {
-        self.made_node(id, frame, template, to_symbol, Making { blank_frame: false, gradients: false })
+        self.made_node(id, frame, template, to_doc, false)
     }
 
     /// For a blank story (nothing but spaces and line ends) in an area frame or on a path, an empty
-    /// text object with that frame or path, as [`Self::node`] would make it, or [`Self::symbol_node`]
-    /// with `in_symbol`, as VectorCraft's Type tool keeps such an empty frame (#85, #154). Its text is
-    /// the story's, spaces kept. `None` for any other story or frame.
-    pub(super) fn blank_frame_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, in_symbol: bool) -> Option<Node> {
-        self.is_blank().then(|| self.made_node(id, frame, template, to_doc, Making { blank_frame: true, gradients: !in_symbol })).flatten()
+    /// text object with that frame or path, as [`Self::node`] would make it, as VectorCraft's Type
+    /// tool keeps such an empty frame (#85, #154). Its text is the story's, spaces kept. `None` for any
+    /// other story or frame.
+    pub(super) fn blank_frame_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine) -> Option<Node> {
+        self.is_blank().then(|| self.made_node(id, frame, template, to_doc, true)).flatten()
     }
 
     /// Has a run of the file gone without the paint of its art style for want of room (so far:
@@ -3030,8 +3024,8 @@ impl Story {
             .all(|length| area_length_fits(length * scale))
     }
 
-    /// [`Self::node`], made as `making` says.
-    fn made_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, making: Making) -> Option<Node> {
+    /// [`Self::node`], with `blank_frame` for a blank story in an area frame or on a path too.
+    fn made_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, blank_frame: bool) -> Option<Node> {
         let kind = self.frames.get(frame)?;
         let threaded = frame > 0;
         let (scale, turn) = frame_turn(kind, threaded)?;
@@ -3080,7 +3074,7 @@ impl Story {
         };
         // A blank story isn't made here: the page may still have type for its object. What is left
         // of one, an area frame or a path, is made by [`Self::blank_frame_node`].
-        if text.trim().is_empty() && !threaded && !(making.blank_frame && !matches!(kind, TextKind::Point)) {
+        if text.trim().is_empty() && !threaded && !(blank_frame && !matches!(kind, TextKind::Point)) {
             return None;
         }
         // The text document measures in the art's units too: the document's scale carries its
@@ -3100,12 +3094,11 @@ impl Story {
         // it leaves the room for paints to others. A blank story's frame can be left alone in the
         // document, so it keeps its pattern and swatch, whose copies are only names.
         let flows = threaded && !self.is_blank();
-        let gradients = making.gradients && !threaded;
         // Automatic kerning sets East Asian characters on their proportional widths; a run without any
         // has nothing to set on them.
         let style = |st: &Style, text: &str| CharStyle {
             proportional_metrics: st.auto_kerning == AutoKerning::Metrics && text.chars().any(vectorcraft_text::is_cjk),
-            ..char_style(st, scale, to_text, |p| !flows && (gradients || !p.is_gradient()))
+            ..char_style(st, scale, to_text, |p| !flows && !(threaded && p.is_gradient()))
         };
         for (n, st) in &self.runs {
             let to = from.saturating_add(*n).min(chars.len());
@@ -5418,18 +5411,18 @@ mod tests {
                 assert!((t.xf * at - to_doc * want).hypot() < 1e-9, "{frame:?}: {at:?}");
             }
         }
-        // Type in a symbol's space takes the colour of key 0, and its other paints as they are.
+        // The empty frame of a blank story keeps the gradient as type does, and both keep another paint.
         let mut st = story("type", &[0.0], &Para::default());
         let stroke_paint = Some(type_paint(dots_at((1.0, 2.0))));
         st.runs[0].1 = Style { stroke: Some(Color::BLACK), stroke_paint, ..texts.style(Some(&run)) };
         let mut blank = story("   ", &[0.0], &Para::default());
         blank.frames = vec![FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX)];
         blank.runs[0].1 = st.runs[0].1.clone();
-        let made =
-            [st.symbol_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY), blank.blank_frame_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY, true)];
+        let made = [st.node(NodeId(1), 0, (0.0, 0.0), to_doc), blank.blank_frame_node(NodeId(1), 0, (0.0, 0.0), to_doc)];
         for node in made {
             let Some(NodeKind::Text(t)) = node.map(|n| n.kind) else { panic!("not type") };
-            assert_eq!(t.runs[0].style.fill, Paint::solid(Color::gray(1.0)));
+            let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("{:?}", t.runs[0].style.fill) };
+            assert!((t.xf * g.geom.unwrap().start - to_doc * from).hypot() < 1e-9, "{:?}", g.geom);
             assert!(matches!(&t.runs[0].style.stroke, Paint::Pattern { pattern, .. } if pattern == "Dots"), "{:?}", t.runs[0].style.stroke);
         }
         let unplaceable = Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]);
@@ -5534,7 +5527,7 @@ mod tests {
             let mut blank = story("   ", &[0.0], &Para::default());
             blank.frames = st.frames.clone();
             blank.runs[0].1.fill_paint = Some(type_paint(paint.clone()));
-            let Some(NodeKind::Text(t)) = blank.blank_frame_node(NodeId(1), 1, (0.0, 0.0), Affine::IDENTITY, false).map(|n| n.kind) else {
+            let Some(NodeKind::Text(t)) = blank.blank_frame_node(NodeId(1), 1, (0.0, 0.0), Affine::IDENTITY).map(|n| n.kind) else {
                 panic!("a blank frame")
             };
             assert_eq!(t.runs[0].style.fill, paint);

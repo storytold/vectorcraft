@@ -183,6 +183,8 @@ pub(super) struct Look {
     opacity: BTreeMap<NodeId, bool>,
     /// The text slots, by their ids, that the instance takes the fill or the stroke from.
     paints: BTreeMap<NodeId, PaintsSet>,
+    /// The instance gives a fill or a stroke to a text slot, or to a group or layer, whose type can take it.
+    adds_paint: bool,
 }
 
 impl Look {
@@ -216,6 +218,7 @@ impl Look {
                 look.paints.insert(id, set);
             }
         }
+        look.adds_paint = paints.values().any(|(_, _, set)| set.contains(&Some(true)));
         look
     }
 
@@ -229,6 +232,11 @@ impl Look {
         self.paints.get(&slot).copied().unwrap_or_default()
     }
 
+    /// Can the instance paint type that its symbol's art leaves without a fill and a stroke?
+    pub(super) fn adds_paint(&self) -> bool {
+        self.adds_paint
+    }
+
     /// Can the instance show an object of the art `art` that is at 0% opacity there?
     pub(super) fn raises_opacity(&self, art: &Node) -> bool {
         self.opacity.values().any(|above| *above) || (self.any_opacity && has_zero_opacity(art))
@@ -240,6 +248,16 @@ impl Look {
 fn plain_slot(n: &Node) -> bool {
     let name = n.name.as_deref();
     ai::slot_of(name).is_some() && !ai::is_look_slot(name) && !matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.is_empty()
+}
+
+/// Adds to `out` the ids of the text slots in `n` whose type has the paints of its characters and no
+/// others: plain slots ([`plain_slot`]) that no object around them paints.
+pub(super) fn self_painted_slots(n: &Node, out: &mut HashSet<NodeId>) {
+    if plain_slot(n) {
+        out.insert(n.id);
+    } else if !keeps_paint(n, [None; 2]) {
+        n.children().into_iter().flatten().for_each(|c| self_painted_slots(c, out));
+    }
 }
 
 /// Does `n` still have a fill or stroke with a paint in an instance that sets `set` on it? An instance changes
@@ -296,7 +314,8 @@ pub(super) fn shown_symbols(doc: &Document, waiting: &Waiting<'_>) -> HashMap<St
 
 /// [`shown_symbols`], searching a symbol's art once for each of its looks. The searches for looks other
 /// than the art's own spend `budget`, an object and an override each counting as one. Past the budget,
-/// a look that raises opacity shows everything visible. Other looks use the art's default appearance.
+/// a look that raises opacity shows everything visible, and one that adds a paint still does. Other
+/// looks use the art's default appearance.
 fn looks_within(doc: &Document, waiting: &Waiting<'_>, mut budget: usize) -> HashMap<String, HashSet<Look>> {
     let weight = |art: &Node| {
         let mut weight = 0_usize;
@@ -320,7 +339,7 @@ fn looks_within(doc: &Document, waiting: &Waiting<'_>, mut budget: usize) -> Has
             if let Some(left) = budget.checked_sub(*weight) {
                 budget = left;
             } else {
-                look = Look { any_opacity: look.raises_opacity(art), ..Look::default() };
+                look = Look { any_opacity: look.raises_opacity(art), adds_paint: look.adds_paint, ..Look::default() };
                 if looks.contains(&look) {
                     continue;
                 }
