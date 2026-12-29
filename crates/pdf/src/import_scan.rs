@@ -990,6 +990,12 @@ impl Compositing {
         let knocks_out = group.get::<bool>(b"K") == Some(true);
         isolates || knocks_out || self.see_through || self.blends || self.masked
     }
+
+    /// The state that the content of `form` starts in. That of a transparency group starts opaque, in Normal
+    /// and unmasked (ISO 32000-1, 11.6.6).
+    fn inside(self, form: &Dict<'_>) -> Self {
+        if form.get::<Dict<'_>>(b"Group").is_some() { Self::default() } else { self }
+    }
 }
 
 /// The blend modes other than Normal (ISO 32000-1, Tables 136 and 137).
@@ -1892,7 +1898,8 @@ impl<'p> Walker<'_, 'p> {
         if self.reopen_level().0 {
             let compositing = if self.compositing_lost { Compositing::UNKNOWN } else { state.compositing };
             self.open_frame(compositing.keeps_group(dict));
-            let complete = self.walk_hidden_form(form, res, depth, state);
+            let inside = HiddenState { compositing: state.compositing.inside(dict), ..state };
+            let complete = self.walk_hidden_form(form, res, depth, inside);
             self.reopen_unsafe |= !complete;
         }
         self.close_frames(frames);
@@ -2922,8 +2929,7 @@ impl<'p> Walker<'_, 'p> {
         self.compositing_lost |= saves >= MAX_INTERPRETER_SAVED_STATES || bytes > MAX_INTERPRETER_SAVED_BYTES;
     }
 
-    /// How a transparency group drawn now is composited. The state in one that is kept counts as that
-    /// round it: the art of a group in a kept group stays with it either way.
+    /// How a transparency group drawn now is composited.
     fn compositing(&self) -> Compositing {
         self.states.last().filter(|_| !self.compositing_lost).map_or(Compositing::UNKNOWN, |state| state.compositing)
     }
@@ -3022,6 +3028,9 @@ impl<'p> Walker<'_, 'p> {
         }
         self.concat(form_matrix(d));
         self.open_state_frame(self.compositing().keeps_group(d));
+        if let Some(state) = self.states.last_mut().filter(|_| self.unkept == 0) {
+            state.compositing = state.compositing.inside(d);
+        }
         self.walk_form(data, &inner, d, depth + 1);
         self.restore();
         if let Some(levels) = levels {

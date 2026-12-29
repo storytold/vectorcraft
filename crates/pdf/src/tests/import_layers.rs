@@ -387,6 +387,34 @@ fn an_opaque_transparency_group_keeps_the_art_of_a_hidden_layer() {
     }
 }
 
+/// The blend mode that a transparency group is drawn in isn't that of the groups in it. One that starts with
+/// an empty tag of a hidden layer keeps its shown art on its layer there, unless it blends itself.
+#[test]
+fn a_group_in_a_blended_group_is_composited_by_the_state_in_it() {
+    let red = "/OC /MC0 BDC 1 0 0 rg 10 10 10 10 re f EMC";
+    let first = first_extra(1) + 2;
+    for (before, left_out) in [("", false), ("/M gs", true)] {
+        let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
+        let resources =
+            format!("{} /XObject << /X0 {first} 0 R /X1 {} 0 R >> /ExtGState << /M << /BM /Multiply >> >>", page(ids).resources, first + 1);
+        let group = |content: &str| {
+            let dict = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>";
+            stream(&format!("{dict} /Resources << {resources} >>"), content)
+        };
+        let (outer, inner) = (group(&format!("{red} {before} /X1 Do")), group("/OC /MC1 BDC EMC /OC /MC0 BDC 0 1 0 rg 30 10 10 10 re f EMC"));
+        let content = "/OC /MC1 BDC 0 0 1 rg 50 10 10 10 re f EMC /M gs /X0 Do";
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, content) };
+        let r = import_with_report(&pdf_with_catalog(&[page], &[&objs[0], &objs[1], &outer, &inner], &catalog, None), &Default::default()).unwrap();
+        let mut art = vec![];
+        colors_where(&r.document.layers, |n| n.visible, true, &mut art);
+        let (red, green, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        for (color, shown) in [(red, vec![true]), (green, vec![true]), (blue, if left_out { vec![] } else { vec![false] })] {
+            assert_eq!(art.iter().filter(|(c, _)| *c == color).map(|(_, shown)| *shown).collect::<Vec<_>>(), shown, "{before}: {color:?}");
+        }
+        assert_eq!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), left_out, "{before}: {:?}", r.warnings);
+    }
+}
+
 /// The page content of a visible layer that doesn't print, which draws blue, and of art outside the
 /// layers: red, and green.
 const NOTE: &str = "/OC /MC1 BDC 0 0 1 rg 50 50 30 30 re f EMC";

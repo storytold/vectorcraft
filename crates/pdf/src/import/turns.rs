@@ -222,7 +222,9 @@ impl Turns {
     ) -> Option<HashSet<(usize, usize)>> {
         let shown = |turn: usize| self.is_shown(turn, places);
         let mut pairs = self.overlapping(b, slots, art, &shown, false, look)?;
-        pairs.extend(self.overlapping(b, slots, art, &shown, true, look).unwrap_or_default());
+        // Two shown turns count as the first comparison tells, which can take more steps than are left now.
+        let with_hidden = self.overlapping(b, slots, art, &shown, true, look).unwrap_or_default();
+        pairs.extend(with_hidden.into_iter().filter(|(under, over)| !shown(*under) || !shown(*over)));
         Some(pairs)
     }
 
