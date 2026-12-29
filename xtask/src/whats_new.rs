@@ -78,6 +78,10 @@ struct Entry {
     id: String,
     /// The name its picture files start with.
     picture: Option<String>,
+    /// The `When` variant that says when the app shows it; none for an entry it always shows.
+    when: Option<String>,
+    /// Whether it is about a feature of an earlier version, so without a New mark.
+    known: bool,
     /// The pull requests it covers.
     pulls: Vec<u64>,
 }
@@ -102,6 +106,10 @@ fn parse(source: &str) -> Result<List, String> {
                 entry.id = text.ok_or_else(|| format!("{LIST}:{number}: the id `{id}` is not a text or a text constant of this file"))?.into();
             } else if let Some(name) = line.strip_prefix("pictures: pictures!(") {
                 entry.picture = name.trim_end_matches(',').strip_suffix(')').and_then(quoted).map(str::to_owned);
+            } else if let Some(when) = line.strip_prefix("when: When::") {
+                entry.when = Some(when.chars().take_while(char::is_ascii_alphanumeric).collect());
+            } else if line.starts_with("marked_new: false") {
+                entry.known = true;
             }
         }
     }
@@ -138,6 +146,17 @@ fn outdated(list: &List, version: &str) -> Result<Option<String>, String> {
     }))
 }
 
+/// Whether two entries can have one id, as `When` in [`LIST`] says: they are never in the list together, so one has the
+/// variant `Name` and the other `NoName`.
+fn can_share_an_id(one: &Entry, other: &Entry) -> bool {
+    let (Some(when), Some(other_when)) = (one.when.as_deref(), other.when.as_deref()) else { return false };
+    let take_turns = when.strip_prefix("No") == Some(other_when) || other_when.strip_prefix("No") == Some(when);
+    // The app keeps a drawn picture under the id, and screen colors can come and go while it runs.
+    let one_picture = one.picture == other.picture || !when.ends_with("ScreenColors");
+    // The app takes the ids of entries about earlier features as seen, whatever their variants, and refuses one id twice.
+    take_turns && one_picture && !one.known && !other.known
+}
+
 /// Why the list is not ready for `version`; empty when it is. `has_pictures` tells whether the files of a picture name
 /// exist.
 fn problems(list: &List, version: &str, has_pictures: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
@@ -146,12 +165,14 @@ fn problems(list: &List, version: &str, has_pictures: &dyn Fn(&str) -> bool) -> 
         problems.push(format!("the list has no entries: add the main new features to {LIST}"));
     }
     let prefix = format!("{}.", list.release);
-    let mut ids = HashSet::new();
+    let mut with_id: HashMap<&str, Vec<&Entry>> = HashMap::new();
     for entry in &list.entries {
-        // The app shows no entries at all when two have one id.
-        if !ids.insert(&entry.id) {
+        // The app shows no entries at all when two that it shows together have one id.
+        let earlier = with_id.entry(&entry.id).or_default();
+        if earlier.iter().any(|other| !can_share_an_id(other, entry)) {
             problems.push(format!("two entries have the id \"{}\": give each its own in {LIST}", entry.id));
         }
+        earlier.push(entry);
         if !entry.id.starts_with(&prefix) {
             problems.push(format!("the id \"{}\" does not start with \"{prefix}\": remove the entries of an earlier release from {LIST}", entry.id));
         }
@@ -216,6 +237,9 @@ const DRAWING: &[Feature] = &[
     Feature {
         id: AVIF,
         pictures: pictures!("avif"),
+        when: When::Avif, // Native builds.
+        marked_new: false,
+        ..FEATURE
     },
 ];
 "#;
@@ -231,8 +255,10 @@ const DRAWING: &[Feature] = &[
 
     #[test]
     fn reads_the_release_and_the_entries() {
-        let entry = |id: &str, picture: &str, pulls: &[u64]| Entry { id: id.into(), picture: Some(picture.into()), pulls: pulls.to_vec() };
-        let entries = vec![entry("0.28.hexGrid", "hex-grid", &[12, 34]), entry("0.28.avif", "avif", &[])];
+        let entries = vec![
+            Entry { id: "0.28.hexGrid".into(), picture: Some("hex-grid".into()), when: None, known: false, pulls: vec![12, 34] },
+            Entry { id: "0.28.avif".into(), picture: Some("avif".into()), when: Some("Avif".into()), known: true, pulls: vec![] },
+        ];
         assert_eq!(list(), List { release: "0.28".into(), entries });
     }
 
@@ -286,6 +312,48 @@ const DRAWING: &[Feature] = &[
         let repeated = parse(&SOURCE.replacen("\"0.28.hexGrid\"", "AVIF", 1)).unwrap();
         let problems = problems_for(&repeated, "0.28.0");
         assert!(matches!(&problems[..], [one] if one.contains("two entries have the id \"0.28.avif\"")), "{problems:?}");
+    }
+
+    #[test]
+    fn entries_that_take_each_others_place_have_one_id() {
+        for (whens, repeated) in [
+            (&["Avif", "NoAvif"][..], 0),
+            (&["NoAvif", "Avif"], 0),
+            (&["Avif", "Avif"], 1),
+            (&["Avif", "ScreenColors"], 1),
+            (&["Always", "NoAvif"], 1),
+            (&["Avif", "NoAvif", "Avif"], 1),
+        ] {
+            let entries = whens.iter().map(|when| shown_when(when, "images", false)).collect();
+            let list = List { release: "0.28".into(), entries };
+            assert_eq!(problems_for(&list, "0.28.0").len(), repeated, "{whens:?}");
+        }
+    }
+
+    /// An entry with the id every other one of this function has.
+    fn shown_when(when: &str, picture: &str, known: bool) -> Entry {
+        Entry { id: "0.28.images".into(), picture: Some(picture.into()), when: Some(when.into()), known, pulls: vec![] }
+    }
+
+    #[test]
+    fn entries_that_can_change_places_while_the_app_runs_share_an_id_only_with_one_picture() {
+        for (whens, pictures, shares) in [
+            (["ScreenColors", "NoScreenColors"], ["one", "one"], true),
+            (["ScreenColors", "NoScreenColors"], ["one", "other"], false),
+            (["NoScreenColors", "ScreenColors"], ["one", "other"], false),
+            (["Avif", "NoAvif"], ["one", "other"], true),
+        ] {
+            let [one, other] = [0, 1].map(|i| shown_when(whens[i], pictures[i], false));
+            assert_eq!(can_share_an_id(&one, &other), shares, "{whens:?} {pictures:?}");
+        }
+    }
+
+    #[test]
+    fn an_entry_about_an_earlier_feature_shares_no_id() {
+        for (known, shares) in [([true, true], false), ([true, false], false), ([false, true], false), ([false, false], true)] {
+            let [one, other] = [shown_when("Avif", "images", known[0]), shown_when("NoAvif", "images", known[1])];
+            assert_eq!(can_share_an_id(&one, &other), shares, "{known:?}");
+        }
     }
 
     #[test]
