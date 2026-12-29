@@ -3300,7 +3300,8 @@ fn art_that_knocks_out_in_two_ways_flattens_as_it_shows() {
             // and both over the blue art and over the paper.
             for (x, y) in [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (110.0, 115.0), (140.0, 40.0), (170.0, 90.0), (110.0, 90.0), (140.0, 90.0)] {
                 let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
-                assert!(was.into_iter().zip(is).all(|(a, b)| a.abs_diff(b) <= 8), "{case}, at {x}, {y}: {was:?} became {is:?}");
+                let most = was.into_iter().zip(is).map(|(a, b)| a.abs_diff(b)).max();
+                assert!(most.is_some_and(|d| d <= 8), "{case}, at {x}, {y}: {was:?} became {is:?}");
             }
         }
     }
@@ -3340,7 +3341,8 @@ fn art_that_knocks_out_in_two_ways_flattens_together_over_no_other_art() {
             let after = picture(&s);
             for (x, y) in [(30.0, 40.0), (50.0, 80.0), (110.0, 40.0), (140.0, 40.0), (110.0, 90.0), (140.0, 90.0), (170.0, 90.0)] {
                 let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
-                assert!(was.into_iter().zip(is).all(|(a, b)| a.abs_diff(b) <= 8), "{case}, at {x}, {y}: {was:?} became {is:?}");
+                let most = was.into_iter().zip(is).map(|(a, b)| a.abs_diff(b)).max();
+                assert!(most.is_some_and(|d| d <= 8), "{case}, at {x}, {y}: {was:?} became {is:?}");
             }
             s.doc().unwrap().doc.walk(|n| assert_eq!(n.opacity, 1.0, "{case}: {:?} keeps no opacity", n.id));
         }
