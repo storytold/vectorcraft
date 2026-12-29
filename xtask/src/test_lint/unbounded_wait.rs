@@ -1,9 +1,10 @@
 //! The `unbounded-wait` rule: a loop in test code that waits for another thread and never gives up.
 //!
 //! `while written(&file).len() < 2 { std::thread::yield_now(); }` ends when the other thread has
-//! written. When it never does, the test hangs: the run stops at the job's time limit, and its log
-//! does not say which test waited, or for what. `vectorcraft_testkit::wait_until` makes the same
-//! wait, and fails with the text it is given when the wait takes too long.
+//! written. When it never does, the test hangs until nextest ends it after 30 minutes
+//! (`.config/nextest.toml`), and the log does not say what it waited for. `cargo test` does not end it.
+//! `vectorcraft_testkit::wait_until` makes the same wait, and fails with the text it is given when the
+//! wait takes too long.
 //!
 //! The rule reports a `while` or `loop` that calls `yield_now`, `sleep` or `spin_loop` when nothing in
 //! it bounds the wait. These bound it:
