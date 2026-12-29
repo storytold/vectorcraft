@@ -74,6 +74,119 @@ fn letters_united_into_one_contour_are_read() {
 }
 
 #[test]
+fn a_turned_shape_reads_at_its_turn() {
+    use std::f64::consts::FRAC_PI_2;
+
+    let level = touching("do", 36.0);
+    let (level_read, _) = read_paths(std::slice::from_ref(&level), TOLERANCE, &mut Room::new(1));
+    for turn in [0.5, -0.6, 1.2, FRAC_PI_2, -FRAC_PI_2, 2.6, -2.8] {
+        let moved = Affine::translate((300.0, 200.0)) * Affine::rotate(turn);
+        let (read, limited) = read_paths(&[moved * level.clone()], TOLERANCE, &mut Room::new(1));
+        assert_eq!((texts(&read), limited), (vec![(0, "do".to_string())], false), "turned {turn}");
+        for ((path, ms), (level_path, level_ms)) in read[0].letters.iter().zip(&level_read[0].letters) {
+            assert!((ms[0].angle - turn).abs() < 0.03, "turned {turn}: {}", ms[0].angle);
+            assert!(ms[0].origin.distance(moved * level_ms[0].origin) < 1.0, "turned {turn}: {:?}", ms[0].origin);
+            let (b, wanted) = (path.bounding_box(), (moved * level_path.clone()).bounding_box());
+            assert!(b.center().distance(wanted.center()) < 1.0, "turned {turn}: the ink {b:?} for {wanted:?}");
+        }
+    }
+}
+
+#[test]
+fn readings_of_a_shape_at_other_turns_share_the_glyph_indexes() {
+    let (d, ids) = document(1);
+    let mut indexes = super::GlyphIndexes::default();
+    // Whether the shape is a glyph, and the comparisons its index has left for the next reading.
+    let mut read_at = |ch: char, turn: f64| {
+        let pieces = [outline(ids[0], Affine::rotate(turn) * glyph(ch, 36.0))];
+        let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[], script: None, tolerance: TOLERANCE };
+        let (whole, _) = super::whole_glyphs(&search, &[Joined { piece: 0, ink: 0..1 }], &[sans()], &mut indexes).unwrap();
+        (whole[0].fits, indexes.first[0].near_work_left(), indexes.first[0].take_near_work(1))
+    };
+    let (fits, all, _) = read_at('d', 0.0);
+    assert!(fits);
+    // The index of the level reading is the one with a comparison less.
+    assert_eq!(read_at('d', 0.5), (true, all - 1, 1));
+    assert_eq!(read_at('H', 0.5), (true, all, 1), "other shapes need other glyphs");
+}
+
+#[test]
+fn later_turns_use_the_remaining_shape_budget() {
+    let (d, ids) = document(1);
+    let path = Affine::rotate(0.5) * touching("do", 36.0);
+    let elements = path.elements().len();
+    let contours = path.subpaths().count();
+    let pieces = [outline(ids[0], path)];
+    let fitted = [vec![]];
+    let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &fitted, script: None, tolerance: TOLERANCE };
+    for mut budget in [super::ShapeBudget { elements, contours: 2 * contours }, super::ShapeBudget { elements: 2 * elements, contours }] {
+        let mut skipped = HashSet::new();
+        let (_, pieces) = super::turned_pieces(&search, false, |_| false, 1, budget, &mut skipped);
+        assert_eq!(pieces.len(), 1);
+        assert!(skipped.is_empty());
+        let turned = Search { pieces: &pieces, ..search };
+        assert!(!super::shapes(&turned, false, &mut budget).unwrap().2);
+
+        let (_, pieces) = super::turned_pieces(&search, false, |_| false, 3, budget, &mut skipped);
+        assert!(pieces.is_empty());
+        assert_eq!(skipped, HashSet::from([0]));
+    }
+}
+
+#[test]
+fn a_shape_is_turned_as_its_straight_edges_are() {
+    let bar = Rect::new(0.0, 0.0, 60.0, 10.0).to_path(0.0);
+    let thousandths = |turns: [Option<f64>; super::MAX_TURNS]| turns.map(|t| t.map(|t| (t * 1e3).round()));
+    let turned = |turn: f64| thousandths(super::turns(&(Affine::rotate(turn) * bar.clone())));
+    // The longer axis comes first, with an empty slot for a direction already tried at level.
+    assert_eq!(turned(0.0), [None, Some(3142.0), Some(-1571.0), Some(1571.0)]);
+    assert_eq!(turned(0.05), [None, Some(3192.0), Some(-1521.0), Some(1621.0)]);
+    assert_eq!(turned(0.3), [Some(300.0), Some(3442.0), Some(-1271.0), Some(1871.0)]);
+    assert_eq!(turned(0.7), [Some(700.0), Some(3842.0), Some(-871.0), Some(2271.0)]);
+    assert_eq!(turned(-0.4), [Some(-400.0), Some(2742.0), Some(-1971.0), Some(1171.0)]);
+    assert_eq!(turned(std::f64::consts::FRAC_PI_2), [Some(-1571.0), Some(1571.0), None, Some(3142.0)]);
+    let oval = Affine::rotate(0.5) * Affine::scale_non_uniform(4.0, 1.0) * Circle::new((0.0, 0.0), 10.0).to_path(0.01);
+    assert_eq!(thousandths(super::turns(&oval)), turned(0.0), "no straight edge gives its turn");
+}
+
+#[test]
+fn a_turned_pair_reads_across_the_longer_side_of_its_box() {
+    let level = touching("pd", 36.0);
+    let bounds = level.bounding_box();
+    assert!(bounds.width() < bounds.height());
+    let wanted = vec![(0, "pd".to_string())];
+    let (read, limited) = read_paths(std::slice::from_ref(&level), TOLERANCE, &mut Room::new(1));
+    assert_eq!((texts(&read), limited), (wanted.clone(), false));
+
+    let turn = 0.5;
+    let mut room = Room::new(1);
+    let before = room.pieces;
+    let (read, limited) = read_paths(&[Affine::rotate(turn) * level], TOLERANCE, &mut room);
+    assert_eq!((texts(&read), limited, before - room.pieces), (wanted, false, 1));
+    assert!((read[0].letters[0].1[0].angle - turn).abs() < 0.03);
+}
+
+#[test]
+fn turned_readings_that_are_not_kept_take_no_places() {
+    let down = Affine::rotate(2.6) * touching("bod", 24.0);
+    let up = Affine::rotate(-std::f64::consts::FRAC_PI_2) * touching("do", 36.0);
+    // Room for the letters past the first of each shape.
+    let mut room = Room::new(MAX_PIECES - 3);
+    let (read, limited) = read_paths(&[down.clone(), up.clone()], TOLERANCE, &mut room);
+    assert_eq!((texts(&read), limited, room.pieces), (vec![(0, "bod".to_string()), (1, "do".to_string())], false, 0));
+    let mut room = Room::new(MAX_PIECES - 2);
+    let (read, limited) = read_paths(&[down, up.clone()], TOLERANCE, &mut room);
+    assert_eq!((texts(&read), limited, room.pieces), (vec![(0, "bod".to_string())], true, 0));
+    // A shape that is read is not reported as cut short, also when no part is left to read it the other way.
+    for parts in 1..=4 {
+        let mut room = Room::new(1);
+        room.parts = parts;
+        let (read, limited) = read_paths(std::slice::from_ref(&up), TOLERANCE, &mut room);
+        assert_eq!(limited, read.is_empty(), "{parts} parts: {:?}", texts(&read));
+    }
+}
+
+#[test]
 fn a_shape_with_a_gap_reads_when_all_its_ink_does() {
     let two = touching("do", 36.0);
     assert_eq!(text(beside(&two, &glyph('n', 36.0), 3.0)).as_deref(), Some("don"));
@@ -304,7 +417,7 @@ fn an_exact_glyph_with_many_contours_anchors_united_letters() {
     let pieces: Vec<Piece> = ink.into_iter().map(|path| outline(ids[0], path)).collect();
     let search = Search { db: &db, d: &d, pieces: &pieces, fitted: &[], script: None, tolerance: TOLERANCE };
     let joined = [super::Joined { piece: 0, ink: 0..2 }];
-    let (whole, complete) = super::whole_glyphs(&search, &joined, std::slice::from_ref(&face)).unwrap();
+    let (whole, complete) = super::whole_glyphs(&search, &joined, std::slice::from_ref(&face), &mut super::GlyphIndexes::default()).unwrap();
     assert!(complete && super::can_read(&whole));
     assert!(!whole[0].fits && whole[1].fits);
     assert!(whole[1].upright.iter().any(|m| m.ch == 'X' && m.exact));

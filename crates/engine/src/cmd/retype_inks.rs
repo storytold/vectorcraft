@@ -112,8 +112,8 @@ pub(super) fn ink_point(path: &BezPath) -> Option<Point> {
     halfway(path).or_else(|| halfway(&BezPath::from_vec(path.subpaths().next()?.to_vec())))
 }
 
-/// The area of the convex hull of `points`.
-fn hull_area(mut points: Vec<Point>) -> f64 {
+/// The area and the length of the convex hull of `points`.
+pub(super) fn hull_size(mut points: Vec<Point>) -> (f64, f64) {
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     // One side of the hull, from the first point to the last.
     let side = |points: &mut dyn Iterator<Item = Point>| {
@@ -131,8 +131,11 @@ fn hull_area(mut points: Vec<Point>) -> f64 {
     };
     let mut hull = side(&mut points.iter().copied());
     hull.extend(side(&mut points.iter().rev().copied()));
-    let twice: f64 = hull.iter().zip(hull.iter().cycle().skip(1)).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum();
-    twice.abs() * 0.5
+    let edges = || hull.iter().zip(hull.iter().cycle().skip(1));
+    // Measured from a point of the hull, so the area of a small shape far from the origin is not lost to rounding.
+    let from = hull.first().copied().unwrap_or_default();
+    let twice: f64 = edges().map(|(a, b)| (*a - from).cross(*b - from)).sum();
+    (twice.abs() * 0.5, edges().map(|(a, b)| a.distance(*b)).sum())
 }
 
 /// Is `path` a solid shape: one contour that fills nearly all of its convex hull ([`SOLID`])? A bar,
@@ -152,7 +155,7 @@ pub(super) fn is_solid_shape(path: &BezPath) -> bool {
             points.push(p);
         }
     });
-    path.area().abs() >= SOLID * hull_area(points)
+    path.area().abs() >= SOLID * hull_size(points).0
 }
 
 /// The number of the smallest of `holders` around each of `parts`, if any. `None` when that takes

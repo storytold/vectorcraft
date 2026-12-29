@@ -27182,7 +27182,10 @@ found, and the limits start again for that match.
 ```
 
 Outlined letters united into one contour, with Pathfinder › Unite for example, are read too, unless `tolerance` is 0. An
-upright outline that matches nothing, neither whole nor split into its glyphs, is taken as its separate pieces of ink.
+outline that matches nothing, neither whole nor split into its glyphs, is taken as its separate pieces of ink. An outline
+that does not read level uses the turn shared by at least half the length of its straight edges. Retype tries both directions
+along the longer side of the box first, skipping turns within 0.1 radians of level. It tries across that side only while the
+shape is unread and keeps the closest reading.
 Each piece is a glyph or is cut into letters, as letters that touch in an image are (below), in the loaded fonts. A letter
 may lie `tolerance` from its glyph, 0.02 when it is omitted, which is less than for an image's letters. The shape becomes
 type only when every piece reads, all of them in one font, and when at least one piece was cut. A piece that a glyph fits
@@ -27193,7 +27196,9 @@ whole, turned or within 0.03 too, is never cut. The shape stays an outline when:
 - it has a stroke, which type would also draw between the letters;
 - it has an opacity below 100%, a blend mode other than Normal or a gradient or pattern fill, and its letters would become
   more than one object;
-- its letters overlap deeply or lean over each other, or it is turned.
+- its letters overlap deeply or lean over each other;
+- it is turned by more than about 6 degrees and straight edges of one direction (or square to it) are less than half the
+  length of its straight edges.
 
 When a united shape needs to paint as one object, its letters start a line of their own so neighboring shapes can convert separately.
 When `tolerance` is omitted, united letters also have lines of their own, so their wider tolerance leaves the size and angle
@@ -27201,12 +27206,24 @@ of neighboring exact matches intact. With a positive `tolerance`, united letters
 when their paint and placement allow it.
 The type replaces the whole shape, with its fill, opacity and blend mode, in one undo step. `type.retypeFonts` and
 `type.retypeScan` compare such letters whatever the shape's paint is. Letters that lie closer
-than the font sets them become one object each. The limits on letters that touch (64 parts to cut, 2,048 cuts and 2,048
+than the font sets them become one object with negative tracking when the line can take it (see Retype tracking below), and
+one object each otherwise. The limits on letters that touch (64 parts to cut, 2,048 cuts and 2,048
 pieces) hold for the letters of images and of outlines together, the images first. In an outline, each separate piece of ink
 that needs cuts is one of the 64 parts, so 33 outlines with two such pieces each go past the limit. A command looks for united letters in
-outlines of up to 65,536 path elements each and 262,144 in all, with 512 contours each and 16,384 in all. `truncated` is set when a
-limit leaves an outline unread, including when an eligible outline cannot be tried because no split part or piece slot remains.
+outlines of up to 65,536 path elements each and 262,144 in all, with 512 contours each and 16,384 in all.
+All turned readings together get the same total path element and contour budgets again. They share the 64 parts to cut
+with the level reading, and each turn tried takes parts of its own, so a few turned outlines can use them up.
+`truncated` is set when a limit leaves an outline unread, including when an eligible outline cannot be tried because no split part or piece slot remains.
 These rules are VectorCraft's own.
+
+Create Outlines on a stroked letter whose glyph has contours that overlap gives the outside of the glyph. `type.retype` and
+`type.retypeFonts` compare stroked outlines that match no glyph exactly with the outsides of the glyphs of the first 96
+loaded fonts, exactly, at any `tolerance`. If an outside matches exactly, `type.retypeFonts` counts only exact hits for that
+shape. At most 131,072 glyphs, shared equally among the fonts, are drawn for it and
+4,096 attempts are made to compute glyph outsides, including failed attempts. `type.retypeFonts` sets `truncated` when either
+limit skips glyphs, unless every stroked outline in this comparison is read as united letters. `type.retype` sets
+`truncated` for those limits only if they skip glyphs and a stroked outline in this comparison still matches nothing.
+Installed fonts that are not loaded are not compared this way.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
 applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
@@ -28855,7 +28872,7 @@ on an open path that are not drawn because they fall before the path's start can
 ## Retype tracking
 
 `type.retype {fonts?, tolerance?, installed?}` turns selected outlined text back into point text when its shapes are glyphs of a font the app
-has. A line of three or more exactly matched glyphs (none a near match, see `tolerance`) gets the spacing that most of its gaps share as its tracking, in 1/1000 em. Retype
+has. A line of three or more matched glyphs gets the spacing that most of its gaps share as its tracking, in 1/1000 em. A line with a near match (see `tolerance`) stays untracked when untracked type draws all of it, and a gap beside a near match is a word space only when that fits it better by more than the tolerance. A spacing that needs word spaces the line does not have untracked is used for such a line only when more than half of its gaps are left without a space; otherwise the line splits where untracked type stops drawing it. Retype
 tries the value rounded to a whole number first when it is within 0.05 of one, then the value as measured. The font's
 advances and pair kerning are left out of the measure, and word spaces are counted after the tracking. The tracking is
 kept when the tracked type draws the whole line in place, or more of it from its start than untracked type does. When
