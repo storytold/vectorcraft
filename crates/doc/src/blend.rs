@@ -6002,7 +6002,7 @@ const SMALL_COLOR_CHANGE: f64 = 0.002;
 
 /// The strokes of `a` and `b` that the steps between the two draw strokes from: row by row for stacks of the
 /// same structure, else the top strokes together and each stroke alone ([`lerp_appearance`]). Strokes that
-/// are all hidden or all without paint are left out, since no step draws them.
+/// are all hidden, all without paint, or all transparent are left out, since no step draws them.
 fn stroke_pairings<'a>(a: &'a Appearance, b: &'a Appearance) -> Vec<Vec<&'a StrokeLayer>> {
     let stroke = |item: &'a AppearanceItem| if let AppearanceItem::Stroke(s) = item { Some(s) } else { None };
     let mut pairings: Vec<Vec<&StrokeLayer>> = if appearance_stacks_match(a, b) {
@@ -6011,7 +6011,8 @@ fn stroke_pairings<'a>(a: &'a Appearance, b: &'a Appearance) -> Vec<Vec<&'a Stro
         let alone = a.items.iter().chain(&b.items).filter_map(stroke).map(|s| vec![s]);
         alone.chain([[a.stroke(), b.stroke()].into_iter().flatten().collect()]).collect()
     };
-    pairings.retain(|strokes| strokes.iter().any(|s| s.visible) && strokes.iter().any(|s| !s.paint.is_none()));
+    pairings
+        .retain(|strokes| strokes.iter().any(|s| s.visible) && strokes.iter().any(|s| !s.paint.is_none()) && strokes.iter().any(|s| s.opacity > 0.0));
     pairings
 }
 
@@ -6023,14 +6024,15 @@ fn turning_strokes(a: &Appearance, b: &Appearance) -> [bool; 2] {
 }
 
 /// How far the strokes of the steps between `a` and `b` reach from their paths, without miters. A step can
-/// take the weight, the width profile, the alignment, the caps and the arrowheads from different strokes.
+/// take the weight, width profile, alignment, caps, arrowheads and arrowhead scale from different strokes.
 fn body_radius(a: &Appearance, b: &Appearance) -> f64 {
     let reach = |strokes: Vec<&StrokeLayer>| {
         let largest = |of: &dyn Fn(&StrokeLayer) -> f64| strokes.iter().map(|s| of(s)).fold(0.0, f64::max);
         let (width, profile) = (largest(&|s| s.width), largest(&StrokeLayer::profile_max));
         let part = if strokes.iter().any(|s| s.align == StrokeAlign::Outside) { 1.0 } else { 0.5 };
         let cap = if strokes.iter().any(|s| s.cap == LineCap::Square) { std::f64::consts::SQRT_2 } else { 1.0 };
-        let heads = largest(&|s| StrokeLayer { width, ..s.clone() }.arrow_reach());
+        let scale = largest(&|s| s.arrow_scale.0.max(s.arrow_scale.1));
+        let heads = largest(&|s| StrokeLayer { width, arrow_scale: (scale, scale), ..s.clone() }.arrow_reach());
         (width * profile * part * cap).max(heads)
     };
     stroke_pairings(a, b).into_iter().map(reach).fold(0.0, f64::max)
@@ -6479,8 +6481,13 @@ impl TurnedSteps<'_> {
             }
             StepShapes::Copies(copies) => {
                 let (a, b) = (&self.pair.a, &self.pair.b);
-                let reach = |n: &Node| inner(&Arc::new(n.clone())) + n.appearance.outset();
-                let groups = self.around.iter().map(|group| group.a.appearance.outset().max(group.b.appearance.outset()));
+                // The copies and their enclosing groups can paint strokes wider than either key's.
+                let stroke = step_stroke_reach(&a.appearance, &b.appearance);
+                let reach = |n: &Node| inner(&Arc::new(n.clone())) + n.appearance.outset().max(stroke);
+                let groups = self.around.iter().map(|group| {
+                    let (a, b) = (&group.a.appearance, &group.b.appearance);
+                    a.outset().max(b.outset()).max(step_stroke_reach(a, b))
+                });
                 let keys = craft_geom::union_opt(measure(a, false), measure(b, false));
                 // Each copy's points move linearly on its side of the switch.
                 let bounds = [0.0, BEFORE_SWITCH, 0.5, 1.0]
@@ -19296,6 +19303,8 @@ mod tests {
         turned.arrow_scale = y.arrow_scale;
         assert!(lerp_stroke_reach(&x, &y) >= turned.reach(), "{} covers {}", lerp_stroke_reach(&x, &y), turned.reach());
         assert_eq!(lerp_stroke_reach(&x, &y), lerp_stroke_reach(&turned, &y));
+        let appearance = |stroke| Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        assert!(body_radius(&appearance(x), &appearance(y)) >= turned.arrow_reach());
     }
 
     #[test]
@@ -19347,7 +19356,9 @@ mod tests {
         let fill = || AppearanceItem::Fill(crate::appearance::FillLayer::new(Paint::solid(Color::BLACK)));
         for (x, y) in [(row(10.0, false, 1.0), row(40.0, false, 1.0)), (row(10.0, true, 0.0), row(40.0, true, 0.0))] {
             // Two hidden or transparent rows of different weights, in stacks of the same structure.
-            assert_eq!(step_stroke_reach(&stack(vec![x.clone()]), &stack(vec![y.clone()])), 0.0);
+            let (a, b) = (stack(vec![x.clone()]), stack(vec![y.clone()]));
+            assert_eq!(step_stroke_reach(&a, &b), 0.0);
+            assert!(stroke_pairings(&a, &b).is_empty());
             // The same as top strokes in stacks of different structures.
             assert_eq!(step_stroke_reach(&stack(vec![fill(), x.clone()]), &stack(vec![y.clone()])), 0.0);
             // And as lower rows the steps keep, under a top stroke without weight.
