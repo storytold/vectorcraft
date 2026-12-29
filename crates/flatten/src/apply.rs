@@ -30,6 +30,7 @@ use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, clipped,
     grown_clip, painted_outline, smooth_region,
 };
+use super::fades::Fades;
 use super::files::{Files, Holds, unread_warning};
 use super::options::FlattenOptions;
 use super::place::{Fit, Places};
@@ -165,7 +166,7 @@ pub struct Flat {
     pub(super) regions: Regions,
     /// Where its image goes, and the image (once rendered).
     pub(super) area: Option<Area>,
-    raster: Option<Raster>,
+    pub(super) raster: Option<Raster>,
     /// The parts of its art that change: regions where transparency or blending shows, those that lose
     /// a spot ink, those that a knockout erases and what the image takes in. Left empty by a plan that
     /// renders nothing.
@@ -875,6 +876,7 @@ fn plan_keeping(
     let file_colors = std::cell::RefCell::new(HashMap::new());
     // The outlines of the clipping paths around those images, and how many lines the others can have.
     let image_clips = std::cell::RefCell::new((HashMap::new(), MAX_LINES));
+    let fading_art = Fades::new(o.ink_images || o.plate);
     while let Some((g, keep_layer_alpha)) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
         let layer_options;
@@ -887,8 +889,8 @@ fn plan_keeping(
         // A plate of PostScript separations holds the amounts of one ink, as an ink image does of four.
         let inks = o.ink_images || o.plate;
         let tiled = |i: usize| o.over_white.is_some() && shows_transparent_tiles(&sc.doc, &plain[i], o);
-        let fades_out =
-            |i: usize| (o.over_white.is_some() && o.draws_see_through_image(&plain[i])) || (inks && fades_by_image(&plain[i])) || tiled(i);
+        let see_through_image = |i: usize| o.over_white.is_some() && o.draws_see_through_image(&plain[i]);
+        let fades_out = |i: usize| see_through_image(i) || (inks && fades_by_image(&plain[i])) || tiled(i);
         let tiles = g.iter().any(|&i| tiled(i));
         let fading = tiles || g.iter().any(|&i| fades_out(i));
         // Over bare paper the file writes the images as they look.
@@ -992,13 +994,17 @@ fn plan_keeping(
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
         // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
-        // it keeps its fade, and so does a raster effect, live or as the image it was expanded to. The
-        // option is for the whole image, so only the objects drawn into it count. A group without
-        // transparency stays as it is, so its images aren't read.
+        // it keeps its fade, and so does a raster effect, live or as the image it was expanded to, also
+        // in the tiles of a pattern. The option is for the whole image, so only the objects and the
+        // fills of clipping paths drawn into it count. A group without transparency stays as it is, so
+        // its images aren't read.
         let fading_options;
-        let fades =
-            |i: usize| fades_out(i) || fades_by_effect(&plain[i]) || (!inks && (fades_by_image(&plain[i]) || shows_faded_image(&sc.doc, &plain[i])));
-        let o = if !o.anti_alias && g.iter().any(|&i| see_through[i]) && composited.iter().any(|&i| fades(i)) {
+        let mut fades = || {
+            let fills = |paths| clip_fills_around(&as_drawn, composited.iter().map(|&i| roots[i]), paths);
+            composited.iter().any(|&i| see_through_image(i) || tiled(i) || fading_art.drawn_by(&sc.doc, &plain[i], in_knockout(i)))
+                || (backdrop && fills(&mut clip_outlines.paths).iter().any(|fill| fading_art.drawn_by(&sc.doc, fill, false)))
+        };
+        let o = if !o.anti_alias && g.iter().any(|&i| see_through[i]) && fades() {
             fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
             &fading_options
         } else {
@@ -2182,33 +2188,28 @@ fn clip_ancestors(d: &Document, id: NodeId) -> Vec<NodeId> {
 /// of a group around it. The images of raster effects do when they hold ink amounts or keep spot
 /// inks: they have no alpha of their own.
 fn fades_by_image(n: &Node) -> bool {
-    let masked = || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && matches!(m.art.kind, NodeKind::Image(_)));
-    n.visible && ((masked() && shows_image(n)) || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
+    n.visible && ((masked_by_image(n) && shows_image(n)) || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
 }
 
-/// Whether `n` shows art, itself or inside, with a raster effect that is still live, as Flatten
-/// Transparency and EPS export flatten it. Print turns those effects into images first, which fade
-/// ([`fades_by_image`]).
-fn fades_by_effect(n: &Node) -> bool {
-    let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && effects::is_raster(&e.id));
-    n.visible
-        && (raster(&n.appearance.effects)
-            || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && raster(i.effects()))
-            || n.children().is_some_and(|children| children.iter().any(|c| fades_by_effect(c))))
+/// Whether `n` has an image as its opacity mask.
+pub(super) fn masked_by_image(n: &Node) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| !m.disabled && matches!(m.art.kind, NodeKind::Image(_)))
 }
 
-/// Whether `n` shows an image of `d`, itself or inside, with partly transparent pixels. Clear pixels
-/// beside opaque ones, as around a cut-out, have a hard edge of their own.
-fn shows_faded_image(d: &Document, n: &Node) -> bool {
-    n.visible
-        && match &n.kind {
-            NodeKind::Image(im) => {
-                // With a Color Mask, the pixels that it leaves.
-                let shown = d.shown_image(n, im);
-                d.image_blob(&shown).is_some_and(|b| b.mime != "image/jpeg" && b.has_partial_transparency())
+/// The fills of the clipping paths around the objects `ids` of `d`, which go behind the clipped art. Each
+/// path counts once, and one that is or holds the object does not clip it. `paths` keeps the clipping paths
+/// found.
+fn clip_fills_around(d: &Document, ids: impl Iterator<Item = NodeId>, paths: &mut vectorcraft_doc::ClippingPathCache) -> Vec<Node> {
+    let (mut seen, mut fills) = (HashSet::new(), vec![]);
+    for id in ids {
+        let around = d.ancestry(id).unwrap_or_default();
+        for clip in clip_ancestors(d, id).into_iter().filter_map(|c| paths.get(d, c)) {
+            if !around.contains(&clip) && seen.insert(clip) {
+                fills.extend(d.node(clip).and_then(|n| n.clip_paint().fill));
             }
-            _ => n.children().is_some_and(|children| children.iter().any(|c| shows_faded_image(d, c))),
         }
+    }
+    fills
 }
 
 /// Whether `n` shows an image, itself or inside.
@@ -4771,7 +4772,7 @@ fn names_see_through_brush(doc: &Document, o: &FlattenOptions) -> bool {
 }
 
 /// The fills and strokes of `n`, and those of the frame or path of type.
-fn stored_items(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
+pub(super) fn stored_items(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref(),
         _ => None,
@@ -5472,7 +5473,7 @@ pub(super) fn hidden_keys_draw(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool
 
 /// Most objects that [`hidden_keys_draw`], [`reads_backdrop`], [`setting_changes_art`] and
 /// [`shows_overprint`] look at in the steps of blends.
-const MAX_STEP_NODES: usize = 1_000_000;
+pub(super) const MAX_STEP_NODES: usize = 1_000_000;
 
 /// Whether `counts` holds for `n` or an object it draws. The walk skips compound path members and
 /// skips hidden objects and guides except where a step of a blend draws them. True too when the steps
@@ -5487,7 +5488,7 @@ fn any_shown(n: &Node, counts: &dyn Fn(&Node) -> bool, left: &Cell<usize>) -> bo
 /// the painted strokes without width in them, count as the steps draw them: a step can give such a stroke
 /// a width, and can take its other settings from the other key. True too when the steps hold more than
 /// `left` objects.
-fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool, left: &Cell<usize>) -> bool {
+pub(super) fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool, left: &Cell<usize>) -> bool {
     /// Whether `holds` accepts a stroke of `key` or of a member of a group. A step copies the blends in its
     /// keys as they are, and those look at their own keys.
     fn has_stroke(key: &Node, holds: fn(&vectorcraft_doc::StrokeLayer) -> bool) -> bool {
