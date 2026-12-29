@@ -225,6 +225,13 @@ pub(crate) fn draws_type_rows(n: &Node) -> bool {
     outlined_for_rows(n) && !effects::has_crop_marks(n) && !effects::has_vector_bevel(n) && !effects::addons::halftone::has_halftone(n)
 }
 
+/// Does a drawing with the view and edge smoothing `grid` put the outlines of `n` on whole pixels, when
+/// they are those of type ([`draws_type_rows`])?
+pub(crate) fn snaps_type_rows(n: &Node, grid: (Affine, crate::AntiAlias)) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    draws_type_rows(n) && crate::frame::text_snap(grid, t).is_some_and(|xf| vectorcraft_text::snaps_to_pixels(t, xf))
+}
+
 /// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
 /// below its art, its own and those of its lowest `rows` fills and strokes? Not when its Crop
 /// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
