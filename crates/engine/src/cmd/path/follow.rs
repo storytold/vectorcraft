@@ -16,11 +16,14 @@ use vectorcraft_tools::shared::{Spot, backward, handle_groups, lies_along};
 /// The change to a segment in the coordinates used to compare shared edges.
 #[derive(Clone, Copy)]
 pub(in crate::cmd) struct SegmentMotion {
+    /// The segment before the edit.
     pub before: CubicBez,
+    /// The segment after the edit.
     pub after: CubicBez,
 }
 
 impl SegmentMotion {
+    /// The same motion with both curves running in the opposite direction.
     pub(in crate::cmd) fn reversed(self) -> Self {
         Self { before: backward(&self.before), after: backward(&self.after) }
     }
@@ -43,15 +46,7 @@ impl SegmentMotion {
         let back = frame.inverse();
         let move_handle = |a: &mut Anchor, outgoing, from: Point, to: Point| {
             if frame * from != to {
-                let new = back * to;
-                if outgoing {
-                    a.h_out = new
-                } else {
-                    a.h_in = new
-                }
-                if a.kind == AnchorKind::Smooth && ((from - a.p).dot(new - a.p) <= 0.0 || !in_line(a)) {
-                    a.kind = AnchorKind::Corner;
-                }
+                a.set_handle(outgoing, back * to, false);
             }
         };
         let next = (seg + 1) % sp.anchors.len();

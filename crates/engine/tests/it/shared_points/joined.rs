@@ -568,6 +568,34 @@ fn a_click_on_a_fill_deselects_and_a_shift_click_keeps_the_selection() {
     assert_eq!((document(&s), undo_len(&s), selected(&s)), (before, undo, (vec![], vec![])));
 }
 
+#[test]
+fn a_fill_click_releases_a_ruler_guide_but_a_drag_or_cancel_keeps_it() {
+    let (mut s, _) = map();
+    let index = run(&mut s, "guide.add", json!({"vertical": true, "pos": 400}))["index"].clone();
+    run(&mut s, "guide.select", json!({"indexes": [index]}));
+    let guides = |s: &Session| s.doc().unwrap().selection.guides.clone();
+    let picked = guides(&s);
+    assert_eq!(picked.len(), 1);
+    let (start, end) = ((150.0, 150.0), (170.0, 160.0));
+    let before = (document(&s), undo_len(&s));
+    for cancel in [true, false] {
+        pointer(&mut s, PointerKind::Down, start, NONE);
+        assert_eq!(guides(&s), picked);
+        pointer(&mut s, PointerKind::Drag, end, NONE);
+        assert_eq!(guides(&s), picked);
+        if cancel {
+            s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+        }
+        pointer(&mut s, PointerKind::Up, end, NONE);
+        assert_eq!(guides(&s), picked);
+    }
+    assert_eq!((document(&s), undo_len(&s)), before);
+    pointer(&mut s, PointerKind::Down, start, NONE);
+    assert_eq!(guides(&s), picked);
+    pointer(&mut s, PointerKind::Up, start, NONE);
+    assert!(guides(&s).is_empty());
+}
+
 /// Alt held from the press or later in a drag from a fill makes no copy of the shape or of the selected edge.
 #[test]
 fn alt_during_a_fill_drag_makes_no_copy() {
@@ -590,6 +618,24 @@ fn alt_during_a_fill_drag_makes_no_copy() {
         assert_eq!(paths, 3, "whole: {whole}, {press:?}");
         near(anchor(&s, ids[0], 1).p, (220.0, 110.0));
         near(anchor(&s, ids[1], 0).p, (220.0, 110.0));
+    }
+}
+
+#[test]
+fn alt_from_a_hidden_fill_moves_the_selection() {
+    for mods in [NONE, ALT] {
+        let (mut s, ids) = map();
+        let mask = shape(&mut s, json!([{"x": 90, "y": 90}, {"x": 130, "y": 90}, {"x": 130, "y": 210}, {"x": 90, "y": 210}]));
+        run(&mut s, "select.set", json!({"ids": [ids[0], mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        ready(&mut s);
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        let undo = undo_len(&s);
+        pointer(&mut s, PointerKind::Down, (150.0, 150.0), mods);
+        pointer(&mut s, PointerKind::Drag, (170.0, 160.0), mods);
+        pointer(&mut s, PointerKind::Up, (170.0, 160.0), mods);
+        near(anchor(&s, ids[0], 1).p, (220.0, 110.0));
+        assert_eq!(undo_len(&s), undo + 1);
     }
 }
 

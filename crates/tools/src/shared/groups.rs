@@ -10,6 +10,7 @@ use super::{PointIndex, backward, handle_reach, lies_along};
 /// An anchor, with the segments on its two sides and the handles that can be shared.
 #[derive(Clone, Copy, Debug)]
 pub struct Spot {
+    /// The anchor whose handles can follow an edit.
     pub anchor: Anchor,
     /// The incoming and the outgoing segment, each running away from the anchor. None at the end of an open path.
     pub edges: [Option<CubicBez>; 2],

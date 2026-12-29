@@ -84,6 +84,25 @@ fn keeping_handle_angles_does_not_pull_shared_curves_apart() {
     }
 }
 
+#[test]
+fn keep_angles_turns_the_opposite_handle_of_a_smooth_follower() {
+    let (mut s, ids) = drifted();
+    let before = anchor(&s, ids[0], 1);
+    run(
+        &mut s,
+        "path.reshapeSegment",
+        json!({
+            "id": ids[1], "segment": 0, "t": 0.5, "dx": 0, "dy": -60, "keepAngles": true,
+            "with": [{"id": ids[0], "segment": 1}]
+        }),
+    );
+    let after = anchor(&s, ids[0], 1);
+    assert_eq!(after.kind, AnchorKind::Smooth);
+    assert!(after.h_in.distance(before.h_in) > 0.1);
+    let (incoming, outgoing) = (after.h_in - after.p, after.h_out - after.p);
+    assert!(incoming.cross(outgoing).abs() < 1e-6 && incoming.dot(outgoing) < 0.0);
+}
+
 /// A nudge keeps the handle gaps from growing on a selected edge.
 #[test]
 fn nudging_a_shared_curve_does_not_pull_it_apart() {
@@ -92,6 +111,39 @@ fn nudging_a_shared_curve_does_not_pull_it_apart() {
     run(&mut s, "select.segments", json!({"id": ids[1], "segments": [[0, 0]], "mode": "add"}));
     run(&mut s, "object.nudge", json!({"dx": 100, "with": [{"id": ids[0], "segments": [[0, 1]]}]}));
     assert_shared_bend(before, drifted_curves(&s, ids));
+}
+
+#[test]
+fn a_stationary_picked_curve_holds_its_listed_neighbor() {
+    let mut s = session();
+    let curve = |y| json!([{"x": 100, "y": 100, "out": [160.0, y]}, {"x": 300, "y": 200, "in": [240, 200]}, {"x": 300, "y": 300}]);
+    let main = shape(&mut s, curve(100.0));
+    let listed = shape(&mut s, curve(101.0));
+    run(&mut s, "select.segments", json!({"id": main, "segments": [[0, 0]], "mode": "set"}));
+    let before = (document(&s), undo_len(&s));
+    run(&mut s, "object.nudge", json!({"dy": 50, "with": [{"id": listed, "segments": [[0, 0]]}]}));
+    assert_eq!((document(&s), undo_len(&s)), before);
+}
+
+#[test]
+fn keep_angles_bends_a_distant_reversed_segment_at_its_own_parameter() {
+    let (mut s, ids) = drifted();
+    let listed = shape(&mut s, json!([{"x": 800, "y": 300, "out": [740, 270]}, {"x": 600, "y": 300, "in": [660, 270]}, {"x": 600, "y": 500}]));
+    let handles = |s: &Session| (anchor(s, listed, 0).h_out, anchor(s, listed, 1).h_in);
+    let before = handles(&s);
+    run(&mut s, "path.reshapeSegment", json!({"id": listed, "segment": 0, "t": 0.75, "dx": 15, "dy": 20, "keepAngles": true}));
+    let expected = handles(&s);
+    assert_ne!(expected, before);
+    run(&mut s, "edit.undo", json!({}));
+    run(
+        &mut s,
+        "path.reshapeSegment",
+        json!({
+            "id": ids[1], "segment": 0, "t": 0.25, "dx": 15, "dy": 20, "keepAngles": true,
+            "with": [{"id": listed, "segment": 0, "reversed": true}]
+        }),
+    );
+    assert_eq!(handles(&s), expected);
 }
 
 /// An Alt-click adds the point at one place in both shapes, on curves that run the same way and opposite ways, and the
@@ -148,6 +200,31 @@ fn match_curve_puts_a_listed_segment_on_the_main_one() {
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "path.insertAnchor", params(json!(false)));
     assert_eq!(anchor(&s, ids[0], 1).kind, AnchorKind::Smooth);
+}
+
+#[test]
+fn match_curve_refuses_wrong_ends_without_an_edit() {
+    let (mut s, ids) = drifted();
+    run(&mut s, "edit.undo", json!({}));
+    let snapshot = |s: &Session| {
+        let st = s.doc().unwrap();
+        (document(s), st.selection.clone(), st.history.undo.len(), st.history.redo.len())
+    };
+    let before = snapshot(&s);
+    for (id, segment, reversed) in [(ids[2], 0, false), (ids[0], 1, true)] {
+        let error = s
+            .execute(
+                "path.insertAnchor",
+                &json!({
+                    "id": ids[1], "segment": 0, "t": 0.5,
+                    "with": [{"id": id, "segment": segment, "matchCurve": true, "reversed": reversed}]
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("matchCurve requires coincident segment ends"), "{error}");
+        assert_eq!(snapshot(&s), before);
+    }
 }
 
 /// The second shape has both handles of the common point at one place. Of the two, the one on the shared curve follows.
@@ -216,6 +293,37 @@ fn add_hover_agrees_with_insertion_on_a_clipped_shared_edge() {
         run(&mut s, "edit.undo", json!({}));
         click(&mut s, (200.0, 125.0), ALT);
         assert_eq!(counts(&s, [front, clipped]), [5, 5]);
+    }
+}
+
+#[test]
+fn add_hover_checks_the_clip_at_the_actual_insertion_point() {
+    for (offset, added) in [(0.001, 0), (0.5, 1)] {
+        let mut s = session();
+        let clipped = shape(
+            &mut s,
+            json!([
+                {"x": 300, "y": 200, "out": [240, 180]}, {"x": 100, "y": 100, "in": [160.0, 120.0 + offset]},
+                {"x": 100, "y": 300}, {"x": 300, "y": 300}
+            ]),
+        );
+        let mask = shape(&mut s, json!([{"x": 90, "y": 90}, {"x": 310, "y": 90}, {"x": 310, "y": 150.0002}, {"x": 90, "y": 150.0002}]));
+        run(&mut s, "select.set", json!({"ids": [clipped, mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        let front = shape(
+            &mut s,
+            json!([
+                {"x": 100, "y": 100, "out": [160, 120]}, {"x": 300, "y": 200, "in": [240, 180]},
+                {"x": 300, "y": 90}, {"x": 100, "y": 90}
+            ]),
+        );
+        ready(&mut s);
+
+        let at = (200.0, 150.0);
+        pointer(&mut s, PointerKind::Move, at, ALT);
+        assert_eq!(edge_marks(&mut s, view()).len(), 1 + added, "offset={offset}");
+        click(&mut s, at, ALT);
+        assert_eq!(counts(&s, [front, clipped]), [5, 4 + added], "offset={offset}");
     }
 }
 

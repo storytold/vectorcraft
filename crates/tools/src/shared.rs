@@ -375,14 +375,13 @@ pub(crate) fn add_anchor(cx: &ToolContext, (id, subpath, segment, t): (NodeId, u
     let item = |s: &SharedSegment| {
         let (curve, pressed) = (curve_of(cx, s.id, (s.subpath, s.segment))?, pressed?);
         let clips = masks.around(s.id);
-        let split = visible_split(curve, s.partly, pressed.eval(t), clips.as_deref())?;
+        let (split, matches) = visible_split(curve, pressed, t, s.partly, s.reversed, clips.as_deref())?;
         let mut item = json!({"id": s.id.0, "subpath": s.subpath, "segment": s.segment});
         if let Some(split) = split {
             item["t"] = json!(split);
         } else {
             item["reversed"] = json!(s.reversed);
-            let along = if s.reversed { backward(&pressed) } else { pressed };
-            if !lies_on(&curve, &along) {
+            if matches {
                 item["matchCurve"] = json!(true);
             }
         }
@@ -392,12 +391,22 @@ pub(crate) fn add_anchor(cx: &ToolContext, (id, subpath, segment, t): (NodeId, u
     insert_anchors(json!({"id": id.0, "subpath": subpath, "segment": segment, "t": t}), with)
 }
 
-/// Whether an anchor added to `curve` at the point `at` of the pressed edge is on it and shows through `clips`: Some then,
-/// with the parameter of `curve` there when it lies on the pressed edge `partly`.
-fn visible_split(curve: CubicBez, partly: bool, at: Point, clips: Option<&vectorcraft_doc::hit::AncestorClips>) -> Option<Option<f64>> {
+/// The parameter override and whether to match the pressed curve, if the insertion point is visible.
+fn visible_split(
+    curve: CubicBez,
+    pressed: CubicBez,
+    t: f64,
+    partly: bool,
+    reversed: bool,
+    clips: Option<&vectorcraft_doc::hit::AncestorClips>,
+) -> Option<(Option<f64>, bool)> {
+    let at = pressed.eval(t);
     let split = if partly { Some(place_along(curve, at)?) } else { None };
-    let insertion = split.map_or(at, |t| curve.eval(t));
-    clips.is_none_or(|clips| clips.contains_inclusive(insertion)).then_some(split)
+    let along = if reversed { backward(&pressed) } else { pressed };
+    let matches = !partly && !lies_on(&curve, &along);
+    let own_t = split.unwrap_or(if reversed { 1.0 - t } else { t });
+    let insertion = if matches { at } else { curve.eval(own_t) };
+    clips.is_none_or(|clips| clips.contains_inclusive(insertion)).then_some((split, matches))
 }
 
 /// Segment `segment` of path `id`, as drawn.

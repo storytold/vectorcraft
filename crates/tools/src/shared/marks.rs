@@ -47,6 +47,8 @@ struct EdgeLine {
     curve: CubicBez,
     /// Whether it lies on the pressed one for a part of the length only.
     partly: bool,
+    /// Whether it runs in the opposite direction from the pressed edge.
+    reversed: bool,
     /// The masks that count for the path.
     clips: Option<Arc<AncestorClips>>,
 }
@@ -58,16 +60,16 @@ impl EdgeHover {
             return Self { press, ..same };
         }
         let masks = Masks::new(cx);
-        let others = segments_with(cx, edge.0, edge.1).into_iter().map(|s| (s.id, (s.subpath, s.segment), s.partly));
-        let line = |(id, segment, partly): (NodeId, SegmentRef, bool)| {
+        let others = segments_with(cx, edge.0, edge.1).into_iter().map(|s| (s.id, (s.subpath, s.segment), s.partly, s.reversed));
+        let line = |(id, segment, partly, reversed): (NodeId, SegmentRef, bool, bool)| {
             let c = curve_of(cx, id, segment)?;
             let mut path = BezPath::new();
             for (from, to) in shown_ranges(&masks, id, c) {
                 add(&mut path, c.subsegment(from..to));
             }
-            Some(EdgeLine { id, path, curve: c, partly, clips: masks.around(id) })
+            Some(EdgeLine { id, path, curve: c, partly, reversed, clips: masks.around(id) })
         };
-        let lines = std::iter::once((edge.0, edge.1, false)).chain(others).filter_map(line).collect();
+        let lines = std::iter::once((edge.0, edge.1, false, false)).chain(others).filter_map(line).collect();
         Self { edge, press, revision: cx.revision, scope: HoverScope::of(cx), lines }
     }
 
@@ -78,7 +80,7 @@ impl EdgeHover {
             EdgePress::Add(t) => self
                 .lines
                 .first()
-                .is_some_and(|pressed| visible_split(line.curve, line.partly, pressed.curve.eval(t), line.clips.as_deref()).is_some()),
+                .is_some_and(|pressed| visible_split(line.curve, pressed.curve, t, line.partly, line.reversed, line.clips.as_deref()).is_some()),
             EdgePress::Edit => !line.partly,
         }
     }

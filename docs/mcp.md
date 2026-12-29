@@ -16668,7 +16668,8 @@ With `nearPointer: true` (default: the `reshapeBendsNearPointer` preference; `ke
 it) the handle nearer the point at `t` moves more, as that preference describes.
 `with: [{id, subpath?, segment, reversed?}]` bends other segments the same way in the same undo step, those with
 `reversed: true` at `1 - t`; a segment listed twice bends once. With `keepAngles: true`, a nearly coincident listed
-segment follows the main segment's handle motion so the curves stay shared. A `with` that is not an array of objects, or that names
+segment follows the main segment's handle motion. Its handles can turn slightly to keep the curves close, and a smooth
+anchor turns its opposite handle with it. A `with` that is not an array of objects, or that names
 a path or segment that is not there or a path that is locked or hidden, is refused and nothing changes; `with: null` is
 the same as no `with`. A bend that would take a listed path past the canvas limit is refused too.
 `path.reshapeSegment`, `path.setHandle` and `path.moveHandles` take `follow: [{id, anchors: [[subpath, anchor], ...]}]`:
@@ -16706,9 +16707,11 @@ refuses them with `objects: false` or `typeAreas: true`, and with `copy: true` u
 `path.insertAnchor` takes
 `with: [{id, subpath?, segment, reversed?, t?, matchCurve?}]`, segments that get an anchor at `t` too (at `1 - t` with
 `reversed: true`, or at the `t` of the item, from 0 to 1, which cannot go with `reversed`), each once, in the same undo step. With
-`matchCurve: true` (default false) a listed segment first takes the handles of the main segment, so that the new anchors of an
-edge whose handles differ a little are at one place; its ends stay, and a smooth anchor that is no longer in line becomes a
-corner. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
+`matchCurve: true` (default false) a listed segment first takes the handles of the main segment. The command refuses the
+edit before changing anything unless the drawn endpoints coincide within 0.002 pt in the direction given by `reversed`.
+The handles can be any distance apart. The new anchors land at the same place within that tolerance when the listed
+`t` corresponds to the main one, as it does when omitted. The endpoints stay, and a smooth anchor whose handles are
+no longer in line becomes a corner. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
 the listed paths are direct-selected with its own. Otherwise every path keeps its own selection: a new anchor is selected
 only where the segment it splits was. `path.editSegment` deletes or
 straightens the segments its `with` lists too. `path.removeAnchor` takes `with: [{id, anchors: [[subpath, anchor], ...]}]`,
@@ -17187,7 +17190,7 @@ edges show a thicker line in every shape; View › Hide Edges hides both. A shar
 A press on a point or an edge that a shape selected whole shares with one that isn't picks the point or the edge. A
 press on a fill, on type or on an image picks nothing. A drag from there moves the selected points, edges and shapes, wherever it
 starts, and makes no copy with `mods.alt`; with nothing selected it moves nothing. A click there deselects, as one on the empty
-canvas does, and with `mods.shift` it keeps the selection.
+canvas does. Shift-click keeps the selection there, as does Alt-click on a fill.
 The points of other shapes at the places of a moved shape's anchors go with it, and so do the ends of a straight edge that
 lies on one of its edges for a part of the length and the points there. Those shapes do not join the selection.
 `object.transformAgain` takes them along too. The Selection and Direct Selection tools move a shape alone.

@@ -210,6 +210,10 @@ struct HandlePress {
 #[derive(Clone, Debug)]
 enum State {
     Idle,
+    /// A fill press while only ruler guides are selected.
+    FillWithGuide {
+        start: Point,
+    },
     /// A modified press can edit a segment on a click or use ordinary selection on a drag.
     SegmentEdit {
         press: PointerEvent,
@@ -2668,6 +2672,7 @@ impl Tool for DirectSelectionTool {
         self.last_location = None;
         (self.click, self.click_segment, self.click_group, self.frame_click) = (None, None, None, None);
         self.frame_edge_click = false;
+        self.fill_press = None;
         match (frame, handles) {
             (true, _) => vec![Action::Cancel, Action::Notify(FRAME_PICKED.into())],
             (_, true) => vec![Action::Cancel, Action::Notify(HANDLES_PICKED.into())],
@@ -2852,7 +2857,7 @@ impl Tool for DirectSelectionTool {
                     let action = Self::press_point_edit(cx, p, edit);
                     if action.is_none() {
                         self.handles = picks;
-                        if edit == PointEdit::Add && on_fill(cx, p) {
+                        if edit == PointEdit::Add && (on_fill(cx, p) || Self::hidden_press_target(cx, ev, p).is_some()) {
                             // It adds nothing there, and a drag moves the selection as one without Alt does.
                             self.press_fill(cx, true, p);
                             self.hold_spine_points(cx, p, held, more);
@@ -3020,6 +3025,11 @@ impl Tool for DirectSelectionTool {
                 }
                 out
             }
+            (PointerKind::Drag, State::FillWithGuide { start }) if p.distance(start) >= cx.tol(3.0) => {
+                self.fill_press = None;
+                vec![]
+            }
+            (PointerKind::Up, State::FillWithGuide { .. }) => self.release_move(cx, false),
             (PointerKind::Up, State::SpinePoint { began, .. } | State::SpineSegment { began, .. }) => {
                 let mut actions = self.outdated_spine_drag(cx, ev);
                 actions.extend(self.release_move(cx, began));
@@ -4024,16 +4034,21 @@ impl DirectSelectionTool {
     /// elsewhere, and with Shift (a marquee then adds to the selection). The object comes with what
     /// the press does.
     fn press_hidden(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<(Vec<Action>, NodeId)> {
-        if ev.mods.shift {
-            return None;
-        }
-        let id = selected_hidden_at(cx.doc, p, cx.selection_hit_options(), &cx.selection.objects)?;
+        let id = Self::hidden_press_target(cx, ev, p)?;
         if self.shared {
             return Some((self.press_fill(cx, ev.mods.shift, p), id));
         }
         self.state = State::MoveObject { start: p, grab: None, hold: p, edge: false, began: false, deselect: None };
         Some((vec![], id))
     }
+    /// Selected art that a clipping mask hides at a press without Shift.
+    fn hidden_press_target(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<NodeId> {
+        if ev.mods.shift {
+            return None;
+        }
+        selected_hidden_at(cx.doc, p, cx.selection_hit_options(), &cx.selection.objects)
+    }
+
     /// The mesh points picked before belong to the selection once `out`, what a Shift-press or a Shift marquee
     /// does, adds to it. They stay as they were picked when it only takes away.
     fn join_if_adding(&mut self, cx: &ToolContext, out: &[Action]) {
@@ -4403,8 +4418,10 @@ impl DirectSelectionTool {
         self.fill_press = Some(keeps);
         self.state = State::Idle;
         if cx.selection.is_empty() {
-            let lets_go = !keeps && !cx.selection.guides.is_empty();
-            return if lets_go { vec![Action::Exec("select.none".into(), json!({}))] } else { vec![] };
+            if !cx.selection.guides.is_empty() {
+                self.state = State::FillWithGuide { start: p };
+            }
+            return vec![];
         }
         let items = self.frame_anchors(cx);
         if !items.is_empty() && cx.selection.objects.iter().all(|id| items.iter().any(|(owner, _)| owner == id)) {

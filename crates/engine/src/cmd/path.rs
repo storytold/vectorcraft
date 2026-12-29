@@ -168,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected), with?: [{id, subpath?, segment, reversed?: bool, t?: 0..1, matchCurve?: bool}] (segments of paths that get an anchor at t too, at 1 - t when reversed, or at a t of their own, which cannot go with reversed, each once; matchCurve (default false) first gives the segment the handles of the main one, from the other end when reversed, for an edge of two shapes whose handles are a little apart; their new anchors are direct-selected too with selectAnchor or when the path isn't selected, and otherwise each path keeps its own selection)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
+            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected), with?: [{id, subpath?, segment, reversed?: bool, t?: 0..1, matchCurve?: bool}] (segments of paths that get an anchor at t too, at 1 - t when reversed, or at a t of their own, which cannot go with reversed, each once; matchCurve (default false) first gives the segment the handles of the main one, from the other end when reversed, and requires the drawn ends to coincide within 0.002 pt in the requested direction; the handles can be any distance apart; their new anchors are direct-selected too with selectAnchor or when the path isn't selected, and otherwise each path keeps its own selection)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
             has_doc,
             insert_anchor
         ),
@@ -802,20 +802,24 @@ fn shared_nudges(
     };
     let curves: Vec<_> = bends.iter().map(curve).collect();
     let rank = |id, si, seg, i| (!picked.contains(&(id, (si, seg))), i);
-    let moving = PointIndex::new(
-        bends
-            .iter()
-            .zip(&curves)
-            .enumerate()
-            .filter_map(|(i, (&(id, si, seg, _), c))| {
-                let motion = c.as_ref()?.1?;
-                let rank = rank(id, si, seg, i);
-                let rev = motion.reversed();
-                Some([(motion.before.p0, (rank, motion)), (rev.before.p0, (rank, rev))])
-            })
-            .flatten()
-            .collect(),
-    );
+    let mut candidates = HashMap::new();
+    for (i, (&(id, si, seg, _), c)) in bends.iter().zip(&curves).enumerate() {
+        let Some((curve, motion)) = *c else { continue };
+        let rank = rank(id, si, seg, i);
+        if rank.0 && motion.is_none() {
+            continue;
+        }
+        let motion = motion.unwrap_or(SegmentMotion { before: curve, after: curve });
+        // Keep the first candidate for each oriented curve.
+        for (reversed, motion) in [(false, motion), (true, motion.reversed())] {
+            let order = (rank, reversed);
+            let entry = candidates.entry(curve_key(motion.before)).or_insert((order, motion));
+            if order < entry.0 {
+                *entry = (order, motion);
+            }
+        }
+    }
+    let moving = PointIndex::new(candidates.into_values().map(|(order, motion)| (motion.before.p0, (order, motion))).collect());
     let mut numbered = curves.iter().copied().enumerate();
     let mut shared = HashMap::new();
     bends.retain(|&(id, si, seg, _)| {
@@ -823,16 +827,25 @@ fn shared_nudges(
         let mine = rank(id, si, seg, i);
         let first = moving
             .all_within(curve.p0, COINCIDENCE)
-            .filter(|(other, motion)| *other != mine && (own.is_none() || *other < mine) && lies_along(&curve, &motion.before))
-            .min_by_key(|(other, _)| *other);
-        if let Some((_, motion)) = first.filter(|(_, motion)| curve != motion.before) {
-            shared.insert((id, si, seg), *motion);
-            true
-        } else {
-            own.is_some()
+            .filter(|((other, _), motion)| (*other < mine || mine.0 && own.is_none() && *other != mine) && lies_along(&curve, &motion.before))
+            .min_by_key(|(order, _)| *order);
+        if let Some((_, motion)) = first {
+            if motion.before == motion.after {
+                return false;
+            }
+            if curve != motion.before {
+                shared.insert((id, si, seg), *motion);
+                return true;
+            }
         }
+        own.is_some()
     });
     shared
+}
+
+/// The coordinates of a curve, with both signs of zero treated alike.
+fn curve_key(c: CubicBez) -> [u64; 8] {
+    [c.p0.x, c.p0.y, c.p1.x, c.p1.y, c.p2.x, c.p2.y, c.p3.x, c.p3.y].map(|v| if v == 0.0 { 0 } else { v.to_bits() })
 }
 
 /// The parts of `sel` that change alike by `offset` (an offset or a transform), each with its
@@ -4405,17 +4418,12 @@ fn match_curves(d: &mut Document, split: (NodeId, usize, usize), segments: &BTre
     if segments.is_empty() {
         return Ok(false);
     }
-    let drawn = |d: &Document, (id, si, seg): (NodeId, usize, usize)| {
-        let path = d.node(id)?.anchor_path()?;
-        let sp = path.subpaths.get(si).filter(|sp| seg < sp.segment_count())?;
-        Some(drawn_transform(d, id) * sp.segment(seg))
-    };
-    let Some(c) = drawn(d, split) else { return Ok(false) };
+    let Some(c) = drawn_segment(d, split) else { return Ok(false) };
     let mut expanded = false;
     for (&(id, si, seg), &reversed) in segments {
         let (first, last) = if reversed { ((c.p3, c.p2), (c.p0, c.p1)) } else { ((c.p0, c.p1), (c.p3, c.p2)) };
         // One that has those handles already keeps its live shape.
-        if drawn(d, (id, si, seg)).is_some_and(|c| c.p1.distance(first.1) <= COINCIDENCE && c.p2.distance(last.1) <= COINCIDENCE) {
+        if drawn_segment(d, (id, si, seg)).is_some_and(|c| c.p1.distance(first.1) <= COINCIDENCE && c.p2.distance(last.1) <= COINCIDENCE) {
             continue;
         }
         let back = drawn_transform(d, id).inverse();
@@ -4440,6 +4448,30 @@ fn match_curves(d: &mut Document, split: (NodeId, usize, usize), segments: &BTre
         })?;
     }
     Ok(expanded)
+}
+
+/// The stored anchor segment in the coordinates used to match curves.
+fn drawn_segment(d: &Document, (id, si, seg): (NodeId, usize, usize)) -> Option<CubicBez> {
+    let path = d.node(id)?.anchor_path()?;
+    let sp = path.subpaths.get(si).filter(|sp| seg < sp.segment_count())?;
+    Some(drawn_transform(d, id) * sp.segment(seg))
+}
+
+/// Check that every matched segment has the same drawn ends in the requested direction.
+fn check_matched_ends(d: &Document, split: (NodeId, usize, usize), segments: &BTreeMap<(NodeId, usize, usize), bool>) -> Result<()> {
+    const C: &str = "path.insertAnchor";
+    if segments.is_empty() {
+        return Ok(());
+    }
+    let main = drawn_segment(d, split).ok_or_else(|| bad(C, "no such segment"))?;
+    for (&at, &reversed) in segments {
+        let own = drawn_segment(d, at).ok_or_else(|| bad(C, "no such listed segment"))?;
+        let (start, end) = if reversed { (main.p3, main.p0) } else { (main.p0, main.p3) };
+        if own.p0.distance(start) > COINCIDENCE || own.p3.distance(end) > COINCIDENCE {
+            return Err(bad(C, "matchCurve requires coincident segment ends in the requested direction"));
+        }
+    }
+    Ok(())
 }
 
 /// A segment that `with` of `path.insertAnchor` lists: the subpath, the segment, where on it the anchor goes, and with
@@ -4487,6 +4519,7 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             matched.extend(matches.map(|reversed| ((id, si, seg), reversed)));
         }
     }
+    check_matched_ends(&s.doc()?.doc, (id, si, seg), &matched)?;
     let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
         straighten_listed(d, (id, si, seg), at.keys());
         let mut expanded = match_curves(d, (id, si, seg), &matched)?;
