@@ -1563,14 +1563,14 @@ thread_local! {
 
 /// Are the 9-slice cells of symbol instances placed clipped? They are, except while
 /// [`bake_document_placing_symbols`] bakes for a writer that does not clip, and while such a writer
-/// expands live art itself ([`without_slice_clips`]).
+/// writes the document ([`without_slice_clips`]).
 pub(crate) fn clips_slices() -> bool {
     PLACING.with(|p| p.borrow().as_ref().map_or_else(|| !UNCLIPPED_SLICES.get(), |p| p.clip_slices))
 }
 
-/// `f` run for a writer that does not clip: the symbol instances that live art such as an envelope
-/// takes in are placed through their 9-slice guides without clipped cells
-/// ([`Document::place_symbol_art_unclipped`]), as the writer places other instances.
+/// `f` run for a writer that does not clip: the symbol instances in live art such as an envelope, in
+/// placed documents and in the inline graphics of type are placed through their 9-slice guides without
+/// clipped cells ([`Document::place_symbol_art_unclipped`]), as the writer places other instances.
 pub fn without_slice_clips<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {

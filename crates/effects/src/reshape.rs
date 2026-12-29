@@ -8074,18 +8074,22 @@ fn own_transform_copies(n: &Node) -> u64 {
 
 /// How many objects [`own_effects_art`] makes at first of symbol instance `n`, found without making
 /// them: the art of its symbol in `doc` as the instance places it, through the symbol's 9-slice guides
-/// when it has them ([`vectorcraft_doc::NineSliceMap::most_placed`]), for each copy that `n`'s own
-/// Transform effects make, before the limits on copies. They copy art of several objects, and art whose
-/// copies carry raster effects ([`copied_raster_at`]), whole ([`copies_whole`]); of other art, only an
-/// image or symbol instance is one more object in each copy. `None` when `doc` has no such symbol, and
-/// when an effect around the art could not reach every object in it ([`holds_placed_mask`]).
+/// when it has them, as [`place_as_written`] places it, for each copy that `n`'s own Transform effects
+/// make, before the limits on copies. They copy art of several objects, and art whose copies carry
+/// raster effects ([`copied_raster_at`]), whole ([`copies_whole`]); of other art, only an image or
+/// symbol instance is one more object in each copy. `None` when `doc` has no such symbol, and when an
+/// effect around the art could not reach every object in it ([`holds_placed_mask`]).
 pub(crate) fn instance_art_nodes(doc: &Document, n: &Node) -> Option<u64> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
     let art = &doc.symbols.iter().find(|s| s.name == *symbol)?.art;
     if holds_placed_mask(art) {
         return None;
     }
-    let placed = doc.symbol_slice_map(symbol, *xf).map_or_else(|| art.count_with_masks() as u64, |m| m.most_placed(art, doc));
+    let placed = match doc.symbol_slice_map(symbol, *xf) {
+        Some(map) if crate::bake::clips_slices() => map.most_placed(art, doc),
+        Some(map) => map.most_placed_unclipped(art, doc),
+        None => art.count_with_masks() as u64,
+    };
     Some(copied_art_nodes(n, art, placed))
 }
 

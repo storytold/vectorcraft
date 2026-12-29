@@ -730,9 +730,13 @@ impl<'a> Scene<'a> {
             self.warn(NO_TRUE_COLOR);
         }
         let doc = self.doc;
-        for l in &doc.layers {
-            self.node(l, false);
-        }
+        // DXF clips nothing, so the art of 9-sliced symbols has no clipped cells, also in the art that
+        // live objects and type are written as.
+        vectorcraft_effects::without_slice_clips(|| {
+            for l in &doc.layers {
+                self.node(l, false);
+            }
+        });
         let r = self.o.region;
         let limits = [0.0, 0.0, r.width() * self.k, r.height() * self.k];
         let one = (self.o.scale - 1.0).abs() < 1e-12;
@@ -945,11 +949,10 @@ impl<'a> Scene<'a> {
     }
 
     /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
-    /// paths ([`vectorcraft_effects::expand_painted`]). DXF clips nothing, so the art of 9-sliced
-    /// symbols in it has no clipped cells.
+    /// paths ([`vectorcraft_effects::expand_painted`]).
     fn live_art(&mut self, n: &Node) -> Node {
         let expand = || vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-        let (art, painted) = vectorcraft_effects::without_slice_clips(|| vectorcraft_effects::expand_painted(self.doc, expand));
+        let (art, painted) = vectorcraft_effects::expand_painted(self.doc, expand);
         if !painted {
             self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
         }

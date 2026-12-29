@@ -402,12 +402,22 @@ impl<'a> Scene<'a> {
             self.ops.push(Op::Clip { path: self.region.to_path(0.1), rule: FillRule::NonZero });
         }
         for l in &doc.layers {
-            self.node(l, false);
+            self.layer(l);
         }
         if self.clips {
             self.ops.push(Op::Unclip);
         }
         (self.ops, self.warnings)
+    }
+
+    /// Writes top-level layer `l`. In a format that does not clip, the art of 9-sliced symbols has no
+    /// clipped cells, also in the art that live objects and type are written as.
+    fn layer(&mut self, l: &Node) {
+        if self.clips {
+            self.node(l, false);
+        } else {
+            vectorcraft_effects::without_slice_clips(|| self.node(l, false));
+        }
     }
 
     /// The operations of each top-level layer of the document, in its paint order, and the
@@ -416,7 +426,7 @@ impl<'a> Scene<'a> {
         let doc = self.doc;
         let mut layers = Vec::with_capacity(doc.layers.len());
         for l in &doc.layers {
-            self.node(l, false);
+            self.layer(l);
             layers.push(std::mem::take(&mut self.ops));
         }
         (layers, self.warnings)
@@ -568,12 +578,10 @@ impl<'a> Scene<'a> {
     }
 
     /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
-    /// paths ([`vectorcraft_effects::expand_painted`]). In a format that does not clip, the art of
-    /// 9-sliced symbols in it has no clipped cells.
+    /// paths ([`vectorcraft_effects::expand_painted`]).
     fn live_art(&mut self, n: &Node) -> Node {
         let expand = || vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.placed);
-        let expand = || vectorcraft_effects::expand_painted(self.doc, expand);
-        let (art, painted) = if self.clips { expand() } else { vectorcraft_effects::without_slice_clips(expand) };
+        let (art, painted) = vectorcraft_effects::expand_painted(self.doc, expand);
         if !painted {
             self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
         }

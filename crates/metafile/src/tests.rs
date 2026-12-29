@@ -2513,6 +2513,28 @@ fn an_envelope_writes_9_sliced_art_once_without_clipping() {
     assert!(clips(&written(true)) > clips(&whole) + 1, "a clip for each cell");
 }
 
+/// An inline graphic with a stretched instance of a symbol whose gradient crosses its 9-slice guides
+/// is written as the gradient once in a format that does not clip.
+#[test]
+fn an_inline_graphic_writes_9_sliced_art_once_without_clipping() {
+    use vectorcraft_color::GradientKind;
+    let style = CharStyle { fill: red(), ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(50.0, 150.0), "H", style.clone());
+    t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Holder"), style));
+    let mut d = doc_with(400.0, 300.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb8(0, 0, 255))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let panel = path(shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), gradient, Paint::None, 0.0);
+    let holder = NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::new([3.0, 0.0, 0.0, 1.0, 0.0, 0.0]) };
+    for (name, art) in [("Panel", panel), ("Holder", Node::new(NodeId(0), holder))] {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    d.set_symbol_nine_slice("Panel", Some(Default::default()));
+    let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, false).run();
+    let colors: Vec<_> = fills(&ops).into_iter().map(|(_, rgb)| rgb).collect();
+    assert_eq!(colors.iter().filter(|rgb| **rgb != [255, 0, 0]).count(), 1, "{colors:?}");
+}
+
 /// Art reaching past its tile overlaps the next tile's, so the tiles keep their own shapes and
 /// clips, in paint order.
 #[test]
