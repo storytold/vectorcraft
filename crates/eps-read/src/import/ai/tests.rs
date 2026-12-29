@@ -27141,8 +27141,8 @@ fn an_art_brush_keeps_its_width_with_unread_colorization() {
 
 /// Calligraphic, Scatter and Bristle brushes whose settings aren't read or are moved into their range
 /// are noted, each kind with its own count: a variation code that isn't known, a value out of range,
-/// and a number, field or shape that isn't known. Brushes whose settings are all read, and Scatter
-/// brushes that lose only their colorization, aren't counted.
+/// a reversed Calligraphic range, and a number, field or shape that isn't known. Scatter brushes
+/// can also get a separate colorization note.
 #[test]
 fn brushes_without_art_slots_are_noted_when_settings_are_replaced() {
     let read = |kind: &str, params: &[&str]| {
@@ -27160,7 +27160,13 @@ fn brushes_without_art_slots_are_noted_when_settings_are_replaced() {
     };
     check(
         CALLIGRAPHIC,
-        &["1 2 6 40 60 -30 10 7 0 2 0", "1 2 6 40 260 -30 10 1 1 2 0", "1 2 6 40 60 -30 10 1 0 2 5", "2 2 6 40 60 -30 10 1 0 2 0"],
+        &[
+            "1 2 6 40 60 -30 10 7 0 2 0",
+            "1 2 6 40 260 -30 10 1 1 2 0",
+            "1 6 2 40 60 -30 10 2 0 0 0",
+            "1 2 6 40 60 -30 10 1 0 2 5",
+            "2 2 6 40 60 -30 10 1 0 2 0",
+        ],
         &[NIB, "1 2 6 40 60 260 280 1 0 2 0", "1 2 6 40 60 -30 10 1 0 2"],
         brush::calligraphic_settings_unread_note,
     );
@@ -27170,7 +27176,7 @@ fn brushes_without_art_slots_are_noted_when_settings_are_replaced() {
             "2 /Dot art/ 5 1 0 0 / 0 1 1 7 1 1 0 0 0 0 0 0 0 0 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 200 1 1 1 0 0 0 0 0 0 0 0 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 -200 200 1 0 0",
-            "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 1000080 1000080 0 0 0",
+            "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 1000080 1000080 1 0 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 2 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 0 13",
             "2 /Dot art/ 0 0/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 0 0",
@@ -27193,10 +27199,12 @@ fn brushes_without_art_slots_are_noted_when_settings_are_replaced() {
     );
     let color = "2 /Dot art/ 5 1 0 0 / 4 1 1 0 1 1 0 0 0 0 0 0 0 0 0";
     assert_eq!(read(SCATTER, &[color]), [brush::colors_unread_note(1)], "only the colorization");
+    let color_and_rotation = "2 /Dot art/ 5 1 0 0 / 4 1 1 0 1 1 0 0 0 0 0 0 0 2 0";
+    assert_eq!(read(SCATTER, &[color_and_rotation]), [brush::scatter_settings_unread_note(1), brush::colors_unread_note(1)]);
 }
 
-/// Angles of Scatter and Calligraphic brushes outside -180° to 180° come in turned by whole turns,
-/// which point the same way, where those put them in it. Others are moved to the ends.
+/// Calligraphic angles and Fixed Scatter rotations wrap by whole turns. Varying Scatter
+/// rotations wrap as a pair if both angles fit. Otherwise, out-of-range ends are clamped.
 #[test]
 fn brush_angles_out_of_range_come_in_turned_by_whole_turns() {
     use vectorcraft_brush::BrushKind;
@@ -27208,6 +27216,7 @@ fn brush_angles_out_of_range_come_in_turned_by_whole_turns() {
         // The last number is the code: 0 Fixed, 1 Random.
         ("360 360 0", (0.0, 0.0)),
         ("360 0 0", (0.0, 0.0)),
+        ("1000080 1000080 0", (0.0, 0.0)),
         ("300 390 1", (-60.0, 30.0)),
         ("-725 -715 1", (-5.0, 5.0)),
         ("180 180 0", (180.0, 180.0)),
@@ -27227,13 +27236,21 @@ fn a_bristle_brush_comes_in_with_its_shape() {
     use vectorcraft_brush::BristleShape;
     for (name, want) in [
         ("01_Round_Point", BristleShape::RoundPoint),
+        ("02_Round_Blunt", BristleShape::RoundBlunt),
+        ("03_Round_Curve", BristleShape::RoundCurve),
         ("04_Round_Angle", BristleShape::RoundAngle),
+        ("05_Round_Fan", BristleShape::RoundFan),
+        ("06_Flat_Point", BristleShape::FlatPoint),
         ("07_Flat_Blunt", BristleShape::FlatBlunt),
+        ("08_Flat_Curve", BristleShape::FlatCurve),
+        ("09_Flat_Angle", BristleShape::FlatAngle),
+        ("10_Flat_Fan", BristleShape::FlatFan),
         ("Other_Shape", BristleShape::RoundPoint),
     ] {
         let d = brush::parse_tool_object(brush::Tool::Bristle, "Mop", &format!("0 4 0.6 0.4 0.3 0.8 1.5 2 library {name}")).unwrap();
         let brush::DraftKind::Bristle(b) = d.kind else { panic!("{name}") };
         assert_eq!(b.shape, want, "{name}");
+        assert_eq!(d.all_read, name != "Other_Shape", "{name}");
     }
 }
 
@@ -28791,7 +28808,7 @@ fn a_path_with_its_own_calligraphic_settings_opens_with_them_where_they_draw_its
     assert!(matches!(n.kind, NodeKind::Path { .. }) && n.appearance.stroke().unwrap().brush_options.is_empty(), "{n:#?}");
     assert_eq!(checks, 0);
     // Equivalent angles also take no check.
-    for (brush_angle, path_angle) in [(270, 270.0), (270, -90.0), (-180, 180.0), (180, -180.0)] {
+    for (brush_angle, path_angle) in [(270, 270.0), (270, -90.0), (-180, 180.0), (180, -180.0), (1000080, 0.0)] {
         let turned = plugin_object(CALLIGRAPHIC, "Six D", &format!("1 6 6 40 40 {brush_angle} {brush_angle} 0 0 0 0"));
         let style = brushed_style("Six D", 1.0, [(6.0, 0.0), (40.0, 0.0), (path_angle, 0.0)], [0, 0, 0], 0);
         let (n, checks) = brushed_as(&turned, &style, &drawn_with(&turned, "Six D", &serde_json::json!({}), None));

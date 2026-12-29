@@ -76,8 +76,10 @@
 //! file does ([`art_options`]) apart from its colorization, a Pattern brush's options other than its
 //! scale and colorization, a Bristle brush's shape with another name, and a colorization whose code
 //! isn't read, which is left at None so the art keeps its own colors. A value outside its range is
-//! moved into it, an angle by whole turns where that is enough ([`turned_into`]). Notes count the
-//! brushes that lose settings ([`settings_unread`]).
+//! moved into it. Calligraphic angles and Fixed Scatter rotations wrap by whole turns. A varying
+//! Scatter rotation wraps as a pair if both angles fit, or its out-of-range ends are clamped
+//! ([`turned_into`]). Notes count brushes with clamped or unread settings, including reversed
+//! Calligraphic pairs ([`settings_unread`]).
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
@@ -338,6 +340,11 @@ fn mode(code: f64, varies: bool) -> Variation {
     variation(code).unwrap_or(if varies { Variation::Random } else { Variation::Fixed })
 }
 
+/// Turn an out-of-range angle by whole turns. Keep both endpoints of the range as given.
+fn angle_in_range(angle: f64, (least, most): (f64, f64)) -> f64 {
+    if (least..=most).contains(&angle) { angle } else { craft_geom::normalize_deg(angle) }
+}
+
 /// The angles from `low` to `high` (degrees), both turned by the same whole turns into the range from
 /// `least` to `most`. Angles already in range, too large to turn reliably, or that no whole turns
 /// put in range stay as they are.
@@ -374,11 +381,11 @@ fn calligraphic_object(params: &str) -> Result<(DraftKind, bool), BrushError> {
     let mid = |a: f64, b: f64| (a + b) / 2.0;
     let half = |a: f64, b: f64| (b - a).abs() / 2.0;
     let codes = [*am, *rm, *dm];
-    let angle = mid(*a0, *a1);
-    let (angle, _) = turned_into(Calligraphic::RANGES[0], (angle, angle));
+    let angle = angle_in_range(a0.midpoint(*a1), Calligraphic::RANGES[0]);
     let brush = calligraphic([angle, mid(*r0, *r1), mid(*d0, *d1)], [half(*a0, *a1), half(*r0, *r1), half(*d0, *d1)], codes);
     let plain = *first == 1.0 && (rest.is_empty() || *rest == [0.0]);
-    let all_read = plain && codes.iter().all(|c| variation(*c).is_some()) && in_range(BrushKind::Calligraphic(brush.clone()));
+    let ordered = d0 <= d1 && r0 <= r1 && a0 <= a1;
+    let all_read = plain && ordered && codes.iter().all(|c| variation(*c).is_some()) && in_range(BrushKind::Calligraphic(brush.clone()));
     Ok((DraftKind::Calligraphic(brush), all_read))
 }
 
@@ -391,9 +398,10 @@ fn scatter_object(n: &[f64], art: String, key: Option<Color>) -> Result<(DraftKi
     let codes = [*p4, *p7, *p10, *p13];
     let modes = [0, 1, 2, 3].map(|i| mode(codes[i], values[i].0 != values[i].1));
     let [size, spacing, scatter, (low, high)] = values;
-    let turned = |pair| turned_into(Scatter::RANGES[3], pair);
+    let range = Scatter::RANGES[3];
     // A Fixed rotation draws at its first angle alone. The others go from one angle to the other.
-    let rotation = if modes[3] == Variation::Fixed { (turned((low, low)).0, turned((high, high)).0) } else { turned((low, high)) };
+    let rotation =
+        if modes[3] == Variation::Fixed { (angle_in_range(low, range), angle_in_range(high, range)) } else { turned_into(range, (low, high)) };
     let color = brush_colorization(*p1, key);
     let brush = Scatter {
         size,
@@ -774,10 +782,11 @@ pub(super) fn note_art(drafts: &[BrushDraft], sections: &HashMap<String, Node>, 
 /// those that differ from the brush's, none when it draws with the brush's own. `None` when no stroke
 /// draws the brush so: its drawn look stays.
 ///
-/// A Calligraphic stroke's angle must be within one turn. It is compared modulo a turn, and the
-/// other values must be within the brush's ranges. An Art stroke has a width, flips, a colorization
-/// and a scale with its guides of its own ([`own_scale`]). Its settings must be ones the
-/// brush would open with ([`art_options`], [`guides_fit`]), and its `FoldAdjustment` the brush's. The
+/// A Calligraphic stroke's angle must be within one turn and is compared modulo a turn. Its
+/// roundness, size and variation must fit the brush's ranges where they differ from the brush's.
+/// An Art stroke has a width, flips, a colorization and a scale with its guides of its own
+/// ([`own_scale`]). Its settings must be ones the brush would open with ([`art_options`],
+/// [`guides_fit`]), and its `FoldAdjustment` the brush's. The
 /// lowest and highest width of a fixed width and the guides' lengths without Stretch Between Guides
 /// don't draw, so they may differ. `art`: [`note_art`].
 ///
