@@ -3048,7 +3048,7 @@ fn crop_marks_on_an_unstroked_clipping_object_draw_beside_the_clip() {
         assert!(near_rect(region, bounds(&plain)), "{what}: {region:?}");
         // The marks around the object when it does not clip.
         marked.set_clipping_path(false);
-        let art = crate::crop_marks_art(None, &marked).expect("the object has marks");
+        let art = crate::crop_marks_art(Some(&Document::new(800.0, 800.0)), &marked).expect("the object has marks");
         let want = unmarked_paths(&art.children().unwrap()[1]);
         assert!(!want.is_empty(), "{what}: the object draws marks");
         assert_eq!(marks.len(), want.len(), "{what}");

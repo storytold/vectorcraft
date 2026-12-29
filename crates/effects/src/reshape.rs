@@ -7191,7 +7191,7 @@ fn copying_splits(n: &Node) -> usize {
 }
 
 /// Is `e` a visible Transform effect that makes copies?
-fn makes_copies(e: &Effect) -> bool {
+pub(crate) fn makes_copies(e: &Effect) -> bool {
     e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0
 }
 
