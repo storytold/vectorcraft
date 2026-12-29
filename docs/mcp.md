@@ -16335,8 +16335,8 @@ become plain paths, in their opacity masks too. A path in the tile art with a Tr
 a brush that varies at random (a calligraphic or scatter brush with Random variation, or a bristle brush), becomes
 filled art first, so every tile shows the one result the canvas draws. A pattern fill stays a pattern fill when
 placing its tiles needs the outline of a stroke that is too complex to outline, or when a geometry effect of its
-path or of a tile's path can't be applied in full. It also stays as it is when it lays no
-tiles there (as when the box would take more than 250,000 tile positions), when its tiles would hold more than
+path or of a tile's path can't be applied in full. It also stays as it is when it lays no tiles there (as when it
+needs more than 250,000 tile positions, or tiles too far from the pattern's origin to number), when its tiles would hold more than
 10,000,000 objects, path and mesh points and bytes of text (UTF-8, so an accented letter is 2 and a Japanese character 3),
 with the art of their opacity masks, when a group or type in its art has a
 Transform effect set to Random, when the pattern is scaled, rotated, reflected, stretched or sheared and its art holds

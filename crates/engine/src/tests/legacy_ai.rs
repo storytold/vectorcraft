@@ -125,6 +125,37 @@ fn two_transparent_image_pattern_fills_expand_within_the_budget() {
 }
 
 #[test]
+fn a_placed_pattern_fill_over_the_tile_limit_leaves_room_for_the_fill_above() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_flatten::expand::{image_at, item_images};
+    use vectorcraft_render::effects::new_effect;
+
+    let mut s = pattern_over_blue(&checker([0, 200, 0, 255], [255, 255, 255, 0]), 1.0);
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let n = d.node_mut(square).unwrap();
+    assert_eq!(n.appearance.items.len(), 1);
+    n.appearance.items.push(n.appearance.items[0].clone());
+    let lower = &mut n.appearance.items[0];
+    let Paint::Pattern { xf, .. } = lower.paint_mut() else { panic!("expected a pattern fill") };
+    *xf = craft_geom::Affine::scale(0.001);
+    lower.effects_mut().push(new_effect("rasterize", &json!({})).unwrap());
+    lower.effects_mut().push(new_effect("distort.transform", &json!({"moveH": 10})).unwrap());
+    let lower_paint = lower.paint().clone();
+    assert!(image_at(&item_images(n, |i| i.is_fill()), 0).is_some());
+
+    let keys = crate::cmd::flatten::see_through_images(d);
+    let layer = d.layers[0].id;
+    assert_eq!(crate::cmd::expand::expand_transparent_image_patterns_within(d, layer, &keys, &|_, _| true, 1000).unwrap(), 1);
+    assert!(images(d).0 > 0);
+    let mut fills = vec![];
+    d.walk(|n| {
+        fills.extend(n.appearance.items.iter().map(|i| i.paint()).filter(|paint| matches!(paint, Paint::Pattern { .. })).cloned());
+    });
+    assert_eq!(fills, vec![lower_paint]);
+}
+
+#[test]
 fn flattening_that_keeps_colorize_leaves_colorized_pattern_tile_images_alone() {
     let s = colorized_pattern_over_blue();
     let d = &s.doc().unwrap().doc;

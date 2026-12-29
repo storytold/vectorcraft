@@ -3357,20 +3357,24 @@ fn roughen_in_the_tile_art_of_a_scaled_pattern_keeps_its_detail() {
     assert!(mean_diff(&before, &after) < 1.0 && differing(&before, &after, 64) < 100, "every tile as on the canvas");
 }
 
+fn make_symbol_pattern(s: &mut Session) {
+    run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    run(s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(s, "paint.setStroke", json!({"color": "#000000"}));
+    run(s, "stroke.set", json!({"weight": 1}));
+    let inst = run(s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
+    run(s, "object.pattern.make", json!({"ids": [inst], "name": "Boxes", "width": 20, "height": 20, "edit": false}));
+    run(s, "select.set", json!({"ids": [inst]}));
+    run(s, "edit.clear", json!({}));
+}
+
 #[test]
 fn a_scaled_pattern_whose_tiles_hold_a_symbol_stays_live() {
     // The canvas draws the tile scaled, the symbol's 1 pt stroke included; a scaled instance keeps
     // its stroke weight. A pattern that only moves expands.
     for scaled in [false, true] {
         let mut s = session();
-        run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
-        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
-        run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
-        run(&mut s, "stroke.set", json!({"weight": 1}));
-        let inst = run(&mut s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
-        run(&mut s, "object.pattern.make", json!({"ids": [inst], "name": "Boxes", "width": 20, "height": 20, "edit": false}));
-        run(&mut s, "select.set", json!({"ids": [inst]}));
-        run(&mut s, "edit.clear", json!({}));
+        make_symbol_pattern(&mut s);
         let id = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 160, "height": 160}))["id"].as_u64().unwrap();
         run(&mut s, "paint.setFill", json!({"swatch": "Boxes"}));
         run(&mut s, "paint.setStroke", json!({"none": true}));
@@ -3391,6 +3395,30 @@ fn a_scaled_pattern_whose_tiles_hold_a_symbol_stays_live() {
         expand_to_tiles(&mut s);
         assert_eq!(differing(&before, &render(&s), 2), 0, "looks the same");
     }
+}
+
+#[test]
+fn expanding_symbol_pattern_fills_reports_both_reasons_fills_stay_live() {
+    use crate::cmd::expand::{TILE_ART_LEFT, TILES_LEFT};
+
+    let mut s = session();
+    make_symbol_pattern(&mut s);
+    let ids = [20, 70, 120].map(|x| {
+        let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"swatch": "Boxes"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        id
+    });
+    for (id, scale) in [(ids[0], 1e-20), (ids[1], 2.0)] {
+        run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [scale, 0, 0, scale, 0, 0]}));
+    }
+    run(&mut s, "select.set", json!({"ids": ids}));
+    let out = run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    assert_eq!(out["warningDetails"], json!([TILES_LEFT, TILE_ART_LEFT]));
+    for id in &ids[..2] {
+        assert!(matches!(node(&s, NodeId(*id)).appearance.fill_paint(), Paint::Pattern { .. }));
+    }
+    assert!(s.doc().unwrap().selection.objects.iter().any(|id| node(&s, *id).clips()));
 }
 
 #[test]

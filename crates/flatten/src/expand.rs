@@ -669,8 +669,8 @@ fn blended(n: &Node) -> bool {
 enum NoTiles {
     /// They would hold more objects than the caller has room for.
     Budget,
-    /// The tile positions exceed the fill's limit ([`PatternDef::exceeds_tile_limit`]), or the tiles
-    /// exceed the artwork limit ([`MAX_TILE_WORK`]).
+    /// There are too many tile positions, the tiles are too far from the pattern's origin to number
+    /// ([`PatternDef::exceeds_tile_limit`]), or their art exceeds [`MAX_TILE_WORK`].
     Limit,
     /// They hold art that can't be placed as the canvas draws it.
     Art,
@@ -679,7 +679,8 @@ enum NoTiles {
 /// Why pattern fills stay that [`expand_patterns_where`] was to expand.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PatternsKept {
-    /// A fill exceeded the tile position limit or the artwork limit ([`MAX_TILE_WORK`]).
+    /// A fill has too many tile positions, tiles too far from the pattern's origin to number,
+    /// or tile art that exceeds [`MAX_TILE_WORK`].
     pub over_limit: bool,
     /// The tiles of one hold art that can't be placed as the canvas draws it, such as a symbol instance in a
     /// scaled pattern.
@@ -692,6 +693,10 @@ impl PatternsKept {
         self.over_limit |= reason == NoTiles::Limit;
         self.unplaced_art |= reason == NoTiles::Art;
         reason
+    }
+
+    fn has_reason(self) -> bool {
+        self.over_limit || self.unplaced_art
     }
 
     /// These reasons and those of `other`.
@@ -791,8 +796,11 @@ fn expand_piece_patterns(
         let room = if later > 0 { left.saturating_sub(l.count() + 1) } else { left };
         let image = image_at(&images, at).filter(|_| !full);
         let definitions = Definitions::of(d);
-        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art| expand_piece_patterns(d, art, which, room, kept)));
-        full |= image.is_some() && placed.is_none() && budget < usize::MAX;
+        let mut image_kept = PatternsKept::default();
+        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art| expand_piece_patterns(d, art, which, room, &mut image_kept)));
+        *kept = kept.union(image_kept);
+        // A tile limit or unplaced tile art leaves the budget available for later fills.
+        full |= image.is_some() && placed.is_none() && budget < usize::MAX && !image_kept.has_reason();
         let tiles = fill.filter(|_| !full && image.is_none()).and_then(|(f, def, xf)| {
             let (fl, _, bounds, _) = fill_shape(d, l, item, &path, bounds)?;
             let t = pattern_tiles(d, &def, xf, bounds, room).map_err(|reason| kept.note(reason));
