@@ -7,7 +7,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft_geom::{Homography, PathData, Point, Rect, shapes};
+use craft_geom::kurbo::{ParamCurve, ParamCurveExtrema};
+use craft_geom::{Affine, Homography, PathData, Point, Rect, shapes};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, reserve_placement_work};
 pub use vectorcraft_doc::marks::CROP_MARKS;
@@ -597,13 +598,28 @@ fn copied_marks(d: &Document, n: &Node) -> Option<(Node, bool)> {
     Some((group, around))
 }
 
-/// Test path anchors and the bounds corners of other leaves, including the lines of carried marks.
+/// Check anchors and curve extrema nearest the horizon in the direction of the projection denominator.
+fn path_reaches_past_horizon(path: &PathData, h: &Homography) -> bool {
+    let [x, y, _] = h.0[2];
+    let scale = x.abs().max(y.abs()).max(f64::MIN_POSITIVE);
+    let along = Affine::new([x / scale, 0.0, y / scale, 0.0, 0.0, 0.0]);
+    path.subpaths.iter().any(|sp| {
+        sp.anchors.iter().any(|a| h.apply(a.p).is_none())
+            || (x != 0.0 || y != 0.0)
+                && (0..sp.segment_count()).filter(|&i| !sp.segment_is_line(i)).any(|i| {
+                    let curve = sp.segment(i);
+                    (along * curve).extrema().into_iter().any(|t| h.apply(curve.eval(t)).is_none())
+                })
+    })
+}
+
+/// Test paths (including carried mark lines) and the bounds corners of other leaves.
 fn reaches_past_horizon(art: &Node, h: &Homography, symbols: &SymbolBoxes) -> bool {
     if !art.visible || art.is_guide() {
         return false;
     }
     match &art.kind {
-        NodeKind::Path { path, .. } => path.subpaths.iter().flat_map(|sp| &sp.anchors).any(|a| h.apply(a.p).is_none()),
+        NodeKind::Path { path, .. } => path_reaches_past_horizon(path, h),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
             children.iter().any(|child| reaches_past_horizon(child, h, symbols))
         }
@@ -793,28 +809,29 @@ fn unpainted_type_ids(symbols: &SymbolBoxes, n: &Node) -> HashSet<NodeId> {
     /// A symbol and the overrides an instance shows it with.
     type Shown = (String, Vec<vectorcraft_doc::SymbolOverride>);
     /// Add the ids of such type in `n` and in the art of the symbols it shows, read once for each set of
-    /// overrides. A group or layer that paints its members paints their characters too.
-    fn find(symbols: &SymbolBoxes, n: &Node, seen: &mut Vec<Shown>, ids: &mut HashSet<NodeId>) {
-        if !n.visible || crate::group::has_own_paint(n) {
+    /// overrides. A group or layer paints its members' characters but its paint stops at symbol instances.
+    fn find(symbols: &SymbolBoxes, n: &Node, painted: bool, seen: &mut Vec<Shown>, ids: &mut HashSet<NodeId>) {
+        if !n.visible {
             return;
         }
-        if reshapes_type_path(n) {
+        if !painted && reshapes_type_path(n) {
             ids.insert(n.id);
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             let overrides = &n.extras().symbol_overrides;
             if !seen.iter().any(|(name, with)| name == symbol && with == overrides) {
                 seen.push((symbol.clone(), overrides.clone()));
-                symbols.measure_art(symbol, |art| find(symbols, &symbol_overrides::instance_art(art, n), seen, ids));
+                symbols.measure_art(symbol, |art| find(symbols, &symbol_overrides::instance_art(art, n), false, seen, ids));
             }
         }
+        let painted = painted || crate::group::has_own_paint(n);
         for c in n.children().into_iter().flatten() {
-            find(symbols, c, seen, ids);
+            find(symbols, c, painted, seen, ids);
         }
     }
     let mut ids = HashSet::new();
     if crate::preview::holds_reshaped_type_path(symbols, n) {
-        find(symbols, n, &mut vec![], &mut ids);
+        find(symbols, n, false, &mut vec![], &mut ids);
     }
     ids
 }

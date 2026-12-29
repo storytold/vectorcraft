@@ -5442,6 +5442,43 @@ fn a_copy_offset_past_the_horizon_leaves_one_set_of_crop_marks() {
     assert!(rects_near(&marks, &want), "{marks:?}, expected the original's marks {want:?}");
 }
 
+/// Bloat bends a copy past the horizon between its anchors while its marks stay in front.
+#[test]
+fn a_copy_curving_past_the_horizon_leaves_one_set_of_crop_marks() {
+    let mut d = Document::new(800.0, 800.0);
+    let frame = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let art = Node::path(NodeId(900), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    let flat = frame + Vec2::new(50.0, 50.0);
+
+    for (by, crosses) in [(-1020.0, true), (-800.0, false)] {
+        let offset = Vec2::new(by, 0.0);
+        let copies = transform(json!({"moveH": by, "copies": 1}));
+        let bloat = fx("distort.puckerBloat", json!({"amount": 80}));
+        let (n, _) = instance(401, vec![crop_marks(), copies, bloat]);
+        let evaluated = crate::reshape::own_effects_art(Some(&d), &n).unwrap();
+        let marks = marks_of_each_copy(&evaluated);
+        assert!(rects_near(&marks, &[framed(flat + offset, 1.0), framed(flat, 1.0)]));
+        assert!(marks[0].x0 > -1000.0, "{by}: the marks of the copy stay in front of the horizon");
+        let artwork = crate::without_carried_marks(&evaluated);
+        let mut handle_past = false;
+        artwork.walk(&mut |piece| {
+            if let Some(path) = piece.path_data() {
+                for a in path.subpaths.iter().flat_map(|sp| &sp.anchors) {
+                    assert!(a.p.x > -1000.0);
+                    handle_past |= a.h_in.x.min(a.h_out.x) < -1000.0;
+                }
+            }
+        });
+        assert!(handle_past);
+        assert_eq!(artwork.geometric_bounds().unwrap().x0 < -1000.0, crosses);
+
+        let marks = marks_of_each_copy(&crate::crop_marks_art(Some(&d), &in_perspective(n)).unwrap());
+        let want = if crosses { vec![framed(on_plane(flat), 1.0)] } else { vec![marks_on_plane(flat + offset), marks_on_plane(flat)] };
+        assert!(rects_near(&marks, &want), "{by}: {marks:?}, expected {want:?}");
+    }
+}
+
 /// The copies of a symbol instance in perspective with a 3D effect have their crop marks where the upright
 /// solids of each copy are.
 #[test]
@@ -5523,6 +5560,34 @@ fn crop_marks_leave_out_unpainted_characters_in_a_symbol_instance_that_moves() {
     let (mut cleared, _) = instance(400, vec![moved()]);
     cleared.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { fill: Some(Paint::None), ..Default::default() });
     assert_marks_at_each_depth_in(&d, &cleared, want);
+}
+
+/// A painted group in a symbol does not paint the characters inside its nested symbol instance.
+#[test]
+fn crop_marks_leave_out_unpainted_characters_under_a_painted_group_in_a_symbol() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let mut d = Document::new(800.0, 800.0);
+    let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+    let mut area = area_node(905, frame, vec![]);
+    let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+    fill.effects.push(transform(json!({"moveH": 300})));
+    let NodeKind::Text(t) = &mut area.kind else { panic!("expected area type") };
+    t.runs[0].style.fill = Paint::None;
+    t.type_path_paint = Some(Box::new(Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }));
+    d.symbols.push(Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(area) });
+
+    let mut inner = instance_of("Inner", &[]);
+    inner.id = NodeId(906);
+    let mut painted = group(907, vec![inner], vec![]);
+    painted.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(painted) });
+    let (n, _) = instance(400, vec![transform(json!({"moveH": 40})), crop_marks()]);
+    let marks = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+    let want = framed(frame + Vec2::new(440.0, 100.0), 1.0);
+    assert!(rects_near(&marks, &[want]), "{marks:?}, expected {want:?}");
 }
 
 /// Each copy in the second stage has marks around both painted frames of the first stage.
