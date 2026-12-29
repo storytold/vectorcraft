@@ -2279,7 +2279,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.exportAs",
         "Export As…",
         "",
-        "{format?, useArtboards?, range?} opens Export As (then the format's options); a format it doesn't list is an error (unknown, only read, vectorcraft and ai, which file.saveAs writes, and dwg in web and FreeBSD aarch64 builds, which cannot write DWG); a format or useArtboards left out starts as in the last Export As that wrote its file (PNG and off before the first), and a range left out starts as all artboards; with {path, …document.export options} writes the file(s) → {path, warnings, files?}; richBlack uses the blackOutput preference when omitted; exportSelection: true writes the selection alone, cropped to it, as document.exportSelection writes it (artboard options are not used); under automation read roots, an SVG or SVGZ, or a file that carries the native document, is refused while the document links a JavaScript file outside them, or while the file would name a linked image's file outside them, as document.export refuses it. TXT writes text from the selected objects with selectionOnly: true.",
+        "{format?, useArtboards?, range?} opens Export As (then the format's options); a format it doesn't list is an error (unknown, only read, vectorcraft and ai, which file.saveAs writes, and dwg in web and FreeBSD aarch64 builds, which cannot write DWG); a format or useArtboards left out starts as in the last Export As that wrote its file (PNG and off before the first, and PNG when that format's plug-in is no longer installed), and a range left out starts as all artboards; with {path, …document.export options} writes the file(s) → {path, warnings, files?}; richBlack uses the blackOutput preference when omitted; exportSelection: true writes the selection alone, cropped to it, as document.exportSelection writes it (artboard options are not used); under automation read roots, an SVG or SVGZ, or a file that carries the native document, is refused while the document links a JavaScript file outside them, or while the file would name a linked image's file outside them, as document.export refuses it. TXT writes text from the selected objects with selectionOnly: true.",
     ),
     (
         "ui.fileInfoDialog",
@@ -2384,7 +2384,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.dxfOptionsDialog",
         "DXF Options Dialog",
         "",
-        "{path?, format?: dxf (default)|dwg, useArtboards?, range?, …document.exportDxf options} open DXF Options, or DWG Options for format: dwg (an error in web and FreeBSD aarch64 builds, which can't write DWG) (dialog `dxfOptions`: fields = these options over the ones used last, a dxfPreset's options under them; the dxfPreset field shows cnc while every field it sets matches, else custom; DWG offers the versions from 2000, and a version used last that DWG isn't written as starts on 2018); OK checks them, remembers them and writes path (else asks). Export As… → DXF or DWG opens it too",
+        "{path?, format?: dxf (default)|dwg, useArtboards?, range?, …document.exportDxf options} open DXF Options, or DWG Options for format: dwg (an error in web and FreeBSD aarch64 builds, which can't write DWG) (dialog `dxfOptions`: fields = these options over the ones used last, a dxfPreset's options under them; the dxfPreset field shows cnc while every field it sets matches, else custom; DWG offers the versions from 2000, and a version used last that DWG isn't written as starts on 2018); OK checks them, remembers them and writes path (else asks). Any other format is an error. Export As… → DXF or DWG opens it too",
     ),
     (
         "links.editOriginal",
@@ -2607,13 +2607,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.epsOptionsDialog",
         "EPS Options Dialog",
         "",
-        "{path?, useArtboards?, range?, …document.exportEps options} open EPS Options (dialog `epsOptions`: fields = these options over the ones used last; Custom… sets `flattener`, which a flattenerPreset given without it drops); OK checks them, remembers them and writes path (else asks). Export As… → EPS opens it too",
+        "{path?, format?: eps, useArtboards?, range?, …document.exportEps options} open EPS Options (dialog `epsOptions`: fields = these options over the ones used last; Custom… sets `flattener`, which a flattenerPreset given without it drops); OK checks them, remembers them and writes path (else asks). Any other format is an error. Export As… → EPS opens it too",
     ),
     (
         "ui.hpglOptionsDialog",
         "HP-GL Options Dialog",
         "",
-        "{path?, useArtboards?, range?, hpglVersion?, curveTolerance?, origin?, pens?, sortPaths?, insideFirst?} open HP-GL Options (dialog `hpglOptions`: fields = these document.export options over the ones used last; pens null is One Pen per Color); OK checks them, remembers them and writes path (else asks); OK after another document has become active closes the dialog and writes nothing. Export As… → HP-GL opens it too",
+        "{path?, format?: hpgl, useArtboards?, range?, hpglVersion?, curveTolerance?, origin?, pens?, sortPaths?, insideFirst?} open HP-GL Options (dialog `hpglOptions`: fields = these document.export options over the ones used last; pens null is One Pen per Color); OK checks them, remembers them and writes path (else asks); OK after another document has become active closes the dialog and writes nothing. Any other format is an error. Export As… → HP-GL opens it too",
     ),
     (
         "file.saveForWeb",

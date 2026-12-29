@@ -220,7 +220,7 @@ fn an_export_dialog_refuses_a_format_it_can_t_use() {
         error
     };
     for id in ["file.exportAs", "ui.dxfOptionsDialog", "ui.epsOptionsDialog", "ui.hpglOptionsDialog"] {
-        for format in ["nosuch", "dwt", ""] {
+        for format in ["nosuch", "dwt", ".DWS", ""] {
             assert_eq!(refused(&mut app, id, json!(format)), reason(format), "{id} {format}");
         }
         assert_eq!(refused(&mut app, id, json!(5)), "`format` must be a string", "{id}");

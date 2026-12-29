@@ -77,11 +77,10 @@ fn from_plugin(f: &Format) -> bool {
     vectorcraft_plugins::export::by_format(f.id).is_some()
 }
 
-/// The chosen format (PNG when the field names none Export As writes).
+/// The chosen format if Export As lists it. An absent field defaults to PNG.
 fn chosen(fields: &DialogFields) -> Option<&'static Format> {
-    let all = formats();
-    let find = |id: &str| all.iter().copied().find(|f| f.id == id);
-    find(fields.text("format").unwrap_or("png")).or_else(|| find("png"))
+    let id = if fields.contains("format") { fields.text("format")? } else { "png" };
+    formats().into_iter().find(|f| f.id == id)
 }
 
 /// Whether the artboard choice is All; the radio's ids are `true` and `false`.
@@ -131,13 +130,15 @@ fn summary(fields: &DialogFields) -> String {
     }
 }
 
-/// Open the dialog on `format` (an id or extension); `p` may preset `useArtboards` and `range`. A `format` or
-/// `useArtboards` left out starts as in the last Export As that wrote its file, else as PNG and off. A `format` the
-/// dialog doesn't list is an error, and nothing opens; any other failure shows in the status bar.
+/// Open the dialog on `format` (an id or extension). The params may preset `useArtboards` and `range`.
+/// The last successful Export As supplies omitted choices, which default to PNG and Use Artboards off.
+/// Wait for plug-ins still loading when they may supply the requested or remembered format.
+/// An unlisted remembered format falls back to PNG. An unlisted requested format returns an error
+/// before the dialog opens. Other failures appear in the status bar.
 pub fn open(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Result<(), String> {
-    // A name that isn't a built-in format's may be that of an exporter plug-in the launch is still loading.
+    let initial_format = format.or_else(|| app.ui.export_as_last.as_ref().map(|last| last.format.as_str()));
     let built_in = |id: &str| fileio::format(id).is_some_and(|f| fileio::FORMATS.iter().any(|b| b.id == f.id));
-    if format.is_some_and(|id| !built_in(id) && asked_format(id).is_err()) {
+    if initial_format.is_some_and(|id| !built_in(id) && listed(id).is_none()) {
         app.session.finish_plugin_loads();
     }
     let format = format.map(asked_format).transpose()?;
@@ -321,11 +322,12 @@ fn require_source(app: &VectorcraftApp, document: Option<(u64, u64)>) -> Result<
     Ok(())
 }
 
-/// Check the artboard range and that there is something to export; the save panel and the format's options or
-/// the file follow once the dialog has closed.
+/// Check the chosen format, the artboard range, and whether there is anything to export.
+/// An error keeps the dialog open. On success, the save panel opens after this dialog closes,
+/// then the format's options open or the file is written.
 pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fields: &DialogFields) -> Result<After, String> {
     require_source(app, document)?;
-    let f = chosen(fields).ok_or("no format to export to")?;
+    let f = chosen(fields).ok_or_else(|| tl!("This plug-in is no longer installed.").to_owned())?;
     let plugin = vectorcraft_plugins::export::by_format(f.id);
     let use_artboards = fields.bool("useArtboards").unwrap_or(false) && plugin.is_none();
     let all = is_all(fields);
