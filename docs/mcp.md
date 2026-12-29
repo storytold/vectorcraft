@@ -18230,8 +18230,7 @@ An envelope, a repeat and other live objects have no points of their own to warp
 the affine map that is closest to the warp at the center of the art it draws. An envelope can draw the art of a symbol
 instance past its own shape, and that art counts, also when the envelope is in a repeat. If the box of the
 art, with 1 pt added on each side, reaches past the warp's horizon, the object counts by the shapes of its envelopes.
-When the center is at or past the horizon, which only an explicit `from` allows, the distort is an error and nothing
-changes. This rule is VectorCraft's own.
+When the center is at or past the horizon, the distort is an error and nothing changes. This rule is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.distort","params":{"from":[-100,0,0,100],"angle":90,"corners":[[0,100],[0,0],[120,-20],[100,100]]}}}
@@ -20851,8 +20850,9 @@ a pin back restores the original; every pin must be on the art's mesh, and empty
 
 Type, images, symbol instances, repeats, envelopes and other objects without points of their own each move as a whole,
 with the warp at the center of the art they draw. The mesh covers the box of that art, so pins can go anywhere in it. A
-symbol instance counts by its symbol's art. Pins that the mesh no longer covers, as after an edit of that symbol, are
-left out of the reply of `object.puppetWarp.pins` and of the tool's pins. This rule is VectorCraft's own.
+symbol instance counts by its symbol's art. After an edit of that art, or any other edit of the pinned objects, the
+pins start again from the objects as they are, without the pins that the mesh no longer covers. This rule is
+VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.puppetWarp.pins","params":{}}}

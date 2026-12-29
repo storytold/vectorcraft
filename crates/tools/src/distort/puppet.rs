@@ -38,9 +38,7 @@ pub fn mesh_input(doc: &Document, ids: &[NodeId]) -> Option<(Vec<BezPath>, Rect)
 /// box it is moved by ([`bounds_as_whole`]), and the paths it is made from do not. Without a path among
 /// the others there are no outlines, so the mesh covers the whole bounds.
 fn outlines_of(nodes: &[&Node], symbols: &SymbolBoxes) -> Option<(Vec<BezPath>, Rect)> {
-    let mut art = MeshArt { symbols, points: vec![], paths: vec![], boxes: vec![] };
-    nodes.iter().for_each(|n| art.add(n));
-    let MeshArt { points, mut paths, boxes, .. } = art;
+    let MeshArt { points, mut paths, boxes, .. } = MeshArt::of(nodes.iter().copied(), symbols);
     let first = *points.first()?;
     let b = points.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p));
     if !paths.is_empty() {
@@ -59,7 +57,12 @@ struct MeshArt<'a, 'd> {
     boxes: Vec<Rect>,
 }
 
-impl MeshArt<'_, '_> {
+impl<'a, 'd> MeshArt<'a, 'd> {
+    fn of<'n>(nodes: impl Iterator<Item = &'n Node>, symbols: &'a SymbolBoxes<'d>) -> Self {
+        let mut art = Self { symbols, points: vec![], paths: vec![], boxes: vec![] };
+        nodes.for_each(|n| art.add(n));
+        art
+    }
     fn add(&mut self, n: &Node) {
         match &n.kind {
             NodeKind::Path { path, .. } => {
@@ -107,15 +110,20 @@ fn at_rest(pins: &[PuppetPin]) -> bool {
 pub type RestPins = (Vec<Arc<Node>>, Option<Vec<PuppetPin>>);
 
 /// The rest shape of `ids` and the pins placed on it: the document's pins when they belong to
-/// these objects as the last warp left them; when something else edited them since, the same pins
-/// starting again from the objects as they are; `None` pins: none placed yet.
+/// these objects as the last warp left them; when something else edited them or a symbol they show
+/// since, the same pins starting again from the objects as they are; `None` pins: none placed yet.
 pub fn rest_and_pins(doc: &Document, ids: &[NodeId]) -> Option<RestPins> {
     let current: Vec<Arc<Node>> = ids.iter().map(|id| doc.node_arc(*id).cloned()).collect::<Option<_>>()?;
     Some(match doc.puppet.as_deref().filter(|p| p.ids == ids) {
-        Some(p) if p.holds(doc, ids) => (p.rest.clone(), Some(p.pins.clone())),
+        Some(p) if p.holds(doc, ids) && p.boxes == boxes_of(&current, doc) => (p.rest.clone(), Some(p.pins.clone())),
         Some(p) => (current, Some(p.pins.iter().map(|q| PuppetPin { rest: q.at, at: q.at, angle: q.angle.map(|_| 0.0) }).collect())),
         None => (current, None),
     })
+}
+
+/// The boxes of the objects in `nodes` that move as a whole, for [`PuppetPins::boxes`].
+fn boxes_of(nodes: &[Arc<Node>], doc: &Document) -> Vec<Rect> {
+    MeshArt::of(nodes.iter().map(|n| &**n), &doc.symbol_boxes()).boxes
 }
 
 /// The Puppet Warp pins in effect on some objects, with the mesh they warp.
@@ -129,23 +137,27 @@ pub struct PinSet {
     pub deformed: Vec<Point>,
     /// The pins warp the art (else `deformed` is the rest mesh).
     warped: bool,
+    /// Some placed pins are left out.
+    left_out: bool,
 }
 
 impl PinSet {
-    /// The pins on `ids` (see [`rest_and_pins`]) with the mesh built with Expand `expand`. Pins that the
-    /// mesh no longer covers, as after an edit of a symbol the art shows, are left out:
-    /// [`warp_from_rest`] refuses them.
+    /// The pins on `ids` (see [`rest_and_pins`]) with the mesh built with Expand `expand`. When no
+    /// pin warps the art, as when the pins start again after an edit of the art, those that the mesh
+    /// does not cover are left out, since [`warp_from_rest`] refuses them.
     pub fn of(doc: &Document, ids: &[NodeId], expand: f64) -> Option<Self> {
         let (rest, pins) = rest_and_pins(doc, ids)?;
         let mesh = mesh_of(&rest, &doc.symbol_boxes(), expand)?;
         let auto = pins.is_none();
         let mut pins = pins.unwrap_or_else(|| default_pins(&mesh).into_iter().map(|p| PuppetPin { rest: p, at: p, angle: None }).collect());
-        if !auto {
+        let warped = !at_rest(&pins);
+        let placed = pins.len();
+        if !auto && !warped {
             pins.retain(|q| mesh.contains(q.rest));
         }
-        let warped = !at_rest(&pins);
+        let left_out = pins.len() < placed;
         let deformed = if warped { arap::deform(&mesh, &solver_pins(&pins)) } else { mesh.verts.clone() };
-        Some(Self { ids: ids.to_vec(), pins, auto, mesh, deformed, warped })
+        Some(Self { ids: ids.to_vec(), pins, auto, mesh, deformed, warped, left_out })
     }
     /// Where on the rest shape the art now at `q` comes from (None: off the mesh).
     pub fn rest_of(&self, q: Point) -> Option<Point> {
@@ -209,7 +221,8 @@ pub fn warp_from_rest(doc: &mut Document, ids: &[NodeId], pins: Vec<PuppetPin>, 
         rest
     };
     let result = ids.iter().map(|id| doc.node_arc(*id).cloned()).collect::<Option<Vec<_>>>().ok_or("the artwork is gone")?;
-    doc.puppet = Some(Arc::new(PuppetPins { ids: ids.to_vec(), rest, result, pins }));
+    let boxes = boxes_of(&result, doc);
+    doc.puppet = Some(Arc::new(PuppetPins { ids: ids.to_vec(), rest, result, boxes, pins }));
     Ok(())
 }
 
@@ -266,6 +279,8 @@ struct Cached {
 pub struct PuppetWarpTool {
     /// The objects the selected pins belong to.
     ids: Vec<NodeId>,
+    /// The placed pins and how many of them the selected pins are among, when some are left out.
+    short: Option<(Arc<PuppetPins>, usize)>,
     /// Selected pins (indices into the pins).
     selected: Vec<usize>,
     drag: Option<Gesture>,
@@ -290,6 +305,7 @@ impl Default for PuppetWarpTool {
     fn default() -> Self {
         Self {
             ids: vec![],
+            short: None,
             selected: vec![],
             drag: None,
             before_drag: vec![],
@@ -324,12 +340,24 @@ impl PuppetWarpTool {
     fn last_pins(&self) -> Option<Arc<Cached>> {
         self.cache.lock().ok().and_then(|c| c.clone())
     }
-    /// A new selection starts with no pin selected.
+    /// A new selection starts with no pin selected. So does a pin list that lost pins or got them back
+    /// ([`PinSet::left_out`]), since the selected pins are places in the list.
     fn sync(&mut self, cx: &ToolContext) {
         if cx.selection.objects != self.ids {
             self.ids = cx.selection.objects.clone();
             self.selected.clear();
         }
+        let short = self.pins(cx).filter(|c| c.set.left_out).and_then(|c| Some((c.key.puppet.clone()?, c.set.pins.len())));
+        let same = match (&self.short, &short) {
+            (Some((a, n)), Some((b, m))) => Arc::ptr_eq(a, b) && n == m,
+            // The pins that were left out are back, or a warp has removed them for good.
+            (Some((a, _)), None) => !cx.doc.puppet.as_ref().is_some_and(|b| Arc::ptr_eq(a, b)),
+            (None, short) => short.is_none(),
+        };
+        if !same {
+            self.selected.clear();
+        }
+        self.short = short;
     }
     fn pin_at(cx: &ToolContext, set: &PinSet, p: Point) -> Option<usize> {
         let tol = cx.tol(7.0);
@@ -495,6 +523,7 @@ impl Tool for PuppetWarpTool {
             self.selected = std::mem::take(&mut self.before_drag);
             return vec![Action::Cancel, Action::Notify("pins".into())];
         }
+        self.sync(cx);
         if !self.claims_key(cx, key) {
             return vec![];
         }
@@ -893,12 +922,45 @@ mod tests {
         let wide = art(&mut r.doc, 200.0);
         r.doc.symbols[0].art = wide;
         assert_eq!([350.0, 450.0].map(|x| covers(&r, x)), [true, true]);
-        let pins = [350.0, 450.0].map(|x| Point::new(x, 320.0)).map(|p| PuppetPin { rest: p, at: p, angle: None });
+        let pins = [450.0, 350.0].map(|x| Point::new(x, 320.0)).map(|p| PuppetPin { rest: p, at: p, angle: None });
         warp_from_rest(&mut r.doc, &[id], pins.to_vec(), 3.0).unwrap();
         let shown = |r: &Rig| r.tool.pins(&cx(&r.doc, &r.sel, &paint())).unwrap().set.pins.clone();
         assert_eq!(shown(&r), pins);
+        r.click(450.0, 320.0, Mods::default());
+        assert_eq!(r.tool.selected, vec![0]);
         let narrow = art(&mut r.doc, 100.0);
         r.doc.symbols[0].art = narrow;
-        assert_eq!(shown(&r), pins[..1]);
+        assert_eq!(shown(&r), pins[1..]);
+        // The pin that was selected is gone, and Delete does not take the other one in its place.
+        assert!(r.key(ToolKey::Delete).is_empty());
+        assert!(r.tool.selected.is_empty());
+        assert_eq!(shown(&r), pins[1..]);
+    }
+
+    /// Pins on a warped instance start again from the art as it is when its symbol's art changes, and
+    /// stay on the rest shape when another symbol does.
+    #[test]
+    fn an_edit_of_the_symbol_starts_the_pins_on_its_instance_again() {
+        let mut r = Rig::new();
+        let layer = r.doc.layers[0].id;
+        for name in ["Art", "Other"] {
+            let path = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 340.0));
+            let art = Arc::new(Node::path(r.doc.alloc_id(), path, vectorcraft_doc::Appearance::default_art()));
+            r.doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+        }
+        let id = r.doc.alloc_id();
+        let xf = craft_geom::Affine::IDENTITY;
+        r.doc.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf })).unwrap();
+        let rest = r.doc.node_arc(id).cloned().unwrap();
+        let pin = PuppetPin { rest: Point::new(350.0, 320.0), at: Point::new(360.0, 320.0), angle: None };
+        warp_from_rest(&mut r.doc, &[id], vec![pin], 3.0).unwrap();
+        let warped = r.doc.node_arc(id).cloned().unwrap();
+        let wide = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 420.0, 340.0));
+        let wide = Arc::new(Node::path(r.doc.alloc_id(), wide, vectorcraft_doc::Appearance::default_art()));
+        r.doc.symbols[1].art = wide.clone();
+        assert_eq!(rest_and_pins(&r.doc, &[id]), Some((vec![rest], Some(vec![pin]))));
+        r.doc.symbols[0].art = wide;
+        let again = PuppetPin { rest: pin.at, ..pin };
+        assert_eq!(rest_and_pins(&r.doc, &[id]), Some((vec![warped], Some(vec![again]))));
     }
 }
