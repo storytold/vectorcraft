@@ -2324,7 +2324,7 @@ fn check_borrowed_selection_during_pan(
     assert_eq!(app.canvas.view_moved, Some(motion), "the shortcut leaves the same view-motion wait active");
     assert!((0.0..crate::canvas::HOVER_STILL_SECS).contains(&(craft::ui::runtime::frame::clock(ctx) - motion.1)));
     let (_, held, cursor) = app.canvas.hover_cursor.expect("the pan keeps a cached hover");
-    assert_eq!(held, vectorcraft_tools::Mods { ctrl: hold.ctrl, ..cmd }, "the drawing modifier remains held");
+    assert_eq!(held, cmd, "{os:?}: the canvas keeps the normalized drawing modifier");
     assert_eq!(app.session.hover_tool_id(&held), "selection", "hover reports the borrowed tool while hit-testing is throttled");
     assert_eq!(cursor, vectorcraft_tools::Cursor::Arrow, "the visible cursor follows the same borrowed tool during the wait");
     // A Shift-click on the empty canvas leaves the Pen path selected.
