@@ -2,13 +2,13 @@
 //! document doesn't hold their pixels, and whether the art that a print job or an export writes
 //! misses one of them.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageBlob, NodeId};
 use vectorcraft_render::DecodeFailures;
 
-use super::report::FlattenReport;
+use super::report::{FlattenReport, MembersLeft};
 use super::{Result, UNDECODED, Which, imaged};
 use crate::cmd::fileio::HiddenArtwork;
 use crate::cmd::fonts::{PrintedImage, exported_art};
@@ -26,9 +26,9 @@ pub(in crate::cmd) struct LostImages {
     by_object: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     staged_images: Vec<ImageBlob>,
-    /// The groups in place of live objects whose members keep raster effects that the export had no room
-    /// for ([`FlattenReport::members_left`]).
-    pub members_left: BTreeSet<NodeId>,
+    /// The live objects, and the groups in place of some, whose members have raster effects that the export
+    /// had no room for ([`FlattenReport::members_left`]).
+    pub members_left: MembersLeft,
 }
 
 impl LostImages {

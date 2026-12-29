@@ -801,7 +801,11 @@ fn a_cut_flyout_tab_name_ends_in_an_ellipsis_and_shows_whole_on_hover() {
         shown.iter().any(|text| text.strip_suffix('\u{2026}').is_some_and(|kept| !kept.is_empty() && NAME.starts_with(kept))),
         "the {NAME} tab {tab:?} shows the start of its name and an ellipsis: {shown:?}"
     );
+    // The tab's name is painted at two widths until time passes after the flyout opens.
+    window.advance(craft::ui::contract::tooltip::DELAY);
+    window.frame();
     let before = window.painted(NAME).len();
+    assert_eq!(before, 1, "only the tab shows the name before the pointer comes: {:?}", window.painted_runs(NAME));
     window.frame_with(vec![Event::PointerMoved(tab.center())]);
     window.advance(craft::ui::contract::tooltip::DELAY);
     window.frame();
