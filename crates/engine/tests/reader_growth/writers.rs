@@ -378,6 +378,36 @@ fn a_pattern_fill_is_written_within_the_limit() {
     }
 }
 
+/// EPS flattens a rotated pattern fill whose tiles hold a see-through square and a symbol. When the
+/// symbol's art takes the tiles past what a page can hold, the fill is written as one color instead.
+#[test]
+fn a_see_through_pattern_fill_past_the_limit_is_not_flattened_for_eps() {
+    let _one = measuring();
+    set_up();
+    let mut d = holding(|d| {
+        let fill = Paint::Pattern { pattern: "tile".into(), xf: craft_geom::rotate_deg(90.0) };
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0))
+    });
+    let black = |d: &mut Document| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+    };
+    let members = (0..50).map(|_| black(&mut d)).collect();
+    let art = Arc::new(group(&mut d, members));
+    d.symbols.push(Symbol { name: "squares".into(), art, dynamic: false });
+    let mut clear = black(&mut d);
+    clear.opacity = 0.5;
+    let instance = node(&mut d, NodeKind::SymbolInstance { symbol: "squares".into(), xf: Affine::IDENTITY });
+    d.patterns.push(PatternDef::new("tile", vec![Arc::new(clear), Arc::new(instance)]));
+
+    for (limit, one_color) in [(MAX_GENERATED, false), (LIMIT, true)] {
+        let (_, warnings) = with_max_generated(limit, || fileio::encode_with_warnings(&d, "eps", &json!({}))).unwrap();
+
+        assert_eq!(warnings.iter().any(|w| w.contains("flattened")), !one_color, "limit {limit}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == TILES_TOO_DETAILED), one_color, "limit {limit}: {warnings:?}");
+    }
+}
+
 #[test]
 fn an_art_brush_is_written_within_the_limit() {
     check(art_brush, &[]);

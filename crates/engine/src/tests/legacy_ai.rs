@@ -798,8 +798,11 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         n.appearance.effects.extend([copies.clone(), copies]);
     }
     fn clip(n: &mut Node) {
-        let NodeKind::Path { clipping, .. } = &mut n.kind else { panic!("a path") };
-        *clipping = true;
+        n.set_clipping_path(true);
+    }
+    fn compound_clip(n: &mut Node) {
+        compound(n);
+        clip(n);
     }
     fn guide(n: &mut Node) {
         let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("a path") };
@@ -845,6 +848,7 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         ("a hidden shape", Affine::IDENTITY, see_through, |n| n.visible = false, whole, [false, false]),
         ("too many copies of hidden art only", Affine::IDENTITY, hidden_copies, |_| {}, whole, [true, true]),
         ("a clipping path", Affine::IDENTITY, see_through, clip, whole, [false, false]),
+        ("a compound clipping path", Affine::IDENTITY, see_through, compound_clip, whole, [false, false]),
         ("a guide", Affine::IDENTITY, see_through, guide, whole, [false, false]),
         ("a path without points", Affine::IDENTITY, see_through, empty, whole, [false, false]),
         ("a compound path", Affine::IDENTITY, see_through, compound, whole, [true, true]),

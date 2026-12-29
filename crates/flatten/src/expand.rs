@@ -460,7 +460,8 @@ pub(crate) fn keeps_transparent_tiles(
         return false;
     }
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { guide: true, .. } => false,
+        _ if n.is_clipping_path() => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             let keeps = |i: &AppearanceItem| {
                 pattern_fill(d, i).is_some()
@@ -506,8 +507,8 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
     let mut work = TileWork::default();
     let room = work.left();
     let copied = def.art.iter().filter_map(|a| without_hidden(a)).map(|a| copied_size(&a)).fold(0, usize::saturating_add);
+    // Print jobs can write type as text, which holds less than its outlines.
     let writer = TileWriter {
-        type_outlines: true,
         type_strokes: TypeStrokes::InType,
         trimmed_outlines: true,
         clipped_strokes: true,
