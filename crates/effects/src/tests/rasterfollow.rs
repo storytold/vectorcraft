@@ -5543,17 +5543,24 @@ fn the_svg_filters_in_a_live_object_or_instance_with_the_id_zero_do_not_follow_i
     }
 }
 
-/// A path with the id 0 maps the SVG filter of each copy of its copies, also beside crop marks.
+/// The SVG filter of each copy of the copies of a path or symbol instance with the id 0 is mapped, also beside
+/// crop marks.
 #[test]
 fn the_svg_filters_of_copies_beside_crop_marks_are_mapped_with_the_id_zero() {
     let effects = vec![placed_filter(), transform(json!({"moveH": 100, "copies": 1})), crop_marks(), transform(json!({"rotate": 90, "copies": 1}))];
     let turned = [0.0, -1.0, 1.0, 0.0];
     // The turn is about the center of the first two placements, (75, 25).
     let want = [(2.0, [60.0, -10.0], turned), (2.0, [60.0, 90.0], turned), (2.0, [110.0, 10.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { name: "plain".into(), art: Arc::new(square(4, vec![])), dynamic: false });
     for id in [329, 0] {
-        let art = crate::reshape(None, &square(id, effects.clone()), None).unwrap();
-        assert_eq!(marks_in(&art).len(), 2, "id {id}: marks around the first two placements and their copies");
-        assert!(has_spaces(&art, &want), "id {id}: {:?}", filters_in(&art));
+        let mut instance = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "plain".into(), xf: Affine::IDENTITY });
+        instance.appearance.effects = effects.clone();
+        for (what, n) in [("path", square(id, effects.clone())), ("instance", instance)] {
+            let art = crate::reshape(Some(&d), &n, None).unwrap();
+            assert_eq!(marks_in(&art).len(), 2, "{what} {id}: marks around the first two placements and their copies");
+            assert!(has_spaces(&art, &want), "{what} {id}: {:?}", filters_in(&art));
+        }
     }
 }
 

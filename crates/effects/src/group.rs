@@ -4733,6 +4733,10 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
         *children = copies;
         *clip = false;
     }
+    if m.extras().clip_apart {
+        // The copies hold the clip group that was taken apart, not `m`.
+        m.extras_mut().clip_apart = false;
+    }
     m.appearance.items.clear();
     m.appearance.contents_index = None;
     m.appearance.effects = effects;

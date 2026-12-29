@@ -7610,7 +7610,8 @@ fn copied_raster_art(
             **complete = false;
         }
         if wrapped && let Some(children) = art.children_mut() {
-            copies_follow(children, m, (n.id, copying_splits(&source)), live.as_ref(), filters.as_ref());
+            let holds_objects = live.is_some() || matches!(n.kind, NodeKind::SymbolInstance { .. });
+            copies_follow(children, m, (n.id, copying_splits(&source)), live.as_ref(), filters.as_ref().map(|piece| (piece, holds_objects)));
         }
     }
     let rows = has_copied_row_raster(n);
@@ -7626,10 +7627,12 @@ fn copied_raster_art(
 /// of its piece by `m` ([`copied_raster_art`]), follow the map of each copy, and take each out of the
 /// group [`copy_art`] puts it in. `earlier` is how many of the object's earlier Transform effects made
 /// copies in the piece ([`copying_splits`]). With `live`, the piece of a live object, only the object's
-/// own effects follow ([`follow_live_copy`]). `filters` is the piece when it has SVG filters: those of a
-/// live object, and of an object with the id 0, which what it holds can have too, are found by `earlier`
-/// ([`map_filters_of_copies`]), and those of any other object by its id ([`map_filters`]).
-fn copies_follow(copies: &mut [Arc<Node>], m: Affine, (id, earlier): (NodeId, usize), live: Option<&Node>, filters: Option<&Node>) {
+/// own effects follow ([`follow_live_copy`]). `filters` is the piece when it has SVG filters, and whether
+/// it is the art of other objects, as that of a live object or symbol instance is. Those objects can have
+/// the id 0 as the object can, so its filters are then found by `earlier` ([`map_filters_of_copies`]).
+/// Those of any other object, on its fills, strokes and type path too, are found by its id
+/// ([`map_filters`]).
+fn copies_follow(copies: &mut [Arc<Node>], m: Affine, (id, earlier): (NodeId, usize), live: Option<&Node>, filters: Option<(&Node, bool)>) {
     // The original is last, and each copy above it is mapped once more by `m`.
     let step = m.with_translation(craft_geom::Vec2::ZERO);
     let (mut a, mut xf) = (Affine::IDENTITY, Affine::IDENTITY);
@@ -7653,8 +7656,8 @@ fn copies_follow(copies: &mut [Arc<Node>], m: Affine, (id, earlier): (NodeId, us
             follow_live_copy(Arc::make_mut(c), piece, id, a, earlier);
         }
         match filters {
-            Some(piece) if live.is_some() || id == NodeId(0) => map_filters_of_copies(Arc::make_mut(c), piece, xf, earlier),
-            Some(piece) => map_filters(Arc::make_mut(c), piece, (id, None), xf),
+            Some((piece, true)) => map_filters_of_copies(Arc::make_mut(c), piece, xf, earlier),
+            Some((piece, false)) => map_filters(Arc::make_mut(c), piece, (id, None), xf),
             None => {}
         }
     }
