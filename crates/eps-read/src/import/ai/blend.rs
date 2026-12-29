@@ -550,7 +550,8 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
 /// `drawn`. The orientation doesn't change how many they are.
 ///
 /// Each count takes the pairs it prepares ([`counting_work`]) from `budget` first, whether or not the
-/// steps are as many as drawn. `None`, taking nothing, when that leaves less than `cost`.
+/// steps are as many as drawn. A count that would leave less than `cost` takes nothing and gives
+/// `None`. What the first count took stays taken when there is no room for the second.
 fn counted_steps(keys: &[Arc<Node>], spec: &mut BlendSpec, drawn: &[Arc<Node>], cost: usize, budget: &mut usize) -> Option<(Vec<usize>, bool)> {
     let mut count = |spec: &BlendSpec| {
         let counting = counting_work(keys, spec).div_ceil(OBJECT_WORK);
@@ -4778,17 +4779,45 @@ mod tests {
         assert_eq!((exact, short), (0, 1));
     }
 
+    /// A stroke of `color` with a width profile of 1,000 points, and no fill.
+    fn dense_stroke(color: Color) -> Appearance {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(color), 1.0);
+        let points = (0..1_000u32).map(|i| (f64::from(i) / 999.0, 0.5 + f64::from(i % 2), 0.5)).collect();
+        look.stroke_mut().expect("a stroke").profile = Some(vectorcraft_doc::WidthProfile { points });
+        look
+    }
+
+    /// A Smooth Color blend drawn with one step more than it counts by color has its steps counted a
+    /// second time, as Specified Steps, and that count is taken from the budget too. Without room for the
+    /// second, the first stays taken.
+    #[test]
+    fn counting_the_steps_of_a_rounded_color_blend_is_paid_for_twice() {
+        let keys = [square_with(1, 0.0, dense_stroke(Color::BLACK)), square_with(2, 20.0, dense_stroke(Color::WHITE))];
+        let smooth = BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() };
+        let by_color = blend_steps(&keys, &smooth).iter().sum::<usize>();
+        assert!((ROUNDED_STEPS..MAX_STEPS).contains(&by_color), "{by_color}");
+        let more = by_color + 1;
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let drawn: Vec<Arc<Node>> = (0..more + 2).map(|i| square_with(3, 20.0 * i as f64 / (more + 1) as f64, look.clone())).collect();
+        let counted = |mut budget: usize| {
+            let mut spec = smooth.clone();
+            let steps = counted_steps(&keys, &mut spec, &drawn, 10, &mut budget);
+            (steps, budget)
+        };
+        let units = |spacing: BlendSpacing| counting_work(&keys, &BlendSpec { spacing, ..BlendSpec::default() }).div_ceil(OBJECT_WORK);
+        let (first, second) = (units(BlendSpacing::SmoothColor), units(BlendSpacing::Steps(more as u32)));
+        assert!(first > 0 && second > 0, "both counts prepare the pair: {first}, {second}");
+        assert_eq!(counted(first + second + 10), (Some((vec![more], true)), 10));
+        assert_eq!(counted(first + second + 9), (None, second + 9), "no room for the second count");
+        assert_eq!(counted(first + 9), (None, first + 9), "no room for the first count");
+    }
+
     /// Counting the steps between key objects with dense width profiles is taken from the budget before
     /// it is done, also when the steps aren't as many as drawn. Without room for it nothing is counted.
     #[test]
     fn counting_the_steps_of_dense_width_profiles_is_paid_for() {
         let (mut edit, drawn, roles) = two_keys();
-        let stroked = || {
-            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
-            let points = (0..1_000u32).map(|i| (f64::from(i) / 999.0, 0.5 + f64::from(i % 2), 0.5)).collect();
-            look.stroke_mut().expect("a stroke").profile = Some(vectorcraft_doc::WidthProfile { points });
-            look
-        };
+        let stroked = || dense_stroke(Color::BLACK);
         for (key, x) in edit.children_mut().into_iter().flatten().zip([0.0, 100.0]) {
             *key = square_with(key.id.0, x, stroked());
         }

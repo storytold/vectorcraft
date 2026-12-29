@@ -9130,7 +9130,9 @@ impl StepCount {
     }
 
     /// The most steps a copy of a blend makes in all, at any scale: what [`Self::blend`] counts
-    /// with [`most_steps`] between each pair, before rounding.
+    /// with [`most_steps`] between each pair, before rounding. A pair without steps at the blend's own
+    /// scale can have some in a copy, so its width profiles are read too ([`scaled_profile_weight`]). No
+    /// pair is prepared for this.
     fn most(&mut self, keys: &[Arc<Node>], spec: &BlendSpec) -> usize {
         let inside = self.nodes(keys, true);
         let stored = stored_matches(keys, spec);
@@ -9201,7 +9203,8 @@ fn placing_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rai
 
 /// The pairs of neighboring `keys` whose width profiles [`blend_steps`] reads to count the steps
 /// between them: those with steps to make and profiles long enough to cost something, as they are or
-/// once turned, for which the pair is prepared whole.
+/// once turned, for which the pair is prepared whole. In a blend that is part of a key, the profiles of
+/// the other pairs are read too, for its copies in the steps, but no pair is prepared for that.
 pub fn pairs_read_to_count<'a>(keys: &'a [Arc<Node>], spec: &BlendSpec) -> Vec<(&'a Node, &'a Node)> {
     let steps = requested_steps(keys, spec, Rail::new(keys, spec).as_ref(), None);
     let pairs = keys.iter().zip(keys.iter().skip(1)).zip(steps);
@@ -11599,6 +11602,23 @@ mod tests {
         assert!(rings.rings.is_some());
         let plain = rings.at(0.5);
         assert_eq!(rings.with_stroke_edges(true).at(0.5), plain);
+    }
+
+    /// A dense width profile that is thinned to the points that cost nothing leaves the stroke edges
+    /// between the keys', and one whose samples cost something leaves the nearer key's alignment.
+    #[test]
+    fn stroke_edges_go_evenly_with_thinned_width_profiles() {
+        use StrokeAlign::{Center, Inside, Outside};
+        let profiled = |profile: WidthProfile, start: f64| {
+            restroked(aligned_key(0.0, 4.0, Inside), |s| {
+                s.profile = Some(profile);
+                s.profile_start = start;
+            })
+        };
+        let other = aligned_key(200.0, 8.0, Outside);
+        let rows = |a: &Node| stroke_rows(&Lerp::new(a, &other, (None, None)).with_stroke_edges(true).at(0.25));
+        assert_eq!(rows(&profiled(stepped_profile(), 0.3)), [(Inside, 3.0), (Center, 4.0)]);
+        assert_eq!(rows(&profiled(zigzag_profile(4 * MAX_BLEND_PROFILE_POINTS), 0.0)), [(Inside, 5.0)]);
     }
 
     /// Rows pair as in other steps: only the pair with two alignments changes, right where it is in
@@ -20049,12 +20069,17 @@ mod tests {
         assert_eq!(blend_steps(&keys, &spec), vec![1000.min(MAX_BLEND_STEPS / cost)]);
     }
 
+    /// A width profile with 512 steps, evenly along a path.
+    fn stepped_profile() -> WidthProfile {
+        let at = |i: usize| (i as f64 + 0.5) / 512.0;
+        WidthProfile { points: (0..512).flat_map(|i| [(at(i), 0.25, 0.25), (at(i), 1.0, 1.0)]).collect() }
+    }
+
     /// Compound shapes with 512 width steps and a stroke that starts elsewhere get thinned profiles
     /// within the points that cost nothing, so 100 pairs keep all 1,000 steps each.
     #[test]
     fn thinned_profiles_of_compound_shapes_keep_every_step() {
-        let at = |i: usize| (i as f64 + 0.5) / 512.0;
-        let stepped = WidthProfile { points: (0..512).flat_map(|i| [(at(i), 0.25, 0.25), (at(i), 1.0, 1.0)]).collect() };
+        let stepped = stepped_profile();
         let key = |i: usize| {
             let x = 100.0 * i as f64;
             let mut shape = compound_shape_of(vec![(filled_square(x, 0.0, 40.0), ShapeMode::Add)], Color::BLACK);
