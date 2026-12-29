@@ -144,6 +144,10 @@ const MOVED_RULE_TESTS: u64 = 10;
 /// string).
 const COPY: u64 = 16;
 
+/// How many times the bytes counted for the copied styles they may take in memory: a short value is in a list of
+/// attributes that grows, beside a string of its own.
+pub(super) const STYLE_COPIES: u64 = 8;
+
 /// The longhands a `font` shorthand resets before setting the ones it gives, and the most bytes of
 /// each reset value (`normal`).
 const FONT_RESETS: u64 = 12;
@@ -429,7 +433,7 @@ impl Cost {
         let past = self.elements > MAX_SVG_ELEMENTS as u64 || self.converted > MAX_CONVERTED || self.bytes > MAX_COPIED_STYLES;
         let new = self.less(before);
         let elements = new.elements.saturating_add(new.converted);
-        chunks::need(past, elements.saturating_mul(ELEMENT_BYTES).saturating_add(new.bytes))?;
+        chunks::need(past, elements.saturating_mul(ELEMENT_BYTES).saturating_add(new.bytes.saturating_mul(STYLE_COPIES)))?;
         Ok(self)
     }
 

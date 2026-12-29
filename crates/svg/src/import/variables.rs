@@ -47,7 +47,7 @@ const NAMED: usize = 3;
 const MAX_INSIDE: usize = 8;
 
 /// The most bytes the custom properties around `<use>`s take, each counted at each `<use>`, that are
-/// looked at for a warning, for each chunk of the drawing being imported.
+/// looked at for a warning, for each chunk of the drawing being imported while there is the memory for them.
 const MAX_AT_USES: usize = 4 << 20;
 
 /// The most characters of a name in a warning.
@@ -574,10 +574,14 @@ impl<'a, 'i> Walk<'a, 'i> {
         self.open.push(Open { node: n, names, changed, shown: shown.is_some(), draws, paint_order });
         if let Some(at) = budget::shown_id(n).filter(|_| draws && n.tag_name().name() == "use").and_then(|id| self.uses.ids.get(id)).copied() {
             for name in self.open.iter().flat_map(|o| &o.changed) {
-                self.uses.at_use_bytes = self.uses.at_use_bytes.saturating_add(name.len() + size_of::<(usize, String, Value)>());
-                if self.uses.at_use_bytes > chunks::count(MAX_AT_USES) {
+                let more = name.len() + size_of::<(usize, String, Value)>();
+                let all = self.uses.at_use_bytes.saturating_add(more);
+                if chunks::fits(all as u64, MAX_AT_USES as u64, more as u64).is_err() {
+                    // No other is looked at, nor the free memory for it.
+                    self.uses.at_use_bytes = usize::MAX;
                     break;
                 }
+                self.uses.at_use_bytes = all;
                 self.uses.at_use.push((at, name.clone(), self.scope.get(name)));
             }
         }
@@ -1016,7 +1020,7 @@ mod tests {
                 }
                 Ok::<_, SvgError>((out.svg.matches(&long).count(), out.warnings.len()))
             };
-            let drawing = || chunks::reading("<svg/>", || chunks::with_room_of_files(read));
+            let drawing = || chunks::reading("<svg/>", || chunks::with_room_of_files(read, |_, _| false));
             with_free(Some(u64::MAX), None, || chunks::with_chunks_of(10, u64::MAX, drawing)).unwrap()
         };
         assert_eq!(with(5), (paths, 0));
@@ -1040,6 +1044,37 @@ mod tests {
         };
         // On a small stack: a level of recursion for each would overflow it.
         std::thread::Builder::new().stack_size(256 << 10).spawn(follow).unwrap().join().unwrap();
+    }
+
+    /// The names around `<use>`s take up to their limit for each chunk, those past one chunk's only while there is
+    /// free memory.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn long_names_around_uses_past_one_chunk_need_free_memory() {
+        use vectorcraft_doc::source::with_free;
+
+        let name = format!("--{}", "n".repeat(1 << 10));
+        let each = name.len() + size_of::<(usize, String, Value)>();
+        let body = r##"<use href="#s"/>"##.repeat(2 * MAX_AT_USES / each + 9);
+        let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg"><path id="s"/><g style="{name}:blue">{body}</g></svg>"##);
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let css = Styles::new(&xml);
+        let copied = |chunks: u64, free: u64| {
+            let read = || {
+                let (scope, colors) = (Scope::default(), Given::default());
+                let mut walk = Walk { scope, uses: Uses::new(&xml), open: vec![], missing: vec![], colors, inherits_color: false };
+                for n in xml.descendants().filter(XNode::is_element) {
+                    while walk.open.last().is_some_and(|o| Some(o.node) != n.parent_element()) {
+                        walk.leave();
+                    }
+                    walk.enter(n, &css.declared(n));
+                }
+                walk.uses.at_use.len()
+            };
+            chunks::with_at_least(chunks, || chunks::reading("<svg/>", || with_free(Some(free), None, read)))
+        };
+        let one = MAX_AT_USES / each;
+        assert_eq!([copied(1, 0), copied(2, 0), copied(2, u64::MAX)], [one, one, 2 * MAX_AT_USES / each]);
     }
 
     /// A long name around many `<use>`s isn't copied for each, nor named whole.

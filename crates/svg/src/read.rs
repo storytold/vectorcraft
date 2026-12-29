@@ -89,10 +89,14 @@ pub(crate) fn decoded(bytes: &[u8]) -> Result<Cow<'_, str>, SvgError> {
     svgz::decode(bytes).map_err(|_| not_utf8())
 }
 
-/// Fails when `len` bytes that aren't UTF-8 don't leave the memory for their text, which takes up to twice as
-/// many. Where the free memory isn't known, they are decoded.
+/// How many times the bytes that aren't UTF-8 their text takes while it is made: it may be twice as long, and it
+/// grows from a buffer as long as the bytes.
+const DECODED_COPIES: u64 = 3;
+
+/// Fails when `len` bytes that aren't UTF-8 don't leave the memory for their text. Where the free memory isn't
+/// known, they are decoded.
 fn room_to_decode(len: u64) -> Result<(), SvgError> {
-    let needed = len.saturating_mul(2).saturating_add(SPARE_MEMORY);
+    let needed = len.saturating_mul(DECODED_COPIES).saturating_add(SPARE_MEMORY);
     if free_memory().is_some_and(|free| free < needed) { Err(SvgError::NoMemory) } else { Ok(()) }
 }
 
@@ -345,7 +349,7 @@ mod tests {
     #[test]
     fn long_text_that_is_not_utf_8_needs_memory_to_decode() {
         let decodes = |free: Option<u64>| with_free(free, None, || room_to_decode(MAX_SVGZ + 1).is_ok());
-        let needed = SPARE_MEMORY + 2 * (MAX_SVGZ + 1);
+        let needed = SPARE_MEMORY + 3 * (MAX_SVGZ + 1);
         assert_eq!([Some(needed), Some(needed - 1), None].map(decodes), [true, false, true]);
     }
 

@@ -9,7 +9,7 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    ActivateOn, Bind, CollectionEvent, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _,
+    ActivateOn, Bind, CollectionEvent, ColumnSpec, Entry, FieldLayout, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _,
     ShowContainer as _, Sizing, SpaceAction, TooltipSpec, WrapWidth, announce,
 };
 use craft::ui::dialog::Dialog;
@@ -532,9 +532,8 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
             studio.metric_link_source_kind = Some(wide_select(ui, tr("Source metric"), &source, &entries).unwrap_or(source));
         });
         field_pair(ui, "metric-link-amounts", |ui| {
-            field_cell(ui, "scale", |ui| {
-                let label = tr("Scale");
-                Text::new(label).show(ui);
+            let label = tr("Scale");
+            Field::new(label).layout(FieldLayout::Above).show(ui, |ui, _| {
                 let mut scale = Some(studio.metric_link_scale.unwrap_or(1.0));
                 // A step is a twentieth; a typed scale keeps its decimals.
                 let field = NumberField::new(label, Bind::bound(&mut scale)).range(-100.0..=100.0).step(0.05);
@@ -542,8 +541,9 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
                 // An emptied field keeps the scale.
                 studio.metric_link_scale = scale.or(studio.metric_link_scale);
             });
-            field_cell(ui, "offset", |ui| {
-                captioned_number(ui, tr("Offset"), &mut studio.metric_link_offset, -16000..=16000);
+            let label = tr("Offset");
+            Field::new(label).layout(FieldLayout::Above).show(ui, |ui, _| {
+                number_field(ui, label, &mut studio.metric_link_offset, -16000..=16000);
             });
         });
         list_row(ui, "metric-link-buttons", |ui| {
@@ -4381,12 +4381,22 @@ mod tests {
         let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
         assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 });
         assert_eq!(studio.features.glyph_metric_links.len(), 1);
+        for (field, value) in [("Scale", "1.5"), ("Offset", "20")] {
+            panel.click_role(field, craft::ui::contract::Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(value);
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        }
+        panel.click("Set metric link");
+        panel.frame();
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
+        assert_eq!(studio.features.glyph_metrics[&'B'].advance, 920, "1.5 times the advance of A, plus 20");
         panel.click("Update linked metrics");
         panel.frame();
         font_action(&mut panel, "Save Settings");
         let saved = panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned().ok_or("Missing saved settings")?;
         let reopened: Studio = serde_json::from_value(saved).map_err(|error| error.to_string())?;
-        assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 600);
+        assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 920);
         assert_eq!(reopened.features.glyph_metric_links, studio.features.glyph_metric_links);
         Ok(())
     }

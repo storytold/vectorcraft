@@ -2,9 +2,9 @@
 
 use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
 
-use super::budget::{self, Cost, MAX_COPIED_STYLES, MAX_RULE_TESTS, MAX_SELECTOR_TESTS, MAX_WALKED};
+use super::budget::{self, Cost, MAX_COPIED_STYLES, MAX_RULE_TESTS, MAX_SELECTOR_TESTS, MAX_WALKED, STYLE_COPIES};
 use super::*;
-use crate::chunks::{reading, with_at_least, with_chunks_of};
+use crate::chunks::{WRITTEN_COPIES, reading, with_at_least, with_chunks_of};
 
 fn svg(body: &str) -> String {
     format!(r#"<svg xmlns="{SVG_NS}" width="10" height="10">{body}</svg>"#)
@@ -44,6 +44,15 @@ fn what_an_svg_may_cost_grows_with_its_chunks() {
     // What is in memory already needs no more of it.
     let image = || converted.conversions_after(converted, None).is_ok();
     assert!(with_at_least(2, || reading("<svg/>", || with_free(Some(SPARE_MEMORY), None, image))));
+}
+
+#[test]
+fn copied_styles_past_one_chunk_need_the_memory_they_take() {
+    let styles = Cost { bytes: MAX_COPIED_STYLES + 1, ..Cost::default() };
+    let fits =
+        |free: u64| with_at_least(2, || reading("<svg/>", || with_free(Some(SPARE_MEMORY + free), None, || styles.conversions_within(None).is_ok())));
+    let needed = STYLE_COPIES * styles.bytes;
+    assert_eq!((fits(needed), fits(needed - 1)), (true, false));
 }
 
 /// The elements written in an SVG don't count against it, however many there are. usvg reads them all.
@@ -173,6 +182,54 @@ fn an_import_short_of_room_runs_again_once_linked_files_make_some() {
     }
 }
 
+/// The first result stands when a linked file, shown by an image or a `<use>`, can't be read for the second.
+#[test]
+fn a_linked_file_gone_before_the_second_run_stays_in_the_result() {
+    use std::sync::Mutex;
+
+    let linked = svg(r#"<g id="art"><rect width="1" height="1"/></g>"#);
+    let main = svg(r##"<use href="a.svg#art"/><use href="b.svg#art"/><image href="c.svg" width="1" height="1"/>"##);
+    let imported = |gone: &str| {
+        let reads = Mutex::new(vec![]);
+        let read = |path: &str| {
+            let name = std::path::Path::new(path).file_name()?.to_string_lossy().into_owned();
+            let mut reads = reads.lock().unwrap();
+            if reads.is_empty() {
+                crate::chunks::note_short(1, 1);
+            }
+            let is_gone = name == gone && reads.contains(&name);
+            reads.push(name);
+            (!is_gone).then(|| (linked.clone().into_bytes(), vectorcraft_doc::LinkInfo::new(path)))
+        };
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+        let import = || crate::import::import(&main, &opts, MAX_NODES);
+        let (doc, warnings) = with_free(Some(u64::MAX), None, || with_chunks_of(main.len() as u64, u64::MAX, import)).unwrap();
+        let mut shapes = 0;
+        doc.walk(|n| shapes += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        (reads.into_inner().unwrap().len(), shapes, warnings)
+    };
+    for gone in ["", "b.svg", "c.svg"] {
+        assert_eq!(imported(gone), (6, 3, vec![]), "{gone}");
+    }
+}
+
+/// Hidden art left out as the values it inherits are past one chunk's limit comes in once a linked file makes room.
+#[test]
+fn hidden_art_that_inherits_much_comes_in_with_the_room_of_linked_files() {
+    let long = format!("0.5{}", "0".repeat(1997));
+    let hidden = r#"<svg display="none" opacity="inherit"><rect width="9" height="9"/></svg>"#.repeat(600);
+    let main = svg(&format!(r#"<g opacity="{long}">{hidden}</g><image href="a.svg" width="1" height="1"/>"#));
+    let linked = svg(&format!(r#"<rect width="1" height="1"/><!--{}-->"#, " ".repeat(main.len())));
+    let warnings = |chunk: usize| {
+        let read = |path: &str| Some((linked.clone().into_bytes(), vectorcraft_doc::LinkInfo::new(path)));
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+        let import = || crate::import::import(&main, &opts, MAX_NODES);
+        with_free(Some(u64::MAX), None, || with_chunks_of(chunk as u64, u64::MAX, import)).unwrap().1
+    };
+    assert_eq!(warnings(usize::MAX), ["hidden art was left out: the styles it inherits are too long"]);
+    assert!(warnings(main.len()).is_empty());
+}
+
 /// An image that links to the imported SVG adds nothing when only the folder of that SVG is known. Another file
 /// with the same text does.
 #[test]
@@ -226,7 +283,8 @@ fn inherited_values_past_one_chunk_need_free_memory() {
     let room = |chunks: u64, free: u64| with_at_least(chunks, || reading("<svg/>", || with_free(Some(free), None, super::prepass::inherited_room)));
     let one = room(1, 0);
     assert_eq!(one, 1 << 20);
-    assert_eq!([room(2, 0), room(2, SPARE_MEMORY + one as u64 + 5), room(2, u64::MAX)], [one, one + 5, 2 * one]);
+    let some_more = SPARE_MEMORY + WRITTEN_COPIES * (one as u64 + 5);
+    assert_eq!([room(2, 0), room(2, some_more), room(2, u64::MAX)], [one, one + 5, 2 * one]);
 }
 
 #[test]

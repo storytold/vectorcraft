@@ -38,6 +38,7 @@ use super::files::{self, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT, identity, is
 use super::layers::INKSCAPE;
 use super::prepass::{styles_room_after, without_sheets};
 use super::{DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, SVG_NS, Source, Texts, foreign_object, roxmltree};
+use crate::chunks::FileCredit;
 use crate::{ImportOptions, SvgError, chunks, fnv1a, xml_escape};
 use loops::{Graph, MAX_STEPS, Way, most_links};
 
@@ -552,8 +553,14 @@ struct File {
     ids: HashMap<String, usize>,
     /// The elements copied.
     taken: HashSet<usize>,
+    /// Those of them that nothing draws, copied for the warning about HTML content: a link to an image file is
+    /// written as [`files::NO_IMAGE`], so that the file isn't read.
+    without_image: HashSet<usize>,
     /// The elements around those, copied for what they pass on.
     around: HashSet<usize>,
+    /// What the file adds to the limits, until a `<use>` shows something of it. One that finds nothing in it
+    /// takes that back.
+    length: Option<chunks::FileLength>,
 }
 
 impl File {
@@ -568,7 +575,9 @@ impl File {
             elements: vec![],
             ids: HashMap::new(),
             taken: HashSet::new(),
+            without_image: HashSet::new(),
             around: HashSet::new(),
+            length: None,
         };
         let mut places: HashMap<roxmltree::NodeId, usize> = HashMap::new();
         let mut switches = HashMap::new();
@@ -643,6 +652,12 @@ impl File {
     fn resources(&self, attributes: &[(String, String)]) -> BTreeSet<usize> {
         let values = attributes.iter().filter(|(name, _)| PAINTED.contains(&name.as_str())).map(|(_, value)| value);
         values.flat_map(|value| url_ids(value).filter_map(move |id| self.ids.get(value.get(id)?).copied())).collect()
+    }
+
+    /// The element that a `<use>` shows by the fragment `id`.
+    fn usable(&self, id: &str) -> Option<usize> {
+        let element = *self.ids.get(id).or_else(|| self.ids.get(percent_decoded(id).as_str()))?;
+        self.elements.get(element)?.can_be_used().then_some(element)
     }
 
     /// The elements `element` links to in this file, each with whether that is a `<use>` showing it.
@@ -758,9 +773,18 @@ impl<'o> Art<'o> {
         let path_on_disk = target(path, folder).1?;
         let link = resolve_link(base, path);
         let at = self.file(&path_on_disk, link)?;
-        let file = self.files.get(at)?;
-        let element = *file.ids.get(id).or_else(|| file.ids.get(percent_decoded(id).as_str()))?;
-        file.elements.get(element)?.can_be_used().then_some((at, element))
+        let file = self.files.get_mut(at)?;
+        let Some(element) = file.usable(id) else {
+            // A file that nothing is shown of adds nothing to the limits.
+            if let Some(length) = &file.length {
+                length.take_back();
+            }
+            return None;
+        };
+        if let Some(length) = file.length.take() {
+            length.count();
+        }
+        Some((at, element))
     }
 
     /// Is the file at `path`, with [`identity`] `id`, the imported SVG's own? Another path to it in another
@@ -839,7 +863,7 @@ impl<'o> Art<'o> {
             Cow::Borrowed(_) => None,
             Cow::Owned(text) => Some(super::parse(text).ok()?),
         };
-        let (file, made) = File::of(path, link, edited.as_ref().unwrap_or(&xml));
+        let (mut file, made) = File::of(path, link, edited.as_ref().unwrap_or(&xml));
         let more = made.saturating_sub(size) as u64;
         let growth = made.max(text.len()).max(svg.len()).max(flat.len()).saturating_sub(size) as u64;
         let peak = self.before.read.text.saturating_add(growth);
@@ -858,8 +882,8 @@ impl<'o> Art<'o> {
             if let Some(credit) = credit {
                 credit.mark_counted();
             }
-        } else if let Some(credit) = credit {
-            credit.keep();
+        } else {
+            file.length = credit.map(FileCredit::keep_for_now);
         }
         Some(file)
     }
@@ -915,15 +939,17 @@ impl<'o> Art<'o> {
     }
 
     /// Take the elements `todo` with what they hold and link to in their own files. Their links to other files
-    /// aren't followed, as nothing shows them.
-    fn take_unfollowed(&mut self, mut todo: Vec<Place>, around: &mut HashSet<Place>) {
+    /// aren't followed, as nothing shows them. Those copied only `for_html` don't link to their images either.
+    fn take_unfollowed(&mut self, mut todo: Vec<Place>, for_html: bool, around: &mut HashSet<Place>) {
         let mut seen = HashSet::new();
         while let Some(place) = todo.pop() {
             if !seen.insert(place) {
                 continue;
             }
             let Some(file) = self.files.get_mut(place.0) else { continue };
-            file.taken.insert(place.1);
+            if file.taken.insert(place.1) && for_html {
+                file.without_image.insert(place.1);
+            }
             self.take_around(place, around, &mut todo);
             let Some((file, element)) = self.element(place).filter(|(_, element)| !element.rejected || element.for_html) else { continue };
             for part in &element.parts {
@@ -934,6 +960,21 @@ impl<'o> Art<'o> {
                 }
             }
             todo.extend(file.linked(element).into_iter().map(|(n, _)| (place.0, n)));
+        }
+    }
+
+    /// Write the image links of the elements `todo`, which `<use>`s show, and of what those show, also when
+    /// they were copied for the warning about HTML content.
+    fn keep_images(&mut self, mut todo: Vec<Place>) {
+        let mut around = HashSet::new();
+        while let Some(place) = todo.pop() {
+            if !self.files.get_mut(place.0).is_some_and(|file| file.without_image.remove(&place.1)) {
+                continue;
+            }
+            self.take_around(place, &mut around, &mut todo);
+            let (shown, undisplayed) = self.near(place);
+            todo.extend(shown);
+            todo.extend(undisplayed);
         }
     }
 
@@ -977,9 +1018,10 @@ impl<'o> Art<'o> {
         let mut next = self.take_own(own.xml.root_element(), own);
         let mut seen = HashSet::new();
         let mut around = HashSet::new();
-        // Copied without following their links to other files: art that isn't displayed, or is only for the
-        // warning about HTML content.
+        // Copied without following their links to other files: art that isn't displayed, and art that is only
+        // for the warning about HTML content.
         let mut unfollowed = vec![];
+        let mut for_html = vec![];
         for depth in 1..=MAX_FILE_DEPTH {
             // The last depth reads no more files. Its links to elements taken anyway are followed.
             self.stopped |= depth == MAX_FILE_DEPTH;
@@ -1000,7 +1042,7 @@ impl<'o> Art<'o> {
                 let (shown, undisplayed) = self.near(place);
                 todo.extend(shown.into_iter().filter(|to| !seen.contains(to)));
                 unfollowed.extend(undisplayed);
-                unfollowed.extend(self.for_html(place));
+                for_html.extend(self.for_html(place));
                 self.take_around(place, &mut around, &mut todo);
                 if let Some(to) = self.follow(place) {
                     self.uses.insert(place, to);
@@ -1009,13 +1051,16 @@ impl<'o> Art<'o> {
             }
         }
         // First, as a link at the last depth may lead to art copied here.
-        self.take_unfollowed(unfollowed, &mut around);
+        self.take_unfollowed(unfollowed, false, &mut around);
+        // Last, as the images of what is copied anyway are kept.
+        self.take_unfollowed(for_html, true, &mut around);
         let mut uses = std::mem::take(&mut self.uses);
         uses.retain(|_, to| self.is_taken(*to, own));
         self.uses = uses;
         let mut links = std::mem::take(&mut own.links);
         links.retain(|link| self.is_taken(link.to, own));
         own.links = links;
+        self.keep_images(self.uses.values().copied().chain(own.links.iter().map(|link| link.to)).collect());
     }
 
     /// Follow the external links shown by `start`, returning the elements to visit in other files.
@@ -1262,7 +1307,11 @@ impl<'o> Art<'o> {
         if let Some(id) = link.strip_prefix('#') {
             return format!("#{}", self.id_in(place.0, id)).into();
         }
-        file.and_then(|file| file.image(element, link)).map_or(link.into(), Cow::Owned)
+        match file.and_then(|file| Some((file, file.image(element, link)?))) {
+            Some((file, _)) if file.without_image.contains(&place.1) => files::NO_IMAGE.into(),
+            Some((_, image)) => image.into(),
+            None => link.into(),
+        }
     }
 
     /// The links the images copied are written with.
@@ -1272,7 +1321,7 @@ impl<'o> Art<'o> {
             let (_, link) = element.attributes.iter().find(|(name, _)| name == "href")?;
             file.image(element, link)
         };
-        self.files.iter().flat_map(|file| file.taken.iter().filter_map(move |n| image(file, n))).collect()
+        self.files.iter().flat_map(|file| file.taken.difference(&file.without_image).filter_map(move |n| image(file, n))).collect()
     }
 }
 
@@ -1333,6 +1382,25 @@ mod tests {
                 assert!(chunks::add_file(own, svg.as_bytes()).is_none(), "an image link to it adds nothing either");
             });
         });
+    }
+
+    /// A file adds chunks once a `<use>` shows something of it. A link to nothing in it adds none.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_file_adds_no_chunks_until_something_of_it_is_shown() {
+        use vectorcraft_doc::source::with_free;
+
+        let svg = format!(r#"<svg xmlns="{SVG_NS}"><rect id="art" width="1" height="1"/></svg>"#);
+        for bytes in [svg.clone().into_bytes(), crate::compress(&svg)] {
+            let read = |path: &str| Some((bytes.clone(), LinkInfo::new(path)));
+            let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+            let find = || {
+                let mut art = Art::new("", &opts);
+                ["a.svg#gone", "a.svg#gone", "a.svg#art", "a.svg#gone"].map(|link| (art.find(link, None).is_some(), chunks::most(1)))
+            };
+            let found = with_free(Some(u64::MAX), None, || chunks::with_chunks_of(svg.len() as u64, u64::MAX, || chunks::reading("<svg/>", find)));
+            assert_eq!(found, [(false, 1), (false, 1), (true, 2), (false, 2)]);
+        }
     }
 
     #[test]

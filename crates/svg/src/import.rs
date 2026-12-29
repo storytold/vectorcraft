@@ -4,7 +4,8 @@ use craft_svg::tree::usvg;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2, shapes};
 use craft_svg::tree::usvg::roxmltree;
@@ -15,7 +16,7 @@ use vectorcraft_doc::{
 };
 
 use crate::export::{KnockoutMark, Reuse};
-use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, SvgError, chunks, fnv1a};
+use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, ReadFile, SvgError, chunks, fnv1a};
 use css::XNode;
 use text::TextSlots;
 
@@ -65,6 +66,7 @@ mod css;
 mod css_transform;
 mod depth;
 mod files;
+mod filter_budget;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
@@ -262,7 +264,7 @@ pub(crate) fn import_finding(
 ) -> Result<Imported, SvgError> {
     let own = opts.file.map(files::identity);
     let with_art = chunks::reading_file(svg, own.clone(), || {
-        chunks::with_room_of_files(|| {
+        with_linked_files(opts, |opts| {
             let (joined, before) = linked_uses::joined(svg, opts).ok_or(())?;
             import_after(before, &joined, opts, max_nodes, wanted, sizing).map_err(|_| ())
         })
@@ -272,8 +274,37 @@ pub(crate) fn import_finding(
     }
     // The files whose art doesn't come in add no chunks.
     chunks::reading_file(svg, own, || {
-        chunks::with_room_of_files(|| import_after(linked_uses::Before::of(svg, opts), svg, opts, max_nodes, wanted, sizing))
+        with_linked_files(opts, |opts| import_after(linked_uses::Before::of(svg, opts), svg, opts, max_nodes, wanted, sizing))
     })
+}
+
+/// [`chunks::with_room_of_files`] for `import`, which reads the linked files with the options it is given. A
+/// second result stands only when each linked file read before could be read again, it has no more placeholders
+/// than the first, and there was the memory for the images and filters that the first has.
+fn with_linked_files<E>(opts: &ImportOptions, import: impl Fn(&ImportOptions) -> Result<Imported, E>) -> Result<Imported, E> {
+    let (known, is_gone) = (Mutex::new(HashSet::new()), AtomicBool::new(false));
+    let read = |path: &str| {
+        let file = opts.read.and_then(|read| read(path));
+        // One larger than the caller reads comes without bytes.
+        let is_read = file.as_ref().is_some_and(|(bytes, link)| !bytes.is_empty() || link.size.is_none_or(|size| size == 0));
+        if let Ok(mut known) = known.lock() {
+            if is_read {
+                known.insert(path.to_string());
+            } else if known.contains(path) {
+                is_gone.store(true, Ordering::Relaxed);
+            }
+        }
+        file
+    };
+    let noting: ReadFile = &read;
+    let opts = ImportOptions { folder: opts.folder, file: opts.file, read: opts.read.map(|_| noting) };
+    let short_of_memory = [files::NO_MEMORY.to_string(), filter_budget::Past::Memory.warning()];
+    let has_lost = |first: &Imported, second: &Imported| {
+        is_gone.load(Ordering::Relaxed)
+            || second.placeholders.len() > first.placeholders.len()
+            || short_of_memory.iter().any(|note| second.warnings.contains(note) && !first.warnings.contains(note))
+    };
+    chunks::with_room_of_files(|| import(&opts), has_lost)
 }
 
 /// [`import_finding`] of SVG text `svg`, whose links to art in other files aren't read: `before` is what
@@ -362,6 +393,8 @@ fn import_after(
     files.note_outside(read.input_text(), None, reuse.outside);
     files.spent_by_svg(spent, reuse.into_images(once));
     let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
+    // usvg reads the text into an XML tree of its own beside the one here.
+    chunks::need_tree(&src)?;
     let tree = {
         let opt = usvg::Options {
             dpi: units.dpi as f32,
@@ -404,6 +437,7 @@ fn import_after(
         pattern_suffixes: HashMap::new(),
         filter_metadata: Arc::new(fx::filter_metadata(&xml, &scan.markers)),
         filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
+        filter_budget: filter_budget::FilterBudget::default(),
         files,
         image_keys: HashMap::new(),
         hidden_images: BTreeMap::new(),
@@ -665,6 +699,8 @@ struct Importer {
     filter_metadata: Arc<fx::RecordedFilters>,
     /// Each `<filter>` element as written, by id ([`fx::sources`]).
     filter_sources: HashMap<String, fx::Source>,
+    /// What the filters that the objects made so far keep hold.
+    filter_budget: filter_budget::FilterBudget,
     /// The files `<image>` elements link to.
     files: files::Files,
     /// The image key of each raster image usvg got, by the address of its bytes, with the bytes

@@ -341,30 +341,43 @@ pub(crate) struct PendingStroke {
     pub(crate) art: NodeId,
 }
 
-/// How a selection holds a stroke's art.
-enum StrokeSelection {
-    Alone,
-    WithOthers,
-    Unselected,
+/// What a selection holds of a stroke's art.
+#[derive(Clone, Default)]
+struct StrokeSelection {
+    /// The selected objects that are the stroke's art or that hold it.
+    held: Vec<NodeId>,
+    /// Whether it has an object other than the stroke's art.
+    others: bool,
 }
 
 /// The selection of the newest recorded stroke before a command ran.
 pub(crate) struct StrokeSelectionSnapshot {
     doc_uid: u64,
     entry: u64,
-    /// The stroke's art and the groups and layer it is in.
+    /// The stroke's art.
+    art: NodeId,
+    /// The layer and the groups the stroke's art is in, from the outermost, then the art.
     holders: Vec<NodeId>,
     selection: StrokeSelection,
-    /// Whether recalling each saved selection, by its name, selects the stroke.
-    saved: HashMap<String, bool>,
+    /// What recalling each saved selection, by its name, selects.
+    saved: HashMap<String, StrokeSelection>,
 }
 
 /// What the steps of a batch so far left selected, and saved, of the stroke.
 struct StrokePick {
-    /// Whether the selection holds the stroke.
-    selected: bool,
+    selection: StrokeSelection,
+    /// Whether no step replaced the selection the batch started with.
+    carried: bool,
     /// [`StrokeSelectionSnapshot::saved`] now.
-    saved: HashMap<String, bool>,
+    saved: HashMap<String, StrokeSelection>,
+}
+
+impl StrokePick {
+    /// Follows a step that replaces the selection with `selection`.
+    fn replace(&mut self, selection: StrokeSelection) {
+        self.selection = selection;
+        self.carried = false;
+    }
 }
 
 impl StrokeSelectionSnapshot {
@@ -372,28 +385,30 @@ impl StrokeSelectionSnapshot {
     pub(crate) fn capture(st: &crate::DocState, doc: &Document, selection: &Selection) -> Option<Self> {
         let stroke = st.pending_stroke.as_ref().filter(|stroke| st.action_studio.is_newest_entry(stroke.entry))?;
         let holders = doc.ancestry(stroke.art)?;
-        let selection = if selection.objects == [stroke.art] {
-            StrokeSelection::Alone
-        } else if selection.contains_object(doc, stroke.art) {
-            StrokeSelection::WithOthers
-        } else {
-            StrokeSelection::Unselected
+        let selection = StrokeSelection {
+            held: holders.iter().copied().filter(|id| selection.contains(*id)).collect(),
+            others: selection.objects.iter().any(|id| *id != stroke.art),
         };
         let mut saved = HashMap::new();
         if !doc.saved_selections.is_empty() {
             // Recall leaves out locked and hidden objects, and finds the first selection of a name.
             let locks = doc.locked_artboards();
-            let picked: Vec<NodeId> = holders.iter().copied().filter(|id| super::select::is_selectable(doc, st.isolation, &locks, *id)).collect();
+            let selectable = |id: NodeId| super::select::is_selectable(doc, st.isolation, &locks, id);
+            let picked: Vec<NodeId> = holders.iter().copied().filter(|id| selectable(*id)).collect();
             for set in doc.saved_selections.iter() {
-                saved.entry(set.name.clone()).or_insert_with(|| set.objects.iter().any(|id| picked.contains(id)));
+                saved.entry(set.name.clone()).or_insert_with(|| StrokeSelection {
+                    held: picked.iter().copied().filter(|id| set.objects.contains(id)).collect(),
+                    others: set.objects.iter().any(|id| *id != stroke.art && selectable(*id)),
+                });
             }
         }
-        Some(Self { doc_uid: st.uid, entry: stroke.entry, holders, selection, saved })
+        Some(Self { doc_uid: st.uid, entry: stroke.entry, art: stroke.art, holders, selection, saved })
     }
 
     /// Return the stroke's entry if the command ran on it and it is still the newest entry.
     pub(crate) fn entry_for(self, st: &crate::DocState, command: &str, params: &Value) -> Option<u64> {
-        let drops_target = matches!(self.selection, StrokeSelection::WithOthers) && merges_only_with_selection(command, params);
+        let with_others = !self.selection.held.is_empty() && self.selection.others;
+        let drops_target = with_others && merges_only_with_selection(command, params);
         let ran_on = !drops_target && self.targeted_by(command, params);
         (ran_on && self.doc_uid == st.uid && st.action_studio.is_newest_entry(self.entry)).then_some(self.entry)
     }
@@ -402,53 +417,101 @@ impl StrokeSelectionSnapshot {
     /// `ids` or a numeric `id` ran on those objects, whatever was selected, and one with
     /// `defaultsOnly` ran on none.
     fn targeted_by(&self, command: &str, params: &Value) -> bool {
-        let selected = !matches!(self.selection, StrokeSelection::Unselected);
         if command == "command.batch" {
-            self.batch_runs_on(params, &mut StrokePick { selected, saved: self.saved.clone() })
+            self.batch_runs_on(params, &mut StrokePick { selection: self.selection.clone(), carried: true, saved: self.saved.clone() })
         } else {
-            self.runs_on(params, selected)
+            self.runs_on(params, !self.selection.held.is_empty())
         }
     }
 
     /// Does a command with `params` run on the stroke, which the selection holds when `selected`?
     fn runs_on(&self, params: &Value, selected: bool) -> bool {
-        !super::paint::asks_defaults_only(params) && self.names(params).unwrap_or(selected)
+        !super::paint::asks_defaults_only(params) && named_ids(params).map_or(selected, |ids| self.holders.iter().any(|id| names(ids, *id)))
     }
 
-    /// Whether the `ids` or the numeric `id` of `params` name the stroke. `None` without either.
-    fn names(&self, params: &Value) -> Option<bool> {
-        let holds = |id: &Value| id.as_u64().is_some_and(|id| self.holders.contains(&NodeId(id)));
-        match (&params["ids"], &params["id"]) {
-            (Value::Array(ids), _) => Some(ids.iter().any(holds)),
-            (_, id @ Value::Number(_)) => Some(holds(id)),
-            _ => None,
+    /// What a selection of the objects `ids` holds of the stroke.
+    fn held_by(&self, ids: &[Value]) -> StrokeSelection {
+        StrokeSelection {
+            held: self.holders.iter().copied().filter(|holder| names(ids, *holder)).collect(),
+            others: ids.iter().any(|id| id.as_u64() != Some(self.art.0)),
         }
     }
 
     /// Does a step of the batch `params` run on the stroke? A step that picks objects runs on none: it only changes
-    /// `pick`, whether the selection holds the stroke, for the steps after it. A `select.all` or `select.none` needs
+    /// `pick`, what the selection holds of the stroke, for the steps after it. A `select.all` or `select.none` needs
     /// no stroke selected at playback, and neither do the steps that act on what it leaves selected.
     fn batch_runs_on(&self, params: &Value, pick: &mut StrokePick) -> bool {
         steps_of(params).any(|(command, params)| {
-            let named = self.names(params);
-            match command {
-                "command.batch" => return self.batch_runs_on(params, pick),
-                "select.set" => pick.selected = named == Some(true),
-                "select.recall" => pick.selected = params["name"].as_str().is_some_and(|name| pick.saved.get(name) == Some(&true)),
-                "select.save" => {
-                    if let Some(name) = params["name"].as_str().and_then(SavedSelection::clean_name) {
-                        pick.saved.insert(name, pick.selected);
-                    }
-                    return self.runs_on(params, pick.selected);
-                }
-                "select.remove" if named.is_some() => {}
-                _ if replaces_selection(command, params) => pick.selected = false,
-                _ if command.starts_with("select.") && named.is_some() => pick.selected |= named == Some(true),
-                _ => return self.runs_on(params, pick.selected),
+            if command == "command.batch" {
+                return self.batch_runs_on(params, pick);
             }
-            false
+            if self.picks(command, params, pick) {
+                return false;
+            }
+            // A step that merges only with the selection may merge with the other objects a step before it picked.
+            let merges_with_others = !pick.carried && pick.selection.others && merges_only_with_selection(command, params);
+            !merges_with_others && self.runs_on(params, !pick.selection.held.is_empty())
         })
     }
+
+    /// Changes `pick` as the step `command` with `params` changes the selection or a saved one. Returns whether the
+    /// step picks objects. An object other than the stroke that leaves the selection still counts as selected, so a
+    /// merge after that records no link: playback picks the objects again, with or without one.
+    fn picks(&self, command: &str, params: &Value, pick: &mut StrokePick) -> bool {
+        match (command, named_ids(params)) {
+            ("select.set", ids) => pick.replace(self.held_by(ids.unwrap_or_default())),
+            ("select.recall", _) => {
+                let recalled = params["name"].as_str().and_then(|name| pick.saved.get(name)).cloned();
+                pick.replace(recalled.unwrap_or_default());
+            }
+            ("select.save", _) => {
+                if let Some(name) = params["name"].as_str().and_then(SavedSelection::clean_name) {
+                    pick.saved.insert(name, pick.selection.clone());
+                }
+                return false;
+            }
+            ("select.remove", Some(ids)) => {
+                // A selected group leaves the selection when it is named, or when an object in it on the way to the
+                // stroke is. The objects in a named group stay when they are selected themselves.
+                let named = self.holders.iter().rposition(|id| names(ids, *id));
+                let kept = &self.holders[named.map_or(0, |last| last + 1)..];
+                pick.selection.held.retain(|id| kept.contains(id));
+            }
+            _ if replaces_selection(command, params) => pick.replace(StrokeSelection { held: Vec::new(), others: command == "select.all" }),
+            (_, Some(ids)) if command.starts_with("select.") => {
+                let named = self.held_by(ids);
+                pick.selection.others |= named.others;
+                let held = &mut pick.selection.held;
+                if command == "select.toggle" {
+                    // Each selected one leaves the selection, in the order given.
+                    for id in ids.iter().filter_map(Value::as_u64).map(NodeId).filter(|id| self.holders.contains(id)) {
+                        match held.iter().position(|selected| *selected == id) {
+                            Some(at) => _ = held.remove(at),
+                            None => held.push(id),
+                        }
+                    }
+                } else {
+                    held.extend(named.held);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The objects that the `ids` or the numeric `id` of `params` name. `None` without either.
+fn named_ids(params: &Value) -> Option<&[Value]> {
+    match (&params["ids"], &params["id"]) {
+        (Value::Array(ids), _) => Some(ids),
+        (_, id @ Value::Number(_)) => Some(std::slice::from_ref(id)),
+        _ => None,
+    }
+}
+
+/// Whether `ids` name the object `id`.
+fn names(ids: &[Value], id: NodeId) -> bool {
+    ids.iter().any(|named| named.as_u64() == Some(id.0))
 }
 
 /// Merging only with the selection needs the stroke picked alone so playback preserves the merge target.
