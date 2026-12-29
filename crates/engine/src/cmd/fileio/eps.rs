@@ -634,6 +634,8 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     };
     enc.warnings.retain(|warning| !warnings.contains(warning));
     enc.warnings.splice(..0, warnings);
+    // The file's type is always outlines or pixels, for Save as for Export.
+    enc.warnings.extend(crate::cmd::fonts::export_font_warnings(doc, &doc.layers, Some(&regions), super::export::HiddenArtwork::Omitted));
     enc.areas = Some(regions);
     Ok(enc)
 }

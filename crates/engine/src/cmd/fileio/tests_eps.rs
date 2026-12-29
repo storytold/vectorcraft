@@ -790,6 +790,50 @@ fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
     }
 }
 
+/// An EPS and a legacy .ai of outlines hold type in a missing font as outlines of the fallback font:
+/// Save and Export both say so, once. A legacy .ai that keeps the type names its font.
+#[test]
+fn saves_and_exports_of_outlined_type_name_a_missing_font_once() {
+    const FONT: &str = "No Such Outlined Family";
+    let mut s = session(400.0, 300.0, 1);
+    let create = json!({"x": 60, "y": 150, "text": "Ab", "size": 40, "font": FONT});
+    let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+    for (format, options, named) in
+        [("eps", json!({}), 1), ("ai", json!({"aiVersion": "7", "outlineText": true}), 1), ("ai", json!({"aiVersion": "7", "outlineText": false}), 0)]
+    {
+        let mut export = options.clone();
+        export["format"] = json!(format);
+        for (command, params) in [("document.export", export), ("file.saveCopy", json!({"format": format, "options": options}))] {
+            let r = s.execute(command, &params).unwrap();
+            let found = warnings(&r).iter().filter(|w| w.contains(FONT)).count();
+            assert_eq!(found, named, "{command} {params}: {:?}", warnings(&r));
+        }
+    }
+    // Type whose blurred image is left out, or that an effect moves off the artboard, isn't in the .ai file.
+    for (effect, params) in [("blur.gaussian", json!({"radius": 4})), ("distort.transform", json!({"moveH": 2000}))] {
+        s.execute("effect.apply", &json!({"id": id, "effect": effect, "params": params, "item": null})).unwrap();
+        let export = json!({"format": "ai", "aiVersion": "7", "outlineText": true, "transparentImages": "omit"});
+        let r = s.execute("document.export", &export).unwrap();
+        assert!(!warnings(&r).iter().any(|w| w.contains(FONT)), "{effect}: {r}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    let export = json!({"format": "ai", "aiVersion": "7", "outlineText": true, "hiddenObjects": "omit"});
+    let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 80, "width": 200, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.arrange.sendToBack", &json!({"ids": [rect]})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [id], "opacity": 0, "item": null})).unwrap();
+    let r = s.execute("document.export", &export).unwrap();
+    assert!(!warnings(&r).iter().any(|w| w.contains(FONT)), "type at zero opacity: {r}");
+
+    s.execute("object.clippingMask.make", &json!({"ids": [rect, id]})).unwrap();
+    let r = s.execute("document.export", &export).unwrap();
+    assert_eq!(warnings(&r).iter().filter(|w| w.contains(FONT)).count(), 1, "clipping type at zero opacity: {r}");
+
+    s.execute("transparency.set", &json!({"ids": [id], "opacity": 100, "item": null})).unwrap();
+    s.execute("object.hide", &json!({"ids": [id]})).unwrap();
+    let r = s.execute("document.export", &export).unwrap();
+    assert_eq!(warnings(&r).iter().filter(|w| w.contains(FONT)).count(), 1, "hidden clipping type: {r}");
+}
+
 /// A canceled export stops looking for see-through images.
 #[test]
 fn a_canceled_export_stops_at_the_images() {

@@ -394,13 +394,14 @@ fn encode_flattening(
     // Outlines and embedded fonts use the fallback font. Check the source while it still
     // contains type that the raster preparation turns into images. A chosen artboard's file shows
     // only the type of the art over it: an image that reaches the artboard with nothing but its
-    // padding shows none.
-    let font_warnings = if opts.outline_text || opts.embed_fonts {
+    // padding shows none. Without those options only type the writer can't keep as text uses the
+    // fallback font, so the check waits for the files.
+    let font_warnings = |written: &vectorcraft_svg::WrittenType| {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
-        crate::cmd::fonts::export_font_warnings(doc, &over.as_ref().unwrap_or(doc).layers, None, hidden)
-    } else {
-        Vec::new()
+        let written = (!opts.outline_text && !opts.embed_fonts).then_some(written);
+        crate::cmd::fonts::svg_font_warnings(doc, &over.as_ref().unwrap_or(doc).layers, hidden, !filters, written)
     };
+    let mut written_type = vectorcraft_svg::WrittenType::default();
     let source = doc;
     let doc = flat.as_ref().unwrap_or(source);
     // One renderer measures the art over every artboard: each 3D solid is built once.
@@ -444,6 +445,7 @@ fn encode_flattening(
             }
         }
         enc.add_setting_notes(out.setting_notes);
+        written_type.add(out.written_type);
         enc.files.push((artboard, if compressed { vectorcraft_svg::compress_bytes(&bytes) } else { bytes }));
     }
     // The writer finds only the finished pixels of the raster effects made into images.
@@ -455,7 +457,7 @@ fn encode_flattening(
     if written_blend_loss.get() {
         enc.warnings.push(BLENDS_LOST.into());
     }
-    enc.warnings.extend(font_warnings);
+    enc.warnings.extend(font_warnings(&written_type));
     for warning in text_warnings {
         if !enc.warnings.contains(&warning) {
             enc.warnings.push(warning);

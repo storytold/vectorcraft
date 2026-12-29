@@ -922,6 +922,8 @@ struct Printed<'a> {
     in_effect: bool,
     /// Whether to skip opacity masks outside enclosing rasterized objects.
     omit_masks: bool,
+    /// Whether the output uses glyph outlines for every clipping region.
+    count_clip_fonts: bool,
     /// What applies around the object being walked, without its own effects.
     around: Around<'a>,
     /// [`PrintedArt::objects`], while the images are collected.
@@ -1167,6 +1169,7 @@ impl<'a> Printed<'a> {
             makes_image: None,
             in_effect: false,
             omit_masks: false,
+            count_clip_fonts: false,
             around: Around::default(),
             objects: HashSet::new(),
             pixels: ImagePixels::All,
@@ -1491,6 +1494,12 @@ impl<'a> Printed<'a> {
                 // A hidden clipping path still clips, with its type's glyph outlines.
                 let mask = n.clipping_path().filter(|_| *clip);
                 let hidden_clip = mask.filter(|c| !c.visible && self.hidden != HiddenArtwork::Included);
+                if self.count_clip_fonts
+                    && hidden_clip.is_none()
+                    && let Some(c) = mask
+                {
+                    self.clip_fonts(c);
+                }
                 if whole {
                     match (hidden_clip, mask) {
                         (Some(c), _) => self.clip_fonts(c),
@@ -2217,6 +2226,46 @@ impl<'a> Printed<'a> {
         self.fonts.extend(fonts);
     }
 
+    /// Adds the fonts of the type objects in `layers`, and in the symbols and patterns that the walk of
+    /// them showed, that aren't in `live`: a symbol's art keeps its ids where it is written.
+    fn lost_type(&mut self, layers: &[Arc<Node>], live: &HashSet<NodeId>) {
+        let d = self.d;
+        let hidden = matches!(self.hidden, HiddenArtwork::Included);
+        self.lost_type_fonts(layers, hidden, live);
+        let symbols: BTreeSet<String> =
+            self.symbols.iter().map(|(name, _)| name).chain(self.overridden.iter().map(|(name, ..)| name)).cloned().collect();
+        for name in &symbols {
+            if let Some(s) = self.boxes.symbol(name) {
+                self.lost_type_fonts(std::slice::from_ref(&s.art), hidden, live);
+            }
+        }
+        let patterns: BTreeSet<String> = self.patterns.iter().map(|(name, _)| name.clone()).collect();
+        for p in patterns.iter().filter_map(|name| d.pattern(name)) {
+            self.lost_type_fonts(&p.art, hidden, live);
+        }
+    }
+
+    /// Adds the fonts of the type objects in `nodes`, their groups, layers and enabled opacity masks,
+    /// that aren't in `live`, and those whose outlines clip them, hidden or not. Template layers
+    /// are left out, and other hidden objects unless `hidden`.
+    fn lost_type_fonts(&mut self, nodes: &[Arc<Node>], hidden: bool, live: &HashSet<NodeId>) {
+        for n in nodes.iter().filter(|n| (n.visible || hidden) && !n.is_template()) {
+            if let Some(clip) = n.clipping_path() {
+                self.clip_fonts(clip);
+            }
+            if !self.omit_masks
+                && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
+            {
+                self.lost_type_fonts(std::slice::from_ref(&mask.drawn_art()), hidden, live);
+            }
+            match &n.kind {
+                NodeKind::Text(t) if !live.contains(&n.id) => self.text_fonts(t),
+                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => self.lost_type_fonts(children, hidden, live),
+                _ => {}
+            }
+        }
+    }
+
     /// Adds the fonts of symbol `name`'s art, the first time it is shown.
     fn symbol(&mut self, name: &str) {
         if self.symbols.insert((name.to_string(), self.state()))
@@ -2935,10 +2984,52 @@ fn laid_out_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> DrawnRuns
 /// `hidden` names the hidden objects the export writes anyway: hidden layers alone, or every hidden
 /// object. Each warning is an entry of its own; none when every font draws its type.
 pub(super) fn export_font_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidden: HiddenArtwork) -> Vec<String> {
+    export_font_warnings_of(export_fonts(d, layers, areas, hidden, false))
+}
+
+/// The fonts that [`export_font_warnings`] counts.
+pub(super) fn export_fonts(
+    d: &Document,
+    layers: &[Arc<Node>],
+    areas: Option<&[Rect]>,
+    hidden: HiddenArtwork,
+    count_clip_fonts: bool,
+) -> BTreeSet<UsedFont> {
+    // The document's own composite fonts, also when it isn't the one in front.
+    let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&d.composite_fonts);
     let mut walk = Printed::new(d);
     walk.hidden = hidden;
+    walk.count_clip_fonts = count_clip_fonts;
     walk.children(layers, areas.map(PrintAreas::Sheet).as_ref());
-    export_font_warnings_of(walk.fonts)
+    walk.fonts
+}
+
+/// [`export_font_warnings`] for an SVG of `layers`, those of `d` before raster preparation. `tiny`:
+/// SVG Tiny, which holds no opacity masks. `written` is what the writer reports of the type of a file
+/// that keeps type as text, where only the fonts of type it holds as outlines or pixels count (live
+/// text names its font, which a reader draws when it has it): those the writer outlined type in,
+/// those no live text has, and those of the type objects that aren't live. `None`: every font counts.
+pub(super) fn svg_font_warnings(
+    d: &Document,
+    layers: &[Arc<Node>],
+    hidden: HiddenArtwork,
+    tiny: bool,
+    written: Option<&vectorcraft_svg::WrittenType>,
+) -> Vec<String> {
+    let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&d.composite_fonts);
+    let mut walk = Printed::new(d);
+    walk.hidden = hidden;
+    walk.omit_masks = tiny;
+    walk.children(layers, None);
+    let mut fonts = std::mem::take(&mut walk.fonts);
+    if let Some(written) = written {
+        walk.lost_type(layers, &written.live);
+        fonts.retain(|font| {
+            let face = (font.0.clone(), font.1.clone());
+            written.outlined_fonts.contains(&face) || !written.live_fonts.contains(&face) || walk.fonts.contains(font)
+        });
+    }
+    export_font_warnings_of(fonts)
 }
 
 /// The fonts that [`export_font_warnings`] counts for a PSD of `area`: the type of its merged image

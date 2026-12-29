@@ -2064,9 +2064,9 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
     {
         enc.warnings.push(w.into());
     }
-    // Formats that draw type: missing fonts come out in the fallback font. PSD, PDF and SVG
-    // check their own layer options (SVG warns only when it outlines or embeds fonts).
-    if (f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx") {
+    // Formats that draw type: missing fonts come out in the fallback font. The encoders of PSD, PDF,
+    // SVG, EPS and legacy .ai check the type they write themselves.
+    if (f.raster && f.id != "psd") || matches!(f.id, "emf" | "wmf" | "pict" | "hpgl" | "cmx") {
         let hidden = super::export::HiddenArtwork::Omitted;
         enc.warnings.extend(crate::cmd::fonts::export_font_warnings(doc, &doc.layers, enc.areas.as_deref(), hidden));
     }

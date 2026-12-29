@@ -289,20 +289,24 @@ impl Writer<'_> {
         let summed = || lay.glyphs.len().saturating_mul(2).saturating_sub(1).checked_ilog10().map_or(0, |d| d as u8 + 1);
         let scaled = stroke_scale(to_user).filter(|_| exact).map_or(0, |s| s.extra_decimals);
         let extra_decimals = if own.is_some() { summed().saturating_add(scaled) } else { 0 };
+        let painted = own.is_none() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         let chars = |w: &mut Self, n: &Node| {
             let saved = (w.stroke_first, w.exact_type, w.decimals);
             (w.stroke_first, w.exact_type) = (stroke_first, exact);
             w.decimals = w.decimals.saturating_add(extra_decimals);
             let carried = std::mem::replace(&mut w.carried, carried_faces(db, t));
+            // The patterns the type paints with can hold type of their own, written meanwhile.
+            let outer = std::mem::replace(&mut w.outlined_type, false);
             if outlined {
                 w.text_outlines(n, t, &lay);
             } else {
                 w.text(n, t, &lay);
             }
+            let as_outlines = std::mem::replace(&mut w.outlined_type, outer);
+            w.note_type(n.id, t, &lay, as_outlines, painted);
             w.carried = carried;
             (w.stroke_first, w.exact_type, w.decimals) = saved;
         };
-        let painted = own.is_none() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         // Live type with an inside or outside character stroke writes that stroke apart from the
         // text, in the group.
         let apart = !outlined && t.runs.iter().any(|r| aligned(&r.style));
@@ -366,6 +370,36 @@ impl Writer<'_> {
         self.anonymous = anonymous;
         self.depth -= 1;
         self.line("</g>");
+    }
+
+    /// Note in [`crate::WrittenType`] how `t`, the type of object `id` laid out as `lay`, was written:
+    /// its characters as outlines (`outlined`) or as live text, where the outlines of its glyphs can
+    /// still hold the fills and strokes of the object (`painted`) and strokes that aren't centered
+    /// ([`Self::aligned_char_strokes`]).
+    fn note_type(&mut self, id: NodeId, t: &TextObject, lay: &vectorcraft_text::TextLayout, outlined: bool, painted: bool) {
+        let drawn: BTreeSet<usize> = lay.glyphs.iter().map(|g| g.run).collect();
+        let written = &mut self.written_type;
+        let mut live = !outlined;
+        for (i, r) in t.runs.iter().enumerate().filter(|(_, r)| r.inline.is_none()) {
+            let (family, style) = (&r.style.font_family, &r.style.font_style);
+            if self.carried.iter().any(|(f, s, _)| f == family && s == style) {
+                continue;
+            }
+            let fonts = || {
+                let parts = FontDb::global().composite_fonts_for(family, &r.text);
+                parts.unwrap_or_else(|| vec![(family.clone(), style.clone())])
+            };
+            if !outlined {
+                written.live_fonts.extend(fonts());
+            }
+            if (outlined || painted || aligned(&r.style)) && drawn.contains(&i) {
+                written.outlined_fonts.extend(fonts());
+                live = false;
+            }
+        }
+        if live {
+            written.live.insert(id);
+        }
     }
 
     /// The warning for type `t`, laid out as `lay`, that must be written as outlines because it is
@@ -462,6 +496,7 @@ impl Writer<'_> {
         }
         let id = self.id_attr(n);
         self.note_outlined(n.id);
+        self.outlined_type = true;
         let a = self.attrs(&css::transparency(n));
         // Text outlined because SVG text can't draw it (bent glyphs, vertical type, ruby, effects on
         // a path and the like) names its text for screen readers and search; Convert to Outlines

@@ -434,8 +434,34 @@ pub struct Output {
     /// Notes on the options: one the export didn't apply or applied another way (an encoding, a
     /// font embedded whole).
     pub setting_notes: Vec<String>,
+    /// How the type was written.
+    pub written_type: WrittenType,
     /// The encoding [`Self::bytes`] writes.
     pub encoding: Encoding,
+}
+
+/// Which type an export keeps as text and which it writes as outlines. A font is a family and a
+/// style: a composite font counts as those of its parts that the type uses, and a font that only the
+/// document carries doesn't count.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WrittenType {
+    /// The type objects whose characters are live text and nothing else.
+    pub live: std::collections::HashSet<vectorcraft_doc::NodeId>,
+    /// The fonts of live text.
+    pub live_fonts: std::collections::BTreeSet<(String, String)>,
+    /// The fonts of the glyphs written as outlines, those that fills and strokes beside live text
+    /// paint included.
+    pub outlined_fonts: std::collections::BTreeSet<(String, String)>,
+}
+
+impl WrittenType {
+    /// Add the type of `other`, another file of the same document. An object is live when it is
+    /// live in one of the files.
+    pub fn add(&mut self, other: Self) {
+        self.live.extend(other.live);
+        self.live_fonts.extend(other.live_fonts);
+        self.outlined_fonts.extend(other.outlined_fonts);
+    }
 }
 
 impl Output {

@@ -278,6 +278,8 @@ fn write(
         art_reach: HashMap::new(),
         warnings: vec![],
         setting_notes: vec![],
+        written_type: crate::WrittenType::default(),
+        outlined_type: false,
         id_prefix,
         linked: Vec::new(),
         observe_image,
@@ -463,7 +465,8 @@ fn write(
     out.push_str("</svg>");
     out.push_str(nl);
     w.warn_converted_colors();
-    (Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }, w.names)
+    let output = Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type, encoding };
+    (output, w.names)
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
@@ -841,6 +844,10 @@ struct Writer<'a> {
     warnings: Vec<String>,
     /// Notes on how the options were applied (once each).
     setting_notes: Vec<String>,
+    /// How the type was written so far.
+    written_type: crate::WrittenType,
+    /// Whether the characters of the type object being written became outlines.
+    outlined_type: bool,
     /// Prepended to every id and class name ([`ObjectIds::Unique`]).
     id_prefix: &'a str,
     /// Image files the SVG links to ([`ImageMode::Link`]).
