@@ -787,9 +787,9 @@ fn one_point_brush_continuations_update_compound_path_selection() {
 }
 
 /// Average & Join refuses `ids` that list an open path with a closed one, with a compound path that has no
-/// open member, or with itself, and a closed path or an empty compound path alone, also with an open path
-/// selected, and changes nothing; it closes the open path when that is listed alone,
-/// or selected with the closed one.
+/// open member, with a group, or with itself, and a closed path or an empty compound path alone while an
+/// open path is selected. Nothing changes. It closes the open path when that is listed alone or selected
+/// with the closed one.
 #[test]
 fn average_join_refuses_ids_with_a_closed_or_repeated_path() {
     let mut s = session();
@@ -798,6 +798,7 @@ fn average_join_refuses_ids_with_a_closed_or_repeated_path() {
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let closed_compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
     let empty_compound = id_of(&s.execute("object.newGroup", &json!({"compound": true})).unwrap());
+    let group = id_of(&s.execute("object.newGroup", &json!({})).unwrap());
     let closed = open_path(&mut s, "M200 200 L240 200 L240 240 Z");
     let open = open_path(&mut s, "M0 0 L50 100 L100 10");
     let average_join = |s: &mut Session, ids: &[NodeId]| {
@@ -806,8 +807,16 @@ fn average_join_refuses_ids_with_a_closed_or_repeated_path() {
     };
     s.execute("select.set", &json!({"ids": [open.0]})).unwrap();
     let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
-    let refused: [&[NodeId]; _] =
-        [&[closed, open], &[open, closed], &[closed_compound, open], &[empty_compound, open], &[open, open], &[closed], &[empty_compound]];
+    let refused: [&[NodeId]; _] = [
+        &[closed, open],
+        &[open, closed],
+        &[closed_compound, open],
+        &[empty_compound, open],
+        &[group, open],
+        &[open, open],
+        &[closed],
+        &[empty_compound],
+    ];
     for ids in refused {
         assert!(average_join(&mut s, ids).is_err(), "{ids:?}");
         assert_eq!(s.doc().unwrap().doc, before, "{ids:?}: nothing changed");
