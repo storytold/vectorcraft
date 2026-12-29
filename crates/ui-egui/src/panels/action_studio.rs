@@ -2319,6 +2319,29 @@ mod tests {
     }
 
     #[test]
+    fn a_swatch_picked_for_an_entry_is_recorded_in_its_own_values() {
+        let ink = vectorcraft_color::Color::cmyk(0.1, 0.85, 0.35, 0.05);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "swatch.new", json!({ "name": "Ink", "color": crate::panels::color_json(&ink) }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "paint.setFill", json!({ "color": "#ff0000" }));
+        let mut app = crate::testing::windowed(app);
+        let fill_id = entry_ids(&app, "paint.setFill")[0];
+        open_color_editor(&mut app, fill_id);
+        let picker = app.color_dialogs.pickers.last().unwrap();
+        let (picker_id, index) = (picker.id, picker.view[0].2.iter().position(|swatch| swatch.name == "Ink").unwrap());
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, picker_id, "swatch", json!([0, index]))).unwrap();
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, picker_id));
+        crate::dialogs::color_picker::pump(&mut app, &ctx);
+        let st = app.session.active().unwrap();
+        let params = &st.action_studio.find_entry(fill_id).unwrap().params;
+        assert_eq!(color_value_of("paint.setFill", params, &st.doc), Some(ink));
+    }
+
+    #[test]
     fn effect_rows_offer_their_settings() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
