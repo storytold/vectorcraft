@@ -66,18 +66,19 @@ pub fn discard_own_paint(n: &mut Node, scope: PaintScope) -> Result<()> {
     Ok(())
 }
 
-/// Do the own fills or strokes of `n`, a live object of `d`, shape faces that a 3D effect on it or
-/// around it builds? The effects before the 3D effect read them there, and a group with the same fills
-/// and strokes in place of `n` does not draw them.
-pub(crate) fn reads_own_paint(d: &Document, n: &Node) -> bool {
+/// Do the own fills or strokes of live object `n` shape faces that a 3D effect on it or around it
+/// builds? The effects before the 3D effect read them there, and a group with the same fills and
+/// strokes in place of `n` does not draw them. `solid` tells that a 3D effect around `n`, a copy that
+/// `d` does not hold, builds faces from it.
+pub(crate) fn reads_own_paint(d: &Document, n: &Node, solid: bool) -> bool {
     use vectorcraft_render::effects::{builds_faces, in_faces};
-    may_read_own_paint(n) && (builds_faces(d, n) || in_faces(d, n.id))
+    may_read_own_paint(n) && (solid || builds_faces(d, n) || in_faces(d, n.id))
 }
 
 /// [`clear_own_paint`] for `n`, a blend or Intertwine group of `d` about to become a group, which would
 /// paint its members, unless the faces of a 3D effect follow that paint ([`reads_own_paint`]).
 pub fn drop_unused_paint(d: &Document, n: &mut Node) {
-    if !reads_own_paint(d, n) {
+    if !reads_own_paint(d, n, false) {
         clear_own_paint(n);
     }
 }

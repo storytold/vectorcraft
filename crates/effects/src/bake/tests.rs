@@ -1900,6 +1900,106 @@ fn placing_symbols_reaches_the_art_of_nested_instances() {
     assert!(near_rect(bounds(&out, 900), Rect::new(110.0, 140.0, 120.0, 150.0)), "{:?}", bounds(&out, 900));
 }
 
+#[test]
+fn face_readers_ignore_guide_paint() {
+    let mut guide = moved_square(800);
+    let mut d = doc_with(guide.clone());
+    let reads = |d: &Document, n: &Node| draws_with(d, n, false, &|_, ap| !ap.items.is_empty(), 0, &mut HashMap::new());
+    assert!(reads(&d, &guide));
+
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("the square is a path") };
+    *is_guide = true;
+    assert!(!reads(&d, &guide));
+    add_symbol(&mut d, "Guide", guide.clone());
+    let group = Node::group(NodeId(801), vec![Arc::new(guide)]);
+    assert!(!reads(&d, &group));
+    assert!(!reads(&d, &instance(802, "Guide", craft_geom::Affine::IDENTITY)));
+}
+
+#[test]
+fn face_readers_count_symbol_paint_only_within_the_instance_limit() {
+    let deep = instance(900, &format!("s{MAX_DEPTH}"), Affine::IDENTITY);
+    let mut d = doc_with(deep.clone());
+    add_symbol(&mut d, "s0", moved_square(800));
+    for level in 1..=MAX_DEPTH {
+        let art = instance(800 + level as u64, &format!("s{}", level - 1), Affine::IDENTITY);
+        add_symbol(&mut d, &format!("s{level}"), art);
+    }
+    let reads = |n: &Node| draws_with(&d, n, false, &|_, ap| !ap.items.is_empty(), 0, &mut HashMap::new());
+    assert!(!reads(&deep));
+
+    let shallower = instance(901, &format!("s{}", MAX_DEPTH - 1), Affine::IDENTITY);
+    let group = Node::group(NodeId(902), vec![Arc::new(deep), Arc::new(shallower)]);
+    assert!(reads(&group));
+}
+
+/// The objects that Expand Appearance leaves in `n` when a 3D effect around `n` builds faces from it.
+fn face_readers(d: &Document, n: &Node) -> Vec<u64> {
+    let mut out = HashSet::new();
+    list_face_readers(d, n, &mut out);
+    let mut ids: Vec<u64> = out.into_iter().map(|id| id.0).collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn an_effect_that_faces_leave_out_makes_its_object_a_face_reader() {
+    let held = [
+        "stylize.dropShadow",
+        "blur.gaussian",
+        "adjust.hueSaturation",
+        "cropMarks",
+        crate::VECTOR_BEVEL,
+        crate::addons::halftone::HALFTONE,
+        crate::EXTRUDE,
+    ];
+    for (id, expected) in held.map(|id| (id, vec![800_u64])).into_iter().chain([("path.offsetPath", vec![])]) {
+        let mut n = moved_square(800);
+        n.appearance.effects.push(fx(id, json!({})));
+        let d = doc_with(n.clone());
+        assert_eq!(face_readers(&d, &n), expected, "{id}");
+        // A group whose own effect reshapes the object makes art of it, and a plain group does not.
+        let mut group = Node::group(NodeId(801), vec![Arc::new(n.clone())]);
+        assert_eq!(face_readers(&d, &group), expected, "{id} in a plain group");
+        group.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2.0})));
+        let joined: Vec<u64> = expected.iter().copied().chain((!expected.is_empty()).then_some(801)).collect();
+        assert_eq!(face_readers(&d, &group), joined, "{id} in a group with an effect");
+        n.appearance.effects.last_mut().unwrap().visible = false;
+        assert!(face_readers(&d, &n).is_empty(), "{id}, hidden");
+    }
+}
+
+/// The faces take the effects of a path and none of those on its fills and strokes.
+#[test]
+fn an_effect_on_a_fill_makes_its_path_a_face_reader() {
+    for visible in [true, false] {
+        let mut n = Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let effect = Effect { visible, ..fx("path.offsetPath", json!({"offset": 2.0})) };
+        n.appearance.items.iter_mut().find(|i| i.is_fill()).unwrap().effects_mut().push(effect);
+        let d = doc_with(n.clone());
+        assert_eq!(face_readers(&d, &n), if visible { vec![800_u64] } else { vec![] }, "visible: {visible}");
+    }
+}
+
+/// Expanding an instance with an effect makes art of its symbol, which has a shadow the faces leave out.
+/// An instance without effects stays an instance.
+#[test]
+fn a_shadow_in_a_symbol_makes_an_instance_with_an_effect_a_face_reader() {
+    for (shadow, moved, expected) in [(true, true, vec![802_u64]), (true, false, vec![]), (false, true, vec![])] {
+        let mut art = moved_square(800);
+        if shadow {
+            art.appearance.effects.push(fx("stylize.dropShadow", json!({})));
+        }
+        let mut placed = instance(802, "Dot", Affine::IDENTITY);
+        if moved {
+            placed.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+        }
+        let mut d = doc_with(placed.clone());
+        add_symbol(&mut d, "Dot", art);
+        assert_eq!(face_readers(&d, &placed), expected, "shadow: {shadow}, effect: {moved}");
+    }
+}
+
 /// A 10 pt square with id `id`, masked by `art` (the mask enabled unless `disabled`).
 fn masked_square(id: u64, art: Node, disabled: bool) -> Node {
     let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
