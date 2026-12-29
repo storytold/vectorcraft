@@ -565,6 +565,9 @@ fn a_crowded_image_around_an_area_does_not_hide_its_letters() {
         if dot || bar || rule { 0 } else { 255 }
     };
     assert_eq!(shapes_in(900, 600, page, [100.0, 510.0, 300.0, 580.0]), json!(4));
+    // The rule is no part of the bar nearest to it, also without the dots.
+    let ruled = |x: u32, y: u32| if y < 500 { 255 } else { page(x, y) };
+    assert_eq!(shapes_in(900, 600, ruled, [100.0, 510.0, 300.0, 580.0]), json!(4));
 }
 
 /// The first margin, as wide as the area, holds more dots than are traced: the area is traced alone.

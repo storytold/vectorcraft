@@ -1463,12 +1463,14 @@ impl InkEdges {
 }
 
 /// Whether part `small`'s box lies just above or below part `large`'s, over it: the dot of an i or
-/// a j, an accent, the dots of an umlaut. `Some(gap)` between them when it does.
+/// a j, an accent, the dots of an umlaut. A part more than twice as wide as `large` is wide or tall is no
+/// mark on it, such as a rule under a line of letters. `Some(gap)` between them when it does.
 fn stacked(small: Rect, large: Rect) -> Option<f64> {
     let (hs, hl) = (small.height(), large.height());
     let overlap = small.x1.min(large.x1) - small.x0.max(large.x0);
     let gap = small.y0.max(large.y0) - small.y1.min(large.y1);
-    (hs <= 0.4 * hl && overlap >= 0.5 * small.width().min(large.width()) && gap >= 0.0 && gap <= 0.35 * hl).then_some(gap)
+    let mark = hs <= 0.4 * hl && small.width() <= 2.0 * hl.max(large.width());
+    (mark && overlap >= 0.5 * small.width().min(large.width()) && gap >= 0.0 && gap <= 0.35 * hl).then_some(gap)
 }
 
 /// Whether part `small` sits on a line of text: a part beside it, more than twice as tall and at
