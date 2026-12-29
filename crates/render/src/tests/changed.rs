@@ -533,6 +533,33 @@ fn isolating_an_instance_of_an_overprinting_symbol_changes_all_in_separations_pr
     assert!(matches!(changed(&old, &moved, &separations), Changed::Area(_)), "moved");
 }
 
+/// A group in Multiply of plain overprinting paths is drawn on its own first in Overprint Preview. A shadow on one path
+/// ends that, and the other path blends otherwise too.
+#[test]
+fn a_shadow_in_a_multiply_group_of_overprints_changes_the_whole_group_in_overprint_preview() {
+    let mut old = Document::new(110.0, 80.0);
+    old.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let paths = [10.0, 80.0].map(|x| {
+        let mut n = rect(&mut old, Rect::new(x, 10.0, x + 15.0, 25.0), Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        n.appearance.fill_mut().unwrap().overprint = true;
+        n
+    });
+    let first = paths[0].id;
+    let mut group = Node::group(old.alloc_id(), paths.map(Arc::new).to_vec());
+    group.blend = vectorcraft_color::BlendMode::Multiply;
+    let l = old.layers[0].id;
+    old.insert(Some(l), 0, group).unwrap();
+    let mut new = old.clone();
+    new.node_mut(first).unwrap().appearance.effects.push(shadow());
+    let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+    for (what, from, to) in [("added", &old, &new), ("removed", &new, &old)] {
+        let Changed::Area(area) = Renderer::new().changed(from, to, &opts) else { panic!("{what}: an area") };
+        assert!(area.x0 <= 10.0 && area.x1 >= 95.0, "{what}: both paths, {area:?}");
+        let Changed::Area(area) = Renderer::new().changed(from, to, &RenderOptions::default()) else { panic!("{what}: an area") };
+        assert!(area.x1 < 60.0, "{what}, without the preview: {area:?}");
+    }
+}
+
 /// While a pattern is edited its art also draws in the copies round it: an edit of it changes
 /// everything.
 #[test]

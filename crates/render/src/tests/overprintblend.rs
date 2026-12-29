@@ -3,8 +3,8 @@
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
-use vectorcraft_doc::text::{CharStyle, TextObject};
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, Node, NodeId, NodeKind, Symbol};
+use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
+use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, BlendSpec, ColorMode, Document, Effect, FillLayer, Node, NodeId, NodeKind, Symbol};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -173,7 +173,7 @@ fn a_stained_instance_in_multiply_keeps_its_stain() {
 }
 
 /// A black shadow of an overprinting yellow object in Multiply shows on the black plate, though the object doesn't. So
-/// does the shadow of its fill.
+/// does the shadow of its fill, and that of the frame of area type.
 #[test]
 fn an_overprinting_object_in_multiply_keeps_its_shadow() {
     let params = serde_json::json!({"x": 40, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
@@ -187,9 +187,35 @@ fn an_overprinting_object_in_multiply_keeps_its_shadow() {
         let d = over_inks(blended(n, BlendMode::Multiply));
         proof::sample_plate(&mut Renderer::new(), &d, &proof::ProofSetup::default(), "Black", Point::new(65.0, 50.0)).unwrap()
     };
+    let mut frame = Appearance::basic(yellow(), Paint::None, 0.0);
+    frame.fill_mut().unwrap().overprint = true;
+    frame.effects.push(shadow.clone());
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 90.0)) };
+    text.type_path_paint = Some(Box::new(frame));
+    let d = over_inks(blended(Node::new(NodeId(903), NodeKind::Text(Box::new(text))), BlendMode::Multiply));
+    let of_frame = proof::sample_plate(&mut Renderer::new(), &d, &proof::ProofSetup::default(), "Black", Point::new(65.0, 50.0)).unwrap();
+    assert!(of_frame > 80.0, "of the frame: {of_frame}");
     let [of_object, of_fill, none] = [object(true, false), object(false, true), object(false, false)];
     assert!(of_object > 80.0 && of_fill > 80.0, "of the object: {of_object}, of the fill: {of_fill}");
     assert!((none - 50.0).abs() < 1.0, "without a shadow: {none}");
+}
+
+/// The steps of a blend mix the paints of its keys: between an overprinting yellow and an overprinting black, the middle
+/// step has half the black.
+#[test]
+fn the_steps_of_a_blend_in_multiply_mix_the_inks_of_its_keys() {
+    let key = |id: u64, x: f64, fill: Paint| {
+        let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 30.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0));
+        n.appearance.fill_mut().unwrap().overprint = true;
+        Arc::new(n)
+    };
+    let children = vec![key(910, 0.0, yellow()), key(911, 70.0, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)))];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = blended(Node::new(NodeId(912), NodeKind::Blend { children, spec }), BlendMode::Multiply);
+    // Half black over half black: as before, the blend also darkens it with itself.
+    let [_, black, _] = inks(&over_inks(blend));
+    assert!((60.0..90.0).contains(&black), "{black}");
 }
 
 /// Type whose characters overprint, and a gradient with no black in any stop, leave the black below them too.

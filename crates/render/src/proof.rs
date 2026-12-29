@@ -48,7 +48,7 @@ use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 pub use vectorcraft_doc::placed_document::PlacedFiles;
 use vectorcraft_doc::placed_document::{PlacedInputs, PlacedSources, reads_revision};
 use vectorcraft_doc::symbol_overrides::{changed_parts, keep_plate_paints, repaints};
-use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, Shared};
+use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
 use vello_cpu::color::PremulRgba8;
 
@@ -1189,8 +1189,8 @@ struct Around {
     /// The node, or a group around it, is isolated: the art below that group is out of reach.
     isolated: bool,
     /// The paints are needed when the node is drawn: it, or a group or instance around it, has an effect that
-    /// draws from them ([`draws_from_paints`]), or an instance around it gives its art other paints
-    /// ([`vectorcraft_doc::symbol_overrides::repaints`]).
+    /// draws from them ([`draws_from_paints`]), an instance around it gives its art other paints
+    /// ([`vectorcraft_doc::symbol_overrides::repaints`]), or a blend around it mixes them into its steps.
     needs_paints: bool,
 }
 
@@ -1200,7 +1200,7 @@ impl Around {
         Self {
             blends: self.blends || n.blend != BlendMode::Normal,
             isolated: self.isolated || n.isolate,
-            needs_paints: self.needs_paints || repaints(n) || draws_from_paints(&n.appearance.effects),
+            needs_paints: self.needs_paints || repaints(n) || matches!(n.kind, NodeKind::Blend { .. }) || draws_from_paints(&n.appearance.effects),
         }
     }
 }
@@ -1220,31 +1220,36 @@ static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
 /// Hidden instances don't, nor those that the view leaves out (`hidden`, [`RenderOptions::hidden`]), but for the hidden
 /// keys that the steps of a blend show.
 fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, Around> {
-    /// The art of each symbol by name, with what is around the instances of it found so far.
-    type Drawn<'a> = HashMap<&'a str, (&'a Node, HashSet<Around>)>;
-    fn walk<'a>(n: &'a Node, around: Around, in_blend: bool, hidden: &HashSet<NodeId>, drawn: &mut Drawn<'a>) {
+    /// The art of each symbol by name, with what is around the instances of it found so far and the least depth of
+    /// inline graphics it was found at.
+    type Drawn<'a> = HashMap<&'a str, (&'a Node, HashSet<Around>, u32)>;
+    fn walk<'a>(n: &'a Node, around: Around, (in_blend, inline): (bool, u32), hidden: &HashSet<NodeId>, drawn: &mut Drawn<'a>) {
         let around = around.with(n);
         let in_blend = shows_hidden_members(n, in_blend);
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && let Some((art, known)) = drawn.get_mut(symbol.as_str())
+            && let Some((art, known, _)) = drawn.get_mut(symbol.as_str())
             && known.insert(around)
         {
             let art = *art;
-            walk(art, around, in_blend, hidden, drawn);
+            walk(art, around, (in_blend, inline), hidden, drawn);
         }
         if let NodeKind::Text(t) = &n.kind {
             let isolated = Around { isolated: true, ..Around::default() };
             for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
-                if let Some((art, known)) = drawn.get_mut(graphic.symbol.as_str())
-                    && known.insert(isolated)
+                if let Some((art, known, least)) = drawn.get_mut(graphic.symbol.as_str())
+                    && (known.insert(isolated) || inline < *least)
                 {
+                    *least = inline.min(*least);
+                    // The renderer draws none deeper.
                     let art = *art;
-                    walk(art, isolated, false, hidden, drawn);
+                    if inline < MAX_INLINE_DEPTH {
+                        walk(art, isolated, (false, inline + 1), hidden, drawn);
+                    }
                 }
             }
         }
         for child in n.children().into_iter().flatten().filter(|c| in_blend || (c.visible && !hidden.contains(&c.id))) {
-            walk(child, around, in_blend, hidden, drawn);
+            walk(child, around, (in_blend, inline), hidden, drawn);
         }
     }
     if !doc.symbols.iter().any(|s| s.art.has_overprint() || character_overprints(&s.art)) {
@@ -1252,16 +1257,16 @@ fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, A
     }
     let mut drawn = Drawn::new();
     for symbol in &doc.symbols {
-        drawn.entry(&symbol.name).or_insert_with(|| (symbol.art.as_ref(), HashSet::new()));
+        drawn.entry(&symbol.name).or_insert_with(|| (symbol.art.as_ref(), HashSet::new(), u32::MAX));
     }
     for layer in doc.layers.iter().filter(|l| l.visible && !hidden.contains(&l.id)) {
-        walk(layer, Around::default(), false, hidden, &mut drawn);
+        walk(layer, Around::default(), (false, 0), hidden, &mut drawn);
     }
     let all = |known: &HashSet<Around>| {
         let any = |of: fn(&Around) -> bool| known.iter().any(of);
         Around { blends: any(|a| a.blends), isolated: any(|a| a.isolated), needs_paints: any(|a| a.needs_paints) }
     };
-    let drawn = drawn.into_iter().map(|(name, (_, known))| (name.to_string(), all(&known)));
+    let drawn = drawn.into_iter().map(|(name, (_, known, _))| (name.to_string(), all(&known)));
     drawn.filter(|(_, around)| *around != Around::default()).collect()
 }
 
@@ -1273,7 +1278,7 @@ pub(crate) fn drawn_symbols_changed(old: &Document, new: &Document, opts: &Rende
 
 /// Whether `n`, an object in Multiply or Color Burn, only holds paths, type and groups of them, all in the
 /// Normal blend mode and some with overprints: drawn alone, its overprints darken inside it only.
-fn overprints_alone(n: &Node) -> bool {
+pub(crate) fn overprints_alone(n: &Node) -> bool {
     matches!(n.blend, BlendMode::Multiply | BlendMode::ColorBurn) && holds_plain_art(n) && (n.has_overprint() || character_overprints(n))
 }
 
@@ -1390,7 +1395,7 @@ impl How<'_> {
         };
         let n = Arc::make_mut(a);
         let frame = match &mut n.kind {
-            NodeKind::Text(t) => t.type_path_paint.as_deref_mut(),
+            NodeKind::Text(t) => t.type_path_paint.as_deref_mut().filter(|ap| !draws_from_paints(&ap.effects)),
             _ => None,
         };
         for item in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|ap| &mut ap.items)) {
