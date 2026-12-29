@@ -376,7 +376,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Done (2026-11-12):** Explicitly requested editing data retains a single artboard larger than a capped 14,400 pt PDF page (#6865); the default import and other size mismatches remain unchanged. Synthetic importer regression; scores unchanged.
 - **Missing:** faithful layer and group structure from the editing data in real files (#951: 109 layers instead
-  of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, Pattern brushes whose two corner slots differ (they are left out of the Brushes panel with a note), the Art
+  of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, the Art
   brushes listed above as keeping the drawn look, a Calligraphic angle measured from the path, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; groups with their own fill or stroke come in live where that paint can be rebuilt over their members, and as their drawn look otherwise ([#14396](https://github.com/storytold/vectorcraft/pull/14396)); qualifying gradient strokes in art styles stay live on editable type, and on other art with the open pull request [#6063](https://github.com/storytold/vectorcraft/pull/6063), not in `main` yet, which opens them as their drawn look; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
   VectorCraft's reader reads (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks,
   clipping, type as text and symbols), with live effects kept only on paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that
@@ -432,8 +432,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-10-22):** SVG images in SVG images share the reader's depth cap: usvg reads an image while it reads the
   SVG showing it, on the same stack, so their depths add up, and `text/plain` and untyped data URLs (which usvg also
   reads as SVG) are measured as `image/svg+xml` ones are; an image past the cap is left out with a warning instead of
-  overflowing the stack (#3562). SVGZ images are unpacked before usvg reads them, within one 512 MB cap for all of a
-  file's images, where usvg unpacked a data URL's SVGZ without a cap (#3563).
+  overflowing the stack (#3562). SVGZ images are unpacked before usvg reads them, within a combined 512 MB cap per chunk of the drawing, or 512 MB total
+  in the web app, where usvg unpacked a data URL's SVGZ without a cap (#3563).
 - **Done (2026-10-22):** stacked geometry effects make at most 2 million anchors of a path (of all the paths of a
   type, symbol or image art together), or the path's own count when that is more. Roughen spaces its points further
   apart, Zig Zag makes fewer ridges a segment and Free Distort, Twist and the warps split segments into longer
