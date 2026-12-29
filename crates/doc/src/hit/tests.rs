@@ -780,6 +780,8 @@ fn every_overlap_in_a_clipping_path_counts_by_itself_in_outline() {
     let pieces: Vec<_> = clips.clip_segment(across).iter().map(|s| (s.start().x.round(), s.end().x.round())).collect();
     let expected: Vec<_> = (0..12).map(|i| 40.0 * f64::from(i)).map(|x| (x + 10.0, x + 20.0)).collect();
     assert_eq!(pieces, expected);
+    let filled: Vec<_> = clips.filled_ranges(&across).into_iter().map(|(from, to)| ((from * 480.0).round(), (to * 480.0).round())).collect();
+    assert_eq!(filled, expected);
     assert_eq!([Rect::new(2.0, 5.0, 28.0, 15.0), Rect::new(32.0, 5.0, 38.0, 15.0)].map(|r| clips.may_show(r)), [true, false]);
 }
 
