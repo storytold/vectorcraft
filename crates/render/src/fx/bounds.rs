@@ -2,7 +2,9 @@ use super::brush_reach::{
     PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, brush_art_bounds_each, images_around, made_brush_art_bounds, path_brush_bounds,
     stroke_outline,
 };
-use super::predicates::{as_layers_draw, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects};
+use super::predicates::{
+    as_layers_draw, draws_type_rows, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects,
+};
 use super::raster::doc_raster_ppi;
 use super::renderer::MAX_PASS_SPLITS;
 use super::{
@@ -235,7 +237,7 @@ type Outline = (BezPath, FillRule);
 /// The member of `group` ([`effects::placed_image_group`]) that places an image, when it is the only
 /// one. The images and the paths of several fills and strokes are taken together
 /// ([`images_together`]).
-fn one_image(group: &Node) -> Option<&Arc<Node>> {
+pub(super) fn one_image(group: &Node) -> Option<&Arc<Node>> {
     match &group.children()?[..] {
         [image] => Some(image),
         _ => None,
@@ -260,15 +262,21 @@ fn images_together(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
     effects::members_outline(group, &|c| image_outline(symbols, c).or_else(|| art(c)))
 }
 
+/// The box of an image rasterized on white after the Transform effects that ran.
+fn white_image_box(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+    if !n.appearance.effects.iter().any(|e| e.visible && e.id == effects::RASTERIZE) {
+        return None;
+    }
+    let doc = symbols.document();
+    let ran = self::ran(doc, n);
+    let b = drawn_bounds_ran(symbols, n, Some(&ran), None).map(|b| with_letters_room(symbols, n, b));
+    effects::white_image_outline(&ran.appearance.effects, b, doc_raster_ppi(doc), n.id.0)
+}
+
 /// The outline [`image_outline`] places and its places, those of the images around it included.
 fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>)> {
     let doc = symbols.document();
-    // The raster effects in the image follow only the Transform effects that ran.
-    let white = |n: &Node| {
-        let ran = self::ran(doc, n);
-        let b = drawn_bounds_ran(symbols, n, Some(&ran), None).map(|b| with_letters_room(symbols, n, b));
-        effects::white_image_outline(&ran.appearance.effects, b, doc_raster_ppi(doc), n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
-    };
+    let white = |n: &Node| white_image_box(symbols, n).map(|outline| (outline, vec![Affine::IDENTITY]));
     if let Some(group) = effects::placed_image_group(n) {
         return white(&group).or_else(|| match one_image(&group) {
             Some(image) => image_places(symbols, image),
@@ -1468,8 +1476,72 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> 
     if let Some(art) = effects::crop_marks_art(Some(symbols.document()), n) {
         return drawn_outline(symbols, art.children()?.first()?);
     }
+    image_or_stroke_outline(symbols, n).or_else(|| art_outline(symbols, n))
+}
+
+/// [`drawn_image_outline`] of `n`, else the [`stroke_outline`] of a path whose raster effects cut to
+/// what its one stroke paints. `None` when `n` is outlined by its art.
+fn image_or_stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
     let stroke = || effects::cuts_to_stroke(n).then(|| stroke_outline(symbols, n)).flatten();
-    drawn_image_outline(symbols, n).or_else(stroke).or_else(|| art_outline(symbols, n))
+    drawn_image_outline(symbols, n).or_else(stroke)
+}
+
+/// The outline of a text object's Rasterize image in each place its Transform effects draw it.
+/// The letters take their positions from their image's own grid. A clipping path uses the glyph
+/// contours. Painted text on a white Rasterize background uses the image box.
+pub(crate) fn placed_type_outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::AntiAlias), clip: bool) -> Option<Outline> {
+    if !matches!(n.kind, NodeKind::Text(_)) {
+        return None;
+    }
+    if let Some(group) = effects::placed_image_group(n) {
+        let image = one_image(&group)?;
+        if !clip && let Some(outline) = white_image_box(symbols, &group) {
+            return Some(outline);
+        }
+        return placed_type_outline_on_pixels(symbols, image, grid, clip);
+    }
+    let (stage, maps) = rasterize_stage(symbols.document(), n)?;
+    Some(effects::placed_outline(&outline_on_pixels(symbols, &stage, grid, clip)?, &maps))
+}
+
+/// [`drawn_outline`] of `n` in an output image with the view and anti-aliasing in `grid`.
+pub(crate) fn drawn_outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::AntiAlias)) -> Option<Outline> {
+    outline_on_pixels(symbols, n, grid, false)
+}
+
+fn outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::AntiAlias), clip: bool) -> Option<Outline> {
+    if let Some(art) = effects::crop_marks_art(Some(symbols.document()), n) {
+        return outline_on_pixels(symbols, art.children()?.first()?, grid, clip);
+    }
+    let placed = placed_type_outline_on_pixels(symbols, n, grid, clip);
+    if let Some(outline) = placed.or_else(|| if clip { None } else { image_or_stroke_outline(symbols, n) }) {
+        return Some(outline);
+    }
+    let grid = if effects::draws_type_live(n) {
+        Some(grid)
+    } else if effects::outlines_type(n) {
+        None
+    } else {
+        super::own_image_grid(symbols, n)
+    };
+    let snapped = grid.and_then(|grid| {
+        let mut r = Renderer::new();
+        let art = Arc::new(n.clone());
+        // The art of type with raster effects on its fills and strokes is outlines already. A clipping
+        // path uses its glyphs alone.
+        let rows = draws_type_rows(n);
+        if rows && !clip {
+            return r.type_rows_on_pixels(symbols, &art, grid).map(Arc::unwrap_or_clone);
+        }
+        let art = if has_object_fx(n) && !rows { r.fx_art(symbols, &art, false) } else { art };
+        r.type_on_pixels(symbols, &art, grid)
+    });
+    match snapped {
+        // The marks that copies carry are no part of the outline ([`art_outline`]).
+        Some(snapped) => effects::clip_outline(&effects::without_carried_marks(&snapped)),
+        None if clip => effects::clip_outline(n),
+        None => art_outline(symbols, n),
+    }
 }
 
 /// The outline of the image that the raster effects around `n`'s art draw it as ([`image_outline`]);
