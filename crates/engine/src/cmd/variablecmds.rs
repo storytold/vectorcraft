@@ -24,8 +24,8 @@ use super::edit::selected_roots;
 use super::fileio::{absolute_path, read_file_head, write_file};
 use super::textedit::set_story_text;
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_or_selection, checked_ids_param, cmd, has_doc, has_selection, links,
-    str_param,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, checked_ids_param, cmd, has_doc, has_selection, links,
+    recorded_switch_or, str_param,
 };
 
 mod csv;
@@ -406,7 +406,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 /// does not edit the document or add an undo step.
 fn lock(s: &mut Session, p: &Value) -> Result<Value> {
     let was = s.doc()?.doc.variables.locked;
-    let locked = bool_or(p, "locked", !was);
+    let locked = recorded_switch_or(p, "locked", !was, "variable.lock")?;
     if locked != was {
         s.edit(if locked { "Lock Variables" } else { "Unlock Variables" }, |d, _| {
             d.variables.locked = locked;
@@ -766,7 +766,7 @@ fn dataset_capture(s: &mut Session, p: &Value) -> Result<Value> {
 /// writes no value adds no undo step.
 fn dataset_update(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "dataset.update";
-    let all = bool_or(p, "all", false);
+    let all = recorded_switch_or(p, "all", false, C)?;
     let given = match p.get("name") {
         None => None,
         Some(v) => Some(named(v.as_str(), "name", C)?),
