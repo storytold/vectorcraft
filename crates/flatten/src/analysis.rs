@@ -1965,9 +1965,10 @@ pub(crate) struct ClearShape {
 }
 
 impl ClearShape {
-    /// For object `id` of `d` drawn on its own: only a page that is a knockout group uses its shape.
-    pub(crate) fn on_page(d: &Document, id: NodeId) -> Self {
-        Self { knockout: d.in_knockout_page(id), ..Self::default() }
+    /// For object `id` of `d` drawn without the layers and groups around it: only a knockout group or page
+    /// around it uses its shape.
+    pub(crate) fn drawn_alone(d: &Document, id: NodeId) -> Self {
+        Self { knockout: crate::envelope::in_knockout_group(d, id), ..Self::default() }
     }
     pub(super) fn shows(self) -> bool {
         self.knockout || self.in_shapes()
@@ -2691,18 +2692,22 @@ pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
     clear_nonpainting_row_effects(n, true);
 }
 
-/// The art of `nodes`, objects of `d` drawn on their own, that shows ([`drop_hidden_art`]). In a page
-/// knockout group, art at 0% opacity still removes the art below it, so it stays unless its knockout
-/// shape follows its opacity. The commands draw an object of `nodes` that is hidden too, so it counts as
-/// visible.
+/// The art of `nodes`, objects of `d` drawn without the layers and groups around them, that shows
+/// ([`drop_hidden_art`]). In a knockout group or page, art at 0% opacity still removes the art below it,
+/// so it stays unless its knockout shape follows its opacity. The commands draw an object of `nodes` that
+/// is hidden too, so it counts as visible.
 pub fn shown_art(d: &Document, nodes: &[Node]) -> Vec<Node> {
-    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || (!n.knockout_shape && d.in_knockout_page(n.id))).cloned().collect();
-    for n in &mut shown {
-        n.visible = true;
-        let clear = ClearShape::on_page(d, n.id);
-        drop_hidden_art(n, clear);
-    }
-    shown
+    let shows = |n: &Node, clear: ClearShape| n.opacity > 0.0 || (!n.knockout_shape && clear.knockout);
+    let with_clear = nodes.iter().map(|n| (n, ClearShape::drawn_alone(d, n.id)));
+    with_clear
+        .filter(|(n, clear)| shows(n, *clear))
+        .map(|(n, clear)| {
+            let mut n = n.clone();
+            n.visible = true;
+            drop_hidden_art(&mut n, clear);
+            n
+        })
+        .collect()
 }
 
 /// [`effects::bake_art`], where an effect that could not be applied in full fails the enclosing
