@@ -553,7 +553,7 @@ fn apply(app: &mut VectorcraftApp, missing: &[Value], answer: MissingLinksAnswer
                 let r = app.run("links.relink", json!({ "ids": ids(&rest), "folder": folder }))?;
                 let names: Vec<&str> = rest.iter().filter_map(|row| row["name"].as_str()).collect();
                 add_warnings(notes, &r, &within, &names, &mut paths);
-                let done = r["relinked"].as_array().cloned().unwrap_or_default();
+                let done: std::collections::HashSet<&Value> = r["relinked"].as_array().into_iter().flatten().collect();
                 rest.retain(|row| row["ids"].as_array().is_none_or(|ids| ids.iter().any(|id| !done.contains(id))));
             }
         }

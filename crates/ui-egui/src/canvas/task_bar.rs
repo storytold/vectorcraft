@@ -1176,14 +1176,13 @@ mod tests {
         let text = TextObject::point(Point::new(60.0, 80.0), "one\ntwo", Default::default());
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
         let xf = text.xf;
-        let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
         let mut view = PerspectiveAttachment::new("left", 0.0);
         view.projection = Some([1.0, 0.0, 20.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
         node.extras_mut().perspective = Some(Box::new(view));
         let projection = node.projection().unwrap();
         let selected = vectorcraft_text::selection_quads(&layout, 0, 3).into_iter().flatten().collect::<Vec<_>>();
         let (top, bottom) = vectorcraft_text::caret_position(&layout, 4);
-        let NodeKind::Text(text) = &node.kind else { unreachable!() };
         let bounds = |points: Vec<Point>| {
             let mut points = points.into_iter();
             let first = points.next().unwrap();
@@ -1193,7 +1192,7 @@ mod tests {
             let flat = bounds(points.iter().map(|point| xf * *point).collect());
             let expected = bounds(points.into_iter().map(|point| projection.apply(xf * point).unwrap()).collect());
             assert_ne!(flat, expected, "the perspective fixture must move the anchor");
-            assert_eq!(super::text_selection_bounds(&node, text, &layout, (0, end, end)), Some(expected));
+            assert_eq!(super::text_selection_bounds(&node, &text, &layout, (0, end, end)), Some(expected));
         }
     }
 }

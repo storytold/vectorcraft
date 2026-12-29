@@ -1447,6 +1447,9 @@ pub struct UiState {
     /// apart from `session.prefs` until the drag commits. Not saved.
     #[serde(skip)]
     pub(crate) isolation_dim_drag: Option<f64>,
+    /// The isolation bar was drawn since [`crate::chrome::drop_unshown_dim`] last ran. Not saved.
+    #[serde(skip)]
+    pub(crate) isolation_dim_shown: bool,
     /// Cached Parallel Offset panel preview paths, recomputed only when doc/selection/options change.
     #[serde(skip)]
     pub(crate) parallel_offset_preview: Option<crate::addons::pathtools::parallel_offset::PreviewCache>,
@@ -2126,6 +2129,7 @@ impl Default for UiState {
             color_fields: Default::default(),
             parallel_offset_shown_pass: None,
             isolation_dim_drag: None,
+            isolation_dim_shown: false,
             parallel_offset_preview: None,
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
