@@ -18,6 +18,7 @@ use vectorcraft_render::effects;
 use crate::cmd::effectcmd::has_seeded_frame;
 use crate::cmd::flatten::{
     Clips, LayersShow, LiveClipWork, clips_by, holds_graphics, in_clipping_path, needs_graphics_art, outline_text_in_place, painted_clipping_piece,
+    painted_piece_holder,
 };
 use crate::cmd::graph::holds_total;
 
@@ -115,6 +116,24 @@ struct Type {
     total: bool,
 }
 
+/// Type with inline graphics that [`TypeOutliner::outline`] left as type.
+struct Stayed {
+    id: NodeId,
+    /// Whether the copies of what it paints that stayed show ([`LiveClipWork::separated_graphics_stay`]).
+    copies_show: Option<bool>,
+    /// The objects left for inline graphics then ([`LiveClipWork::graphics_budget`]).
+    left: [u64; 2],
+}
+
+/// Type that stays type past the limit on inline graphics ([`TypeOutliner::limited`]).
+struct Limited {
+    /// Whether it depends on inline graphics of type that does not show, and of type that does
+    /// ([`TypeOutliner::past_limit`]).
+    graphics: [bool; 2],
+    /// The group or layer that it clips with the rest of a painted story.
+    story: Option<NodeId>,
+}
+
 impl TypeOutliner {
     /// An outliner with `shown` objects left for the inline graphics of type that shows, and `hidden`
     /// for those of the other type.
@@ -153,31 +172,14 @@ impl TypeOutliner {
         // Each pass below starts with these layers.
         let clipping = Regions::of(&doc.layers);
         self.keep_regions(&clipping, &mut texts);
-        // The type that stays type past the limit on inline graphics, each with whether it shows. Type
-        // in a clipping path, and a clipping path whose characters paint nothing, become a region without
-        // the graphics.
-        let mut limited: HashMap<NodeId, bool> = HashMap::new();
-        for id in &texts {
-            let Some(text) = doc.node(*id).filter(|n| needs_graphics_art(n)) else { continue };
-            let draws_graphics = match clips_by(doc, *id) {
-                Clips::Nothing => true,
-                Clips::Holder(_) => {
-                    let paint = text.clip_paint();
-                    paint.fill.is_some() || paint.stroke.is_some()
-                }
-                Clips::Part { .. } => false,
-            };
-            if draws_graphics {
-                limited.insert(*id, self.work.shows(doc, *id));
-            }
-        }
+        let limited = self.limited(doc, &texts);
         // Such type can be area type that other type shapes a text wrap for, or a frame of a story, so it
         // goes first. When some of it stays type, the pass starts again without it. Once the limit for the
         // type that shows is passed, all such type that shows is left out, and likewise for the type that
-        // does not, so there are three passes at most.
+        // does not. Each pass leaves out some type, so the passes end.
         loop {
             let all = texts.len();
-            texts.retain(|id| !limited.get(id).is_some_and(|shows| self.past_limit[usize::from(*shows)]));
+            texts.retain(|id| !limited.get(id).is_some_and(|l| l.graphics.iter().zip(&self.past_limit).any(|(draws, past)| *draws && *past)));
             self.held |= texts.len() < all;
             self.keep_layouts(doc, threads, &clipping, &mut texts);
             let (first, rest): (Vec<NodeId>, Vec<NodeId>) = texts.iter().copied().partition(|id| limited.contains_key(id));
@@ -190,17 +192,78 @@ impl TypeOutliner {
                 texts = rest;
                 break;
             }
-            for id in &stayed {
-                let shows = usize::from(limited.get(id).copied().unwrap_or_default());
-                self.past_limit[shows] |= self.work.graphics_budget()[shows] == 0;
+            // The type of a painted clipping story stays type together, so its paint is not taken apart.
+            // What the story took from the limit it is not past is then left for other type, so the type
+            // after the first story past a limit is tried again.
+            let story = |id: &NodeId| limited.get(id).and_then(|l| l.story);
+            let mut stories: HashSet<NodeId> = HashSet::new();
+            for s in &stayed {
+                let Some(l) = limited.get(&s.id).filter(|l| l.story.is_some()) else { continue };
+                stories.extend(l.story);
+                // Of a story with graphics that show and others that do not, only one kind may be past
+                // the limit.
+                let shows = usize::from(s.copies_show.unwrap_or(l.graphics[1]));
+                if s.left[shows] == 0 {
+                    self.past_limit[shows] = true;
+                    break;
+                }
             }
-            texts.retain(|id| !stayed.contains(id));
+            if stories.is_empty() {
+                let left = self.work.graphics_budget();
+                for l in stayed.iter().filter_map(|s| limited.get(&s.id)) {
+                    let shows = usize::from(l.graphics[1]);
+                    self.past_limit[shows] |= left[shows] == 0;
+                }
+                let stayed: HashSet<NodeId> = stayed.iter().map(|s| s.id).collect();
+                texts.retain(|id| !stayed.contains(id));
+            } else {
+                texts.retain(|id| !story(id).is_some_and(|s| stories.contains(&s)));
+            }
             // An image or link that the outlines added is not shown any more, and is not saved.
             doc.layers = before;
             doc.drop_lookup_cache();
             self.work.set_graphics_budget(left);
         }
         self.outline(doc, &texts);
+    }
+
+    /// The type among `texts`, type of the layers of `doc`, that stays type past the limit on inline
+    /// graphics. Type in a clipping path, and a clipping path whose characters paint nothing, become a
+    /// region without the graphics. In a clipping group that paints as its type does
+    /// ([`painted_piece_holder`]), characters that paint become art with the graphics, and all the type
+    /// of the group is limited when some of it is.
+    fn limited(&self, doc: &Document, texts: &[NodeId]) -> HashMap<NodeId, Limited> {
+        let mut limited = HashMap::new();
+        let mut stories: HashMap<NodeId, [bool; 2]> = HashMap::new();
+        for id in texts {
+            let Some(text) = doc.node(*id).filter(|n| needs_graphics_art(n)) else { continue };
+            let paints = || {
+                let paint = text.clip_paint();
+                paint.fill.is_some() || paint.stroke.is_some()
+            };
+            let story = painted_piece_holder(doc, *id);
+            let draws_graphics = match clips_by(doc, *id) {
+                Clips::Nothing => true,
+                Clips::Holder(_) => paints(),
+                Clips::Part { .. } => paints_beside_region(doc, *id),
+            };
+            if !draws_graphics {
+                continue;
+            }
+            let shows = self.work.shows(doc, *id);
+            if let Some(story) = story {
+                stories.entry(story).or_default()[usize::from(shows)] = true;
+            } else {
+                limited.insert(*id, Limited { graphics: [!shows, shows], story: None });
+            }
+        }
+        if !stories.is_empty() {
+            limited.extend(texts.iter().filter_map(|id| {
+                let story = painted_piece_holder(doc, *id)?;
+                Some((*id, Limited { graphics: *stories.get(&story)?, story: Some(story) }))
+            }));
+        }
+        limited
     }
 
     /// Take out of `texts`, the type of the layers of `doc` that becomes outlines, the type with an id
@@ -314,9 +377,9 @@ impl TypeOutliner {
     }
 
     /// Make outlines of `texts`, type of the layers of `doc`. Returns the type with inline graphics
-    /// among them that stayed type, as past the limit on their art.
-    fn outline(&mut self, doc: &mut Document, texts: &[NodeId]) -> HashSet<NodeId> {
-        let mut stayed = HashSet::new();
+    /// among them that stayed type, as past the limit on their art, in the order of `texts`.
+    fn outline(&mut self, doc: &mut Document, texts: &[NodeId]) -> Vec<Stayed> {
+        let mut stayed = vec![];
         let outlined: HashSet<_> = texts.iter().copied().collect();
         for text in texts {
             let stays = match outline_text_in_place(doc, *text, &mut self.work, &|id| outlined.contains(&id), &|_| {}) {
@@ -334,7 +397,7 @@ impl TypeOutliner {
                 }
             };
             if stays {
-                stayed.insert(*text);
+                stayed.push(Stayed { id: *text, copies_show: self.work.separated_graphics_stay(), left: self.work.graphics_budget() });
             }
         }
         self.held |= !stayed.is_empty();

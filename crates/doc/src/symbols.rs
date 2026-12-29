@@ -217,7 +217,10 @@ fn reach_round_type(n: &Node, outer: f64, symbols: &SymbolBoxes) -> Option<f64> 
         }
         NodeKind::Repeat(r) => farthest(r.repeated(), 0.0),
         // The strokes of the steps can reach past those of the keys, round what the keys hold.
-        NodeKind::Blend { children, .. } => farthest(children, 0.0).map(|reach| reach.max(crate::blend::steps_outset(children, reach))),
+        NodeKind::Blend { children, .. } => farthest(children, 0.0).map(|reach| {
+            let paint = |n: &Arc<Node>| reach_round_type(n, 0.0, symbols).unwrap_or(0.0);
+            reach.max(crate::blend::steps_outset(children, reach, &paint))
+        }),
         _ => n.children().and_then(|children| farthest(children, 0.0)),
     };
     inner.map(|reach| outer + reach)
@@ -3888,6 +3891,9 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
             let mut own = ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects().iter()));
             effects |= own.any(|e| e.visible);
         }
+        // Kept for every use of the symbol, so the Crop Marks of a type path count wherever this is
+        // measured, also under a `MarkedFramesLeftOut`.
+        effects |= n.extras().perspective.is_none() && matches!(&n.kind, NodeKind::Text(t) if t.has_marked_type_path());
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             sliced |= symbols.doc.symbol_nine_slice(symbol).is_some();
             scales_art_strokes |= crate::symbol_overrides::scales_art_strokes(n);
@@ -4711,6 +4717,29 @@ mod tests {
             assert!(n.appearance.effects.is_empty());
             symbol(&mut d, "Framed", vec![n]);
             assert_eq!(d.symbol_boxes().has_effects("Framed"), !perspective, "perspective: {perspective}");
+        }
+    }
+
+    /// The Crop Marks of an unpainted type frame in a symbol's art count as the art's effect wherever the
+    /// symbol is first measured, also where such frames are left out. Hidden ones do not.
+    #[test]
+    fn the_crop_marks_of_a_type_frame_count_wherever_the_symbol_is_measured() {
+        for visible in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut t = crate::TextObject::point(Point::ZERO, "Hi", Default::default());
+            t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0)) };
+            let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+            look.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: Default::default(), visible });
+            t.type_path_paint = Some(Box::new(look));
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            symbol(&mut d, "Framed", vec![text]);
+            assert_eq!(d.symbol_boxes().has_effects("Framed"), visible, "visible: {visible}");
+            let boxes = d.symbol_boxes();
+            {
+                let _frames = crate::marks::MarkedFramesLeftOut::enter();
+                assert_eq!(boxes.has_effects("Framed"), visible, "visible: {visible}, measured where frames are left out");
+            }
+            assert_eq!(boxes.has_effects("Framed"), visible, "visible: {visible}, measured before");
         }
     }
 
@@ -7151,6 +7180,40 @@ mod tests {
                 let outset = crate::live::max_outset(&[Arc::new(n)], Some(&d.symbol_boxes()));
                 assert!(holds(geometry.inflate(outset, outset), expected), "{outset} pt holds {expected:?}");
             }
+        }
+    }
+
+    /// The box of an instance has room for the steps of a blend in the art that draw a group stroke round
+    /// a live object of the other key, whether the art is measured whole or by how far its paint reaches.
+    #[test]
+    fn an_instance_holds_blend_steps_with_a_group_stroke_round_live_objects() {
+        let mut d = Document::new(400.0, 400.0);
+        let round = |width: f64| {
+            let mut stroke = crate::StrokeLayer::new(Paint::solid(Color::BLACK), width);
+            stroke.join = crate::LineJoin::Round;
+            Appearance { items: vec![crate::AppearanceItem::Stroke(stroke)], ..Default::default() }
+        };
+        let mut key = |x: f64, group_stroke: f64, stroke: f64| {
+            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), round(stroke));
+            let live = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(square)] });
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(live)]);
+            group.appearance = round(group_stroke).into();
+            Arc::new(group)
+        };
+        let keys = vec![key(0.0, 40.0, 0.0), key(100.0, 2.0, 40.0)];
+        let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Steps(20), ..Default::default() };
+        let steps = crate::blend::blend_expand(&keys, &spec);
+        let expected = steps.iter().filter_map(Node::visual_bounds).reduce(|a, b| a.union(b)).unwrap();
+        let held = keys.iter().filter_map(|k| k.visual_bounds()).reduce(|a, b| a.union(b)).unwrap();
+        assert!(expected.y0 < held.y0 - 5.0, "the steps {expected:?} paint past the keys {held:?}");
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        symbol(&mut d, "Blend", vec![blend]);
+        let n = instance(&mut d, "Blend", Affine::IDENTITY);
+        let spent = d.symbol_boxes();
+        spent.geometric_work.set(None);
+        for boxes in [d.symbol_boxes(), d.symbol_boxes().quick(), spent] {
+            let b = n.visual_bounds_with(&boxes).unwrap();
+            assert!(holds(b, expected), "{b:?} holds {expected:?}");
         }
     }
 

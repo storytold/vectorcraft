@@ -407,15 +407,18 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("object.setLiveShape", "items", &["id", "corners"]),
     ("addon.pathtools.cornerSet", "items", &["id", "anchors"]),
     ("addon.pathtools.cornerRemove", "items", &["id", "anchors"]),
-    ("path.moveAnchors", "with", &["id", "anchors"]),
+    ("path.moveAnchors", "with", &["id", "anchors", "select", "outline"]),
     ("path.moveAnchors", "meshPoints", &["id", "index", "points"]),
-    ("object.nudge", "with", &["id", "anchors", "segments"]),
+    ("object.nudge", "with", &["id", "anchors", "segments", "select", "outline"]),
     ("object.nudge", "meshPoints", &["id", "index", "points"]),
     ("path.setHandle", "with", &["id", "subpath", "anchor", "which"]),
+    ("path.setHandle", "follow", &["id", "anchors"]),
+    ("path.moveHandles", "follow", &["id", "anchors"]),
     ("path.removeAnchor", "with", &["id", "anchors"]),
     ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t"]),
     ("path.editSegment", "with", &["id", "subpath", "segment", "reversed"]),
     ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
+    ("path.reshapeSegment", "follow", &["id", "anchors"]),
 ];
 
 /// Each object in the arrays [`MEMBER_KEYS`] names for command `id` has only the keys it lists, or
@@ -694,7 +697,7 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
         effects::STROKE_BOUNDS if effects::takes_stroke_bounds(effect) => Some(Value::Bool(false)),
         "onArt" if effects::takes_on_art(effect) => Some(Value::Bool(false)),
         "wide" if effect == "stylize.feather" => Some(Value::Bool(false)),
-        "scaleSharesSwapped" if effect == "distort.transform" => Some(Value::Bool(false)),
+        "scaleSharesSwapped" | "randomSettled" if effect == "distort.transform" => Some(Value::Bool(false)),
         "precision" if effects::takes_pathfinder_options(effect) => number(),
         "removeRedundantPoints" | "removeUnpainted" | effects::PATHFINDER_AFTER_PAINT if effects::takes_pathfinder_options(effect) => {
             Some(Value::Bool(false))

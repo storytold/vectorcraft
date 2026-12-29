@@ -202,10 +202,10 @@ fn separate_soft_masks_over_other_art_of_a_knockout_group_are_noted() {
     }
 }
 
-/// The import warns of a masked group of see-through objects that stays in a form that blends too, whether
-/// the objects have one opacity or two. A form with no mask stays round an opaque group and round one that
-/// blends, also inside one more form. Round a see-through group in Normal mode it does not, and that group
-/// hides the art below. There is no warning for art that is only between the objects of the group.
+/// The import warns of a masked group that stays in a form that blends. A form with no mask stays round an
+/// opaque group and round one that blends, also inside one more form. Round a see-through group in Normal
+/// mode it does not, with or without a mask of its own, whether the objects have one opacity or two, and that
+/// group hides the art below. There is no warning for art that is only between the objects of the group.
 #[test]
 fn a_masked_group_that_stays_in_a_blended_form_over_other_art_of_a_knockout_group_is_noted() {
     let even = "/H gs 0 0 1 rg 10 40 20 20 re f 1 0 0 rg 50 40 30 20 re f";
@@ -213,22 +213,25 @@ fn a_masked_group_that_stays_in_a_blended_form_over_other_art_of_a_knockout_grou
     let opaque = "0 0 1 rg 10 40 20 20 re f 1 0 0 rg 50 40 30 20 re f";
     let (even_run, uneven_run, opaque_run) = (format!("/B gs {even}"), format!("/B gs {uneven}"), format!("/B gs {opaque}"));
     let blended = "/B gs /M gs /X2 Do";
+    // The color of the blue square where the group does not stay in the form.
+    let (quarter, half) = ([191, 191, 255], [128, 128, 255]);
     let cases = [
-        ("/S gs /M gs", even_run.as_str(), "", true),
-        ("/S gs /M gs", uneven_run.as_str(), "", true),
-        ("/M gs", opaque_run.as_str(), "", true),
-        ("/M gs", blended, even, true),
-        ("/M gs", even_run.as_str(), "", false),
-        ("/M gs", uneven_run.as_str(), "", false),
+        // The masks of the form and of the objects are one on each object.
+        ("/S gs /M gs", even_run.as_str(), "", Some(quarter)),
+        ("/S gs /M gs", uneven_run.as_str(), "", Some(quarter)),
+        ("/M gs", opaque_run.as_str(), "", None),
+        ("/M gs", blended, even, None),
+        ("/M gs", even_run.as_str(), "", Some(half)),
+        ("/M gs", uneven_run.as_str(), "", Some(half)),
     ];
-    for (state, outer, inner, stays) in cases {
+    for (state, outer, inner, blue) in cases {
         for (other, over) in [(UNDER, true), (BESIDE, false)] {
             let r = page_with("", true, &format!("{other} {state} /X1 Do"), &[("", 100, outer), ("", 100, inner)]);
-            assert_eq!(masks_apart(&r), stays && over, "{other} {state} {outer}: {:?}", r.warnings);
-            if !stays {
+            assert_eq!(masks_apart(&r), blue.is_none() && over, "{other} {state} {outer}: {:?}", r.warnings);
+            if let Some(blue) = blue {
                 // Right of x = 60 the mask hides the group.
                 let beside = if over { GREEN } else { WHITE };
-                assert_colors(&r.document, &[(5, beside), (20, [128, 128, 255]), (40, beside), (70, WHITE), (85, beside)]);
+                assert_colors(&r.document, &[(5, beside), (20, blue), (40, beside), (70, WHITE), (85, beside)]);
             }
         }
     }
@@ -416,15 +419,31 @@ fn a_masked_object_beside_another_in_a_see_through_form_hides_the_art_of_a_knock
     let cut = "q /B gs 0 0 1 rg 50 40 20 20 re f Q 1 0 0 rg 10 40 10 20 re f";
     let r = page("", true, "0 g 62 45 5 10 re f", "/S gs /X1 Do", ("/K true", 60, cut));
     assert!(!masks_apart(&r), "{:?}", r.warnings);
+    // An object that blends in a form that does too keeps its mask in the form.
+    let blended = art.replace("/B gs", "/B gs /M gs");
     for flags in ["", "/K true"] {
-        for (other, ops, warns) in [(UNDER, "/S gs /X1 Do", true), (above, "/S gs /X1 Do", false), (UNDER, "/H gs /X1 Do", false)] {
+        for (other, ops, art, warns) in [
+            (UNDER, "/S gs /X1 Do", art, false),
+            (UNDER, "/S gs /M gs /X1 Do", blended.as_str(), true),
+            (above, "/S gs /M gs /X1 Do", blended.as_str(), false),
+            (UNDER, "/H gs /X1 Do", art, false),
+        ] {
             let r = page("", true, other, ops, (flags, 100, art));
             assert_eq!(masks_apart(&r), warns, "{flags} {other} {ops}: {:?}", r.warnings);
         }
+        // The masks of the form and of the object are one on the object, and the red square has a copy.
+        let d = drawn_after(UNDER, "/S gs /X1 Do", (flags, 100, art));
+        assert_colors(&d, &[(40, GREEN), (55, [0, 0, 255]), (65, WHITE), (85, [255, 0, 0]), (95, GREEN)]);
+        assert_eq!((groups(&d, Knockout::On), masks(&d)), ((vec![3], 0), 2), "{flags}");
     }
     let d = drawn_after(UNDER, "/H gs /X1 Do", ("", 100, art));
     assert_colors(&d, &[(30, GREEN), (55, [128, 128, 255]), (65, WHITE), (85, [255, 128, 128]), (95, GREEN)]);
     assert_eq!((groups(&d, Knockout::On), masks(&d)), ((vec![3], 0), 1));
+    // A masked object over another one of the form keeps its mask in the form, which stays one object.
+    let overlapping = "1 0 0 rg 40 40 20 20 re f /B gs 0 0 1 rg 50 40 20 20 re f";
+    let r = page("", true, UNDER, "/S gs /X1 Do", ("/K true", 100, overlapping));
+    assert!(masks_apart(&r), "{:?}", r.warnings);
+    assert_eq!(groups(&r.document, Knockout::On), (vec![2, 2], 0));
 }
 
 /// A fill and a stroke drawn one after the other in a form show through each other when the form and the
