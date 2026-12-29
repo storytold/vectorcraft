@@ -25660,7 +25660,8 @@ An embedded document has its own stream and decoded-value limit.
 
 `.cdr` drawings of versions 1 to 27 (and `.cdt` templates, which open as a new untitled document) open and
 place as editable art, the ZIP packages that versions 14 and later save included. Each page becomes an artboard, side
-by side. Layers of the same name on different pages become one layer when the pages stack them in the same order, and
+by side. A page side shorter than 1 pt opens 1 pt long and one longer than 163,830 pt opens 163,830 pt long, with a
+warning. Layers of the same name on different pages become one layer when the pages stack them in the same order, and
 the master page's guidelines become guides on every page. Groups stay groups, and a container with the objects it clips
 becomes a clipping group whose clipping path keeps the container's fill and outline. Curves, paths, arcs and polygons (stars
 included) become paths, and rectangles and ellipses become live shapes; a rectangle keeps each corner's radius. Uniform
@@ -25783,7 +25784,8 @@ its header fit the file. A RIFF file that names a version before 3 is refused wi
 `.cmx` exchange files with 32-bit coordinates open and place as editable art, found by their content whatever their
 extension. Each page becomes an artboard, side by side, at the size the page gives. A page that gives no size takes
 the size of the drawing's bounds stored with it, centered on the art, or 612 × 792 pt (VectorCraft's own size, as
-for a `.cdr` page without one) when it stores none either. Layers keep their names, a layer without one is named by
+for a `.cdr` page without one) when it stores none either. Its sides are held to 1 to 163,830 pt with a warning, as
+those of a `.cdr` page. Layers keep their names, a layer without one is named by
 its place as in a `.cdr` drawing, and a layer that holds nothing is left out. Groups stay groups, and curves become
 paths with their uniform fills and outlines: colors in CMYK, CMY, RGB or gray, and library colors stored with their
 names as spot swatches; outline widths, caps, joins, dashes, an outline behind the fill and an outline scaled with the object; and outline arrowheads as in a `.cdr` drawing. Text, images,
@@ -25824,7 +25826,10 @@ with at most 10,000 layers and 1,000 pages, which must fit side by side, 36 pt a
 app with at most 514,288 objects and 4,194,304 anchors. Art that crosses the edge of a page and reaches past
 4,000,000 pt once the pages are side by side does not open again either. A file past one of these that holds at most
 1,000,000 objects and 16,000,000 points is still written, and the `warnings` say that parts of it are left out when it
-is opened again. The web app's lower limits are checked only for an export made in the web app.
+is opened again. The web app's lower limits are checked only for an export made in the web app. A page side that is
+shorter than 1 pt or longer than 163,830 pt in the file's 0.1 µm units is written at that length, and the `warnings`
+say that it opens again 1 pt or 163,830 pt long if the page fits. A page left out for lack of room gets only the
+partial-opening warning. A page side that rounds to 0 units is refused with a message.
 
 ## Printing
 
