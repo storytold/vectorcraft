@@ -193,8 +193,8 @@ pub(crate) fn prepare_noting(
     } else {
         output.losses.extend(notes.lost_inks_warning(pages.as_deref()).map(str::to_owned));
     }
-    // See-through images over bare paper are not flattened, and neither is a pattern fill that is
-    // not expanded when nothing else is flattened.
+    // See-through images over bare paper are not flattened, and neither is a pattern fill that
+    // PostScript writes in one paint when nothing else is flattened.
     output.transparency_flattened = postscript && notes.flattened_on_pages;
     note_flattened_contours(&printed, &o, pages.as_deref(), contours, output);
     if notes.undecoded {

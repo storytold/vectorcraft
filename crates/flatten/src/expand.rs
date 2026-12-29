@@ -444,6 +444,71 @@ fn holds_transparent_image_patterns_within(
     }
 }
 
+/// Whether `n`, art of `d` with its transparent pattern fills expanded as far as they can be
+/// ([`expand_transparent_image_patterns`]), is or holds a path or compound path that still draws such a
+/// fill as tiles, as `written` says: one whose tiles cannot be placed ([`pattern_tiles`]) or make too
+/// many objects. Clipping paths and the members of compound paths and shapes are never expanded and do
+/// not count.
+pub(crate) fn keeps_transparent_tiles(
+    d: &Document,
+    n: &Node,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+    written: TilesWritten<'_>,
+) -> bool {
+    if !drawn(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let keeps = |i: &AppearanceItem| {
+                pattern_fill(d, i).is_some()
+                    && transparent_pattern_paint(d, n, i, see_through, colorize, MAX_TILE_DEPTH, false)
+                    && lays_tiles(d, n, i, written)
+            };
+            n.appearance.items.iter().any(keeps) && !only_shapes(d, n)
+        }
+        _ => n.children().into_iter().flatten().any(|c| keeps_transparent_tiles(d, c, see_through, colorize, written)),
+    }
+}
+
+/// Which pattern fills a writer draws as their tiles. It draws the others in one paint, with a warning.
+#[derive(Clone, Copy)]
+pub(crate) enum TilesWritten<'a> {
+    All,
+    /// Those of no more tiles than a fill places, when the tiles over the whole shape, or those over one of
+    /// these pages, hold no more than a page can ([`TileWork`](vectorcraft_render::effects::TileWork)).
+    WithinLimits(&'a [Rect]),
+}
+
+/// Whether pattern fill `item` of path `l` lays tiles over the shape it paints that `written` says are
+/// written. The copies that the effects of the tiles make count.
+fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritten<'_>) -> bool {
+    use vectorcraft_render::effects::{TileWork, copied_size};
+
+    let reshaped = reshaped(d, l);
+    let l = reshaped.as_ref().unwrap_or(l);
+    let bounds = node_path(l).and_then(|(path, _)| {
+        let bounds = path.bounds()?;
+        fill_shape(d, l, item, &path, bounds).map(|(_, _, bounds, _)| bounds)
+    });
+    let (Some((_, def, xf)), Some(bounds)) = (pattern_fill(d, item), bounds) else { return false };
+    let too_many = def.exceeds_tile_limit(xf, bounds);
+    let TilesWritten::WithinLimits(pages) = written else {
+        return too_many || !def.offsets_covering(xf.inverse().transform_rect_bbox(bounds)).is_empty();
+    };
+    let room = TileWork::default().left();
+    let size = |of: fn(&Node) -> usize| def.art.iter().map(|a| of(a)).fold(0, usize::saturating_add);
+    let per_tile = size(art_size).max(size(copied_size));
+    let fit = |area: Rect| {
+        let count = def.offsets_covering(xf.inverse().transform_rect_bbox(area)).len();
+        count > 0 && per_tile.saturating_mul(count) <= room
+    };
+    let on_pages = || pages.iter().map(|page| bounds.intersect(*page)).any(|area| area.area() > 0.0 && fit(area));
+    !too_many && (fit(bounds) || on_pages())
+}
+
 /// Whether `n` is shown and isn't a template layer.
 fn drawn(n: &Node) -> bool {
     n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. })

@@ -19,6 +19,7 @@ use vectorcraft_render::{RenderOptions, Rendered};
 use super::super::flatten::{
     FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, brush_art_shows_transparency, expand_tiles_noting, flatten_expanded_noting_in,
     flatten_source_noting_in, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
+    unexpanded_tiles_show_transparency,
 };
 use super::super::links::LinkBase;
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
@@ -510,6 +511,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let shows_transparency = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l));
     let transparent = shows_transparency
         || written.layers.iter().any(|l| set.flatten.draws_see_through_image(l))
+        || unexpanded_tiles_show_transparency(&written, &set.flatten, &regions)
         || placed_art_shows_transparency(&written, &set.flatten)
         || symbol_art_shows_transparency(&written, &set.flatten)
         || brush_art_shows_transparency(&written, &set.flatten);

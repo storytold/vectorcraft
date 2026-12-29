@@ -1,0 +1,11 @@
+# See-through pattern fills that cannot be expanded are flattened
+
+Exports to files without transparency (PDF 1.3, PDF/X-1a and PDF/X-3, EPS and PostScript) expand a pattern fill into its tiles when they hold art with transparency. Some fills stay a pattern: a rotated, flipped or stretched pattern whose tile holds a raster effect, a 3D effect or a symbol, and a fill whose tiles would make too many objects. When such a fill was the only transparency in the document, nothing was flattened and the file kept the transparency in its tiles.
+
+These fills now count as transparency, so they are flattened with the art under them.
+
+EPS and PostScript draw a fill of more than 250,000 tile positions, or of tiles that hold more than 10,000,000 objects and points, in one color with a warning. They still do that when nothing else in the document is flattened.
+
+A PostScript print job now also reports that transparency is flattened for a fill that stays a pattern.
+
+Tests: `crates/engine/src/tests/legacy_ai.rs`, `crates/engine/src/cmd/fileio/tests_eps.rs`.

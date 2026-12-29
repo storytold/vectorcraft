@@ -149,13 +149,18 @@ fn flattening_over_white_leaves_fading_colorized_pattern_tile_images_alone() {
     }
 }
 
-/// EPS export expands pattern tile images once: flattening the expanded
-/// document leaves the patterns the expansion kept, past its object limit, as they are.
+/// EPS export expands pattern tile images once. Flattening the expanded document also flattens the pattern
+/// fills that the expansion kept.
 #[test]
-fn flattening_an_expanded_document_does_not_expand_patterns_again() {
+fn flattening_an_expanded_document_flattens_the_pattern_fills_left_in_it() {
     let s = colorized_pattern_over_blue();
     let d = &s.doc().unwrap().doc;
-    assert!(crate::cmd::flatten::flatten_expanded(d, &crate::cmd::FlattenOptions::default()).unwrap().is_none());
+
+    let flat = crate::cmd::flatten::flatten_expanded(d, &crate::cmd::FlattenOptions::default()).unwrap().expect("the fill is flattened");
+
+    assert_eq!(filling_patterns(&flat), Vec::<String>::new());
+    let (before, after) = (tile_halves(d), tile_halves(&flat));
+    assert!(same_halves(after, before), "{after:?}, not {before:?}");
 }
 
 #[test]
@@ -717,6 +722,106 @@ fn a_pattern_tile_counts_the_transparency_that_its_type_draws() {
         let (s, _) = type_pattern_over_blue(edit);
         let d = &s.doc().unwrap().doc;
         assert_eq!(crate::cmd::expand::has_transparent_image_patterns(d, &Default::default(), &|_, _| true), counts, "{case}");
+    }
+}
+
+/// [`colorized_pattern_over_blue`] with the square filled with a pattern placed by `xf`, whose 32 pt tile
+/// has only a green path over its top half, as `edit` changes it.
+fn green_pattern_over_blue(xf: craft_geom::Affine, edit: impl FnOnce(&mut vectorcraft_doc::Node)) -> (Session, vectorcraft_doc::NodeId) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, PatternDef};
+
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let top = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 32.0, 16.0));
+    let mut top = Node::path(d.alloc_id(), top, Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0));
+    edit(&mut top);
+    let tile = craft_geom::Rect::new(0.0, 0.0, 32.0, 32.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("Green", vec![std::sync::Arc::new(top)]) });
+    *d.node_mut(square).unwrap().appearance.items[0].paint_mut() = Paint::Pattern { pattern: "Green".into(), xf };
+    (s, square)
+}
+
+/// Blur `n` a little.
+fn blur(n: &mut vectorcraft_doc::Node) {
+    n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+}
+
+/// The tiles of a rotated pattern cannot be placed one by one when their art is blurred. The fill is
+/// flattened all the same, also as the only see-through art of the document.
+#[test]
+fn pdf13_flattens_a_rotated_pattern_fill_with_a_blurred_path_in_its_tile() {
+    let (mut s, _) = green_pattern_over_blue(craft_geom::rotate_deg(90.0), blur);
+    let d = &s.doc().unwrap().doc;
+    let halves = tile_halves(d);
+    assert!(same_halves(halves, [[0, 0, 255], [0, 255, 0]]), "the tile over the blue square: {halves:?}");
+    let flat = crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().expect("the fill is flattened");
+    assert_eq!(filling_patterns(&flat), Vec::<String>::new());
+
+    assert_pdf13_draws_pattern_square_as_canvas(&mut s);
+
+    let r = s.execute("document.exportPdf", &json!({"compatibility": "1.3"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("/SMask"));
+}
+
+/// EPS flattens a fill whose tiles cannot be placed one by one. One of more tiles than a fill places stays a
+/// pattern fill, which the writer draws in one paint and says so.
+#[test]
+fn eps_flattens_unexpanded_pattern_fills_that_it_writes_as_tiles() {
+    for (xf, flattened) in [(craft_geom::rotate_deg(90.0), true), (craft_geom::Affine::scale(1e-3), false)] {
+        let (s, _) = green_pattern_over_blue(xf, blur);
+        let d = &s.doc().unwrap().doc;
+
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(d, "eps", &json!({})).unwrap();
+
+        assert_eq!(warnings.iter().any(|w| w.contains("flattened")), flattened, "{xf:?}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w.ends_with("written as one color")), !flattened, "{xf:?}: {warnings:?}");
+    }
+}
+
+/// Which unexpanded pattern fills need flattening for a file without transparency, and for EPS, which draws
+/// a fill of too many or too detailed tiles in one paint.
+#[test]
+fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
+    use crate::cmd::flatten::{FlattenOptions, OverWhite, unexpanded_tiles_show_transparency};
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{Node, NodeKind};
+
+    fn copied(n: &mut Node) {
+        n.opacity = 0.5;
+        let params = json!({"moveH": 0.01, "copies": 900});
+        let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+        n.appearance.effects.extend([copies.clone(), copies]);
+    }
+    fn clip(n: &mut Node) {
+        let NodeKind::Path { clipping, .. } = &mut n.kind else { panic!("a path") };
+        *clipping = true;
+    }
+    type Edit = fn(&mut Node);
+    let see_through: Edit = |n| n.opacity = 0.5;
+    // The whole square, and part of one tile.
+    let (whole, part) = (Rect::new(0.0, 0.0, 200.0, 200.0), Rect::new(72.0, 72.0, 73.0, 73.0));
+    let cases: [(&str, Affine, Edit, Edit, Rect, [bool; 2]); _] = [
+        ("see-through tiles", Affine::IDENTITY, see_through, |_| {}, whole, [true, true]),
+        ("opaque tiles", Affine::IDENTITY, |_| {}, |_| {}, whole, [false, false]),
+        ("more tiles than a fill places", Affine::scale(1e-3), see_through, |_| {}, whole, [true, false]),
+        ("tiles whose effects make too many copies", Affine::IDENTITY, copied, |_| {}, whole, [true, false]),
+        ("such tiles with one on the page", Affine::IDENTITY, copied, |_| {}, part, [true, true]),
+        ("a placement that cannot be inverted", Affine::scale(0.0), see_through, |_| {}, whole, [false, false]),
+        ("a hidden shape", Affine::IDENTITY, see_through, |n| n.visible = false, whole, [false, false]),
+        ("a clipping path", Affine::IDENTITY, see_through, clip, whole, [false, false]),
+    ];
+    for (case, xf, tile, shape, page, counts) in cases {
+        let (mut s, square) = green_pattern_over_blue(xf, tile);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        shape(d.node_mut(square).unwrap());
+        let eps = FlattenOptions { over_white: Some(OverWhite::of(d, true).unwrap()), ..Default::default() };
+
+        let found = [FlattenOptions::default(), eps].map(|o| unexpanded_tiles_show_transparency(d, &o, &[page]));
+
+        assert_eq!(found, counts, "{case}");
     }
 }
 
