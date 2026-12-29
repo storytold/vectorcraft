@@ -2086,6 +2086,8 @@ struct ElementSeamSource<'a> {
 impl<'a> ElementSeams<'a> {
     /// The most pairs compared for each element, on average.
     const PAIRS_PER_ELEMENT: usize = 512;
+    /// The comparisons of a corner of one piece with a side of the other that count as one more pair.
+    const CORNERS_PER_PAIR: usize = 64;
     /// The most pixels looked at for one group.
     const MAX_PIXELS: usize = 256 << 20;
 
@@ -2130,6 +2132,9 @@ impl<'a> ElementSeams<'a> {
             entry.source.get_or_init(|| reader.source(entry.node)).as_ref()
         };
         let (Some(a), Some(b)) = (source(below), source(above)) else { return false };
+        let corners = a.shape.len().saturating_mul(b.shape.len());
+        let Some(left) = self.left.get().checked_sub(corners / Self::CORNERS_PER_PAIR) else { return false };
+        self.left.set(left);
         let overlap = convex_intersection(&a.shape, &b.shape);
         if signed_area(&overlap).abs() == 0.0 {
             return true;
@@ -2590,6 +2595,20 @@ mod warp_tests {
         for _ in 0..2 {
             assert!(seams.covers(0, 1));
             assert_eq!(images_read(), 1);
+        }
+
+        // Pieces apart from each other cover nothing below them, until comparing their corners costs too much.
+        let ring = |x: f64, corners: u32| -> Vec<craft_geom::Point> {
+            let angle = |i: u32| std::f64::consts::TAU * f64::from(i) / f64::from(corners);
+            (0..corners).map(|i| craft_geom::Point::new(x + angle(i).cos(), angle(i).sin())).collect()
+        };
+        for (corners, compared) in [(64, true), (640, false)] {
+            let mut seams = ElementSeams::new(&doc, &[a, b], None, false, false);
+            assert!(seams.covers(0, 1));
+            for (entry, x) in seams.sources.iter_mut().zip([0.0, 1000.0]) {
+                entry.source.get_mut().and_then(Option::as_mut).unwrap().shape = ring(x, corners);
+            }
+            assert_eq!(seams.covers(0, 1), compared, "{corners} corners");
         }
     }
 }
