@@ -132,6 +132,8 @@ pub(super) struct LiveRasterBudget {
     pub pixels: u64,
     /// The remaining placements of staged images in the exported art.
     pub placements: usize,
+    /// [`FlattenReport::clips`].
+    pub clips: bool,
     /// Can the images hold ink amounts, whose transparency is an opacity mask of its own?
     pub inks: bool,
 }
@@ -269,6 +271,7 @@ impl FlattenReport {
                 images: super::effects::MAX_IMAGE_DRAWS,
                 pixels: super::super::menucmds::MAX_PIXELS as u64,
                 placements: super::effects::MAX_IMAGE_DRAWS,
+                clips: true,
                 inks: which == Which::All,
             },
             unstaged: Default::default(),
