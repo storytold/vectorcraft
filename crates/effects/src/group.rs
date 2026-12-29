@@ -1087,6 +1087,7 @@ fn plain_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes
 /// its fills and strokes on its plane.
 fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
     let marks = MarkedCharacterStrokes::for_instance(n);
+    let pending = crate::PendingRowEffects::enter(n);
     let mut art = instance_art(doc, n, hook, nodes)?;
     if n.projection().is_some() {
         let left = nodes.left();
@@ -1101,6 +1102,7 @@ fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, node
             return None;
         }
     }
+    drop(pending);
     let rows = crate::reshape::add_instance_row_effects(doc, n, &mut art);
     crate::reshape::outline_type_with_rows(doc, &mut art, rows);
     MarkedCharacterStrokes::finish(marks, &mut art);
@@ -1764,9 +1766,11 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             // The raster effects in the art then follow the instance's own Transform effects as well.
             let later = crate::raster::LaterGroups::enter(n);
             let marks = MarkedCharacterStrokes::for_instance(n);
+            let pending = crate::PendingRowEffects::enter(n);
             let mut art = instance_art(doc, n, hook?, nodes)?;
             crate::reshape::outline_nested_text(doc, &mut art, false);
             three_d::keeping_three_d_members(|| counted_in(nodes, || instance_members_as_drawn(doc, n, &mut art)));
+            drop(pending);
             crate::reshape::add_instance_row_effects(doc, n, &mut art);
             MarkedCharacterStrokes::finish(marks, &mut art);
             drop(later);
@@ -3134,6 +3138,8 @@ fn pathfinder_pieces(
     let effects = || group.appearance.effects.iter().filter(|e| e.visible);
     // The operations that keep a clipping path only for its fills tell its strokes apart as well.
     let _marked = effects().any(|e| op_of(&e.id).is_some_and(|op| !is_shape_mode(op))).then(crate::reshape::ShapeSources::mark);
+    // A stroke that an operation removes takes no effects of an instance around it.
+    let _pending = effects().any(|e| op_of(&e.id).is_some_and(removes_strokes)).then(crate::PendingRowEffects::leave);
     for (at, e) in effects().enumerate() {
         let mixes = |e: &Effect| matches!(op_of(&e.id), Some(PathfinderOp::HardMix | PathfinderOp::SoftMix));
         let _mixing = Mixing::enter(effects().skip(at).any(mixes));
@@ -3502,9 +3508,11 @@ pub fn paints_when_shown(item: &AppearanceItem) -> bool {
 
 /// Does `item` draw anything: does it paint ([`paints`]), or is it a stroke of no weight whose own
 /// effects create pixels without painted input, such as a Rasterize on white or an SVG filter with
-/// a flood ([`crate::raster::item_paints_without_input`])?
+/// a flood ([`crate::raster::item_paints_without_input`])? The effects that a symbol instance adds later
+/// to the strokes in its art count while that art is made ([`crate::PendingRowEffects`]).
 pub fn draws(item: &AppearanceItem) -> bool {
-    paints(item) || (item.visible() && !item.paint().is_none() && crate::raster::item_paints_without_input(item))
+    let without_paint = || crate::raster::item_paints_without_input(item) || crate::PendingRowEffects::draw(item);
+    paints(item) || (item.visible() && !item.paint().is_none() && without_paint())
 }
 
 /// Does `item` make a piece of its own when a path's fills and strokes are taken apart: does it
@@ -3775,9 +3783,10 @@ pub(crate) fn shape_node(id: NodeId, path: PathData, rule: FillRule, ap: Appeara
 /// One of a container's own fills or strokes as art: `item` painting every shape of `shapes`, an
 /// unplaced gradient placed across `bounds` (the whole group). Several shapes share the item's
 /// opacity and blend mode as one layer, as one fill would, and each has them on its own item for a
-/// mix ([`Mixing`]), whose faces do not take them. An item with a Rasterize on white keeps them on
-/// each path too, where they fade and blend its paint and not the white background
-/// ([`crate::raster::fades_only_paint`]). `None` when there are no shapes.
+/// mix ([`Mixing`]), whose faces do not take them. An item with a Rasterize on white, or one that takes
+/// it later from a symbol instance ([`crate::PendingRowEffects`]), keeps them on each path too, where
+/// they fade and blend its paint and not the white background ([`crate::raster::fades_only_paint`]).
+/// `None` when there are no shapes.
 pub(crate) fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], bounds: Option<Rect>) -> Option<Node> {
     if shapes.is_empty() {
         return None;
@@ -3789,7 +3798,7 @@ pub(crate) fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, F
     if let [(path, rule)] = shapes {
         return Some(shape_node(id, path.clone(), *rule, ap));
     }
-    let shared = !MIXING.get() && !crate::raster::fades_only_paint(item);
+    let shared = !MIXING.get() && !crate::raster::fades_only_paint(crate::PendingRowEffects::on(item).as_ref().unwrap_or(item));
     if shared {
         match &mut ap.items[0] {
             AppearanceItem::Fill(f) => (f.opacity, f.blend) = (1.0, Default::default()),
@@ -5024,6 +5033,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
 fn draw_clip_path(path: &mut Arc<Node>) {
     // Its region is the one it clips to on the canvas, also around the shapes of a solid.
     let _drawn = SolidShapes::leave();
+    let _pending = crate::PendingRowEffects::leave();
     if let Some(applied) = replaced(path, || crate::clip::with_clip_effects_applied_while(path, DrawnFrame::take_member)) {
         *path = Arc::new(applied);
     }
@@ -5555,6 +5565,7 @@ fn holds_live(n: &Node) -> bool {
 /// calls running have no more members to visit ([`DrawnFrame::spent`]) before all of the art is drawn.
 fn drawn_mask(doc: Option<&Document>, mask: &vectorcraft_doc::OpacityMask) -> Option<Node> {
     let _hidden = mask.disabled.then(crate::HiddenArt::enter);
+    let _pending = crate::PendingRowEffects::leave();
     // An effect that leaves an instance in a mask as it is leaves the masked object too
     // ([`has_placed_mask`]).
     let _instances = crate::reshape::ReshapedInstances::leave();

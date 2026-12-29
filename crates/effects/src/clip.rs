@@ -470,6 +470,7 @@ fn members_cut(n: &Node) -> Option<Node> {
     }
     // With underlined type a shape can be past the budget that is within it by its glyphs.
     let refused = crate::group::RefusedScope::with_own_hook();
+    let _pending = crate::PendingRowEffects::leave();
     let on_shapes = crate::group::OnShapesOnly::enter();
     let mut shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
     drop(on_shapes);
