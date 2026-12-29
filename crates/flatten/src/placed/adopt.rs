@@ -717,53 +717,145 @@ struct LoopMember<'a> {
     links: Vec<(ResourceKey, bool)>,
 }
 
-/// The names in the document of the definitions in the loop `members` when `first` is the one
-/// named `start` there. What that one uses gives the names of those that `first` uses, and so on.
-/// `None` when a definition would have two names or a name that is not one of its copies, or when
-/// the document's definitions use others. `links` keeps the links of each definition read there.
-fn follow_loop<'k>(
-    (first, start): (&'k ResourceKey, &str),
-    members: &'k BTreeMap<&'k ResourceKey, LoopMember<'k>>,
-    dst: &Document,
-    held: &HeldResources<'_>,
-    links: &mut BTreeMap<ResourceKey, Vec<ResourceKey>>,
-) -> Option<BTreeMap<&'k ResourceKey, String>> {
-    let mut names: BTreeMap<&ResourceKey, String> = BTreeMap::new();
-    let mut open = vec![(first, start.to_string())];
-    while let Some((key, name)) = open.pop() {
-        if let Some(found) = names.get(key) {
-            if *found != name {
-                return None;
-            }
-            continue;
-        }
-        let member = members.get(key).filter(|member| member.offered.contains(name.as_str()))?;
-        let theirs = links.entry((key.0, name.clone())).or_insert_with_key(|key| held.links(dst, key));
-        if member.links.len() != theirs.len() {
+impl<'a> LoopMember<'a> {
+    /// The definitions of the loop that this one uses, with their names in the document when the
+    /// definition that uses `theirs` there is its copy. `None` when that one uses others.
+    fn used_by_copy(&'a self, theirs: &[ResourceKey]) -> Option<Vec<LoopCopy<'a>>> {
+        if self.links.len() != theirs.len() {
             return None;
         }
-        for ((ours, looped), theirs) in member.links.iter().zip(theirs.iter()) {
+        let mut used = vec![];
+        for ((ours, looped), theirs) in self.links.iter().zip(theirs) {
             if ours.0 != theirs.0 || (!looped && ours.1 != theirs.1) {
                 return None;
             }
             if *looped {
-                open.push((ours, theirs.1.clone()));
+                used.push((ours, theirs.1.clone()));
             }
         }
-        names.insert(key, name);
+        Some(used)
     }
-    let distinct: BTreeSet<(ResourceKind, &String)> = names.iter().map(|(key, name)| (key.0, name)).collect();
-    let complete = distinct.len() == members.len();
-    complete.then_some(names)
+}
+
+/// A definition of a loop with the name of what could be its copy in the document.
+type LoopCopy<'a> = (&'a ResourceKey, String);
+
+/// One name in the document for each definition of a loop.
+type LoopNames<'a> = BTreeMap<&'a ResourceKey, String>;
+
+/// The work of a [`LoopSearch`] at most: 1 for each copy looked at and 1 for each link of the incoming
+/// definition that it is compared with. Past it, the definitions of the loop are copied again.
+const MAX_LOOP_WORK: usize = 2_000_000;
+
+/// The search for copies in the document of the definitions in the loop `members`. It looks at each
+/// copy once, however many searches reach it.
+struct LoopSearch<'k> {
+    members: &'k BTreeMap<&'k ResourceKey, LoopMember<'k>>,
+    dst: &'k Document,
+    held: &'k HeldResources<'k>,
+    /// What is left of [`MAX_LOOP_WORK`]. At 0 the search is over and finds nothing more.
+    work_left: usize,
+    copies: Vec<LoopCopy<'k>>,
+    /// Where each copy is in `copies`.
+    places: BTreeMap<LoopCopy<'k>, usize>,
+    /// The places of the copies that each of `copies` uses: `None` for one that does not fit.
+    uses: Vec<Option<Vec<usize>>>,
+    /// The links of each definition read in the document.
+    links: BTreeMap<ResourceKey, Vec<ResourceKey>>,
+    /// The names that [`Self::names`] found and has not given yet, by the place of the copy among them
+    /// that the search starts at.
+    found: BTreeMap<usize, LoopNames<'k>>,
+}
+
+impl<'k> LoopSearch<'k> {
+    fn new(members: &'k BTreeMap<&'k ResourceKey, LoopMember<'k>>, dst: &'k Document, held: &'k HeldResources<'k>) -> Self {
+        Self {
+            members,
+            dst,
+            held,
+            work_left: MAX_LOOP_WORK,
+            copies: vec![],
+            places: BTreeMap::new(),
+            uses: vec![],
+            links: BTreeMap::new(),
+            found: BTreeMap::new(),
+        }
+    }
+
+    fn place(&mut self, copy: LoopCopy<'k>) -> usize {
+        let next = self.copies.len();
+        let place = *self.places.entry(copy.clone()).or_insert(next);
+        if place == next {
+            self.copies.push(copy);
+        }
+        place
+    }
+
+    /// The names of all the definitions when `first`, one of them, is the one named `start` in the
+    /// document and the copies use each other as the definitions of the loop do. No two of a kind
+    /// share a name.
+    fn names(&mut self, first: &'k ResourceKey, start: &str) -> Option<LoopNames<'k>> {
+        if self.work_left == 0 {
+            return None;
+        }
+        let from = self.copies.len();
+        let place = self.place((first, start.to_string()));
+        while let Some((key, name)) = self.copies.get(self.uses.len()).cloned() {
+            let cost = self.members[key].links.len().saturating_add(1);
+            let left = self.work_left.checked_sub(cost);
+            self.work_left = left.unwrap_or(0);
+            left?;
+            let used = self.used_by(key, name);
+            let used = used.map(|used| {
+                let mut places: Vec<_> = used.into_iter().map(|copy| self.place(copy)).collect();
+                places.sort_unstable();
+                places.dedup();
+                places
+            });
+            self.uses.push(used);
+        }
+        // No copy that an earlier search looked at uses a new one, so no group holds both.
+        let graph: Vec<Vec<usize>> =
+            self.uses[from..].iter().map(|used| used.iter().flatten().filter_map(|i| i.checked_sub(from)).collect()).collect();
+        for (group, _) in components(&graph) {
+            let group: Vec<usize> = group.into_iter().map(|i| i + from).collect();
+            if let Some(names) = self.names_in(&group) {
+                let of_first = group.iter().find(|i| self.copies[**i].0 == first);
+                self.found.extend(of_first.map(|i| (*i, names)));
+            }
+        }
+        self.found.remove(&place)
+    }
+
+    /// The copies that the one of `key` named `name` uses, when it fits.
+    fn used_by(&mut self, key: &'k ResourceKey, name: String) -> Option<Vec<LoopCopy<'k>>> {
+        let member = self.members.get(key).filter(|member| member.offered.contains(name.as_str()))?;
+        let (dst, held) = (self.dst, self.held);
+        let theirs = self.links.entry((key.0, name)).or_insert_with_key(|key| held.links(dst, key));
+        member.used_by_copy(theirs)
+    }
+
+    /// The names of the copies `group`, places in order of copies that use each other, when they are
+    /// one copy of each definition and use no copy outside the group.
+    fn names_in(&self, group: &[usize]) -> Option<LoopNames<'k>> {
+        let inside = |i: &usize| self.uses[*i].as_ref().is_some_and(|used| used.iter().all(|other| group.binary_search(other).is_ok()));
+        if group.len() != self.members.len() || !group.iter().all(inside) {
+            return None;
+        }
+        let names: LoopNames<'k> = group.iter().map(|i| self.copies[*i].clone()).collect();
+        let distinct: BTreeSet<(ResourceKind, &String)> = names.iter().map(|(key, name)| (key.0, name)).collect();
+        let complete = distinct.len() == self.members.len();
+        complete.then_some(names)
+    }
 }
 
 /// Share the definitions of `group`, which use each other in a loop and only resources outside it
 /// whose names are final, when the document holds copies of them all that use each other in the same
 /// way. Each definition is compared with the names of all the others in force.
 ///
-/// The one with the fewest copies in the document is taken for each of them in turn, which gives
-/// the copies of the others. Definitions that use each other fit one way at most for each copy, so
-/// each definition of the document is compared once at most.
+/// The one with the fewest copies in the document is taken for each of them in turn, which gives the
+/// copies of the others ([`LoopSearch`]). A copy is in one set of names at most, so each is compared
+/// once at most.
 fn reuse_loop(group: &[&ResourceKey], placing: Placing<'_>, held: &HeldResources<'_>, fixed: [&Renames; 3], plans: &mut [&mut Renames; 4]) {
     let maps = resource_names(fixed, plans);
     if group.iter().any(|key| keeps_name(key, maps)) {
@@ -787,9 +879,9 @@ fn reuse_loop(group: &[&ResourceKey], placing: Placing<'_>, held: &HeldResources
         })
         .collect();
     let Some(first) = members.iter().min_by_key(|(_, member)| member.offered.len()).map(|(key, _)| *key) else { return };
-    let mut links = BTreeMap::new();
+    let mut search = LoopSearch::new(&members, placing.dst, held);
     for start in held.candidates(first) {
-        let Some(names) = follow_loop((first, start), &members, placing.dst, held, &mut links) else { continue };
+        let Some(names) = search.names(first, start) else { continue };
         let mut before = vec![];
         for (key, name) in &names {
             before.extend(plans[key.0 as usize].insert(key.1.clone(), (Some(name.clone()), false)).map(|plan| (*key, plan)));
@@ -824,7 +916,7 @@ fn resource_names<'a>(fixed: [&'a Renames; 3], plans: &'a [&mut Renames; 4]) -> 
 }
 
 /// The names in `maps` of the resources of a kind.
-fn planned<'a>(kind: ResourceKind, maps: ResourceNames<'a>) -> &'a Renames {
+fn planned(kind: ResourceKind, maps: ResourceNames<'_>) -> &Renames {
     match kind {
         ResourceKind::Symbol => maps[1],
         ResourceKind::Pattern => maps[2],
@@ -3542,6 +3634,84 @@ mod naming_tests {
             }
             assert_eq!(place(&mut target), second, "{what}: the new copies are reused");
         }
+    }
+
+    /// Places an instance of symbol `Card` of `source` in `target`, and gives the name that the symbol
+    /// has there and how many symbols and graph designs `target` holds then.
+    fn place_card(target: &mut Document, source: &Document) -> (String, usize, usize) {
+        let mut art = [instance("Card")];
+        adopt(target, source, &mut art, "file.place").unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+        (symbol.clone(), target.symbols.len(), target.graph_designs.len())
+    }
+
+    /// A document whose symbols `Card`, `Middle` and `Changed` are not those of a placed file.
+    fn with_other_symbols(art: &Node) -> Document {
+        let mut target = Document::new(20.0, 20.0);
+        let taken = ["Card", "Middle", "Changed"].map(|name| Symbol { name: name.into(), art: Arc::new(art.clone()), dynamic: true });
+        target.symbols.extend(taken);
+        target
+    }
+
+    /// A symbol of a loop whose name is free in the document takes it, so the others get new copies
+    /// that use it, although older copies of them all are there. The next placement reuses the new ones.
+    #[test]
+    fn a_loop_with_a_free_name_is_copied_under_it_and_then_reused() {
+        let star =
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let source = looped(
+            &[("Star", star.clone()), ("Card", instance("Middle")), ("Middle", instance("Changed")), ("Changed", instance("Star"))],
+            &[],
+            &[("Changed", "Star")],
+        );
+        let mut target = with_other_symbols(&star);
+        assert_eq!(place_card(&mut target, &source).0, "Card 2");
+        target.symbols.retain(|symbol| symbol.name != "Middle");
+
+        let copied = place_card(&mut target, &source);
+        assert_eq!(copied.0, "Card 3");
+        let shown = |name: &str| {
+            let NodeKind::SymbolInstance { symbol, .. } = &target.symbol(name).unwrap().art.kind else { panic!("an instance") };
+            symbol.clone()
+        };
+        assert_eq!([shown("Card 3"), shown("Middle")], ["Middle", "Changed 3"]);
+        assert_eq!(target.symbol_variant("Changed 3").unwrap().of, "Card 3");
+        assert_eq!(place_card(&mut target, &source), copied);
+    }
+
+    /// Two designs of a loop that look the same, whose long names are cut to the same start, do not
+    /// become one design of the document.
+    #[test]
+    fn designs_of_a_loop_do_not_share_one_copy() {
+        let star =
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let names = ["A", "B"].map(|end| "C".repeat(GraphDesign::MAX_NAME - 1) + end);
+        let graph = |names: [&String; 2]| {
+            let mut n = Node::group(NodeId(2), vec![]);
+            n.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: names.map(|name| Some(name.clone())).to_vec(), ..Default::default() }));
+            n
+        };
+        let mut source = looped(
+            &[("Star", star.clone()), ("Card", instance("Middle")), ("Middle", graph([&names[0], &names[1]])), ("Changed", instance("Star"))],
+            &[],
+            &[("Changed", "Star")],
+        );
+        let designs =
+            |art: &Node| -> Vec<GraphDesign> { names.iter().map(|name| GraphDesign { name: name.clone(), art: Arc::new(art.clone()) }).collect() };
+        source.graph_designs = designs(&instance("Changed"));
+        let mut target = with_other_symbols(&star);
+        target.graph_designs = designs(&star);
+
+        let first = place_card(&mut target, &source);
+        assert_eq!((first.0.as_str(), first.2), ("Card 2", 4));
+        assert_eq!(place_card(&mut target, &source), first);
+
+        let shared = target.graph_designs[2].name.clone();
+        let middle = target.symbols.iter_mut().find(|symbol| symbol.name == "Middle 2").unwrap();
+        middle.art = Arc::new(graph([&shared, &shared]));
+        let second = place_card(&mut target, &source);
+        assert_eq!((second.0.as_str(), second.2), ("Card 3", 6));
+        assert_eq!(place_card(&mut target, &source), second);
     }
 
     /// A file with symbols `Star`, `Star 2`… of a square in `color`, or, `nested`, of an instance of

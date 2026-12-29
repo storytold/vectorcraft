@@ -160,6 +160,40 @@ fn separations_warn_about_a_mesh_that_a_3d_effect_recolors() {
     }
 }
 
+/// A 3D effect on an instance, or on a group that holds it, draws a stained mesh, which has no spot
+/// ink to lose. An unstained instance beside it still loses the ink of its mesh.
+#[test]
+fn separations_warn_about_a_symbols_mesh_only_where_no_stain_covers_its_ink() {
+    let extrude = Effect { id: "threeD.extrude".into(), params: json!({}), visible: true };
+    let mut plain = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
+    let art = plain.remove(NodeId(900)).unwrap();
+    plain.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art, dynamic: false });
+    let instance = |id, stain: Option<f32>| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+        n.appearance.items.extend(stain.map(|opacity| {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(BLACK));
+            fill.opacity = opacity;
+            AppearanceItem::Fill(fill)
+        }));
+        n
+    };
+    let group = |members: Vec<Node>| Node::group(NodeId(910), members.into_iter().map(std::sync::Arc::new).collect());
+    for (what, mut n, expected) in [
+        ("an instance", instance(901, None), 1),
+        ("a half stained instance", instance(901, Some(0.5)), 0),
+        ("a stained instance", instance(901, Some(1.0)), 0),
+        ("a group of an instance", group(vec![instance(901, None)]), 1),
+        ("a group of a half stained instance", group(vec![instance(901, Some(0.5))]), 0),
+        ("a group of a stained instance", group(vec![instance(901, Some(1.0))]), 0),
+        ("a group of a stained and an unstained instance", group(vec![instance(901, Some(1.0)), instance(902, None)]), 1),
+    ] {
+        n.appearance.effects.push(extrude.clone());
+        let mut d = plain.clone();
+        d.insert(d.default_layer(), 0, n).unwrap();
+        assert_eq!(ink_warnings(&d, &separations()), expected, "{what}");
+    }
+}
+
 /// An instance's fill stains the meshes of its symbol as it stains solid fills, so the pieces that an
 /// effect cuts a mesh into print the stained color and not the spot ink of the mesh, without a warning.
 #[test]

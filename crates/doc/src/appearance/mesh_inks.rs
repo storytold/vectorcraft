@@ -9,7 +9,7 @@ use vectorcraft_color::{Color, Paint};
 
 use super::{AppearanceItem, PaintSources};
 use crate::live::MeshPoint;
-use crate::{Document, Node, NodeKind};
+use crate::{Document, Node, NodeKind, symbol_overrides};
 
 /// The color of a corner of a mesh patch, the swatch it is linked to, and its tint.
 pub type MeshCorner = (Color, Option<String>, f32);
@@ -114,30 +114,97 @@ pub fn existing_mesh_ink_losses(doc: &Document, source: &Node) -> PaintSources {
 
 fn mesh_ink_notes(doc: Option<&Document>, source: &Node, include_kept: bool) -> PaintSources {
     let mut links = BTreeMap::new();
-    let (mut followed, mut waiting) = (BTreeSet::new(), vec![source]);
-    while let Some(n) = waiting.pop() {
-        for (color, name) in n.extras().mesh_ink_sources.iter().flat_map(|sources| sources.iter()) {
-            if let Some(name) = name
-                && (include_kept || !keeps_mesh_ink(n, name))
-            {
-                links.entry(name.as_str()).or_insert(*color);
+    let mut shown = ShownArt { waiting: vec![(source, None)], followed: BTreeSet::new(), objects_left: MAX_COPIED_OBJECTS };
+    while let Some((art, instance)) = shown.waiting.pop() {
+        let repainted = instance.map(|instance| symbol_overrides::instance_art(art, &instance));
+        let mut open = vec![repainted.as_ref().unwrap_or(art)];
+        while let Some(n) = open.pop() {
+            for (color, name) in n.extras().mesh_ink_sources.iter().flat_map(|sources| sources.iter()) {
+                if let Some(name) = name
+                    && (include_kept || !keeps_mesh_ink(n, name))
+                {
+                    links.entry(name.clone()).or_insert(*color);
+                }
             }
-        }
-        mixed_links(n, &mut links, include_kept);
-        waiting.extend(n.children().into_iter().flatten().filter(|c| c.visible).map(|c| &**c));
-        let Some(doc) = doc else { continue };
-        for (pattern, name) in crate::depth::uses(n) {
-            if !followed.insert((pattern, name)) {
-                continue;
-            }
-            if pattern {
-                waiting.extend(doc.pattern(name).into_iter().flat_map(|p| &p.art).filter(|n| n.visible).map(|n| &**n));
-            } else {
-                waiting.extend(doc.symbol(name).map(|s| &*s.art));
+            mixed_links(n, &mut links, include_kept);
+            open.extend(n.children().into_iter().flatten().filter(|c| c.visible).map(|c| &**c));
+            if let Some(doc) = doc {
+                shown.follow(doc, n);
             }
         }
     }
-    (!links.is_empty()).then(|| Arc::new(links.into_iter().map(|(name, color)| (color, Some(name.to_owned()))).collect()))
+    (!links.is_empty()).then(|| Arc::new(links.into_iter().map(|(name, color)| (color, Some(name))).collect()))
+}
+
+/// The maximum number of objects and mesh points [`mesh_ink_notes`] copies to repaint symbol art.
+/// Instances past that limit use their symbol's paints.
+const MAX_COPIED_OBJECTS: usize = 200_000;
+
+/// The art of symbols and patterns that [`mesh_ink_notes`] still has to look at.
+struct ShownArt<'a> {
+    /// Each with the instance whose paints change it, if one does.
+    waiting: Vec<(&'a Node, Option<Node>)>,
+    /// What has been added: true for a pattern, the name, and the [`repaint_key`] of the instance.
+    followed: BTreeSet<(bool, String, Option<String>)>,
+    objects_left: usize,
+}
+
+impl<'a> ShownArt<'a> {
+    /// Add the art of the symbol and the patterns that `n` itself shows, once for each way that
+    /// instances repaint it.
+    fn follow(&mut self, doc: &'a Document, n: &Node) {
+        for (pattern, name) in crate::depth::uses(n) {
+            if pattern {
+                if self.followed.insert((true, name.to_owned(), None)) {
+                    let art = doc.pattern(name).into_iter().flat_map(|p| &p.art).filter(|n| n.visible);
+                    self.waiting.extend(art.map(|n| (&**n, None)));
+                }
+                continue;
+            }
+            let key = repaint_key(n);
+            let repaints = key.is_some();
+            if !self.followed.insert((false, name.to_owned(), key)) {
+                continue;
+            }
+            let Some(symbol) = doc.symbol(name) else { continue };
+            if !repaints {
+                self.waiting.push((&*symbol.art, None));
+            } else if self.takes_copy(&symbol.art) {
+                self.waiting.push((&*symbol.art, Some(n.clone())));
+            } else if self.followed.insert((false, name.to_owned(), None)) {
+                self.waiting.push((&*symbol.art, None));
+            }
+        }
+    }
+
+    /// Whether a copy of `art` fits in what is left of [`MAX_COPIED_OBJECTS`], which it then uses.
+    /// After one that does not fit, no other one does, and no more art is counted.
+    fn takes_copy(&mut self, art: &Node) -> bool {
+        if self.objects_left == 0 {
+            return false;
+        }
+        let mut cost = art.count_with_masks();
+        art.walk(&mut |n| {
+            if let NodeKind::Mesh(mesh) = &n.kind {
+                cost = cost.saturating_add(mesh.points.len());
+            }
+        });
+        let left = self.objects_left.checked_sub(cost);
+        self.objects_left = left.unwrap_or(0);
+        left.is_some()
+    }
+}
+
+/// What symbol instance `n` changes in the paints of its symbol's art, as far as it decides which
+/// swatches the art stays linked to: whether its fill stains the art and covers it, whether a
+/// Repeater color replaces the paints and is a solid one, which mesh points take, and its changes to
+/// objects of the art. `None` for nothing.
+fn repaint_key(n: &Node) -> Option<String> {
+    let extras = n.extras();
+    let covers = symbol_overrides::stain(n).map(|(_, amount)| amount >= 1.0);
+    let sampled = extras.repeater_color.as_deref().map(|paint| paint.color().is_some());
+    let repaints = covers.is_some() || sampled.is_some() || !extras.symbol_overrides.is_empty();
+    repaints.then(|| format!("{:?}", (covers, sampled, &extras.symbol_overrides)))
 }
 
 fn keeps_mesh_ink(n: &Node, name: &str) -> bool {
@@ -150,7 +217,7 @@ fn keeps_mesh_ink(n: &Node, name: &str) -> bool {
 /// Add to `links` the swatches, each with a color linked to it, that `n` itself, a gradient mesh or a
 /// piece cut from one, mixes with other colors. With `include_kept` false, add the inks lost from
 /// visible mesh fills.
-fn mixed_links<'a>(n: &'a Node, links: &mut BTreeMap<&'a str, Color>, include_kept: bool) {
+fn mixed_links(n: &Node, links: &mut BTreeMap<String, Color>, include_kept: bool) {
     for item in &n.appearance.items {
         let AppearanceItem::Fill(fill) = item else { continue };
         let Some(inks) = &fill.mesh_inks else { continue };
@@ -158,8 +225,8 @@ fn mixed_links<'a>(n: &'a Node, links: &mut BTreeMap<&'a str, Color>, include_ke
             continue;
         }
         for (color, name, tint) in inks.corners.iter() {
-            if let Some(name) = name.as_deref().filter(|_| *tint > 0.0) {
-                links.entry(name).or_insert(*color);
+            if let Some(name) = name.as_ref().filter(|_| *tint > 0.0) {
+                links.entry(name.clone()).or_insert(*color);
             }
         }
     }
@@ -171,7 +238,7 @@ fn mixed_links<'a>(n: &'a Node, links: &mut BTreeMap<&'a str, Color>, include_ke
         if mesh.points.iter().any(|p| link(p) != first) {
             for p in &mesh.points {
                 if let Some(name) = link(p) {
-                    links.entry(name).or_insert(p.color);
+                    links.entry(name.to_owned()).or_insert(p.color);
                 }
             }
         }
@@ -218,5 +285,60 @@ mod tests {
         let notes = mesh_ink_notes(None, &art, false).unwrap();
         let names: Vec<_> = notes.iter().filter_map(|(_, name)| name.as_deref()).collect();
         assert_eq!(names, ["Lost"]);
+    }
+
+    /// The meshes of a symbol count with the paints that each instance gives them. A stain does not
+    /// reach the art of an instance inside the symbol that has no fill of its own.
+    #[test]
+    fn instances_that_repaint_a_mesh_leave_its_inks_out() {
+        use craft_geom::{Affine, Rect, shapes};
+
+        use crate::live::{GradientMesh, MeshAppearance};
+        use crate::{Symbol, SymbolOverride};
+
+        let black = || Paint::solid(Color::BLACK);
+        let mut mesh =
+            GradientMesh::for_path(&shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), 1, 1, Color::WHITE, MeshAppearance::Flat, 0.0).unwrap();
+        mesh.points[0].set_paint(&Paint::Solid { color: Color::rgb(1.0, 0.5, 0.0), swatch: Some("Gold".into()), tint: 1.0 });
+        let instance = |symbol: &str| Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let stained = |symbol: &str, amount: f32| {
+            let mut n = instance(symbol);
+            let mut fill = FillLayer::new(black());
+            fill.opacity = amount;
+            n.appearance.items = vec![AppearanceItem::Fill(fill)];
+            n
+        };
+        let mut tinted = instance("Mark");
+        tinted.extras_mut().symbol_overrides = vec![SymbolOverride { fill: Some(black()), tint: Some(0.5), ..Default::default() }];
+        let sampled = |paint: Paint| {
+            let mut n = instance("Mark");
+            n.extras_mut().repeater_color = Some(Box::new(paint));
+            n
+        };
+        let samples = Node::group(NodeId(4), vec![Arc::new(sampled(Paint::None)), Arc::new(sampled(black()))]);
+
+        let mut d = Document::new(20.0, 20.0);
+        for (name, art) in
+            [("Mark", Node::new(NodeId(2), NodeKind::Mesh(mesh))), ("Holder", instance("Mark")), ("Stained holder", stained("Mark", 1.0))]
+        {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
+        }
+        let pair = Node::group(NodeId(3), vec![Arc::new(stained("Mark", 1.0)), Arc::new(instance("Mark"))]);
+        for (what, source, noted) in [
+            ("an instance", instance("Mark"), true),
+            ("a stain at 0%", stained("Mark", 0.0), true),
+            ("a half stain", stained("Mark", 0.5), false),
+            ("a full stain", stained("Mark", 1.0), false),
+            ("a tint of the mesh", tinted, false),
+            ("a sampled color", sampled(black()), false),
+            ("a sampled color and a sample without one", samples, true),
+            ("a stained and an unstained instance", pair, true),
+            ("a stain around an unstained instance", stained("Holder", 1.0), true),
+            ("an instance around a stained one", instance("Stained holder"), false),
+        ] {
+            let notes = mesh_ink_notes(Some(&d), &source, true);
+            let names: Vec<_> = notes.iter().flat_map(|notes| notes.iter()).filter_map(|(_, name)| name.as_deref()).collect();
+            assert_eq!(names, if noted { vec!["Gold"] } else { vec![] }, "{what}");
+        }
     }
 }
