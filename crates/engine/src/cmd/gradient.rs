@@ -1500,9 +1500,9 @@ pub(super) fn characters_edit_stroke(s: &Session, p: &Value, cmd: &str) -> Resul
 }
 
 /// Run `f` on the fill (or stroke, `stroke`) of the characters selected with the Type tool, in one
-/// undo step that is made only when something changes. While typing, check the selected characters
-/// already in the document on a copy before ending the typing session. Then edit the document
-/// with the typing applied. `f` takes the paint, the box (text space) an unplaced gradient on it fits
+/// undo step that is made only when something changes. The typing session ends first. When the
+/// document holds all that was typed, `f` runs on a copy before that, so that an edit it refuses
+/// leaves the typing in progress. `f` takes the paint, the box (text space) an unplaced gradient on it fits
 /// and the map from text space to the document. Its last argument is true for the document edit,
 /// when it can record results. It returns false for characters that the edit leaves out, whose paint
 /// it must not change.
@@ -1515,7 +1515,8 @@ pub(super) fn edit_characters(
     weigh: bool,
     mut f: impl FnMut(&mut Paint, Rect, Affine, bool) -> Result<bool>,
 ) -> Result<(Vec<NodeId>, bool)> {
-    if super::edit::typing_in_progress(s) {
+    // The selected range counts typing that the document does not show yet, so it fits only a document that has it.
+    if super::edit::typing_in_progress(s) && s.interaction_preview_for_commit().is_none() {
         let mut copy = (*s.doc()?.doc).clone();
         for (id, start, end) in character_ranges(s) {
             if !copy.is_graph_design_art(id)

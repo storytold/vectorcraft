@@ -571,6 +571,25 @@ fn space_sets_the_distance_between_the_objects_in_one_undo_step() {
 }
 
 #[test]
+fn options_with_an_unusable_pivot_or_rotate_change_nothing() {
+    let mut s = session();
+    let ([left, middle, right], path) = squares_and_line(&mut s);
+    attach(&mut s, path, &[left, middle, right], json!({}));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (bad, field) in [
+        (json!({"pivot": 9, "spacing": 10}), "`pivot`"),
+        (json!({"pivot": "top", "spacing": 10}), "`pivot`"),
+        (json!({"rotate": "x", "spacing": 10}), "`rotate`"),
+    ] {
+        let error = s.execute("object.objectsOnPath.options", &bad).unwrap_err().to_string();
+        assert!(error.contains(field), "{bad}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{bad}");
+    }
+}
+
+#[test]
 fn a_space_that_is_not_usable_is_refused_and_one_too_large_is_kept_to_the_path() {
     let mut s = session();
     let ([left, middle, right], path) = squares_and_line(&mut s);

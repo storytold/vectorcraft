@@ -9,7 +9,7 @@
 //! are given to a method `edit` or `edit_…`, other than those in [`NO_EDIT`], or to a function in
 //! [`EDITS`]. The params are a `&Value` parameter of the function around the closure, a local that borrows or
 //! clones one, or a local called like one or `params` that a function makes from one. A function whose name
-//! ends in `_param`, `_params` or `_or`, or starts with `parse` or `checked`, gives a checked value. The rule
+//! ends in `_param` or `_or`, or starts with `parse` or `checked`, counts as giving a checked value. The rule
 //! reports
 //!
 //! - a call that gets the params themselves as an argument, and
@@ -155,7 +155,7 @@ fn param_inputs(m: &[u8], value: Span) -> Vec<Span> {
     let (from, to) = unborrowed(m, value);
     let call = calls_at(m, from, to).into_iter().find(|(at, name, method)| !method && !name.ends_with('!') && path_start(m, *at) == from);
     if let Some((at, name, _)) = call {
-        if ["_param", "_params", "_or"].iter().any(|&suffix| name.ends_with(suffix)) || name.starts_with("parse") || name.starts_with("checked") {
+        if name.ends_with("_param") || name.ends_with("_or") || name.starts_with("parse") || name.starts_with("checked") {
             return vec![];
         }
         return arguments(m, at).into_iter().map(|arg| unborrowed(m, arg)).collect();
@@ -466,6 +466,7 @@ mod tests {
             // A closure in a local, and params that a local holds.
             "let rows = |d: &mut Document, _: &mut Selection| {\nset_rows(d, p)?;\nOk(())\n};\ns.edit(\"Grid\", rows)?;",
             "let params = without_nulls(p); s.edit(\"Grid\", |d, _| {\nset_rows(d, &params)?;\nOk(())\n})?;",
+            "let params = row_params(s, p, C)?; s.edit(\"Grid\", |d, _| {\nset_rows(d, &params)?;\nOk(())\n})?;",
             "let given = p.clone(); s.edit(\"Grid\", |d, _| {\nset_rows(d, &given)?;\nOk(())\n})?;",
             "let p = &with_frame(p)?; s.edit(\"Grid\", |d, _| {\nset_rows(d, p)?;\nOk(())\n})?;",
             "let q = p.clone(); let p = &q; s.edit(\"Grid\", |d, _| {\nset_rows(d, p)?;\nOk(())\n})?;",
@@ -519,7 +520,6 @@ mod tests {
             "let p = &effect.params; let params = &p;\ns.edit(\"Grid\", |d, _| {\nd.add(params)?;\nOk(())\n})?;",
             "let params = checked_ids_param(s, p, \"ids\", C)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
             "let params = row_param(p)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
-            "let params = row_params(p)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
             "let params = number_or(p, \"rows\", 1, C)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
             "let params = parse_rows(p)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
             "let params = checked_rows(p)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
