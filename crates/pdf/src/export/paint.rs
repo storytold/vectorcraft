@@ -30,6 +30,11 @@ pub(crate) const GRADIENTS_KNOCK_OUT: &str = concat!(
 /// The warning for overprinting process colors in PDF/A, which has no nonzero overprint mode for them.
 pub(crate) const PDFA_KNOCKS_OUT: &str = "overprinting process colors knock out every process ink below them in PDF/A files";
 
+/// The warning for CMYK colors that share a DeviceN space with a spot ink where the Output settings
+/// convert the other CMYK colors to RGB.
+pub(crate) const CMYK_KEPT_BESIDE_SPOT: &str =
+    "CMYK colors in gradients and gradient meshes with a spot color are not converted to RGB, so the inks keep their plates";
+
 /// The overprint state a tiling pattern cell sets before drawing.
 pub(super) enum CellOverprint {
     Inherit,
@@ -119,8 +124,19 @@ struct DeviceNLayout {
     process: Vec<usize>,
     /// The CMYK amounts of each stop.
     inks: Vec<[f32; 4]>,
+    written: InkedColors,
+}
+
+/// The colors beside a spot ink that a DeviceN space holds in CMYK amounts instead of the color space
+/// the file writes them in elsewhere ([`Exporter::stop_process_inks`]).
+#[derive(Clone, Copy, Default)]
+struct InkedColors {
     /// Is a stop in RGB or Lab written in its CMYK amounts?
     separated: bool,
+    /// Does a CMYK stop, or do the process plates of a spot stop, stay in CMYK where the Output settings
+    /// convert such colors to RGB? A gray stop is black ink with any destination, and Registration is a
+    /// tint of every plate, so neither counts.
+    kept: bool,
 }
 
 /// Why a gradient's inks can't be written in a DeviceN space.
@@ -1070,8 +1086,8 @@ impl Exporter<'_> {
     /// stop's amount of it ([`vectorcraft_doc::inks::stop_inks`]). A Registration stop prints its tint
     /// in every ink of the space, which also has the document's other spot inks while they fit
     /// ([`Self::keeps_registration`]). Beside a spot ink, an RGB or Lab stop is separated into the
-    /// process inks, with a warning unless the Output settings write it in CMYK, and a CMYK stop keeps
-    /// its inks where they convert it to RGB.
+    /// process inks, with a warning unless the Output settings write it in CMYK, and a CMYK stop
+    /// keeps its inks where they convert it to RGB, with a warning too.
     /// Only the stops that color something that draws
     /// ([`vectorcraft_color::Gradient::drawn_stops`]) name inks: the others are written with no
     /// ink. No stops when none names an ink. `None`, with a warning, in a PDF/A file, for a stop
@@ -1107,7 +1123,7 @@ impl Exporter<'_> {
                 }
             }
         }
-        let DeviceNLayout { space, drawn, process, inks, separated } = match layout {
+        let DeviceNLayout { space, drawn, process, inks, written } = match layout {
             Ok(layout) => layout,
             Err(reason) => {
                 if let Some(warning) = reason.warning(self.calculators) {
@@ -1154,8 +1170,11 @@ impl Exporter<'_> {
             }
             stops
         };
-        if separated {
+        if written.separated {
             self.warn("RGB and Lab colors in gradients and gradient meshes with a spot color are written in CMYK, so the spot ink keeps its plate");
+        }
+        if written.kept {
+            self.warn(CMYK_KEPT_BESIDE_SPOT);
         }
         for spot in &spots {
             self.note_long_ink(&spot.swatch);
@@ -1200,7 +1219,7 @@ impl Exporter<'_> {
         }
         // Determine process inks with fixed-size storage. Validate the colorant set before
         // allocating coverage that grows with its size, especially for large meshes.
-        let (inks, separated) = self.stop_process_inks(g, &drawn, mixes_spot)?;
+        let (inks, written) = self.stop_process_inks(g, &drawn, mixes_spot)?;
         let process: Vec<usize> = (0..4).filter(|&i| self.slice_inks[i] || inks.iter().any(|v| v[i] > 0.0)).collect();
         if process.is_empty() && !mixes_spot {
             // In an RGB document whites in RGB or Lab alone set every plate, as solid ones do.
@@ -1211,7 +1230,7 @@ impl Exporter<'_> {
             }
             // No color is written in the space of a gradient that puts no ink down.
             let space = DeviceNSpace::new([Colorant::Process(Process::ALL[3])]).ok_or(DeviceNRejection::IncompatibleInks)?;
-            return Ok(DeviceNLayout { space, drawn, process, inks, separated });
+            return Ok(DeviceNLayout { space, drawn, process, inks, written });
         }
         if process.len() + spots.len() > self.most_colorants {
             return Err(DeviceNRejection::IncompatibleInks);
@@ -1221,21 +1240,21 @@ impl Exporter<'_> {
             Colorant::Spot { name: spot.name.clone(), alternate: cmyk::Color::new_f32(c, m, y, k) }
         }));
         let space = DeviceNSpace::new(colorants).ok_or(DeviceNRejection::IncompatibleInks)?;
-        Ok(DeviceNLayout { space, drawn, process, inks, separated })
+        Ok(DeviceNLayout { space, drawn, process, inks, written })
     }
 
     /// The amounts of the process inks at each stop of `g`, of which those `drawn` color something, for
-    /// [`Self::device_n_layout`], and whether an RGB or Lab color was separated into them beside a spot
-    /// ink (`mixes_spot`). Fails for a gradient without one that has a color written in RGB or Lab.
+    /// [`Self::device_n_layout`], and which colors beside a spot ink (`mixes_spot`) are in them instead of
+    /// in RGB or Lab. Fails for a gradient without one that has a color written in RGB or Lab.
     fn stop_process_inks(
         &self,
         g: &vectorcraft_color::Gradient,
         drawn: &[bool],
         mixes_spot: bool,
-    ) -> Result<(Vec<[f32; 4]>, bool), DeviceNRejection> {
+    ) -> Result<(Vec<[f32; 4]>, InkedColors), DeviceNRejection> {
         let doc = self.doc;
         let cms = vectorcraft_color::cms::active();
-        let mut separated = false;
+        let mut written = InkedColors::default();
         let mut inks = Vec::with_capacity(g.stops.len());
         for (s, &d) in g.stops.iter().zip(drawn) {
             let mut v = [0.0; 4];
@@ -1246,12 +1265,12 @@ impl Exporter<'_> {
                 // Not at a tint of 0 without plates: a swatch without a solid color would add its
                 // stored color's inks.
                 Some(n) if process_ink(n).is_some() && self.printed_spot(s, d).is_some() => {
-                    let plates = s.plates.map(|p| self.written_plates(p));
+                    let plates = s.plates.map(|p| self.written_plates(p, &mut written));
                     v = vectorcraft_doc::inks::stop_inks(doc, &cms, &s.color, Some((n, s.tint)), plates, self.intent).cmyk;
                 }
                 Some(_) => {
                     if let Some(p) = s.plates {
-                        v = self.written_plates(p);
+                        v = self.written_plates(p, &mut written);
                     }
                 }
                 // Beside a spot ink, paper white adds no ink. In a process-only gradient,
@@ -1265,7 +1284,9 @@ impl Exporter<'_> {
                     // The stop's own color, so a CMYK one that is converted to RGB elsewhere keeps
                     // its inks.
                     Color::Rgb { .. } | Color::Lab { .. } => {
-                        separated |= matches!(s.color, Color::Rgb { .. } | Color::Lab { .. });
+                        let separated = matches!(s.color, Color::Rgb { .. } | Color::Lab { .. });
+                        written.separated |= separated;
+                        written.kept |= !separated;
                         v = self.out.cmyk(&s.color, self.intent);
                     }
                 },
@@ -1273,17 +1294,24 @@ impl Exporter<'_> {
             // An amount that isn't a finite number prints no ink.
             inks.push(v.map(clamp_tint));
         }
-        Ok((inks, separated))
+        Ok((inks, written))
     }
 
-    /// Process plates `p` of a spot stop, converted as the CMYK colors of the page are.
-    fn written_plates(&self, p: [f32; 4]) -> [f32; 4] {
+    /// Process plates `p` of a spot stop, converted as the CMYK colors of the page are. Plates with ink
+    /// that the page's conversion would turn to RGB stay as they are, which `written` records.
+    fn written_plates(&self, p: [f32; 4], written: &mut InkedColors) -> [f32; 4] {
         let v = p.map(clamp_tint);
         let own = Color::cmyk(v[0], v[1], v[2], v[3]);
-        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        match self.out.color(&self.ink_color(&own), self.intent, cmyk_doc, self.convert) {
-            Color::Cmyk { c, m, y, k } if !paper(&own) => [c, m, y, k],
-            _ => v,
+        if paper(&own) {
+            return v;
+        }
+        match self.output_color(&own) {
+            Color::Cmyk { c, m, y, k } => [c, m, y, k],
+            Color::Rgb { .. } | Color::Lab { .. } => {
+                written.kept = true;
+                v
+            }
+            Color::Gray { .. } => v,
         }
     }
 
