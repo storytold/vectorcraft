@@ -953,6 +953,9 @@ These rules are VectorCraft's own:
   paints in the parts take up to 256 MiB per object, apart from those of the surfaces). Commands refuse a graphic
   past either limit. A loaded file
   draws the object without a graphic past the first limit, and without all of its graphics past the second.
+  When the painted surfaces of Extrude & Bevel or Rotate that carry the graphics are themselves past a limit, such as
+  the 256 MiB that the copies of their paints take together, a loaded file draws the object without the 3D effect and
+  its graphics, and commands refuse the graphics.
 - A hollow Extrude & Bevel has no caps, so the graphics on its caps are not drawn until Cap is turned on again,
   and `threeD.mapGraphic` refuses to map a new one onto a cap; its side takes graphics. With a depth of 0 the object
   is a plane, and `threeD.mapGraphic` maps graphics onto its front only. Changing between Extrude, Plane, Revolve
