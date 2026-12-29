@@ -1390,6 +1390,34 @@ fn a_side_dropped_on_an_ellipse_shows_the_lines_they_share() {
     assert!(matches!(lines[..], [[a, _, b, _], [_, y, _, z]] if (a, b, y, z) == (200.0, 200.0, 400.0, 400.0)), "{lines:?}");
 }
 
+/// A corner dropped on a midpoint or crossing shows lines spanning the target art and moved bounds.
+#[test]
+fn a_corner_dropped_on_a_midpoint_or_crossing_shows_lines_across_both() {
+    use craft_geom::{PathData, SubPath, shapes};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut d, id) = doc_with_ellipse_and_rect();
+    let layer = d.layers[0].id;
+    let rect = d.alloc_id();
+    let path = shapes::rectangle(Rect::new(100.0, 700.0, 200.0, 800.0));
+    d.insert(Some(layer), 0, Node::path(rect, path, Appearance::default_art())).unwrap();
+
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    for (crossing, label, top) in [(false, "midpoint", 660.0), (true, "intersect", 600.0)] {
+        if crossing {
+            let line = d.alloc_id();
+            let ends = [Point::new(150.0, 600.0), Point::new(150.0, 720.0)];
+            let path = PathData::single(SubPath::polyline(&ends, false));
+            d.insert(Some(layer), 0, Node::path(line, path, Appearance::default_art())).unwrap();
+        }
+        let c = cx(&d, &s, &p);
+        let (m, guides) = MoveSnap::by_anchor(&c).snap(&c, Point::new(620.0, 650.0), Vec2::new(-469.0, 49.0), false);
+        assert!(moved_by(m, (-470.0, 50.0)), "{label}: {m:?}");
+        assert_eq!(labels_and_lines(&guides), (vec![label], vec![[150.0, top, 150.0, 800.0], [100.0, 700.0, 210.0, 700.0]]));
+    }
+}
+
 /// Snap Moved Objects by Nearest Point: a corner that slides onto an anchor along the line the bounds are
 /// in line with shows that line once.
 #[test]

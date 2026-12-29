@@ -182,6 +182,12 @@ fn scale_snap_lands_the_handle_on_anchors() {
     let (nr, ov) = snap(Rect::new(240.0, 320.0, 300.0, 380.0), Handle::BottomRight, Point::new(318.0, 398.0), true);
     assert_eq!(nr, Rect::new(240.0, 320.0, 320.0, 400.0));
     assert!(anchor(&ov), "{ov:?}");
+    // The diagonal passes beside the apex, so the label shows without a line.
+    let (nr, ov) = snap(Rect::new(240.0, 321.0, 300.0, 381.0), Handle::BottomRight, Point::new(318.0, 399.0), true);
+    let corner = Handle::BottomRight.pos(nr);
+    assert!(corner.distance(Point::new(319.5, 400.5)) < 1e-9, "{corner:?}");
+    assert_eq!(labels(&ov), ["anchor"]);
+    assert!(lines(&ov).is_empty(), "{ov:?}");
 }
 
 /// Smart Guides › Spacing Guides (#394): a moved selection lands as far from its neighbour as

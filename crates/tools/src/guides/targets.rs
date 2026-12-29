@@ -1792,10 +1792,10 @@ impl Targets {
         t.index()
     }
 
-    /// Snap a single point: onto the nearest anchor, box corner or centre, else onto a crossing, else
-    /// onto the middle of a segment, else onto the nearest segment, else into line with targets.
-    /// Returns the snapped point and guide overlays: on all but a segment, also the alignment lines
-    /// through it ([`Self::landed_on`]).
+    /// Snap to the nearest anchor, box corner or center if one is in reach. Otherwise, try a
+    /// crossing, a segment midpoint, the nearest segment, or alignment with targets, in that order.
+    /// Returns the snapped point and guide overlays. A line shows only where targets line up
+    /// through the point and Alignment Guides is on.
     pub fn snap_point(&self, p: Point, tol: f64) -> (Point, Vec<Overlay>) {
         self.snap_from(p, None, tol)
     }
