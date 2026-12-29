@@ -134,6 +134,26 @@ fn the_status_bar_counts_what_a_successful_retype_left_out() {
     }
 }
 
+/// A run that reached a limit and left a shape out shows both messages, the limit first.
+#[test]
+fn the_status_bar_shows_a_limit_before_what_retype_left_out() {
+    let (mut app, g) = outlined();
+    let star = json!({"cx": 400, "cy": 300, "radius1": 40, "radius2": 13, "points": 11});
+    let star = app.session.execute("shape.star", &star).unwrap()["id"].clone();
+    // A rectangle in more nested groups than Retype looks into.
+    let mut deep = app.session.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap()["id"].clone();
+    for _ in 0..20 {
+        app.session.execute("select.set", &json!({"ids": [deep]})).unwrap();
+        deep = app.session.execute("object.group", &json!({})).unwrap()["id"].clone();
+    }
+    app.session.execute("select.set", &json!({"ids": [g, star, deep]})).unwrap();
+    retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
+    retype_runs::wait(&mut app);
+    let parts = app.status_parts();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(parts[0].contains("limit") && parts[1].contains("left 1 shape "), "{parts:?}");
+}
+
 /// Each count of the reply has a message of its own, and a complete run has none.
 #[test]
 fn each_kind_retype_left_out_has_a_message() {

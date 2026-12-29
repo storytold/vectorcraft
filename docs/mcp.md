@@ -28378,7 +28378,8 @@ In the open window, `ui.retype` opens **Type › Retype**, also available in the
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
 first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
-matched whole at its default image tolerance. The original artwork stays unchanged.
+matched whole at its default image tolerance. Each letter in an image's other ink is compared with all of these fonts
+and with the installed fonts the search found, 96 at a time, also after a font matches it. The original artwork stays unchanged.
 When two versions of a font are loaded,
 only the version its family and style name gives is compared, which is the version that choosing the font sets. The
 fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style
@@ -28540,8 +28541,10 @@ ground and lettering on a plate with transparent surroundings are read too. So i
 light one in the same area, when each holds two or more letters of the other tone. Free-standing letters beside such a
 plate, in the tone of the letters on it, are read with them. When a letter or a mark in the area has both tones along its
 transparent surroundings, as a letter in two colors does, all opaque pixels in the area count as one ink instead, unless
-there are plates of both tones. A straight letter in the other ink, such as an I, is read when the letters near it, also
-those outside the area in the part of the image traced around it, show that it is lettering. A part of more than 67,108,864 pixels is scaled
+there are plates of both tones. A mark less than 6 pixels both wide and high does not count for this. A straight letter in the other ink, such as an I, is read when the letters near it, also
+those outside the area in the part of the image traced around it, show that it is lettering. The letters in the area are
+kept before those around it when there are more than the limit on shapes allows, and `truncated` is also true when only
+letters around the area are dropped, because a straight letter may then stay unread. A part of more than 67,108,864 pixels is scaled
 down before it is traced. A letter that the area cuts is read whole when it ends within 16 times the area's shorter side
 of the area, both measured in the image's pixels, and the part of the image that holds it is within the pixel and tracing
 limits; otherwise it is left out or read in part. A letter that goes on past the area on all four sides, as a large X does

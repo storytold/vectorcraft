@@ -2445,7 +2445,8 @@ fn match_cut_again(
     Ok(matched)
 }
 
-/// Keeps the candidates from [`match_cut_again`] when a later pass finds nothing or matches the same number of parts.
+/// Keeps the candidates from [`match_cut_again`] when a later pass finds nothing or splits the outline into parts at the
+/// same contours.
 fn keep_matched_again(found: &mut [Vec<Vec<GlyphMatch>>], matched: MatchedAgain) {
     for (i, earlier) in matched {
         if let Some(parts) = found.get_mut(i) {

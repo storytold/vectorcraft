@@ -26,7 +26,7 @@ use super::{MAX_PIECES, Piece, apply_retry, face_votes, is_spent, shared_face_ma
 const SOLID: f64 = 0.9;
 
 /// The minimum height in traced pixels of a letter that shows lettering, including its dot or accent.
-const LEAST_HEIGHT: f64 = 6.0;
+pub(super) const LEAST_HEIGHT: f64 = 6.0;
 
 /// The letters outside a scanned area that tell whether the solid shapes of their group in it are lettering, at most.
 const MAX_AROUND: usize = 16;
@@ -586,7 +586,8 @@ fn read_in(
     let search = touching::Search { db: s.db, d: s.d, pieces: &others, fitted: &fitted, script: s.script, tolerance: s.tolerance };
     let (apart, cut) = touching::read_with_near(&search, &mut cuts, Some(&mut near), || faces)?;
     limited |= cut;
-    let separated = touching::separated(others, apart, s.area);
+    // Letters outside the area stay until [`settled`] has judged their group by them.
+    let separated = touching::separated(others, apart, None);
     // The letters cut from a part keep the glyphs of one font for the type, and of every font for the list.
     let (from, every) = (separated.from.clone(), separated.matches.clone());
     let (pieces, split_letters) = separated.renumbered(&mut found, &mut rescued);

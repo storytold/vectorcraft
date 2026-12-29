@@ -804,7 +804,8 @@ fn ink_without_plate(raster: &mut tr::Raster, seen: [u32; 4], parted: Option<u8>
 /// and the darker one. A part is opaque pixels joined side by side. A tone can be the ground of a part when
 /// it holds nearly all of the part's pixels beside transparent ones, as on a plate, and also when the
 /// part is nearly all of the other tone, as a free-standing letter is. A letter of two tones
-/// that both lie beside the transparent pixels leaves neither.
+/// that both lie beside the transparent pixels leaves neither. A speck, a part less than
+/// [`inks::LEAST_HEIGHT`] both wide and high, does not count.
 fn grounds_of_parts(raster: &tr::Raster, seen: [u32; 4], threshold: u8) -> Result<[bool; 2]> {
     let [x0, y0, x1, y1] = seen;
     let clear = |x: u32, y: u32| x < raster.width && y < raster.height && !is_opaque(raster.pixel(x, y));
@@ -820,7 +821,9 @@ fn grounds_of_parts(raster: &tr::Raster, seen: [u32; 4], threshold: u8) -> Resul
             }
             // How many pixels of the lighter and of the darker tone the part has, and has beside transparent ones.
             let (mut all, mut beside) = ([0u64; 2], [0u64; 2]);
+            let (mut left, mut top, mut right, mut bottom) = (x, y, x, y);
             reached.spread((x, y), opaque, |first, last, y| {
+                (left, top, right, bottom) = (left.min(first), top.min(y), right.max(last), bottom.max(y));
                 for x in first..=last {
                     let tone = usize::from(luma(raster.pixel(x, y)) < u32::from(threshold));
                     all[tone] += 1;
@@ -829,6 +832,9 @@ fn grounds_of_parts(raster: &tr::Raster, seen: [u32; 4], threshold: u8) -> Resul
                     }
                 }
             })?;
+            if f64::from((right - left).max(bottom - top) + 1) < inks::LEAST_HEIGHT {
+                continue;
+            }
             for (tone, ground) in grounds.iter_mut().enumerate() {
                 let other = 1 - tone;
                 *ground &= few(beside[other], beside[tone]) || few(all[tone], all[other]);

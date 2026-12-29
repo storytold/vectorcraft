@@ -434,7 +434,7 @@ fn letters_with_outlines_of_both_tones_are_one_ink_and_two_plates_keep_their_ton
 
 /// A row of L shapes on a plate over a row of free-standing ones in the same tone, on a transparent ground.
 /// The shapes are the ink of both rows. When the free-standing ones hold both tones side by side, all of
-/// the image is one ink.
+/// the image is one ink. A speck of both tones does not make it one.
 #[test]
 fn letters_beside_a_lettered_plate_of_the_other_tone_are_read_with_those_on_it() {
     use super::super::image::ink_apart;
@@ -444,10 +444,11 @@ fn letters_beside_a_lettered_plate_of_the_other_tone_are_read_with_those_on_it()
         (left < 8 || (left < 24 && down >= 32)).then_some(left)
     };
     for (letter, plate) in [(230, 20), (20, 230)] {
-        for two_tones in [false, true] {
+        for (two_tones, speck) in [(false, false), (true, false), (false, true)] {
             let page = vectorcraft_trace::Raster::from_fn(160, 160, |x, y| {
                 let on_plate = (10..150).contains(&x) && (10..70).contains(&y);
                 let tone = match shape(x, y) {
+                    _ if speck && (4..6).contains(&x) && (4..6).contains(&y) => Some(if x == 4 { plate } else { letter }),
                     Some(left) if two_tones && !on_plate && left < 4 => Some(plate),
                     Some(_) => Some(letter),
                     None => on_plate.then_some(plate),
@@ -457,7 +458,7 @@ fn letters_beside_a_lettered_plate_of_the_other_tone_are_read_with_those_on_it()
             let mut read = page.clone();
             let mut limited = false;
             let area_ink = ink_apart(&mut read, Rect::new(0.0, 0.0, 160.0, 160.0), &mut limited).unwrap().unwrap();
-            let what = format!("letters of {letter}, two tones: {two_tones}");
+            let what = format!("letters of {letter}, two tones: {two_tones}, speck: {speck}");
             assert!(!limited, "{what}");
             assert_eq!((area_ink.silhouettes, area_ink.plates.is_none()), (two_tones, two_tones), "{what}");
             let is_ink = |x, y| read.pixel(x, y)[0] < area_ink.ink.threshold;
