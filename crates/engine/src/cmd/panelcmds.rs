@@ -544,8 +544,7 @@ const FORMAT_NUMBERS: [(&str, Option<(f64, f64)>); 9] = [
     ("spaceAfter", Some((-MAX_PARA, MAX_PARA))),
 ];
 
-/// The hyphenation numbers `text.setFormat` takes, the range of each, and whether it is a count, which is
-/// rounded to the nearest whole number first.
+/// Hyphenation parameters, their ranges, and whether the accepted value rounds to a whole number.
 const HYPHENATION_NUMBERS: [(&str, (f64, f64), bool); 5] = [
     ("wordsLongerThan", (1.0, 25.0), true),
     ("afterFirst", (1.0, 15.0), true),
@@ -554,8 +553,8 @@ const HYPHENATION_NUMBERS: [(&str, (f64, f64), bool); 5] = [
     ("hyphenationZone", (0.0, MAX_PARA), false),
 ];
 
-/// The numbers of [`FORMAT_NUMBERS`] and [`HYPHENATION_NUMBERS`] that `p` gives `c`, by key. A value that is
-/// no number, or is outside its range, is an error.
+/// Reads the supplied format and hyphenation numbers.
+/// A live call rejects values outside the range. A saved step uses the nearest limit.
 fn format_numbers(p: &Value, c: &str) -> Result<HashMap<&'static str, f64>> {
     let mut out = HashMap::new();
     for (key, range) in FORMAT_NUMBERS {
@@ -565,9 +564,8 @@ fn format_numbers(p: &Value, c: &str) -> Result<HashMap<&'static str, f64>> {
         }
     }
     for (key, range, count) in HYPHENATION_NUMBERS {
-        if super::given(p, key).is_some() {
-            let v = number_or(p, key, 0.0, c)?;
-            out.insert(key, in_range(if count { v.round() } else { v }, key, range, c)?);
+        if let Some(v) = param_in(p, key, range, c)? {
+            out.insert(key, if count { v.round() } else { v });
         }
     }
     Ok(out)
@@ -575,7 +573,7 @@ fn format_numbers(p: &Value, c: &str) -> Result<HashMap<&'static str, f64>> {
 
 /// A justification spacing of `text.setFormat` (`wordSpacing`, `letterSpacing`, `glyphScaling`):
 /// `[min, desired, max]` or `{min?, desired?, max?}`, in percent. The values not given are kept. A value
-/// outside `range` is an error.
+/// outside `range` is an error in a live call. A saved step uses the nearest limit.
 fn spacing_param(p: &Value, key: &str, range: (f64, f64), c: &str) -> Result<Option<[Option<f64>; 3]>> {
     let err = || bad(c, format!("`{key}` must be [min, desired, max] or {{min?, desired?, max?}}, in percent"));
     let number = |v: &Value| in_range(v.as_f64().ok_or_else(err)?, key, range, c);

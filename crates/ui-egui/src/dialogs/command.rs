@@ -940,9 +940,7 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
             if lengths(command).contains(&key) {
                 param = param.length(setting.units_for(command));
                 if let Some(range) = length_range(command, key) {
-                    // A length outside the range that the object has already stays until it is changed.
-                    let own = n.as_f64().unwrap_or(*range.start());
-                    param = param.bounds(Some(range.start().min(own)), Some(range.end().max(own)));
+                    param = param.bounds(Some(*range.start()), Some(*range.end()));
                 }
             }
             if (command, key) == ("text.areaOptions", "fitMinPercent") {
@@ -1572,6 +1570,31 @@ mod tests {
         for sent in [5000.0, -5000.0] {
             assert!(s.execute("object.textWrap.options", &json!({ "offset": sent })).is_err(), "{sent}");
         }
+    }
+
+    #[test]
+    fn area_type_options_keep_an_oversized_width_with_normal_edit_bounds() {
+        let (mut app, id) = prepared("text.areaOptions");
+        let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("area text") };
+        t.xf = craft_geom::Affine::scale_non_uniform(750.0, 1.0);
+        let width = app.run("text.areaOptions", json!({})).unwrap()["width"].as_f64().unwrap();
+        let limit = *length_range("text.areaOptions", "width").unwrap().end();
+        assert!(width > limit);
+
+        crate::menus::invoke(&mut app, "text.areaOptions", json!({}));
+        let (ctx, dialog) = (app.ui_ctx().clone().unwrap(), id_of(&app));
+        app.dialogs().unwrap().with(|host| {
+            let held = host.get_by_id::<HostedParamDialog>(dialog).unwrap();
+            assert_eq!(held.fields().number("width"), Some(width));
+            assert!(host.set_json_field(&ctx, dialog, "width", json!((width + limit) / 2.0)).is_err());
+        });
+        set(&mut app, "inset", json!(5));
+        answer_ok(&mut app);
+        assert!(app.command_dialog.open.is_none());
+        let reported = app.run("text.areaOptions", json!({})).unwrap();
+        assert_eq!(reported["width"].as_f64(), Some(width));
+        assert_eq!(reported["inset"].as_f64(), Some(5.0));
     }
 
     /// The ranges of Area Type Options' fields are the ones `text.areaOptions` takes, ends included.

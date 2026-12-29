@@ -1595,7 +1595,8 @@ pub(crate) const CHAR_SCALES: (f64, f64) = (*vectorcraft_doc::text::CHAR_SCALE.s
 pub(crate) const BASELINE_SHIFTS: (f64, f64) = (-vectorcraft_doc::text::MAX_BASELINE_SHIFT, vectorcraft_doc::text::MAX_BASELINE_SHIFT);
 
 /// The weight of the character stroke that `p` gives for `strokeWidth`, or `None` when `p` leaves it out:
-/// an error naming the range when it is outside [`STROKE_WEIGHTS`](super::stroke::STROKE_WEIGHTS).
+/// a range error in a live call outside [`STROKE_WEIGHTS`](super::stroke::STROKE_WEIGHTS).
+/// A saved step uses the nearest limit.
 pub(crate) fn given_stroke_width(p: &Value, cmd: &str) -> Result<Option<f64>> {
     param_in(p, "strokeWidth", super::stroke::STROKE_WEIGHTS, cmd)
 }
@@ -2058,9 +2059,8 @@ pub(crate) type FitChoice = (AreaFit, bool);
 /// The smallest scales Shrink Text to Fit takes, in percent.
 const FIT_PERCENTS: (f64, f64) = (AreaFit::MIN_PERCENT, 100.0);
 
-/// The fit `p` asks for (`fit`: none|autoHeight|shrinkText|block or `{"shrinkText": {"minPercent"}}`,
-/// `fitMinPercent`), starting from `cur` (`block`: Block is on). None when `p` sets neither (or only
-/// `fitMinPercent` while the fit isn't Shrink Text). A percentage outside [`FIT_PERCENTS`] is an error.
+/// Reads `fit` and `fitMinPercent` using the current fit and Block state.
+/// A live call rejects percentages outside [`FIT_PERCENTS`]. A saved step uses the nearest limit.
 pub(crate) fn fit_param(p: &Value, cur: AreaFit, block: bool, c: &str) -> Result<Option<FitChoice>> {
     let min = param_in(p, "fitMinPercent", FIT_PERCENTS, c)?;
     let cur_min = match cur {
@@ -2128,7 +2128,7 @@ pub(crate) fn area_options_json(t: &TextObject) -> Result<Value> {
         // The gutter between rows, the gutter's when the rows have none of their own.
         o.insert("rowGutter".into(), json!(t.area.row_gutter.unwrap_or(t.area.gutter)));
         let min = match t.area.fit {
-            AreaFit::ShrinkText { min_percent } => min_percent,
+            AreaFit::ShrinkText { min_percent } => AreaFit::clamp_percent(min_percent),
             _ => AreaFit::DEFAULT_MIN_PERCENT,
         };
         o.insert("fitMinPercent".into(), json!(min));
@@ -2148,9 +2148,8 @@ pub(crate) fn area_options_json(t: &TextObject) -> Result<Value> {
 /// The [`vectorcraft_doc::AreaOptions`] keys `text.areaOptions` merges as they are.
 const AREA_KEYS: [&str; 9] = ["rows", "columns", "gutter", "rowGutter", "inset", "firstBaseline", "firstBaselineMin", "verticalAlign", "flow"];
 
-/// Error unless the `rows` and `columns` that `p` gives `text.areaOptions` are from 1 to
-/// [`MAX_ROWS_COLUMNS`](vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS). [`vectorcraft_doc::AreaOptions`] reads those of
-/// a saved step as the nearest of these, and refuses a value that is no whole number.
+/// Checks `rows` and `columns` against 1 through [`MAX_ROWS_COLUMNS`](vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS).
+/// A saved step uses the nearest limit. The area options reader rejects non-integer counts.
 fn check_area_counts(p: &Value, cmd: &str) -> Result<()> {
     for key in ["rows", "columns"] {
         if let Some(n) = p.get(key).and_then(Value::as_u64) {
@@ -2161,22 +2160,23 @@ fn check_area_counts(p: &Value, cmd: &str) -> Result<()> {
 }
 
 /// The length that `text.areaOptions` sets on a frame that has `own`: an error outside 0 to 10,000 pt, unless the
-/// frame, or another frame of the call (`held`), has it already.
+/// frame, or another frame of the call (`held`), has it already. A saved step uses the nearest limit for other values.
 fn area_length(x: f64, own: f64, held: Option<f64>, key: &str, cmd: &str) -> Result<f64> {
     if x == own || held == Some(x) { Ok(x.max(0.0)) } else { in_range(x, key, (0.0, 10_000.0), cmd) }
 }
 
 /// The `width` or `height` (`key`) that `p` gives `text.areaOptions` for the frames `ids`: an error outside 1 to
-/// 100,000 pt, unless one of the frames has that side already ([`super::keeps_own_size`]).
-fn area_side(d: &vectorcraft_doc::Document, ids: &[NodeId], p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
+/// 100,000 pt. With `keeps_own`, a side can match an existing frame. A saved step uses the nearest limit for other values.
+fn area_side(d: &vectorcraft_doc::Document, ids: &[NodeId], p: &Value, key: &str, keeps_own: bool, cmd: &str) -> Result<Option<f64>> {
     let Some(x) = super::given(p, key).map(|_| number_or(p, key, 0.0, cmd)).transpose()? else { return Ok(None) };
     let side = |id: &NodeId| area_text(d.node(*id)).and_then(area_size).map(|(w, h, _)| if key == "width" { w } else { h });
-    let held = super::keeps_own_size(p, cmd)? && ids.iter().any(|id| side(id) == Some(x));
+    let held = keeps_own && ids.iter().any(|id| side(id) == Some(x));
     if held { Ok(Some(x)) } else { in_range(x, key, (1.0, 100_000.0), cmd).map(Some) }
 }
 
 fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.areaOptions";
+    let keeps_own = super::keeps_own_size(p, C)?;
     let ids: Vec<NodeId> = {
         let d = &s.doc()?.doc;
         text_targets(s, p, C)?.into_iter().filter(|i| area_text(d.node(*i)).is_some()).collect()
@@ -2195,7 +2195,7 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
     let fit_given = ["fit", "fitMinPercent", "wordGap", "lineGap"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
     let (w, h) = {
         let d = &s.doc()?.doc;
-        (area_side(d, &ids, p, "width", C)?, area_side(d, &ids, p, "height", C)?)
+        (area_side(d, &ids, p, "width", keeps_own, C)?, area_side(d, &ids, p, "height", keeps_own, C)?)
     };
     if [w, h].into_iter().flatten().any(|side| !(1.0..=100_000.0).contains(&side)) {
         s.note_journal(super::KEEP_OWN_SIZE, json!(true));

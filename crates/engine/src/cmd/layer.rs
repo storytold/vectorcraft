@@ -1336,14 +1336,15 @@ fn rect_unclamped(p: &Value, default: Rect) -> Rect {
     Rect::new(x, y, x + w, y + h)
 }
 
-/// [`rect_unclamped`] with each supplied side checked for `cmd`: a side below 1 pt is an error, unless it is
-/// `default`'s own and `keeps_own` ([`super::keeps_own_size`]) is true. A saved step raises it to 1 pt. A side left out
-/// keeps `default`'s, even below 1 pt.
+/// Reads a rectangle and checks each supplied side. An omitted side keeps its current length.
+/// With `keeps_own`, an exact match keeps the current length before the 1e-6 pt tolerance at 1 pt applies.
+/// A live call rejects other sides below 1 pt. A saved step uses the nearest limit.
 fn rect_from(p: &Value, default: Rect, keeps_own: bool, cmd: &str) -> Result<Rect> {
     let r = rect_unclamped(p, default);
     // A side worked out from two edges can be 1 pt less a rounding error.
     let near = |a: f64, b: f64| (a - b).abs() <= 1e-6;
     let side = |key: &str, own: f64| match p.get(key).and_then(Value::as_f64) {
+        Some(v) if keeps_own && v == own => Ok(own),
         Some(v) if near(v, 1.0) => Ok(v.max(1.0)),
         Some(v) if !(keeps_own && near(v, own)) => at_least(v, key, 1.0, cmd),
         _ => Ok(own),

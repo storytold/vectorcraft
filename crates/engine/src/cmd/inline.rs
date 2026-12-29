@@ -66,8 +66,7 @@ thread_local! {
     pub(crate) static FULL_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The length of text `id`, `len` bytes long in the document, once the typing that Real-time Drawing off left
-/// unapplied is applied.
+/// Predicts the byte length of unthreaded text after pending typing.
 fn typed_len(s: &Session, id: NodeId, len: usize) -> usize {
     let Some((command, p)) = s.unapplied_interaction_preview() else { return len };
     if command != "text.editRange" || p["id"].as_u64() != Some(id.0) {
@@ -79,6 +78,13 @@ fn typed_len(s: &Session, id: NodeId, len: usize) -> usize {
     len - at("end").saturating_sub(at("start")) + typed
 }
 
+fn frame_len(doc: &Document, id: NodeId, cmd: &str) -> Result<usize> {
+    match &doc.node(id).ok_or(EngineError::NoNode(id))?.kind {
+        NodeKind::Text(t) => Ok(edit::runs_len(&t.runs)),
+        _ => Err(bad(cmd, format!("node {} is not text", id.0))),
+    }
+}
+
 fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.insertInline";
     let tool = s.tool_options();
@@ -88,10 +94,7 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => id_param(p, "id").ok_or_else(|| bad(C, "`id` must be a node id"))?,
     };
     let doc = &s.doc()?.doc;
-    let NodeKind::Text(t) = &doc.node(id).ok_or(EngineError::NoNode(id))?.kind else {
-        return Err(bad(C, format!("node {} is not text", id.0)));
-    };
-    let len = edit::runs_len(&t.runs);
+    let len = frame_len(doc, id, C)?;
     let from_tool = editing == Some(id);
     let at = match p.get("at") {
         None | Some(Value::Null) => None,
@@ -112,8 +115,12 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
             }
         })
     };
-    let typing = from_tool && tool.get("typing").and_then(Value::as_bool) == Some(true);
-    let (mut a, mut b) = range(if typing { typed_len(s, id, len) } else { len })?;
+    let story = super::threads::story_of(doc, id);
+    let explicit_story_target = at.is_some() && editing.is_some_and(|frame| story.contains(&frame));
+    let typing = tool["typing"] == Value::Bool(true) && (from_tool || explicit_story_target);
+    if !typing || story.is_empty() {
+        range(if typing { typed_len(s, id, len) } else { len })?;
+    }
     let symbol = match str_param(p, "symbol") {
         Some(n) if doc.symbols.iter().any(|s| s.name == n) => doc.base_symbol(n).to_string(),
         Some(n) => return Err(bad(C, format!("no symbol named `{n}`"))),
@@ -133,17 +140,14 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // A typing session ends first: the insertion is a step of its own. Typing that Real-time
     // Drawing off left unapplied is applied first, and the caret is read in the typed text.
-    if typing {
+    let len = if typing {
         s.set_tool_option("commitTyping", &Value::Bool(true));
         super::settle_interaction(s)?;
-        let NodeKind::Text(t) = &s.doc()?.doc.node(id).ok_or(EngineError::NoNode(id))?.kind else {
-            return Err(bad(C, format!("node {} is not text", id.0)));
-        };
-        // Typing can push the end of a threaded frame's text into the next frame. An offset in the text that left is
-        // the end of this frame's.
-        let len = edit::runs_len(&t.runs);
-        (a, b) = range(len).unwrap_or((len, len));
-    }
+        frame_len(&s.doc()?.doc, id, C)?
+    } else {
+        len
+    };
+    let (a, b) = range(len)?;
     let caret = s.edit("Insert Inline Symbol", |d, _| {
         let mut art = InlineArt { scale, baseline_shift: shift, ..InlineArt::new(symbol.clone()) };
         art.bounds = d.inline_art_bounds(&symbol);

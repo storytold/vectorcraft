@@ -1,4 +1,4 @@
-//! Numbers past a param's limit: a command refuses them, and a saved step plays with the limit.
+//! A live call rejects values outside the range. A saved step uses the nearest limit.
 //! The table covers the stroke, type, graph, flare, repeater, symbol, color and artboard commands.
 use super::*;
 use crate::NodeId;
@@ -104,6 +104,8 @@ fn a_number_past_its_limit_is_refused_and_a_saved_step_uses_the_limit() {
                 ("afterFirst", json!(0), json!(1), "from 1 to 15, not 0"),
                 ("beforeLast", json!(16), json!(15), "from 1 to 15, not 16"),
                 ("hyphenLimit", json!(26), json!(25), "from 0 to 25, not 26"),
+                ("hyphenLimit", json!(-0.4), json!(0), "from 0 to 25, not -0.4"),
+                ("wordsLongerThan", json!(25.4), json!(25), "from 1 to 25, not 25.4"),
                 ("hyphenationZone", json!(1297), json!(1296), "from 0 to 1296, not 1297"),
                 ("wordSpacing", json!([0, 100, 1001]), json!([0, 100, 1000]), "from 0 to 1000, not 1001"),
                 ("letterSpacing", json!({"max": 501}), json!({"max": 500}), "from -100 to 500, not 501"),
@@ -144,6 +146,8 @@ fn a_number_past_its_limit_is_refused_and_a_saved_step_uses_the_limit() {
                 ("rightTickMarks", json!(0), json!(1), "from 1 to 20, not 0"),
                 ("categoryTickMarks", json!(21), json!(20), "from 1 to 20, not 21"),
                 ("ticks", json!(101), json!(100), "from 0 to 100, not 101"),
+                ("ticks", json!(100.4), json!(100), "from 0 to 100, not 100.4"),
+                ("tickMarks", json!(0.6), json!(1), "from 1 to 20, not 0.6"),
                 ("rightTicks", json!(101), json!(100), "from 0 to 100, not 101"),
             ],
         ),
@@ -180,7 +184,16 @@ fn a_number_past_its_limit_is_refused_and_a_saved_step_uses_the_limit() {
             ],
         ),
         (ids.square, "object.setBounds", json!({"width": 50}), vec![("reference", json!(9), json!(8), "from 0 to 8, not 9")]),
-        (ids.square, "object.path.smooth", json!({}), vec![("level", json!(101), json!(100), "from 0 to 100, not 101")]),
+        (
+            ids.square,
+            "object.path.smooth",
+            json!({}),
+            vec![
+                ("level", json!(101), json!(100), "from 0 to 100, not 101"),
+                ("level", json!(100.4), json!(100), "from 0 to 100, not 100.4"),
+                ("level", json!(-0.4), json!(0), "from 0 to 100, not -0.4"),
+            ],
+        ),
         (ids.square, "edit.colors.saturate", json!({}), vec![("intensity", json!(101), json!(100), "from -100 to 100, not 101")]),
         (ids.square, "symbol.spray", dot, vec![("density", json!(11), json!(10), "from 1 to 10, not 11")]),
         (
@@ -197,7 +210,11 @@ fn a_number_past_its_limit_is_refused_and_a_saved_step_uses_the_limit() {
             ids.image,
             "object.createObjectMosaic",
             json!({"rows": 1}),
-            vec![("columns", json!(0), json!(1), "from 1 to 1000, not 0"), ("columns", json!(1001), json!(1000), "from 1 to 1000, not 1001")],
+            vec![
+                ("columns", json!(0), json!(1), "from 1 to 1000, not 0"),
+                ("columns", json!(1001), json!(1000), "from 1 to 1000, not 1001"),
+                ("columns", json!(1e30), json!(1000), "from 1 to 1000, not 1000000000000000000000000000000"),
+            ],
         ),
         (ids.square, "artboard.setProps", json!({"index": 0}), vec![("width", json!(0.5), json!(1), "1 or more, not 0.5")]),
     ];
@@ -227,26 +244,12 @@ fn a_number_past_its_limit_is_refused_and_a_saved_step_uses_the_limit() {
     }
 }
 
-/// The nested forms are held to the same ranges: the stroke options of a range of type and the object form of
-/// `fit`. A `leading` of null is refused as well, and a saved one reads as left out.
+/// A live call rejects null leading. A saved step treats it as omitted.
 #[test]
-fn nested_numbers_and_a_null_leading_are_refused() {
+fn null_leading_is_refused_live_and_omitted_in_a_saved_step() {
     let (mut s, ids) = artwork();
     s.execute("select.set", &json!({"ids": [ids.area]})).unwrap();
     let before = state(&s);
-    let weight = json!({"id": ids.text, "start": 0, "end": 2, "strokeOptions": {"weight": 1001}});
-    let scale = json!({"fit": {"shrinkText": {"minPercent": 101}}});
-    let move_h = json!({"moveH": 11_000_000});
-    let absolute = json!({"relative": false, "scaleV": 10_000_001});
-    for (cmd, p, says) in [
-        ("text.setRangeStyle", &weight, "`weight` must be from 0 to 1000, not 1001"),
-        ("text.areaOptions", &scale, "`minPercent` must be from 10 to 100, not 101"),
-        ("object.transformEach", &move_h, "`moveH` must be from -10000000 to 10000000, not 11000000"),
-        ("object.transformEach", &absolute, "`scaleV` must be from -10000000 to 10000000, not 10000001"),
-    ] {
-        assert_eq!(refusal(s.execute(cmd, p)), says, "{cmd}");
-        assert!(state(&s) == before, "{cmd}: refused without an edit");
-    }
     let null = json!({"ids": [ids.text], "leading": null, "tracking": 20});
     assert!(refusal(s.execute("text.setStyle", &null)).contains("leading"));
     assert!(state(&s) == before);
@@ -255,6 +258,35 @@ fn nested_numbers_and_a_null_leading_are_refused() {
     let node = s.doc().unwrap().doc.node(NodeId(ids.text)).unwrap();
     let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("a text object") };
     assert_eq!((text.runs[0].style.leading, text.runs[0].style.tracking), (Some(30.0), 20.0));
+}
+
+#[test]
+fn nested_limits_apply_to_live_calls_and_saved_steps() {
+    let (mut live, ids) = artwork();
+    let (mut saved, _) = artwork();
+    let range_style = |weight| json!({"id": ids.text, "start": 0, "end": 2, "strokeOptions": {"weight": weight}});
+    let fit = |min| json!({"fit": {"shrinkText": {"minPercent": min}}});
+    // Seed 509 keeps the randomized displacement on the standard drawing area.
+    let move_h = |move_h| json!({"moveH": move_h, "random": true, "seed": 509});
+    let absolute = |height| json!({"relative": false, "scaleV": height});
+    for (cmd, past, limit, says, infinite) in [
+        ("text.setRangeStyle", range_style(1001), range_style(1000), "`weight` must be from 0 to 1000, not 1001", false),
+        ("text.areaOptions", fit(101), fit(100), "`minPercent` must be from 10 to 100, not 101", false),
+        ("object.transformEach", move_h(11_000_000), move_h(10_000_000), "`moveH` must be from -10000000 to 10000000, not 11000000", false),
+        ("object.transformEach", absolute(10_000_001), absolute(10_000_000), "`scaleV` must be from -10000000 to 10000000, not 10000001", true),
+    ] {
+        for session in [&mut live, &mut saved] {
+            if infinite {
+                session.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+            }
+            session.execute("select.set", &json!({"ids": [ids.area]})).unwrap();
+        }
+        let before = state(&live);
+        assert_eq!(refusal(live.execute(cmd, &past)), says, "{cmd}");
+        assert!(state(&live) == before, "{cmd}");
+        assert_eq!(saved.replay(cmd, &past).unwrap(), live.execute(cmd, &limit).unwrap(), "{cmd}");
+        assert!(state(&live) == state(&saved), "{cmd}");
+    }
 }
 
 /// Transform Again repeats the scale a saved Transform Each was run with, which is the limit.
@@ -314,6 +346,16 @@ fn artboard_commands_keep_a_side_of_at_least_one_point() {
     assert_eq!(size(&s, 0), (0.5, 30.0));
     s.replay("artboard.setProps", &own).unwrap();
     assert_eq!(size(&s, 0), (1.0, 30.0));
+}
+
+#[test]
+fn artboard_options_keep_an_exact_side_within_the_tolerance_at_one_point() {
+    let (mut s, _) = square();
+    let side = 0.9999995;
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, side, 40.0);
+    s.execute("artboard.setProps", &json!({"index": 0, "width": side, "height": 30})).unwrap();
+    let rect = s.doc().unwrap().doc.artboards[0].rect;
+    assert_eq!((rect.width(), rect.height()), (side, 30.0));
 }
 
 /// A width past the limit that an area type frame has already stays when it is given back with another option. A

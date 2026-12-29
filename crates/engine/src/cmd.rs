@@ -615,8 +615,9 @@ use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 /// had that size already.
 pub(crate) const KEEP_OWN_SIZE: &str = "keepOwnSize";
 
-/// Whether a size past its limit that `p` gives stays when the frame or the artboard has it already: as
-/// [`KEEP_OWN_SIZE`] says, else in a live call and not in a saved step, which uses the limit.
+/// Whether an existing frame or artboard size can be given back outside its range.
+/// [`KEEP_OWN_SIZE`] defaults to true for live calls and false for saved steps.
+/// A saved step uses the nearest limit unless it keeps the existing size.
 pub(crate) fn keeps_own_size(p: &Value, cmd: &str) -> Result<bool> {
     switch_or(p, KEEP_OWN_SIZE, !is_reading_saved_step(), cmd)
 }

@@ -31,7 +31,7 @@ use super::oncanvas::holding;
 use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
-    number_or, switch_or, text_param,
+    number_in, switch_or, text_param,
 };
 
 mod trap;
@@ -3121,7 +3121,7 @@ fn auto_smooth_level_for(s: &Session, roots: &[NodeId], given: bool) -> Result<f
 /// no segment selected is smoothed whole.
 fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.path.smooth";
-    let level = super::in_range(number_or(p, "level", super::smooth::SMOOTH_DEFAULT_LEVEL, C)?.round(), "level", (0.0, 100.0), C)?;
+    let level = number_in(p, "level", super::smooth::SMOOTH_DEFAULT_LEVEL, (0.0, 100.0), C)?.round();
     let auto = switch_or(p, "auto", false, C)?;
     let given = p.get("ids").is_some_and(|v| !v.is_null());
     let roots = checked_ids_or_selection(s, p, C)?;

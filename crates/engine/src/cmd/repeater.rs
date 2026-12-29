@@ -1052,7 +1052,8 @@ fn refreshed_backdrop(
     Ok(result.map(Arc::new))
 }
 
-/// Sets the backdrop numbers given by the call. A number outside its range is an error.
+/// Sets the supplied backdrop numbers. A live call rejects values outside the range.
+/// A saved step uses the nearest limit.
 fn apply_backdrop_numbers(p: &Value, backdrop: &mut RepeaterBackdrop, cmd: &str) -> Result<()> {
     for (key, value, range) in [
         ("scaleMin", &mut backdrop.scale_min, (0.0, 1000.0)),

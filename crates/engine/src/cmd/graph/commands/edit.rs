@@ -7,7 +7,7 @@ use vectorcraft_graph::{MAX_TICK_MARKS, calculated_axes, defaults_in_mode, draw_
 
 use super::data::apply_data;
 use super::series::{picked_series, reselect_series};
-use crate::cmd::{at_least, bad, f64_req, in_range, named_id, number_in, number_or, switch_or, text_param};
+use crate::cmd::{at_least, bad, f64_req, named_id, number_in, number_or, switch_or, text_param};
 use crate::{EngineError, NodeId, Result, Session};
 
 /// The most divisions a value axis takes.
@@ -16,16 +16,13 @@ const MAX_DIVISIONS: usize = 100;
 /// The column and cluster widths a graph takes, in percent.
 const WIDTHS: (f64, f64) = (1.0, 1000.0);
 
-/// The count `p` gives for `key`, rounded to the nearest whole number, or `None` when `p` leaves it out or gives null. A
-/// count outside `min` to `max` is an error, and so is any other value, such as `"5"`.
+/// Reads a graph count. An omitted or null count returns `None`.
+/// A live call rejects values outside the range. A saved step uses the nearest limit.
+/// The accepted count rounds to the nearest whole number.
 fn count_given(p: &Value, key: &str, (min, max): (usize, usize), cmd: &str) -> Result<Option<usize>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(_) => {
-            let n = number_or(p, key, 0.0, cmd)?;
-            // -0.4 is negative, and rounds to a 0 that some counts take.
-            in_range(if n < 0.0 { n } else { n.round() }, key, (min as f64, max as f64), cmd).map(|n| Some(n as usize))
-        }
+        Some(_) => number_in(p, key, 0.0, (min as f64, max as f64), cmd).map(|n| Some(n.round() as usize)),
     }
 }
 

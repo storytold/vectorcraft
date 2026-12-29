@@ -5676,8 +5676,8 @@ in `graph.create` and `artboard.setProps` (1 or more). `artboard.setProps` and `
 length outside the range when the artboard or the frame has it already, and the journal's step of such a call has
 `keepOwnSize: true` when the kept value is a side, so that a replay keeps it too. For a numeric count
 (`sides`, `points`, `segments`, `rays`, `rings`, grid-repeat `rows` and `cols`, or grid dividers) that is fractional or
-negative, the message is like `` `sides` must be a whole number of at least 0, not 2.5 ``. During playback, a number
-outside the range uses the nearest end if it passes the other checks. Fractional or negative counts for shapes, flares and
+negative, the message is like `` `sides` must be a whole number of at least 0, not 2.5 ``. A saved step uses the nearest
+limit if the number passes the other checks. Fractional or negative counts for shapes, flares and
 grid dividers are still refused. A negative `width` or `height` in a saved `graph.create` step is read without its sign. Only
 grid-repeat counts are cut to a whole number before applying the range during playback.
 
@@ -5689,9 +5689,9 @@ were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for
 `` `legend` must be true or false `` for `legend`, `markPoints`, `connectPoints`, `edgeToEdge`, `separateScales`,
 `ticksBetweenLabels`, `firstRowInFront`, `firstColumnInFront`, `filledLines`, `dropShadow` and `legendAcrossTop`;
 `` `type` must be a string `` for `type`, `valueAxis`, the three tick lengths, `prefix`, `suffix`, `rightPrefix`,
-`rightSuffix`, `pieLegend`, `piePosition` and `pieSort`; and `` `ticks` must be a number, not "5" `` (or
-`` `ticks` must be from 0 to 100, not -1 `` for a number outside the range) for `ticks`, `rightTicks` and the three
-tick mark counts.
+`rightSuffix`, `pieLegend`, `piePosition` and `pieSort`. A count of the wrong type reports
+`` `ticks` must be a number, not "5" ``. `ticks` and `rightTicks` range from 0 to 100. `tickMarks`, `rightTickMarks`, and
+`categoryTickMarks` range from 1 to 20.
 `lineWidth`, the Line Width of Draw Filled Lines in points (3 when the graph sets none), takes a number from 0.01 to
 1000 (VectorCraft's own range); `"4"` is refused with `` `lineWidth` must be a number, not "4" ``, and a width below
 0.01 or past 1000 with `` `lineWidth` must be from 0.01 to 1000 pt, not 0 ``. The graph stores a width only when it is

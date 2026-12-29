@@ -51,6 +51,36 @@ fn area_options_set_and_report_the_fit() {
 }
 
 #[test]
+fn area_options_report_the_effective_minimum_of_a_loaded_frame() {
+    let mut s = session();
+    let id = area(&mut s, 120.0, 30.0, STORY, json!({}));
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    for (stored, effective) in [(3.0, 10.0), (110.0, 100.0)] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("area text") };
+        t.area.fit = AreaFit::ShrinkText { min_percent: stored };
+        let reported = s.execute("text.areaOptions", &json!({})).unwrap();
+        assert_eq!(reported["fitMinPercent"], json!(effective));
+        assert_eq!(s.execute("text.areaOptions", &reported).unwrap(), reported);
+    }
+}
+
+#[test]
+fn area_options_reject_a_malformed_keep_own_size_without_a_side() {
+    let mut s = session();
+    let id = area(&mut s, 120.0, 30.0, STORY, json!({}));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+    for mut params in [json!({"keepOwnSize": "true"}), json!({"keepOwnSize": "true", "inset": 5})] {
+        params["id"] = json!(id.0);
+        let error = s.execute("text.areaOptions", &params).unwrap_err().to_string();
+        assert!(error.contains("`keepOwnSize` must be true or false"), "{error}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), undo);
+    }
+}
+
+#[test]
 fn inspect_reports_overflow_and_fit_scale() {
     let mut s = session();
     let id = area(&mut s, 120.0, 30.0, STORY, json!({"fit": "shrinkText", "fitMinPercent": 10}));

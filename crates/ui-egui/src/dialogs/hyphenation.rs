@@ -127,3 +127,30 @@ fn params(fields: &DialogFields, initial: &DialogFields) -> Map<String, Value> {
     }
     p
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyphenation_zone_accepts_its_bounds_through_the_dialog() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({})).unwrap();
+        let text = app.run("text.create", json!({"x": 10, "y": 10, "text": "Hyphenation"})).unwrap();
+        app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+        app.run("text.setFormat", json!({"composer": "singleLine", "hyphenate": true})).unwrap();
+
+        app.run("ui.hyphenation", json!({})).unwrap();
+        let ctx = app.ui_ctx().clone().unwrap();
+        let dialog = craft::ui::dialog::dialog_id(KIND);
+        let limit = vectorcraft_doc::text::MAX_PARA_DISTANCE;
+        let key = "hyphenationZone";
+        app.dialogs().unwrap().with(|host| {
+            assert!(host.set_json_field(&ctx, dialog, key, json!(-1)).is_err());
+            assert!(host.set_json_field(&ctx, dialog, key, json!(limit + 1.0)).is_err());
+            host.set_json_field(&ctx, dialog, key, json!(0)).unwrap();
+        });
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[(key, json!(limit))], true);
+        assert_eq!(crate::panels::paragraph::shared_hyphenation_zone(&app), Some(limit));
+    }
+}

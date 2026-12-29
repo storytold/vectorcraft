@@ -647,10 +647,9 @@ pub(crate) fn transform_each_again(s: &mut Session, p: &Value) -> Result<Value> 
     transform_each_as(s, p, "Transform Again")
 }
 
-/// The params of a Transform Each as Transform Again repeats it: a given `repeaterExtent` as whether it applied, and
-/// without it each Repeater follows its own choice again. A `reference`, `seed`, scale or move outside its range, which
-/// only a saved step has, is the one the step was run with.
-pub(crate) fn repeated_each_params(p: &Value) -> Value {
+/// Transform Each parameters for Transform Again. Each Repeater uses its own extent setting when omitted.
+/// A saved step uses the nearest limit for its reference, seed, scale and move.
+pub(crate) fn repeated_each_params(p: &Value, coord_limit: f64) -> Value {
     let mut params = p.clone();
     if let Some(params) = params.as_object_mut() {
         params.remove("repeaterExtentDefault");
@@ -667,7 +666,7 @@ pub(crate) fn repeated_each_params(p: &Value) -> Value {
     } else if seed_overflow(p).is_some() {
         params["seed"] = json!(u64::MAX);
     }
-    for (key, limit) in each_limits(bool_or(p, "relative", true)) {
+    for (key, limit) in each_limits(bool_or(p, "relative", true), coord_limit) {
         if let Some(v) = number(key).filter(|v| v.abs() > limit) {
             params[key] = json!(limit.copysign(v));
         }
@@ -675,19 +674,18 @@ pub(crate) fn repeated_each_params(p: &Value) -> Value {
     params
 }
 
-/// Transform Each's numbers that have a limit, each with the largest value it takes in either direction, which keeps
-/// coordinates finite. `scaleH` and `scaleV` are percentages when `relative`, otherwise points.
-fn each_limits(relative: bool) -> [(&'static str, f64); 4] {
+/// Transform Each limits in either direction. Relative scale uses percent. Absolute scale and move use points.
+fn each_limits(relative: bool, coord_limit: f64) -> [(&'static str, f64); 4] {
     let scale = if relative { 100_000.0 } else { MAX_ABSOLUTE };
-    let reach = transform_each_move_limit(crate::coord_limit());
+    let reach = transform_each_move_limit(coord_limit);
     [("scaleH", scale), ("scaleV", scale), ("moveH", reach), ("moveV", reach)]
 }
 
-/// Transform Each's `scaleH`, `scaleV`, `moveH` and `moveV`, `None` for one that `p` leaves out. A number past its
-/// [`each_limits`] is an error.
+/// Reads Transform Each scale and move values. Omitted values return `None`.
+/// A live call rejects values outside the range. A saved step uses the nearest limit.
 fn each_numbers(p: &Value, relative: bool) -> Result<[Option<f64>; 4]> {
     let mut out = [None; 4];
-    for (slot, (key, limit)) in out.iter_mut().zip(each_limits(relative)) {
+    for (slot, (key, limit)) in out.iter_mut().zip(each_limits(relative, crate::coord_limit())) {
         *slot = param_in(p, key, (-limit, limit), "object.transformEach")?;
     }
     Ok(out)
@@ -874,7 +872,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
-        let mut params = repeated_each_params(p);
+        let mut params = repeated_each_params(p, st.doc.coord_limit());
         if sc.strokes {
             params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
         }
@@ -1415,6 +1413,15 @@ struct MosaicPlan {
     delete: bool,
 }
 
+/// Reads a mosaic tile count. A saved step uses the nearest limit.
+fn mosaic_count(p: &Value, key: &str, cmd: &str) -> Result<u32> {
+    let n = number_or(p, key, 10.0, cmd)?;
+    if n < 0.0 || n.fract() != 0.0 {
+        return Err(bad(cmd, format!("`{key}` must be a whole number")));
+    }
+    in_range(n, key, (1.0, 1000.0), cmd).map(|n| n as u32)
+}
+
 /// The mosaic `object.createObjectMosaic` would make from `p`, worked out without decoding the
 /// image or changing the document.
 fn mosaic_plan(s: &Session, p: &Value) -> Result<MosaicPlan> {
@@ -1432,8 +1439,7 @@ fn mosaic_plan(s: &Session, p: &Value) -> Result<MosaicPlan> {
     if !st.doc.images.get(&im.key).is_some_and(|b| !b.bytes.is_empty()) {
         return Err(bad(C, "the image has no embedded pixels"));
     }
-    let count = |key: &str| in_range(whole_or(p, key, 10, C)? as f64, key, (1.0, 1000.0), C).map(|n| n as u32);
-    let (mut cols, mut rows) = (count("columns")?, count("rows")?);
+    let (mut cols, mut rows) = (mosaic_count(p, "columns", C)?, mosaic_count(p, "rows", C)?);
     let gray = switch_or(p, "gray", false, C)?;
     let percentages = switch_or(p, "percentages", false, C)?;
     // A side named "width" (true) or "height" (false), as `constrain` and `useRatio` take it.

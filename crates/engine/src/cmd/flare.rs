@@ -42,7 +42,8 @@ const SETTINGS: [(&str, f64, Limit); 9] = [
     ("largest", 50.0, Limit::Range(0.0, 1000.0)),
 ];
 
-/// The number `p` gives for the setting `key`, or `default` when `p` leaves it out. A number outside `limit` is an error.
+/// Reads a flare setting or uses its default. A live call rejects values outside its range.
+/// A saved step uses the nearest limit.
 fn setting(p: &Value, key: &str, default: f64, limit: Limit, cmd: &str) -> Result<f64> {
     match limit {
         Limit::Any => number_or(p, key, default, cmd),

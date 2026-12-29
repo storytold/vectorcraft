@@ -1323,7 +1323,8 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
 
 /// A grid's divider count `count` (5 when absent; a whole number of 0 or more, so 4.0 gives 4, and
 /// anything else, such as null, 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
-/// percent (0 when absent; past ±[`shapes::GRID_SKEW_MAX`] and null are errors).
+/// percent (0 when absent). A live call rejects null and values outside ±[`shapes::GRID_SKEW_MAX`].
+/// A saved step uses the nearest limit.
 fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> {
     let n = count_or(p, count, 5.0, cmd)?;
     let n = super::in_range(n, count, (0.0, 999.0), cmd)? as u32;
