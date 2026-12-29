@@ -241,7 +241,8 @@ filled area after rounding to font units.
    stay that way in the next run unless you turn off **Keep pairs set by hand**.
    If a run left pairs, its own or those set by hand, and you then clear the
    whole list, the next run starts over and can make the deleted pairs again.
-   One undo step takes the result back.
+   One undo step takes the result back. If the settings saved in the drawing cannot
+   be read, choose **Save Settings** before you start a run.
    You can also enter kerning pairs such as `AV -60, To -30`.
    Enter sample text to see the compiled outlines and pair adjustments. The
    preview follows each change of the settings and the drawing after a short
@@ -873,6 +874,9 @@ Named glyphs retain their separate outlines and advances and may be used by more
 than one sequence. Export TTF, OTF, WOFF or WOFF2 to preserve the Unicode variation
 mappings. The nominal character map remains separate; a named alternate is
 accessible through the declared sequence.
+A UFOZ export also keeps named glyphs, without a Unicode value and after the
+characters in `public.glyphOrder`, but refuses variation sequences. An SVG
+export refuses named glyphs.
 **Check** also lists issues on named artboards and variation rules. The
 `document.auditFontOutlines` result includes `namedIssues` and `variationError`
 when applicable.
@@ -939,8 +943,10 @@ specification. The collection holds every open drawing with the active drawing's
 name, in the order Regular, Italic, Bold and Bold Italic, and exports each drawing
 with its saved settings. Each drawing needs a different style. Faces share tables
 that are identical, such as matching outlines, and keep their own names and
-character maps. The collection can be at most 128 MiB. When a drawing cannot be
-exported, the error names its style.
+character maps. The collection can be at most 128 MiB. When a drawing cannot
+be exported, the error names it by its style. If its saved settings are missing or
+unreadable, the error names the drawing by its title. The errors about the number
+of drawings, different family names and repeated styles do not name a drawing.
 
 A successful desktop collection export to a file is recorded as an Actions step while recording is active (#13452). Browser collection saves and downloads do not record a collection-export step.
 
@@ -4364,8 +4370,11 @@ content, not its name. In the app, a PDF the user opens or places, and `file.pla
 `pdfTextAs` preference as `textAsDefault` when no `textAs` is given; `document.open` run as a command does not read
 the preference. The Import PDF and Place PDF dialogs' Text choice (Editable or Outlines) sends `textAs`. It starts
 from the `textAs` a place gives; else a `.ai` or `.ait` file and a PDF saved with an editor's copy of its art or with
-Preserve Editing start from Editable (an encrypted one once it is unlocked), and another PDF starts from the
-`textAsDefault` a place gives, else from `pdfTextAs`. OK keeps a PDF's choice in
+Preserve Editing start from Editable (an encrypted one once it is unlocked). Another PDF starts from the
+`textAsDefault` a place gives, else from `pdfTextAs`. A PDF of more than 64 MB placed from its path starts from
+`pdfTextAs` unless the place gives a Text choice or default. Once a page has been read, the default goes back to
+Editable if the file carries an editor's copy of its art or a VectorCraft document. A Text choice already made
+still applies. OK keeps a PDF's choice in
 `pdfTextAs` only when it was picked in the dialog or set with `ui.dialog.set`. Outlines clears Import PDF pages as
 links, and a linked place dims the choice: a linked page shows the file's own text. When the page shown can't be
 read, both dialogs show the reason under the choices, and their `previewError` field gives it.
@@ -30292,6 +30301,14 @@ grid's. Only what differs changes (an unchanged OK is no undo step): a new type,
 points around the station point, which stays put. In two- and three-point grids the viewer looks at the left plane at
 the viewing angle, so the vanishing points sit at `x − distance/tan(angle)` and `x + distance·tan(angle)`.
 
+A file can hold a grid that this version can't read, for example one with a plane it does not have. `document.open` then
+gives the cause in `warnings`, and `perspective.grid.get` gives it in `unreadable` beside the default grid, with
+`defined` false. `perspective.grid.define` and `perspective.grid.preset` replace the stored grid in one undo step; define
+fields that are missing are the default grid's. The other commands that need the grid, and choosing a perspective tool,
+return the cause as an error, and the stored grid stays in the document. `perspective.presets.save` still makes a new
+preset when its params give every field. If a perspective tool is already active when the file opens, it draws
+no grid or perspective handles and starts no edits.
+
 ```json
 {"name":"run_command","arguments":{"command":"perspective.grid.get","params":{}}}
 {"name":"run_command","arguments":{"command":"perspective.grid.define","params":{"units":"inches","gridline":0.5,"angle":30,"distance":6,"horizonHeight":3}}}
@@ -30639,8 +30656,10 @@ for both plane axes, so a wide, short object such as a line of outlined type kee
 of its bounds stays where it is, and its top stays up and its left stays left on the page. An object that is already on
 that plane stays where it is, at its own depth. When every object is already on that plane and the document holds the
 grid already, the command records no undo step. Objects that a perspective move or transform attaches first are placed
-the same way. A shape dragged out in perspective keeps the two corners it was dragged between. With Snap to Grid on, a
-corner within a quarter cell of a gridline moves onto it.
+the same way. Both commands use `plane` (`left`, `right`, or `ground`) or default to the active plane for these
+attachments. An explicit `none` or an omitted `plane` with no active plane leaves no fallback plane. An unknown plane
+is an error even when every object is already attached. A shape dragged out in perspective keeps the two corners it
+was dragged between. With Snap to Grid on, a corner within a quarter cell of a gridline moves onto it.
 
 An edit that would take part of an object past the plane's horizon fails with an error and leaves the document as it
 is. Images, placed documents, gradient meshes, envelopes, repeats and Intertwine groups move as a whole, so all four

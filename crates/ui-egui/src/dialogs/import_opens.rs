@@ -80,6 +80,20 @@ impl Held {
             Self::OnDisk(file) => Source::File(file),
         }
     }
+
+    /// All the bytes of the file. One on disk is read whole.
+    pub(super) fn bytes(&self) -> Result<Arc<Vec<u8>>, String> {
+        match self.source().whole().map_err(|e| e.to_string())? {
+            Source::Shared(bytes) => Ok(Arc::clone(bytes)),
+            whole => Ok(Arc::new(whole.head().to_vec())),
+        }
+    }
+}
+
+impl Default for Held {
+    fn default() -> Self {
+        Self::Bytes(Arc::default())
+    }
 }
 
 /// The path of a file that was asked about, `None` for one without, and the opening of the dialog that asks.

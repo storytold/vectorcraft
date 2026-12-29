@@ -10,7 +10,7 @@ use craft::behavior::{EditEvent, IconId, Selection};
 use craft::theme::TypeRole;
 use craft::theme::variant::Variant;
 use craft::ui::buttons::{FILLED, IconButton, SplitButton};
-use craft::ui::contract::{ActivateOn, CollectionEvent, FieldLayout, ReorderRule, SpaceAction};
+use craft::ui::contract::{FieldLayout, ReorderRule};
 use craft::ui::display::{Elide, EmptyFace, Shade};
 use craft::ui::layout_components::Grid;
 use craft::ui::list::{List, RowEvent, ThumbAspect, ThumbPoints, ThumbSize, ToggleState, TrailingFace, TrailingPart};
@@ -916,7 +916,7 @@ impl window::Contents<'_> {
     /// Scrolls to a control that takes the focus from the keyboard. A click is on a control in sight already, and the
     /// glyph under the pointer has to stay there until the release.
     fn reveal_import(&mut self, ui: &mut egui::Ui) {
-        if ui.input(|input| !input.pointer.any_down() && !input.pointer.any_released()) {
+        if !pointer_in_use(ui) {
             reveal_focused(ui, &mut self.s.reveal);
         }
     }
