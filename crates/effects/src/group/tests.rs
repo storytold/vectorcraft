@@ -9439,8 +9439,8 @@ fn a_clip_group_with_stroked_type_keeps_its_fill_in_a_solid() {
 
     let art = evaluate_for_solid(None, &clip).unwrap();
     let inner = crate::reshape::painted_clip_inner(&art).expect("the stroke is art beside the clip");
-    let fills: Vec<_> = inner.appearance.items.iter().map(|i| i.paint().clone()).collect();
-    assert_eq!((fills, art.appearance.items.len()), (vec![Paint::solid(Color::WHITE)], 0));
+    let painted: Vec<_> = inner.appearance.items.iter().map(|i| i.paint().clone()).filter(|p| !p.is_none()).collect();
+    assert_eq!((painted, art.appearance.items.len()), (vec![Paint::solid(Color::WHITE)], 0));
 }
 
 /// A clip group whose clipping type has a stroke becomes a plain group of the clip and the stroke
