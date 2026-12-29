@@ -2804,6 +2804,13 @@ fn replace_unread(
     Ok(kinds)
 }
 
+/// A placed file in a group: its id, the box it has there, and another box that its page can be in.
+struct MemberBox {
+    id: NodeId,
+    own: Rect,
+    other: Rect,
+}
+
 /// The box of each placed file that shows in the groups `unread`, with each other box that `elsewhere`
 /// says its page can be in, by the group's id. What a group clips is left out: the page draws it inside
 /// the clipping path alone.
@@ -2812,8 +2819,8 @@ fn member_boxes(
     unread: &[(NodeId, Vec<String>)],
     elsewhere: &[(NodeId, Rect)],
     non_printing: bool,
-) -> HashMap<NodeId, Vec<[Rect; 2]>> {
-    fn walk(n: &Node, others: &HashMap<NodeId, Vec<Rect>>, symbols: &SymbolBoxes<'_>, non_printing: bool, out: &mut Vec<[Rect; 2]>) {
+) -> HashMap<NodeId, Vec<MemberBox>> {
+    fn walk(n: &Node, others: &HashMap<NodeId, Vec<Rect>>, symbols: &SymbolBoxes<'_>, non_printing: bool, out: &mut Vec<MemberBox>) {
         if n.clipping_path().is_some() {
             return;
         }
@@ -2822,7 +2829,7 @@ fn member_boxes(
             if let Some(boxes) = others.get(&child.id)
                 && let Some(own) = child.visual_bounds_with(symbols)
             {
-                out.extend(boxes.iter().map(|other| [own, *other]));
+                out.extend(boxes.iter().map(|other| MemberBox { id: child.id, own, other: *other }));
             }
             walk(child, others, symbols, non_printing, out);
         }
@@ -2909,18 +2916,35 @@ fn leaves_page_art(frame: &Frame<'_>, areas: &[Rect], artboards: &[Artboard], co
     })
 }
 
+/// Does the group `node` have an object, with paint or without, that isn't [`undrawn`] or one of `files`?
+/// `non_printing` as in [`Frame`] for a layer ([`non_printing_in`]).
+fn draws_besides(node: &Node, files: &BTreeSet<NodeId>, non_printing: bool) -> bool {
+    let non_printing = non_printing_in(node, non_printing);
+    node.children().into_iter().flatten().any(|child| {
+        let skipped = files.contains(&child.id) || child.is_clipping_path() || undrawn(child, non_printing);
+        !skipped && (child.children().is_none() || draws_besides(child, files, non_printing))
+    })
+}
+
 /// The other box of each placed file of a group ([`member_boxes`]) that has no page art in its own box and
 /// has some in the other outside the group's `bounds`. A box with an object in `live`, or with page art that
-/// can be a piece of one, is left out. `by_x`: the places of `art` in the order of their left edges.
-fn with_member_art(bounds: Rect, members: &[[Rect; 2]], (art, by_x): (&[PageArt], &[usize]), live: &LiveArt, checks_left: &mut usize) -> Vec<Rect> {
-    let missed = |[own, other]: &&[Rect; 2]| {
-        !inside(*other, bounds)
-            && !live.is_in(*other)
-            && page_art_bounds_in(*own, art, by_x).next().is_none()
-            && page_art_bounds_in(*other, art, by_x).any(|r| !inside(r, bounds))
-            && is_free(*other, live.in_pieces.iter().copied(), art, by_x, checks_left)
+/// can be a piece of one, is left out. → each box with the id of its file. `by_x`: the places of `art` in the
+/// order of their left edges.
+fn with_member_art(
+    bounds: Rect,
+    members: &[MemberBox],
+    (art, by_x): (&[PageArt], &[usize]),
+    live: &LiveArt,
+    checks_left: &mut usize,
+) -> Vec<(NodeId, Rect)> {
+    let missed = |file: &&MemberBox| {
+        !inside(file.other, bounds)
+            && !live.is_in(file.other)
+            && page_art_bounds_in(file.own, art, by_x).next().is_none()
+            && page_art_bounds_in(file.other, art, by_x).any(|r| !inside(r, bounds))
+            && is_free(file.other, live.in_pieces.iter().copied(), art, by_x, checks_left)
     };
-    members.iter().filter(missed).map(|[_, other]| *other).collect()
+    members.iter().filter(missed).map(|file| (file.id, file.other)).collect()
 }
 
 /// The boxes that the `unread` objects can take page art in, with their ids: their own `bounds`, and their other
@@ -3034,6 +3058,20 @@ fn replace_objects(
     let mut lost_wraps = LostWraps::default();
     let mut checks_left = MAX_OWNER_CHECKS;
     let owners = if members.is_empty() { vec![] } else { art_owners(unread, &unread_bounds, elsewhere, &art, &by_x) };
+    // The boxes with art that can stand in for the placed files of each group, by the group's id.
+    let mut member_art: Vec<(NodeId, Vec<(NodeId, Rect)>)> = vec![];
+    for ((id, _), bounds) in unread.iter().zip(&unread_bounds) {
+        if let Some((boxes, bounds)) = members.get(id).zip(*bounds) {
+            let mut others = with_member_art(bounds, boxes, (art.as_slice(), by_x.as_slice()), &live, &mut checks_left);
+            others.retain(|(_, area)| {
+                let taken = owners.iter().filter(|(owner, _)| owner != id).map(|(_, b)| *b);
+                page_of_boxes(&[bounds, *area], &destination_pages, &doc.artboards).is_ok() && is_free(*area, taken, &art, &by_x, &mut checks_left)
+            });
+            if !others.is_empty() {
+                member_art.push((*id, others));
+            }
+        }
+    }
     for ((id, kinds), bounds) in unread.iter().zip(&unread_bounds) {
         let Some((bounds, editing)) = (*bounds).zip(doc.node(*id).cloned()) else {
             return Err("an unread object has no readable bounds".into());
@@ -3046,12 +3084,17 @@ fn replace_objects(
         let mut moved = false;
         let mut first_rejection = None;
         let mut with_files = vec![bounds];
-        if let Some(boxes) = members.get(id) {
-            let others = with_member_art(bounds, boxes, (art.as_slice(), by_x.as_slice()), &live, &mut checks_left);
-            with_files.extend(others.into_iter().filter(|area| {
-                let taken = owners.iter().filter(|(owner, _)| *owner != *id).map(|(_, b)| *b);
+        if let Some((_, others)) = member_art.iter().find(|(group, _)| group == id) {
+            let mut others = others.clone();
+            others.retain(|(_, area)| {
+                let taken = member_art.iter().filter(|(group, _)| group != id).flat_map(|(_, files)| files.iter().map(|(_, b)| *b));
                 is_free(*area, taken, &art, &by_x, &mut checks_left)
-            }));
+            });
+            // Without page art in the group's own box, its objects that the page art doesn't stand in for would be lost.
+            let found: BTreeSet<NodeId> = others.iter().map(|(file, _)| *file).collect();
+            if page_art_bounds_in(bounds, &art, &by_x).next().is_some() || !draws_besides(&editing, &found, frame.non_printing) {
+                with_files.extend(others.into_iter().map(|(_, area)| area));
+            }
         }
         // The group's own box alone is next, for when the page art of its files' boxes can't stand in for it.
         let with_files = Some(with_files).filter(|areas| areas.len() > 1);
@@ -8619,6 +8662,47 @@ mod candidate_tests {
         let elsewhere = [(file, ELSEWHERE), (alone_id, ELSEWHERE)];
         replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!([path_boxes(&doc, group), path_boxes(&doc, alone_id)], [vec![SQUARE], vec![ELSEWHERE]]);
+    }
+
+    /// Page art in the other boxes of the placed files of two groups comes in with neither.
+    #[test]
+    fn two_groups_leave_the_art_that_both_their_files_can_have() {
+        let mut doc = Document::new(100.0, 100.0);
+        let (first, first_file) = group_with_file(&mut doc);
+        let own = [Rect::new(10.0, 50.0, 20.0, 60.0), Rect::new(30.0, 50.0, 40.0, 60.0)];
+        let [square, file] = own.map(|b| filled_rect(&mut doc, b, vectorcraft_color::Color::BLACK));
+        let second_file = file.id;
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(file)]);
+        let second = group.id;
+        doc.insert(Some(doc.layers[0].id), 1, group).unwrap();
+        let page = page_of_squares(&[SQUARE, own[0], ELSEWHERE]);
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let unread = [(first, vec!["placed files".into()]), (second, vec!["placed files".into()])];
+        let elsewhere = [(first_file, ELSEWHERE), (second_file, ELSEWHERE)];
+        replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        assert_eq!([path_boxes(&doc, first), path_boxes(&doc, second)], [vec![SQUARE], vec![own[0]]]);
+    }
+
+    /// A group of two placed files without page art in its own box takes the art of their other boxes only when
+    /// the page has art for both.
+    #[test]
+    fn a_group_of_files_alone_takes_the_art_of_all_of_them_or_none() {
+        let boxes = [ELSEWHERE, Rect::new(80.0, 10.0, 90.0, 20.0)];
+        for drawn in [1, 2] {
+            let mut doc = Document::new(100.0, 100.0);
+            let files = [SQUARE, FILE].map(|b| filled_rect(&mut doc, b, vectorcraft_color::Color::BLACK));
+            let elsewhere = [(files[0].id, boxes[0]), (files[1].id, boxes[1])];
+            let group = Node::group(doc.alloc_id(), files.map(Arc::new).into());
+            let id = group.id;
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            let page = page_of_squares(&boxes[..drawn]);
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let unread = [(id, vec!["placed files".into()])];
+            let result = replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new());
+            assert_eq!(result.is_ok(), drawn == 2, "{drawn} drawn: {result:?}");
+            let expected = if drawn == 2 { boxes } else { [SQUARE, FILE] };
+            assert_eq!(path_boxes(&doc, id), expected, "{drawn} drawn");
+        }
     }
 
     /// A group is replaced by the page art in its own bounds when the art in the other box of its placed file
