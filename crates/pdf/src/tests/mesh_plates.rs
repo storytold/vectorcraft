@@ -160,13 +160,16 @@ fn separations_warn_about_a_mesh_that_a_3d_effect_recolors() {
     }
 }
 
-/// An instance's fill stains the pieces of a mesh in its symbol: part of the ink is lost under a
-/// translucent stain, and a solid one covers it all.
+/// An instance's fill stains the fills, strokes and type of its symbol and leaves a mesh as it is, so
+/// the pieces that an effect cuts the mesh into print their inks, without a warning.
 #[test]
-fn separations_warn_about_a_cut_mesh_under_a_translucent_stain() {
+fn a_cut_mesh_in_a_stained_instance_keeps_its_inks_on_the_plates() {
     let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations", "overprintBlack": true}})).unwrap();
-    for (opacity, expected) in [(0.5, 1), (1.0, 0)] {
-        let mut d = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(offset()));
+    let plain = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(offset()));
+    let want = grays(&plate_document(&plain, &set, "Gold"));
+    assert!(want[0] < 80, "{want:?}");
+    for opacity in [0.5, 1.0] {
+        let mut d = plain.clone();
         let art = d.remove(NodeId(900)).unwrap();
         d.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art, dynamic: false });
         let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
@@ -174,7 +177,9 @@ fn separations_warn_about_a_cut_mesh_under_a_translucent_stain() {
         stain.opacity = opacity;
         instance.appearance.items.push(AppearanceItem::Fill(stain));
         d.insert(d.default_layer(), 0, instance).unwrap();
-        assert_eq!(ink_warnings(&d, &set), expected, "a stain at {opacity}");
+        let got = grays(&plate_document(&d, &set, "Gold"));
+        assert!(near(got, want), "a stain at {opacity}: {got:?}, not {want:?}");
+        assert_eq!(ink_warnings(&d, &set), 0, "a stain at {opacity}");
     }
 }
 
