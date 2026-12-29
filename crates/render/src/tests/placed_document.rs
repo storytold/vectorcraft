@@ -844,6 +844,17 @@ fn a_linked_file_drawn_exactly_on_the_canvas_is_read_by_a_worker() {
     }
 }
 
+/// The caller of a render that is not for the canvas has the document's linked files read before rendering.
+#[test]
+fn a_render_that_is_not_for_the_canvas_does_not_read_a_linked_file() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let d = tiled_blob("later-linked-export", white_preview(), false);
+    assert_eq!(render(&d, false).pixel(60, 30), [255; 4]);
+    settle();
+    assert!(later_reads("later-linked-export").is_empty());
+}
+
 /// Pattern tiles and effect rasters kept with the preview of a file that could not be read, linked in
 /// the tile or nested in a placed file, are used during the pause and made again after it. That asks
 /// for the file again, and then its art shows, also when it is placed in a file that an envelope

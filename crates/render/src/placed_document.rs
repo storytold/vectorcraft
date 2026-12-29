@@ -29,13 +29,16 @@
 //! tell of that read as they do of a bitmap ([`Renderer::ask_for_placed_files`]).
 //!
 //! A document opened with only its placed documents' previews ([`ImageBlob::is_proxy`]) shows them
-//! up to their resolution; past it the file is read again in the background
-//! ([`vectorcraft_doc::placed_document::full_bytes`]), the preview standing in until then (and for
-//! good when the file can't be found). Placed documents inside a placed document are drawn the
-//! same way, up to [`MAX_DEPTH`] deep; deeper ones show their previews. Exact canvas drawing uses
-//! cached art or saved previews while a worker reads placed files ([`read_later`]). The bitmap
-//! worker and drafts ([`read_for_draft`]) have outer files read whose bytes are unavailable. Exports
-//! and their measurements read placed files as needed.
+//! up to their resolution when drawing from bitmaps. Past that resolution, the file is read again
+//! in the background ([`vectorcraft_doc::placed_document::full_bytes`]). The preview stands in
+//! until then and remains if the file can't be found. A canvas frame that defers its reads
+//! ([`reads_later`], not in the browser) and draws the file exactly, as in a pattern tile or in
+//! Overprint Preview, has it read at any resolution. It uses cached art or the saved preview while a
+//! worker reads the file ([`read_later`]). If the file could not be read, such a frame has it tried
+//! again after [`NESTED_READS_PAUSE`]. Placed documents inside a
+//! placed document are drawn the same way, up to [`MAX_DEPTH`] deep. Deeper ones show their
+//! previews. The bitmap worker and drafts ([`read_for_draft`]) have outer files read whose bytes
+//! are unavailable. Exports and their measurements read placed files as needed.
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
@@ -2123,6 +2126,7 @@ impl Renderer {
         let Some(blob) = f.doc.images.get(&p.key) else { return };
         // A draft draws the file exactly, read again when it is no longer kept read, rather than from
         // its bitmap.
+        // A canvas frame that is not a draft asks a worker to read a linked file it draws exactly.
         let read_again = || match depth() {
             0 if f.opts.three_d_draft => read_for_draft(p, blob),
             0 => read_linked_later(p, blob),
@@ -2427,7 +2431,8 @@ mod tests {
         let _serial = serial();
         let (p, blob) = (linked_placement("linked-too-often", "/art/linked-too-often.vectorcraft"), white_preview());
         let key = nested_key(&p, &blob, false);
-        lock(&NESTED).files.insert(key.clone(), NestedRead { reads: MAX_NESTED_READS, last_read: crate::clock::now(), ..Default::default() });
+        // Saturating subtraction keeps the pause from ending during this test.
+        lock(&NESTED).files.insert(key.clone(), NestedRead { reads: MAX_NESTED_READS, last_read: u64::MAX, ..Default::default() });
         let mut doc = Document::new(100.0, 100.0);
         doc.images.insert(p.key.clone(), blob.clone());
         let _reads = CanvasReads::set(true);
