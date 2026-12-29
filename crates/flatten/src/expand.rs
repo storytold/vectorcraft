@@ -792,7 +792,8 @@ fn expand_piece_patterns(
     let (mut later, mut full) = (picked.len(), false);
     for (at, item) in l.appearance.items.iter().enumerate() {
         let fill = pattern_fill(d, item).filter(|_| which(d, item)).map(|(f, def, xf)| (f, def.clone(), xf));
-        later -= usize::from(fill.is_some());
+        let is_picked = fill.is_some();
+        later -= usize::from(is_picked);
         let room = if later > 0 { left.saturating_sub(l.count() + 1) } else { left };
         let image = image_at(&images, at).filter(|_| !full);
         let definitions = Definitions::of(d);
@@ -811,6 +812,10 @@ fn expand_piece_patterns(
         full |= art.as_ref().is_some_and(|a| a.count_with_masks() > room);
         let Some(art) = art.filter(|a| a.count_with_masks() <= room) else {
             definitions.restore(d);
+            // Reserve the path copy for a picked fill that stays.
+            if is_picked {
+                left = left.saturating_sub(l.count());
+            }
             if item.visible() && !item.paint().is_none() {
                 rest.push(at);
             }
