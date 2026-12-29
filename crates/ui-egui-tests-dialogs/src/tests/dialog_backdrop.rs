@@ -21,6 +21,7 @@ struct Window {
 impl Window {
     fn new() -> Self {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.session.prefs.show_status_bar_timings = true;
         let ctx = app.ui_ctx().clone().unwrap();
         app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();

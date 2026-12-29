@@ -130,9 +130,10 @@ pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     let content = content.to_vec();
     let path = s.doc()?.doc.node(top).and_then(outline_of).filter(|p| p.bounds().is_some()).ok_or_else(|| bad(C, "the top object must be a path"))?;
     let defaults = envelope_defaults(s);
+    let kind = EnvelopeKind::top_object(path);
     let id = s.edit("Make Envelope", |d, sel| {
         d.keep_template_sources(&roots, |d| {
-            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
+            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, kind, defaults))?;
             d.remove(top)?;
             Ok(id)
         })

@@ -294,6 +294,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "__taskBar",
                     "taskBarPaintPopover",
                     "hideStatusBarSnapping",
+                    "showStatusBarTimings",
                     "hidePropertiesSnapOptions",
                 ],
             ),

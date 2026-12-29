@@ -8,7 +8,7 @@ use std::sync::Arc;
 use vectorcraft_color::cms::{Cms, Intent, PROCESS_PLATES};
 use vectorcraft_color::gradient::SpotMix;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 
 use crate::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeKind};
 
@@ -233,6 +233,34 @@ pub fn shown_gradient_in(doc: &Document, g: &Gradient, in_mask: bool) -> Option<
         return None;
     }
     SpotInks::among(g, doc.color_mode == ColorMode::Cmyk && !in_mask, |name| spot_color(doc, name))?.mixed(g)
+}
+
+/// Solid color `c` as `doc` shows it, for output in display colors: a CMYK document draws a Gray, RGB
+/// or Lab color in the inks it separates into with the active color settings ([`Color::separated`]).
+/// One that is black ink alone at 100% stays plain black. Not for the art of an opacity mask, which is
+/// drawn in the colors themselves: its callers leave those as they are.
+pub fn shown_solid(doc: &Document, c: &Color) -> Color {
+    if doc.color_mode != ColorMode::Cmyk || matches!(c, Color::Cmyk { .. }) {
+        return *c;
+    }
+    match c.separated() {
+        Color::Cmyk { c, m, y, k } if c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0 => Color::gray(1.0),
+        inks => inks,
+    }
+}
+
+/// Gradient `g` as the ink planes of a CMYK document draw it, for output that mixes display colors
+/// ([`Gradient::with_ink_curves`]), two spot inks side by side printed over each other
+/// ([`shown_gradient`]). `None` in an RGB document, for a freeform gradient, which draws from its
+/// points, and without stops. The art of an opacity mask isn't drawn in inks ([`shown_gradient_in`]).
+pub fn ink_ramp(doc: &Document, g: &Gradient) -> Option<Gradient> {
+    if doc.color_mode != ColorMode::Cmyk || g.kind == GradientKind::Freeform || g.stops.is_empty() {
+        return None;
+    }
+    let cms = vectorcraft_color::cms::active();
+    let intent = cms.settings().intent;
+    let mixed = shown_gradient(doc, g);
+    Some(mixed.as_ref().unwrap_or(g).with_ink_curves(|c| cms.to_cmyk(c, intent)))
 }
 
 /// `g` with its gradient as [`shown_gradient`] gives it.
@@ -667,6 +695,18 @@ mod tests {
         assert_eq!(n.blend, BlendMode::Normal, "the finished picture blends with the plate");
         assert_eq!(item_modes(&n), [BlendMode::Difference; 2]);
         assert_eq!(n.appearance.effects, [shadow("difference"), shadow("normal")]);
+    }
+
+    /// Only a CMYK document separates a solid color, and black ink alone at 100% stays plain black.
+    #[test]
+    fn a_solid_color_shows_in_its_inks_in_a_cmyk_document() {
+        let (rgb, cmyk) = (Document::new(10.0, 10.0), Document::new_with_mode(10.0, 10.0, ColorMode::Cmyk));
+        let ink = Color::cmyk(0.2, 0.4, 0.0, 1.0);
+        for c in [Color::gray(0.5), Color::rgb(0.0, 0.0, 1.0), Color::lab(50.0, 70.0, -70.0), ink] {
+            assert_eq!((shown_solid(&rgb, &c), shown_solid(&cmyk, &c)), (c, c.separated()));
+        }
+        // Gray, which shows as #000000 whatever black the working RGB space has.
+        assert_eq!(shown_solid(&cmyk, &Color::gray(1.0)), Color::gray(1.0));
     }
 
     #[test]
