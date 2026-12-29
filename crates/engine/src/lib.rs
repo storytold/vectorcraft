@@ -750,6 +750,9 @@ pub struct Session {
     pub link_stamps: std::collections::HashMap<(u64, cmd::links::WatchedPlace), link_watch::Seen>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// The documents whose changed linked files the next look reads again whatever Update Links says
+    /// ([`Session::ask_link_update`]).
+    pub(crate) link_update_asked: std::collections::BTreeSet<u64>,
     /// Result of the last desktop DCS plate content check.
     pub(crate) plate_scan: Option<link_watch::PlateScan>,
     /// The Links panel asks for plate content checks while it is being shown.

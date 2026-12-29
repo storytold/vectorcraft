@@ -353,6 +353,105 @@ fn a_change_during_a_script_waits_for_the_script_to_end() {
     assert_eq!(colour(&s), BLUE);
 }
 
+/// A placed red picture with Update Links set to `update_links`, whose file then turns blue → the session, the image
+/// and the file's path.
+fn changed_link(dir: &Folder, update_links: &str) -> (Session, vectorcraft_doc::NodeId, String) {
+    let path = dir.file("art.png");
+    std::fs::write(&path, png(40, 40, RED)).unwrap();
+    let mut s = session();
+    s.prefs.update_links = update_links.into();
+    let id = place(&mut s, &path);
+    look(&mut s);
+    save(&path, &png(40, 40, BLUE));
+    (s, id, path)
+}
+
+/// The files that a look leaves to be read again.
+fn files_to_read(s: &mut Session) -> vectorcraft_engine::link_watch::ChangedLinks {
+    s.start_link_scan();
+    s.wait_link_scan();
+    match s.poll_link_look() {
+        Some(vectorcraft_engine::link_watch::LinkLook::Update(changed)) => changed,
+        _ => panic!("the look finds a file to read again"),
+    }
+}
+
+/// The caller of a look reads the changed files ahead of the update, or has the next look find them again.
+#[test]
+fn a_look_leaves_the_changed_files_to_be_read_ahead() {
+    let dir = Folder::new("watch-ahead");
+    let (mut s, id, path) = changed_link(&dir, "automatically");
+    let dropped = files_to_read(&mut s);
+    assert_eq!(colour(&s), RED, "the look reads no file");
+    s.look_again(&dropped);
+    let changed = files_to_read(&mut s);
+    let followed = s.follow_changed_links(&changed).unwrap().find();
+    let read = s.prepare_update(&changed.params()).unwrap().read().unwrap();
+    // The update does not read the file again: it holds no picture any more.
+    std::fs::write(&path, b"no picture").unwrap();
+    s.hand_in_update(Some(read));
+    assert_eq!(s.update_changed_links(changed, &followed, &Default::default()).unwrap()["updated"], json!([id.0]));
+    assert_eq!(colour(&s), BLUE);
+}
+
+/// A changed file that goes away before its objects are updated leaves them as they are, and a later look tries
+/// again. Objects whose links were lost meanwhile are left out.
+#[test]
+fn a_changed_file_that_went_away_before_the_update_is_looked_at_again() {
+    let dir = Folder::new("watch-gone");
+    let (mut s, id, path) = changed_link(&dir, "automatically");
+    let changed = files_to_read(&mut s);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(s.update_changed_links_now(changed).unwrap()["updated"], json!([]));
+    std::fs::write(&path, b"").unwrap();
+    save(&path, &png(40, 40, BLUE));
+    let changed = files_to_read(&mut s);
+    let followed = s.follow_changed_links(&changed).unwrap().find();
+    assert_eq!(s.update_changed_links(changed, &followed, &[id.0].into()).unwrap()["updated"], json!([]));
+    assert_eq!(colour(&s), RED);
+}
+
+/// A look that was asked for reads the changed files again whatever Update Links says. The one after it follows the
+/// preference.
+#[test]
+fn a_look_that_was_asked_for_updates_links_that_are_updated_manually() {
+    let dir = Folder::new("watch-asked");
+    let (mut s, id, path) = changed_link(&dir, "manually");
+    assert!(!s.link_update_due());
+    s.ask_link_update();
+    assert!(s.link_update_due());
+    assert_eq!(look(&mut s)["updated"], json!([id.0]));
+    assert_eq!(colour(&s), BLUE);
+    assert!(!s.link_update_due());
+    save(&path, &png(40, 40, RED));
+    assert_eq!(look(&mut s)["modified"], json!([id.0]));
+    assert_eq!(colour(&s), BLUE);
+    // A look that was running already when the update was asked for updates the links too.
+    save(&path, &png(40, 40, RED));
+    s.start_link_scan();
+    s.ask_link_update();
+    let changed = files_to_read(&mut s);
+    // What was asked for is asked for again with the changes.
+    s.look_again(&changed);
+    assert_eq!(look(&mut s)["updated"], json!([id.0]));
+    assert_eq!(colour(&s), RED);
+}
+
+#[test]
+fn a_requested_look_waits_for_the_drag_to_end() {
+    let dir = Folder::new("watch-asked-drag");
+    let (mut s, id, _) = changed_link(&dir, "manually");
+    s.ask_link_update();
+    s.begin_interaction("Move").unwrap();
+    assert!(!s.link_update_due());
+    assert_eq!(look(&mut s)["updated"], json!([]));
+    assert_eq!(colour(&s), RED);
+    s.cancel_interaction().unwrap();
+    assert!(s.link_update_due());
+    assert_eq!(look(&mut s)["updated"], json!([id.0]));
+    assert_eq!(colour(&s), BLUE);
+}
+
 #[test]
 fn a_change_during_a_drag_waits_for_the_drag_to_end() {
     let dir = Folder::new("watch-drag");

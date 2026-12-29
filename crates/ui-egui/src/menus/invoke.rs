@@ -211,7 +211,7 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         crate::addons::packaging::check(app, p);
         return;
     }
-    // Embed Image and Update Link read the files they need off the UI thread first.
+    // Embed Image, Update Link and Update Changed Links read the files they need off the UI thread first.
     if crate::panels::links::run_menu_item(app, id, &p) {
         return;
     }

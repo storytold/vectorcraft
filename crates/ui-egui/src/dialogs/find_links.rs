@@ -665,6 +665,7 @@ fn relink_rows(
             continue;
         };
         let Some(params) = given else { continue };
+        // test-lint: allow link-on-ui placing::relink runs it
         match app.run("links.relink", params) {
             Ok(r) => {
                 relinked += r["relinked"].as_array().map_or(0, Vec::len);

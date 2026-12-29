@@ -617,10 +617,12 @@ fn relink_calls(
     let mut paths = RealPaths::default();
     let mut calls = calls.into_iter();
     if let Some(p) = calls.next().flatten() {
+        // test-lint: allow link-on-ui placing::relink runs it
         let r = app.run("links.relink", p)?;
         add_warnings(notes, &r, &within, &[&name], &mut paths);
     }
     if let Some(p) = calls.next().flatten() {
+        // test-lint: allow link-on-ui placing::relink runs it
         let r = app.run("links.relink", p)?;
         let names: Vec<&str> = rest.iter().filter_map(|row| row["name"].as_str()).collect();
         add_warnings(notes, &r, &within, &names, &mut paths);
