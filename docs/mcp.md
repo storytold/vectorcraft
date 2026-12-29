@@ -16346,8 +16346,12 @@ reflected, stretched or sheared, or scaled while its art has geometry effects, a
 or a geometry effect on a group or type, which the canvas draws turned or scaled with each tile. A path in a compound
 shape keeps its gradient and pattern fills, which the compound shape does not paint. The geometry effects of a gradient or pattern fill (such as Offset Path)
 and those of the object shape the outline of the clip group, the gradient fits that outline and the tiles reach its
-box, as the canvas paints the fill; the expanded art does not keep them. With `fill: false` gradient and pattern fills
-stay live. `object.expand.info` answers which options have something to expand in the selection
+box, as the canvas paints the fill; the expanded art does not keep them. Copies that a Transform effect of the object
+makes and that the canvas paints one by one, such as copies with a gradient, a shadow or an opacity below 100, become
+separate objects, each with its own expanded fill. The expanded gradient or pattern fills of all the copies of one path
+can hold 4,000,000 objects together. A path past that limit keeps its gradient and pattern fills, with the warning
+for effects that could not be applied in full. With `fill: false` gradient and pattern fills stay live.
+`object.expand.info` answers which options have something to expand in the selection
 (`{object, fill, stroke, gradient, appearance, symbolArt?, strokeArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
 Gradient To applies to, that it turns into art: it is false when every such fill repeats or reflects in more than 256
 runs across the box it fills, which for type, symbol art included, is the box of each outline Object makes of a character,
@@ -22311,8 +22315,8 @@ has more than one fill or stroke that its own Transform effect copies. When a Tr
 effects of a fill or stroke makes copies that each carry the raster effects listed before it, such as Drop Shadow, the
 image that is moved holds the copies with those effects. Without such effects, a fill or stroke with a gradient,
 arrowheads, an opacity below 100 or the even-odd fill rule is also drawn as an image of its moved art when such a
-Transform makes copies. The same goes for one with Transform Patterns or Scale Strokes & Effects on in a Transform before
-Rasterize, and for a stroke whose copies carry raster effects and that has a Feather, an Inner Glow or `clippingMask` of its own. A stroke's own Feather,
+Transform makes copies. The same goes for one with an SVG filter before a Transform that makes copies, for one with
+Transform Patterns or Scale Strokes & Effects on in a Transform before Rasterize, and for a stroke whose copies carry raster effects and that has a Feather, an Inner Glow or `clippingMask` of its own. A stroke's own Feather,
 Inner Glow and `clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and
 the image moves with that outline.
 After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image.

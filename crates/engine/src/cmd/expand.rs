@@ -28,8 +28,8 @@ use vectorcraft_doc::random_transform::settle_own;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, TextObject};
 use vectorcraft_flatten::expand::{
-    Definitions, drop_live, expand_patterns_where, expand_pieces, expanded_image, fill_effects, image_at, item_images, only_shapes, pattern_fill,
-    placing_images, unexpanded_copy, with_path,
+    Definitions, draws_pieces, drop_live, expand_drawn, expand_patterns_where, expanded_image, fill_effects, image_at, item_images, only_shapes,
+    pattern_fill, placing_images, unexpanded_copy, with_path,
 };
 pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, discard_own_paint, drop_unused_paint, refuse_painted};
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
@@ -471,14 +471,18 @@ fn gradient_fill(i: &AppearanceItem) -> Option<(&FillLayer, &GradientPaint)> {
 
 /// Whether path `l` has a gradient fill that Fill expands ([`expand_fills`]): one that repeats or
 /// reflects stays a gradient when its box needs more runs than are written ([`padded_on`]). For a
-/// path that live-effect plug-ins paint, whether a piece of the art they paint has one
-/// ([`expand_pieces`]).
+/// path drawn through art of separate objects, whether an object of that art has one
+/// ([`expand_drawn`]).
 fn gradient_expands(d: &Document, l: &Node) -> bool {
     if !l.appearance.items.iter().any(|i| gradient_fill(i).is_some()) {
         return false;
     }
     if !vectorcraft_render::effects::has_painted_effects(l) {
-        return piece_gradient_expands(d, l);
+        // Only a gradient that repeats or reflects depends on the box it is painted in.
+        let spread = l.appearance.items.iter().filter_map(gradient_fill).any(|(_, g)| g.gradient.is_spread());
+        if !spread || !draws_pieces(l) {
+            return piece_gradient_expands(d, l);
+        }
     }
     let Some(art) = vectorcraft_render::effects::reshape(Some(d), l, None) else { return false };
     let mut any = false;
@@ -555,7 +559,7 @@ fn text_object_gradient_expands(d: &Document, n: &Node, path: &PathData, tb: Rec
     gradient_expands(d, &Node::path(NodeId(u64::MAX), path.clone(), appearance))
 }
 
-/// [`gradient_expands`] for a path that no live-effect plug-in paints ([`expand_piece_fills`]).
+/// [`gradient_expands`] for a path that is not drawn through art of separate objects ([`expand_piece_fills`]).
 fn piece_gradient_expands(d: &Document, l: &Node) -> bool {
     if !l.appearance.items.iter().filter_map(gradient_fill).any(|(_, g)| g.gradient.is_spread()) {
         return l.appearance.items.iter().any(|i| gradient_fill(i).is_some());
@@ -1660,16 +1664,15 @@ fn baked_open_fill(d: &mut Document, from: &Node, items: &[AppearanceItem], inde
 /// Path `l` with each gradient fill turned into art, in appearance order: the other items stay
 /// on plain copies of the path. The path's geometry effects ([`reshaped`]) and each fill's own
 /// ([`fill_shape`]) shape the outline the art fills first, as on the canvas. `None` when no
-/// gradient fill can be expanded. A path that live-effect plug-ins paint is expanded piece by piece
-/// ([`expand_pieces`]).
+/// gradient fill can be expanded. A path drawn through art of separate objects, such as copies that each
+/// paint the gradient, is expanded object by object ([`expand_drawn`]). If the expanded pieces together
+/// pass the generated object limit, the path keeps its fills and Expand warns.
 fn expand_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node> {
-    if vectorcraft_render::effects::has_painted_effects(l) {
-        return expand_pieces(d, l, usize::MAX, |d, piece, _| expand_piece_fills(d, piece, to));
-    }
-    expand_piece_fills(d, l, to)
+    let picked = |_: &Document, i: &AppearanceItem| gradient_fill(i).is_some();
+    expand_drawn(d, l, usize::MAX, &picked, &mut |d, piece, _| expand_piece_fills(d, piece, to))
 }
 
-/// [`expand_fills`] of a path with no live-effect plug-in that paints what it returns.
+/// [`expand_fills`] of a path that is not drawn through art of separate objects.
 fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node> {
     if !matches!(l.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !l.appearance.items.iter().any(|i| gradient_fill(i).is_some()) {
         return None;
@@ -1797,7 +1800,9 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
 /// path. The path's geometry effects ([`reshaped`]) and each fill's own ([`fill_shape`]) shape
 /// that outline first, as on the canvas. The tiles are drawn as the canvas draws them
 /// (`pattern_tiles` in vectorcraft-flatten). A pattern fill that lays no tile there stays. `None` when no pattern fill
-/// lays a tile.
+/// lays a tile. A path drawn through art of separate objects, such as copies, expands object by object
+/// ([`expand_drawn`]). If the expanded pieces together pass the generated object limit, the path keeps
+/// its fills and Expand warns.
 fn expand_patterns(d: &mut Document, l: &Node) -> Option<Node> {
     expand_patterns_where(d, l, |_, _| true, usize::MAX)
 }

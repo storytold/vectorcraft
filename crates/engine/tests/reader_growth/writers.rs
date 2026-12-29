@@ -19,7 +19,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::live::{MAX_GENERATED, max_generated, with_max_generated};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
@@ -300,7 +300,7 @@ fn expand_keeps_the_fills_and_strokes_of_art_that_exceeds_the_object_limit() {
             let mut s = Session::new();
             s.add_document(d, None);
             s.execute("select.all", &json!({})).unwrap();
-            let result = with_max_generated(300, || s.execute("object.expand", &json!({"object": object})));
+            let result = with_max_generated(300, || s.execute("object.expand", &json!({"object": object, "steps": 20})));
             let d = &s.doc().unwrap().doc;
             let stays: Vec<bool> = squares.iter().map(|n| d.node(n.id) == Some(n)).collect();
             (result, stays)
@@ -312,6 +312,49 @@ fn expand_keeps_the_fills_and_strokes_of_art_that_exceeds_the_object_limit() {
         let (result, stays) = expand(&[400, 2]);
         assert!(result.unwrap()["warning"].is_string(), "{case}");
         assert_eq!(stays, [true, false], "{case}");
+    }
+}
+
+/// Expand counts the bands or tiles of every copy that a Transform effect makes. A path stays when
+/// those objects pass the limit together, even if one copy fits.
+#[test]
+fn expand_keeps_fills_whose_bands_or_tiles_in_all_copies_exceed_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let gradient = Gradient::new(GradientKind::Linear, stops);
+    let repeating = |repeats| Gradient { spread: GradientSpread::Repeat, repeats, ..gradient.clone() };
+    let paint = |gradient| Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    // A repeating fill needs at least one band per run. The pattern lays about 100 tiles per copy.
+    let cases = [
+        ("pad, 200 steps", paint(gradient.clone()), 200, true),
+        ("pad, 20 steps", paint(gradient.clone()), 20, false),
+        ("repeat, 100 runs", paint(repeating(100)), 20, true),
+        ("repeat, two runs", paint(repeating(2)), 20, false),
+        ("pattern", pattern, 20, true),
+    ];
+    for (case, paint, steps, stays) in cases {
+        for (copies, stays) in [(0, false), (2, stays)] {
+            let mut d = Document::new(200.0, 200.0);
+            if matches!(paint, Paint::Pattern { .. }) {
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), look);
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            }
+            let mut look = Appearance::basic(paint.clone(), Paint::None, 0.0);
+            // Partly transparent copies are painted one by one, those of a pattern fill too.
+            look.fill_mut().unwrap().opacity = 0.5;
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look);
+            n.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 50, "copies": copies}), visible: true }];
+            let layer = d.default_layer().unwrap();
+            d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+            let mut s = Session::new();
+            s.add_document(d, None);
+            s.execute("select.all", &json!({})).unwrap();
+            let result = with_max_generated(250, || s.execute("object.expand", &json!({"object": false, "steps": steps})));
+            assert_eq!((result.is_err(), s.doc().unwrap().doc.node(n.id) == Some(&n)), (stays, stays), "{case}, {copies} copies: {result:?}");
+        }
     }
 }
 

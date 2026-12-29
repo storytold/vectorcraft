@@ -1279,6 +1279,26 @@ fn a_fills_image_of_copies_moves_when_each_carries_a_shadow() {
     }
 }
 
+/// The image of copies that each carry a shadow does not move when an effect cuts it to the outline of what
+/// a stroke paints: that outline is of one path, not of the copies. A fill has no such outline.
+#[test]
+fn a_strokes_image_of_copies_stays_when_an_effect_cuts_to_its_outline() {
+    let list = |first: Effect, clipped: bool| {
+        let copies = transform(json!({"moveH": 10, "copies": 2}));
+        vec![first, copies, fx(crate::RASTERIZE, json!({"clippingMask": clipped})), transform(json!({"rotate": 30}))]
+    };
+    let feather = fx("stylize.feather", json!({"radius": 2}));
+    // The effects, and the members that are images for a fill and for a stroke.
+    let cases = [(list(shadow(1.0, 1.0, 0.0), false), 1, 1), (list(shadow(1.0, 1.0, 0.0), true), 1, 0), (list(feather, false), 1, 0)];
+    for (effects, of_fill, of_stroke) in cases {
+        let fill = filled(vec![effects.clone()], vec![]);
+        let mut stroke = fill.clone();
+        let layer = StrokeLayer { effects: effects.clone(), ..StrokeLayer::new(Paint::solid(Color::BLACK), 2.0) };
+        stroke.appearance.items = vec![AppearanceItem::Stroke(layer)];
+        assert_eq!([members(&fill).len(), members(&stroke).len()], [of_fill, of_stroke], "{effects:?}");
+    }
+}
+
 /// The image of a stroke's own Rasterize moves with the stroke's or the object's Transform effect,
 /// also with an effect that cuts to the outline of what the stroke paints. The path that draws it is
 /// marked, so that the effect does not cut the stroke to the path. The image stays when such an effect
