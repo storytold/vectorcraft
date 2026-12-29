@@ -2988,19 +2988,15 @@ fn map_resources(n: &mut Node, f: &mut dyn FnMut(&mut String, Resource)) {
     });
 }
 
-/// `name`, of a resource of the file mounted under `from` or of one placed in it, or the key of one of
-/// these files, as it is when the file is mounted under `to`. `None` for other names.
-fn name_under(name: &str, from: &str, to: &str) -> Option<String> {
-    let mut rest = name;
-    loop {
-        // A resource of a file is under `placed:<key>/`, a copy without 9-slice guides under
-        // `placed:<key>.unsliced/`, and a file placed in the file has such a name as its key.
-        if let Some(within) = rest.strip_prefix(from)
-            && (within.starts_with('/') || within.starts_with(".unsliced/") || within.is_empty())
-        {
-            return Some(format!("{}{to}{within}", &name[..name.len() - rest.len()]));
-        }
-        rest = rest.strip_prefix(RESOURCE_PREFIX)?;
+/// Adds the file mounted under the private key `key`, `original` in the source document, to those of
+/// its placement: the last one of `aliases`, or a new one for a file at `depth` 0. Nothing without
+/// `original`.
+fn note_alias(aliases: &mut Vec<Vec<(String, String)>>, depth: usize, original: Option<String>, key: &str) {
+    let Some(original) = original else { return };
+    let alias = (original, key.to_owned());
+    match aliases.last_mut() {
+        Some(files) if depth > 0 => files.push(alias),
+        _ => aliases.push(vec![alias]),
     }
 }
 
@@ -4009,6 +4005,9 @@ impl Document {
         let mut reads = 0usize;
         let mut nested_placements = 0;
         let mut incomplete = false;
+        // For each placement with a private name, the keys in `source` and here of its file and of
+        // the files placed in it.
+        let mut aliases = vec![];
         let taken = self.placed_names();
         while let Some((p, original, depth)) = queue.pop() {
             let Some(blob) = self.images.get(&p.key).cloned() else { continue };
@@ -4079,9 +4078,8 @@ impl Document {
             }
             let Some(e) = read else { continue };
             let namespace = e.resource_prefix(&p.key);
-            if let Some((source, original)) = source.zip(original.as_deref()) {
-                self.bake_alias(source, original, &p.key);
-            }
+            // The files placed in one follow it in the queue, before the next placement at depth 0.
+            note_alias(&mut aliases, depth, original, &p.key);
             let held = self.swatches.len();
             add_resources(self, &e.doc, &p.key, &namespace);
             if let Some(links) = links {
@@ -4136,6 +4134,9 @@ impl Document {
                 }
             }
         }
+        if let Some(source) = source {
+            aliases.iter().for_each(|files| self.bake_aliases(source, files));
+        }
         incomplete
     }
 
@@ -4164,23 +4165,48 @@ impl Document {
         links.changes().then_some(links)
     }
 
+    /// [`Self::bake_alias`] for a file and the files placed in it, once all of them are mounted here:
+    /// `files` has the key of each in `source` and here. The resources of each file can have a number
+    /// in their names ([`Self::free_prefix`]) in one of the two documents and none, or another, in the
+    /// other one.
+    fn bake_aliases(&mut self, source: &Document, files: &[(String, String)]) {
+        if source.placed_reads.baked.is_empty() {
+            return;
+        }
+        let keys: HashMap<&str, &str> = files.iter().map(|(original, key)| (original.as_str(), key.as_str())).collect();
+        let mut starts = HashMap::new();
+        for (original, key) in files {
+            let (from, to) = (source.mounted_prefix(original), self.mounted_prefix(key));
+            // The copies of symbols without 9-slice guides have names of their own.
+            starts.insert(unsliced_name(&from, ""), unsliced_name(&to, ""));
+            starts.insert(from, to);
+        }
+        let renamed = |name: &str, resource: Resource| {
+            if resource == Resource::BrushOwner {
+                return keys.get(name).map(|key| (*key).to_owned());
+            }
+            // A file placed in another is under the names of both: the longer start is its own.
+            name.rmatch_indices('/').find_map(|(at, _)| Some(format!("{}{}", starts.get(&name[..=at])?, &name[at + 1..])))
+        };
+        for (original, key) in files {
+            self.bake_alias(source, original, key, &renamed);
+        }
+    }
+
     /// Shows what baking made of the art of the file that `source` mounts under `original`
-    /// ([`Self::bake_placed_art`]) for the same file mounted here under `key`, with the names that the
-    /// resources of the file have there. The images that baking made come with it from `source`, whose
-    /// pixels this document may have changed under their own keys.
+    /// ([`Self::bake_placed_art`]) for the same file mounted here under `key`, with the names that
+    /// `renamed` gives the resources of the file and of those placed in it here. The images that baking
+    /// made come with it from `source`, whose pixels this document may have changed under their own keys.
     /// What baking made of art that [`Self::set_placed_art`] gave stays with `source`.
-    fn bake_alias(&mut self, source: &Document, original: &str, key: &str) {
+    fn bake_alias(&mut self, source: &Document, original: &str, key: &str, renamed: &dyn Fn(&str, Resource) -> Option<String>) {
         let replaced = |read: &Arc<ReadDocument>| read.replaced.is_some();
         if source.placed_reads.files.get(original).and_then(Option::as_ref).is_some_and(replaced) {
             return;
         }
         let Some(baked) = source.placed_reads.baked.get(original) else { return };
         let mut art = (*baked.art).clone();
-        // The resources of either file can have a number in their names ([`Self::free_prefix`]).
-        let [from, to] = [source.mounted_prefix(original), self.mounted_prefix(key)];
-        let [from, to] = [&from, &to].map(|start| start.strip_prefix(RESOURCE_PREFIX).and_then(|name| name.strip_suffix('/')).unwrap_or(start));
         map_resources(&mut art, &mut |name, resource| {
-            if let Some(renamed) = name_under(name, from, to) {
+            if let Some(renamed) = renamed(name, resource) {
                 *name = renamed;
             } else if resource == Resource::Image
                 && let Some(blob) = source.images.get(name)
@@ -8778,6 +8804,62 @@ pub(crate) mod tests {
         assert_eq!(*plate.images["made"].bytes, [8]);
         let inner = plate.placed_file_art("placed:baked-alias/inner").unwrap();
         assert_eq!(inner, Node::group(NodeId(0), vec![image(60, "placed:placed:baked-alias/inner.baked/made".into())]));
+    }
+
+    /// The names in the baked art of a private placement are those that the resources have under it,
+    /// also when the ones of the file and of the file placed in it had numbers in the source document.
+    #[test]
+    fn mounted_aliases_of_numbered_files_name_their_own_resources() {
+        set_loader(stub_loader);
+        let mut doc = Document::new(100.0, 100.0);
+        let placement = placed("numbered-alias-source");
+        let blob = ImageBlob::new("application/json", b"nest: numbered alias".to_vec());
+        prime(&placement, blob.bytes.clone(), stub_loader(&placement, &blob.bytes).unwrap());
+        doc.images.insert(placement.key.clone(), blob);
+        for own in ["placed:numbered-alias-source/Star", "placed:placed:numbered-alias-source~2/inner/Star"] {
+            doc.symbols.push(symbol(own, Node::group(NodeId(40), vec![])));
+        }
+        doc.mount_placed_resources([placement.clone()]);
+
+        // For the file and the one placed in it, the key and what comes after `placed:` in the names
+        // of its resources.
+        let art = |[file, inner]: [[&str; 2]; 2]| {
+            let brushed = |owner: &str| {
+                let look = crate::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+                let mut n = Node::path(NodeId(64), craft_geom::PathData::default(), look);
+                let stroke = n.appearance.stroke_mut().unwrap();
+                stroke.brush = Some("Ink".into());
+                stroke.brush_placement = Some(owner.into());
+                Arc::new(n)
+            };
+            let nested = PlacedDocument { key: inner[0].into(), ..placement.clone() };
+            let children = vec![
+                instance(&format!("placed:{}/Star", file[1])),
+                instance(&format!("placed:{}.unsliced/Star", file[1])),
+                instance(&format!("placed:{}/Star", inner[1])),
+                Arc::new(Node::new(NodeId(63), NodeKind::PlacedDocument(Box::new(nested)))),
+                brushed(file[0]),
+                brushed(inner[0]),
+            ];
+            Node::group(NodeId(0), children)
+        };
+        let source = [
+            ["numbered-alias-source", "numbered-alias-source~2"],
+            ["placed:numbered-alias-source~2/inner", "placed:numbered-alias-source~2/inner~2"],
+        ];
+        for [key, start] in source {
+            assert_eq!(doc.placed_prefix(key), format!("placed:{start}/"));
+        }
+        doc.bake_placed_art(&placement.key, art(source));
+
+        let mut plate = doc.clone();
+        let alias = PlacedDocument { key: "numbered-alias".into(), ..placement.clone() };
+        plate.mount_placed_aliases(&doc, [(placement.key.clone(), alias.clone())]);
+        let own = [["numbered-alias"; 2], ["placed:numbered-alias/inner"; 2]];
+        assert_eq!(plate.placed_file_art(&alias.key), Some(art(own)));
+        for name in ["placed:numbered-alias/Star", "placed:placed:numbered-alias/inner/Star"] {
+            assert_eq!(plate.symbols.iter().filter(|s| s.name == name).count(), 1, "{name}");
+        }
     }
 
     #[test]
