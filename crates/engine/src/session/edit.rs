@@ -2285,6 +2285,9 @@ impl Session {
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         cmd::compositefonts::sync(self);
+        let filtered = self.active().and_then(|st| shared_drag_handles(cmd, params, st, self.menu.guides_locked));
+        let no_handles = filtered.as_ref().is_some_and(|p| p["handles"].as_array().is_some_and(Vec::is_empty));
+        let params = filtered.as_ref().unwrap_or(params);
         let (rw, rewrite_error) = if cmd == "prefs.import" {
             // The journal records a preview with the commands run inside it as one `command.batch`, which refuses this
             // step. The refusal fails the preview as any other error does.
@@ -2306,6 +2309,8 @@ impl Session {
         let rewrite_failed = rewrite_error.is_some();
         let r = if let Some(error) = rewrite_error {
             Err(error)
+        } else if no_handles {
+            cmd::ok()
         } else if warn_on_snap {
             self.execute_with(cmd, params, |s, _, p| cmd::transform_with_snap_warning(s, p, true))
         } else {
@@ -2364,7 +2369,11 @@ impl Session {
             // (not even an earlier successful preview, which the reset above already undid).
             // If it was rejected for leaving the drawing area, record the error so committing the
             // drag alerts the user instead of silently dropping it.
-            it.preview = r.as_ref().ok().filter(|result| !crate::command_sets::svg_source_unchanged(cmd, result)).map(|_| (cmd.to_string(), params));
+            it.preview = r
+                .as_ref()
+                .ok()
+                .filter(|result| !no_handles && !crate::command_sets::svg_source_unchanged(cmd, result))
+                .map(|_| (cmd.to_string(), params));
             it.preview_stroke_art = r.as_ref().ok().and_then(|result| cmd::actionstudio::stroke_art(cmd, result));
             it.preview_warn_on_snap = it.preview.is_some() && warn_on_snap;
             it.preview_queued = false;
@@ -2428,7 +2437,7 @@ impl Session {
             "select.set" | "select.storedPath" | "select.none" | "select.allOnArtboard" => true,
             // Select All of the text being edited, `editing: true`, leaves the art selection as it is.
             "select.all" => params["editing"] != true,
-            "select.typePath" | "select.anchors" | "select.segments" => params["mode"].is_null() || params["mode"] == "set",
+            "select.typePath" | "select.anchors" | "select.segments" | "select.sharedPoints" => params["mode"].is_null() || params["mode"] == "set",
             "select.anchorsMany" => {
                 params["mode"] == "set"
                     || (params["mode"].is_null() && params["add"] != true)
@@ -2848,7 +2857,7 @@ impl Session {
     /// The Type tool's place in threaded type as byte positions in its story without the preview, while an interaction
     /// the tool did not begin is open: the positions kept after the last preview while the tool still holds the place
     /// it held then, else the tool's place measured in the document on show, where the keys moved it.
-    pub(crate) fn preview_text_place(&self) -> Option<TextPlace> {
+    pub fn preview_text_place(&self) -> Option<(NodeId, usize, usize)> {
         if self.in_tool_actions {
             return None;
         }
@@ -2934,6 +2943,24 @@ impl Session {
         if let Some(place) = story.and_then(|story| Some(self.text_frame_bytes(&self.active()?.doc, story, TextAffinity::Current)?.0)) {
             self.put_tool_text_place(place);
         }
+    }
+
+    /// The frame and offsets of the story positions `story` ([`Self::preview_text_place`]) in the document on show, when
+    /// one frame the Type tool may edit holds them all.
+    pub fn text_place_on_show(&self, story: (NodeId, usize, usize)) -> Option<(NodeId, usize, usize)> {
+        let (place, whole) = self.text_frame_bytes(&self.active()?.doc, story, TextAffinity::Current)?;
+        whole.then_some(place)
+    }
+
+    /// Moves the Type tool's place to the story positions `story` in the document on show, for an edit of those
+    /// characters after a preview that moved them is kept. Returns false and leaves the tool as it is when
+    /// [`Self::text_place_on_show`] finds no frame for them.
+    pub fn move_text_place_to_story(&mut self, story: (NodeId, usize, usize)) -> bool {
+        let place = self.text_place_on_show(story);
+        if let Some(place) = place {
+            self.put_tool_text_place(place);
+        }
+        place.is_some()
     }
 
     /// Keep `story`, the place [`Self::preview_text_place`] gave before a preview, with the place the tool holds after it.
@@ -3328,6 +3355,32 @@ fn drag_targets(params: &mut Value, began: &Document, doc: &Document) -> bool {
     !ids.is_empty()
 }
 
+/// Leave locked or hidden paths out of a shared handle preview and its journal entry. An entry that names no handle
+/// stays, so that the command refuses it.
+fn shared_drag_handles(cmd: &str, params: &Value, st: &DocState, guides_locked: bool) -> Option<Value> {
+    if cmd != "path.moveHandles" || params["shared"] != true {
+        return None;
+    }
+    let list = params["handles"].as_array()?;
+    let editable = st.editable_in_isolation();
+    // The path of a handle that exists. The command takes those of a path alone, not of type on a path.
+    let named = |h: &Value| {
+        let index = |key: &str| h[key].as_u64().and_then(|v| usize::try_from(v).ok());
+        let id = NodeId(h["id"].as_u64()?);
+        let si = if h["subpath"].is_null() { 0 } else { index("subpath")? };
+        let vectorcraft_doc::NodeKind::Path { path, .. } = &st.doc.node(id)?.kind else { return None };
+        let anchors = &path.subpaths.get(si)?.anchors;
+        (index("anchor")? < anchors.len() && matches!(h["which"].as_str(), Some("in" | "out"))).then_some(id)
+    };
+    let keep = |h: &Value| named(h).is_none_or(|id| editable(id) && !cmd::select::locked_guide_path(&st.doc, id, guides_locked));
+    if list.iter().all(keep) {
+        return None;
+    }
+    let mut params = params.clone();
+    params["handles"] = Value::Array(list.iter().filter(|h| keep(h)).cloned().collect());
+    Some(params)
+}
+
 /// Whether an object a field preview names by `id` or in `ids` is missing, loses editability, or belongs to a text story
 /// with a different frame list or different plain text in any frame.
 fn field_target_changed(params: &Value, began: &Document, doc: &Document) -> bool {
@@ -3490,7 +3543,13 @@ fn previewed_paths(cmd: &str, params: &Value, doc: &Document, selection: &Select
         _ => false,
     };
     let with = match cmd {
-        "path.insertAnchor" | "path.editSegment" | "path.reshapeSegment" | "path.moveAnchors" | "object.nudge" => Some("with"),
+        "path.insertAnchor"
+        | "path.removeAnchor"
+        | "path.setHandle"
+        | "path.editSegment"
+        | "path.reshapeSegment"
+        | "path.moveAnchors"
+        | "object.nudge" => Some("with"),
         _ => None,
     };
     id(params)

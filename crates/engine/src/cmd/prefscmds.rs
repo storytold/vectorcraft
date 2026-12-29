@@ -258,6 +258,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Resize Repeater Grids by Changing the Copy Count",
         bool
     ),
+    p!(
+        at "Repeater panel menu",
+        "repeaterCreateMode",
+        "General",
+        "Repeat",
+        "Repeater Create Mode",
+        choice(&[("largest", "Create in Largest Object"), ("first", "Create in First Selected"), ("all", "Create from All Selected")])
+    ),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
@@ -1238,8 +1246,11 @@ impl Session {
         }
     }
 
-    /// The hyphenation exceptions changed, and with them every text object's line breaks.
+    /// The hyphenation exceptions changed, and with them every text object's line breaks: type is measured
+    /// again, and Repeaters fill the letters where they are now, as after a change of the fonts
+    /// ([`super::fonts::fonts_changed`]).
     fn hyphenation_changed(&mut self) {
+        super::fonts::fonts_changed();
         for st in &mut self.docs {
             st.revision += 1;
         }

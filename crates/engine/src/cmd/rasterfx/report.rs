@@ -31,6 +31,9 @@ pub(super) struct FlattenReport {
     pub staged_images: Vec<ImageBlob>,
     /// The last images that Transform effects place, for copies of the same shape to share.
     pub placed_rasters: PlacedRasters,
+    /// The objects that the placements of images can still add, of the limit on generated objects that
+    /// all the images of the document share.
+    pub placements_left: usize,
     /// Staging leaves the effects, fills and strokes of groups and layers live: in the art of a symbol,
     /// for each instance to apply, and in an object at 0% opacity, which draws none of them.
     pub groups_live: bool,
@@ -136,6 +139,7 @@ impl FlattenReport {
             lost: vec![],
             staged_images: vec![],
             placed_rasters: Default::default(),
+            placements_left: vectorcraft_doc::live::max_generated(),
             groups_live: false,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,

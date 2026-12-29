@@ -501,6 +501,39 @@ fn adding_a_style_again_restores_its_missing_brush_in_one_step() {
     assert!(brush(&target, "Wide Nib").is_none());
 }
 
+/// A User Defined library whose brush art has a part that can't be used warns when the brush comes
+/// back to a style the document has, and not when nothing is added.
+#[test]
+fn a_brush_restored_without_its_settings_warns() {
+    let mut source = session();
+    let art = rect(&mut source);
+    run(&mut source, "brush.new", json!({"type": "art", "name": "Slab", "ids": [art.0]}));
+    brushed_style(&mut source, "Slabbed", "Slab");
+    let mut file: Value = serde_json::from_str(&saved(&mut source, &["Slabbed"])).unwrap();
+    assert_eq!(file["brushes"][0]["type"], "art");
+    file["brushes"][0]["art"]["mockup"] = json!({});
+    let lossy = file.to_string();
+    file.as_object_mut().unwrap().remove("brushes");
+
+    let mut target = session();
+    let library = loaded(&mut target, &file.to_string());
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert!(brush(&target, "Slab").is_none());
+
+    let dir = std::env::temp_dir().join(format!("vc-stylelib-restored-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Lost.vcstyles"), &lossy).unwrap();
+    target.style_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
+    let note = vectorcraft_doc::lost::Lost { mockups: 1, ..Default::default() }.notes().concat();
+    let add = json!({"library": "user/Lost.vcstyles", "name": "Slabbed"});
+    let r = run(&mut target, "graphicStyle.addFromLibrary", add.clone());
+    assert_eq!((&r["existing"], r["warning"].as_str()), (&json!(["Slabbed"]), Some(note.as_str())));
+    assert!(brush(&target, "Slab").is_some());
+    let r = run(&mut target, "graphicStyle.addFromLibrary", add);
+    assert_eq!((&r["existing"], r["warning"].as_str()), (&json!(["Slabbed"]), None));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A brush whose art paints with another brush, with a pattern in its opacity mask or with a
 /// symbol mapped onto a 3D face can't go into a library: saving the style is refused, and the
 /// document loaded as a library leaves the brush out.

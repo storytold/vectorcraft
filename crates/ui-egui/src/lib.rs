@@ -47,6 +47,7 @@ pub mod canvas;
 mod caught;
 pub mod chrome;
 mod closed_docs;
+pub(crate) mod color_fields;
 pub mod community;
 pub mod control;
 pub mod credits;
