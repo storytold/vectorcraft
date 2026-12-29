@@ -560,8 +560,10 @@ fn a_blend_of_mixed_color_models_mixes_the_inks_of_the_color_settings() {
     let (cyan, blue) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb8(51, 102, 153));
     let (mut s, [_, middle, _]) = cmyk_row([cyan, Color::WHITE, blue]);
     s.execute("edit.colors.blendHorizontally", &json!({})).unwrap();
-    let [c, m, y, k] = blue.inks();
-    assert_eq!(fill_of(&s, middle), cyan.lerp_keep_model(&Color::cmyk(c, m, y, k), 0.5));
+    let Color::Cmyk { c, m, y, k } = fill_of(&s, middle) else { panic!("not CMYK") };
+    for ((got, from), to) in [c, m, y, k].into_iter().zip(cyan.inks()).zip(blue.inks()) {
+        assert!((got - (from + to) / 2.0).abs() < 1e-4, "{got}, not halfway from {from} to {to}");
+    }
 
     let (mut s, [_, middle, _]) = cmyk_row([Color::cmyk(0.0, 0.0, 0.0, 1.0), cyan, Color::WHITE]);
     s.execute("edit.colors.blendHorizontally", &json!({})).unwrap();
@@ -599,7 +601,9 @@ fn blend_separates_the_points_of_a_cmyk_mesh() {
         let shown = [0, 1, 2].map(|i| (was[i] + 128.0 / 255.0 - mean[i]).clamp(0.0, 1.0));
         let want = cms::active().srgb_to_cmyk(shown, cms::Intent::RelativeColorimetric);
         let Color::Cmyk { c, m, y, k } = got else { panic!("not CMYK: {got:?}") };
-        assert!([c, m, y, k].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01), "{got:?}, not {want:?}");
+        for (a, b) in [c, m, y, k].into_iter().zip(want) {
+            assert!((a - b).abs() < 0.01, "{got:?}, not {want:?}");
+        }
     }
 }
 
