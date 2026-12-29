@@ -872,6 +872,42 @@ fn placed_art_keeps_the_look_of_its_layer() {
     }
 }
 
+/// A gradient mesh in the CMYK tints of an ink is still a mesh in the saved editing data after a file that
+/// defines the ink in RGB is placed beside it.
+#[test]
+fn a_placed_rgb_ink_leaves_a_mesh_in_its_cmyk_tints_editable() {
+    use vectorcraft_doc::{GradientMesh, MeshPoint};
+    let dir = Folder::new("placed-rgb-ink-beside-mesh");
+    let src = dir.file("ink.vectorcraft");
+    let ink = Color::cmyk(1.0, 0.7, 0.0, 0.1);
+    let swatch = vectorcraft_color::Swatch { name: "Quay Ink".into(), paint: Paint::solid(ink), global: true, spot: true };
+    let fill = |color: Color, tint: f32| Paint::Solid { color, swatch: Some("Quay Ink".into()), tint };
+    let mut file = Document::new_with_mode(100.0, 50.0, vectorcraft_doc::ColorMode::Cmyk);
+    file.swatches.push(swatch.clone());
+    assert!(file.set_tint_source("Quay Ink", Color::rgb(0.0, 0.25, 0.75)));
+    let art = Node::path(file.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(fill(ink, 1.0), Paint::None, 0.0));
+    file.insert(file.default_layer(), 0, art).unwrap();
+    write(&src, &vectorcraft_format::save_file(&file));
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.swatches.push(swatch);
+    let corners = [(20.0, 20.0, 1.0), (120.0, 20.0, 0.5), (20.0, 120.0, 0.25), (120.0, 120.0, 0.75)];
+    let points = corners.map(|(x, y, tint)| {
+        let mut p = MeshPoint::new(craft_geom::Point::new(x, y), Color::WHITE, 1.0, Default::default());
+        p.set_paint(&fill(ink.tinted(tint), tint));
+        p
+    });
+    let mesh = Node::new(doc.alloc_id(), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points: points.to_vec() }));
+    doc.insert(doc.default_layer(), 0, mesh).unwrap();
+    s.execute("file.place", &json!({"path": src, "link": false})).unwrap();
+    let saved = vectorcraft_eps::export_ai_editing(&s.doc().unwrap().doc, &Default::default()).unwrap();
+    let mut meshes = 0;
+    vectorcraft_eps::ai_alone(&saved.program).unwrap().0.walk(|n| meshes += usize::from(matches!(n.kind, NodeKind::Mesh(_))));
+    assert_eq!(meshes, 1, "{:?}", saved.warnings);
+}
+
 /// The objects of a layer without a look of its own are placed without a group for the layer.
 #[test]
 fn a_layer_without_a_look_places_as_its_objects() {

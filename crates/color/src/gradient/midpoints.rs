@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+use super::spot::prints_source;
 use super::{Gradient, GradientMethod, GradientStop, PERCEPTUAL_DEPTH, TintSource, curve_mixes, curve_stops, mix_position};
 use crate::Color;
 
@@ -113,15 +114,16 @@ impl GradientStop {
 
     /// The source ([`Self::tint_source`]) of the tint `tint` between this stop and `next`, for a stop that
     /// holds the ink of the two ([`Self::shares_ink`]): both are tints mixed from one RGB color, or one is
-    /// beside paper white. `None` for any other two stops and beside process plates.
+    /// beside paper white. `None` for any other two stops, beside process plates and for an ink whose own
+    /// color is paper white.
     pub fn source_between(&self, next: &GradientStop, tint: f32) -> Option<TintSource> {
         if !self.shares_ink(next) || self.plates.is_some() || next.plates.is_some() {
             return None;
         }
-        let mut linked = [self, next].into_iter().filter(|s| s.swatch.is_some());
-        let first = linked.next()?;
-        let ink = first.tint_source()?;
-        if linked.any(|s| s.tint_source() != Some(ink)) {
+        let linked = || [self, next].into_iter().filter(|s| s.swatch.is_some());
+        let ink = linked().find(|s| prints_source(s))?.tint_source()?;
+        // An ink that is paper white itself shows no color, whatever its RGB color is. A 0% tint is white too.
+        if linked().any(|s| s.tint_source() != Some(ink) || (s.tint > 0.0 && !prints_source(s))) {
             return None;
         }
         if tint < 1.0 {

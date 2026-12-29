@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
-use vectorcraft_color::{Paint, Swatch};
+use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::{
     AppearanceItem, CompositeFont, Document, GraphDesign, GraphSpec, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, StrokeLayer, Symbol,
@@ -1508,26 +1508,39 @@ pub(super) fn placed_documents(d: &Document, nodes: &[Node]) -> Vec<PlacedDocume
 fn add_swatch(dst: &mut Document, src: &Document, name: &str, w: Swatch) {
     let new = w.name.clone();
     dst.swatches.push(w);
-    share_source(dst, src, name, &new);
-}
-
-/// Give the swatch `held` of `dst`, which the swatch `name` of `src` is there, the RGB color that the
-/// tints of `name` are mixed from. One of its own stays.
-fn share_source(dst: &mut Document, src: &Document, name: &str, held: &str) {
-    if let Some(rgb) = src.ink_color(name).and_then(|ink| ink.tints)
-        && dst.ink_color(held).is_some_and(|ink| ink.tints.is_none())
-    {
-        dst.set_tint_source(held, rgb);
+    if let Some(rgb) = src.ink_color(name).and_then(|ink| ink.tints) {
+        dst.set_tint_source(&new, rgb);
     }
 }
 
-/// [`share_source`] for the swatches of `names` that `dst` had already.
+/// Give the swatches that `dst` had already, and that swatches of `src` are there (`names`), the RGB color
+/// that the tints of those are mixed from. A swatch keeps one of its own. One whose CMYK tints a gradient
+/// mesh of `dst` has gets none: the editing data of an `.ai` holds a mesh in one kind of tints only.
 fn share_sources(dst: &mut Document, src: &Document, names: &Renames) {
     if src.tint_sources.is_empty() {
         return;
     }
-    for (old, new) in names.iter().filter(|(_, (_, copy))| !copy).filter_map(|(old, (new, _))| Some((old, new.as_deref()?))) {
-        share_source(dst, src, old, new);
+    let held = names.iter().filter(|(_, (_, copy))| !copy).filter_map(|(old, (new, _))| Some((old, new.as_deref()?)));
+    let mut sources: BTreeMap<&str, Color> = held
+        .filter(|(_, held)| dst.ink_color(held).is_some_and(|ink| ink.tints.is_none()))
+        .filter_map(|(old, held)| Some((held, src.ink_color(old)?.tints?)))
+        .collect();
+    if sources.is_empty() {
+        return;
+    }
+    dst.visit_stored(|n, _| {
+        if let NodeKind::Mesh(mesh) = &n.kind {
+            for p in mesh.points.iter().filter(|p| p.tint < 1.0) {
+                if let Some(name) = p.swatch.as_deref()
+                    && sources.get(name).is_some_and(|rgb| p.color != rgb.tinted(p.tint))
+                {
+                    sources.remove(name);
+                }
+            }
+        }
+    });
+    for (name, rgb) in sources {
+        dst.set_tint_source(name, rgb);
     }
 }
 
@@ -1571,15 +1584,10 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
         }
     }
     for name in &used.swatches {
-        match dst.swatch(name) {
-            // Most files have no such ink: their swatches aren't compared.
-            Some(held) if src.tint_sources.is_empty() || src.swatch(name) != Some(held) => {}
-            Some(_) => share_source(dst, src, name, name),
-            None => {
-                if let Some(swatch) = src.swatch(name) {
-                    add_swatch(dst, src, name, swatch.clone());
-                }
-            }
+        if dst.swatch(name).is_none()
+            && let Some(swatch) = src.swatch(name)
+        {
+            add_swatch(dst, src, name, swatch.clone());
         }
     }
     let held = vectorcraft_brush::library(dst);
@@ -2110,9 +2118,9 @@ pub fn leave_planes(nodes: &mut [Node]) {
 #[cfg(test)]
 mod linked_swatch_tests {
     use super::*;
-    use craft_geom::{Rect, shapes};
-    use vectorcraft_color::{Color, Gradient, GradientPaint};
-    use vectorcraft_doc::{Appearance, NodeId, pattern::pattern_paint};
+    use craft_geom::{Point, Rect, shapes};
+    use vectorcraft_color::{Gradient, GradientPaint};
+    use vectorcraft_doc::{Appearance, GradientMesh, MeshPoint, NodeId, pattern::pattern_paint};
 
     const RED: Color = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
 
@@ -2180,13 +2188,27 @@ mod linked_swatch_tests {
         let file = holding(Some(rgb));
         let art = filled(1, file.tint_paint("Quay Ink", 1.0).unwrap());
         for (source, want) in [(None, rgb), (Some(own), own)] {
-            let (mut placed, mut copied) = (holding(source), holding(source));
+            let mut placed = holding(source);
             adopt(&mut placed, &file, &mut [art.clone()], "file.place").unwrap();
-            copy_added(&mut copied, &file, &mut art.clone());
-            for (d, what) in [(placed, "placed"), (copied, "copied")] {
-                assert_eq!(d.swatches_iter().filter(|w| w.name.starts_with("Quay Ink")).count(), 1, "{what}");
-                assert_eq!(d.tint_paint("Quay Ink", 0.5).and_then(|p| p.color()), Some(want.tinted(0.5)), "{what}, with {source:?}");
-            }
+            assert_eq!(placed.swatches_iter().filter(|w| w.name.starts_with("Quay Ink")).count(), 1, "with {source:?}");
+            assert_eq!(placed.tint_paint("Quay Ink", 0.5).and_then(|p| p.color()), Some(want.tinted(0.5)), "with {source:?}");
+        }
+        // A mesh in the ink's CMYK tints keeps the document's ink as it is, and one in the full ink or in
+        // the RGB tints doesn't.
+        for (what, color, tint, want) in
+            [("CMYK tints", ink.tinted(0.5), 0.5, ink), ("RGB tints", rgb.tinted(0.5), 0.5, rgb), ("the full ink", ink, 1.0, rgb)]
+        {
+            let mut d = holding(None);
+            let point = |x: f64, y: f64| {
+                let mut p = MeshPoint::new(Point::new(x, y), Color::WHITE, 1.0, Default::default());
+                p.set_paint(&Paint::Solid { color, swatch: Some("Quay Ink".into()), tint });
+                p
+            };
+            let points = vec![point(0.0, 0.0), point(9.0, 0.0), point(0.0, 9.0), point(9.0, 9.0)];
+            let mesh = Node::new(d.alloc_id(), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }));
+            d.insert(d.default_layer(), 0, mesh).unwrap();
+            adopt(&mut d, &file, &mut [art.clone()], "file.place").unwrap();
+            assert_eq!(d.tint_paint("Quay Ink", 0.3).and_then(|p| p.color()), Some(want.tinted(0.3)), "a mesh in {what}");
         }
     }
 
