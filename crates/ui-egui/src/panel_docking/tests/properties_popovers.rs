@@ -31,6 +31,31 @@ fn grid_options_open(h: &Harness) -> bool {
     h.node_named("Force Snap to Grid").is_some()
 }
 
+#[test]
+fn transparency_grid_toggle_follows_the_default_while_properties_is_open() {
+    use egui::accesskit::Toggled;
+
+    let mut h = Harness::new();
+    h.app.run("file.new", json!({"width": 400, "height": 300, "profile": null})).unwrap();
+    h.frames(3);
+
+    let grid_state = |h: &Harness| {
+        h.nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| node.role() == Role::Button && matches!(node.label(), Some("Show Transparency Grid" | "Hide Transparency Grid")))
+            .expect("the open Properties panel has a transparency grid button")
+            .toggled()
+    };
+
+    assert_eq!(grid_state(&h), Some(Toggled::False));
+    for (on, toggled) in [(true, Toggled::True), (false, Toggled::False)] {
+        h.app.run("prefs.set", json!({"key": "transparencyGridByDefault", "value": on})).unwrap();
+        h.frames(2);
+        assert_eq!(grid_state(&h), Some(toggled));
+    }
+}
+
 /// Grid Options left open closes when Properties goes out of view, and stays closed when the panel shows again.
 #[test]
 fn grid_options_stays_closed_after_properties_was_hidden() {
