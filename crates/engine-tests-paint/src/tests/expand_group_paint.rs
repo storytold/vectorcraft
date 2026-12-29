@@ -1,5 +1,7 @@
 //! Object › Expand leaves the drawing as it was when a group has fills or strokes of its own, which paint
 //! the shapes of its members, and when a blend, Repeat or Intertwine group has some, which do not draw.
+//! So do Break Link, Delete Symbol, Blend and Repeat › Expand, Outline Stroke and Flatten Transparency for
+//! objects in such a group.
 
 use std::sync::Arc;
 
@@ -7,7 +9,8 @@ use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, RepeatSpec, Symbol};
+use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride};
+use vectorcraft_flatten::own_paint::PAINTED_OVER;
 
 use crate::*;
 
@@ -293,4 +296,340 @@ fn an_instance_in_a_painted_group_that_is_not_selected_stays_live() {
     assert_eq!(reply["leftLive"], json!([102]), "{reply}");
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("left some objects live")), "{reply}");
     assert_eq!(live_objects(&s), (1, 0), "the other instance is expanded");
+}
+
+/// `command` with `params` does not change the drawing, and Undo takes it back in one step.
+fn command_keeps_look(s: &mut Session, command: &str, params: Value, what: &str) -> Value {
+    let (before, layers, steps) = (render(s), s.doc().unwrap().doc.layers.clone(), undo_steps(s));
+    let reply = run(s, command, params);
+    assert_eq!(differing(&before, &render(s), 32), 0, "{what}: pixels that {command} changed");
+    assert_eq!(undo_steps(s), steps + 1, "{what}: one undo step");
+    let changed = s.doc().unwrap().doc.clone();
+    run(s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.layers == layers, "{what}: Undo brings the art back");
+    run(s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.layers == changed.layers, "{what}: Redo makes the same art");
+    reply
+}
+
+/// The colors of the visible strokes of the paths in the document.
+fn stroke_colors(s: &Session) -> Vec<Paint> {
+    let mut out = vec![];
+    s.doc().unwrap().doc.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            out.extend(n.appearance.items.iter().filter_map(|i| match i {
+                AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() => Some(st.paint.clone()),
+                _ => None,
+            }));
+        }
+    });
+    out
+}
+
+/// The group's stroke goes around the square and not around the instance, also when the instance's art
+/// takes its place. A group in between and a painted layer count as well.
+#[test]
+fn breaking_a_link_in_a_painted_group_keeps_its_look() {
+    let members = || vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)];
+    let nested = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(Node::group(NodeId(103), vec![dot(102, 100.0, 20.0)]))]);
+    for (what, group) in [("member", painted_group(100, members())), ("in a group in the group", nested)] {
+        for command in ["symbol.breakLink", "symbol.delete"] {
+            let params = if command == "symbol.delete" { json!({"name": "Dot"}) } else { json!({}) };
+            let mut s = holding(vec![group.clone()], &[102]);
+            let reply = command_keeps_look(&mut s, command, params, what);
+            assert_eq!(live_objects(&s), (0, 0), "{what}: {command}");
+            assert_eq!(stroke_colors(&s), [Paint::solid(Color::rgb8(255, 0, 0))], "{what}: {command} makes a path of the group's stroke");
+            assert!(reply["leftLive"].is_null(), "{reply}");
+            for id in [100, 101] {
+                assert!(s.doc().unwrap().doc.node(NodeId(id)).is_some(), "{what}: object {id} keeps its id");
+            }
+        }
+    }
+
+    let mut s = holding(members().iter().map(|n| Node::clone(n)).collect(), &[102]);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = doc.layers[0].id;
+    doc.node_mut(layer).unwrap().appearance = red_stroke().into();
+    command_keeps_look(&mut s, "symbol.breakLink", json!({}), "layer");
+    assert_eq!(live_objects(&s), (0, 0));
+}
+
+/// Delete Symbol expands the instances in the art of the other symbols too. The instances of a dynamic
+/// symbol can change the stroke of a group in it, so there it stays the group's.
+#[test]
+fn deleting_a_symbol_keeps_the_look_of_painted_groups_in_other_symbols() {
+    for dynamic in [false, true] {
+        let shown = Node::new(NodeId(100), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+        let mut s = holding(vec![shown], &[]);
+        let card = painted_group(910, vec![square(911, 20.0, 20.0), dot(912, 100.0, 20.0)]);
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.symbols.push(Symbol { dynamic, name: "Card".into(), art: Arc::new(card) });
+        doc.fix_next_id();
+        let before = render(&s);
+        let reply = run(&mut s, "symbol.delete", json!({"name": "Dot"}));
+        let art = s.doc().unwrap().doc.symbols.iter().find(|sym| sym.name == "Card").unwrap().art.clone();
+        assert_eq!(art.appearance.items.is_empty(), !dynamic, "dynamic {dynamic}: the stroke on the group");
+        if dynamic {
+            assert_eq!(reply["warning"], json!(PAINTED_OVER));
+        } else {
+            assert_eq!(differing(&before, &render(&s), 32), 0);
+            assert!(reply["warning"].is_null(), "{reply}");
+        }
+    }
+}
+
+#[test]
+fn breaking_a_link_in_edited_symbol_art_keeps_a_group_with_overridden_paint() {
+    for overridden in [false, true] {
+        let mut shown = Node::new(NodeId(100), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+        if overridden {
+            shown.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..SymbolOverride::default() });
+        }
+        let mut s = holding(vec![shown], &[]);
+        let card = painted_group(910, vec![square(911, 20.0, 20.0), dot(912, 100.0, 20.0)]);
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.symbols.push(Symbol { dynamic: true, name: "Card".into(), art: Arc::new(card) });
+        doc.fix_next_id();
+        let reply = run(&mut s, "symbol.edit", json!({"name": "Card"}));
+        let layer = node(&s, NodeId(reply["layer"].as_u64().unwrap()));
+        let group = &layer.children().unwrap()[0];
+        let group_id = group.id;
+        let instance = group.children().unwrap()[1].id;
+        let result = s.execute("symbol.breakLink", &json!({"ids": [instance.0]}));
+        if overridden {
+            assert!(result.unwrap_err().to_string().contains("fill or stroke of a group"));
+            assert!(matches!(node(&s, instance).kind, NodeKind::SymbolInstance { .. }));
+            assert!(node(&s, group_id).appearance.stroke().is_some());
+        } else {
+            result.unwrap();
+            assert!(node(&s, group_id).appearance.items.is_empty());
+        }
+    }
+}
+
+/// An instance of a symbol that the document lacks has no art to take its place.
+#[test]
+fn breaking_a_link_to_a_missing_symbol_leaves_the_group_as_it_is() {
+    let missing = Node::new(NodeId(102), NodeKind::SymbolInstance { symbol: "Gone".into(), xf: Affine::IDENTITY });
+    let group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(missing)]);
+    let mut s = holding(vec![group], &[102]);
+    let layers = s.doc().unwrap().doc.layers.clone();
+    // Whether the command fails is not the point here.
+    let _ = s.execute("symbol.breakLink", &json!({}));
+    assert!(s.doc().unwrap().doc.layers == layers, "the group keeps its stroke");
+}
+
+/// The group's stroke goes around the letter and not around the graphic in the text.
+#[test]
+fn flattening_type_with_a_graphic_in_a_painted_group_keeps_its_look() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 60.0, ..CharStyle::default() };
+    let mut text = TextObject::point(craft_geom::Point::new(30.0, 120.0), "H", style.clone());
+    text.runs.push(TextRun::inline(InlineArt::new("Dot"), style));
+    let text = Node::new(NodeId(101), NodeKind::Text(Box::new(text)));
+    let mut s = holding(vec![painted_group(100, vec![Arc::new(text)])], &[100]);
+    let before = render(&s);
+    run(&mut s, "object.flattenTransparency", json!({"textToOutlines": true}));
+    let mut live_type = 0;
+    node(&s, NodeId(100)).walk(&mut |n| live_type += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    assert_eq!(live_type, 0, "the type is outlined");
+    let changed = differing(&before, &render(&s), 32);
+    assert!(changed < 100, "{changed} pixels changed");
+}
+
+/// A stroke of no weight draws when its Rasterize effect has a white background, over the shapes of the
+/// members.
+#[test]
+fn breaking_a_link_keeps_the_background_of_a_weightless_group_stroke() {
+    let mut group = painted_group(100, vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)]);
+    let stroke = group.appearance.stroke_mut().unwrap();
+    stroke.width = 0.0;
+    stroke.effects.push(effect("rasterize", json!({"background": "white"})));
+    let mut s = holding(vec![group], &[102]);
+    let bare = holding(vec![Node::group(NodeId(100), vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)])], &[]);
+    assert!(differing(&render(&bare), &render(&s), 32) > 100, "the background shows");
+    command_keeps_look(&mut s, "symbol.breakLink", json!({}), "weightless stroke");
+    assert_eq!(live_objects(&s), (0, 0));
+}
+
+/// The effect moves the group's stroke with its members, so the stroke can't be a path in the group.
+#[test]
+fn breaking_a_link_in_a_reshaped_painted_group_leaves_the_instance() {
+    let mut group = painted_group(100, vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)]);
+    group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+    let art = || vec![group.clone(), Node::clone(&dot(103, 100.0, 120.0))];
+    let mut s = holding(art(), &[102]);
+    let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    assert!(s.execute("symbol.breakLink", &json!({})).is_err());
+    assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "nothing changed");
+
+    // An instance of a symbol that the document lacks can't be broken either.
+    let missing = Node::new(NodeId(104), NodeKind::SymbolInstance { symbol: "Gone".into(), xf: Affine::IDENTITY });
+    let mut s = holding(vec![group.clone(), missing], &[102, 104]);
+    let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    let error = s.execute("symbol.breakLink", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("fill or stroke of a group"), "{error}");
+    assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "nothing changed beside a missing symbol");
+
+    let mut s = holding(art(), &[102, 103]);
+    let reply = command_keeps_look(&mut s, "symbol.breakLink", json!({}), "two instances");
+    assert_eq!((&reply["leftLive"], reply["warning"].is_string()), (&json!([102]), true), "{reply}");
+    assert_eq!(live_objects(&s), (1, 0), "the other instance is broken");
+
+    // Delete Symbol replaces every instance, as the definition goes.
+    let mut s = holding(art(), &[]);
+    let reply = run(&mut s, "symbol.delete", json!({"name": "Dot"}));
+    assert_eq!(live_objects(&s), (0, 0));
+    assert_eq!(reply["warning"], json!(PAINTED_OVER));
+}
+
+/// A Shaper group makes its members again from its shapes, and the steps of a blend are made of the paint of its
+/// keys, so the stroke of such a group stays its own.
+#[test]
+fn breaking_a_link_in_a_shaper_group_or_a_blend_key_leaves_the_instance() {
+    let group = || painted_group(100, vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)]);
+    let mut shaper = group();
+    shaper.extras_mut().shaper = Some(Box::default());
+    let keys = blend(105, vec![Arc::new(group()), square(106, 20.0, 140.0)]);
+    for (what, holder) in [("Shaper group", shaper), ("blend key", keys)] {
+        let mut s = holding(vec![holder], &[102]);
+        let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+        let error = s.execute("symbol.breakLink", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("fill or stroke of a group"), "{what}: {error}");
+        assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "{what}: nothing changed");
+    }
+}
+
+/// An object that stays because of the group next to it leaves the paint of the groups further out alone.
+#[test]
+fn a_group_around_an_object_that_stays_keeps_its_own_stroke() {
+    let stroked = |id, x, y| {
+        let mut path = Node::clone(&square(id, x, y));
+        path.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 128, 0)), 10.0).into();
+        Arc::new(path)
+    };
+    for (command, member, beside) in [
+        ("symbol.breakLink", dot(102, 100.0, 20.0), dot(104, 100.0, 150.0)),
+        ("object.path.outlineStroke", stroked(102, 100.0, 20.0), stroked(104, 100.0, 150.0)),
+    ] {
+        let mut inner = painted_group(103, vec![member]);
+        inner.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+        let group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(inner)]);
+        let mut s = holding(vec![group, Node::clone(&beside)], &[102, 104]);
+        let before = node(&s, NodeId(100));
+        let reply = command_keeps_look(&mut s, command, json!({}), "beside another object");
+        assert_eq!(reply["leftLive"], json!([102]), "{command}: {reply}");
+        assert!(node(&s, NodeId(100)) == before, "{command}: the outer group stays as it is");
+    }
+}
+
+/// A key's Offset Path shapes what the live object draws, and the group's stroke goes around that.
+#[test]
+fn expanding_a_live_object_in_a_painted_group_keeps_its_look() {
+    let key = || {
+        let mut key = Node::new(NodeId(110), NodeKind::Intertwine { children: vec![square(111, 20.0, 60.0), square(112, 30.0, 70.0)] });
+        key.appearance.effects.push(effect("path.offsetPath", json!({"offset": 8})));
+        Arc::new(key)
+    };
+    let repeated = Node::new(NodeId(105), NodeKind::Repeat(RepeatSpec::radial(vec![key()], 3, Some(40.0))));
+    for (command, live) in [("object.blend.expand", blend(105, vec![key(), square(113, 140.0, 60.0)])), ("object.repeat.expand", repeated)] {
+        let mut s = holding(vec![painted_group(100, vec![Arc::new(live)])], &[105]);
+        let reply = command_keeps_look(&mut s, command, json!({}), "in a painted group");
+        assert!(matches!(node(&s, NodeId(105)).kind, NodeKind::Group { .. }), "{command}");
+        assert!(node(&s, NodeId(100)).appearance.items.is_empty(), "{command}: the group's stroke is a path");
+        assert!(reply["leftLive"].is_null(), "{reply}");
+    }
+}
+
+#[test]
+fn outlining_selected_repeat_type_warns_when_group_paint_stays() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 30.0, ..CharStyle::default() };
+    let text = TextObject::point(craft_geom::Point::new(30.0, 120.0), "H", style);
+    let text = Node::new(NodeId(106), NodeKind::Text(Box::new(text)));
+    let mut key = Node::new(NodeId(110), NodeKind::Intertwine { children: vec![square(111, 20.0, 60.0), square(112, 30.0, 70.0)] });
+    key.appearance.effects.push(effect("path.offsetPath", json!({"offset": 8})));
+    let repeat = Node::new(NodeId(105), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(text), Arc::new(key)], 3, Some(40.0))));
+    let mut group = painted_group(100, vec![Arc::new(repeat)]);
+    group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+    let mut s = holding(vec![group], &[106]);
+
+    let reply = run(&mut s, "object.flattenTransparency", json!({"ids": [106], "textToOutlines": true}));
+    assert!(reply["warningDetails"].as_array().is_some_and(|all| all.contains(&json!(PAINTED_OVER))), "{reply}");
+    assert!(matches!(node(&s, NodeId(105)).kind, NodeKind::Group { .. }));
+    node(&s, NodeId(105)).walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_))));
+}
+
+/// The outline of the member's stroke is no shape that the group's stroke goes around.
+#[test]
+fn outlining_a_stroke_in_a_painted_group_keeps_its_look() {
+    let (red, green) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 128, 0)));
+    let mut member = Node::clone(&square(101, 60.0, 60.0));
+    member.appearance = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), green.clone(), 20.0).into();
+    let group = || painted_group(100, vec![Arc::new(member.clone())]);
+    let flatten = json!({"strokesToOutlines": true});
+    for (what, selected, command, params, strokes) in [
+        ("the member", 101, "object.path.outlineStroke", json!({}), vec![red.clone()]),
+        ("the group", 100, "object.path.outlineStroke", json!({}), vec![]),
+        ("the group", 100, "object.expand", json!({"object": false, "fill": false}), vec![]),
+        ("the group", 100, "object.flattenTransparency", flatten, vec![]),
+    ] {
+        let mut s = holding(vec![group()], &[selected]);
+        assert_eq!(stroke_colors(&s), std::slice::from_ref(&green));
+        command_keeps_look(&mut s, command, params, what);
+        assert_eq!(stroke_colors(&s), strokes, "{command} of {what}");
+        assert!(node(&s, NodeId(100)).appearance.items.is_empty(), "{command} of {what}: the group's stroke is a path");
+    }
+
+    // A compound shape counts as the path of its area.
+    let mut shape = Node::group(NodeId(101), vec![square(102, 60.0, 60.0), square(103, 75.0, 60.0)]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = member.appearance.clone();
+    let mut s = holding(vec![painted_group(100, vec![Arc::new(shape)])], &[101]);
+    command_keeps_look(&mut s, "object.path.outlineStroke", json!({}), "a compound shape");
+    let made = node(&s, NodeId(100));
+    assert!(made.appearance.items.is_empty(), "the group's stroke is a path");
+    made.walk(&mut |n| assert!(!n.is_compound_shape(), "the compound shape is outlined"));
+
+    let mut reshaped = group();
+    reshaped.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+    let mut s = holding(vec![reshaped], &[101]);
+    let layers = s.doc().unwrap().doc.layers.clone();
+    for (command, params) in [("object.path.outlineStroke", json!({})), ("object.expand", json!({"object": false, "fill": false}))] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("fill or stroke of a group"), "{command}: the group's stroke can't be a path: {error}");
+        assert!(s.doc().unwrap().doc.layers == layers, "{command}");
+    }
+
+    // The path keeps its strokes when Expand's Object step changes another object, or the command another path.
+    let reshaped = s.doc().unwrap().doc.node(NodeId(100)).unwrap().clone();
+    let mut other = member.clone();
+    other.id = NodeId(104);
+    for (command, beside) in [("object.expand", Node::clone(&dot(104, 100.0, 150.0))), ("object.path.outlineStroke", other)] {
+        let mut s = holding(vec![reshaped.clone(), beside], &[101, 104]);
+        let reply = command_keeps_look(&mut s, command, json!({}), "beside another object");
+        assert_eq!((&reply["leftLive"], reply["warning"].is_string()), (&json!([101]), true), "{command}: {reply}");
+        assert_eq!(stroke_colors(&s), std::slice::from_ref(&green), "{command}");
+    }
+
+    // Flatten Transparency makes the outlines that its option asks for all the same, with a warning.
+    let mut s = holding(vec![reshaped], &[100]);
+    let reply = run(&mut s, "object.flattenTransparency", json!({"strokesToOutlines": true}));
+    assert!(reply["warningDetails"].as_array().is_some_and(|all| all.contains(&json!(PAINTED_OVER))), "{reply}");
+    assert_eq!(stroke_colors(&s), Vec::<Paint>::new());
+}
+
+/// Making paths of the group's stroke leaves the effects that are hidden on the group.
+#[test]
+fn a_painted_group_keeps_its_hidden_effects() {
+    let hidden = |id: &str, params: Value| Effect { visible: false, ..effect(id, params) };
+    let effects = [hidden("path.offsetPath", json!({"offset": 4})), hidden("pathfinder.add", json!({}))];
+    let mut group = painted_group(100, vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)]);
+    group.appearance.effects.extend_from_slice(&effects);
+    let mut s = holding(vec![group], &[102]);
+    command_keeps_look(&mut s, "symbol.breakLink", json!({}), "hidden effects");
+    let made = node(&s, NodeId(100));
+    assert!(made.appearance.items.is_empty(), "the group's stroke is a path");
+    assert_eq!(made.appearance.effects.as_slice(), effects);
 }
