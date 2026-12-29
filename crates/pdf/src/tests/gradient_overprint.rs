@@ -1265,6 +1265,25 @@ fn an_inkless_gradient_drawn_as_an_image_keeps_the_inks_below_in_a_blending_obje
     }
 }
 
+/// In an RGB document, a CMYK stop that colors nothing leaves a white gradient in RGB. The second stop is at
+/// a lower offset than the first, so the ramp never reaches it.
+#[test]
+fn an_undrawn_cmyk_stop_leaves_an_inkless_gradient_of_a_blending_object_in_rgb() {
+    let written = |first: Color| {
+        let stops = [(0.8, first), (0.2, CYAN), (0.6, Color::WHITE), (1.0, Color::WHITE)];
+        let stops = stops.map(|(at, color)| GradientStop::new(at, color)).to_vec();
+        let mut n = square(20.0, 60.0, paint(Gradient { dither: true, ..Gradient::new(GradientKind::Linear, stops) }));
+        n.appearance.fill_mut().unwrap().overprint = true;
+        n.blend = BlendMode::Screen;
+        let mut d = magenta(ColorMode::Rgb);
+        add(&mut d, n);
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        [pdf.contains("0 0 0 0 k"), pdf.contains("/Subtype/Image")]
+    };
+    assert_eq!(written(Color::WHITE), [false, true], "no drawn stop is in CMYK");
+    assert_eq!(written(NONE), [true, false], "the first stop is in CMYK and drawn");
+}
+
 /// The tiles of an overprinting fill take part in the blending of its object where they have no ink too.
 #[test]
 fn an_inkless_gradient_in_overprinting_tiles_takes_part_in_the_blending_of_the_object() {

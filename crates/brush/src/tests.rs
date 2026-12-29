@@ -4859,6 +4859,31 @@ fn a_drawn_tile_has_no_instance_that_draws_with_a_brush() {
     assert!(drawn_tile(&doc, &tile).is_none(), "a tile at no opacity");
 }
 
+/// [`TileColors`] gives brush art the colors its pieces have: those of the stroke's own colorization, and
+/// with brightness jitter the darkest that a copy can have.
+#[test]
+fn tile_colors_follow_the_stroke_and_its_brush_settings() {
+    let brush = |colorization, brightness_jitter| {
+        let scatter = Scatter { art: rect_art(4.0, 4.0), colorization, brightness_jitter, ..Default::default() };
+        Brush { name: "s".into(), kind: BrushKind::Scatter(scatter) }
+    };
+    let white = StrokeLayer::new(Paint::solid(Color::gray(0.0)), 1.0);
+    let fill = |brush: &Brush, stroke: &StrokeLayer| {
+        TileColors::of(brush, stroke).map(|colors| {
+            let mut tile = rect_art(4.0, 4.0);
+            colors.apply(&mut tile);
+            tile.appearance.fill_paint()
+        })
+    };
+    let (keeps, tints) = (brush(Colorization::None, 0.0), brush(Colorization::Tints, 0.0));
+    assert_eq!(fill(&keeps, &white), None, "the art keeps its black");
+    assert_eq!(fill(&tints, &white), Some(Paint::solid(Color::gray(0.0))));
+    let mut own = white.clone();
+    own.brush_options = json!({"colorization": {"method": "tints"}}).as_object().unwrap().clone();
+    assert_eq!(fill(&keeps, &own), Some(Paint::solid(Color::gray(0.0))), "the stroke's own setting");
+    assert_eq!(fill(&brush(Colorization::Tints, 25.0), &white), Some(Paint::solid(Color::gray(0.25))), "the darkest copy");
+}
+
 #[test]
 fn clipped_text_frame_paints_participate_in_brush_overprint() {
     use vectorcraft_doc::{BrushPlate, TextKind, TextObject, overprint::DiscardWhite};

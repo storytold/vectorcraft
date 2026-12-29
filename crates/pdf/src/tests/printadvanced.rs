@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft::pdf::syntax::Pdf;
 use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, store};
+use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, store};
 use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK, Intent};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, ColorMode, Document, Node};
@@ -328,6 +328,29 @@ fn flattening_gets_the_answer_of_a_job_with_overprinting_brush_art() {
     let stroke = Arc::make_mut(&mut children[1]).appearance.stroke_mut().unwrap();
     stroke.dash = Some(vectorcraft_doc::Dash { pattern: vec![5.0, 5.0], ..Default::default() });
     assert_eq!(answers(&dashed), [false; 2], "a closed path with a stored dash has no end tile");
+}
+
+/// Under Tints a white stroke turns the overprinting art of its brush white, which Discard White Overprint
+/// knocks out.
+#[test]
+fn flattening_gets_the_answer_of_a_job_with_brush_art_in_the_color_of_its_stroke() {
+    let brush = |colorization| {
+        let art = ArtBrush { art: brush_tile(true, BlendMode::Normal), colorization, ..Default::default() };
+        [Brush { name: "Over".into(), kind: BrushKind::Art(art) }]
+    };
+    let line = |y: f64| shapes::line((10.0, y).into(), (90.0, y).into());
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let d = brushed_print_doc(&brush(Colorization::None), &white, vec![line(30.0)]);
+    assert_eq!(answers(&d), [true; 2], "the art keeps its yellow");
+    let mut d = brushed_print_doc(&brush(Colorization::Tints), &white, vec![line(30.0), line(60.0)]);
+    assert_eq!(answers(&d), [false; 2], "the art is white on both strokes");
+    for (black, other) in [(1, 2), (2, 1)] {
+        let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        for (row, k) in [(black, 1.0), (other, 0.0)] {
+            Arc::make_mut(&mut children[row]).appearance.stroke_mut().unwrap().paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, k));
+        }
+        assert_eq!(answers(&d), [true; 2], "stroke {black} of the same brush is black");
+    }
 }
 
 #[test]

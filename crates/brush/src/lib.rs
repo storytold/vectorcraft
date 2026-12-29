@@ -31,7 +31,7 @@ use vectorcraft_doc::placed_document::brushed_strokes;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
-pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
+pub use colorize::{TileColors, art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
 pub use serde_json;
 pub use vectorcraft_doc::live::type_size;

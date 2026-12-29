@@ -2,6 +2,7 @@
 //! over the inks below instead of knocking them out ([`crate::FillLayer::overprint`]).
 //! Edit → Edit Colors → Overprint Black sets it on black fills and strokes ([`OverprintBlack`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -558,8 +559,9 @@ impl Document {
     /// Discard White Overprint knocks out ([`DiscardWhite::discards`]). It looks at the art of the brushes
     /// that strokes draw with too. Hidden art counts only where drawing can use it. `brush_art` gives the tiles that a
     /// stroke draws with its brush, from the file placed under the first argument, if any, with any
-    /// omitted symbol instances and pattern paints removed.
-    pub fn has_marked_overprint<'a>(&'a self, brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<&'a Node>) -> bool {
+    /// omitted symbol instances and pattern paints removed. A tile in colors of the stroke is an owned
+    /// copy, and `brush_art` gives each such copy once.
+    pub fn has_marked_overprint<'a>(&'a self, brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<Cow<'a, Node>>) -> bool {
         let white = DiscardWhite::of(self);
         self.any_used_art(true, brush_art, |n| marks_overprint(n, &white))
     }
@@ -569,7 +571,7 @@ impl Document {
     fn any_used_art<'a>(
         &'a self,
         visible_only: bool,
-        brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<&'a Node>,
+        brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<Cow<'a, Node>>,
         test: impl Fn(&Node) -> bool,
     ) -> bool {
         let mut found = false;
@@ -586,13 +588,14 @@ impl Document {
     ///
     /// `brush_art` gives the art that a stroke of an object draws with its brush, with names as this
     /// document has them, to look at too: the first argument is the key of the placed file whose brush
-    /// it is, if any. With `visible_only`, hidden objects and what only they use are left out, except where
-    /// the steps of a blend can show them, and so are the members of a compound path, which paints them with
-    /// its own fills and strokes.
+    /// it is, if any. Borrowed art is looked at once, and owned art each time it is given. With
+    /// `visible_only`, hidden objects and what only they use are left out, except where the steps of a blend
+    /// can show them, and so are the members of a compound path, which paints them with its own fills and
+    /// strokes.
     pub(crate) fn used_placements<'a>(
         &'a self,
         visible_only: bool,
-        brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<&'a Node>,
+        brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<Cow<'a, Node>>,
         mut stop: impl FnMut(&Node) -> bool,
     ) -> BTreeSet<String> {
         let mut waiting: Vec<_> = self.layers.iter().map(|l| PendingArt::new(l)).collect();
@@ -602,7 +605,7 @@ impl Document {
             if visible_only && !force && !art.visible {
                 continue;
             }
-            let result = walk_used_art(art, visible_only, false, &mut |n| {
+            let result = walk_used_art(&art, visible_only, false, &mut |n| {
                 if stop(n) {
                     return ControlFlow::Break(());
                 }
@@ -620,8 +623,17 @@ impl Document {
                 let rows = n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items));
                 for stroke in rows.filter(|_| !strips_brushes).filter_map(brushed_stroke) {
                     let owner = stroke.brush_placement.as_deref().or(file.as_deref());
-                    let unseen = brush_art(owner, n, stroke).into_iter().filter(|art| tiles.insert(std::ptr::from_ref(*art)));
-                    waiting.extend(unseen.map(|art| PendingArt { strips_brushes: visible_only, ..PendingArt::new(art) }));
+                    let unseen = brush_art(owner, n, stroke).into_iter().filter(|art| match art {
+                        Cow::Borrowed(art) => tiles.insert(std::ptr::from_ref(*art)),
+                        Cow::Owned(_) => true,
+                    });
+                    waiting.extend(unseen.map(|art| PendingArt {
+                        art,
+                        prefix: String::new(),
+                        file: None,
+                        force: false,
+                        strips_brushes: visible_only,
+                    }));
                 }
                 let inline = runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| (false, a.symbol.as_str()));
                 let overrides = crate::swatches::override_paints(n).filter_map(crate::depth::pattern_used);
@@ -664,7 +676,7 @@ impl Document {
 
 /// Art that [`Document::used_placements`] has yet to look at.
 struct PendingArt<'a> {
-    art: &'a Node,
+    art: Cow<'a, Node>,
     /// What comes before the names the art uses in this document: the art of a placed document has the
     /// names its own file gives them, unless this document replaced it.
     prefix: String,
@@ -679,7 +691,7 @@ struct PendingArt<'a> {
 
 impl<'a> PendingArt<'a> {
     fn new(art: &'a Node) -> Self {
-        Self { art, prefix: String::new(), file: None, force: false, strips_brushes: false }
+        Self { art: Cow::Borrowed(art), prefix: String::new(), file: None, force: false, strips_brushes: false }
     }
 }
 

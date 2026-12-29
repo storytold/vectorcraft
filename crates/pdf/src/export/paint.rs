@@ -719,12 +719,13 @@ impl Exporter<'_> {
             Some(points) => (points.iter().all(|p| p.opacity >= 1.0 && paper(&p.color)), points.iter().any(|p| cmyk(&p.color))),
             None => {
                 let stops = &g.gradient.stops;
-                let inkless = stops.iter().zip(g.gradient.drawn_stops()).all(|(s, draws)| s.opacity >= 1.0 && (!draws || self.inkless_stop(s)));
-                (inkless && !stops.is_empty(), stops.iter().any(|s| cmyk(&s.color)))
+                let drawn = g.gradient.drawn_stops();
+                let inkless = stops.iter().zip(&drawn).all(|(s, &draws)| s.opacity >= 1.0 && (!draws || self.inkless_stop(s)));
+                (inkless && !stops.is_empty(), stops.iter().zip(&drawn).any(|(s, &draws)| draws && cmyk(&s.color)))
             }
         };
         let none = Color::cmyk(0.0, 0.0, 0.0, 0.0);
-        // An RGB document writes a gradient without a CMYK color in RGB. The output conversion can give a CMYK
+        // An RGB document writes a gradient that draws no CMYK color in RGB. The output conversion can give a CMYK
         // white ink.
         let written_in_inks = inks || self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
         (inkless && written_in_inks && self.process_inks([none]) == Some([false; 4])).then(|| self.solid(&none, None, 1.0))
