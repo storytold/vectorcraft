@@ -4082,11 +4082,10 @@ fn finish_type(
 /// Put the shapes in the lines of text of `doc`, a FreeHand drawing just read, back on the baseline
 /// after its fonts were loaded.
 fn seat_shapes(doc: &mut Document) {
-    for tree in crate::session::text_trees_mut(doc) {
-        crate::session::each_text_where(tree, &mut |text| text.runs.iter().any(|run| run.inline.is_some()), &mut |text| {
-            text.runs.iter_mut().for_each(super::seat_shape);
-        });
-    }
+    let trees = crate::session::text_trees_mut(doc);
+    crate::session::each_text_in_trees(trees, &mut |text| text.runs.iter().any(|run| run.inline.is_some()), &mut |text| {
+        text.runs.iter_mut().for_each(super::seat_shape);
+    });
 }
 
 /// The family and style name of a font.
@@ -4130,16 +4129,15 @@ fn fit_leading(doc: &mut Document, before: HashMap<FontName, f64>) {
         return;
     }
     let ratio_of = |run: &TextRun| ratios.get(&font_with_leading(run)?).copied();
-    for tree in crate::session::text_trees_mut(doc) {
-        crate::session::each_text_where(tree, &mut |text| text.runs.iter().any(|run| ratio_of(run).is_some()), &mut |text| {
-            for run in &mut text.runs {
-                if let (Some(ratio), Some(leading)) = (ratio_of(run), &mut run.style.leading) {
-                    *leading *= ratio;
-                }
+    let trees = crate::session::text_trees_mut(doc);
+    crate::session::each_text_in_trees(trees, &mut |text| text.runs.iter().any(|run| ratio_of(run).is_some()), &mut |text| {
+        for run in &mut text.runs {
+            if let (Some(ratio), Some(leading)) = (ratio_of(run), &mut run.style.leading) {
+                *leading *= ratio;
             }
-            text.keep_type_values_in_range();
-        });
-    }
+        }
+        text.keep_type_values_in_range();
+    });
 }
 
 /// Add new notes from measuring type.

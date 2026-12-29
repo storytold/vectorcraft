@@ -902,8 +902,9 @@ impl Clipboard {
         }
         let settled = imported.settled(d, &mut nodes);
         let inline = settled.inline_bounds();
+        let mut masks = ChangedMasks::default();
         for n in &mut nodes {
-            each_text_in(n, &mut |t| t.cached_bounds.is_none() || t.runs.iter().any(|r| r.inline.is_some()), &mut |t| {
+            each_text_in(n, &mut masks, &mut |t| t.cached_bounds.is_none() || t.runs.iter().any(|r| r.inline.is_some()), &mut |t| {
                 let resolved = match inline.resolve(t) {
                     Cow::Owned(resolved) => Some(resolved),
                     Cow::Borrowed(_) => None,

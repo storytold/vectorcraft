@@ -8134,6 +8134,40 @@ mod tests {
         assert_eq!(tiny.nodes[0].children().unwrap().iter().filter(|n| n.extras().mask.is_none()).count(), 4);
     }
 
+    /// The template source in an opacity mask that objects of the layers and of a pattern share gets its name
+    /// once the definitions are written, so the written objects have one named mask.
+    #[test]
+    fn a_template_source_in_a_shared_mask_is_named_after_the_svg_art_is_written() {
+        use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol, SymbolVariant};
+
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let instance = Node::new(NodeId(100), NodeKind::SymbolInstance { symbol: "Changed".into(), xf: Affine::IDENTITY });
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance)], Arc::new(square(101)));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+        let mask = vectorcraft_doc::OpacityMask::new(Node::new(NodeId(102), NodeKind::Repeat(repeat)), true);
+        let masked = |id| square(id).with_mask(Some(Box::new(mask.clone())));
+
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols = [("Card", 110), ("Changed", 111)].map(|(name, id)| Symbol { name: name.into(), art: Arc::new(square(id)), dynamic: true }).into();
+        d.set_symbol_variant("Changed", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Marks", vec![Arc::new(masked(210)), Arc::new(masked(211))]));
+        let mut filled = square(203);
+        filled.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Marks"), vectorcraft_color::Paint::None, 0.0).into();
+        let layer = d.layers[0].id;
+        for object in [masked(200), masked(201), filled] {
+            d.insert(Some(layer), usize::MAX, object).unwrap();
+        }
+
+        let (written, _) = svg_written_with_placed(&d, false, false);
+        let objects = written.nodes[0].children().unwrap().iter().chain(&written.patterns[0].art);
+        let arts: Vec<&Arc<Node>> = objects.filter_map(|n| n.extras().mask.as_deref()).map(|m| &m.art).collect();
+        assert_eq!(arts.len(), 4);
+        assert_eq!(arts.iter().filter(|art| Arc::ptr_eq(art, arts[0])).count(), 4);
+        let NodeKind::Repeat(named) = &arts[0].kind else { panic!("expected a Repeater") };
+        assert_eq!(named.source[0].name.as_deref(), Some("Card"));
+    }
+
     /// A clipping path mapped through a distorted image's corners keeps the points that lie on or
     /// past the map's horizon, each mapped as a distort maps a path's point.
     #[test]

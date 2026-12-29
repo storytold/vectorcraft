@@ -15,8 +15,8 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, 
 
 use crate::swatches::walk_with_masks;
 use crate::{
-    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node, NodeKind, PatternDef,
-    StrokeAlign, StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, Arrowhead, ChangedMasks, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node,
+    NodeKind, PatternDef, StrokeAlign, StrokeLayer, WidthProfile,
 };
 
 /// A graphic style library: its name, its styles and the patterns and brushes they paint with.
@@ -176,8 +176,9 @@ struct NativeFile {
 pub fn write(lib: &StyleLibrary) -> String {
     let mut file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
     // Non-path masks keep their mark only in memory; files find them by their first position.
+    let mut masks = ChangedMasks::default();
     for root in file.library.patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
-        Arc::make_mut(root).put_clipping_paths(crate::ClippingPathAt::First);
+        Arc::make_mut(root).put_clipping_paths_with(crate::ClippingPathAt::First, &mut masks);
     }
     serde_json::to_string_pretty(&file).unwrap_or_default()
 }

@@ -14,8 +14,8 @@ use craft_geom::path::MAX_READ_ANCHORS;
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::pattern::{MaskScope, place_unlinked_masks, transform_pattern_paints};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, InstancePieces, NineSliceMap, Node, NodeId, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes, SymbolNineSlice,
-    name_template_sources, name_template_sources_in,
+    Appearance, AppearanceItem, ChangedMasks, Document, InstancePieces, NineSliceMap, Node, NodeId, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes,
+    SymbolNineSlice, name_template_sources_in_with, name_template_sources_with,
 };
 use vectorcraft_engine_art::{is_tiled, overrides_tiles, place_override_tiles};
 use vectorcraft_engine_base::{Result, bad};
@@ -215,7 +215,7 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
 }
 
 /// Name the unnamed sources of Template Repeaters that draw a variant after its base symbol
-/// ([`name_template_sources`]), in `nodes` and in the symbols, patterns and brushes of their document
+/// ([`name_template_sources_with`]), in `nodes` and in the symbols, patterns and brushes of their document
 /// `src`. The label is still available if the fitted variant cannot be linked in the destination.
 pub(super) fn name_changed_sources(src: &mut Document, nodes: &mut [Node]) {
     let bases = src.variant_bases();
@@ -223,13 +223,16 @@ pub(super) fn name_changed_sources(src: &mut Document, nodes: &mut [Node]) {
         return;
     }
     let base = |name: &str| bases.get(name).map(String::as_str);
-    nodes.iter_mut().for_each(|n| name_template_sources(n, &base));
+    let mut masks = ChangedMasks::default();
+    nodes.iter_mut().for_each(|n| name_template_sources_with(n, &base, &mut masks));
     let patterns = src.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
-    src.symbols.iter_mut().map(|s| &mut s.art).chain(patterns).for_each(|art| name_template_sources_in(art, &base));
+    for art in src.symbols.iter_mut().map(|s| &mut s.art).chain(patterns) {
+        name_template_sources_in_with(art, &base, &mut masks);
+    }
     if src.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
         let own = vectorcraft_brush::library(src);
         let mut named = own.clone();
-        named.iter_mut().flat_map(|b| b.art_mut()).for_each(|n| name_template_sources(n, &base));
+        named.iter_mut().flat_map(|b| b.art_mut()).for_each(|n| name_template_sources_with(n, &base, &mut masks));
         if named != own {
             vectorcraft_brush::store(src, &named);
         }
@@ -819,6 +822,32 @@ mod tests {
 
     fn fit(d: &mut Document, nodes: &mut [Node], m: Affine) {
         super::fit(d, nodes, m, "file.place").unwrap();
+    }
+
+    /// Naming a template source in an opacity mask that placed objects and a symbol share leaves them one mask.
+    #[test]
+    fn naming_changed_sources_keeps_opacity_masks_shared() {
+        use vectorcraft_doc::{RepeatKind, RepeatSpec, SymbolVariant};
+
+        let mut d = Document::new(100.0, 100.0);
+        for name in ["Card", "Changed"] {
+            let art = square(&mut d, Paint::None);
+            symbol(&mut d, name, art);
+        }
+        d.set_symbol_variant("Changed", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance(&mut d, "Changed"))], Arc::new(square(&mut d, Paint::None)));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+        let mask = OpacityMask::new(Node::new(d.alloc_id(), NodeKind::Repeat(repeat)), true);
+        let mut nodes = [0; 3].map(|_| square(&mut d, Paint::None).with_mask(Some(Box::new(mask.clone()))));
+        symbol(&mut d, "Masked", nodes[2].clone());
+
+        name_changed_sources(&mut d, &mut nodes);
+        let art = |n: &Node| n.extras().mask.as_deref().unwrap().art.clone();
+        let named = art(&nodes[0]);
+        assert_eq!([&nodes[1], &nodes[2], &*d.symbols[2].art].map(|n| Arc::ptr_eq(&art(n), &named)), [true; 3]);
+        let NodeKind::Repeat(repeat) = &named.kind else { panic!("expected a Repeater") };
+        assert_eq!(repeat.source[0].name.as_deref(), Some("Card"));
     }
 
     fn shows(n: &Node) -> &str {

@@ -15,7 +15,7 @@ use vectorcraft_tools::builder::{is_live_paint, sources};
 use super::edit::{outermost, selected_roots};
 use super::typecmd::{refresh_bounds, refresh_bounds_for_first_frame};
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
-use crate::session::each_text_where;
+use crate::session::each_text_with;
 
 pub(super) const NOT_WRAPPED_AGAIN: &str =
     "Text Wrap: some type may not follow the new size of the type in the groups above it because wrapping it again would take too much work.";
@@ -754,8 +754,9 @@ impl AddedWrap {
         let snapshot = doc.clone();
         let mut before = snapshot.clone();
         // Type that is another node than in `doc` counts as changed.
+        let mut masks = ChangedMasks::default();
         added(&mut before, &mut |art| {
-            each_text_where(art, &mut |_| true, &mut |_| {});
+            each_text_with(art, &mut masks, &mut |_| true, &mut |_| {});
         });
         // Inline graphics take the sizes of symbols whose wrapping settled in the previous pass.
         // Every wrap pass spends from this import's budget.
@@ -1043,10 +1044,9 @@ mod tests {
         assert_eq!(budget.first, 0);
     }
 
-    /// The layers and stored art share the work: the symbol past the limit keeps its shapes, and is
-    /// the one it was.
-    #[test]
-    fn measured_art_past_the_wrap_limit_keeps_its_shapes() {
+    /// A document with two symbols of area type below a wrap object, and the same document with a wider
+    /// wrap shape in the type of each symbol than the 100 points its wrap object gives it.
+    fn symbols_with_stale_wraps() -> (vectorcraft_doc::Document, vectorcraft_doc::Document) {
         use std::sync::Arc;
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
@@ -1074,6 +1074,45 @@ mod tests {
             let NodeKind::Text(text) = &mut Arc::make_mut(frame).kind else { panic!("expected area type") };
             text.wrap[0].path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 100.0, 300.0, 200.0));
         }
+        (before, measured)
+    }
+
+    /// An opacity mask that objects of a symbol and a pattern share is wrapped once for all of them, for the
+    /// work of one, and they go on sharing it.
+    #[test]
+    fn a_shared_opacity_mask_is_wrapped_once_for_its_objects() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Node, OpacityMask, PatternDef};
+
+        let (_, mut doc) = symbols_with_stale_wraps();
+        let mask = OpacityMask::new(Node::clone(&doc.symbols[0].art), true);
+        let each = vectorcraft_doc::text::symbol_wrap_copy_units(&mask.art, true);
+        let mut masked = || Arc::new(Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let (symbol, tile) = (masked(), vec![masked(), masked()]);
+        doc.symbols[0].art = symbol;
+        doc.patterns.push(PatternDef::new("Marks", tile));
+
+        let budget = super::WrapRefreshBudget { first: 2 * each - 1, ..super::WrapRefreshBudget::after_measurement() };
+        let mut wrap = super::AddedWrap { budget, warning: None };
+        let tile = doc.patterns.len() - 1;
+        wrap.resolve(&mut doc, |doc, art| {
+            art(&mut doc.symbols[0].art);
+            doc.patterns[tile].art.iter_mut().for_each(art);
+        });
+        assert_eq!((wrap.warning, wrap.budget.first), (None, each - 1));
+        let art = |n: &Arc<Node>| n.extras().mask.as_deref().unwrap().art.clone();
+        let wrapped = art(&doc.symbols[0].art);
+        assert_eq!([0, 1].map(|i| Arc::ptr_eq(&art(&doc.patterns[tile].art[i]), &wrapped)), [true; 2]);
+        let NodeKind::Text(text) = &wrapped.children().unwrap()[0].kind else { panic!("expected area type") };
+        assert_eq!(text.wrap[0].path.bounds().unwrap().width().round(), 100.0);
+    }
+
+    /// The layers and stored art share the work: the symbol past the limit keeps its shapes, and is
+    /// the one it was.
+    #[test]
+    fn measured_art_past_the_wrap_limit_keeps_its_shapes() {
+        use std::sync::Arc;
+        let (before, measured) = symbols_with_stale_wraps();
         let shapes = |doc: &vectorcraft_doc::Document| {
             let width = |symbol: &vectorcraft_doc::Symbol| {
                 let NodeKind::Text(text) = &symbol.art.children().unwrap()[0].kind else { panic!("expected area type") };

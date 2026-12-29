@@ -29,8 +29,9 @@ use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, ImageBlob, Kinsoku, KinsokuSet, Node,
-    NodeKind, PatternDef, Symbol, TextObject, TextStyleDef, VariantLookup, comparable_art, name_template_sources, name_template_sources_in,
+    Appearance, AppearanceItem, ChangedMasks, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, ImageBlob, Kinsoku, KinsokuSet,
+    Node, NodeKind, PatternDef, Symbol, TextObject, TextStyleDef, VariantLookup, comparable_art, name_template_sources, name_template_sources_in,
+    name_template_sources_in_with, name_template_sources_with,
 };
 pub use vectorcraft_flatten::names::SymbolOptions;
 use vectorcraft_flatten::names::{could_be_legacy_plate_prefix, has_swatch_source_tag};
@@ -47,7 +48,7 @@ use super::super::typecmd::{inline_sizes, refresh_bounds, refresh_bounds_but_inl
 use super::super::patterncmds::add_pattern;
 use super::super::{EngineError, Result, Session, bad, unique_name};
 use super::Clipboard;
-use crate::session::{each_text_where, remeasure_tree};
+use crate::session::{each_text_in_trees, remeasure_trees};
 
 mod cut_out;
 
@@ -1366,13 +1367,19 @@ fn as_copied(d: &Document, art: &Arc<Node>) -> Arc<Node> {
 
 /// [`as_copied`] of each object of `art`.
 fn all_as_copied(d: &Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    art.iter().map(|a| as_copied(d, a)).collect()
+    let mut art = art.to_vec();
+    let mut masks = ChangedMasks::default();
+    for a in &mut art {
+        name_template_sources_in_with(a, &|name| d.variant_base(name), &mut masks);
+    }
+    art
 }
 
 /// Brush `b` of `d` with its art [`as_copied`].
 fn brush_as_copied(d: &Document, b: &Brush) -> Brush {
     let mut b = b.clone();
-    b.art_mut().into_iter().for_each(|a| name_template_sources(a, &|name| d.variant_base(name)));
+    let mut masks = ChangedMasks::default();
+    b.art_mut().into_iter().for_each(|a| name_template_sources_with(a, &|name| d.variant_base(name), &mut masks));
     b
 }
 
@@ -1418,10 +1425,8 @@ fn wrapped_now(art: &[Arc<Node>], sizes: &HashMap<String, craft_geom::Rect>) -> 
             i.bounds = i.bounds.or_else(|| sizes.get(&i.symbol).copied());
         }
     };
-    for n in now.patterns.iter_mut().flat_map(|p| &mut p.art) {
-        each_text_where(n, &mut lacks_size, &mut size);
-        remeasure_tree(n);
-    }
+    each_text_in_trees(&mut now.patterns[0].art, &mut lacks_size, &mut size);
+    remeasure_trees(&mut now.patterns[0].art);
     AddedWrap::new().resolve_sized(&mut now, |d, art| d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).for_each(art));
     std::mem::take(&mut now.patterns[0].art)
 }
@@ -1443,15 +1448,13 @@ pub(in crate::cmd) fn same_wrapped_now(a: &[Arc<Node>], b: &[Arc<Node>], same: i
     }
     let unfitted = |art: &[Arc<Node>]| {
         let mut art = art.to_vec();
-        for n in &mut art {
-            each_text_where(n, &mut |_| true, &mut |t| {
-                without_fit(t);
-                for shape in &mut t.wrap {
-                    shape.path = Default::default();
-                    shape.member_ends.clear();
-                }
-            });
-        }
+        each_text_in_trees(&mut art, &mut |_| true, &mut |t| {
+            without_fit(t);
+            for shape in &mut t.wrap {
+                shape.path = Default::default();
+                shape.member_ends.clear();
+            }
+        });
         art
     };
     if !same(&unfitted(a), &unfitted(b)) {
@@ -3578,6 +3581,7 @@ fn add_swatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::remeasure_tree;
 
     /// Pasted art takes the names its swatches and patterns have in the document in each paint it keeps
     /// beside its appearance.
@@ -3669,6 +3673,37 @@ mod tests {
         };
         assert!(!same_wrapped_now(&art(1, 20.0, 6.0, true), &art(10, 30.0, 9.0, true), same));
         assert_eq!(laid_out.take(), [false]);
+    }
+
+    /// Art whose objects share an opacity mask of wrapped type goes on sharing it, both with the wrap taken
+    /// out for the first comparison and wrapped again for the second.
+    #[test]
+    fn wrapped_definitions_are_compared_with_their_opacity_masks_shared() {
+        use vectorcraft_doc::text::WrapShape;
+        use vectorcraft_doc::{NodeId, OpacityMask, TextKind, TextWrap};
+
+        let rect = |w: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, w, 10.0));
+        let art = |id: u64, width: f64| -> Vec<Arc<Node>> {
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "word", Default::default());
+            text.kind = TextKind::Area { frame: rect(100.0) };
+            text.wrap = vec![WrapShape { path: rect(width), member_ends: vec![], wrap: TextWrap::default() }];
+            let label = TextObject::point(craft_geom::Point::ZERO, "Label", Default::default());
+            let mut object = Node::new(NodeId(id + 1), NodeKind::Text(Box::new(label)));
+            object.extras_mut().wrap = Some(TextWrap::default());
+            let members = vec![Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(text)))), Arc::new(object)];
+            let mask = OpacityMask::new(Node::group(NodeId(id + 2), members), true);
+            (id + 3..id + 6).map(|id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))))).collect()
+        };
+        let shared = std::cell::RefCell::new(vec![]);
+        let same = |a: &[Arc<Node>], b: &[Arc<Node>]| {
+            for art in [a, b] {
+                let masks: Vec<_> = art.iter().filter_map(|n| n.extras().mask.as_deref()).collect();
+                shared.borrow_mut().push(masks.iter().filter(|m| Arc::ptr_eq(&m.art, &masks[0].art)).count());
+            }
+            same_but_ids(a, b)
+        };
+        assert!(same_wrapped_now(&art(1, 20.0), &art(10, 30.0), same));
+        assert_eq!(shared.take(), [3; 4]);
     }
 
     /// Brushes whose art differs in its ids only are the same; another shape is not.
