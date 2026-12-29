@@ -123,8 +123,8 @@ pub fn dxf_rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> 
 }
 
 /// Scale: 1 [unit] = [scale] Units (the `unit` and `scale` fields). A field that is absent or `null` shows its
-/// default. One of another type shows blank and keeps its value until its own control is changed, for the export to
-/// refuse.
+/// default. One of another type shows blank and keeps its value until its own control or the
+/// preset is changed, for the export to refuse.
 fn scale_param() -> Param {
     Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
         let units: Vec<Entry<String>> =

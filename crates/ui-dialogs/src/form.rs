@@ -243,11 +243,15 @@ pub fn fields_of(params: &[Param], json: &Map<String, Value>) -> DialogFields {
     fields
 }
 
-/// The values of `json` that [`fields_of`] leaves out, as their rows in `params` take values of another type. A
-/// `null` stands for no value and isn't one of them.
+/// The values of `json` whose rows in `params` take values of another type: those [`fields_of`] leaves out, and the
+/// text of a flag, which [`json_of`] would write as the flag. A `null` stands for no value and isn't one of them.
 pub(crate) fn unread_of(params: &[Param], json: &Map<String, Value>) -> Map<String, Value> {
     let read = fields_of(params, json);
-    json.iter().filter(|(key, value)| !value.is_null() && !read.contains(key)).map(|(key, value)| (key.clone(), value.clone())).collect()
+    let is_flag_text = |key: &str, value: &Value| {
+        matches!(value.as_str(), Some("true" | "false")) && params.iter().any(|p| p.key == key && matches!(p.kind, ParamKind::Radio { .. }))
+    };
+    let is_unread = |key: &str, value: &Value| !value.is_null() && (!read.contains(key) || is_flag_text(key, value));
+    json.iter().filter(|(key, value)| is_unread(key, value)).map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
 /// Shows `body` in a `Stack` as rows of a custom dialog row that edit `fields`. The stack may run its body more than
@@ -638,9 +642,13 @@ mod plugin_field_tests {
     /// [`unread_of`] gives the values of another type than their row takes, without those that read and a `null`.
     #[test]
     fn unread_values_are_those_of_another_type_than_their_row_takes() {
-        let params = ["size", "depth", "width"].map(|key| Param::new(key, key, ParamKind::range(0.0, 10.0, 1.0, SliderScale::Linear)));
-        let Value::Object(json) = json!({"size": "bad", "depth": null, "width": 3, "other": "x"}) else { panic!("an object") };
-        assert_eq!(Value::Object(unread_of(&params, &json)), json!({"size": "bad"}));
+        let flag = || ParamKind::radio(vec![("true".into(), Label::from("On")), ("false".into(), Label::from("Off"))], None);
+        let range = || ParamKind::range(0.0, 10.0, 1.0, SliderScale::Linear);
+        let rows = [("size", range()), ("depth", range()), ("width", range()), ("lossless", flag()), ("relative", flag())];
+        let params = rows.map(|(key, kind)| Param::new(key, key, kind));
+        let json = json!({"size": "bad", "depth": null, "width": 3, "lossless": "false", "relative": false, "other": "x"});
+        let Value::Object(json) = json else { panic!("an object") };
+        assert_eq!(Value::Object(unread_of(&params, &json)), json!({"size": "bad", "lossless": "false"}));
     }
 
     #[test]

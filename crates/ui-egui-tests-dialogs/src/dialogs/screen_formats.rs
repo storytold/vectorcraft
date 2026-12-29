@@ -164,9 +164,9 @@ mod tests {
     }
 
     /// The Scale row of a drawing keeps a scale and a unit of another type when it is shown and when another option
-    /// changes.
+    /// changes. An edit of the scale leaves the unit, which the export refuses. A `null` shows the default.
     #[test]
-    fn a_drawing_scale_of_the_wrong_type_stays_when_another_option_changes() {
+    fn a_drawing_scale_of_the_wrong_type_stays_until_its_own_control_changes() {
         let mut panel = export_panel();
         set(&panel, "settings", json!({"dxf": {"scale": "5mm", "unit": 5}}));
         show_settings(&mut panel, "dxf", &[]);
@@ -179,6 +179,20 @@ mod tests {
         panel.frame();
         assert_eq!(fields(&panel)["settings"]["dxf"]["includeImages"], true);
         assert_eq!(scale(&panel), [json!("5mm"), json!(5)]);
+
+        panel.click_role("Scale", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("2");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(scale(&panel), [json!(2), json!(5)]);
+        let refusal = fileio::dxf::options(&fields(&panel)["settings"]["dxf"]).unwrap_err();
+        assert!(refusal.contains("DXF options"), "{refusal}");
+
+        set(&panel, "settings", json!({"dxf": {"scale": null, "unit": null}}));
+        panel.frame();
+        assert_eq!(panel.value_role("Unit", Role::COMBO_BOX).as_deref(), Some("Millimeters"));
+        assert_eq!(scale(&panel), [Value::Null, Value::Null]);
     }
 
     /// The preset of a drawing sets its options, and an option changed shows Custom, as DXF Options do.
