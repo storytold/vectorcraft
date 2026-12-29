@@ -658,12 +658,8 @@ impl Session {
             cmd::compositefonts::sync(self);
         }
         let r = r?;
-        if id == "path.appendAnchor"
-            && self.in_tool_actions
-            && self.tool.id() == "pen"
-            && let Some(st) = self.active_mut()
-        {
-            st.selection.pen_endpoint.0 = st.selection.anchors.iter().next().and_then(|(&id, refs)| refs.first().map(|&anchor| (id, anchor)));
+        if self.in_tool_actions {
+            self.mark_pen_endpoint(id);
         }
         if self.depth == 0 {
             // A color-mode history step restores exact new-art colors; selection inheritance
