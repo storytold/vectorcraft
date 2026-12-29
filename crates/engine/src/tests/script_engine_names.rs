@@ -48,6 +48,17 @@ fn an_import_copies_the_value_the_name_has_when_it_runs() {
 }
 
 #[test]
+fn an_imported_wrapper_looks_up_the_current_export_on_each_call() {
+    let mut s = with_library("export next;\nfunction next() { return 1; }");
+    assert_eq!(first(&mut s, "#engine caller\nimport library.next;\nvar saved = next;\nvc.log(saved());"), json!(1));
+    run(&mut s, "#engine library\nnext = function () { return 2; };").unwrap();
+    assert_eq!(first(&mut s, "#engine caller\nvc.log(saved());"), json!(2));
+    run(&mut s, "#engine library\nnext = 3;").unwrap();
+    let source = "#engine caller\ntry { saved(); } catch (e) { vc.log(e instanceof TypeError); }";
+    assert_eq!(first(&mut s, source), json!(true));
+}
+
+#[test]
 fn names_that_cannot_be_exported_or_imported_throw() {
     let mut s = with_library("export a;\nvar a = 1, hidden = 2;");
     for (source, message) in [
@@ -101,6 +112,35 @@ fn an_error_in_an_imported_function_reaches_its_caller() {
         assert_eq!((file.as_deref(), line), (Some("t.js"), 5), "{source}: the error is at its place in the exporting script");
         assert_eq!(s.script_report().unwrap()["messageOrigin"], "script");
     }
+}
+
+#[test]
+fn an_imported_function_refreshes_its_engines_palette_on_return_and_throw() {
+    let mut s = one_doc();
+    s.script_frames = true;
+    run(
+        &mut s,
+        "#engine library\nvar p = new Window('palette'); var bar = p.add('progressbar', undefined, 0, 10); p.show();\n\
+         export setBar, fail;\nfunction setBar() { bar.value = 3; return bar.value; }\n\
+         function fail() { bar.value = 7; throw new Error('changed'); }",
+    )
+    .unwrap();
+    pump(&mut s).unwrap().unwrap();
+    let palette = |s: &Session| {
+        let palettes = s.script_palettes();
+        assert_eq!(palettes.len(), 1);
+        let p = &palettes[0];
+        assert_eq!(p.engine, "library");
+        (p.id, p.dialog.nodes[1].value)
+    };
+    let (id, value) = palette(&s);
+    assert_eq!(value, 0.0);
+    run(&mut s, "#engine caller\nimport library.setBar, library.fail;\nvc.log(setBar());").unwrap();
+    assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!([3]));
+    assert_eq!(palette(&s), (id, 3.0));
+    run(&mut s, "#engine caller\ntry { fail(); } catch (e) { vc.log(e.message); }").unwrap();
+    assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!(["changed"]));
+    assert_eq!(palette(&s), (id, 7.0));
 }
 
 #[test]
@@ -196,6 +236,18 @@ fn an_import_of_all_names_is_held_to_the_data_a_run_may_pass() {
 }
 
 #[test]
+fn a_fuel_limit_in_an_imported_function_is_reported_in_its_engine() {
+    let mut s = with_library("export spin;\nfunction spin() {\n  while (true) {}\n}");
+    for call in ["spin();", "[1].map(function () { spin(); });"] {
+        let source = format!("import library.spin;\n{call}");
+        let r = s.execute("script.run", &json!({"source": source, "name": "caller.js", "maxFuel": 200_000}));
+        assert!(r.unwrap_err().to_string().contains("Fuel"), "{call}");
+        let (file, line, _) = place(&s);
+        assert_eq!((file.as_deref(), line), (Some("t.js"), 4), "{call}");
+    }
+}
+
+#[test]
 fn an_import_of_all_names_checks_the_engine_heap_before_returning_the_copies() {
     use crate::script::{TEST_BRIDGE_BYTES, TEST_ENGINE_HEAP};
     let mut s = with_library("export a, b, c;\nvar a = new Array(1001).join('x'), b = a, c = a;");
@@ -210,12 +262,13 @@ fn an_import_of_all_names_checks_the_engine_heap_before_returning_the_copies() {
     assert!(bridge.unwrap_err().to_string().contains("passed more data"));
 }
 
-/// A function an engine imported and exports again opens dialogs as the function it is.
 #[test]
-fn a_function_exported_again_can_open_a_dialog() {
+fn a_chain_of_reexports_can_revisit_an_engine_and_open_a_dialog() {
     let mut s = with_library("export ask;\nfunction ask(text) { return confirm(text) ? $.engineName : 'no'; }");
-    run(&mut s, "#engine middle\nimport library.ask;\nexport ask;").unwrap();
-    framed(&mut s, "import middle.ask;\nvc.log(ask('Go?'));");
+    run(&mut s, "#engine middle\nimport library.ask;\nvar askAgain = ask;\nexport askAgain;").unwrap();
+    run(&mut s, "#engine library\nimport middle.askAgain;\nvar askThird = askAgain;\nexport askThird;").unwrap();
+    run(&mut s, "#engine middle\nimport library.askThird;\nvar askFourth = askThird;\nexport askFourth;").unwrap();
+    framed(&mut s, "import middle.askFourth;\nvc.log(askFourth('Go?'));");
     assert!(pump(&mut s).is_none(), "the run waits at the dialog");
     assert!(s.script_answer(DialogAnswer::Confirm(true)));
     assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!(["library"]));

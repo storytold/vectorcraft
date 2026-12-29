@@ -520,12 +520,12 @@ impl Interp {
         if metered {
             self.meter.fuel.set(self.fuel);
             self.meter.parsed.set(self.source_units);
-            self.meter.depth.set(self.reentry + 1);
+            self.meter.depth.set(self.reentry.saturating_add(1));
         }
         let result = f(data);
         self.can_wait.set(false);
         if metered {
-            self.settle_meter()?;
+            self.settle_meter(&result)?;
         }
         if result.is_ok()
             && let Some(id) = this.as_object()

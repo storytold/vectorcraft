@@ -162,6 +162,22 @@ fn an_import_of_all_names_declares_global_variables() {
 }
 
 #[test]
+fn a_named_import_requires_one_entry_with_the_requested_name() {
+    let entry = |name: &str| (name.to_string(), Exported::Value(Data::Number(1.0)));
+    for entries in [vec![], vec![entry("extra"), entry("value")], vec![entry("other")]] {
+        let mut importer = Realm::with_options(options(), limits());
+        importer.set_engine_links(EngineLinks {
+            export: Rc::new(|| Ok(())),
+            import: Rc::new(move |_, _| Ok(entries.clone())),
+            call: Rc::new(|_| Ok(Data::Undefined)),
+        });
+        let e = importer.run("import lib.value;").unwrap_err();
+        assert_eq!(e.kind, RunErrorKind::Internal);
+        assert_eq!(e.message, "invalid reply to a named import");
+    }
+}
+
+#[test]
 fn non_strict_imports_leave_read_only_globals_alone() {
     let (_library, mut importer) = linked("export a, b;\nvar a = 2, b = 3;");
     importer.run("Object.defineProperty(this, 'a', {value: 1});").unwrap();
@@ -202,6 +218,44 @@ fn a_thrown_value_keeps_its_kind_and_whose_text_it_is() {
     assert_eq!(thrown(3.0), authored(HostError::Syntax(String::new())));
     assert_eq!(thrown(5.0), authored(HostError::Error("TypeError: custom: m".into())));
     assert!(matches!(thrown(4.0), HostError::Type(_)), "the interpreter's own error");
+}
+
+#[test]
+fn a_thrown_symbol_reaches_the_caller_as_an_error() {
+    let (library, mut importer) = linked("export fail;");
+    {
+        let mut library = library.borrow_mut();
+        library.set_es2015(true);
+        library.run("function fail() { throw Symbol('stop'); }").unwrap();
+    }
+    let source = "import lib.fail;\nvar caught;\ntry { fail(); } catch (e) { caught = [e instanceof Error, e.name, e.message].join(); }\ncaught";
+    assert_eq!(text(importer.run(source)), "true,Error,Symbol(stop)");
+}
+
+#[test]
+fn an_exported_call_checks_its_reentry_depth_before_running() {
+    let (library, _) = linked("export f;\nvar calls = 0;\nfunction f() { return ++calls; }");
+    let mut library = library.borrow_mut();
+    library.set_limits(Limits { reentry: 2, ..limits() });
+    for depth in [2, usize::MAX] {
+        let e = library.start_call("f", vec![], 1_000, depth).unwrap_err();
+        assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Reentry), "{depth}");
+        assert!(!library.is_running(), "{depth}");
+    }
+    library.start_call("f", vec![], 1_000, 1).unwrap();
+    assert_eq!(library.advance(1_000).unwrap(), Progress::Done(JsValue::Number(1.0)));
+}
+
+#[test]
+fn an_exported_call_refuses_object_arguments_before_running() {
+    let (library, _) = linked("export f;\nvar calls = 0;\nfunction f() { ++calls; }");
+    let mut library = library.borrow_mut();
+    for arg in [Data::Array(vec![]), Data::Object(vec![])] {
+        let e = library.start_call("f", vec![arg], 1_000, 0).unwrap_err();
+        assert_eq!(e.kind, RunErrorKind::Thrown);
+        assert_eq!(e.message, "TypeError: objects cannot pass between script engines");
+    }
+    assert_eq!(library.run("calls").unwrap(), JsValue::Number(0.0));
 }
 
 /// A call that waits gets its answer, or an error the script can catch, from outside the run.

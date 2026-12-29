@@ -292,10 +292,24 @@ fn a_script_that_shares_names_between_engines_is_a_script() {
         "import library.*",
         "import library.random\nrandom(2);",
         "import BridgeTalk.version, app.name;",
+        "import File.openDialog, ExternalObject.*, library.BridgeTalk;",
+        "export BridgeTalk, ExternalObject, app;",
+        "function collect() { import File.openDialog; export BridgeTalk, ExternalObject; }",
+        "export File\n[1].map(function (n) { return n; });",
     ] {
         let r = report(src);
         assert_eq!(r.kind, Kind::Script, "{src}");
-        assert!(r.problems.is_empty() && r.features.is_empty(), "{src}: {r:?}");
+        assert!(r.problems.is_empty() && r.features.is_empty() && r.needs.is_empty(), "{src}: {r:?}");
+    }
+    let expected = report("\nFile.openDialog();");
+    for src in
+        ["import File.openDialog, File.*;\nFile.openDialog();", "export BridgeTalk, File\nFile.openDialog();", "import File.*\nFile.openDialog();"]
+    {
+        let r = report(src);
+        assert_eq!(r.kind, Kind::Script, "{src}");
+        assert_eq!(r.features, expected.features, "{src}");
+        assert_eq!(r.needs, expected.needs, "{src}");
+        assert_eq!(feature(&r, "file.dialog").unwrap().lines, [2], "{src}");
     }
 }
 

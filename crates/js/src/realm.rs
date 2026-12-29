@@ -470,7 +470,11 @@ impl Realm {
         let site = interp.throw_site.take();
         interp.error_tag = site.as_ref().map_or(UNKNOWN_SOURCE, |(code, _)| code.source.tag);
         let (line, column) = site.map_or((0, 0), |(code, pc)| code.line_column(pc));
-        interp.error_mark = interp.thrown_mark.take().filter(|_| matches!(result, Err(Abrupt::Throw(_) | Abrupt::Limit(LimitKind::Host))));
+        interp.error_mark = interp.thrown_mark.take().filter(|_| match &result {
+            Err(Abrupt::Throw(_)) => true,
+            Err(Abrupt::Limit(kind)) => *kind != LimitKind::Interrupted,
+            _ => false,
+        });
         interp.finally_marks.clear();
         interp.finally_sites.clear();
         interp.stack.clear();

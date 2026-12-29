@@ -937,6 +937,15 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     fn token(&mut self, mut t: Sig<'s>) {
         self.acc.steps = self.acc.steps.saturating_add(1);
+        // An engine statement's name list appears in token history as a semicolon.
+        if self.module_check(&t) {
+            if is(self.h[0], ";") {
+                return;
+            }
+            self.h = [None; 4];
+            self.h4 = None;
+            t = Sig { kind: T::Punct, text: ";", ..t };
+        }
         self.closed_body = None;
         // The name of a grouped value whose last `)` was read, or of a value without parentheses that
         // `t` ends, holds the value, or nothing the check follows, before `t` starts a member chain or
@@ -963,18 +972,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         self.conditional(&t);
         self.add_parameter(&t);
-        // The name after a statement's `import` is that of a script engine or a new variable.
-        let imported = t.kind == T::Ident && matches!(self.module_candidate, features::ModuleStart::Keyword { export: false });
-        let started = !consumed && !imported && t.kind == T::Ident && self.start_chain(&t);
+        let started = !consumed && t.kind == T::Ident && self.start_chain(&t);
         self.group_step(&t, started, before);
         self.paren_step(&t, before);
         self.assignment(&t, started);
         self.object_key(&t, before);
-        if !imported {
-            self.features(&t);
-        }
+        self.features(&t);
         self.newer(&t);
-        self.module_check(&t);
         self.h4 = self.h[3];
         self.h = [Some(t), self.h[0], self.h[1], self.h[2]];
     }

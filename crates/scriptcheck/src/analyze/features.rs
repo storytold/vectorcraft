@@ -926,37 +926,52 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
     }
 
-    /// `import` or `export` starting a statement outside any bracket: a module, unless a call, member
-    /// or property (`import(…)`, `export.x`, `import: 1`) follows, or the names a script shares with
-    /// another script engine (`import engine.name`, `export name, name`).
-    pub(super) fn module_check(&mut self, t: &Sig<'s>) {
+    /// Tracks module declarations and engine statements. Returns true for tokens in an engine
+    /// statement's name list.
+    pub(super) fn module_check(&mut self, t: &Sig<'s>) -> bool {
         let punct = |list: &[&str]| t.kind == T::Punct && list.contains(&t.text);
+        let top = self.depth() == 0;
+        let ident = t.kind == T::Ident;
         self.module_candidate = match std::mem::take(&mut self.module_candidate) {
-            ModuleStart::Keyword { export: true } if t.kind == T::Ident && t.text == "let" => ModuleStart::ExportLet,
-            ModuleStart::Keyword { export } if t.kind == T::Ident && !(export && DECLARES.contains(&t.text)) => ModuleStart::Name { export },
+            ModuleStart::Keyword { export: true } if t.word("let") => ModuleStart::ExportLet,
+            ModuleStart::Keyword { export } if ident && !(export && DECLARES.contains(&t.text)) => ModuleStart::Name { export },
             ModuleStart::Keyword { .. } if !punct(&["(", ".", "=", ":", ",", ")"]) => {
-                self.module = true;
+                self.module |= top;
                 ModuleStart::None
             }
-            ModuleStart::ExportLet if t.kind == T::Ident || punct(&["[", "{"]) => {
-                self.module = true;
+            ModuleStart::ExportLet if ident || punct(&["[", "{"]) => {
+                self.module |= top;
                 ModuleStart::None
             }
-            ModuleStart::Name { export } if !punct(if export { &[",", ";"] } else { &["."] }) && !(export && t.nl) => {
-                self.module = true;
+            ModuleStart::Name { export: true } | ModuleStart::ExportLet if t.is(",") => ModuleStart::ExportNext,
+            ModuleStart::ExportNext if ident => ModuleStart::Name { export: true },
+            ModuleStart::Name { export: false } if t.is(".") => ModuleStart::Dot,
+            ModuleStart::Name { export: false } => {
+                self.module |= top;
                 ModuleStart::None
             }
-            ModuleStart::Name { export: false } => ModuleStart::Dot,
-            ModuleStart::Dot => ModuleStart::Imported,
-            ModuleStart::Imported if punct(&[","]) => ModuleStart::Keyword { export: false },
-            ModuleStart::Keyword { .. } | ModuleStart::Name { .. } | ModuleStart::ExportLet | ModuleStart::Imported | ModuleStart::None => {
+            ModuleStart::Name { export: true } if !t.nl && !punct(&[";", "}"]) => {
+                self.module |= top;
                 ModuleStart::None
             }
+            ModuleStart::Dot if ident || t.is("*") => ModuleStart::Imported,
+            ModuleStart::Imported if t.is(",") => ModuleStart::Keyword { export: false },
+            ModuleStart::Keyword { .. }
+            | ModuleStart::Name { export: true }
+            | ModuleStart::ExportLet
+            | ModuleStart::ExportNext
+            | ModuleStart::Dot
+            | ModuleStart::Imported
+            | ModuleStart::None => ModuleStart::None,
         };
-        let starts = self.h[0].is_none() || t.nl || is(self.h[0], ";") || is(self.h[0], "}");
-        if t.kind == T::Ident && matches!(t.text, "import" | "export") && self.depth() == 0 && !member_mark(self.h[0]) && starts {
+        if !matches!(self.module_candidate, ModuleStart::None) {
+            return true;
+        }
+        let starts = t.stmt || (top && (self.h[0].is_none() || t.nl || is(self.h[0], ";") || is(self.h[0], "}")));
+        if ident && matches!(t.text, "import" | "export") && !member_mark(self.h[0]) && starts {
             self.module_candidate = ModuleStart::Keyword { export: t.text == "export" };
         }
+        false
     }
 }
 
@@ -974,6 +989,8 @@ pub(super) enum ModuleStart {
     Name { export: bool },
     /// `export let`, which needs the next token to tell whether it starts a declaration.
     ExportLet,
+    /// The comma before another exported name.
+    ExportNext,
     /// The `.` after the name of a script engine.
     Dot,
     /// The name imported from a script engine, or `*`.

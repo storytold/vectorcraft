@@ -8355,9 +8355,10 @@ vc.log(version, random(6));
   `$.engineName` is its own engine's, and the palettes it shows belong to that engine.
 - Objects do not pass between engines. Importing an exported object, giving an object to an imported function and
   returning an object from one throw a `TypeError`. Pass `toSource()` text and read it with `eval`.
-- A primitive value a function throws reaches the caller unchanged. A `TypeError`, `RangeError`, `SyntaxError` or `Error`
-  reaches it as a new error of the same type and message, and any other error as an `Error` with its name in the
-  message. Uncaught, the error is reported at its place in the exporting script.
+- A thrown symbol reaches the caller as an `Error` with its description in the message. Other thrown primitives reach
+  the caller unchanged. A `TypeError`, `RangeError`, `SyntaxError` or `Error` reaches it as a new error of the same
+  type and message, and any other error as an `Error` with its name in the message. An unpaired surrogate in an error
+  message becomes U+FFFD. An uncaught error is reported at its place in the exporting script.
 - An imported function may open a dialog or call `$.sleep` when the script's own code calls it. In a callback of a
   built-in function, such as `sort`, it is held to the rules for callbacks.
 - An engine that is running already cannot be imported from or called: a script cannot import from its own engine, and

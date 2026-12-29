@@ -26,6 +26,7 @@ pub const MAX_EXPORTS: usize = 4096;
 pub enum Exported {
     /// A value that is not an object.
     Value(Data),
+    /// The importer gets a wrapper that calls the exporting engine by name.
     Function,
     /// An object, a Symbol or a property with a getter, none of which passes between engines.
     Refused,
@@ -36,6 +37,7 @@ pub enum Exported {
 /// and the count with what the call parsed.
 #[derive(Debug, Default)]
 pub struct CallMeter {
+    /// The fuel remaining in the run, updated by the host after the call.
     pub fuel: Cell<u64>,
     /// [`Realm::source_parsed`].
     pub parsed: Cell<usize>,
@@ -46,10 +48,13 @@ pub struct CallMeter {
 /// A call to a function another engine exports.
 #[derive(Clone, Debug)]
 pub struct EngineCall {
+    /// The name of the exporting engine.
     pub engine: Rc<str>,
+    /// The exported name to look up when the call runs.
     pub name: Rc<str>,
     /// The arguments, none of them an object.
     pub args: Vec<Data>,
+    /// The run's shared fuel, source count, and nesting depth.
     pub meter: Rc<CallMeter>,
 }
 
@@ -62,8 +67,13 @@ type Call = Rc<dyn Fn(EngineCall) -> Result<Data, HostError>>;
 /// How a realm reaches the host's other engines.
 #[derive(Clone)]
 pub struct EngineLinks {
+    /// Checks permission for each name when an `export` statement runs.
     pub export: MayExport,
+    /// Looks up exports when an `import` statement runs. A named lookup returns one entry with
+    /// that name. A wildcard lookup receives `None` and returns all exports with values.
     pub import: Import,
+    /// Runs when an imported function is called. It may return [`HostError::Wait`] while the
+    /// calling realm's [`Realm::wait_flag`] is set.
     pub call: Call,
 }
 
@@ -104,11 +114,16 @@ impl Realm {
     /// carry on. The run gets `fuel`, whatever [`Realm::limits`] says, and keeps the count of the
     /// source parsed ([`Realm::set_source_parsed`]) and the rejections noted since
     /// [`Realm::join_run`]. With a `depth` above 0 it counts that many nested runs under it, and none
-    /// of its host functions can wait. A built-in function or a proxy runs here, for at most
+    /// of its host functions can wait. A depth at or above the re-entry limit ends the call
+    /// with [`LimitKind::Reentry`]. A built-in function or a proxy runs here, for at most
     /// [`Realm::set_unbroken_fuel`].
     pub fn start_call(&mut self, name: &str, args: Vec<Data>, fuel: u64, depth: usize) -> Result<(), RunError> {
         self.end();
         self.interp.called = true;
+        if depth >= self.limits().reentry {
+            self.interp.fuel = fuel;
+            return self.outcome(Err(Abrupt::Limit(LimitKind::Reentry))).map(drop);
+        }
         self.reset_run()?;
         let cap = if depth == 0 { fuel.min(self.unbroken_fuel) } else { fuel };
         let interp = &mut self.interp;

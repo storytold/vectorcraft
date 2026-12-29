@@ -13,6 +13,7 @@
 //! be called or imported from.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use serde_json::Value;
@@ -25,6 +26,7 @@ use crate::Session;
 
 /// The most unhandled rejections a run's report lists.
 const MAX_REJECTIONS: usize = 20;
+const MAX_ALIAS_HOPS: usize = 1_000;
 
 const EXPORT_NEEDS_ENGINE: &str = "export: only a script in a named engine exports names; name the engine with #targetengine";
 
@@ -163,17 +165,23 @@ fn import_names(host: &Host, engine: &str, name: Option<&str>) -> Result<Vec<(St
 /// The engine and the name of the function that `name` of `engine` calls: a function an engine
 /// imported and exports again is called where it was made, so it can wait there. The code of the
 /// engines passed through counts for the run's kept grants.
-fn resolve(host: &Host, engine: Rc<str>, name: Rc<str>) -> (Rc<str>, Rc<str>) {
+fn resolve(host: &Host, engine: Rc<str>, name: Rc<str>) -> Result<(Rc<str>, Rc<str>), HostError> {
     with_engines(&host.session.borrow().script_engines, |engines| {
         let (mut engine, mut name) = (engine, name);
-        for _ in 0..engines.len() {
-            let Some(found) = engines.iter().find(|e| *e.name == *engine) else { break };
-            let Some(next) = found.realm.as_ref().and_then(|r| r.imported_from(&name)) else { break };
+        let mut visited = HashSet::new();
+        loop {
+            let Some(found) = engines.iter().find(|e| *e.name == *engine) else { return Ok((engine, name)) };
+            let Some(next) = found.realm.as_ref().and_then(|r| r.imported_from(&name)) else { return Ok((engine, name)) };
+            if visited.len() == MAX_ALIAS_HOPS {
+                return Err(HostError::Error(format!("a script engine's exported function follows too many aliases (limit {MAX_ALIAS_HOPS})")));
+            }
+            if !visited.insert((engine, name)) {
+                return Err(HostError::Error("a script engine's exported function refers back to itself".into()));
+            }
             let maps = found.maps.borrow();
             host.disk.borrow_mut().saw_engine_code(&maps.code, maps.code_full);
             (engine, name) = next;
         }
-        (engine, name)
     })
 }
 
@@ -296,16 +304,15 @@ fn at_place(host: &Host, realm: &Realm, e: &RunError, error: HostError) -> HostE
 
 /// The host error that ends the caller's run as `e` ended the run in `realm`.
 fn ending_error(host: &Host, e: RunError, realm: Option<&Realm>) -> HostError {
-    match e.kind {
-        RunErrorKind::Limit(LimitKind::Host) => {
-            let error = HostError::Abort(e.message.clone());
-            match realm {
-                Some(realm) => at_place(host, realm, &e, error),
-                None => error,
-            }
-        }
+    let error = match e.kind {
+        RunErrorKind::Limit(LimitKind::Interrupted) => return HostError::Limit(LimitKind::Interrupted),
+        RunErrorKind::Limit(LimitKind::Host) => HostError::Abort(e.message.clone()),
         RunErrorKind::Limit(kind) => HostError::Limit(kind),
-        RunErrorKind::Syntax | RunErrorKind::Thrown | RunErrorKind::Internal => HostError::Abort(e.message),
+        RunErrorKind::Syntax | RunErrorKind::Thrown | RunErrorKind::Internal => return HostError::Abort(e.message),
+    };
+    match realm {
+        Some(realm) => at_place(host, realm, &e, error),
+        None => error,
     }
 }
 
@@ -313,7 +320,7 @@ fn ending_error(host: &Host, e: RunError, realm: Option<&Realm>) -> HostError {
 /// call's meter.
 fn run_nested(host: &Rc<Host>, c: EngineCall) -> Result<Data, HostError> {
     let EngineCall { engine, name, args, meter } = c;
-    let (engine, name) = resolve(host, engine, name);
+    let (engine, name) = resolve(host, engine, name)?;
     let (mut realm, view) = enter(host, &engine)?;
     realm.set_source_parsed(meter.parsed.get());
     let started = realm.start_call(&name, args, meter.fuel.get(), meter.depth.get());
@@ -383,7 +390,10 @@ pub(super) fn advance(host: &Rc<Host>, realm: &mut Realm, callers: &mut Vec<Call
 /// it started, inside.
 fn begin(host: &Rc<Host>, realm: &mut Realm, callers: &mut Vec<Caller>, call: EngineCall) -> Result<Result<(), RunError>, RunError> {
     let EngineCall { engine, name, args, .. } = call;
-    let (engine, name) = resolve(host, engine, name);
+    let (engine, name) = match resolve(host, engine, name) {
+        Ok(target) => target,
+        Err(e) => return realm.answer_error(e).map(Ok),
+    };
     match enter(host, &engine) {
         Err(e) => realm.answer_error(e).map(Ok),
         Ok((callee, view)) => {

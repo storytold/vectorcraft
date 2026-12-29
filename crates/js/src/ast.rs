@@ -479,6 +479,7 @@ pub enum Stmt {
 /// One item of an `import engine.name;` statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineImport {
+    /// The name of the engine to import from.
     pub engine: Name,
     /// The exported name, which the import declares as a variable; `None` for `engine.*`.
     pub name: Option<Name>,

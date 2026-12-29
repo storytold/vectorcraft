@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::{Abrupt, ErrorType, Interp, JsResult, internal};
 use crate::engines::{EngineCall, EngineLinks, Exported, MAX_EXPORTS};
 use crate::heap::{Env, Key, OBJECT_BYTES, Prop, key, string_bytes};
-use crate::host::{ArgRead, Data, HostFunction};
+use crate::host::{ArgRead, Data, HostError, HostFunction};
 use crate::value::Value;
 
 const NO_ENGINES: &str = "this script cannot use other script engines";
@@ -40,8 +40,12 @@ impl Interp {
 
     pub(super) fn op_engine_import(&mut self, engine: u32, name: u32) -> JsResult<()> {
         let (engine, name) = (self.name(engine)?, self.name(name)?);
-        let Some((name, exported)) = self.imported(&engine, Some(&name))?.pop() else { return internal("an import without a value") };
-        let v = self.import_value(&engine, &name, exported)?;
+        let mut entries = self.imported(&engine, Some(&name))?.into_iter();
+        let Some((imported, exported)) = entries.next() else { return internal("invalid reply to a named import") };
+        if entries.next().is_some() || !imported.encode_utf16().eq(name.iter().copied()) {
+            return internal("invalid reply to a named import");
+        }
+        let v = self.import_value(&engine, &imported, exported)?;
         self.push(v)
     }
 
@@ -133,6 +137,9 @@ impl Interp {
         let Some(f) = self.exported_value(name).flatten().filter(|f| self.is_callable(f)) else {
             return Err(self.type_error(&format!("the engine exports no function named {name}")));
         };
+        if args.iter().any(|arg| matches!(arg, Data::Array(_) | Data::Object(_))) {
+            return Err(self.type_error("objects cannot pass between script engines"));
+        }
         let args = args.into_iter().map(|d| self.write_data(d, 0, false)).collect::<JsResult<Vec<Value>>>()?;
         if let Some(v) = self.start_call(f, Value::Undefined, args)? {
             self.end_with(v);
@@ -151,11 +158,21 @@ impl Interp {
         self.push(thrown)
     }
 
-    /// Takes the fuel the call to another engine left and counts the source it parsed, and ends the
-    /// run when it left no fuel.
-    pub(crate) fn settle_meter(&mut self) -> JsResult<()> {
+    /// Takes the call's fuel and source count. If it used all the fuel, the run ends with the
+    /// call's limit or with the fuel limit.
+    pub(crate) fn settle_meter(&mut self, result: &Result<Data, HostError>) -> JsResult<()> {
         self.source_units = self.meter.parsed.get().max(self.source_units);
         self.fuel = self.meter.fuel.get().min(self.fuel);
-        if self.fuel == 0 { Err(Abrupt::Limit(crate::LimitKind::Fuel)) } else { Ok(()) }
+        if self.fuel != 0 {
+            return Ok(());
+        }
+        let mut error = result.as_ref().err();
+        while let Some(HostError::Marked { error: inner, .. } | HostError::Authored(inner)) = error {
+            error = Some(inner.as_ref());
+        }
+        if matches!(error, Some(HostError::Limit(_) | HostError::Abort(_))) {
+            return Ok(());
+        }
+        Err(Abrupt::Limit(crate::LimitKind::Fuel))
     }
 }
