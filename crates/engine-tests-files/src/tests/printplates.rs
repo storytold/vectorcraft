@@ -741,7 +741,7 @@ fn red_to(to: Value) -> Value {
 /// Checks that running `expand` with `p` on the selection leaves the plates and, within `levels`, the
 /// colors on the canvas as they are, and gives its answer.
 fn check_expanded(s: &mut Session, what: &str, (expand, p): (&str, Value), levels: i32) -> Value {
-    const AT: [(u32, u32); 6] = [(30, 100), (60, 95), (99, 60), (110, 130), (140, 105), (170, 100)];
+    const AT: [(u32, u32); 6] = [(30, 100), (60, 95), (99, 60), (110, 130), (140, 105), (170, 90)];
     let look = |s: &mut Session| -> (Vec<[i32; 6]>, Vec<[u8; 4]>) {
         let plates = TWO_INKS.map(|ink| {
             let drawn = plate_among(s, &TWO_INKS, "pdf", ink, "medium").0;
