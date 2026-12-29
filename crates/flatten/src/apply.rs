@@ -162,7 +162,7 @@ pub struct Flat {
     pub(super) regions: Regions,
     /// Where its image goes, and the image (once rendered).
     pub(super) area: Option<Area>,
-    raster: Option<Raster>,
+    pub(super) raster: Option<Raster>,
     /// The parts of its art that change: regions where transparency or blending shows, those that lose
     /// a spot ink, those that a knockout erases and what the image takes in. Left empty by a plan that
     /// renders nothing.

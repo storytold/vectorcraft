@@ -105,7 +105,7 @@ fn is_faded_image(d: &Document, n: &Node) -> bool {
 /// `clear` for `n`. The members of a compound path only shape it. True too when the steps of blends hold
 /// more than `left` objects ([`any_drawn_member`]).
 fn any_drawn(n: &Node, clear: Clear, counts: &dyn Fn(&Node, Clear) -> bool, left: &Cell<usize>) -> bool {
-    if !n.visible || n.is_guide() || !clear.counts(n.opacity) {
+    if !n.visible || n.is_guide() || n.is_template() || !clear.counts(n.opacity) {
         return false;
     }
     let inside = clear.inside(n);
@@ -155,7 +155,6 @@ fn note_patterns(n: &Node, clear: Clear, names: &mut Vec<String>) {
         }
     };
     stored_items(n).filter(|i| effects::paints(i) && clear.counts(i.opacity())).for_each(|i| note(i.paint()));
-    n.extras().colorize.as_deref().into_iter().for_each(&mut note);
     if let NodeKind::Text(t) = &n.kind {
         for style in t.runs.iter().map(|r| &r.style) {
             note(&style.fill);
@@ -168,8 +167,9 @@ fn note_patterns(n: &Node, clear: Clear, names: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::Point;
     use serde_json::json;
-    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, CharStyle, LayerColor, TextObject};
 
     use super::*;
     use crate::{Affine, Appearance, Color, FillLayer, FlattenOptions, ImageBlob, ImageObject, Knockout, NodeId, Rect, shapes};
@@ -408,7 +408,27 @@ mod tests {
         let exhausted = |left| any_drawn(&hidden_key, Clear::Unseen, &|_, _| false, &Cell::new(left));
         assert!(exhausted(0));
         assert!(!exhausted(MAX_STEP_NODES));
+        let layer = |template: bool| {
+            let mut layer = Node::layer(NodeId(9009), "Art", LayerColor::Preset(0));
+            layer.children_mut().unwrap().push(Arc::new(path.clone()));
+            if let NodeKind::Layer { template: on, .. } = &mut layer.kind {
+                *on = template;
+            }
+            layer
+        };
+        let typed = |style: CharStyle, type_path: Option<Appearance>| {
+            let mut text = TextObject::point(Point::ZERO, "A", style);
+            text.type_path_paint = type_path.map(Box::new);
+            Node::new(NodeId(9010), NodeKind::Text(Box::new(text)))
+        };
+        let characters = |stroke_width: f64| CharStyle { fill: Paint::None, stroke: paint("1"), stroke_width, ..Default::default() };
         for (what, n, found) in [
+            ("a layer", layer(false), true),
+            ("a template layer", layer(true), false),
+            ("a character fill", typed(CharStyle { fill: paint("1"), ..Default::default() }, None), true),
+            ("a character stroke", typed(characters(1.0), None), true),
+            ("a character stroke without weight", typed(characters(0.0), None), false),
+            ("a type path's fill", typed(CharStyle::default(), Some(Appearance::basic(paint("1"), Paint::None, 0.0))), true),
             ("a fill in a group", Node::group(NodeId(9007), vec![Arc::new(path)]), true),
             ("a stroke", stroked(1.0), true),
             ("a stroke without weight", stroked(0.0), false),
