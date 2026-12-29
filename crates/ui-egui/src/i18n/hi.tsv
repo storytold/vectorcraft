@@ -8272,7 +8272,7 @@ liquify-list-end	{0}, {1}	{0} और {1}
 @msg	give at least one of clip, invert, disabled, linked	कम से कम एक क्लिप, उलटा, विकलांग, लिंक्ड देना
 @msg	give both `start` and `end` [x, y] (or neither)	`start` और `end` दोनों [x, y] दें (या दोनों न दें)
 @msg	give color, none, swatch or gradient	color, none, swatch या gradient दें
-@msg	give color, none, swatch, gradient or opacity	color, none, swatch, gradient या opacity दें
+@msg	give color, none, swatch, gradient, pattern or opacity	color, none, swatch, gradient, pattern या opacity दें
 @msg	give corners of the path: anchors between two straight sides	पाथ के कोने: दो सीधे पक्षों के बीच एंकर
 @msg	give corners of the path: anchors where its sides meet at an angle	पाथ के कोने: एंकर जहां इसके पक्ष एक कोण पर मिलते हैं
 @msg	give dataBase64	dataBase64 दें
