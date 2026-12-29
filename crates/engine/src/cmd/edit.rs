@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, SymbolBoxes, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -778,6 +778,9 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     let settled = match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
+                if by_tool {
+                    s.mark_pen_endpoint(&cmd);
+                }
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     s.note_settled_warning(w);
                 }
@@ -1298,8 +1301,13 @@ pub(crate) fn no_symbol_part(s: &Session) -> std::result::Result<(), String> {
 pub(crate) fn selected_roots_to_transform(s: &Session) -> Result<Vec<NodeId>> {
     refuse_symbol_part(s)?;
     let st = s.doc()?;
-    let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
-    Ok(roots_placed(&st.doc, ids, &paths, |_, _| true))
+    Ok(transform_roots(&st.doc, &st.selection))
+}
+
+/// Returns the selected transform roots in paint order, without checking for a selected symbol part.
+pub(crate) fn transform_roots(doc: &Document, selection: &Selection) -> Vec<NodeId> {
+    let (ids, paths) = placed_in_paint_order(doc, &selection.objects);
+    roots_placed(doc, ids, &paths, |_, _| true)
 }
 
 /// Shape Pathfinder can replace selected members of a Repeater's compound boundary in place.

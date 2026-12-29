@@ -1016,6 +1016,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
                 overprint,
                 source_inks: _,
                 mesh_inks: _,
+                mesh_source: _,
                 plate_source: _,
                 darkened: _,
                 open: _,
