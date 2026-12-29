@@ -28,3 +28,5 @@ craft-image-codecs = { workspace = true }
 vectorcraft-doc = { workspace = true, features = ["image-room"] }
 # The tests lay type out in the bundled fonts (the workspace leaves turning them on to the engine).
 vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }
+# A file on disk for the reader to open. Already in Cargo.lock.
+tempfile = "3"

@@ -210,6 +210,104 @@ fn flattening_outlines_the_strokes_of_a_linked_file_without_transparency() {
     assert_looks_like(&s, &before, "strokes");
 }
 
+/// The stroke of a group around a placed document goes around the other members alone, also when the art
+/// of the file takes its place.
+#[test]
+fn a_painted_group_keeps_its_look_when_a_placed_document_in_it_becomes_art() {
+    let _g = settings_lock();
+    let dir = Folder::new("placed-in-painted-group");
+    let src = dir.file("frame.vectorcraft");
+    source(&src, "placed-in-painted-group", |d| vec![frame(d)]);
+    for (command, params) in [("links.embed", json!({})), (FLATTEN, json!({"strokesToOutlines": true}))] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.edit("Paint a group", |d, _| {
+            let layer = d.layers[0].id;
+            let beside = filled(d, Rect::new(20.0, 20.0, 60.0, 60.0), solid(BLUE));
+            let placed = d.remove(id).expect("the placed document");
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(beside), placed]);
+            // Wider than the stroke of the file's frame.
+            group.appearance = Appearance::basic(Paint::None, solid(BLUE), 16.0).into();
+            d.insert(Some(layer), 0, group).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let (before, start) = (picture(&s), steps(&s));
+        let mut p = params.clone();
+        p["ids"] = json!([id.0]);
+        s.execute(command, &p).unwrap();
+        assert_eq!((tally(doc(&s)).placed, steps(&s)), (0, start + 1), "{command}");
+        assert_looks_like(&s, &before, command);
+    }
+}
+
+/// A symbol whose art holds a placed document in a painted group looks the same after Embed. Instances of a
+/// dynamic symbol can change the group's stroke, so there it stays, and a warning tells of it.
+#[test]
+fn embedding_a_placed_document_in_a_symbol_keeps_the_look_of_a_painted_group() {
+    let _g = settings_lock();
+    let dir = Folder::new("placed-in-painted-symbol");
+    let src = dir.file("frame.vectorcraft");
+    source(&src, "placed-in-painted-symbol", |d| vec![frame(d)]);
+    for dynamic in [false, true] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.edit("Make a symbol", |d, _| {
+            let layer = d.layers[0].id;
+            let beside = filled(d, Rect::new(20.0, 20.0, 60.0, 60.0), solid(BLUE));
+            let placed = d.remove(id).unwrap();
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(beside), placed]);
+            group.appearance = Appearance::basic(Paint::None, solid(BLUE), 16.0).into();
+            d.symbols.push(Symbol { dynamic, name: "Card".into(), art: Arc::new(group) });
+            let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+            d.insert(Some(layer), 0, shown)?;
+            Ok(())
+        })
+        .unwrap();
+        let before = picture(&s);
+        let reply = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(reply["embedded"], json!([id.0]), "{reply}");
+        let warned = reply["warnings"].as_array().is_some_and(|all| all.contains(&json!(vectorcraft_flatten::own_paint::PAINTED_OVER)));
+        assert_eq!(warned, dynamic, "{reply}");
+        if !dynamic {
+            assert_looks_like(&s, &before, "symbol");
+        }
+    }
+}
+
+/// The region of a clipping path is the placed document's frame before and after Embed.
+#[test]
+fn embedding_a_placed_clipping_path_keeps_the_group_paint() {
+    let _g = settings_lock();
+    let dir = Folder::new("placed-clipping-path");
+    let src = dir.file("frame.vectorcraft");
+    source(&src, "placed-clipping-path", |d| vec![frame(d)]);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let group = s
+        .edit("Paint a clipping group", |d, _| {
+            let layer = d.layers[0].id;
+            let art = filled(d, Rect::new(180.0, 130.0, 240.0, 190.0), solid(RED));
+            let mut placed = d.remove(id).unwrap();
+            Arc::make_mut(&mut placed).set_clipping_path(true);
+            let mut group = Node::group(d.alloc_id(), vec![placed, Arc::new(art)]);
+            group.set_clips(true);
+            group.appearance = Appearance::basic(Paint::None, solid(BLUE), 16.0).into();
+            group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 4}), visible: true });
+            let id = group.id;
+            d.insert(Some(layer), 0, group)?;
+            Ok(id)
+        })
+        .unwrap();
+
+    let reply = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(reply["embedded"], json!([id.0]));
+    assert_eq!(tally(doc(&s)).placed, 0);
+    let group = doc(&s).node(group).unwrap();
+    assert!(group.appearance.stroke().is_some());
+    assert!(group.clipping_path().is_some());
+}
+
 /// The file's own brush draws the stroke that is outlined, not a brush of the document's with its
 /// name.
 #[test]
