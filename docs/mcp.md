@@ -15178,11 +15178,12 @@ blend mode or that a raster effect changes, but the command looks only at the se
 taken into account: an object that overprints in a group with it counts as showing the art below that group, so a trap on it can be left out. The live effect doesn't tell apart what a group with opacity or a blend mode
 holds: an object in it counts as see-through to the others in it as well, so a trap on it can be left out where the object hides more of that ink. In PDF/A-2
 files, which are written without overprint mode 1, a trap still replaces the process inks it doesn't have.
-A trap of or into a gradient only adds ink too, read where the trap lies. A gradient replaces each ink that one of its stops has all
-along it, so where the trap would lower an ink, it is a gradient instead of a solid color where needed, and its stops have the most of
-each ink that the trap and the color or gradient below have. Between two gradients, and where the ink amounts below are not known or
-the art below shows through, it leaves that ink out, and it always leaves out a spot ink that it would lower. A gradient that mixes
-RGB or Lab colors, or that is Perceptual or mixed around the hue wheel, spreads with its own colors. These traps do not keep clear of
+A trap of or into a gradient is made only where it adds an ink along the edge. An ink that one stop of an overprinting gradient has
+replaces the same ink below all along the gradient. Between a gradient and a solid color, a trap that has less of an ink than the color
+or a stop of the gradient that it lies on is therefore a gradient too, also when a solid color spreads: its stops have the most of
+each ink that either has. Between two gradients, and where the ink amounts below are not known or the art below shows through, the trap
+leaves out an ink that it would lower at a point along the edge, and it always leaves out such a spot ink. A gradient that has RGB or
+Lab stops, or that is Perceptual or mixed around the hue wheel, spreads with its own colors. These traps do not keep clear of
 objects below the one they lie on. When the command finds no
 other edge, it fails with "no edges of different colours meet".
 
