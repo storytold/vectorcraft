@@ -175,7 +175,8 @@ fn replaying_a_type_path_restoration_with_new_art_keeps_the_selection_if_the_fra
     assert!(s.doc().unwrap().selection.new_art.contains(&frame));
     let steps = s.journal.since(start).to_vec();
 
-    s.execute("type.convertToPointType", &json!({"ids": [frame.0]})).unwrap();
+    // The frame is selected: named in `ids`, new art on a locked artboard is refused.
+    s.execute("type.convertToPointType", &json!({})).unwrap();
     s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
     let before = s.doc().unwrap().selection.clone();
     for (command, params) in steps {
