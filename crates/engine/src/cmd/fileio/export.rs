@@ -1151,6 +1151,21 @@ fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_rast
     if prepare_raster_effects { raster_art_over_any(doc, regions) } else { Cow::Owned(art_over_any(doc, regions)) }
 }
 
+/// The parts of `regions` in the box of the clipping path `clip`. `None` when its stored shape does not
+/// give that box: for type, a group or a live object, and for a path with effects, which can reshape it.
+fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Rect]) -> Option<Vec<craft_geom::Rect>> {
+    let mut plain = true;
+    clip.walk(&mut |n| {
+        let look = &n.appearance;
+        plain &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && look.effects.is_empty()
+            && look.items.iter().all(|i| i.effects().is_empty());
+    });
+    let shape = clip.visual_bounds_with(symbols).filter(|_| plain)?;
+    let meets = |r: &&craft_geom::Rect| shape.x0 <= r.x1 && r.x0 <= shape.x1 && shape.y0 <= r.y1 && r.y0 <= shape.y1;
+    Some(regions.iter().filter(meets).map(|r| r.intersect(shape)).collect())
+}
+
 /// Keep artwork that reaches any requested export region.
 fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut vectorcraft_render::Renderer, crop: ArtboardCrop) -> Document {
     fn reaches(
@@ -1197,6 +1212,9 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             let skipped = if clip.is_some() { 0 } else { n.children().map_or(0, Vec::len).saturating_sub(n.editing_children().len()) };
             let mut container = Node::clone(n);
             let children = container.children_mut()?;
+            // A clip group shows its members inside its clipping path only.
+            let inside = clip.and_then(|at| clipped_regions(children.get(at)?, symbols, regions));
+            let regions = inside.as_deref().unwrap_or(regions);
             *children = children
                 .iter()
                 .enumerate()

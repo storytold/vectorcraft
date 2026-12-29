@@ -1926,7 +1926,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         return Some(m);
     }
     if let Some(g) = placed_symbol(out, n) {
-        return Some(walk(out, &g, report).unwrap_or(g));
+        return Some(report.in_instance(n.id, |report| walk(out, &g, report)).unwrap_or(g));
     }
     let below = below_only(n);
     // The object's own Rasterize effect, last of its raster effects, makes one image of all its fills and
@@ -2564,7 +2564,8 @@ pub fn export_pdf_with_report(
 /// those of objects on the pages, and those in the symbols and patterns that the pages of `written`
 /// use. `written` is `doc` with its raster effects as images. An image that staging made for a symbol
 /// or pattern can be drawn into another image, so it counts when the pages of `doc` use that symbol or
-/// pattern. An object outside the trees of `doc`, such as one in a placed file, counts wherever it is.
+/// pattern. An image made for a symbol instance that has raster effects of its own counts when the pages
+/// show the instance. An object that is not in the trees of `doc` counts wherever it is.
 fn keep_written_reductions(
     report: &mut FlattenReport,
     doc: &Document,
@@ -2577,7 +2578,13 @@ fn keep_written_reductions(
     // The pages write the objects within 1 pt of their area.
     let pages: Vec<Rect> = vectorcraft_pdf::page_art_areas(written, opts)?.iter().map(|r| r.inflate(1.0, 1.0)).collect();
     let (before, after) = (OnceCell::new(), OnceCell::new());
-    let art_before = || before.get_or_init(|| shown_art(&pdf_art(&doc.with_placed_art(), &opts.settings), &pages, hidden));
+    let art_before = || {
+        before.get_or_init(|| {
+            // Flattening mounts the files that brushes place, too.
+            let scoped = vectorcraft_brush::with_placed_brushes(doc);
+            shown_art(&pdf_art(&scoped.with_placed_art(), &opts.settings), &pages, hidden)
+        })
+    };
     let art_after = || after.get_or_init(|| shown_art(&pdf_art(written, &opts.settings), &pages, hidden));
     let (used_before, used_after) = (OnceCell::new(), OnceCell::new());
     let (in_layers, on_pages) = (OnceCell::new(), OnceCell::new());
