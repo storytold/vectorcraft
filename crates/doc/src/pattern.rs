@@ -2810,6 +2810,20 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             let clip = mask.clip_measured();
             clip.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, blank_type, interrupted)))
         }
+        // The region of an overlap is measured outside this walk. The layouts and the live art in it are
+        // charged first, and the region is not measured when their work is refused.
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
+            if count.charge_layout.is_some() && crate::split_clipping_path(children).is_some_and(|(c, _)| c.holds_clip_overlap()) =>
+        {
+            let (mask, _) = crate::split_clipping_path(children)?;
+            let stopped = Cell::new(false);
+            let estimate = overlap_member_bounds(mask, m, count, blank_type, &stopped);
+            if stopped.get() {
+                interrupted.set(true);
+                return estimate.filter(|_| m == Affine::IDENTITY);
+            }
+            own_node_bounds(n, m, blank_type)
+        }
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } => n
             .editing_children()
             .iter()
@@ -2827,17 +2841,38 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             });
             craft_geom::union_opt(children, spine)
         }
-        _ => {
-            if let Some(blank) = blank_type {
-                return crate::live::envelope_content_geometry(n, m, blank);
-            }
-            if m == Affine::IDENTITY {
-                return n.geometric_bounds();
-            }
-            let mut c = (**n).clone();
-            c.transform(m, false);
-            c.geometric_bounds()
-        }
+        _ => own_node_bounds(n, m, blank_type),
+    }
+}
+
+/// The bounds of `n` in `m` as [`measured_node_bounds`] gives them for art that it does not walk into.
+fn own_node_bounds(n: &Arc<Node>, m: Affine, blank_type: Option<bool>) -> Option<Rect> {
+    if let Some(blank) = blank_type {
+        return crate::live::envelope_content_geometry(n, m, blank);
+    }
+    if m == Affine::IDENTITY {
+        return n.geometric_bounds();
+    }
+    let mut c = (**n).clone();
+    c.transform(m, false);
+    c.geometric_bounds()
+}
+
+/// An estimate of the box of the region of `clip`, a clipping path that clips to an overlap or holds
+/// one ([`Node::holds_clip_overlap`]), from the boxes that the walk of `count` measures its members by.
+/// Every member is measured, so `interrupted` is set when the work of any of them is refused. A member
+/// without a box does not limit the overlap, as the measurement of it can have stopped.
+fn overlap_member_bounds(clip: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>, interrupted: &Cell<bool>) -> Option<Rect> {
+    if !clip.holds_clip_overlap() {
+        let alone = Node::new(clip.id, NodeKind::Group { children: vec![clip.clone()], clip: true });
+        return measured_node_bounds(&Arc::new(alone), m, count, blank_type, interrupted);
+    }
+    let members: Vec<Rect> = clip.clip_members().filter_map(|c| overlap_member_bounds(c, m, count, blank_type, interrupted)).collect();
+    if clip.clips_by_overlap() {
+        let (first, rest) = members.split_first()?;
+        rest.iter().try_fold(*first, |acc, b| crate::node::shared_box(acc, *b))
+    } else {
+        members.into_iter().reduce(|a, b| a.union(b))
     }
 }
 
@@ -5983,6 +6018,50 @@ mod tests {
             assert_eq!(clamped_grid_reach(clip, 0.0, 1.0, &count, &mut ReachMemo::default()), 0.0, "{place}");
         }
         assert!(!interrupted.get());
+    }
+
+    /// The layouts in the overlap that a clip group clips to are charged to the walk that measures the
+    /// group. A refused charge interrupts it, before a Grid makes placements in a walk that then stops.
+    /// Enough allowance leaves the box of the overlap.
+    #[test]
+    fn measuring_a_clip_group_charges_for_the_layouts_in_its_overlap() {
+        let clip_of = |kind: RepeatSpec, nested: bool| {
+            let repeat = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(kind)));
+            let mut overlap = Node::group(NodeId(4), vec![repeat, sq(10.0, 0.0, 15.0)]);
+            overlap.extras_mut().clip_intersect = true;
+            // This effect keeps the box on the plain geometry when another test registers a region.
+            overlap.appearance.effects.push(crate::Effect { id: "test.plain".into(), params: serde_json::json!({}), visible: true });
+            let mask = if nested { Node::group(NodeId(6), vec![Arc::new(overlap)]) } else { overlap };
+            Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(mask), sq(0.0, 0.0, 400.0)], clip: true }))
+        };
+        let moved = Affine::translate((5.0, 0.0));
+        let refused = |_: u64| -> Option<()> { None };
+        let allowed = |_: u64| -> Option<()> { Some(()) };
+        for nested in [false, true] {
+            let clip = clip_of(row_of(sq(0.0, 0.0, 10.0), 3, false), nested);
+            let overlap = Rect::new(10.0, 0.0, 25.0, 10.0);
+            assert_eq!(clip.geometric_bounds(), Some(overlap), "nested={nested}");
+            for (m, bounds) in [(Affine::IDENTITY, overlap), (moved, overlap + Vec2::new(5.0, 0.0))] {
+                for fitted in [false, true] {
+                    let measure = |charge: &dyn Fn(u64) -> Option<()>| {
+                        let (count, interrupted) = (NestedCount::with_charge(None, Some(charge)).stopping_when_refused(), Cell::new(false));
+                        let bounds = source_node_bounds(&clip, m, fitted, &count, &interrupted);
+                        (bounds, interrupted.get())
+                    };
+                    let case = format!("nested={nested} fitted={fitted} {m:?}");
+                    GENERATED_PLACEMENTS.with(|n| n.set(0));
+                    assert!(measure(&refused).1, "{case}");
+                    assert_eq!(GENERATED_PLACEMENTS.with(Cell::get), 0, "{case}");
+                    assert_eq!(measure(&allowed), (Some(bounds), false), "{case}");
+                }
+            }
+
+            // The estimate for a Repeater whose layout is refused stays within the other member.
+            let clip = clip_of(repeater(false), nested);
+            let (count, interrupted) = (NestedCount::with_charge(None, Some(&refused)), Cell::new(false));
+            let estimate = measured_node_bounds(&clip, Affine::IDENTITY, &count, None, &interrupted);
+            assert_eq!((estimate, interrupted.get()), (Some(Rect::new(10.0, 0.0, 25.0, 15.0)), true), "nested={nested}");
+        }
     }
 
     /// Checks that the bounds of `repeat` hold every copy it draws, whatever is left of the

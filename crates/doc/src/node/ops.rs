@@ -938,11 +938,7 @@ impl Node {
             return boxes.fold(None, craft_geom::union_opt);
         }
         let first = boxes.next()??;
-        boxes.try_fold(first, |acc, b| {
-            let b = b?;
-            let shared = Rect::new(acc.x0.max(b.x0), acc.y0.max(b.y0), acc.x1.min(b.x1), acc.y1.min(b.y1));
-            (shared.x0 <= shared.x1 && shared.y0 <= shared.y1).then_some(shared)
-        })
+        boxes.try_fold(first, |acc, b| shared_box(acc, b?))
     }
 
     /// Whether this object, as the clipping path of a clip group, can paint strokes past the region
@@ -1801,6 +1797,12 @@ impl Node {
     pub fn children_blend(children: &[Arc<Node>], inner: &mut dyn FnMut(&Arc<Node>) -> bool) -> bool {
         children.iter().any(|c| c.visible && (c.blend != BlendMode::Normal || (!c.isolate && inner(c))))
     }
+}
+
+/// The box that `a` and `b` share, without an area where they only touch. None when they lie apart.
+pub(crate) fn shared_box(a: Rect, b: Rect) -> Option<Rect> {
+    let shared = Rect::new(a.x0.max(b.x0), a.y0.max(b.y0), a.x1.min(b.x1), a.y1.min(b.y1));
+    (shared.x0 <= shared.x1 && shared.y0 <= shared.y1).then_some(shared)
 }
 
 /// The index of the clipping path among `children`, the members of a clip group or clipping layer:
