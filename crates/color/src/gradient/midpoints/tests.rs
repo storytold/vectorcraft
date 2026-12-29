@@ -268,6 +268,20 @@ fn a_midpoint_stop_of_an_rgb_ink_is_mixed_from_its_rgb_color() {
     let middle = &written.stops[1];
     assert_eq!((written.stops.len(), middle.offset, middle.tint), (3, 0.25, 0.5));
     assert_eq!((middle.color, middle.tint_source()), (rgb.tinted(0.5), Some(rgb)));
-    let other = GradientStop { swatch: Some("Dune Ink".into()), ..GradientStop::new(1.0, Color::BLACK) };
-    assert_eq!(from.source_between(&other, 0.5), None);
+    // Two tints of the ink have its source, and the full ink its own color.
+    let tint = GradientStop { tint: 0.4, color: rgb.tinted(0.4), tints: Some(TintSource { shown: rgb.tinted(0.4), ink: rgb }), ..from.clone() };
+    assert_eq!(from.source_between(&tint, 0.7), Some(TintSource { shown: rgb.tinted(0.7), ink: rgb }));
+    assert_eq!(from.source_between(&from, 1.0), Some(TintSource { shown: ink, ink: rgb }));
+    let none = [
+        ("another ink", GradientStop { swatch: Some("Dune Ink".into()), ..GradientStop::new(1.0, Color::BLACK) }),
+        (
+            "a tint of another RGB color",
+            GradientStop { tints: Some(TintSource { shown: tint.color, ink: Color::rgb(0.2, 0.4, 0.7) }), ..tint.clone() },
+        ),
+        ("a tint without a source", GradientStop { tints: None, ..tint.clone() }),
+        ("process plates", GradientStop { plates: Some([0.0, 0.0, 0.0, 0.5]), ..tint }),
+    ];
+    for (what, next) in none {
+        assert_eq!(from.source_between(&next, 0.5), None, "{what}");
+    }
 }

@@ -1523,6 +1523,9 @@ fn share_source(dst: &mut Document, src: &Document, name: &str, held: &str) {
 
 /// [`share_source`] for the swatches of `names` that `dst` had already.
 fn share_sources(dst: &mut Document, src: &Document, names: &Renames) {
+    if src.tint_sources.is_empty() {
+        return;
+    }
     for (old, new) in names.iter().filter(|(_, (_, copy))| !copy).filter_map(|(old, (new, _))| Some((old, new.as_deref()?))) {
         share_source(dst, src, old, new);
     }
@@ -1568,11 +1571,15 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
         }
     }
     for name in &used.swatches {
-        let Some(swatch) = src.swatch(name) else { continue };
-        match dst.swatch(name).map(|held| held == swatch) {
-            None => add_swatch(dst, src, name, swatch.clone()),
-            Some(true) => share_source(dst, src, name, name),
-            Some(false) => {}
+        match dst.swatch(name) {
+            // Most files have no such ink: their swatches aren't compared.
+            Some(held) if src.tint_sources.is_empty() || src.swatch(name) != Some(held) => {}
+            Some(_) => share_source(dst, src, name, name),
+            None => {
+                if let Some(swatch) = src.swatch(name) {
+                    add_swatch(dst, src, name, swatch.clone());
+                }
+            }
         }
     }
     let held = vectorcraft_brush::library(dst);

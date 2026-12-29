@@ -15066,6 +15066,14 @@ mod tests {
         hue.gradient.method = GradientMethod::HueClockwise;
         let resampled = resample_stops(&hue.gradient, &[0.0, 0.5, 1.0]);
         assert_eq!(resampled.stops[1].color, hue.gradient.sample_keep_model(0.5).0);
+        // Along a closed path that starts elsewhere, the stops where it is cut are tints of the ink too.
+        let ramp = Gradient { stops: vec![stop(0.0, 1.0), stop(1.0, 0.2)], ..Gradient::default() };
+        let turned = gradient_from(&ramp, 0.25);
+        assert!(turned.stops.iter().any(|s| (s.tint - 0.8).abs() < 1e-6), "{:?}", turned.stops);
+        for s in &turned.stops {
+            let want = if s.tint < 1.0 { rgb.tinted(s.tint) } else { ink };
+            assert_eq!((s.color, s.tint_source()), (want, Some(rgb)), "{:?}", turned.stops);
+        }
     }
 
     #[test]
