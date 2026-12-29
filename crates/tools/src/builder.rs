@@ -56,6 +56,7 @@ pub use lookup::{
     is_live_paint, live_paint_at, live_paint_takes, lp_stroke_paint, node_outline, outline_snap, path_contains, same_lp_paint, shape_builder_shapes,
     shapes_for, sources, visible_edge_near, visible_edge_near_where, visible_edges_along, visible_face_at,
 };
+use map::whole_roots;
 pub use map::{
     BuilderMap, HATCH, HIGHLIGHT_RED, Hit, MergeGeometry, MergeInput, PreparedMerge, Rest, Touched, gap_search_limited, gap_searches, hatch,
     maps_built, merge_geometry, merge_inputs, merges_computed, sample_polyline, sorted_roots,
@@ -456,7 +457,7 @@ impl ShapeBuilderTool {
         if touched.is_empty() {
             return false;
         }
-        let roots = sorted_roots(cx.doc, &cx.selection.objects);
+        let roots = whole_roots(cx.doc, &cx.selection.objects);
         let (_, leaves) = shape_builder_shapes(cx.doc, &roots, self.opts.open_filled_as_closed);
         let inputs = merge_inputs(cx.doc, &leaves, &map.shapes, self.opts.open_filled_as_closed);
         let gap = self.gap();
@@ -753,7 +754,7 @@ impl Tool for ShapeBuilderTool {
                     return vec![Action::Status(GAPS_LIMITED.into())];
                 }
                 self.stroke = None;
-                let roots = sorted_roots(cx.doc, &cx.selection.objects);
+                let roots = whole_roots(cx.doc, &cx.selection.objects);
                 let mut params = json!({ "ids": json_ids(&roots), "points": null, "erase": erase, "gap": self.gap() });
                 if let Some((a, b)) = marquee
                     && let Some(o) = params.as_object_mut()

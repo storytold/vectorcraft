@@ -9308,8 +9308,11 @@ selected one does. In `object.blend.make`, the `object.envelope.make…` command
 `object.pattern.replaceArt`, `object.repeat.grid`, `object.repeat.radial`, `object.repeat.mirror`,
 `object.repeater.make`, `livePaint.make`, `livePaint.merge` and `livePaint.fill` it does so given alone too, so
 `object.blend.make` and `object.envelope.makeWithTopObject`, which need two objects, refuse the paths of one compound
-path without another object. The Live Paint Bucket reads a selected path of a compound path the same way. A blend's
-`starts` entry for such a path is an error: give the id of the compound path.
+path without another object. The Live Paint Bucket and the Shape Builder tool read a selected path of a compound path
+the same way. For a path given by id, `shapeBuilder.merge` and `shapeBuilder.regions` leave it out if any path in its
+compound path is hidden, locked, or on a locked artboard. `shapeBuilder.copyRegion` leaves out only the named path
+itself if it is hidden, locked, or on a locked artboard. Otherwise these commands use the compound path. A blend's
+`starts` entry for a path of a compound path is an error: give the id of the compound path.
 
 `object.blend.make`, the `object.envelope.make…` commands, `object.repeat.grid`, `object.repeat.radial`,
 `object.repeat.mirror`, `livePaint.make`, `livePaint.merge`, `livePaint.fill`, `object.intertwine.make` and
@@ -9324,11 +9327,17 @@ copy the art and leave the objects in place, so they also take hidden and locked
 The same rule holds for an object that these commands are given in `ids`, `id` or `group` and replace or change:
 `symbol.new`, `symbol.update`, `object.mesh.create`, `perspective.attach`, `perspective.release`, `perspective.move`,
 `perspective.transform`, `perspective.editText`, `livePaint.fill`, `livePaint.strokeEdge`, `livePaint.release`,
-`livePaint.expand`, `imageTrace.make`, `imageTrace.makeAndExpand`, `imageTrace.release` and `imageTrace.expand`. The
-objects stay as they are in `symbol.new` and `symbol.update` with `keepArt: true` and in `perspective.move` and
-`perspective.transform` with `copy: true`, so these also take hidden and locked objects. When a perspective command
-changes a named layer in place, `perspective.release` checks only the layer itself, and the other commands also check
-the objects directly in it or in its sublayers, treating each group or compound path as one object.
+`livePaint.expand`, `livePaint.gapOptions`, `imageTrace.make`, `imageTrace.makeAndExpand`, `imageTrace.release`,
+`imageTrace.expand`, `imageTrace.setView`, `object.expandBrush`, `object.objectsOnPath.expand`, `shaper.release`,
+`shaper.expand`, `effect.expandAppearance`, `effect.expandAsWireframes`, `type.convertToAreaType`,
+`type.convertToPointType` and `transparency.releaseOpacityMask`. `object.expandBrush` and the two type commands also
+check each object they would replace or convert inside a named group or layer, and so does `effect.expandAppearance` with
+`target: "contents"`. Without it, `effect.expandAppearance` checks only the named objects, and a hidden or locked object
+inside a named group expands with it. An object that has nothing to expand is not checked. The objects stay as they are
+in `symbol.new` and `symbol.update` with `keepArt: true` and in `perspective.move` and `perspective.transform` with
+`copy: true`, so these also take hidden and locked objects. When a perspective command changes a named layer in place,
+`perspective.release` checks only the layer itself, and the other commands also check the objects directly in it or in
+its sublayers, treating each group or compound path as one object.
 `perspective.attach` and `perspective.move` accept `onLockedArtboard: true`
 (default false) for a named object on a locked artboard if it and its ancestors are visible and unlocked.
 `bringInPerspective` sets it because its first step can put the object on a locked artboard. The Live Paint Bucket

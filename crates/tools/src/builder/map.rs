@@ -761,9 +761,9 @@ pub fn sorted_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     v.into_iter().map(|(_, id)| id).collect()
 }
 
-/// The objects `livePaint.fill` makes a Live Paint group from when it gets `ids`, back → front.
-/// Layers are left out, a path of a compound path stands for the compound path, and an object
-/// inside another one of them is left out.
+/// The objects `livePaint.fill` makes a Live Paint group from, and those the Shape Builder commands
+/// take, when they get `ids`, back → front. Layers are left out, a path of a compound path stands for
+/// the compound path, and an object inside another one of them is left out.
 pub(super) fn whole_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let paths = doc.index_paths(ids.iter().copied());
     let mut placed: Vec<(&[usize], NodeId)> = paths
