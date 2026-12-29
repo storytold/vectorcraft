@@ -6852,7 +6852,7 @@ fn the_nearer_alignment_keeps_its_axis_when_a_ruler_holds_the_other() {
     let bounds = Rect::new(20.0, 20.0, 420.0, 220.0);
     doc.insert(Some(layer), 0, Node::path(moving, craft_geom::shapes::rectangle(bounds), Appearance::default_art())).unwrap();
     let target = doc.alloc_id();
-    let line = craft_geom::shapes::line(Point::new(508.0, 130.0), Point::new(508.0, 270.0));
+    let line = craft_geom::shapes::line(Point::new(508.0, 130.0), Point::new(508.0, 260.0));
     let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
     doc.insert(Some(layer), 1, Node::path(target, line, stroke)).unwrap();
     doc.add_ruler_guide(&Guide::new(false, 303.9));
