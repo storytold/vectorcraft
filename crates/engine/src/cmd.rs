@@ -1063,10 +1063,8 @@ pub use buildcmds::{TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYT
 /// An Image Trace made off the UI thread, and what it traced (#3098).
 pub use buildcmds::{TraceRun, Traced, image_trace_target};
 
-/// AI Enlarge in Image Trace: what the app enlarges a small image with, and what came of it.
-pub use buildcmds::{
-    ENLARGE_FAILED, ENLARGE_MAX_SIDE, ENLARGE_REFUSED, EnlargeFault, EnlargeOutcome, NotEnlarged, TraceEnlarger, TraceImage, trace_not_enlarged,
-};
+/// The Image Trace setting that saved settings can hold and that has no effect.
+pub use buildcmds::REMOVED_TRACE_SETTING;
 
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};

@@ -182,7 +182,6 @@ const DIRECT: &[Direct<'_>] = &[
     ("crates/text/src/fontdb/type1.rs", &[("installed_type1_fonts", 4), ("read_font", 2)], "the font folders, each compared with its real path"),
     ("crates/text/src/suitcase.rs", &[("fork_len", 1), ("is_suitcase", 1), ("read_fork_within", 1)], "a file that the caller found in a font folder"),
     ("crates/ui-egui/src/agents/setup.rs", &[("of", 1)], "the app's own program"),
-    ("crates/ui-egui/src/artcraft_generate/place.rs", &[("read", 1)], "a picture in the app's own folder"),
     ("crates/ui-egui/src/closed_docs.rs", &[("reopen", 1), ("show_open", 1)], "`of_command` offers only documents whose file may be read"),
     ("crates/ui-egui/src/dialogs/file_info.rs", &[("save_template", 1)], "the answer of a save dialog; the write checks its path"),
     ("crates/ui-egui/src/dialogs/missing_links.rs", &[("real", 1)], "compares the files that warnings name"),
@@ -203,7 +202,6 @@ const OWN_FILES: &[(&str, &str)] = &[
     ("crates/engine/src/store.rs", "the preferences folder; the callers of `open_plain` and `open_no_link` check the open file"),
     ("crates/engine/src/store/grant_keys.rs", "the preferences folder"),
     ("crates/ui-dialogs/src/preview_folders.rs", "the folders of browser previews"),
-    ("crates/ui-egui/src/artcraft_generate/desktop.rs", "the folder of generated pictures"),
 ];
 
 /// Fails when shipped code reads or writes a file directly in a way that [`DIRECT`] does not allow.

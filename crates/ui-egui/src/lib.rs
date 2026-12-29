@@ -36,13 +36,10 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
-pub mod ai_enlarge;
 /// Apple events from other programs, for the macOS app (AppleScript).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_events;
 pub mod application_frame;
-pub mod artcraft_account;
-pub mod artcraft_generate;
 pub mod autosave;
 pub mod background;
 mod brand;
@@ -360,8 +357,6 @@ pub struct VectorcraftApp {
     pub placing: placing::Placing,
     /// Image Traces running off the UI thread ([`trace_runs`]).
     pub trace_runs: trace_runs::TraceRuns,
-    /// What Image Trace enlarges small pictures with ([`ai_enlarge`]).
-    pub(crate) ai_enlarge: ai_enlarge::Runtime,
     /// The Concept to Vector panel's settings and its run off the UI thread ([`panels::concept_vector`]).
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
@@ -375,12 +370,6 @@ pub struct VectorcraftApp {
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
-    /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) artcraft_account: artcraft_account::Runtime,
-    /// The Generate Image panel ([`artcraft_generate`]). The web has none.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) artcraft_generate: artcraft_generate::Runtime,
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,
