@@ -89,7 +89,7 @@ fn in_own_process(name: &str) -> bool {
 /// them without its clip. The squares paint nothing and lie at the top left corner of the page.
 pub(crate) fn add_past_its_budget(layer: &mut Node) {
     let blank = Appearance::basic(Paint::None, Paint::None, 0.0);
-    let square = |i| Arc::new(Node::path(NodeId(1_000_000 + i), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), blank.clone()));
+    let square = |i: u64| Arc::new(Node::path(NodeId(1_000_000 + i), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), blank.clone()));
     layer.children_mut().unwrap().extend((0..200).map(square));
     layer.appearance.effects = vec![vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true }];
     let kept = crate::effects::pathfinder_children(None, layer, None).unwrap();
