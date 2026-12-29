@@ -15979,7 +15979,17 @@ expanded into stops and separated into C, M, Y and K through the document's own 
 none is assigned). Expand stores the mixes of those inks as CMYK, as the canvas mixes them. Freeform points
 that share CMYK, Gray, RGB or Lab mix in that model to color the mesh points, in either document mode. When the models differ, an RGB document mixes the
 colors in display RGB and stores them in the working RGB space, and a CMYK document separates each point into
-C, M, Y and K through its own profiles and mixes the inks. `fill` also
+C, M, Y and K through its own profiles and mixes the inks.
+Colors between two tints of one global or spot swatch, or between a tint and paper white, stay linked to it at their
+tint. Where two spot inks mix, each ink has a part of its own in the clip group, named after the ink, and the upper part
+multiplies over the lower one: the inks stay on their plates and show printed over each other, as the gradient does. With
+translucent stops these parts share an opacity mask. A solid shape between a spot ink and process colors is filled with a
+gradient of that one color, since only a gradient's stop holds both; Expand leaves such a fill alone. A mesh point can't
+hold both either, so a mesh that needs one gets the process colors and the ink in two parts, and the colors in between
+look a little different, with a warning. So do those between two spot inks of a Perceptual gradient. Spot colors in a freeform gradient, in a gradient mixed around the hue
+wheel and in one that mixes Registration with other colors become process colors, with a warning; PDF export writes
+the first two in process colors too. Outline Stroke does the same for a gradient along or across a stroke. PDF/X-1a and EPS files flatten the
+multiplied parts, which in an RGB document turns their spot inks into process colors, with the export's warning. `fill` also
 expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
 the object that isolates their blending, with the fill's opacity, blend mode and effects; the object's other fills
