@@ -6291,6 +6291,7 @@ fn a_blend_copies_objects_of_different_kinds_whole() {
     for (what, a, b, want) in [
         ("an instance and a group", symbol(10, "S"), group(20, false), vec![10]),
         ("instances of one symbol", symbol(10, "S"), symbol(20, "S"), vec![]),
+        // These pair by their placement on the canvas, but their art has nothing to pair.
         ("instances of two symbols", symbol(10, "S"), symbol(20, "T"), vec![10, 20]),
         ("an instance and a path", symbol(10, "S"), square(20), vec![10]),
         ("type and a group", text(10), group(20, false), vec![10]),
@@ -6307,9 +6308,87 @@ fn a_blend_copies_objects_of_different_kinds_whole() {
             ids
         };
         assert_eq!(of(&a, &b), want, "{what}");
+        if what == "a clip group and a group" {
+            // The clip group pairs with one like it on its other side.
+            let mut n = blend(b.clone());
+            *n.children_mut().unwrap() = vec![Arc::new(b.clone()), Arc::new(a.clone()), Arc::new(group(50, true))];
+            assert!(copied_whole(&n).is_empty());
+        }
         let in_group = |n: &Node, id: u64| Node::group(NodeId(id), vec![Arc::new(n.clone())]);
         // A path pairs with a group, or with the only member of one.
         assert_eq!(of(&in_group(&a, 30), &in_group(&b, 40)), want, "{what}, in groups");
+    }
+}
+
+/// The boxes of the filled paths and the images that blend 810 of `d` draws once it is baked, with its steps in
+/// it, for separations (`keep`) or composite output.
+fn drawn_boxes(d: &Document, keep: bool) -> Vec<[i64; 4]> {
+    let bake = || bake(d, Some((true, u64::MAX, ALL))).unwrap();
+    let out = if keep { keeping_spot_blends(bake) } else { bake() };
+    let n = out.node(NodeId(810)).unwrap();
+    assert!(!keep || matches!(n.kind, NodeKind::Blend { .. }));
+    let mut boxes = vec![];
+    crate::expand_live_deep(Some(&out), n).walk(&mut |n| {
+        let filled = matches!(n.kind, NodeKind::Path { .. }) && n.appearance.has_drawn_fill();
+        if filled || matches!(n.kind, NodeKind::Image(_)) {
+            boxes.extend(n.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v.round() as i64)));
+        }
+    });
+    boxes.sort_unstable();
+    boxes
+}
+
+/// A distorted image beside a path keeps its corners in the steps, and a clip group between a path and another
+/// clip group is copied beside the one and pairs its members with those of the other, as in composite output.
+#[test]
+fn the_steps_of_a_kept_spot_blend_keep_images_and_clip_groups() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let spot = Paint::Solid { color: black, swatch: Some("Ink A".into()), tint: 1.0 };
+    let path = |id: u64, r: Rect, look: Appearance| Node::path(NodeId(id), shapes::rectangle(r), look);
+    let first = path(820, Rect::new(0.0, 0.0, 40.0, 40.0), Appearance::basic(spot, Paint::solid(black), 1.0));
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 2,
+        height: 2,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut distorted = Node::new(NodeId(830), NodeKind::Image(Box::new(picture)));
+    let corners = [(0.0, 200.0), (40.0, 210.0), (30.0, 240.0), (5.0, 235.0)].map(Point::from);
+    distorted.set_image_corners(corners).unwrap();
+    assert!(distorted.is_distorted_image());
+    distorted.appearance.effects.push(fx("adjust.brightnessContrast", json!({"brightness": 20})));
+    let clip = |id: u64, y: f64, x: f64| {
+        let mut held = path(id + 2, Rect::new(x, y + 5.0, x + 10.0, y + 15.0), Appearance::basic(Paint::solid(black), Paint::None, 0.0));
+        held.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+        let edge = path(id + 1, Rect::new(0.0, y, 40.0, y + 40.0), Appearance::default());
+        let mut n = Node::group(NodeId(id), vec![Arc::new(edge), Arc::new(held)]);
+        if let NodeKind::Group { clip, .. } = &mut n.kind {
+            *clip = true;
+        }
+        n
+    };
+    for (what, others) in [("an image", vec![distorted]), ("clip groups", vec![clip(840, 200.0, 5.0), clip(850, 400.0, 13.0)])] {
+        let mut n = blend(first.clone());
+        let NodeKind::Blend { children, spec } = &mut n.kind else { panic!("a blend") };
+        *children = std::iter::once(first.clone()).chain(others).map(Arc::new).collect();
+        spec.spacing = vectorcraft_doc::BlendSpacing::Steps(3);
+        let mut d = doc_with(n);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(black), global: true, spot: true });
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 90, 90, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        d.images.insert("picture".into(), vectorcraft_doc::ImageBlob::new("image/png", png.into_inner()));
+        d.fix_next_id();
+        let kept = drawn_boxes(&d, true);
+        assert!(kept.len() >= 5, "{what}: {kept:?}");
+        assert_eq!(kept, drawn_boxes(&d, false), "{what}");
+        let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+        let second = &out.node(NodeId(810)).unwrap().children().unwrap()[1];
+        let same_kind = std::mem::discriminant(&second.kind) == std::mem::discriminant(&d.node(second.id).unwrap().kind);
+        assert!(!needs_bake(second) && same_kind, "{what}");
+        assert_eq!(second.image_corners().is_some_and(|c| c == corners), what == "an image");
     }
 }
 
@@ -6345,21 +6424,9 @@ fn the_steps_of_a_kept_spot_blend_do_not_take_an_instance_apart() {
         spec.spacing = vectorcraft_doc::BlendSpacing::Steps(3);
         d.insert(Some(d.layers[0].id), 0, n).unwrap();
         d.fix_next_id();
-        let boxes = |keep: bool| {
-            let bake = || bake(&d, Some((true, u64::MAX, ALL))).unwrap();
-            let out = if keep { keeping_spot_blends(bake) } else { bake() };
-            let mut boxes = vec![];
-            crate::expand_live_deep(Some(&out), out.node(NodeId(810)).unwrap()).walk(&mut |n| {
-                if matches!(n.kind, NodeKind::Path { .. }) && n.appearance.has_drawn_fill() {
-                    boxes.extend(n.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v.round() as i64)));
-                }
-            });
-            boxes.sort_unstable();
-            boxes
-        };
-        let kept = boxes(true);
+        let kept = drawn_boxes(&d, true);
         assert_eq!(kept.len(), 10, "{what}");
-        assert_eq!(kept, boxes(false), "{what}");
+        assert_eq!(kept, drawn_boxes(&d, false), "{what}");
     }
 }
 

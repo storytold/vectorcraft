@@ -3444,7 +3444,9 @@ impl Drop for CopiedWhole {
 
 /// The objects in the keys of `blend` that its steps copy whole from the nearer key: those that don't pair with
 /// the object at their place in the next key, by their members, their path or their placement. Paths and plain
-/// groups are left out: beside an object that stays one, they are copied whole too.
+/// groups are left out: beside an object that stays one, they are copied whole too. So are groups that pair by
+/// their members with those of the key on the other side. Instances of two symbols are here although they pair by
+/// their placement: their art has nothing to pair, so its steps go by its bounds.
 fn copied_whole(blend: &Node) -> HashSet<NodeId> {
     /// Does `a` blend with `b` as objects of one kind?
     fn alike(a: &Node, b: &Node) -> bool {
@@ -3458,12 +3460,13 @@ fn copied_whole(blend: &Node) -> HashSet<NodeId> {
             _ => path(a) && path(b),
         }
     }
-    fn add(a: &Node, b: &Node, out: &mut HashSet<NodeId>) {
+    fn add(a: &Node, b: &Node, out: &mut HashSet<NodeId>, paired: &mut HashSet<NodeId>) {
         if let Some(pairs) = vectorcraft_doc::blend::member_pairs_of(a, b) {
+            paired.extend([a.id, b.id]);
             for (x, y) in pairs {
                 // A member without a counterpart blends with a copy of itself.
                 if let Some((x, y)) = x.or(y).zip(y.or(x)) {
-                    add(x, y, out);
+                    add(x, y, out, paired);
                 }
             }
         } else if !alike(a, b) {
@@ -3474,18 +3477,22 @@ fn copied_whole(blend: &Node) -> HashSet<NodeId> {
             out.extend([a, b].into_iter().filter(|n| !plain(n) || (heavy && !path(n))).map(|n| n.id));
         }
     }
-    let mut out = HashSet::new();
+    let (mut out, mut paired) = (HashSet::new(), HashSet::new());
     for keys in blend.children().into_iter().flat_map(|keys| keys.windows(2)) {
-        add(&keys[0], &keys[1], &mut out);
+        add(&keys[0], &keys[1], &mut out, &mut paired);
     }
+    out.retain(|id| !paired.contains(id));
     out
 }
 
 /// `art`, which takes the place of object `n` in a key of a blend, as a Repeat that draws it once where
-/// it is: a blend does not pair the members of a Repeat ([`COPIED_WHOLE`]). The steps go by the bounds of `n`,
+/// it is: a blend does not pair the members of a Repeat ([`COPIED_WHOLE`]). Art of the
+/// same kind as `n` stays as it is, but for a plain group, as it pairs with no more than `n` did. The steps go by the bounds of `n`,
 /// so where these hold the art and more, an unpainted box beside it has them: an instance is measured as a square.
 fn unpaired(d: &mut Document, n: &Node, mut art: Node) -> Node {
-    if vectorcraft_doc::live::is_live(&art) {
+    let kind = |n: &Node| (std::mem::discriminant(&n.kind), n.clips(), n.is_compound_shape());
+    let plain = matches!(art.kind, NodeKind::Group { clip: false, .. }) && !art.is_compound_shape();
+    if vectorcraft_doc::live::is_live(&art) || art.is_distorted_image() || (kind(&art) == kind(n) && !plain) {
         return art;
     }
     let mut drawn = Node::group(d.alloc_id(), vec![]);
