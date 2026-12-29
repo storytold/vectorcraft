@@ -13579,10 +13579,14 @@ swatches selected in the Swatches panel (#4919). → `{id, count}`
 {"name":"run_command","arguments":{"command":"addon.color.swatchLegend","params":{"columns":6,"values":["hex","cmyk"]}}}
 ```
 `swatch.library.save {path?, format?: "vcswatches"|"gpl"|"ase"|"css", names?, name?, user?}` writes the document's
-swatches as a library (`.vcswatches` keeps colour models, global, spot, gradients and colour
-groups; `.gpl` is 8-bit RGB; a swatch exchange `.ase` file keeps solid colors in their own model
-(RGB, CMYK, Lab or Gray) as global, spot or process colors, and color groups, writes a tint swatch
-as the color it shows and leaves gradients out; CSS writes custom properties); without `path`
+swatches as a library. `.vcswatches` keeps color models, global and spot swatches, gradients, and color
+groups. `.gpl` is 8-bit RGB. A swatch exchange `.ase` file keeps solid colors in their own model
+(RGB, CMYK, Lab or Gray) as global, spot or process colors and keeps color groups. It writes a tint swatch
+as the color it shows and leaves gradients out. CSS writes custom properties and adds stops where
+neighboring stops of a Classic gradient use two spot inks, showing them printed over each other.
+Perceptual and hue gradients keep their own mix. `.gpl` and CSS hold the colors
+the document shows and write a Lab spot color as its CMYK equivalent when `swatch.spotOptions` has
+`useLab: false`. Without `path`
 it returns `{data}`, or `{dataBase64}` for `.ase`, and `user: true` saves into the user library
 folder of the desktop app (listed as category `user`, User Defined). The reply's `count` is the number of swatches
 written: `.gpl` and `.ase` hold solid colors only, and CSS leaves freeform gradients out. `swatch.library.load {path? | data? |
