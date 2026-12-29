@@ -266,10 +266,11 @@ pub(super) fn without_edited_variants<T>(d: &mut Document, f: impl FnOnce(&mut D
     out
 }
 
-/// The text wrap options in `art`, in the order of its objects, opacity masks included.
+/// The text wrap options in `art` outside its opacity masks, in the order of its objects. The type in the
+/// masks of the art that a variant takes from its base is wrapped already.
 fn wrap_options(art: &Node) -> Vec<TextWrap> {
     let mut found = vec![];
-    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found.extend(n.extras().wrap));
+    art.walk(&mut |n| found.extend(n.extras().wrap));
     found
 }
 

@@ -2601,7 +2601,8 @@ mod tests {
     /// A session with dynamic symbol Card, whose area type is under an instance of Dot with the options
     /// `dot_wrap` and one of Star with options. Each of `shown` instances of Card shows a symbol of its own in
     /// place of Star. When `masked`, an opacity mask in Card has type that wraps around another instance of Dot.
-    fn session_with_card(dot_wrap: Option<vectorcraft_doc::TextWrap>, masked: bool, shown: usize) -> Session {
+    /// Dot has `outlines` outlines.
+    fn session_with_card(dot_wrap: Option<vectorcraft_doc::TextWrap>, masked: bool, outlines: usize, shown: usize) -> Session {
         let (mut s, text) = session_and_area_type();
         let instances = s
             .edit("Store", |d, _| {
@@ -2625,7 +2626,7 @@ mod tests {
                 let card = vectorcraft_doc::text::resolve_symbol_wrap(&card, true, |_| ()).unwrap();
                 d.symbols.push(Symbol { name: "Card".into(), dynamic: true, art: card });
                 let own = (0..shown).map(|i| (format!("Shape {i}"), 1));
-                for (name, count) in [("Dot".to_string(), 3), ("Star".to_string(), 1)].into_iter().chain(own) {
+                for (name, count) in [("Dot".to_string(), outlines), ("Star".to_string(), 1)].into_iter().chain(own) {
                     let art = Arc::new(triangles(d, count));
                     d.symbols.push(Symbol { name, dynamic: false, art });
                 }
@@ -2663,7 +2664,8 @@ mod tests {
     /// Delete Symbol of Dot while Card is edited gives the variants of Card what they get outside symbol
     /// editing. The type in each wraps again while the limit has room for it, and keeps its shapes with a
     /// warning after that. It takes no work when Dot has no text wrap options. The work for the variants does not
-    /// refuse the command, and does not take options off the art on the editing layer.
+    /// refuse the command, and does not take options off the art on the editing layer. When an opacity mask of
+    /// Card loses its options at the limit, the type outside the mask stays as it is without any work.
     #[test]
     fn deleting_a_nested_symbol_while_its_symbol_is_edited_wraps_the_type_of_the_variants() {
         use crate::cmd::{textwrap::KEPT_SHAPES, textwrap_results::WRAPS_DROPPED};
@@ -2673,13 +2675,14 @@ mod tests {
         let wrapped = (2_usize, vec![1_usize, 3]);
         let mut one_kept = vec![wrapped.clone(); 9];
         one_kept[1] = (2, vec![1, 1]);
-        for (dot_wrap, shown, limit, expected, warnings) in [
-            (Some(NEAR), 2, vectorcraft_doc::text::MAX_WRAP_WORK, vec![wrapped; 3], Value::Null),
-            (Some(NEAR), 8, 7 * around_both, one_kept, json!([KEPT_SHAPES])),
-            (Some(NEAR), 2, 7 * around_star, vec![(1, vec![1]); 3], json!([WRAPS_DROPPED])),
-            (None, 8, 7 * around_star, vec![(1, vec![1]); 9], Value::Null),
+        for (dot_wrap, masked, outlines, shown, limit, expected, warnings) in [
+            (Some(NEAR), false, 3, 2, vectorcraft_doc::text::MAX_WRAP_WORK, vec![wrapped; 3], Value::Null),
+            (Some(NEAR), false, 3, 8, 7 * around_both, one_kept, json!([KEPT_SHAPES])),
+            (Some(NEAR), false, 3, 2, 7 * around_star, vec![(1, vec![1]); 3], json!([WRAPS_DROPPED])),
+            (None, false, 3, 8, 7 * around_star, vec![(1, vec![1]); 9], Value::Null),
+            (None, true, 12, 8, 7 * around_star, vec![(1, vec![1]); 9], json!([WRAPS_DROPPED])),
         ] {
-            let mut s = session_with_card(dot_wrap, false, shown);
+            let mut s = session_with_card(dot_wrap, masked, outlines, shown);
             s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
             let reply = {
                 let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
@@ -2710,7 +2713,7 @@ mod tests {
             (None, false, 0, vec![(1, vec![1]); 3], Value::Null),
             (None, true, around_dot, vec![(1, vec![1]); 3], Value::Null),
         ] {
-            let mut s = session_with_card(dot_wrap, masked, 2);
+            let mut s = session_with_card(dot_wrap, masked, 3, 2);
             let reply = {
                 let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
                 s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap()
