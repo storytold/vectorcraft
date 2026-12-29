@@ -302,24 +302,24 @@ pub fn json_of(params: &[Param], fields: &DialogFields) -> Map<String, Value> {
         .collect()
 }
 
-/// The recorded values that a dialog's rows show, to keep until their rows are edited: a row can write the same value in
-/// another form, as a color row writes `#rrggbb` for every color. The default keeps nothing.
+/// The recorded colors that a dialog's color rows show, to keep until their rows show another color: a color row writes
+/// `#rrggbb` for every color. The default keeps nothing.
 #[derive(Default)]
-pub struct Recorded {
-    /// The recorded values.
+pub struct RecordedColors {
+    /// The recorded colors.
     values: Map<String, Value>,
-    /// What the rows of those values write before an edit.
+    /// What the rows write before an edit.
     opening: Map<String, Value>,
 }
 
-impl Recorded {
-    /// The values of `recorded` that a dialog opened on `shown` shows unchanged; `opening` is what its rows write then.
-    pub fn new(mut recorded: Map<String, Value>, shown: &Map<String, Value>, opening: Map<String, Value>) -> Self {
-        recorded.retain(|key, value| shown.get(key) == Some(value));
+impl RecordedColors {
+    /// The values of `recorded` that have a color row in `rows`; `opening` is what the dialog's rows write when it opens.
+    pub fn new(rows: &[Param], mut recorded: Map<String, Value>, opening: Map<String, Value>) -> Self {
+        recorded.retain(|key, _| rows.iter().any(|row| row.key == *key && matches!(row.kind, ParamKind::Color { .. })));
         Self { values: recorded, opening }
     }
 
-    /// Puts the recorded values back into `params`, which the rows write, where a row still writes what it opened with.
+    /// Puts the recorded colors back into `params`, which the rows write, where a row still writes what it opened with.
     pub fn restore(&self, params: &mut Map<String, Value>) {
         for (key, value) in params {
             if let Some(recorded) = self.values.get(key)
@@ -722,14 +722,14 @@ mod plugin_field_tests {
         }
     }
 
-    /// Only a row that is edited, or that showed another value than the recorded one, replaces the recorded value.
+    /// Only a color row that is edited replaces the recorded color; the other rows' values are written as they are.
     #[test]
-    fn an_unedited_row_keeps_the_recorded_value() {
+    fn an_unedited_color_row_keeps_the_recorded_color() {
         let map = |value: Value| value.as_object().cloned().unwrap();
+        let rows = [("color", ParamKind::color(None)), ("mode", ParamKind::text(""))].map(|(key, kind)| Param::new(key, key, kind));
         let values = map(json!({"color": "#ff000080", "mode": "CMYK", "size": 3}));
-        let shown = map(json!({"color": "#ff000080", "mode": "cmyk", "size": 3, "clip": true}));
         let opening = map(json!({"color": "#ff0000", "mode": "cmyk", "size": 3, "clip": true}));
-        let recorded = Recorded::new(values, &shown, opening.clone());
+        let recorded = RecordedColors::new(&rows, values, opening.clone());
 
         let mut params = opening.clone();
         params.insert("size".into(), json!(4));
@@ -742,8 +742,8 @@ mod plugin_field_tests {
         assert_eq!(params["color"], "#00ff00", "an edited color is written");
 
         let mut params = opening.clone();
-        Recorded::default().restore(&mut params);
-        assert_eq!(params, opening, "without recorded values the rows' values stay");
+        RecordedColors::default().restore(&mut params);
+        assert_eq!(params, opening, "without recorded colors the rows' values stay");
     }
 
     #[test]

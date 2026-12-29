@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
 
 use super::effect_params::{EffectCx, effect_params, heading, label};
-use super::form::{self, Recorded};
+use super::form::{self, RecordedColors};
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
@@ -94,8 +94,8 @@ pub(crate) struct Open {
     /// When opened from Action Studio's Effect Settings…, `(doc_uid, reverts, entry_id)`:
     /// OK updates that entry's params in place instead of recording a new effect command.
     action_studio_entry: Option<(u64, u64, u64)>,
-    /// The Action Studio entry's values, which the preview and OK keep until their rows are edited.
-    recorded: Recorded,
+    /// The Action Studio entry's colors, which the preview and OK keep until their rows are edited.
+    recorded: RecordedColors,
 }
 
 /// The interaction and preview last written by this opening.
@@ -232,7 +232,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         cx: EffectCx::new(app, id, false),
         asking: false,
         action_studio_entry: None,
-        recorded: Recorded::default(),
+        recorded: RecordedColors::default(),
     };
     match p.get("index").and_then(Value::as_u64) {
         Some(k) => {
@@ -310,7 +310,7 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         cx: EffectCx::new(app, effect, false),
         asking: false,
         action_studio_entry: None,
-        recorded: Recorded::default(),
+        recorded: RecordedColors::default(),
     };
     let seed = match params.get("params").and_then(Value::as_object) {
         Some(inner) => inner.clone(),
@@ -345,7 +345,7 @@ pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, ef
         cx: EffectCx::new(app, effect, true),
         asking: false,
         action_studio_entry: Some((doc_uid, reverts, entry_id)),
-        recorded: Recorded::default(),
+        recorded: RecordedColors::default(),
     };
     let seed = match params.get("params").and_then(Value::as_object) {
         Some(inner) => inner.clone(),
@@ -521,7 +521,7 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
     let fields = form::fields_of(&rows, &shown);
     if open.action_studio_entry.is_some() {
         let opening = params_of_rows(&id, &effect_params(&open.cx, &fields), &fields);
-        open.recorded = Recorded::new(seed, &shown, opening);
+        open.recorded = RecordedColors::new(&rows, seed, opening);
     }
 
     let (cx, title) = (open.cx.clone(), heading(&open.cx));

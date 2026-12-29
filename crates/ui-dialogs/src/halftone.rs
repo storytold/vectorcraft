@@ -18,7 +18,7 @@ use craft::ui::value_drag::SliderScale;
 use serde_json::{Value, json};
 use vectorcraft_effects::addons::halftone::{INKS, MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE, ink_keys};
 
-use super::form::{Recorded, fields_of, json_of};
+use super::form::{RecordedColors, fields_of, json_of};
 use super::halftone_pictures;
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
@@ -40,8 +40,10 @@ pub struct Open {
     pub preview: LivePreview,
     /// When opened from Action Studio's Effect Settings…, the entry id updated on OK.
     action_studio_entry: Option<u64>,
-    /// The entry's values, which the preview and OK keep until their rows are edited.
-    recorded: Recorded,
+    /// The entry's params when the dialog opened; none without an entry.
+    entry_params: Option<serde_json::Map<String, Value>>,
+    /// The entry's color, which the preview and OK keep until its row is edited.
+    recorded: RecordedColors,
 }
 
 impl Open {
@@ -228,7 +230,7 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
     }
     let rows = screen_params(false, &DialogFields::new());
     let initial = fields_of(&rows, &defaults);
-    let recorded = seed.map(|seed| Recorded::new(seed, &defaults, command_params(&initial))).unwrap_or_default();
+    let recorded = seed.clone().map(|seed| RecordedColors::new(&rows, seed, command_params(&initial))).unwrap_or_default();
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let keep_last = action_studio_entry.is_none();
     let dialog = HostedParamDialog::command(&ctx, CMD, initial, move |fields| {
@@ -251,16 +253,15 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
             };
             return Err(why.into());
         }
-        let params = open.params(&result.fields);
         if let Some(entry_id) = open.action_studio_entry {
-            let mut merged = app
+            let entry = app
                 .session()
                 .active()
                 .and_then(|st| st.action_studio.find_entry(entry_id))
                 .and_then(|e| e.params.as_object().cloned())
                 .ok_or_else(|| tl!("The Action Studio entry is no longer available").to_string())?;
-            merged.extend(params);
-            app.run("actionStudio.setParams", json!({ "id": entry_id, "params": Value::Object(merged) }))?;
+            let params = open.merged(entry, &result.fields);
+            app.run("actionStudio.setParams", json!({ "id": entry_id, "params": Value::Object(params) }))?;
             if let Some(open) = app.effect_dialogs_halftone_mut().take()
                 && open.in_source(app)
             {
@@ -268,6 +269,7 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
             }
             return Ok(());
         }
+        let params = command_params(&result.fields);
         let mut open = app.effect_dialogs_halftone_mut().take().ok_or("the dialog is closed")?;
         let done = std::mem::take(&mut open.preview).commit(app, CMD, Value::Object(params));
         match done {
@@ -292,7 +294,8 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
         }
     });
     let id = open_held_with(app, dialog, ok, HeldOptions { cancel: Some(cancel), ..Default::default() }).ok_or("no window")?;
-    *app.effect_dialogs_halftone_mut() = Some(Open { id, document, preview: LivePreview::default(), action_studio_entry, recorded });
+    let preview = LivePreview::default();
+    *app.effect_dialogs_halftone_mut() = Some(Open { id, document, preview, action_studio_entry, entry_params: seed, recorded });
     Ok(Value::Null)
 }
 
@@ -329,7 +332,7 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let shown = app.dialogs().and_then(|host| {
         host.with(|h| {
             h.get_by_id::<HostedParamDialog>(open.id).map(|d| {
-                let params = open.params(d.fields());
+                let params = open.shown_params(d.fields());
                 (d.is_previewing(), Value::Object(params))
             })
         })
@@ -352,11 +355,26 @@ pub fn previewing(app: &VectorcraftApp) -> bool {
 }
 
 impl Open {
-    /// The command's parameters from the dialog's `fields`, with the entry's own values where no row was edited.
-    fn params(&self, fields: &DialogFields) -> serde_json::Map<String, Value> {
+    /// The parameters the preview draws: an entry's as OK would leave them, else the command's from the dialog's fields.
+    fn shown_params(&self, fields: &DialogFields) -> serde_json::Map<String, Value> {
+        match &self.entry_params {
+            Some(entry) => self.merged(entry.clone(), fields),
+            None => command_params(fields),
+        }
+    }
+
+    /// The params `entry` of an Action Studio entry with the values of the dialog's `fields`. The Shape and Angle that
+    /// the entry gives beside a named style stay until another style is picked, which applies its own.
+    fn merged(&self, mut entry: serde_json::Map<String, Value>, fields: &DialogFields) -> serde_json::Map<String, Value> {
         let mut params = command_params(fields);
         self.recorded.restore(&mut params);
-        params
+        let style = |params: &serde_json::Map<String, Value>| params.get("style").and_then(Value::as_str).map(str::to_ascii_lowercase);
+        if named_style(fields) && style(&entry) != style(&params) {
+            entry.remove("shape");
+            entry.remove("angle");
+        }
+        entry.extend(params);
+        entry
     }
 
     fn in_source(&self, app: &VectorcraftApp) -> bool {
