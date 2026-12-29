@@ -4105,7 +4105,7 @@ fn painted_frame_clip(frame: Appearance) -> Node {
     empty.type_path_paint = Some(Box::new(frame));
     let mut empty = Node::new(NodeId(28), NodeKind::Text(Box::new(empty)));
     empty.set_clipping_path(true);
-    assert!(crate::clip_outline(&empty).is_none());
+    assert!(crate::clip_outline(&empty).is_some_and(|(region, _)| region.elements().is_empty()), "no characters give an empty glyph region");
     Node::new(NodeId(29), NodeKind::Group { children: vec![Arc::new(empty)], clip: true })
 }
 
