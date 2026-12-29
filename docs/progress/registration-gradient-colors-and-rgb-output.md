@@ -5,6 +5,8 @@ document. Each stretch between neighboring stops can leave out a different ink. 
 common ink, 50% Registration shows as 50% of each process ink without plates, and a mix of Registration and a spot ink shows the amounts of both.
 A stretch between two Registration stops also qualifies. If any stretch's other stops together print every ink, the preview adds the inks across
 the whole gradient. The export warns once that Registration looks darker without plates. The plates keep the correct tints.
+Pairs at the same written offset have no stretch between them. Stepped fills extend each end color beyond the gradient, so the preview rule checks those colors too.
+Pages that the output device separates skip the preview warning.
 (PostScript Language Reference, third edition, 4.8.4, describes DeviceN color spaces and their tint transforms.)
 
 When the Output settings of a PDF export convert colors to RGB, a gradient or gradient mesh that mixes a spot color with CMYK or gray colors
@@ -15,8 +17,10 @@ EPS tests in `crates/eps/src` cover the per-stretch rule, the warning count, and
 
 - `tests::a_registration_gradient_shows_the_mix_of_its_stops_without_plates`
 - `a_registration_stop_between_cmyk_and_a_spot_keeps_its_color_without_plates`
+- `a_hard_stop_beside_registration_keeps_its_color_without_plates`
 - `a_mix_with_every_ink_beside_registration_shows_all_of_its_inks`
 - `a_stop_with_every_ink_beside_registration_shows_all_of_its_inks`
+- `a_last_stop_with_every_ink_at_a_shared_offset_warns_without_plates`
 - `a_registration_gradient_to_a_process_named_swatch_keeps_every_plate`
 
 PDF tests in `crates/pdf/src` cover plate coverage with an RGB destination.

@@ -467,6 +467,11 @@ fn unit(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
 }
 
+/// The stop offset as written, rounded to seven decimals and kept between `last` and 1.
+fn written_offset(o: f32, last: f64) -> f64 {
+    if o.is_finite() { ((f64::from(o) * 1e7).round() / 1e7).clamp(last, 1.0) } else { last }
+}
+
 /// The color of `stops` (offsets in order, from 0 to 1) at 1, which a diamond gradient without a
 /// frame is everywhere, as [`vectorcraft_color::Gradient::sample`] gives it: the first stop at
 /// 1, the end of the stretch before it when several stops share that offset.
@@ -2119,7 +2124,7 @@ impl<'a> Scene<'a> {
         let mut out: Stops = vec![];
         let mut last = 0.0f64;
         for (o, c) in raw {
-            let o = if o.is_finite() { ((f64::from(o) * 1e7).round() / 1e7).clamp(last, 1.0) } else { last };
+            let o = written_offset(o, last);
             last = o;
             out.push((o, c));
         }
@@ -2162,11 +2167,23 @@ impl<'a> Scene<'a> {
         g.stops.iter().any(prints) && g.stops.iter().zip(g.reached_stops()).any(|(s, r)| r && prints(s))
     }
 
-    /// How the CMYK alternate shows a gradient that prints Registration. In each stretch, the
+    /// How the CMYK alternate shows a gradient that prints Registration. In each written stretch, the
     /// stops other than Registration must leave out a common ink for the shared tint to come from
-    /// Registration alone. If any stretch fails this rule, the alternate adds the inks throughout.
+    /// Registration alone. Each end stop must also be Registration or leave out an ink because
+    /// stepped fills use those colors beyond the gradient ends. If any check fails, the alternate
+    /// adds the inks throughout.
     fn gradient_alternate(&self, g: &vectorcraft_color::Gradient, inks: &[Vec<f32>]) -> Alternate {
+        let ends = [g.stops.first().zip(inks.first()), g.stops.last().zip(inks.last())];
+        if !ends.into_iter().flatten().all(|(s, amounts)| self.fills_every_plate(s) || amounts.iter().any(|t| *t <= 0.0)) {
+            return Alternate::Sum;
+        }
+        let mut last = g.stops.first().map_or(0.0, |s| written_offset(s.offset, 0.0));
         let fits = g.stops.windows(2).zip(inks.windows(2)).all(|(stops, amounts)| {
+            let end = written_offset(stops[1].offset, last);
+            if end == last {
+                return true;
+            }
+            last = end;
             let first_registration = self.fills_every_plate(&stops[0]);
             let second_registration = self.fills_every_plate(&stops[1]);
             amounts[0].iter().zip(&amounts[1]).any(|(&a, &b)| (first_registration || a <= 0.0) && (second_registration || b <= 0.0))
@@ -2387,7 +2404,8 @@ impl<'a> Scene<'a> {
         Some((inks, separated))
     }
 
-    /// Choose the gradient's ink space and warn if its DeviceN alternate adds Registration to every ink.
+    /// Choose the gradient's ink space and warn where the DeviceN alternate adds Registration to
+    /// every ink and the output device does not separate the page.
     fn gradient_ink_space(
         &mut self,
         g: &vectorcraft_color::Gradient,
@@ -2399,7 +2417,7 @@ impl<'a> Scene<'a> {
         let registration = one.is_none() && !names.is_empty() && self.o.level == Level::Three && self.prints_registration(g);
         let alternate = if registration { self.gradient_alternate(g, inks) } else { Alternate::Sum };
         let space = self.mix_space(one, process, names, alternate)?;
-        if registration && alternate == Alternate::Sum {
+        if registration && alternate == Alternate::Sum && !self.in_rip {
             self.warn(REGISTRATION_GRADIENT_ALTERNATE);
         }
         Some(space)

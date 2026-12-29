@@ -2417,6 +2417,18 @@ fn a_registration_stop_between_cmyk_and_a_spot_keeps_its_color_without_plates() 
     }
 }
 
+/// A pair of stops at the same written offset does not mix its inks across a stretch.
+#[test]
+fn a_hard_stop_beside_registration_keeps_its_color_without_plates() {
+    let rich = GradientStop::new(0.5, Color::cmyk(0.8, 0.8, 0.8, 0.8));
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), rich, spot_stop(0.5, "Gold Ink", GOLD, 1.0), registration_stop(1.0, 0.5)]);
+    d.swatches.retain(|s| s.name != "Leaf Ink");
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", out.warnings);
+    let colors = fill_colors(&import(&out.bytes).unwrap().document);
+    assert!(has_cmyk(&colors, [0.5; 4]), "{colors:?}");
+}
+
 /// Between two stops beside Registration that have every ink between them, the color is the mix of
 /// theirs: halfway from 80% of each process ink to Gold Ink, both at half.
 #[test]
@@ -2424,8 +2436,11 @@ fn a_mix_with_every_ink_beside_registration_shows_all_of_its_inks() {
     let rich = GradientStop::new(0.5, Color::cmyk(0.8, 0.8, 0.8, 0.8));
     let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), rich, spot_stop(1.0, "Gold Ink", GOLD, 1.0)]);
     d.swatches.retain(|s| s.name != "Leaf Ink");
-    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    let o = EpsOptions { compatible_gradients: true, ..opts(&d) };
+    let out = export(&d, &o, None, None).unwrap();
     assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 1, "{:?}", out.warnings);
+    let page = crate::scene::Scene::new(&d, &o).in_rip(true).run();
+    assert_eq!(warned(&page.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", page.warnings);
     let color = color_at(&import(&out.bytes).unwrap().document, Point::new(140.0, 70.0));
     let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK, not {color:?}") };
     for (amount, want) in [(c, 0.4), (m, 0.5), (y, 0.8), (k, 0.45)] {
@@ -2445,6 +2460,16 @@ fn a_stop_with_every_ink_beside_registration_shows_all_of_its_inks() {
     assert!(text(&out).contains("/Black (Gold Ink) cvn ]"), "{}", text(&out));
     let colors = fill_colors(&import(&out.bytes).unwrap().document);
     assert!(has_cmyk(&colors, [0.4, 0.52, 0.88, 0.46]), "{colors:?}");
+}
+
+/// A last stop with every ink triggers the preview warning even when it shares the previous offset.
+#[test]
+fn a_last_stop_with_every_ink_at_a_shared_offset_warns_without_plates() {
+    let gold = GradientStop { plates: Some([0.4; 4]), ..spot_stop(1.0, "Gold Ink", GOLD, 0.6) };
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), registration_stop(1.0, 0.5), gold]);
+    d.swatches.retain(|s| s.name != "Leaf Ink");
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 1, "{:?}", out.warnings);
 }
 
 /// A gradient from Registration to a swatch named for a process plate prints Registration on the plate
