@@ -1590,19 +1590,31 @@ pub(crate) fn propagate(
     Ok(result)
 }
 
-/// After Expand Gradient Mesh, fit the text wraps of the selected meshes and their Global Edit peers
-/// to the work limit, then check the saved size of the result. Other mesh effects skip these steps.
-pub(crate) fn settle_expanded_meshes(
+/// Fit the text wraps of the art that an edit made of the selected objects and that Global Edit gave to
+/// the members `spread` ([`super::textwrap_results::fit_spread_wraps`]). After Expand Gradient Mesh, fit
+/// those of the selected meshes and their Global Edit peers to the work limit, make the pieces of the
+/// meshes that lost theirs overlap, then check the saved size of the result.
+pub(crate) fn settle_expanded_art(
     before: &Document,
     d: &mut Arc<Document>,
     mesh_effect: MeshEffect<'_>,
     selected: &[NodeId],
     spread: &[NodeId],
 ) -> Result<()> {
-    if !matches!(mesh_effect, MeshEffect::Expand(_)) {
-        return Ok(());
+    let MeshEffect::Expand(expansion) = mesh_effect else {
+        if spread.is_empty() {
+            return Ok(());
+        }
+        return super::textwrap_results::fit_spread_wraps(before, Arc::make_mut(d), selected, spread);
+    };
+    let doc = Arc::make_mut(d);
+    super::intertwine::fit_freed_wraps(before, doc, selected.iter().chain(spread).copied())?;
+    super::live::overlap_unwrapped_pieces(before, doc, selected, expansion);
+    for id in super::live::overlap_unwrapped_pieces(before, doc, spread, expansion) {
+        if let Some(n) = doc.node_mut(id) {
+            super::object::keep_pixel_aligned(n, Scaling::default());
+        }
     }
-    super::intertwine::fit_freed_wraps(before, Arc::make_mut(d), selected.iter().chain(spread).copied())?;
     super::live::check_mesh_document_budget(d)
 }
 

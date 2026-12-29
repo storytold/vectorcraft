@@ -44,7 +44,7 @@ use super::edit::selected_roots;
 use super::effectcmd::{
     EFFECT_INCOMPLETE, EFFECTS_LEFT, EffectObjects, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT,
 };
-use super::intertwine::{Arrivals, fit_expanded_wraps, fit_freed_wraps};
+use super::intertwine::{Arrivals, fit_expanded_wraps};
 use super::menucmds::{run_raw, squash};
 use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, outline_stroke_except, replace_leaves, styled_copy, with_transparency, with_trim_param};
@@ -1211,11 +1211,8 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
         let meshes = super::live::meshes_under(&s.doc()?.doc, &selected_roots(s)?);
         if !meshes.is_empty() {
             expanded_meshes = s.edit("Expand", |d, _| {
-                let before = d.clone();
                 let limit = super::live::mesh_budget(d);
-                let count = super::live::expand_meshes(d, &meshes, limit)?;
-                fit_freed_wraps(&before, d, meshes.iter().copied())?;
-                Ok(count != 0)
+                Ok(super::live::expand_meshes(d, &meshes, limit)? != 0)
             })?;
         }
     }

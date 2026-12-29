@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
@@ -14,6 +15,7 @@ use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_th
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::edit::check_named_editable;
 use super::super::effectcmd::draws_solids;
+use super::super::intertwine::fit_freed_wraps;
 use super::super::oncanvas::{holding, stored_offset};
 use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
@@ -1865,9 +1867,10 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
 
 /// Object › Expand: each of `meshes` in `d` becomes a group of flat-colored pieces ([`mesh_group`])
 /// in its place in the stacking order and with its id. All the meshes together stay within `left`;
-/// past it nothing is expanded and the error is [`TOO_MANY_MESH_PIECES`]. Returns how many meshes
-/// were expanded.
+/// past it nothing is expanded and the error is [`TOO_MANY_MESH_PIECES`]. The text wraps of the groups
+/// are then fitted to the work limit ([`fit_freed_wraps`]). Returns how many meshes were expanded.
 pub(crate) fn expand_meshes(d: &mut Document, meshes: &[NodeId], left: MeshBudget) -> Result<usize> {
+    let before = d.clone();
     let expansion = MeshExpansion::new(left);
     let mut groups = vec![];
     for id in meshes {
@@ -1878,7 +1881,52 @@ pub(crate) fn expand_meshes(d: &mut Document, meshes: &[NodeId], left: MeshBudge
     for (id, g) in groups {
         *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     }
+    fit_freed_wraps(&before, d, meshes.iter().copied())?;
+    overlap_unwrapped_pieces(&before, d, meshes, &expansion);
     Ok(count)
+}
+
+/// After the edit from `before` to `d` expanded the gradient meshes under `roots` and took text wrap
+/// options off some of them, or off the objects around them: the pieces of each group that no longer
+/// wraps text, on its own or in a group that does, overlap as those of a mesh without a text wrap do
+/// ([`mesh_group`]). The pieces keep their ids. A group stays as it is when the longer outlines would take
+/// more anchor points than `d` has room for ([`mesh_budget`]). Returns the groups that changed.
+pub(crate) fn overlap_unwrapped_pieces(before: &Document, d: &mut Document, roots: &[NodeId], expansion: &MeshExpansion) -> Vec<NodeId> {
+    let wraps = |d: &Document, id: NodeId| d.ancestry(id).unwrap_or_default().iter().filter_map(|i| d.node(*i)).any(|p| p.extras().wrap.is_some());
+    let mut unwrapped = meshes_under(before, roots);
+    unwrapped.retain(|id| wraps(before, *id) && !wraps(d, *id));
+    if unwrapped.is_empty() {
+        return vec![];
+    }
+    let left = mesh_budget(d).anchors;
+    overlap_pieces(before, d, unwrapped, expansion, left)
+}
+
+/// [`overlap_unwrapped_pieces`] of the groups made of `meshes`, which wrap no text, with room for `left` more
+/// anchor points.
+fn overlap_pieces(before: &Document, d: &mut Document, meshes: Vec<NodeId>, expansion: &MeshExpansion, mut left: usize) -> Vec<NodeId> {
+    let anchors = |n: &Node| n.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
+    let mut changed = vec![];
+    for id in meshes {
+        let Some(NodeKind::Mesh(m)) = before.node(id).map(|n| &n.kind) else { continue };
+        if d.ancestry(id).unwrap_or_default().iter().filter_map(|i| d.node(*i)).any(|p| expansion.draws_solids(d, p)) {
+            continue;
+        }
+        let pieces = live::mesh_piece_nodes(m, m.overlapping_pieces(8));
+        let Some(g) = d.node_mut(id).filter(|g| matches!(g.kind, NodeKind::Group { .. })) else { continue };
+        let Some(children) = g.children_mut().filter(|children| children.len() == pieces.len()) else { continue };
+        let used: usize = children.iter().map(|c| anchors(c)).sum();
+        let needed: usize = pieces.iter().map(anchors).sum();
+        let Some(rest) = left.checked_sub(needed.saturating_sub(used)) else { continue };
+        left = rest;
+        for (child, piece) in children.iter_mut().zip(pieces) {
+            if let (NodeKind::Path { path, .. }, NodeKind::Path { path: outline, .. }) = (&mut Arc::make_mut(child).kind, piece.kind) {
+                *path = outline;
+            }
+        }
+        changed.push(id);
+    }
+    changed
 }
 
 pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
@@ -2447,18 +2495,60 @@ mod tests {
             run(&mut s, "select.set", json!({"ids": [a]}));
             assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit}");
             run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2, "appearance": "center"}));
+            let outlines = [a, b].map(|id| {
+                let d = &s.doc().unwrap().doc;
+                let Some(NodeKind::Mesh(m)) = d.node(NodeId(id)).map(|n| &n.kind) else { panic!("{limit}: object {id} is a mesh") };
+                let [meeting, overlapping] = [m.pieces(8), m.overlapping_pieces(8)].map(|pieces| outlines_of(&live::mesh_piece_nodes(m, pieces)));
+                assert_ne!(meeting, overlapping, "{limit}: object {id}");
+                if kept { meeting } else { overlapping }
+            });
             let reply = {
                 let _limit = FitLimit::set(limit);
                 run(&mut s, "object.mesh.expand", json!({}))
             };
             let d = &s.doc().unwrap().doc;
-            for id in [a, b] {
+            for (id, outlines) in [a, b].into_iter().zip(outlines) {
                 let n = d.node(NodeId(id)).unwrap();
                 assert!(matches!(n.kind, NodeKind::Group { .. }), "{limit}: object {id}");
                 assert_eq!(n.extras().wrap, kept.then_some(wrap), "{limit}: object {id}");
+                let children: Vec<Node> = n.children().unwrap().iter().map(|c| (**c).clone()).collect();
+                assert_eq!(outlines_of(&children), outlines, "{limit}: the pieces of object {id}");
             }
             assert_eq!(reply["warning"].is_string(), !kept, "{limit}: {reply}");
         }
+    }
+
+    /// The outline of each of `pieces`.
+    fn outlines_of(pieces: &[Node]) -> Vec<PathData> {
+        pieces.iter().filter_map(|n| n.path_data().cloned()).collect()
+    }
+
+    /// The pieces of a group without a text wrap keep the outlines that meet when the longer ones that
+    /// overlap would take more anchor points than are left, and keep their ids when they get those.
+    #[test]
+    fn pieces_overlap_within_the_anchor_points_that_are_left() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let mut before = s.doc().map(|st| (*st.doc).clone()).unwrap();
+        let mut unwrapped = before.clone();
+        before.node_mut(a).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 3.0, invert: false });
+        let budget = mesh_budget(&unwrapped);
+        expand_meshes(&mut unwrapped, &[a], budget).unwrap();
+        let mut d = before.clone();
+        expand_meshes(&mut d, &[a], budget).unwrap();
+        d.node_mut(a).unwrap().extras_mut().wrap = None;
+
+        let pieces = |d: &Document| -> Vec<Node> { d.node(a).unwrap().children().unwrap().iter().map(|c| (**c).clone()).collect() };
+        let ids = |pieces: &[Node]| pieces.iter().map(|n| n.id).collect::<Vec<_>>();
+        let (meeting, wanted) = (pieces(&d), outlines_of(&pieces(&unwrapped)));
+        let own = ids(&meeting);
+        assert_ne!(outlines_of(&meeting), wanted);
+        assert!(overlap_pieces(&before, &mut d, vec![a], &MeshExpansion::default(), 0).is_empty());
+        assert_eq!(pieces(&d), meeting);
+        assert_eq!(overlap_unwrapped_pieces(&before, &mut d, &[a], &MeshExpansion::default()), [a]);
+        assert_eq!(outlines_of(&pieces(&d)), wanted);
+        assert_eq!(ids(&pieces(&d)), own);
     }
 
     #[test]

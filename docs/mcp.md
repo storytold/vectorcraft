@@ -26462,7 +26462,8 @@ to `object.expand`, to `effect.expandAppearance`, to `brush.delete` with `expand
 replaces a Repeat with its copies. `effect.expandAppearance` and `brush.delete` also take a negative offset or an inverted wrap off
 an object whose pieces have more than 800 anchors and subpaths together, too many to join. A gradient mesh counts as its
 bounds, and the group that `object.mesh.expand` or `object.expand` makes of it by the outlines of its pieces, so the same applies
-there and to the Global Edit peers that expand with it. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
+there. While its pieces wrap type they meet, and without the options they overlap, as those of a mesh without a text wrap do.
+The same limits apply to the other Global Edit members that get the art of an expanded object. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
 clip group does not count what it clips. The reply then has the Text Wrap warning in `warning` and `warningDetails`, and the status bar shows it. These rules are
 VectorCraft's own.
 

@@ -17,6 +17,29 @@ pub const WRAPS_DROPPED: &str = "Text Wrap: wrapping text around the new art wou
 thread_local! {
     /// Whether [`note_dropped`] was called with `true` in the running [`with_dropped`].
     static DROPPED: Cell<bool> = const { Cell::new(false) };
+    /// Whether a [`with_dropped`] is running.
+    static REPORTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sets [`REPORTING`] until it is dropped, also when the run panics.
+struct Reporting(bool);
+
+impl Reporting {
+    fn start() -> Self {
+        Self(REPORTING.replace(true))
+    }
+}
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        REPORTING.set(self.0);
+    }
+}
+
+/// Whether the running command reports losses of text wrap options ([`with_dropped`]), so its edit
+/// can take options off art that is too much work to wrap type around.
+pub fn reports_losses() -> bool {
+    REPORTING.get()
 }
 
 /// Note for [`with_dropped`] that art put in the document goes without its source's text wrap
@@ -29,6 +52,7 @@ pub fn note_dropped(dropped: bool) {
 /// also counts for a `with_dropped` around this one. When `run` fails, its edit is undone and its
 /// losses do not count.
 pub fn with_dropped<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
+    let _reporting = Reporting::start();
     let outer = DROPPED.replace(false);
     let out = run();
     let dropped = DROPPED.replace(outer);
