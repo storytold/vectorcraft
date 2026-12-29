@@ -513,8 +513,12 @@ private editing data. VectorCraft:
   type objects with a Warp and paths with a Warp or an effect on a fill or stroke it compares, past 2,048 comparisons with artboards, or past the 8,000,000 anchors
   or 32,000,000 lines that the effects may make for these comparisons in a save), gradients on strokes in version 14 and 15 data, and gradients that are freeform or
   contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint
-  a stroke and another fill or stroke or a stroke beside a Warp, lie at more than one place, are moved by an effect or are hidden and placed by hand
-  among them) or that has attributes the text document leaves out (lists and a painted
+  a stroke beside a Warp or a Free Distort or a stroke and a hidden fill or stroke, are bent by a Warp or a Free Distort, are moved by a Transform that
+  makes copies or moves at random, are moved by a Transform or paint several fills and strokes beside an effect that reshapes the outline (such as
+  Offset Path), are scaled or turned by a Transform on a stroke that a plain line can't draw or to about
+  a seventh of their size or less, are at one place on a stroke and another fill or stroke that Transforms of their own move apart, are shared or moved on more than 64 fills
+  and strokes or are hidden and placed by hand among them) or that has
+  attributes the text document leaves out (lists and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
   than 256 stops or without extent as their average color, each with a warning. A freeform gradient is written as a

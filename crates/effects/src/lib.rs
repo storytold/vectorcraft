@@ -234,7 +234,7 @@ pub use catalog::{
     EffectInfo, Lengths, WARP_STYLES, built_in_effect, effect_catalog, effect_info, is_length, length_range, level_range, number_range,
     plugin_effects, raster_px_range, texture_surface_range,
 };
-pub use distort::{transform_places, transform_translation};
+pub use distort::{transform_from_result, transform_places, transform_translation};
 pub(crate) use geometry::{Budget, HiddenArt, apply_counted, painted_run_needs_document, spend_painted_run, trial_effects};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, STROKE_BOUNDS, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying,

@@ -228,6 +228,7 @@ pub use ops::MAX_OUTLINE_LINES;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub use ops::outlines_countable;
+pub(super) use ops::same_place;
 pub use ops::{
     MAX_FILE_LOOK_PAIRS, ParsedStyle, measure_with_strokes, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
     parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list, reshapes_whole,

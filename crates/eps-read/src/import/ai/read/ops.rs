@@ -18,6 +18,7 @@ use super::{
 };
 use crate::ai_ops::keep_read_flat;
 use crate::import::ai::envelope::{Shared, Spent, WeighedStroke, aligns_dashes, show_members};
+use crate::import::ai::type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 use craft_geom::{PathData, Vec2};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect};
 use vectorcraft_effects::EffectWork;
@@ -1053,6 +1054,7 @@ impl<'a> Reader<'a> {
             copies: None,
             space,
             turn: self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn),
+            framed: false,
         };
         let Some(appearance) = unmatched_appearance(object, &st, &paints) else {
             return self.warn(super::types::APPEARANCE_LEFT_OUT);
@@ -1188,6 +1190,7 @@ impl<'a> Reader<'a> {
             copies: (!hidden).then_some(&self.hidden_ids),
             space,
             turn,
+            framed: drawn_frame.is_some(),
         };
         let read = self.styles.get(&style).filter(reads).filter(|st| live(st) && !paints_partly(object, st, &self.partly_read));
         // A drawn look with something in it that isn't read stays, whatever the style: the page's art
@@ -2041,6 +2044,8 @@ struct StylePaints<'a> {
     space: Affine,
     /// How far the object is turned ([`Reader::turned`]), which places a freeform gradient.
     turn: f64,
+    /// Is the object type with a painted frame ([`Reader::painted_frames`])?
+    framed: bool,
 }
 
 /// The brush of `drafts` that the Brushes panel keeps under `name`. `kept`: which of them are kept.
@@ -2302,7 +2307,7 @@ fn item_shows(item: &AppearanceItem) -> bool {
 /// hundredth of a point and a ten-thousandth of the longer gradient's length)? Radial ones may give the
 /// same ellipse by different points of it. Linear ones must also run the same way, to a few degrees,
 /// however short they are: past its ends, a ramp paints everything on either side of it.
-fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
+pub(in crate::import::ai) fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
     let length = |g: &vectorcraft_color::gradient::GradientPaint| g.geom.map_or(0.0, |geom| geom.length());
     same_place_within(a, b, 1e-2 + 1e-4 * length(a).max(length(b)))
 }
@@ -3932,6 +3937,97 @@ fn stroke_gradient(
     }
 }
 
+/// The gradients of the fills and strokes of style `st`, by their place in it, that several of them
+/// paint with or that a Transform moves, each where type with the drawn look `look` has it
+/// ([`type_gradient_places`]): none for an object that isn't type (`slot`). `None` when the look
+/// doesn't tell where one is.
+fn type_gradients(look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints, slot: bool) -> Option<HashMap<usize, Paint>> {
+    let mut out = HashMap::new();
+    if !slot {
+        return Some(out);
+    }
+    let mut named: Vec<(&str, Vec<usize>)> = vec![];
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for (n, name) in st.items.iter().enumerate().filter_map(|(n, i)| i.gradient_name().map(|name| (n, name))) {
+        let name = paints.names.get(Global::Gradient, name);
+        let i = *at.entry(name).or_insert(named.len());
+        if i == named.len() {
+            named.push((name, vec![]));
+        }
+        if let Some((_, rows)) = named.get_mut(i) {
+            rows.push(n);
+        }
+    }
+    let gradients = named.iter().map(|(_, rows)| (rows.len(), rows.iter().filter_map(|n| st.looks.get(*n)).flat_map(|l| &l.effects)));
+    if gradient_rows_to_place(&st.effects, gradients)? == 0 {
+        return Some(out);
+    }
+    // The look is at the art's scale (a Large Canvas copy's is up), and the effects at the file's.
+    let k = paints.space.determinant().abs().sqrt();
+    let at_scale = |effects: &[Effect]| {
+        let mut effects = effects.to_vec();
+        if k.is_finite() && k > 0.0 && (k - 1.0).abs() > 1e-9 {
+            effects.iter_mut().for_each(|e| vectorcraft_effects::scale_effect(e, k));
+        }
+        effects
+    };
+    let effects = at_scale(&st.effects);
+    let shows = |n: &Node| paints.drawn_in(look, n) && (n.id == look.id || n.opacity > 0.0);
+    for (name, rows) in named {
+        let own: Vec<Vec<Effect>> = rows.iter().map(|n| st.looks.get(*n).map_or_else(Vec::new, |l| at_scale(&l.effects))).collect();
+        let mut sharing = Vec::with_capacity(rows.len());
+        for (n, effects) in rows.iter().zip(&own) {
+            let (fill, drawn) = match st.items.get(*n) {
+                Some(crate::import::ai::style::StyleItem::Stroke { width, .. }) => (false, line_width(*width) > 0.0),
+                _ => (true, true),
+            };
+            let shown = drawn && st.looks.get(*n).is_none_or(|l| l.visible && l.opacity > 0.0);
+            sharing.push(GradientRow { fill, shown, effects });
+        }
+        // A file may define a name again: with other stops it is another gradient.
+        let is = |g: &vectorcraft_color::gradient::GradientPaint| g.swatch.as_deref() == Some(name);
+        let look = GradientLook { look, drawn: &shows, is: &is, alike: &|a, b| a.gradient == b.gradient, framed: paints.framed };
+        match type_gradient_places(look, &effects, &sharing) {
+            GradientPlaces::AsDrawn => {}
+            GradientPlaces::Unknown => return None,
+            GradientPlaces::At(places) => out.extend(rows.into_iter().zip(places.into_iter().map(|g| Paint::Gradient(Box::new(g))))),
+        }
+    }
+    Some(out)
+}
+
+/// How [`styled_stroke`] places a pattern, by its name, matrix and controls, and a gradient, on a
+/// stroke of a weight: `None` for one whose place isn't known.
+type StrokePlaces<'a> =
+    (&'a dyn Fn(&str, Option<[f64; 6]>, &[f64]) -> Option<Paint>, &'a dyn Fn(&vectorcraft_color::gradient::GradientPaint, f64) -> Option<Paint>);
+
+/// Stroke `item` of style `st` on `object`, with its brush's settings and its pattern or gradient
+/// placed. `None` when one of them isn't read.
+fn styled_stroke(
+    object: &Node,
+    st: &crate::import::ai::style::ArtStyle,
+    item: &crate::import::ai::style::StyleItem,
+    paints: &StylePaints,
+    (place_pattern, place_gradient): StrokePlaces,
+) -> Option<AppearanceItem> {
+    let crate::import::ai::style::StyleItem::Stroke { brush, pattern, profile, .. } = item else { return None };
+    let own = match brush {
+        Some((name, settings)) => brush_settings(object, st, name, settings, profile.is_some(), paints)?,
+        None => serde_json::Map::new(),
+    };
+    let mut layer = stroke_layer(item, paints.arrowheads)?;
+    if let AppearanceItem::Stroke(s) = &mut layer {
+        s.brush_options = own;
+        if let Some((name, matrix, controls)) = pattern {
+            s.paint = place_pattern(name, *matrix, controls)?;
+        }
+        if let Paint::Gradient(g) = &s.paint {
+            s.paint = place_gradient(g, s.width)?;
+        }
+    }
+    Some(layer)
+}
+
 /// `appearance`, read from a style, with its strokes and effects at the document's scale, as the art (a
 /// Large Canvas copy's is scaled up). `space`: art space to the document. `own_size`: are symbols kept
 /// at their own size ([`Reader::symbols_own_size`])?
@@ -4179,6 +4275,7 @@ fn styled(
         _ => None,
     };
     let placements = look_placements(look, st, paints, stacked, as_look);
+    let own_places = type_gradients(look, st, paints, slot)?;
     let LookPlacements { placed, moved, .. } = &placements;
     // A stack's gradients are each its own swatch, placed where the drawn look has it: one fitted
     // to the object's bounds instead could lie elsewhere, so such a stack keeps its drawn look. So
@@ -4221,6 +4318,7 @@ fn styled(
         let mut layer = match item {
             StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
             StyleItem::Freeform(fill) => AppearanceItem::Fill(FillLayer::new(placed_freeform(object, fill, &st.effects, paints)?)),
+            StyleItem::Gradient { .. } if own_places.contains_key(&n) => AppearanceItem::Fill(FillLayer::new(own_places.get(&n)?.clone())),
             StyleItem::Gradient { name, angle } => {
                 // The drawn look's gradients are keyed by the names they got in the document.
                 let shown = name.as_ref().map(|n| paints.names.get(Global::Gradient, n)).or(own_name);
@@ -4255,27 +4353,14 @@ fn styled(
                 AppearanceItem::Fill(FillLayer::new(paint))
             }
             StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(place_pattern(name, *matrix, controls)?)),
-            StyleItem::Stroke { brush, pattern, profile, .. } => {
-                let own = match brush {
-                    Some((name, settings)) => brush_settings(object, st, name, settings, profile.is_some(), paints)?,
-                    None => serde_json::Map::new(),
-                };
-                let mut layer = stroke_layer(item, paints.arrowheads)?;
-                if let AppearanceItem::Stroke(s) = &mut layer {
-                    s.brush_options = own;
-                }
-                if let (AppearanceItem::Stroke(s), Some((name, matrix, controls))) = (&mut layer, pattern) {
-                    s.paint = place_pattern(name, *matrix, controls)?;
-                }
+            StyleItem::Stroke { .. } => {
+                let shows = st.looks.get(n).is_none_or(|l| l.visible && l.opacity > 0.0);
                 // A gradient stroke names its swatch (`style::stroke_item`): it is placed as the
                 // drawn look has it, else fitted at its angle, as a fill's is.
-                if let AppearanceItem::Stroke(s) = &mut layer
-                    && let Paint::Gradient(g) = &s.paint
-                {
-                    let shows = s.width > 0.0 && st.looks.get(n).is_none_or(|l| l.visible && l.opacity > 0.0);
-                    s.paint = stroke_gradient(g, shows, look, &placements, paints)?;
-                }
-                layer
+                let gradient = |g: &vectorcraft_color::gradient::GradientPaint, width: f64| {
+                    own_places.get(&n).cloned().or_else(|| stroke_gradient(g, shows && width > 0.0, look, &placements, paints))
+                };
+                styled_stroke(object, st, item, paints, (&place_pattern, &gradient))?
             }
         };
         if let Some(look) = st.looks.get(n) {
@@ -7456,6 +7541,7 @@ mod tests {
             copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
+            framed: false,
         };
         let look = Node::group(NodeId(4), vec![square(5, red())]);
         // Whether `n` takes the style: with its drawn look, and where the file has none.
@@ -7509,6 +7595,7 @@ mod tests {
             copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
+            framed: false,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
         let checks = &mut OutlineChecks::new();
@@ -7560,6 +7647,7 @@ mod tests {
             copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
+            framed: false,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
         let image =
@@ -7643,6 +7731,7 @@ mod tests {
             copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
+            framed: false,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
         let image =
