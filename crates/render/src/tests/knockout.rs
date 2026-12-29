@@ -965,6 +965,44 @@ fn a_hidden_member_leaves_no_fringe_at_the_edge_of_the_clipping_letter() {
     assert!(partly > 0, "no pixel is partly covered by the letter");
 }
 
+/// A knockout clip group of a red square and a Multiply violet one above it, which a path from
+/// x 20.5 to 80.25 clips.
+fn clipped_by_path(d: &mut Document) -> Node {
+    let all = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.5, 10.0, 80.25, 90.0)), Appearance::default());
+    clip.set_clipping_path(true);
+    let (red, mut violet) = (square(d, all, [1.0, 0.0, 0.0]), square(d, all, VIOLET));
+    violet.blend = Blend::Multiply;
+    let children = [clip, red, violet].into_iter().map(Arc::new).collect();
+    let mut g = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    g.knockout = Knockout::On;
+    g
+}
+
+/// At the edges of a clipping path without a frame the top member of a knockout clip group mixes with
+/// the art below the group alone: the red member that it hides leaves no fringe. An isolated group and
+/// one in another knockout group draw the same edge.
+#[test]
+fn a_hidden_member_leaves_no_fringe_at_the_edge_of_a_clipping_path() {
+    let multiplied = [0, 1, 2].map(|i| ORANGE[i] * VIOLET[i]);
+    let plain: Tweak = |_, _| {};
+    for (what, isolate, levels, shown) in
+        [("on the art below", false, 0, multiplied), ("isolated", true, 0, VIOLET), ("in a knockout group", false, 1, multiplied)]
+    {
+        let (r, _) = draw_new(|d| {
+            let below = square(d, Rect::new(0.0, 0.0, 100.0, 100.0), ORANGE);
+            let mut g = clipped_by_path(d);
+            g.isolate = isolate;
+            let n = in_knockout_groups(d, g, levels, plain);
+            group_of(d, Knockout::Off, vec![below, n])
+        });
+        for (column, cover) in [(19, 0.0), (20, 0.5), (50, 1.0), (80, 0.25), (81, 0.0)] {
+            let (px, want) = (r.pixel(column, 50), mixed(ORANGE, shown, cover));
+            assert_eq!(channels_near(px, want), 3, "{what}, column {column}: {px:?}, want {want:?}");
+        }
+    }
+}
+
 /// A clip group that knocks out, as an element of other knockout groups, isolated or not, keeps the
 /// frame of the type that clips it under a Multiply member.
 #[test]

@@ -129,10 +129,7 @@ fn named(v: Option<&str>, key: &str, cmd: &str) -> Result<String> {
 
 /// `key`'s value as a name, or `None` when it is missing or empty.
 fn optional_name(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
-    match str_param(p, key).map(str::trim).filter(|v| !v.is_empty()) {
-        Some(v) => named(Some(v), key, cmd).map(Some),
-        None => Ok(None),
-    }
+    super::trimmed_param(p, key, cmd)?.map(|v| named(Some(v), key, cmd)).transpose()
 }
 
 /// The `names` of a delete, or without them `fallback` (what the panel acts on) as the one name.

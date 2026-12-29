@@ -190,8 +190,9 @@ impl Writer<'_> {
         // The whole ramp, as a linear gradient that pads.
         let linear = Gradient { kind: GradientKind::Linear, ..g.gradient.clone() };
         let spread = linear.is_spread();
-        let stops = curve_as_stops(&linear, self.doc);
-        let ramp = written_runs(&stops, self.doc);
+        // The canvas draws the slices in screen colors.
+        let stops = curve_as_stops(&linear, self.doc, true);
+        let ramp = written_runs(&stops, self.doc, true);
         if !writable_gradient(&ramp) {
             return false;
         }

@@ -2445,6 +2445,12 @@ pub fn drawn_patterns(d: &Document, masks: bool) -> HashSet<String> {
     drawn_levels(d, masks).into_keys().filter(|(pattern, _)| *pattern).map(|(_, name)| name.to_owned()).collect()
 }
 
+/// The symbols (`false`) and patterns (`true`) that the art of `d` draws, by name, as
+/// [`drawn_patterns`] finds the patterns.
+pub fn drawn_definitions(d: &Document, masks: bool) -> HashSet<(bool, String)> {
+    drawn_levels(d, masks).into_keys().map(|(pattern, name)| (pattern, name.to_owned())).collect()
+}
+
 /// Symbol instance `n`, while [`bake_document_placing_symbols`] bakes and its symbol is one it
 /// places, as the art it draws: the symbol's art with the instance's own appearance changes and
 /// its stain ([`vectorcraft_doc::symbol_overrides::instance_art`]), placed by the instance as the exporters
@@ -3659,7 +3665,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     // Keep guides at the outer level after frame artwork, the glyph clip and character strokes.
     let guides = members.split_off(Node::guide_run_start(&members));
     let mut inner = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
-    move_clip_appearance(n, &mut m, &mut inner);
+    move_clip_appearance(n.extras().clip_wrapper, &mut m, &mut inner);
     match &mut m.kind {
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
             *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
