@@ -3109,6 +3109,94 @@ fn crop_marks_without_the_strokes_go_around_the_copies_of_the_strokes() {
     }
 }
 
+/// The Crop Marks of clipping pieces go around their fills and strokes as effects of their own change
+/// them, and around the strokes of the group of the pieces, as they do on objects that do not clip.
+/// The test checks marks over the art and alone. For filled pieces with drawn strokes in a group
+/// with a Transform, it checks the marks alone.
+#[test]
+fn crop_marks_of_clipping_pieces_go_around_reshaped_fills_and_group_strokes() {
+    fn without_fills(n: &mut Node) {
+        n.appearance.items.retain(|i| !i.is_fill());
+        for c in n.children_mut().into_iter().flatten() {
+            without_fills(Arc::make_mut(c));
+        }
+    }
+    let d = Document::new(800.0, 800.0);
+    let marks_of = |n: &Node| {
+        let art = crate::crop_marks_art(Some(&d), n).expect("the object has marks");
+        let [object, marks] = art.children().unwrap().as_slice() else { panic!("the object and its marks") };
+        let mut items = 0;
+        let held = |i: &&vectorcraft_doc::AppearanceItem| i.visible() && !i.paint().is_none() || i.measure_for_marks();
+        object.walk(&mut |c| items += c.appearance.items.iter().filter(held).count());
+        (marks.geometric_bounds().unwrap(), items)
+    };
+    let square = |id: u64, x: f64, look: Appearance| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), look);
+    let offset = |by: i32| vec![fx("path.offsetPath", json!({"offset": by}))];
+    let wide_fill = |stroke: Paint| {
+        let mut look = Appearance::basic(blue(), stroke, 4.0);
+        look.items.iter_mut().filter(|i| i.is_fill()).for_each(|i| *i.effects_mut() = offset(30));
+        look
+    };
+    let mut narrow_stroke = Appearance::basic(blue(), green(), 4.0);
+    narrow_stroke.stroke_mut().unwrap().effects = offset(-20);
+    let turned = |reference: i32| fx("distort.transform", json!({"rotate": 90, "reference": reference, "moveH": 300, "copies": 1}));
+    let marked = |mut n: Node, before: Option<Effect>| {
+        n.appearance.effects = before.into_iter().chain([fx(crate::CROP_MARKS, json!({}))]).collect();
+        n
+    };
+
+    let mut cases = vec![];
+    for (what, look, check_group_over_art) in [
+        ("a wide fill beside a stroke", wide_fill(green()), false),
+        ("a wide fill alone", wide_fill(Paint::None), true),
+        ("a fill beside a narrow stroke", narrow_stroke, false),
+    ] {
+        for reference in [0, 4] {
+            let piece = square(4, 0.0, look.clone());
+            let group = Node::group(NodeId(3), vec![Arc::new(piece.clone())]);
+            cases.push((format!("{what}, reference {reference}"), marked(piece, Some(turned(reference))), true));
+            cases.push((format!("{what} in a group, reference {reference}"), marked(group, Some(turned(reference))), check_group_over_art));
+        }
+    }
+    let filled = Appearance::basic(blue(), Paint::None, 0.0);
+    let stroked = Appearance::basic(Paint::None, green(), 4.0);
+    for (what, second, nested) in [
+        ("filled pieces", &filled, false),
+        ("a filled and a stroked piece", &stroked, false),
+        ("a moved group of a filled and a stroked piece", &stroked, true),
+    ] {
+        for before in [None, Some(turned(0))] {
+            let mut pieces = vec![Arc::new(square(4, 0.0, filled.clone())), Arc::new(square(5, 120.0, second.clone()))];
+            if nested {
+                let mut inner = Node::group(NodeId(6), pieces);
+                inner.appearance.effects.push(fx("distort.transform", json!({"moveH": 10})));
+                pieces = vec![Arc::new(inner)];
+            }
+            let mut group = Node::group(NodeId(3), pieces);
+            group.appearance = Appearance::basic(Paint::None, green(), 40.0).into();
+            cases.push((format!("a stroke of a group of {what}, turned: {}", before.is_some()), marked(group, before), true));
+        }
+    }
+    for (what, plain, check_over_art) in cases {
+        let mut clip = plain.clone();
+        let mut less = plain.clone();
+        if plain.children().is_some() {
+            clip.extras_mut().clip_pieces = true;
+            less.appearance.items.clear();
+        }
+        without_fills(&mut less);
+        let (want, (other, _)) = (marks_of(&plain).0, marks_of(&less));
+        assert!(!near_rect(want, other), "{what}: the paint places the marks");
+        if check_over_art {
+            let over = marks_of(&clip.clip_paint().stroke.unwrap()).0;
+            assert!(near_rect(over, want), "{what}, over the art: {over:?}, not {want:?}");
+        }
+        let (alone, items) = marks_of(&clip.clip_crop_marks().unwrap());
+        assert!(near_rect(alone, want), "{what}, alone: {alone:?}, not {want:?}");
+        assert_eq!(items, 0, "{what}: the marks alone have no paint beside them");
+    }
+}
+
 /// A group of clipping pieces shows its fill and strokes while the pieces have a region in common. Apart,
 /// it shows its Crop Marks alone, or nothing.
 #[test]

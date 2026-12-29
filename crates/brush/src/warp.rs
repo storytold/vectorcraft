@@ -1624,6 +1624,7 @@ fn outline_profile_art(
                 darkened: st.darkened,
                 open: Default::default(),
                 part: None,
+                measure_for_marks: st.measure_for_marks,
             };
             Node::path(NodeId(0), Arc::unwrap_or_clone(region), Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() })
         } else if item.paint().is_none() {

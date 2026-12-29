@@ -1020,6 +1020,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
                 darkened: _,
                 open: _,
                 part: _,
+                measure_for_marks: _,
             } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }

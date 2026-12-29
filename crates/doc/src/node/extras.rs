@@ -222,6 +222,10 @@ pub struct NodeExtras {
     /// Crop Marks to go around it ([`Node::clip_paint`]), which those do not paint either. Documents
     /// do not save this flag. That of [`Self::instance_art`] they do.
     pub operand_instance: bool,
+    /// The object is a piece of a clipping path that [`Self::operand_instance`] keeps the fills and
+    /// strokes of the groups around it off when they are drawn. Those Crop Marks go around count along it
+    /// ([`crate::StrokeLayer::measure_for_marks`]). Documents do not save this flag.
+    pub measured_piece: bool,
     /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
     /// live type, as generated art can make it: Outline view draws it hollow while the glyph
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
@@ -486,6 +490,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     type_rows_below: 0..0,
     inline_art: false,
     operand_instance: false,
+    measured_piece: false,
     converted_type: false,
     outlined_text_stroke: false,
     shape_source: None,
