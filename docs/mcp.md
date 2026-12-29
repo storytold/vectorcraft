@@ -14239,6 +14239,8 @@ The flat art of a group goes in the place of the topmost of its objects where al
 not pass art that it overlaps and that is not a target, nor the fill, stroke or type frame of a clipping path that it
 overlaps, and it does not leave or enter a clip group, a clipping layer, or a layer or group with opacity, a blend mode,
 an opacity mask, effects, a fill or a stroke, except that flat art of clipped objects can go outside their clipping path.
+There is one more exception: when the topmost object of another group of objects that flatten together lies between two
+objects of this group in paint order and the two groups touch, this group stays whole in the place of its topmost object.
 The same goes for a knockout layer or group, and for one with Knockout Group off in a knockout group or page.
 The place is also in a layer that prints, shows and is a template as that of the topmost object does. An object that
 blends with the art below it stays with that art in an isolated layer or group, and so does an object under art there that

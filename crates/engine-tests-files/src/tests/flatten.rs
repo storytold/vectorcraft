@@ -2704,7 +2704,9 @@ fn assert_flattens(s: &mut Session, ids: &[NodeId], listed: &[NodeId], preserve_
     assert_eq!(affected, listed.iter().map(|id| id.0).collect::<Vec<_>>(), "{case}: the preview");
 
     let (flat, ..) = flatten(s, params);
-    assert_eq!(flat.len(), 1, "{case}: one piece of flat art");
+    // The reply also names the objects that stay.
+    let made = flat.iter().filter(|made| !ids.iter().any(|id| id.0 == **made)).count();
+    assert_eq!(made, 1, "{case}: one piece of flat art in {flat:?}");
     for id in ids {
         assert_eq!(exists(s, id.0), !listed.contains(id), "{case}: {id:?}");
     }
