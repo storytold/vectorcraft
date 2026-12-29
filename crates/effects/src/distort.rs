@@ -378,7 +378,7 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
     if !TransformOptions::of(p).objects {
         return (Affine::IDENTITY, 0);
     }
-    (transform_affine(b, p, seed), num(p, "copies", 0.0).clamp(0.0, 1000.0) as usize)
+    (transform_affine(b, p, seed), vectorcraft_doc::random_transform::copies(p))
 }
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
