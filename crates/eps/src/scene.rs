@@ -721,6 +721,10 @@ pub(crate) struct Scene<'a> {
     /// device separates: where it is paper white it puts none of the plate's ink down, and the
     /// plate below it is left as it is ([`Self::inked_spans`]).
     keep_below: bool,
+    /// The tiles of an overprinting pattern are being drawn on a plate: their art without the
+    /// plate's ink, which the separator has marked ([`Self::leaves_ink`]), leaves the plate below
+    /// the pattern as it is.
+    tiles_keep_below: bool,
     /// While a gradient along or across a stroke or a composite print job is written: a gradient
     /// that mixes a spot ink with colors written in RGB, or with one named for a process ink, is
     /// written in the colors it shows, without the ink ([`Self::ink_stops`]).
@@ -791,6 +795,7 @@ impl<'a> Scene<'a> {
             mesh_spot_plates: OnceCell::new(),
             stopped: None,
             keep_below: false,
+            tiles_keep_below: false,
             process_rgb_mixes: false,
             overprinting: false,
             brush_overprints: false,
@@ -1137,6 +1142,13 @@ impl<'a> Scene<'a> {
         (overprint || self.brush_overprints) && !discarded
     }
 
+    /// Whether a fill or stroke of `paint` marked to overprint (`overprint`) is art of an overprinting
+    /// pattern's tile that has none of the plate's ink: it is left out, and the art below it in the
+    /// tiles is cut to its outline ([`Self::tile_cuts`]).
+    fn leaves_ink(&self, overprint: bool, paint: &Paint) -> bool {
+        self.tiles_keep_below && overprint && vectorcraft_doc::overprint::is_white(paint)
+    }
+
     /// Whether `paint` is a tint above 0% of a spot swatch with a solid color, which the page writes
     /// as a Separation ink of its own ([`Self::spot_space`]); a link is judged by the first swatch of
     /// its name.
@@ -1455,13 +1467,13 @@ impl<'a> Scene<'a> {
 
     /// Fill `bp` (by `rule`) with paint `p`; `bounds` places unplaced gradients and patterns.
     fn fill(&mut self, bp: &BezPath, rule: FillRule, p: &Paint, bounds: Rect, overprint: bool) {
-        if p.is_none() {
+        if p.is_none() || self.leaves_ink(overprint, p) {
             return;
         }
         if let Paint::Gradient(g) = p
             && g.contour().is_some()
         {
-            self.contour_fill(g, bp, rule, overprint);
+            self.contour_fill(g, bp, rule, overprint || self.tiles_keep_below);
             return;
         }
         let on = self.overprint_on(overprint);
@@ -1562,9 +1574,11 @@ impl<'a> Scene<'a> {
 
     /// [`Self::paint_area`] for a fill or stroke that overprints when `overprint` is true.
     fn paint_overprinting(&mut self, overprint: bool, p: &Paint, bounds: Rect, area: Rect) {
-        let keep = std::mem::replace(&mut self.keep_below, self.plate && overprint);
+        let outer = (self.keep_below, self.tiles_keep_below);
+        self.keep_below = self.plate && (overprint || self.tiles_keep_below);
+        self.tiles_keep_below = self.keep_below && matches!(p, Paint::Pattern { .. });
         self.paint_area(p, bounds, area);
-        self.keep_below = keep;
+        (self.keep_below, self.tiles_keep_below) = outer;
     }
 
     /// Paint all of `area` (inside the current clip) with gradient or pattern `p`, placed on
@@ -1665,7 +1679,9 @@ impl<'a> Scene<'a> {
             }
             TileCuts::Mixed => {
                 self.warn(TILES_KNOCK_OUT);
+                let outer = std::mem::replace(&mut self.tiles_keep_below, false);
                 self.knocked_out(|s| s.draw_tiles(def, paint_xf, offsets, None));
+                self.tiles_keep_below = outer;
             }
         }
     }
@@ -1750,6 +1766,9 @@ impl<'a> Scene<'a> {
         }
         self.note_item(st.opacity, st.blend);
         let overprint = self.overprints(st.overprint, &st.paint);
+        if self.leaves_ink(overprint, &st.paint) {
+            return;
+        }
         let paint_bounds = st.paint_bounds(bounds);
         if paints_area(&st.paint) {
             // The area the stroke paints, as Outline Stroke makes it, painted with the pattern's
@@ -1922,6 +1941,9 @@ impl<'a> Scene<'a> {
         }
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
+        // The separator leaves out the art without the plate's ink of a stroke that overprints.
+        let kept = self.tiles_keep_below.then(|| StrokeLayer { overprint: true, ..st.clone() });
+        let st = kept.as_ref().unwrap_or(st);
         let plate = doc.brush_plate.as_ref().filter(|plate| self.plate && plate.is_postscript());
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
@@ -2090,7 +2112,7 @@ impl<'a> Scene<'a> {
     /// job's fonts in solid paint `p`: each glyph at its own place, through a font made for its
     /// size and slant.
     fn show(&mut self, glyphs: &[(usize, f64, &vectorcraft_text::PositionedGlyph)], p: &Paint, overprint: bool) {
-        if glyphs.is_empty() {
+        if glyphs.is_empty() || self.leaves_ink(overprint, p) {
             return;
         }
         let on = self.overprint_on(overprint);

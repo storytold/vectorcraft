@@ -560,6 +560,12 @@ impl Exporter<'_> {
         true
     }
 
+    /// Whether an image drawn now keeps RGB pixels that are all gray in RGB ([`crate::output::ColorOut::keeps_neutral_rgb`]).
+    /// In an opacity mask they are gray samples, whose brightness masks: black in four inks is not fully black.
+    pub(super) fn keeps_neutral_rgb(&self) -> bool {
+        self.out.keeps_neutral_rgb() && self.image_left_out.is_none()
+    }
+
     /// Image `im` placed `size` points wide and high, resampled and compressed as the Compression
     /// settings say ([`crate::images::recode`], [`crate::images::recode_cmyk`] for CMYK images);
     /// cached by key (and size when images are resampled). The image object's `extras` say how its
@@ -581,7 +587,9 @@ impl Exporter<'_> {
         let c = self.compression;
         let interpolate = !extras.pixelated && self.interpolate;
         let inks = self.ink_reading(extras);
-        let source = if self.image_left_out.is_some() && self.convert && self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk {
+        // A mask counts no conversions and keeps no neutral RGB, so its image is not the page's.
+        let mask_differs = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk || self.out.keeps_neutral_rgb();
+        let source = if self.image_left_out.is_some() && self.convert && mask_differs {
             ImageSource::OpacityMask(key.to_string())
         } else {
             ImageSource::Placed(key.to_string())
@@ -625,7 +633,7 @@ impl Exporter<'_> {
                     c,
                     interpolate,
                     out.pixels(),
-                    crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit },
+                    crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit, keeps_rgb: self.keeps_neutral_rgb() },
                 )
             };
             no_memory = r.no_memory;
