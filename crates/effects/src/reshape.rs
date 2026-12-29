@@ -724,6 +724,11 @@ impl PendingRowEffects {
         })
     }
 
+    /// Are effects pending for the strokes of no weight in the art made now?
+    pub(crate) fn on_weightless() -> bool {
+        PENDING_EFFECTS.with_borrow(|pending| !pending.weightless.is_empty())
+    }
+
     /// The Outline operation makes strokes with a weight from the fills and strokes of the art made now, which
     /// then take the effects of strokes. Its strokes of no weight do not draw.
     pub(crate) fn outlined() -> Self {

@@ -5618,9 +5618,25 @@ fn effects_in_a_symbol_keep_a_stroke_of_no_weight_that_draws_with_the_rasterize_
     let mut beside_a_fill = square_at_100();
     beside_a_fill.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 0.0).into();
     beside_a_fill.appearance.fill_mut().unwrap().effects.push(offset_10());
-    // An empty group in front is no shape, so the shape that Add makes has the paint of the square.
-    let with_empty_group = Node::group(NodeId(14), vec![Arc::new(beside_a_fill.clone()), Arc::new(Node::group(NodeId(15), vec![]))]);
-    let added = with_effect(with_empty_group, effect("pathfinder.add", serde_json::json!({})));
+    // An empty group in front is no shape, and neither is an object that its effects leave nothing of, so the
+    // shape that Add or Exclude makes has the paint of the square.
+    let combined = |operation: &str, members: Vec<Node>| {
+        let group = Node::group(NodeId(14), members.into_iter().map(Arc::new).collect());
+        with_effect(group, effect(&format!("pathfinder.{operation}"), serde_json::json!({})))
+    };
+    let shrunk_away = || effect("path.offsetPath", serde_json::json!({"offset": -60}));
+    let front = || Node::path(NodeId(15), shapes::rectangle(Rect::new(150.0, 100.0, 250.0, 200.0)), black());
+    let emptied = || with_effect(front(), shrunk_away());
+    let mut emptied_by_fill = front();
+    emptied_by_fill.appearance.fill_mut().unwrap().effects.push(shrunk_away());
+    let added = combined("add", vec![beside_a_fill.clone(), Node::group(NodeId(15), vec![])]);
+    let guide = Node::new(NodeId(17), NodeKind::RulerGuide { vertical: true, pos: 150.0, angle: 0.0, artboard: None });
+    let added_to_guide = combined("add", vec![beside_a_fill.clone(), Node::group(NodeId(15), vec![Arc::new(guide)])]);
+    let added_to_emptied = combined("add", vec![beside_a_fill.clone(), emptied()]);
+    let excluded = combined("exclude", vec![beside_a_fill.clone(), emptied()]);
+    let added_to_emptied_fill = combined("add", vec![beside_a_fill.clone(), emptied_by_fill.clone()]);
+    let one_member = Node::group(NodeId(16), vec![Arc::new(beside_a_fill.clone()), Arc::new(emptied_by_fill)]);
+    let added_in_one_member = combined("add", vec![one_member]);
     let grown = || with_effect(stroked_group(), offset_10());
     let moved_in = |member: Node| Node::group(NodeId(21), vec![Arc::new(member)]);
     let inner = Node::group(NodeId(22), vec![Arc::new(with_effect(instance_of(7, "s"), offset_10()))]);
@@ -5632,6 +5648,11 @@ fn effects_in_a_symbol_keep_a_stroke_of_no_weight_that_draws_with_the_rasterize_
         ("the stroke's effect", moved_in(own_effect), None, on_plane(bare()), on_plane_box(square(90.0, 210.0))),
         ("the effect of the fill beside it", moved_in(beside_a_fill), None, on_plane(bare()), on_plane_box(square(100.0, 200.0))),
         ("Add with an empty group", moved_in(added), None, on_plane(bare()), on_plane_box(square(100.0, 200.0))),
+        ("Add with a guide", moved_in(added_to_guide), None, on_plane(bare()), on_plane_box(square(100.0, 200.0))),
+        ("Add with an emptied object", moved_in(added_to_emptied), None, on_plane(bare()), on_plane_box(square(100.0, 200.0))),
+        ("Exclude with an emptied object", moved_in(excluded), None, on_plane(bare()), on_plane_box(square(100.0, 200.0))),
+        ("Add with an emptied fill", moved_in(added_to_emptied_fill), None, on_plane(bare()), on_plane_box(square(100.0, 200.0))),
+        ("Add with an emptied fill in one member", moved_in(added_in_one_member), None, on_plane(bare()), on_plane_box(square(100.0, 200.0))),
         ("the instance's effect", moved_in(grown()), None, with_effect(bare(), offset_10()), square(80.0, 220.0)),
         ("a nested instance", moved_in(grown()), Some(inner), on_plane(instance_of(6, "o")), on_plane_box(square(80.0, 220.0))),
     ];
@@ -5743,6 +5764,39 @@ fn operations_in_a_symbol_that_remove_strokes_cut_the_same_shapes_with_the_raste
             assert!(sides.iter().any(cut_there), "{operation}, {background}: {sides:?}, not {want:?}");
         }
     }
+}
+
+/// The area of a compound shape has none of the strokes of its members, and an opacity mask takes no effects of
+/// an instance. A stroke of no weight in them therefore does not count while the art of an instance with a
+/// Rasterize on white is made: the effect of the fill beside it still makes the square 10 pt larger.
+#[test]
+fn compound_shapes_and_opacity_masks_keep_their_shapes_in_an_instance_with_a_rasterize_on_strokes() {
+    let mut member = square_at_100();
+    member.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 0.0).into();
+    member.appearance.fill_mut().unwrap().effects.push(offset_10());
+    let added = with_effect(Node::group(NodeId(13), vec![Arc::new(member)]), effect("pathfinder.add", serde_json::json!({})));
+    let mut compound = Node::group(NodeId(14), vec![Arc::new(added.clone())]);
+    compound.extras_mut().compound_shape = true;
+    let mask = vectorcraft_doc::OpacityMask::new(added, true);
+    let mut instance = instance_of(6, "s");
+    instance.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+    instance.appearance.stroke_mut().unwrap().effects.push(effect("rasterize", serde_json::json!({"background": "white"})));
+    let want = Rect::new(90.0, 90.0, 210.0, 210.0);
+    let check = |when: &str| {
+        let area = compound_shape_area(None, &compound, None).unwrap().bounds().unwrap();
+        assert!(near(area, want), "the compound shape {when}: {area:?}");
+        let mut boxes = vec![];
+        drawn_mask(None, &mask).unwrap().walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                boxes.extend(n.geometric_bounds());
+            }
+        });
+        assert!(matches!(boxes[..], [one] if near(one, want)), "the mask {when}: {boxes:?}");
+    };
+    check("alone");
+    let pending = crate::PendingRowEffects::enter(&instance);
+    assert!(pending.is_some());
+    check("in the instance");
 }
 
 /// The objects that the Transform effect of a group of two squares adds before a plane takes it. The group and
