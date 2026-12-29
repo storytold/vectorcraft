@@ -2098,11 +2098,12 @@ pub(crate) fn compound_or_self(d: &Document, id: NodeId) -> NodeId {
 fn open_members(n: &Node) -> Vec<NodeId> {
     let NodeKind::Compound { children, .. } = &n.kind else { return vec![] };
     let open: Vec<NodeId> =
-        children.iter().filter(|c| c.path_data().is_some_and(|pd| pd.subpaths.iter().any(|sp| !sp.closed))).map(|c| c.id).collect();
+        children.iter().filter(|c| c.path_data().is_some_and(|pd| pd.subpaths.iter().any(joinable_subpath))).map(|c| c.id).collect();
     if open.is_empty() { children.first().map(|c| vec![c.id]).unwrap_or_default() } else { open }
 }
 
-/// The selected paths to join or average, resolving compound paths to their open member paths.
+/// The selected paths to join or average, resolving compound paths to their open member paths. A member
+/// selected along with its compound path is given once.
 fn selected_paths(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let mut out = vec![];
@@ -2123,6 +2124,8 @@ fn selected_paths(s: &Session) -> Result<Vec<NodeId>> {
             _ => {}
         }
     }
+    let mut seen = BTreeSet::new();
+    out.retain(|id| seen.insert(*id));
     Ok(out)
 }
 

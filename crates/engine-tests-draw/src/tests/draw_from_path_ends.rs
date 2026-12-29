@@ -819,6 +819,34 @@ fn average_join_refuses_ids_with_a_closed_or_repeated_path() {
     assert_eq!(anchors(&s, open), joined);
 }
 
+/// Average & Join takes the open member of a compound path, not its closed member or one without anchors.
+/// The compound path listed together with that member is refused, and both selected count as the one path.
+#[test]
+fn average_join_takes_the_open_member_of_a_compound_path_once() {
+    let mut s = session();
+    let closed = open_path(&mut s, "M300 300 L340 300 L340 340 Z");
+    let bare = open_path(&mut s, "M400 300 L440 300");
+    let member = open_path(&mut s, "M0 0 L50 100 L100 10");
+    s.execute("select.set", &json!({"ids": [closed.0, bare.0, member.0]})).unwrap();
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("path.setAnchors", &json!({"id": bare.0, "subpaths": [{"anchors": [], "closed": false}]})).unwrap();
+    let other = open_path(&mut s, "M110 30 L200 30");
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+
+    assert!(s.execute("path.averageJoin", &json!({"to": "corner", "ids": [compound.0, member.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), undo);
+
+    s.execute("path.averageJoin", &json!({"to": "corner", "ids": [compound.0, other.0]})).unwrap();
+    let joined = vec![Point::new(0.0, 0.0), Point::new(50.0, 100.0), Point::new(105.0, 20.0), Point::new(200.0, 30.0)];
+    assert_eq!(anchors(&s, member), (joined, false));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.select(|_, sel| sel.set([compound, member])).unwrap();
+    s.execute("path.averageJoin", &json!({"to": "corner"})).unwrap();
+    assert_eq!(anchors(&s, member), (vec![Point::new(50.0, 5.0), Point::new(50.0, 100.0)], true));
+}
+
 /// `extend` and `connect` of `path.freehand` take the open subpath that `subpath` names; an index that names
 /// none is an error, and nothing changes.
 #[test]
