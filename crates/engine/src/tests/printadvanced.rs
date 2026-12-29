@@ -2520,6 +2520,35 @@ fn simulated_character_outlines_keep_marks_of_blend_keys_in_filled_groups() {
     }
 }
 
+/// The fill of a filled group becomes art with an id of its own, and its Transform effect with Random on
+/// keeps the values that it takes by the id of the group.
+#[test]
+fn simulated_character_outlines_keep_random_transforms_of_group_fills() {
+    use vectorcraft_doc::{Effect, random_transform::settle_own};
+
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    let mut doc = Document::new(300.0, 100.0);
+    let framed = crop_marked_text(&mut doc, true);
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(framed)]);
+    group.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+    let random = Effect { id: "distort.transform".into(), params: json!({"moveH": 50, "random": true}), visible: true };
+    group.appearance.fill_mut().unwrap().effects.push(random.clone());
+    let mut settled = group.clone();
+    settle_own(&mut settled);
+    let expected = settled.appearance.fill().unwrap().effects.clone();
+    assert_ne!(expected, vec![random], "the effect takes values by the id of the group");
+    insert(&mut doc, group);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let mut fills = vec![];
+    doc.layers[0].walk(&mut |n| {
+        if let Some(fill) = n.appearance.fill().filter(|fill| n.path_data().is_some() && fill.paint == blue) {
+            fills.push(fill.effects.clone());
+        }
+    });
+    assert_eq!(fills, vec![expected; fills.len().max(1)]);
+}
+
 /// The fill of a group or layer in the document paints the region that clipping type in it clips to, and
 /// not the frame and the character strokes that the type paints beside its clip group. The outlines have
 /// ids of their own.

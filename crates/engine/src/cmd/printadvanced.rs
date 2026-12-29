@@ -16,6 +16,7 @@ use vectorcraft_doc::cancel;
 use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, MAX_SYMBOL_NODES};
 use vectorcraft_doc::marks::{MarkedFramesLeftOut, outset};
 use vectorcraft_doc::overprint::{DiscardWhite, any_overprints, clear_overprints, darken_overprints};
+use vectorcraft_doc::random_transform::settle_own;
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
     CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
@@ -496,6 +497,8 @@ struct Surroundings {
     /// Only groups and layers are between the object and that group, so painting it
     /// ([`effects::paint_groups_of_shared_ids`]) paints the groups in the object too.
     painted_around: bool,
+    /// The clipping type of the clip group around the object. What that type paints has its id.
+    clip_id: Option<NodeId>,
 }
 
 /// Is `node`, a group or layer in the surroundings `around`, painted before the outlines in it get ids of
@@ -508,8 +511,15 @@ fn paints_own(node: &Node, around: Surroundings) -> bool {
 
 impl Surroundings {
     /// Those of an artwork root of the document.
-    const ROOT: Self =
-        Self { in_envelope: false, in_repeat: false, no_marks: false, frames: MarkedFrames::Members, shared_ids: false, painted_around: false };
+    const ROOT: Self = Self {
+        in_envelope: false,
+        in_repeat: false,
+        no_marks: false,
+        frames: MarkedFrames::Members,
+        shared_ids: false,
+        painted_around: false,
+        clip_id: None,
+    };
 
     /// Those of the members of `node`, which has these itself. The guard is that of
     /// [`MarkedFrames::in_members_of`].
@@ -524,6 +534,7 @@ impl Surroundings {
             no_marks: self.no_marks || (effects::has_geometry(&node.appearance.effects) && !painted),
             frames,
             painted_around: self.painted_around && matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }),
+            clip_id: clipping_text(node).map(|clip| clip.id),
             ..self
         };
         (members, left_out)
@@ -541,13 +552,35 @@ fn collect_ids(node: &Node, ids: &mut HashSet<NodeId>) {
     }
 }
 
+/// Preserves random Transform values for matching ids, or all ids if `renewed` is `None`.
+/// Skips the children of repeats and blends, whose copies and steps draw with id 0.
+fn settle_random(node: &mut Node, renewed: Option<&HashSet<NodeId>>) {
+    if renewed.is_none_or(|ids| ids.contains(&node.id)) {
+        settle_own(node);
+    }
+    if matches!(node.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. }) {
+        return;
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        settle_random(Arc::make_mut(child), renewed);
+    }
+}
+
 /// Give new ids to the pieces of `outlined`, the outlined copy of `source`, that have the id of another
-/// piece or one that `source` does not have, such as those of symbol art.
+/// piece or one that `source` does not have, such as those of symbol art. Their Transform effects with
+/// Random on keep the values that they take by the ids they had.
 fn renew_ids(placed: &mut Document, source: &Node, outlined: &mut Node) {
     let (mut own, mut made) = (HashSet::new(), HashSet::from([NodeId(0)]));
     collect_ids(source, &mut own);
     collect_ids(outlined, &mut made);
     made.retain(|id| *id == NodeId(0) || !own.contains(id));
+    let (mut seen, mut renewed) = (HashSet::new(), made.clone());
+    outlined.walk(&mut |piece| {
+        if !seen.insert(piece.id) {
+            renewed.insert(piece.id);
+        }
+    });
+    settle_random(outlined, Some(&renewed));
     effects::fresh_ids_with(placed, outlined, &mut made.clone(), Some(&made), &mut |_, _| {});
 }
 
@@ -740,10 +773,10 @@ impl<'a> CharacterOutlines<'a> {
             && let Some(mut separated) =
                 effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), |child| self.replace(child, placed, depth - 1, members))?
         {
-            if around.shared_ids {
+            if around.shared_ids && effects::shares_ids(&separated) {
                 self.ids_shared.set(true);
             } else {
-                effects::fresh_ids(placed, &mut separated, &mut Default::default());
+                renew_ids(placed, node, &mut separated);
             }
             *node = Arc::new(separated);
         } else if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
@@ -756,12 +789,14 @@ impl<'a> CharacterOutlines<'a> {
             self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
             clear_overprints(node);
-            if !in_envelope && !around.painted_around {
+            let keeps_ids = around.shared_ids && (around.clip_id == Some(node.id) || effects::shares_ids(node));
+            if !in_envelope && !(keeps_ids && around.painted_around) {
                 self.paint_groups_of_shared_ids(node)?;
             }
-            if around.shared_ids {
+            if keeps_ids {
                 self.ids_shared.set(true);
             } else {
+                settle_random(Arc::make_mut(node), None);
                 *node = Arc::new(placed.reid(node));
             }
         } else if node.children().is_some() {

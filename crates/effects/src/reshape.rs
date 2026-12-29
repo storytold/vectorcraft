@@ -6111,16 +6111,19 @@ pub fn remove_marked_type_frame(n: &mut Node) {
     }
 }
 
+/// Are pieces in evaluated art `n` told by the ids they share: the marks that a copy carries
+/// ([`crate::is_marked_copy`]), or what a clipping path paints beside its clip group
+/// ([`painted_clip_inner`])?
+pub fn shares_ids(n: &Node) -> bool {
+    crate::is_marked_copy(n) || painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| shares_ids(c))
+}
+
 /// Turn the fills and strokes of the groups and layers in `n` into art ([`crate::evaluate_container`])
-/// where the pieces of an object are told by the ids they share: the marks that a copy carries
-/// ([`crate::is_marked_copy`]) and what a clipping path paints beside its clip group
-/// ([`painted_clip_inner`]). Those are no shapes that the fills and strokes paint, and new ids would
-/// make them shapes. The art of opacity masks gets new ids too, so the groups in it are painted as well.
-/// `reserve` is charged for the added art. Returns `false` when it refuses.
+/// where the pieces of an object are told by the ids they share ([`shares_ids`]). Those are no shapes that
+/// the fills and strokes paint, and new ids would make them shapes. The art of opacity masks gets new ids
+/// too, so the groups in it are painted as well. `reserve` is charged for the added art. Returns `false`
+/// when it refuses.
 pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, reserve: ReserveArtwork<'_>) -> bool {
-    fn shares_ids(n: &Node) -> bool {
-        crate::is_marked_copy(n) || painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| shares_ids(c))
-    }
     if !n.visible {
         return true;
     }
