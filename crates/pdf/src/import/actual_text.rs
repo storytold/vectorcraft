@@ -1401,9 +1401,13 @@ impl Builder<'_> {
     }
 
     /// Returns whether to read the next Type 3 glyph's ink. A stroke may be under it, or the open span
-    /// has already placed its replacement text ([`ActualText::cut`]).
+    /// has placed its replacement text ([`ActualText::cut`]) or reached its glyph limit.
     pub(super) fn reads_type3_ink(&self) -> bool {
-        self.actual.cut || self.actual.waiting.stroked || !self.held.is_empty() || self.text.as_ref().is_some_and(TextLine::has_strokes_over)
+        self.actual.cut
+            || self.actual.waiting.glyphs.len() >= MAX_SPAN_GLYPHS
+            || self.actual.waiting.stroked
+            || !self.held.is_empty()
+            || self.text.as_ref().is_some_and(TextLine::has_strokes_over)
     }
 
     /// Does `change` wait with the glyphs of the open span drawn before it? Not when none waits, nor when

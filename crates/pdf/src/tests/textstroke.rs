@@ -1209,14 +1209,16 @@ fn a_type3_space_after_a_span_reaches_its_glyph_limit_warns_if_it_paints() {
         t3 + 2
     );
     let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >>");
-    let first = "(x) Tj 0 0 Td ".repeat(17_000);
-    let content = format!("BT /F1 20 Tf 20 160 Td /Span << /ActualText (one two) >> BDC {first} 0 -100 Td /T3 20 Tf <20> Tj EMC ET");
-    for (procedure, want) in [("600 0 0 0 600 700 d1 0 0 600 700 re f", 1), ("600 0 0 0 600 700 d1", 0)] {
-        let glyph = crate::tests_import_fidelity::stream("", procedure);
-        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
-        let report = import_with_report(&pdf_with(&[page], &[&font, &glyph, &to_unicode], None), &ImportOptions::default()).unwrap();
-        let told = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_TEXT_ON_FIRST_LINES).count();
-        assert_eq!(told, want, "{procedure}: {:?}", report.warnings);
+    for count in [16_384, 17_000] {
+        let first = "(x) Tj 0 0 Td ".repeat(count);
+        let content = format!("BT /F1 20 Tf 20 160 Td /Span << /ActualText (one two) >> BDC {first} 0 -100 Td /T3 20 Tf <20> Tj EMC ET");
+        for (procedure, want) in [("600 0 0 0 600 700 d1 0 0 600 700 re f", 1), ("600 0 0 0 600 700 d1", 0)] {
+            let glyph = crate::tests_import_fidelity::stream("", procedure);
+            let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+            let report = import_with_report(&pdf_with(&[page], &[&font, &glyph, &to_unicode], None), &ImportOptions::default()).unwrap();
+            let told = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_TEXT_ON_FIRST_LINES).count();
+            assert_eq!(told, want, "{count} glyphs, {procedure}: {:?}", report.warnings);
+        }
     }
 }
 
