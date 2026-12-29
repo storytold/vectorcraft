@@ -806,19 +806,22 @@ fn grids(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, win: Win) {
     }
 }
 
-/// While `rotatedViewCrossGuide` is on and the user is actively rotating the view (not in
-/// Presentation Mode), draws a screen-aligned red cross (+) guide centered on the viewport.
-/// Latches for the whole drag so releasing Shift or Space while holding the left mouse button
-/// keeps the guide visible until the button is released.
+/// While `rotatedViewCrossGuide` is on and the user is actively dragging with the Rotate View tool
+/// (not in Presentation Mode), draws a screen-aligned red cross (+) guide centered on the view's
+/// rotation pivot (`space.view.rect.center()`), clipped clear of the scroll bars. Latches for the
+/// whole drag so releasing Shift or Space while holding the left mouse button keeps the guide
+/// visible until the button is released.
 fn rotated_view_cross(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace) {
     let key = ui.scope_id().with("rotated-view-cross-active");
     let drag_key = key.with("dragging");
     let was_active = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     let was_dragging = ui.data(|d| d.get_temp::<bool>(drag_key)).unwrap_or(false);
     let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.primary_down());
-    let selected_rotate = app.session.tool_id() == "rotateView" && !tool_adapter::view_tool_held(app);
-    let momentary_rotate = app.canvas.momentary.as_mut().and_then(|m| m.tool(Mods::default(), true)) == Some(MomentaryTool::RotateView);
-    let active = dragging && (was_active || (!was_dragging && (selected_rotate || momentary_rotate)));
+    let rotating = match app.canvas.momentary.as_mut().and_then(|m| m.tool(Mods::default(), true)) {
+        Some(tool) => tool == MomentaryTool::RotateView,
+        None => app.session.tool_id() == "rotateView",
+    };
+    let active = dragging && (was_active || (!was_dragging && rotating));
     ui.data_mut(|d| {
         d.insert_temp(key, active);
         d.insert_temp(drag_key, dragging);
@@ -826,12 +829,14 @@ fn rotated_view_cross(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace) {
     if !active || !app.session.prefs.rotated_view_cross_guide || app.ui.screen_mode >= 3 {
         return;
     }
-    let rect = clear_of_scroll_bars(app, ui, space.view.rect);
-    let center = rect.center();
-    let painter = ui.painter().with_clip_rect(rect);
-    let red = egui::Stroke::new(1.0, egui::Color32::from_rgb(235, 55, 55));
-    painter.line_segment([egui::pos2(rect.left(), center.y), egui::pos2(rect.right(), center.y)], red);
-    painter.line_segment([egui::pos2(center.x, rect.top()), egui::pos2(center.x, rect.bottom())], red);
+    let clip = clear_of_scroll_bars(app, ui, space.view.rect);
+    let center = space.view.rect.center();
+    let painter = ui.painter().with_clip_rect(clip);
+    let env = Env::of(ui);
+    let style = craft::ui::style::StyleCx::of_env(ui.ctx(), &env);
+    let red = egui::Stroke::new(style.tokens.stroke.thin, style.color(style.tokens.color.data.red).egui());
+    painter.line_segment([egui::pos2(clip.left(), center.y), egui::pos2(clip.right(), center.y)], red);
+    painter.line_segment([egui::pos2(center.x, clip.top()), egui::pos2(center.x, clip.bottom())], red);
 }
 
 /// The Rotate View compass while the view is turned: the view with the angle the user set.

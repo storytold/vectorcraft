@@ -7019,16 +7019,39 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
         out.shapes.into_iter().map(|c| c.shape).collect()
     }
 
-    fn count_red_cross_lines(shapes: &[egui::Shape]) -> usize {
-        let red = egui::Color32::from_rgb(235, 55, 55);
-        shapes
-            .iter()
-            .map(|s| match s {
-                egui::Shape::LineSegment { stroke, .. } if stroke.color == red => 1,
-                egui::Shape::Vec(v) => count_red_cross_lines(v),
-                _ => 0,
-            })
-            .sum()
+    fn collect_red_cross_lines(shapes: &[egui::Shape], red: Color32, out: &mut Vec<[Pos2; 2]>) {
+        for s in shapes {
+            match s {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == red => out.push(*points),
+                egui::Shape::Vec(v) => collect_red_cross_lines(v, red, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn red_cross_lines(shapes: &[egui::Shape], red: Color32) -> Vec<[Pos2; 2]> {
+        let mut out = Vec::new();
+        collect_red_cross_lines(shapes, red, &mut out);
+        out
+    }
+
+    fn theme_red(app: &mut VectorcraftApp, ctx: &egui::Context) -> Color32 {
+        let mut color = Color32::TRANSPARENT;
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 850.0))), ..Default::default() };
+        let _ = crate::testing::part_frame(app, ctx, raw, |_, ui| {
+            let env = Env::of(ui);
+            let style = craft::ui::style::StyleCx::of_env(ui.ctx(), &env);
+            color = style.color(style.tokens.color.data.red).egui();
+        });
+        color
+    }
+
+    struct TouchReset;
+    impl Drop for TouchReset {
+        fn drop(&mut self) {
+            crate::touch::set_source(crate::touch::Source::Mouse);
+            crate::touch::set_pen_seen(false);
+        }
     }
 
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -7040,6 +7063,7 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
     let shift = egui::Modifiers::SHIFT;
     run(&mut app, &ctx, vec![]);
     run(&mut app, &ctx, vec![]);
+    let red = theme_red(&mut app, &ctx);
 
     let center = app.canvas_view().unwrap().rect.center();
     let start = center + vec2(0.0, -80.0);
@@ -7050,17 +7074,32 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
 
     // Off by default: dragging Rotate View shows no red cross.
     let off = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
-    assert_eq!(count_red_cross_lines(&off), 0);
+    assert_eq!(red_cross_lines(&off, red).len(), 0);
     run(&mut app, &ctx, vec![button(start, false, none)]);
 
-    // Turn preference on: selected Rotate View shows 2 red cross lines only while held.
+    // Turn preference on: selected Rotate View shows 2 red cross lines crossing at the view pivot.
     app.session.execute("prefs.set", &json!({"key": "rotatedViewCrossGuide", "value": true})).unwrap();
     let idle = run(&mut app, &ctx, vec![]);
-    assert_eq!(count_red_cross_lines(&idle), 0);
+    assert_eq!(red_cross_lines(&idle, red).len(), 0);
     let drag = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
-    assert_eq!(count_red_cross_lines(&drag), 2);
+    let lines = red_cross_lines(&drag, red);
+    assert_eq!(lines.len(), 2);
+    let horiz = lines.iter().find(|[a, b]| (a.y - b.y).abs() < 0.5).expect("horizontal cross line");
+    let vert = lines.iter().find(|[a, b]| (a.x - b.x).abs() < 0.5).expect("vertical cross line");
+    assert!((horiz[0].y - center.y).abs() < 0.5, "horizontal line crosses pivot y={}: {:?}", center.y, horiz);
+    assert!((vert[0].x - center.x).abs() < 0.5, "vertical line crosses pivot x={}: {:?}", center.x, vert);
     let released = run(&mut app, &ctx, vec![button(start, false, none)]);
-    assert_eq!(count_red_cross_lines(&released), 0);
+    assert_eq!(red_cross_lines(&released, red).len(), 0);
+
+    // One-finger pan after a pen has been seen must not show the cross even with Rotate View selected.
+    {
+        let _guard = TouchReset;
+        crate::touch::set_pen_seen(true);
+        crate::touch::set_source(crate::touch::Source::Finger);
+        let finger = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+        assert_eq!(red_cross_lines(&finger, red).len(), 0, "finger pan must not show cross");
+        run(&mut app, &ctx, vec![button(start, false, none)]);
+    }
 
     // Space+Shift from Selection: releasing Shift mid-drag keeps the cross visible until mouse release.
     app.select_tool("selection");
@@ -7068,12 +7107,12 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
     run(&mut app, &ctx, vec![key(egui::Key::Space, true, none)]);
     run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift)]);
     let start_shift = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, shift)]);
-    assert_eq!(count_red_cross_lines(&start_shift), 2);
+    assert_eq!(red_cross_lines(&start_shift, red).len(), 2);
     let shift_released = run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(none), egui::Event::PointerMoved(mid)]);
-    assert_eq!(count_red_cross_lines(&shift_released), 2, "cross stays latched after Shift release");
+    assert_eq!(red_cross_lines(&shift_released, red).len(), 2, "cross stays latched after Shift release");
     let still_held = run(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
-    assert_eq!(count_red_cross_lines(&still_held), 2);
+    assert_eq!(red_cross_lines(&still_held, red).len(), 2);
     let done = run(&mut app, &ctx, vec![button(end, false, none)]);
-    assert_eq!(count_red_cross_lines(&done), 0, "cross hides on mouse release");
+    assert_eq!(red_cross_lines(&done, red).len(), 0, "cross hides on mouse release");
     run(&mut app, &ctx, vec![key(egui::Key::Space, false, none)]);
 }
