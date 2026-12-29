@@ -1287,3 +1287,74 @@ fn a_selection_ends_with_its_library() {
     panel.frame();
     assert!(panel.shows("A") && !panel.selected("A"));
 }
+
+/// Place Linked needs a library folder. Edit Original of what it placed opens the library's graphic, so
+/// that saving it changes the library too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn place_linked_places_a_link_whose_original_is_the_librarys_graphic() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Session"})).unwrap();
+    art(&mut app, 10.0, Some("Badge"));
+    app.ui.libraries_list_view = true;
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel.secondary_click("Badge");
+    assert!(panel.menu_item_enabled("Place") && !panel.menu_item_enabled("Place Linked"), "no folder to keep the file in");
+
+    let dir = vectorcraft_testkit::TempDir::new("libraries-place-linked");
+    let mut app = self::app();
+    app.session.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    art(&mut app, 10.0, Some("Badge"));
+    app.ui.libraries_list_view = true;
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel.secondary_click("Badge");
+    panel.click_menu_item("Place Linked");
+    panel.frame();
+    let mut app = panel.app();
+    let links = app.run("links.list", json!({})).unwrap();
+    let id = links["links"][0]["id"].clone();
+    assert!(id.is_u64(), "{links}");
+    app.run("links.editOriginal", json!({"id": id})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20})).unwrap();
+    assert_eq!(app.run("document.save", json!({})).unwrap()["library"], "Brand");
+    app.session.set_active(0);
+    assert_eq!(app.run("links.list", json!({})).unwrap()["links"][0]["status"], "modified");
+}
+
+/// Edit Original's reply says that it read the library again and detached a document that is open for
+/// another item, as the status bar does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn edit_original_replies_with_the_warning_about_a_detached_document() {
+    let dir = vectorcraft_testkit::TempDir::new("libraries-edit-original-warning");
+    let opened = || {
+        let mut app = self::app();
+        app.session.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+        app
+    };
+    let mut app = opened();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    art(&mut app, 10.0, Some("Badge"));
+    art(&mut app, 20.0, Some("Other"));
+    app.run("library.use", json!({"kind": "graphic", "item": "Badge", "place": "linked"})).unwrap();
+    let id = app.run("links.list", json!({})).unwrap()["links"][0]["id"].clone();
+    let reply = app.run("links.editOriginal", json!({"id": id})).unwrap();
+    assert!(reply["path"].is_string() && reply.get("warnings").is_none(), "{reply}");
+    app.session.execute("file.close", &json!({})).unwrap();
+    app.run("library.editGraphic", json!({"item": "Other"})).unwrap();
+
+    let mut other = opened();
+    for item in ["Other", "Badge"] {
+        other.run("library.editGraphic", json!({"library": "Brand", "item": item})).unwrap();
+        other.run("shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20})).unwrap();
+        other.run("document.save", json!({})).unwrap();
+    }
+    app.session.set_active(0);
+    let reply = app.run("links.editOriginal", json!({"id": id})).unwrap();
+    let warnings = reply["warnings"].as_array().unwrap();
+    assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().contains("save their documents"), "{reply}");
+    assert!(reply["path"].is_string() && app.ui.status.contains("save their documents"), "{}", app.ui.status);
+}

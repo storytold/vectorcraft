@@ -1310,22 +1310,27 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
 }
 
 /// Whether `a` and `b` name the same directory entry: the same name listed in the same folder
-/// ([`listed_entry`]). A file whose name differs from the other's only in case is another file on
+/// ([`listed_name`]). A file whose name differs from the other's only in case is another file on
 /// a case-sensitive file system, and a link to a file, hard or symbolic, is an entry of its own;
 /// two spellings of one name on a case-insensitive volume are the same entry.
 #[cfg(not(target_arch = "wasm32"))]
 fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
-    listed_entry(a).is_some_and(|a| listed_entry(b) == Some(a))
+    let (Some((dir, a)), Some((other, b))) = (named_entry(a), named_entry(b)) else { return false };
+    if dir != other {
+        return false;
+    }
+    // One name needs no listing, which the folder's permissions may refuse.
+    if a == b {
+        return dir.join(a).symlink_metadata().is_ok();
+    }
+    listed_name(&dir, a).is_some_and(|a| listed_name(&dir, b) == Some(a))
 }
 
-/// The folder that holds `path`, with its links followed, and the name that folder lists for the
-/// entry `path` names ([`listed_name`]); none when there is no such entry.
+/// The folder that holds `path`, with its links followed, and the name `path` gives in it.
 #[cfg(not(target_arch = "wasm32"))]
-fn listed_entry(path: &std::path::Path) -> Option<(std::path::PathBuf, std::ffi::OsString)> {
+fn named_entry(path: &std::path::Path) -> Option<(std::path::PathBuf, &std::ffi::OsStr)> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-    let dir = std::fs::canonicalize(dir).ok()?;
-    let name = listed_name(&dir, path.file_name()?)?;
-    Some((dir, name))
+    Some((std::fs::canonicalize(dir).ok()?, path.file_name()?))
 }
 
 /// The name the folder `dir` lists for the entry `name` names in it: `name` itself when the folder
@@ -1402,13 +1407,14 @@ impl KeptFiles {
             let dir = std::fs::canonicalize(dir).ok().map(crate::cmd::findfiles::plain);
             let Some(dir) = dir.filter(|dir| dir.starts_with(&self.folder)) else { continue };
             let key = dir.join(name);
+            // `own_target` has its links followed and `path` may not, so they are compared as entries.
+            let names = |file: &std::path::Path| file == target.as_path() || same_entry(&key, file);
             // A folder there, or a link to one, is not replaced: a write into it is checked on its own.
             match target.symlink_metadata() {
                 Err(_) => new.push(key),
                 Ok(meta) if meta.is_dir() || self.wrote(&key) => {}
                 Ok(meta) if meta.is_symlink() && std::fs::metadata(target).is_ok_and(|m| m.is_dir()) => {}
-                Ok(_) if own.is_some_and(|own| own == target.as_path() || same_entry(&key, own)) => {}
-                Ok(_) if own_target == Some(target.as_path()) => {}
+                Ok(_) if own.is_some_and(names) || own_target.is_some_and(names) => {}
                 Ok(_) => {
                     return Err(format!("{} was in the destination folder before the batch, which does not replace it", name.to_string_lossy()));
                 }
@@ -4255,6 +4261,81 @@ mod tests {
         batch_export_after_link_write(&mut s, &dest, &target);
         assert!(std::fs::symlink_metadata(&alias).unwrap().file_type().is_symlink());
         assert_eq!(file_names(&dest), ["Alpha-2-A.svg", "Alpha-2-C.svg", "Alpha-A.svg", "proof.svg"]);
+    }
+
+    /// A step may write the file the document's own link leads to when the destination folder is
+    /// given through a link as well.
+    #[cfg(unix)]
+    #[test]
+    fn batch_replaces_the_target_of_its_own_link_in_a_folder_behind_a_link() {
+        let base = vectorcraft_testkit::TempDir::new("batch-linked-folder");
+        std::fs::create_dir(base.join("real")).unwrap();
+        let dest = base.join("linked");
+        std::os::unix::fs::symlink(base.join("real"), &dest).unwrap();
+        let alias = dest.join("Alpha-A.svg");
+        let target = dest.join("proof.svg");
+        let mut s = batch_document_with_link(&alias, &target);
+        batch_export_after_link_write(&mut s, &dest, &target);
+        assert!(std::fs::symlink_metadata(&alias).unwrap().file_type().is_symlink());
+        assert_eq!(file_names(&dest), ["Alpha-2-A.svg", "Alpha-2-C.svg", "Alpha-A.svg", "proof.svg"]);
+    }
+
+    /// In a destination folder given through a link, a pass may replace the file its own link leads
+    /// to, and neither another link to that file, symbolic or hard, nor another file. The same holds
+    /// in a folder that may be written but not listed.
+    #[cfg(unix)]
+    #[test]
+    fn kept_files_in_a_folder_behind_a_link_allow_only_the_own_file() {
+        let base = vectorcraft_testkit::TempDir::new("batch-linked-folder-kept");
+        std::fs::create_dir(base.join("real")).unwrap();
+        let dest = base.join("linked");
+        std::os::unix::fs::symlink(base.join("real"), &dest).unwrap();
+        for name in ["proof.svg", "other.svg"] {
+            std::fs::write(dest.join(name), b"old").unwrap();
+        }
+        for name in ["own.svg", "second.svg"] {
+            std::os::unix::fs::symlink(dest.join("proof.svg"), dest.join(name)).unwrap();
+        }
+        std::fs::hard_link(dest.join("proof.svg"), dest.join("hard.svg")).unwrap();
+        let own = dest.join("own.svg");
+        let kept = std::rc::Rc::new(KeptFiles::of(dest.to_str()).unwrap());
+        let guard = KeptFiles::guard(&kept, own.to_str());
+        let checks = || {
+            [dest.clone(), base.join("real")]
+                .map(|folder| ["own.svg", "proof.svg", "second.svg", "hard.svg", "other.svg"].map(|name| guard(&folder.join(name)).is_ok()))
+        };
+        let listed = checks();
+        let mode = |mode| std::fs::set_permissions(base.join("real"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o300);
+        let unlisted = checks();
+        mode(0o700);
+        assert_eq!(listed, [[true, true, false, false, false]; 2]);
+        assert_eq!(unlisted, listed);
+    }
+
+    /// One name in one folder is the same entry only while the folder has it; a link that leads
+    /// nowhere is an entry.
+    #[cfg(unix)]
+    #[test]
+    fn same_entry_needs_an_entry() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-same-entry");
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("dangling")).unwrap();
+        let same = |name: &str| same_entry(&dir.join(name), &dir.join(name));
+        assert_eq!(["missing", "dangling"].map(same), [false, true]);
+    }
+
+    /// The file the document's link leads to may be replaced when its real path is spelled
+    /// differently from the path written, as with the `\\?\` that following links adds on Windows.
+    #[test]
+    fn kept_files_allow_the_own_target_by_its_real_path() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-own-real-path");
+        for name in ["proof.svg", "other.svg"] {
+            std::fs::write(dest.join(name), b"old").unwrap();
+        }
+        let kept = KeptFiles::of(dest.to_str()).unwrap();
+        let own_target = std::fs::canonicalize(dest.join("proof.svg")).unwrap();
+        let allowed = |name: &str| kept.check(&dest.join(name), None, Some(&own_target)).is_ok();
+        assert_eq!(["proof.svg", "other.svg"].map(allowed), [true, false]);
     }
 
     /// A redirected export skips a link whose target in a subfolder received a checked write.
