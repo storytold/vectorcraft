@@ -2244,11 +2244,12 @@ mod tests {
         let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
         let grid = |cells: u32| GradientMesh::for_path_with(&square, cells, cells, &|p| (Color::rgb((p.x / 90.0) as f32, 0.5, 0.5), 1.0)).unwrap();
         assert!(grid(9).pieces(8).len() > MAX_THREE_D_MEMBERS);
-        for (cells, effects, kept) in [
-            (2, &["threeD.extrude", "pathfinder.add"] as &[&str], &["threeD.extrude", "pathfinder.add"] as &[&str]),
+        let rows: [(u32, &[&str], &[&str]); _] = [
+            (2, &["threeD.extrude", "pathfinder.add"], &["threeD.extrude", "pathfinder.add"]),
             (9, &["threeD.extrude", "pathfinder.add"], &["threeD.extrude"]),
             (2, &["pathfinder.add"], &[]),
-        ] {
+        ];
+        for (cells, effects, kept) in rows {
             let mut s = Session::new();
             run(&mut s, "file.new", json!({"width": 200, "height": 200}));
             let a = mesh(&mut s, 10.0);
