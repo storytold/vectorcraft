@@ -4852,19 +4852,49 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
 /// `n` for a measurement of what it draws, with the clipping path of each group and layer that clips
 /// reshaped by the geometry effects in it ([`crate::clip::with_clip_effects_applied_while`]) and with the
 /// art that `type_art` gives for type in place of that type, at every depth of its visible groups, layers
-/// and Intertwine groups. The members of one that clips, which its clipping path bounds, stay as they are,
-/// and so do those of one with a geometry or Pathfinder effect of its own, which [`evaluate_container`]
-/// draws. `type_art` is also told whether a group or layer around the type paints it with fills or strokes
-/// of its own, and `painted` tells the same of `n`. The limits of [`members_as_drawn`] on the depth and
-/// the number of members apply: what is past them stays as it is. `None` when nothing is replaced.
-pub(crate) fn with_clips_and_type_drawn(n: &Node, painted: bool, type_art: &dyn Fn(&Node, bool) -> Option<Node>) -> Option<Node> {
+/// and Intertwine groups and of the symbol art that its instances place. The members of one that clips,
+/// which its clipping path bounds, stay as they are, and so do those of one with a Pathfinder effect of its
+/// own, or with a 3D effect that takes its art ([`crate::takes_three_d_art`]). The members of one with
+/// geometry effects of its own, which [`evaluate_container`] draws, stay too, unless those only place type
+/// that [`crate::marks::places_reshaped_type`] tells of: such a group keeps its effects, which use the
+/// bounds of its own members. `painted` tells whether an enclosing group or layer paints `n` with
+/// its own fills or strokes, and `type_art` gets the same information for each text node. Paint
+/// outside an instance does not reach its symbol art or the replacement group. The limits of
+/// [`members_as_drawn`] on the depth and number of members apply: what is past them stays as it is.
+/// `None` when nothing is replaced.
+pub(crate) fn with_clips_and_type_drawn(
+    symbols: &vectorcraft_doc::SymbolBoxes,
+    n: &Node,
+    painted: bool,
+    type_art: &dyn Fn(&Node, bool) -> Option<Node>,
+) -> Option<Node> {
     if matches!(n.kind, NodeKind::Text(_)) {
         return type_art(n, painted);
     }
-    if !is_container(n) && !matches!(n.kind, NodeKind::Intertwine { .. }) {
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    if !instance && !is_container(n) && !matches!(n.kind, NodeKind::Intertwine { .. }) {
+        return None;
+    }
+    if crate::takes_three_d_art(Some(symbols.document()), n) {
         return None;
     }
     let _frame = DrawnFrame::enter()?;
+    if instance {
+        let placed = placed_symbol_art(symbols, n)?;
+        let mut drawn = with_clips_and_type_drawn(symbols, &placed, false, type_art)?;
+        // The effects left in the art run before the remaining type is outlined and projected.
+        if n.projection().is_some() {
+            if let Some(flat) = crate::preview::drawn_solids_art(symbols, &drawn) {
+                drawn = flat;
+            }
+            crate::reshape::outline_nested_text(Some(symbols.document()), &mut drawn, false);
+        }
+        let mut art = Node::group(n.id, vec![Arc::new(drawn)]);
+        art.visible = n.visible;
+        art.extras_mut().operand_instance = true;
+        crate::reshape::project_onto_plane(&mut art, n, Some(symbols.document()));
+        return Some(art);
+    }
     if let Some(at) = n.clipping_path_index() {
         let clip = n.clipping_path().filter(|c| crate::clip::clip_takes_geometry(c, true))?;
         let clip = crate::clip::with_clip_effects_applied_while(clip, DrawnFrame::take_member)?;
@@ -4872,22 +4902,45 @@ pub(crate) fn with_clips_and_type_drawn(n: &Node, painted: bool, type_art: &dyn 
         *art.children_mut()?.get_mut(at)? = Arc::new(clip);
         return Some(art);
     }
-    if has_pathfinder(n) || !crate::reshape::geometry_effects(n).is_empty() {
+    let painted = painted || has_own_paint(n);
+    let placed = !crate::reshape::geometry_effects(n).is_empty();
+    if has_pathfinder(n) || placed && (painted || !crate::marks::places_reshaped_type(n)) {
         return None;
     }
-    let painted = painted || has_own_paint(n);
     let mut art: Option<Node> = None;
     for (i, c) in n.children()?.iter().enumerate().filter(|(_, c)| c.visible) {
         if !DrawnFrame::take_member() {
             break;
         }
-        if let Some(drawn) = with_clips_and_type_drawn(c, painted, type_art)
+        if let Some(drawn) = with_clips_and_type_drawn(symbols, c, painted, type_art)
             && let Some(slot) = art.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
         {
             *slot = Arc::new(drawn);
         }
     }
+    if placed && let Some(art) = &mut art {
+        let mut members = n.clone();
+        members.appearance.effects.clear();
+        art.extras_mut().measured_as = Some(Arc::new(members));
+    }
     art
+}
+
+/// The art that symbol instance `n` places, for [`with_clips_and_type_drawn`] to look in. `None` for an
+/// instance without effects in its symbol, for one with geometry effects of its own, which reshape the art
+/// as it is drawn, and past the limit on the number of members. The art is flat for one in perspective.
+fn placed_symbol_art(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
+    if crate::preview::reshapes(n) || !symbols.has_effects(symbol) {
+        return None;
+    }
+    let count = symbols.measure_art(symbol, |art| art.count())?;
+    if !(0..count).all(|_| DrawnFrame::take_member()) {
+        return None;
+    }
+    let art = symbols.measure_art(symbol, |art| vectorcraft_doc::symbol_overrides::instance_art(art, n))?;
+    let slices_fit = |most: u64| (count as u64..most).all(|_| DrawnFrame::take_member());
+    symbols.document().place_symbol_art_reserving(symbol, &art, *xf, slices_fit)
 }
 
 /// The art used for a group's reference boxes, with its members drawn on a budget of their own.
