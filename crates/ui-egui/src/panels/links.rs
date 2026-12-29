@@ -1213,8 +1213,8 @@ fn show_row_menu(ui: &mut Ui, opener: &egui::Response, app: &VectorcraftApp, f: 
 }
 
 /// Break Link (`links.embed`) of `ids`: images keep their files' pixels, placed documents become
-/// editable copies of their art. Images Color Settings' policies change are converted first, off the
-/// UI thread ([`crate::placing::embed`]).
+/// editable copies of their art. Files of images that show their preview are read first, off the UI
+/// thread, and the images Color Settings' policies change are converted there ([`crate::placing::embed`]).
 pub(crate) fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
     crate::placing::embed(app, json!({ "ids": ids }), break_link_of);
 }
@@ -1254,13 +1254,14 @@ fn break_link_of(app: &mut VectorcraftApp, p: Value) {
 }
 
 /// Embed images and placed documents `ids` (`links.embed`). The status names them images while
-/// none is a placed document, and linked files otherwise. Images Color Settings' policies change are
-/// converted first, off the UI thread ([`crate::placing::embed`]).
+/// none is a placed document, and linked files otherwise. Files of images that show their preview are
+/// read first, off the UI thread, and the images Color Settings' policies change are converted there
+/// ([`crate::placing::embed`]).
 pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
     start_embed(app, ids);
 }
 
-/// [`embed_images`] → `{background: true, status}` while the images are converted off the UI thread,
+/// [`embed_images`] → `{background: true, status}` while the images are read or converted off the UI thread,
 /// and null when they were embedded at once.
 fn start_embed(app: &mut VectorcraftApp, ids: Vec<u64>) -> Value {
     crate::placing::embed(app, json!({ "ids": ids }), move |app, p| embed_images_of(app, &ids, p))

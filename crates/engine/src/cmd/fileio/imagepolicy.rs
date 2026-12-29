@@ -249,6 +249,15 @@ pub(crate) fn unusable_profile_note(img: &RasterImage) -> Option<String> {
     shown_through_own_profile(DOCUMENT_PROFILE, [(&img.key, &img.blob)]).1.into_iter().next()
 }
 
+/// Set whether the inks of `img` show through the CMYK profile its file embeds: with `own`, when that
+/// profile can convert → the note for one that can't.
+fn show_through(img: &mut RasterImage, own: bool) -> Option<String> {
+    let blobs = own.then_some((&img.key, &img.blob));
+    let (own, notes) = shown_through_own_profile(DOCUMENT_PROFILE, blobs);
+    img.embedded_profile = Some(!own.is_empty());
+    notes.into_iter().next()
+}
+
 /// Set whether image object `n` shows its inks through the CMYK profile its image embeds
 /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
 pub(crate) fn set_shown_profile(n: &mut Node, own: bool) {
@@ -309,6 +318,13 @@ impl ImagePolicies {
     /// the document is RGB. A CMYK document shows them through its own.
     pub(crate) fn own_profiles(&self) -> bool {
         self.keeps_cmyk_profiles() && self.mode != ColorMode::Cmyk
+    }
+
+    /// Whether a linked CMYK image shows its inks through the profile it embeds. Convert to Working
+    /// Space keeps the colors that profile gives them, and a linked image keeps its file's inks, so
+    /// under that policy an RGB document shows them through the profile too.
+    pub(crate) fn linked_own_profiles(&self) -> bool {
+        self.own_profiles() || (self.cmyk == Policy::Convert && self.mode != ColorMode::Cmyk)
     }
 
     /// The color settings of the document that takes the images in.
@@ -408,13 +424,21 @@ impl ImagePolicies {
 
     /// Set `img` ([`RasterImage::embedded_profile`]) to show its inks through the CMYK profile its
     /// file embeds when the CMYK policy is Preserve Embedded Profiles, the document is RGB and that
-    /// profile can convert, else through the document's → the note for a profile that can't. The
-    /// pixels stay as they are, so this also applies to a linked image.
-    pub(crate) fn choose_shown_profile(&self, img: &mut RasterImage) -> Option<String> {
-        let blobs = self.own_profiles().then_some((&img.key, &img.blob));
-        let (own, notes) = shown_through_own_profile(DOCUMENT_PROFILE, blobs);
-        img.embedded_profile = Some(!own.is_empty());
-        notes.into_iter().next()
+    /// profile can convert, else through the document's → the note for a profile that can't. An image
+    /// that Convert to Working Space could not convert, which still has the profile, shows them
+    /// through it too.
+    fn choose_shown_profile(&self, img: &mut RasterImage) -> Option<String> {
+        let unconverted = || self.linked_own_profiles() && img.blob.is_cmyk() && matches!(self.plan(&img.blob), Plan::ConvertCmyk(..));
+        let own = self.own_profiles() || unconverted();
+        show_through(img, own)
+    }
+
+    /// [`Self::choose_shown_profile`] for `img` as a linked image, which keeps its file's pixels: its
+    /// inks also show through the profile its file embeds under Convert to Working Space
+    /// ([`Self::linked_own_profiles`]). That policy leaves an image of printing plates as it is.
+    pub(crate) fn choose_linked_profile(&self, img: &mut RasterImage) -> Option<String> {
+        let own = self.linked_own_profiles() && (self.keeps_cmyk_profiles() || !img.blob.is_separated());
+        show_through(img, own)
     }
 
     /// [`Self::choose_shown_profile`] for the image objects in `nodes`, opacity masks included, with
@@ -582,7 +606,7 @@ impl ImagePolicies {
     /// Can an image come in otherwise by these policies than by `other`? The profiles count, not
     /// only their names: a profile file loaded again can hold another profile under the same name.
     pub(crate) fn differ_from(&self, other: &Self) -> bool {
-        if self.own_profiles() != other.own_profiles() {
+        if self.linked_own_profiles() != other.linked_own_profiles() {
             return true;
         }
         if self.keep_all() && other.keep_all() {
@@ -615,13 +639,15 @@ impl ImagePolicies {
         Some(format!("the PSD keeps its embedded CMYK profile with its spot plates despite the CMYK policy ({})", self.cmyk.label()))
     }
 
-    /// The note for an image that stays linked although the policies would change it embedded.
+    /// The note for a linked image whose colors can change when the policies apply to it embedded. A
+    /// CMYK one under a policy that keeps the ink amounts has none: it shows its inks through the
+    /// document's profile linked and embedded.
     pub(crate) fn linked_note(&self, blob: &ImageBlob) -> Option<String> {
         let (space, policy) = match self.plan(blob) {
             Plan::Keep => return self.spot_profile_note(blob),
-            Plan::Unusable(..) => return None,
+            Plan::Unusable(..) | Plan::CmykNumbers => return None,
             Plan::RgbNumbers | Plan::AssignRgb(_) | Plan::ConvertRgb(_) => ("RGB", self.rgb),
-            Plan::CmykNumbers | Plan::ConvertCmyk(..) => ("CMYK", self.cmyk),
+            Plan::ConvertCmyk(..) => ("CMYK", self.cmyk),
         };
         let policy = policy.label();
         Some(format!("the linked image keeps its file's pixels: Color Settings' {space} policy ({policy}) applies when it is embedded"))

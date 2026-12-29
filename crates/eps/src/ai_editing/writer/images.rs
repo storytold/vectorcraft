@@ -418,15 +418,40 @@ impl Samples {
         Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain, profile, working }, lost))
     }
 
-    /// What `level` makes of each pixel's index and [`darkness`], rounded; a CMYK pixel's darkness
-    /// is its display RGB's.
+    /// What `level` makes of each pixel's index and [`darkness`], rounded: the darkness of its color in
+    /// sRGB, converted from the profile the file embeds; a CMYK pixel's is its display RGB's.
     fn dark(&self, level: impl Fn(usize, f32) -> f32) -> Vec<u8> {
         let level = |(i, dark): (usize, f32)| level(i, dark).round() as u8;
         if self.kind == 4 {
             let mut memo = HashMap::new();
             return self.color.as_chunks::<4>().0.iter().map(|inks| darkness(&cmyk_rgb(&mut memo, *inks))).enumerate().map(level).collect();
         }
-        self.color.chunks_exact(usize::from(channels(self.kind))).map(darkness).enumerate().map(level).collect()
+        let Some(profile) = self.profile.as_deref().or(self.working.as_deref()) else {
+            return self.color.chunks_exact(usize::from(channels(self.kind))).map(darkness).enumerate().map(level).collect();
+        };
+        // A failed conversion leaves the pixels as they are.
+        let mut scratch = Scratch::default();
+        let mut convert = |px: &mut [[u8; 4]]| {
+            let _ = rgba_in_srgb(px, profile, profile.kind == ProfileKind::Gray, &mut scratch);
+        };
+        if self.kind == 1 {
+            // An RGB profile can give equal numbers a color that is not gray.
+            let mut levels: Vec<[u8; 4]> = (0..=255u8).map(|g| [g, g, g, 255]).collect();
+            convert(&mut levels);
+            let levels: Vec<f32> = levels.iter().map(|[r, g, b, _]| darkness(&[*r, *g, *b])).collect();
+            return self.color.iter().map(|g| levels.get(usize::from(*g)).copied().unwrap_or(0.0)).enumerate().map(level).collect();
+        }
+        let pixels = self.color.as_chunks::<3>().0;
+        let (mut dark, mut run) = (Vec::with_capacity(pixels.len()), Vec::new());
+        for part in pixels.chunks(4096) {
+            run.clear();
+            run.extend(part.iter().map(|[r, g, b]| [*r, *g, *b, 255]));
+            convert(&mut run);
+            for [r, g, b, _] in &run {
+                dark.push(level((dark.len(), darkness(&[*r, *g, *b]))));
+            }
+        }
+        dark
     }
 
     /// These pixels as the tints of the ink `ink` (the operands of `XC`) at `tint`: how much of the

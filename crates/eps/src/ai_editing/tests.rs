@@ -8780,6 +8780,29 @@ fn a_colorized_image_keeps_its_spot_ink() {
     assert_eq!((s.as_str(), pixels), (vectorcraft_color::swatch::REGISTRATION, vec![0, 128, 255]));
 }
 
+/// The tints of a colorized image are those of the sRGB colors that the profile its file embeds gives:
+/// a ProPhoto gray of 109 is the sRGB gray 128, also where ProPhoto is the document's own RGB space.
+#[test]
+fn a_colorized_image_is_written_in_the_tints_its_embedded_profile_gives() {
+    use vectorcraft_color::cms::{PROPHOTO_RGB, SRGB};
+
+    for (own, profile, want) in [(None, SRGB, 109u8), (Some(PROPHOTO_RGB), SRGB, 128), (Some(PROPHOTO_RGB), PROPHOTO_RGB, 128)] {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(Color::rgb(0.835, 0.0, 0.078)), global: true, spot: true });
+        let mut im = image_node(&mut doc, ImageBlob::png(plain_png([109; 3], own)), (3, 2), Affine::scale(10.0), None);
+        let ink = Paint::Solid { color: Color::rgb(0.835, 0.0, 0.078), swatch: Some("Red Ink".into()), tint: 1.0 };
+        im.extras_mut().colorize = Some(Box::new(ink));
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        let out = tagged_rgb(&mut doc, profile, |doc| export_ai_editing(doc, &opts()).unwrap());
+        let samples = samples_of(&out.program, 6);
+        assert_eq!(samples.len(), 1, "{own:?} in {profile}");
+        // The samples are written as the ink's tints: 255 is all of it.
+        let far = samples[0].iter().find(|tint| tint.abs_diff(255 - want) > 1);
+        assert_eq!(far, None, "{own:?} in {profile}: {samples:?} for the gray {want}");
+    }
+}
+
 /// A black-and-white image colorized with a process or global color is written as an image mask with
 /// that color as the fill before it: 1 bit a pixel, 0 where the color paints, each row padded to a
 /// whole byte. It reads back colorized with the same pixels, its overprint, name and opacity mask
