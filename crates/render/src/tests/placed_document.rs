@@ -878,6 +878,69 @@ fn an_export_draws_a_tile_again_once_a_file_in_it_can_be_read() {
     assert_ne!(render(&d, false).pixel(50, 30), [255; 4], "the file's art");
 }
 
+/// The renders of one export try a nested file that can't be read once, and share the pattern tile that
+/// shows its preview. The next export does both again.
+#[test]
+fn the_renders_of_one_export_try_a_missing_nested_file_once() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    LATER_BACK.store(false, std::sync::atomic::Ordering::SeqCst);
+    let inner = "later-back-one-export";
+    let d = tiled_placed("nested-one-export", "places-moved later-back-one-export");
+    for export in 1..=2 {
+        let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let before = crate::pattern::tiles_drawn();
+        assert_eq!(render(&d, false).pixel(50, 30), [255; 4], "export {export}: the preview");
+        let drawn = crate::pattern::tiles_drawn();
+        assert!(drawn > before, "export {export}: its first render draws the tile");
+        for _ in 0..2 {
+            assert_eq!(render(&d, false).pixel(50, 30), [255; 4], "export {export}: the preview again");
+        }
+        assert_eq!(crate::pattern::tiles_drawn(), drawn, "export {export}: its other renders use that tile");
+        assert_eq!(later_reads(inner).len(), export, "export {export}: one try");
+    }
+}
+
+/// When the pause after a failed read of a nested file ends, the generation changes for the file of the
+/// document that shows it, so that a canvas at rest draws it again. That is so for art drawn in the
+/// frame, for an effect, for a pattern tile and for a bitmap.
+#[test]
+fn a_canvas_at_rest_is_told_when_the_pause_of_a_file_it_shows_ends() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    LATER_BACK.store(false, std::sync::atomic::Ordering::SeqCst);
+    for (key, d, bitmap) in [
+        ("waits-drawn", doc_with("waits-drawn", b"places later-back-waits-drawn"), false),
+        ("waits-moved", doc_with("waits-moved", b"places-moved later-back-waits-moved"), false),
+        ("waits-tile", tiled_placed("waits-tile", "places later-back-waits-tile"), false),
+        ("waits-bitmap", doc_with("waits-bitmap", b"places-bent later-back-waits-bitmap"), true),
+    ] {
+        // The pauses of the files of earlier tests.
+        placed_document::end_pauses();
+        placed_document::end_due_pauses();
+        assert_eq!(placed_document::next_pause_end(), None, "{key}");
+        for _ in 0..3 {
+            if bitmap {
+                render(&d, true);
+            } else {
+                Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &exact_canvas_opts());
+            }
+            settle();
+        }
+        let left = placed_document::next_pause_end().expect("a pause");
+        assert!(left <= std::time::Duration::from_secs(60), "{key}: {left:?}");
+
+        let from = placed_document::generation();
+        let told = || placed_document::made_between(from, placed_document::generation()).expect("what was made");
+        placed_document::end_due_pauses();
+        assert!(told().is_empty(), "{key}: during the pause");
+        placed_document::end_pauses();
+        placed_document::end_due_pauses();
+        assert!(told().contains(key), "{key}: after the pause");
+        assert_eq!(placed_document::next_pause_end(), None, "{key}: told once");
+    }
+}
+
 /// Canvas frames that read files at once, as in the browser, share a pattern tile that shows the
 /// preview of a file that can't be read. An export draws the tile for itself.
 #[test]

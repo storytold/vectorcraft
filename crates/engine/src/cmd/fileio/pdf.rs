@@ -609,6 +609,7 @@ pub(crate) fn encode_with_base(cmd: &str, doc: &Document, p: &Value, base: LinkB
 /// [`encode_with_base`] modified at `modified` (Unix seconds) when given, instead of the time of
 /// writing.
 pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>, modified: Option<i64>) -> Result<(Vec<u8>, Vec<Note>)> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     // Keep the editable object tree independent of preview fallbacks used by the drawn pages.
     let (full, placed) = crate::cmd::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();

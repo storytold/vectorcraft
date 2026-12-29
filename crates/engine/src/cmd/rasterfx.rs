@@ -2266,13 +2266,14 @@ fn inks_for(out: &mut Document, which: Which) {
 /// `None` when nothing changes. Its placed files are mounted, so that the images are drawn with the
 /// images, symbols and patterns of those files.
 fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
+    // The symbols and patterns of the placed files are among those of the mounted copy.
+    let mounted = doc.with_placed_art();
     let holds = doc.layers.iter().any(|n| holds_stage(n))
-        || doc.symbols.iter().any(|s| holds_stage(&s.art))
-        || doc.patterns.iter().any(|p| p.art.iter().any(|n| holds_stage(n)));
+        || mounted.symbols.iter().any(|s| holds_stage(&s.art))
+        || mounted.patterns.iter().any(|p| p.art.iter().any(|n| holds_stage(n)));
     if !holds {
         return None;
     }
-    let mounted = doc.with_placed_art();
     let mut out = Document::clone(&mounted);
     out.keep_inline_sizes_of(&mounted);
     inks_for(&mut out, report.which);
@@ -2717,6 +2718,60 @@ mod tests {
         {
             assert_eq!(left_out_warnings(before, given.into_iter()), Vec::from_iter(want), "after {given:?}");
         }
+    }
+
+    /// The Rasterize image of a symbol in a placed file is made before the Transform effect after it and
+    /// turned with it, also when no art of the document itself has such effects.
+    #[test]
+    fn a_placed_files_symbol_is_an_image_before_its_transform_turns_it() {
+        use std::sync::Arc;
+
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, LinkInfo, Node, NodeId, PlacedDocument, Symbol};
+
+        let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        let mut file = Document::new(100.0, 100.0);
+        let mut art = square(2);
+        art.appearance.effects.push(fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72})));
+        art.appearance.effects.push(fx("distort.transform", json!({"rotate": 90})));
+        file.symbols.push(Symbol { dynamic: false, name: "Turned".into(), art: Arc::new(art) });
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Turned".into(), xf: Affine::IDENTITY });
+        let p = PlacedDocument {
+            link: LinkInfo::new("turned.vectorcraft"),
+            key: "engine-staged-symbol".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![49]);
+        let read = (file, Node::group(NodeId(4), vec![Arc::new(instance)]), Rect::new(0.0, 0.0, 100.0, 100.0));
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(p.key.clone(), blob);
+        let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        d.insert(Some(d.layers[0].id), 0, placed).unwrap();
+        // Its shadow is the one raster effect of the document itself, and no Transform effect moves it.
+        let mut shadowed = square(5);
+        shadowed.id = d.alloc_id();
+        shadowed.appearance.effects.push(fx("stylize.dropShadow", json!({})));
+        d.insert(Some(d.layers[0].id), 0, shadowed).unwrap();
+
+        let flat = super::flatten_raster_effects(&d).unwrap();
+        let mut turned = vec![];
+        for symbol in &flat.symbols {
+            symbol.art.walk(&mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    let [a, b, ..] = im.xf.as_coeffs();
+                    turned.push(b.abs() > 0.5 && a.abs() < 1e-6);
+                }
+            });
+        }
+        assert_eq!(turned, [true], "one image, placed by the turn");
     }
 
     /// Art that did not fit is warned of once, also beside the warning of a distorted Repeater.

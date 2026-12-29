@@ -45,7 +45,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument, Scoped, capture_scope};
+use vectorcraft_doc::placed_document::{
+    MAX_DEPTH, MAX_PLACED_READS, OutputReads, RESOURCE_PREFIX, ReadDocument, Scoped, capture_scope, output_reads,
+};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
@@ -519,22 +521,19 @@ thread_local! {
     static CANVAS_FRAME: Cell<bool> = const { Cell::new(false) };
     /// [`stand_ins`].
     static STAND_INS: Cell<u64> = const { Cell::new(0) };
-    /// How many [`CanvasReads`] are alive on this thread.
-    static READ_SCOPES: Cell<u32> = const { Cell::new(0) };
-    /// The files, by [`unread_key`], that the outermost of them has had read at once for effects and
-    /// live objects ([`tries_again`]).
-    static TRIED: RefCell<HashSet<(String, String)>> = RefCell::default();
+    /// The files, by [`unread_key`], that the render or export of this number ([`output_reads`]) has had
+    /// read at once for effects and live objects ([`tries_again`]).
+    static TRIED: RefCell<(u64, HashSet<(String, String)>)> = RefCell::default();
     /// Whether this thread draws or reads for a later canvas frame ([`CanvasReads::for_canvas`]).
     static FOR_CANVAS: Cell<bool> = const { Cell::new(false) };
     /// How many times drawing on this thread starts or encounters a paused file read or uses a
     /// pattern tile with unread files for a canvas frame.
     static PAUSED_READS: Cell<u64> = const { Cell::new(0) };
-    /// How many outermost [`CanvasReads`] this thread has had: a number for each render.
-    static RENDERS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// While alive, controls whether exact placed-file reads go to a worker ([`read_later`]).
-/// Pattern tiles and sampled art inherit the frame's setting.
+/// Pattern tiles and sampled art inherit the frame's setting. A file that can't be read is tried once
+/// while the outermost one is alive, or once for the export it belongs to ([`OutputReads`]).
 #[must_use]
 pub(crate) struct CanvasReads {
     /// Whether reads went to a worker before.
@@ -543,6 +542,7 @@ pub(crate) struct CanvasReads {
     for_canvas: bool,
     /// Whether what was drawn before was a canvas frame ([`Self::frame`]).
     canvas_frame: bool,
+    _output: OutputReads,
 }
 
 impl CanvasReads {
@@ -561,13 +561,7 @@ impl CanvasReads {
     }
 
     fn set(later: bool) -> Self {
-        let around = READ_SCOPES.get();
-        READ_SCOPES.set(around + 1);
-        if around == 0 {
-            TRIED.with_borrow_mut(HashSet::clear);
-            RENDERS.set(RENDERS.get().wrapping_add(1));
-        }
-        Self { later: CANVAS.replace(later), for_canvas: FOR_CANVAS.get(), canvas_frame: CANVAS_FRAME.get() }
+        Self { later: CANVAS.replace(later), for_canvas: FOR_CANVAS.get(), canvas_frame: CANVAS_FRAME.get(), _output: OutputReads::begin() }
     }
 
     /// Reads files at once for a bitmap or a file that a canvas frame asked for. A file that could not
@@ -584,18 +578,25 @@ impl Drop for CanvasReads {
         CANVAS.set(self.later);
         FOR_CANVAS.set(self.for_canvas);
         CANVAS_FRAME.set(self.canvas_frame);
-        READ_SCOPES.set(READ_SCOPES.get().saturating_sub(1));
     }
 }
 
 /// Whether the render on this thread, which reads files at once, reads `p`'s file (`blob`) again when
-/// the last read could not read it or a file placed in it: once in each render. A canvas frame that
-/// reads files at once does not, since that would read it in every frame.
+/// the last read could not read it or a file placed in it: once in each render, or once in all the
+/// renders of an export ([`OutputReads`]). A canvas frame that reads files at once does not, since that
+/// would read it in every frame.
 fn tries_again(p: &PlacedDocument) -> bool {
     if CANVAS_FRAME.get() && !FOR_CANVAS.get() {
         return false;
     }
-    let first = READ_SCOPES.get() == 0 || TRIED.with_borrow_mut(|tried| tried.insert(unread_key(p)));
+    let first = output_reads().is_none_or(|output| {
+        TRIED.with_borrow_mut(|(of, tried)| {
+            if std::mem::replace(of, output) != output {
+                tried.clear();
+            }
+            tried.insert(unread_key(p))
+        })
+    });
     first && holds_unreadable(p)
 }
 
@@ -624,16 +625,82 @@ struct NestedReads {
     pauses: VecDeque<u64>,
     /// [`pauses_ended`].
     ended: u64,
+    /// The files of the document drawn that show the preview of a file whose read failed, each with
+    /// when the first of the pauses after those reads ends. Up to [`MAX_NESTED_FILES`].
+    waiting: HashMap<String, u64>,
 }
 
 impl NestedReads {
-    /// Counts the pauses that have ended by now.
+    /// Counts the pauses that have ended by now. The generation changes for each file of a document
+    /// that waits for one of them, so that a screen draws it again and asks for its files.
     fn count_ended(&mut self) {
         let now = crate::clock::now();
         let over = self.pauses.partition_point(|end| *end <= now);
         self.pauses.drain(..over);
         self.ended = self.ended.wrapping_add(over as u64);
+        self.waiting.retain(|host, end| {
+            let waits = *end > now;
+            if !waits {
+                made(host);
+            }
+            waits
+        });
     }
+}
+
+/// Have `host`, a file of the document drawn, drawn again at `end`, or before, when a pause it waits for
+/// already ends earlier ([`NestedReads::waiting`]).
+fn wait_for_pause(waiting: &mut HashMap<String, u64>, host: String, end: u64) {
+    if waiting.len() < MAX_NESTED_FILES || waiting.contains_key(&host) {
+        waiting.entry(host).and_modify(|first| *first = end.min(*first)).or_insert(end);
+    }
+}
+
+/// Have `host` drawn again once the pause after the last read of the file of `key` ends.
+fn wait_for_file(host: String, key: &NestedKey) {
+    let mut nested = lock(&NESTED);
+    let NestedReads { files, waiting, .. } = &mut *nested;
+    if let Some(file) = files.get(key).filter(|file| !file.reading) {
+        wait_for_pause(waiting, host, file.last_read.saturating_add(NESTED_READS_PAUSE));
+    }
+}
+
+/// Have `host` drawn again once the first of the pauses begun so far ends, when its bitmap, made with
+/// `inputs`, shows a file whose read is paused: the bitmap is out of date then ([`pauses_ended`]), and is
+/// made again. The pauses that end within [`PAUSES_TOGETHER`] of the first count as one.
+fn wait_for_pauses(host: &str, inputs: Option<Inputs>) {
+    if inputs.is_none_or(|inputs| inputs.ended_pauses.is_none()) {
+        return;
+    }
+    let mut nested = lock(&NESTED);
+    let NestedReads { pauses, waiting, .. } = &mut *nested;
+    let Some(first) = pauses.front().copied() else { return };
+    let together = first.saturating_add(PAUSES_TOGETHER);
+    let end = pauses.iter().copied().take_while(|end| *end <= together).last().unwrap_or(first);
+    wait_for_pause(waiting, host.to_owned(), end);
+}
+
+/// The file of the document drawn that shows `p` where this thread draws: the outermost file it draws
+/// inside, or `p` itself.
+fn shown_by(p: &PlacedDocument) -> String {
+    HOST.with_borrow(|host| host.clone().unwrap_or_else(|| p.key.clone()))
+}
+
+/// Changes the [`generation`] for the files whose pause after a failed read has ended, so that a frame
+/// drawn next shows them again and has them read again.
+pub fn end_due_pauses() {
+    lock(&NESTED).count_ended();
+}
+
+/// How long until the first pause ends that a file shown on screen waits for ([`end_due_pauses`]).
+/// `None` when none does, and in the browser, which reads no linked file again.
+pub fn next_pause_end() -> Option<std::time::Duration> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    let first = lock(&NESTED).waiting.values().min().copied()?;
+    let left = first.saturating_sub(crate::clock::now()).min(NESTED_READS_PAUSE);
+    Some(std::time::Duration::from_micros(left))
 }
 
 /// The status of a placed-file read requested by a canvas frame.
@@ -660,6 +727,9 @@ static NESTED_IDLE: Condvar = Condvar::new();
 const MAX_NESTED_READS: u8 = 4;
 /// The pause after a failed read or the last of [`MAX_NESTED_READS`] reads, in microseconds.
 const NESTED_READS_PAUSE: u64 = 60_000_000;
+/// How far apart the ends of pauses can be, in microseconds, for a bitmap to be made again once for all
+/// of them ([`wait_for_pauses`]).
+const PAUSES_TOGETHER: u64 = 1_000_000;
 /// How many files [`NESTED`] holds before those not being read are forgotten.
 const MAX_NESTED_FILES: usize = 4096;
 
@@ -700,9 +770,11 @@ fn read_later(p: &PlacedDocument, blob: &ImageBlob, reshaped: bool) -> Later {
         if nested.files.len() >= MAX_NESTED_FILES && !nested.files.contains_key(&key) {
             nested.files.retain(|_, file| file.reading);
         }
-        let file = nested.files.entry(key).or_default();
+        let NestedReads { files, waiting, reading, .. } = &mut *nested;
+        let file = files.entry(key).or_default();
         if file.failed {
             if crate::clock::now().saturating_sub(file.last_read) < NESTED_READS_PAUSE {
+                wait_for_pause(waiting, shown_by(p), file.last_read.saturating_add(NESTED_READS_PAUSE));
                 return Later::Unreadable;
             }
             file.failed = false;
@@ -713,11 +785,11 @@ fn read_later(p: &PlacedDocument, blob: &ImageBlob, reshaped: bool) -> Later {
             }
             file.reads = 0;
         }
-        file.hosts.insert(HOST.with_borrow(|host| host.clone().unwrap_or_else(|| p.key.clone())));
+        file.hosts.insert(shown_by(p));
         if std::mem::replace(&mut file.reading, true) {
             return Later::Asked;
         }
-        nested.reading += 1;
+        *reading += 1;
     }
     let scope = Some(capture_scope());
     let job = NestedJob { object: p.clone(), blob: blob.clone(), reshaped, depth: depth(), scope, cms: vectorcraft_color::cms::active() };
@@ -751,6 +823,7 @@ pub(crate) fn end_pauses() {
     let mut nested = lock(&NESTED);
     nested.files.values_mut().for_each(|file| file.last_read = 0);
     nested.pauses.iter_mut().for_each(|end| *end = 0);
+    nested.waiting.values_mut().for_each(|end| *end = 0);
 }
 
 /// Have a canvas frame that draws `depth` placed documents deep ask for `p`'s file (`blob`) for an
@@ -799,7 +872,7 @@ fn read_nested(mut job: NestedJob) {
         let hosts = {
             let mut nested = lock(&NESTED);
             nested.count_ended();
-            let NestedReads { files, reading, pauses, .. } = &mut *nested;
+            let NestedReads { files, reading, pauses, waiting, .. } = &mut *nested;
             let Some(file) = files.get_mut(&key) else { return };
             let hosts = std::mem::take(&mut file.hosts);
             if !done || hosts.is_empty() {
@@ -807,6 +880,9 @@ fn read_nested(mut job: NestedJob) {
                 file.failed = !done;
                 file.reads = file.reads.saturating_add(u8::from(done));
                 file.last_read = crate::clock::now();
+                for host in hosts {
+                    wait_for_pause(waiting, host, file.last_read.saturating_add(NESTED_READS_PAUSE));
+                }
                 if !done || again || file.reads >= MAX_NESTED_READS {
                     pauses.push_back(file.last_read.saturating_add(NESTED_READS_PAUSE));
                 }
@@ -1049,6 +1125,7 @@ fn run(r: &mut Renderer, mut job: Job) {
                     kept
                 }
             };
+            wait_for_pauses(&job.key.0, inputs);
             let mut pending = lock(&PENDING);
             if lock(&RETRY).remove(&job.key) && inputs.is_some_and(|inputs| !inputs.current()) && attempt < 3 {
                 continue;
@@ -1365,18 +1442,18 @@ fn any_read(files: &Unread) -> bool {
 }
 
 /// The read mode and number of ended pauses when a pattern tile starts drawing. Outside a canvas frame
-/// also the render it is drawn in.
+/// also the render or export it is drawn in ([`output_reads`]).
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct TileReads(bool, u64, Option<u64>);
 
 /// The [`TileReads`] of a tile whose draw begins now.
 pub(crate) fn tile_reads() -> TileReads {
     let canvas = reads_later() || CANVAS_FRAME.get() || FOR_CANVAS.get();
-    TileReads(reads_later(), pauses_ended(), if canvas { None } else { Some(RENDERS.get()) })
+    TileReads(reads_later(), pauses_ended(), if canvas { None } else { output_reads() })
 }
 
 /// A tile with unread files is out of date when a file can be shown, a pause ends, or the read mode
-/// changes. Outside a canvas frame, only the render that draws it uses it.
+/// changes. Outside a canvas frame, only the render or export that draws it uses it.
 pub(crate) fn out_of_date(files: &Unread, reads: TileReads) -> bool {
     !files.is_empty() && (any_read(files) || reads != tile_reads())
 }
@@ -1457,6 +1534,8 @@ fn note_pause(p: &PlacedDocument, blob: &ImageBlob) {
     if !needs_pause(p) {
         return;
     }
+    // The bitmap of the file that this one is placed in waits for the pause itself ([`wait_for_pauses`]).
+    let waits = depth() == 0 && holds_unreadable(p);
     let key = nested_key(p, blob, true);
     let mut nested = lock(&NESTED);
     nested.count_ended();
@@ -1465,7 +1544,12 @@ fn note_pause(p: &PlacedDocument, blob: &ImageBlob) {
     }
     let now = crate::clock::now();
     nested.files.entry(key).or_default().last_read = now;
-    nested.pauses.push_back(now.saturating_add(NESTED_READS_PAUSE));
+    let end = now.saturating_add(NESTED_READS_PAUSE);
+    nested.pauses.push_back(end);
+    if waits {
+        wait_for_pause(&mut nested.waiting, p.key.clone(), end);
+    }
+    drop(nested);
     PAUSED_READS.set(PAUSED_READS.get().wrapping_add(1));
 }
 
@@ -1646,9 +1730,17 @@ pub(crate) fn read_reshaped_files(symbols: &SymbolBoxes, art: &Node) {
 /// given up on, or that has a file placed in it that could not be read, is tried again once
 /// [`NESTED_READS_PAUSE`] has elapsed since.
 fn leave_reshaped_file(p: &PlacedDocument, blob: &ImageBlob) {
+    let key = nested_key(p, blob, true);
+    // The document that shows a file still unread is drawn again once the pause ends.
+    let leave = || {
+        if holds_unreadable(p) {
+            wait_for_file(shown_by(p), &key);
+        }
+        note_known_unread(p);
+    };
     if !wants_read(p, true) {
-        if !wants_read_after_pause(p) || !pause_over(&nested_key(p, blob, true)) {
-            return note_known_unread(p);
+        if !wants_read_after_pause(p) || !pause_over(&key) {
+            return leave();
         }
         if let Some(known) = lock(&FILE_READS).get_mut(&unread_key(p)) {
             known.times = 0;
@@ -1657,7 +1749,7 @@ fn leave_reshaped_file(p: &PlacedDocument, blob: &ImageBlob) {
     read_later(p, blob, true);
     // Read here where no worker started.
     if !wants_read(p, true) {
-        return note_known_unread(p);
+        return leave();
     }
     STAND_INS.set(STAND_INS.get().wrapping_add(1));
     if read_of_file(p).is_none() {

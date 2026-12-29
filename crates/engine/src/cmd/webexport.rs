@@ -1275,6 +1275,7 @@ pub fn export_files(
     stem: &str,
     when: [i64; 6],
 ) -> std::result::Result<WebFiles, String> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let html = s.output == WebOutput::Html;
     if html && s.output_settings.images_folder.to_lowercase() == format!("{stem}.html").to_lowercase() {
         return Err(format!("outputSettings.imagesFolder `{}` is the page's own name", s.output_settings.images_folder));

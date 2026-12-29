@@ -312,6 +312,31 @@ fn assets_measured_together_are_measured_as_they_are_alone() {
     assert_eq!(crate::cmd::place::document::OUTPUT_LOADS.take(), [key], "a crop counts the hidden objects in the art");
 }
 
+/// Export for Screens looks for a missing placed file once at each path, however many files it writes.
+/// The next export looks for it again.
+#[test]
+fn the_files_of_one_export_look_for_a_missing_placed_file_once() {
+    use crate::cmd::place::document::LINKED_TRIES;
+
+    let (mut s, _, dir) = placed_nib_session("missing-placed-nib");
+    let parent = dir.join("parent.vectorcraft");
+    s.execute("document.save", &json!({"path": parent.to_string_lossy()})).unwrap();
+    std::fs::remove_file(dir.join("nib.vectorcraft")).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": parent.to_string_lossy()})).unwrap();
+    let screens = json!({"fullDocument": true, "formats": [{"format": "pdf"}, {"format": "svg"}]});
+    for export in ["first", "second"] {
+        LINKED_TRIES.take();
+        s.execute("document.exportForScreens", &screens).unwrap();
+        let mut tried = LINKED_TRIES.take();
+        let all = tried.len();
+        tried.sort_unstable();
+        tried.dedup();
+        assert_ne!(all, 0, "{export} export: the file is looked for");
+        assert_eq!(all, tried.len(), "{export} export: {tried:?}");
+    }
+}
+
 /// The file of an object whose link is broken is not taken from another object's link to the same
 /// file when its crop is measured, as it is not when the object is exported alone.
 #[test]
