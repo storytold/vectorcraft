@@ -54,6 +54,9 @@ pub struct Interaction {
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// The `object.setBounds` request that the matrix in [`Interaction::preview`] was found for. On another baseline
+    /// the request is applied again, since the same matrix gives art of another size other bounds.
+    pub(crate) preview_request: Option<(String, Value)>,
     /// The art drawn or changed by the current stroke preview.
     pub(crate) preview_stroke_art: Option<NodeId>,
     /// Whether the stored matrix should report pixel alignment when reapplied.
@@ -63,6 +66,10 @@ pub struct Interaction {
     /// The latest preview is one of the tool's drag, applied or queued. In an interaction the drag only joined, a
     /// caller's preview can be the latest.
     pub(crate) tool_preview: bool,
+    /// The drag lost all its targets. Release can still close the interaction.
+    pub(crate) tool_targets_lost: bool,
+    /// The drag's baseline before its first outside edit.
+    pub(crate) tool_start_doc: Option<Arc<Document>>,
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
@@ -203,11 +210,26 @@ impl Interaction {
     /// was made for draws an object it edits away from where it is stored. The tool gives the points the user sees, and
     /// leaves `drawn` out while both places are the same.
     pub(crate) fn keep_preview_on_canvas(&mut self) {
-        if self.tool_preview
-            && let Some((cmd, params)) = &mut self.preview
-        {
-            crate::cmd::oncanvas::mark_drawn(cmd, params, &self.doc, &self.selection);
+        if self.tool_preview {
+            for (cmd, params) in self.preview.iter_mut().chain(&mut self.preview_request) {
+                crate::cmd::oncanvas::mark_drawn(cmd, params, &self.doc, &self.selection);
+            }
         }
+    }
+
+    /// The command and params that apply the preview again on another baseline, and whether to report pixel alignment
+    /// for them. A request ([`Interaction::preview_request`]) decides that itself.
+    pub(crate) fn preview_to_repeat(&self) -> Option<((String, Value), bool)> {
+        let preview = self.preview.as_ref()?;
+        Some(match &self.preview_request {
+            Some(request) => (request.clone(), false),
+            None => (preview.clone(), self.preview_warn_on_snap),
+        })
+    }
+
+    /// Whether what is on show follows the active tool's drag: its preview is the latest, or the drag it began has none.
+    pub(crate) fn follows_tool(&self) -> bool {
+        self.tool_preview || (self.tool && self.preview.is_none())
     }
 
     /// Whether the preview on show is of character settings for new type.

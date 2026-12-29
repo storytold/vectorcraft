@@ -77,21 +77,33 @@ pub(crate) fn placed_anew(mut ids: Vec<NodeId>, began: &Document, doc: &Document
     placements(began) != placements(doc)
 }
 
-/// Returns the objects that `cmd` edits. Uses `id` or `ids` from `p` if given, otherwise the
-/// selected objects and the paths of selected anchors. Also includes the `id` of each list item
-/// in `p`. Returns an empty list for a command that does not take `drawn`.
+/// Returns the objects that `cmd` edits ([`edited_objects`]). Returns an empty list for a command that does not take
+/// `drawn`.
 pub(crate) fn edited_on_canvas(cmd: &str, p: &Value, selection: &Selection) -> Vec<NodeId> {
     if !super::find_command(cmd).is_some_and(|spec| super::plugin_call::takes_param(spec, "drawn")) {
         return vec![];
     }
+    edited_objects(cmd, p, selection)
+}
+
+/// Scalar parameters that name required objects for a drag.
+pub(crate) fn drag_object_keys(cmd: &str) -> &'static [&'static str] {
+    match cmd {
+        "object.objectsOnPath.moveMember" => &["id", "group", "member", "target"],
+        _ => &["id"],
+    }
+}
+
+/// Returns the named objects and any selection the command also uses.
+pub(crate) fn edited_objects(cmd: &str, p: &Value, selection: &Selection) -> Vec<NodeId> {
     let Some(params) = p.as_object() else { return vec![] };
     let ids = params.get("ids").and_then(Value::as_array).into_iter().flatten();
-    let mut edited: Vec<NodeId> = params.get("id").into_iter().chain(ids).filter_map(Value::as_u64).map(NodeId).collect();
-    if edited.is_empty() {
+    let keys = drag_object_keys(cmd).iter().filter_map(|key| params.get(*key));
+    let items = params.values().filter_map(Value::as_array).flatten().filter_map(|item| item.get("id"));
+    let mut edited: Vec<NodeId> = keys.chain(ids).chain(items).filter_map(Value::as_u64).map(NodeId).collect();
+    if edited.is_empty() || cmd == "path.moveAnchors" {
         edited.extend(selection.objects.iter().chain(selection.anchors.keys()).copied());
     }
-    let items = params.values().filter_map(Value::as_array).flatten().filter_map(|item| item.get("id"));
-    edited.extend(items.filter_map(Value::as_u64).map(NodeId));
     edited
 }
 

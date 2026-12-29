@@ -515,7 +515,7 @@ fn inside_target(st: &crate::DocState) -> Option<NodeId> {
 }
 
 fn draw_mode(s: &mut Session, p: &Value) -> Result<Value> {
-    let mode = match super::text_param(p, "mode", "view.drawMode")? {
+    let mode = match super::recorded_text(p, "mode", "view.drawMode")? {
         Some("behind") => crate::DrawMode::Behind,
         Some("inside") => crate::DrawMode::Inside,
         Some("normal") => crate::DrawMode::Normal,
@@ -1543,13 +1543,12 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     let x = f64_req(p, "x", "text.create")?;
     let y = f64_req(p, "y", "text.create")?;
     super::paint::check_keep_model(p, "text.create")?;
-    check_numbers(p, &["size"], "text.create")?;
     check_switches(p, &["vertical", "placeholder"], "text.create")?;
     super::color_param(p, "color", "text.create")?;
     if let Some(a) = p.get("area") {
         check_numbers(a, &["width", "height"], "text.create")?;
     }
-    let text = super::text_param(p, "text", "text.create")?.unwrap_or("");
+    let text = super::recorded_text(p, "text", "text.create")?.unwrap_or("");
     let mut t = TextObject::point(Point::new(x, y), text, new_type_style(s, p, "text.create")?);
     // Turned about the point (the first baseline's start, an area's top-left corner): type set
     // along a Constrain Angle.
@@ -1653,7 +1652,7 @@ fn preferred_language(s: &Session) -> Option<&'static str> {
 /// at its default, that follows a style whoever set it.
 pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut TextObject) -> Result<()> {
     use vectorcraft_doc::LeadingModel;
-    if let Some(j) = super::text_param(p, "justify", cmd)? {
+    if let Some(j) = super::recorded_text(p, "justify", cmd)? {
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
     let japanese = s.japanese_interface();
@@ -1729,8 +1728,11 @@ fn new_type_attrs<'a>(p: &'a Value, cmd: &str) -> Result<Option<&'a serde_json::
 /// [`super::typecmd::TYPE_SIZES`] is an error.
 pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharStyle> {
     let mut style = s.doc().map_or_else(|_| CharStyle::default(), |d| super::textstyles::normal_char_style(&d.doc));
-    check_numbers(p, &["size"], cmd)?;
-    let (family, face) = (super::text_param(p, "font", cmd)?, super::text_param(p, "style", cmd)?);
+    // A saved step with a size of another type plays with the size new type has.
+    if !super::is_reading_saved_step() {
+        check_numbers(p, &["size"], cmd)?;
+    }
+    let (family, face) = (super::recorded_text(p, "font", cmd)?, super::recorded_text(p, "style", cmd)?);
     let attrs = new_type_attrs(p, cmd)?;
     if let Some(attrs) = attrs {
         let st = s.doc()?;
