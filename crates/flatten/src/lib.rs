@@ -74,6 +74,7 @@ pub mod clipping;
 mod compose;
 pub mod envelope;
 pub mod expand;
+mod fades;
 pub mod families;
 mod files;
 pub mod inks;
@@ -92,6 +93,7 @@ mod replaced;
 mod report;
 pub mod spots;
 pub mod symbols;
+mod tile_depth;
 mod underlap;
 pub mod wraps;
 

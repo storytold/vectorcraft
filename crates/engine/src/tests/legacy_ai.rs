@@ -368,6 +368,237 @@ fn pdf13_flattens_colorized_image_in_a_pattern_nested_in_tile_art() {
     assert_pdf13_draws_pattern_square_as_canvas(&mut s);
 }
 
+/// Fill the pattern square of `d` with a pattern that has one 32 pt tile filled with the square's
+/// pattern, `times` over.
+fn nest_square_pattern(d: &mut vectorcraft_doc::Document, square: vectorcraft_doc::NodeId, times: usize) {
+    use vectorcraft_doc::pattern::pattern_paint;
+
+    let tile = craft_geom::Rect::new(0.0, 0.0, 32.0, 32.0);
+    for i in 0..times {
+        let paint = d.node(square).unwrap().appearance.items[0].paint().clone();
+        let vectorcraft_color::Paint::Pattern { pattern, .. } = paint else { panic!("a pattern fill") };
+        let look = vectorcraft_doc::Appearance::basic(pattern_paint(&pattern), vectorcraft_color::Paint::None, 0.0);
+        let art = vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::shapes::rectangle(tile), look);
+        let name = format!("Level {i}");
+        d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(&name, vec![std::sync::Arc::new(art)]) });
+        *d.node_mut(square).unwrap().appearance.items[0].paint_mut() = pattern_paint(&name);
+    }
+}
+
+/// [`colorized_pattern_over_blue`] with the square filled five patterns deep: the last has a tile whose
+/// left half is green, with a fill at `opacity`. The canvas draws that one as green all over.
+fn five_patterns_deep(opacity: f32) -> (Session, vectorcraft_doc::NodeId) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::appearance::AppearanceItem;
+
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let left = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 16.0, 32.0));
+    let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);
+    let mut art = vectorcraft_doc::Node::path(d.alloc_id(), left, look);
+    if let AppearanceItem::Fill(f) = &mut art.appearance.items[0] {
+        f.opacity = opacity;
+    }
+    let tile = craft_geom::Rect::new(0.0, 0.0, 32.0, 32.0);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Half", vec![std::sync::Arc::new(art)]) });
+    *d.node_mut(square).unwrap().appearance.items[0].paint_mut() = vectorcraft_doc::pattern::pattern_paint("Half");
+    nest_square_pattern(d, square, 4);
+    (s, square)
+}
+
+/// The colors `d` shows in the left and the right half of a tile of the pattern square.
+fn tile_halves(d: &vectorcraft_doc::Document) -> [[u8; 3]; 2] {
+    [colour_at(d, 72.0, 72.0), colour_at(d, 88.0, 72.0)]
+}
+
+/// Whether two results of [`tile_halves`] are the same up to rounding.
+fn same_halves(a: [[u8; 3]; 2], b: [[u8; 3]; 2]) -> bool {
+    let [left, right] = [0, 1].map(|i| [0, 1, 2].map(|c| a[i][c].abs_diff(b[i][c])));
+    left.into_iter().chain(right).max() <= Some(4)
+}
+
+/// The names of the patterns that fill the objects of `d`, in paint order.
+fn filling_patterns(d: &vectorcraft_doc::Document) -> Vec<String> {
+    let mut names = vec![];
+    d.walk(|n| {
+        names.extend(n.appearance.items.iter().filter_map(|i| match i.paint() {
+            vectorcraft_color::Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    names
+}
+
+#[test]
+fn pdf13_flattens_a_colorized_image_in_the_fourth_pattern_tile() {
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    nest_square_pattern(d, square, 3);
+    let halves = tile_halves(d);
+    assert!(same_halves(halves, [[255, 0, 0], [0, 0, 255]]), "the image over the blue square: {halves:?}");
+    assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_some());
+
+    assert_pdf13_draws_pattern_square_as_canvas(&mut s);
+}
+
+#[test]
+fn flattening_skips_a_colorized_image_in_the_fifth_pattern() {
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    nest_square_pattern(d, square, 4);
+
+    assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_none());
+}
+
+#[test]
+fn pdf13_skips_a_colorized_image_in_a_singular_pattern_tile() {
+    use vectorcraft_color::Paint;
+
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    nest_square_pattern(d, square, 3);
+    let inner = std::sync::Arc::make_mut(&mut d.pattern_mut("Level 0").unwrap().art[0]);
+    let Paint::Pattern { xf, .. } = inner.appearance.items[0].paint_mut() else { panic!("a pattern fill") };
+    *xf = craft_geom::Affine::scale(0.0);
+
+    assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_none());
+}
+
+/// The fifth pattern is drawn in one paint, and stays in it once the four tiles around it are expanded.
+/// The opacity is that of the square, or of the paint itself, which then is what the search finds.
+#[test]
+fn expanded_tiles_keep_the_one_paint_of_a_fifth_pattern() {
+    for (shape, paint) in [(0.5, 1.0), (1.0, 0.5)] {
+        let (mut s, square) = five_patterns_deep(paint);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.node_mut(square).unwrap().opacity = shape;
+        let before = tile_halves(d);
+        assert!(same_halves(before, [before[0]; 2]), "one paint: {before:?}");
+        let layer = d.layers[0].id;
+
+        let changed = crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+        assert!(changed >= 4, "a tile at each level: {changed}");
+        assert_eq!(filling_patterns(d), Vec::<String>::new());
+        let after = tile_halves(d);
+        assert!(same_halves(after, before), "shape {shape}, paint {paint}: {after:?}, not {before:?}");
+    }
+}
+
+#[test]
+fn expanded_tile_strokes_keep_the_one_paint_of_a_fifth_pattern() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, pattern::pattern_paint};
+
+    let (mut s, _) = five_patterns_deep(0.5);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    // The stroke covers 4 to 12 pt from each side of the tile.
+    let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(8.0, 8.0, 24.0, 24.0));
+    let look = Appearance::basic(Paint::None, pattern_paint("Half"), 8.0);
+    let art = vectorcraft_doc::Node::path(d.alloc_id(), frame, look);
+    d.pattern_mut("Level 0").unwrap().art = vec![std::sync::Arc::new(art)];
+
+    let before = colour_at(d, 72.0, 72.0);
+    assert!(before[1] > 0 && before[2] > 0, "the green stroke over blue: {before:?}");
+    assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_some());
+
+    let layer = d.layers[0].id;
+    let changed = crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+    assert!(changed >= 4, "a tile at each level: {changed}");
+    let after = colour_at(d, 72.0, 72.0);
+    assert!(before.into_iter().zip(after).all(|(a, b)| a.abs_diff(b) <= 4), "before {before:?}, after {after:?}");
+}
+
+#[test]
+fn expanded_rotated_tiles_keep_the_one_paint_of_a_fifth_pattern() {
+    use vectorcraft_color::Paint;
+
+    let (mut s, square) = five_patterns_deep(0.5);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Paint::Pattern { xf, .. } = d.node_mut(square).unwrap().appearance.items[0].paint_mut() else { panic!("a pattern fill") };
+    *xf = craft_geom::rotate_deg(90.0);
+    let before = tile_halves(d);
+    let layer = d.layers[0].id;
+
+    let changed = crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+    assert!(changed >= 4, "a tile at each level: {changed}");
+    assert!(filling_patterns(d).is_empty());
+    let after = tile_halves(d);
+    assert!(same_halves(after, before), "{after:?}, not {before:?}");
+}
+
+/// An opaque pattern fill beside transparent art in a tile stays a pattern fill, one tile less deep. The
+/// patterns nested in it are drawn as they were, by copies that every shape shares.
+#[test]
+fn a_pattern_fill_left_in_expanded_tiles_keeps_its_depth() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut s, square) = five_patterns_deep(1.0);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let strip = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 28.0, 32.0, 32.0));
+    let black = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+    let mut strip = Node::path(d.alloc_id(), strip, black);
+    strip.opacity = 0.5;
+    d.pattern_mut("Level 3").unwrap().art.push(std::sync::Arc::new(strip));
+    let layer = d.layers[0].id;
+    let copy = d.node(square).unwrap().clone();
+    let copy = d.reid(&copy);
+    d.insert(Some(layer), 0, copy).unwrap();
+    let (before, patterns) = (tile_halves(d), d.patterns.len());
+
+    let changed = crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+    assert_eq!(changed, 2);
+    let after = tile_halves(d);
+    assert!(same_halves(after, before), "{after:?}, not {before:?}");
+    let left: std::collections::BTreeSet<String> = filling_patterns(d).into_iter().collect();
+    let [copy] = left.iter().collect::<Vec<_>>()[..] else { panic!("the same copy fills every tile: {left:?}") };
+    assert_ne!(copy, "Level 2");
+    assert!(d.swatch(copy).is_some());
+    assert_eq!(d.patterns.len(), patterns + 3, "a copy of each pattern around the fifth");
+}
+
+/// A fill whose tiles fit in the object limit without the group around them stays, and adds no pattern.
+#[test]
+fn a_refused_fill_leaves_no_copies_of_its_patterns() {
+    let (mut s, square) = five_patterns_deep(0.5);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layers[0].id;
+    let (patterns, swatches) = (d.patterns.len(), d.swatches.len());
+    let whole = {
+        let mut d = d.clone();
+        let tiles = d.pattern("Level 3").unwrap().instances_in(craft_geom::Affine::IDENTITY, d.node(square).unwrap().geometric_bounds().unwrap());
+        assert!(crate::cmd::expand::expand_transparent_image_patterns(&mut d, layer, &Default::default(), &|_, _| true).unwrap() > 0);
+        tiles.len()
+    };
+
+    let changed = crate::cmd::expand::expand_transparent_image_patterns_within(d, layer, &Default::default(), &|_, _| true, whole).unwrap();
+
+    assert_eq!(changed, 0);
+    assert_eq!((d.patterns.len(), d.swatches.len()), (patterns, swatches));
+}
+
+#[test]
+fn expand_keeps_the_one_paint_of_a_fifth_pattern() {
+    let (mut s, square) = five_patterns_deep(1.0);
+    let before = tile_halves(&s.doc().unwrap().doc);
+    s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+
+    s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    let left = filling_patterns(d);
+    assert!(!left.is_empty() && !left.iter().any(|name| name.starts_with("Level 3")), "the outermost pattern is expanded: {left:?}");
+    let after = tile_halves(d);
+    assert!(same_halves(after, before), "{after:?}, not {before:?}");
+}
+
 #[test]
 fn flattening_skips_a_pattern_nested_in_hidden_tile_art() {
     let mut s = nested_colorized_pattern_over_blue();

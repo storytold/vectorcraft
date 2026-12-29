@@ -355,6 +355,45 @@ fn assets_measured_together_are_measured_as_they_are_alone() {
     assert_eq!(crate::cmd::place::document::OUTPUT_LOADS.take(), [key], "a crop counts the hidden objects in the art");
 }
 
+/// One export looks for a missing placed file once at each path, however many files it writes and also
+/// when it measures the art first. The next export looks for it again.
+#[test]
+fn the_files_of_one_export_look_for_a_missing_placed_file_once() {
+    use crate::cmd::place::document::LINKED_TRIES;
+
+    let (mut s, _, dir) = placed_nib_session("missing-placed-nib");
+    // The placed file is on the cut layer, which both files of a paired export hold.
+    let line = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap()["id"].clone();
+    s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
+    s.execute("layer.new", &json!({"name": "Artwork", "top": true})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 120, "y": 20, "width": 60, "height": 40})).unwrap();
+    let parent = dir.join("parent.vectorcraft");
+    s.execute("document.save", &json!({"path": parent.to_string_lossy()})).unwrap();
+    std::fs::remove_file(dir.join("nib.vectorcraft")).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": parent.to_string_lossy()})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let cut = s.doc().unwrap().doc.layers.iter().find(|l| l.name.as_deref() != Some("Artwork")).unwrap().id.0;
+    for export in ["first", "second"] {
+        for (command, params) in [
+            ("document.exportForScreens", json!({"fullDocument": true, "formats": [{"format": "pdf"}, {"format": "svg"}]})),
+            ("document.exportPdf", json!({"useArtboards": false})),
+            ("document.exportSelection", json!({"format": "pdf"})),
+            ("document.serialize", json!({"format": "vectorcraft", "includeLinked": true})),
+            ("cut.exportPdfs", json!({"folder": dir.to_string_lossy(), "name": export, "cut": cut, "marks": null})),
+        ] {
+            LINKED_TRIES.take();
+            s.execute(command, &params).unwrap();
+            let mut tried = LINKED_TRIES.take();
+            let all = tried.len();
+            tried.sort_unstable();
+            tried.dedup();
+            assert_ne!(all, 0, "{export} {command}: the file is looked for");
+            assert_eq!(all, tried.len(), "{export} {command}: {tried:?}");
+        }
+    }
+}
+
 /// The file of an object whose link is broken is not taken from another object's link to the same
 /// file when its crop is measured, as it is not when the object is exported alone.
 #[test]
