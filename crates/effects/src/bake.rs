@@ -3688,6 +3688,20 @@ pub fn raster_staging_losses() -> (u64, u64, u64) {
     (GROUP_EFFECTS_LOST.get(), ART_LOST.get(), LEFT_OUT.get())
 }
 
+/// Keep export loss reports only when the attempt succeeds.
+pub(crate) fn keeping_retained_losses<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let (group_effects, art, refusals) = raster_staging_losses();
+    let (result, clip_loss) = left_clips::noting_left(attempt);
+    if result.is_err() {
+        GROUP_EFFECTS_LOST.set(group_effects);
+        ART_LOST.set(art);
+        LEFT_OUT.set(refusals);
+    } else if clip_loss {
+        left_clips::note_left();
+    }
+    result
+}
+
 /// Attribute the same losses to another use of shared artwork prepared with identical allowances.
 pub fn replay_raster_staging_losses((group_effects, art, refusals): (u64, u64, u64)) {
     GROUP_EFFECTS_LOST.set(GROUP_EFFECTS_LOST.get().saturating_add(group_effects));

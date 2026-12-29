@@ -101,6 +101,10 @@ pub struct ImageMarks {
     /// The raster effects of the object are those of its one stroke: Feather, Inner Glow and Rasterize
     /// with Create Clipping Mask cut to the outline of what the stroke paints, not to the path.
     pub cuts_to_stroke: bool,
+    /// The object is a group of the art that type, a placed image or a symbol instance draws under the
+    /// geometry effects around it. Its Rasterize image is made of that art, and its Transform effects
+    /// place the image as they place that of the object the art is of.
+    pub placed_art: bool,
     /// The blend mode that the pixels of the object's raster effects are drawn with: that of the fill
     /// or stroke the object is made of. Its shadows and glows are drawn with their own.
     pub blend: vectorcraft_color::BlendMode,
@@ -108,7 +112,16 @@ pub struct ImageMarks {
 
 impl Default for ImageMarks {
     fn default() -> Self {
-        Self { draws: 1, images: 0, symbol_images: 0, moves_art: Vec::new(), items_stay: false, cuts_to_stroke: false, blend: Default::default() }
+        Self {
+            draws: 1,
+            images: 0,
+            symbol_images: 0,
+            moves_art: Vec::new(),
+            items_stay: false,
+            cuts_to_stroke: false,
+            placed_art: false,
+            blend: Default::default(),
+        }
     }
 }
 
