@@ -326,6 +326,22 @@ fn libraries_saved_in_the_user_folder_are_user_defined() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn save_infers_the_format_from_the_file_name() {
+    let dir = temp_dir("save-extension");
+    let mut s = session();
+    let folder = dir.join("palette.v2");
+    std::fs::create_dir(&folder).unwrap();
+    let native = folder.join("out");
+    assert_eq!(run(&mut s, "swatch.library.save", json!({"path": native}))["format"], "vcswatches");
+    let data: Value = serde_json::from_slice(&std::fs::read(&native).unwrap()).unwrap();
+    assert_eq!(data["format"], "vcswatches");
+
+    let css = dir.join(".css");
+    assert_eq!(run(&mut s, "swatch.library.save", json!({"path": css}))["format"], "css");
+    assert!(std::fs::read_to_string(&css).unwrap().contains("  --white: #ffffff;"));
+}
+
 /// Refreshing User Defined keeps the parsed library while its bytes match and picks up replacements and removals.
 #[test]
 fn refreshing_user_libraries_reuses_only_the_same_contents() {

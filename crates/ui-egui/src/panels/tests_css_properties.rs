@@ -54,16 +54,18 @@ fn invalid_copy_scopes_and_export_paths_are_refused_before_output() {
     let (mut app, log) = app();
     let picker = crate::tests::picks::scripted(&mut app);
     app.clipboard_out = Some("previous clipboard text".into());
-    for scope in [json!(null), json!(5), json!("page")] {
-        let p = json!({ "scope": scope });
-        let expected = app.session.execute("css.export", &p).unwrap_err().to_string();
-        assert_eq!(app.run("css.copy", p).unwrap_err(), expected.replace("css.export", "css.copy"));
+    for (scope, expected) in [
+        (json!(null), "`scope` must be a string"),
+        (json!(5), "`scope` must be a string"),
+        (json!("page"), "scope must be selection or all (got page)"),
+    ] {
+        let err = app.run("css.copy", json!({ "scope": scope })).unwrap_err();
+        assert!(err.ends_with(expected), "{err}");
         assert_eq!(app.clipboard_out.as_deref(), Some("previous clipboard text"));
     }
     for path in [json!(null), json!(5)] {
-        let p = json!({ "path": path });
-        let expected = app.session.execute("css.export", &p).unwrap_err().to_string();
-        assert_eq!(app.run("css.exportFile", p).unwrap_err(), expected);
+        let err = app.run("css.exportFile", json!({ "path": path })).unwrap_err();
+        assert!(err.ends_with("`path` must be a string"), "{err}");
         assert!(picker.requests().is_empty() && crate::tests::picks::open_dialogs(&app).is_empty());
         assert!(log.lock().unwrap().is_empty());
     }
@@ -95,6 +97,18 @@ fn copy_reports_the_warnings_of_the_css() {
     let r = app.run("css.copy", json!({"rasterize": true})).unwrap();
     assert!(r["css"].as_str().unwrap().contains("url(Badge.png)"), "{r}");
     assert_eq!(r["warnings"], json!([super::css_properties::PICTURES_NOT_COPIED]));
+}
+
+#[test]
+fn rasterized_copy_keeps_both_notes_for_the_hover() {
+    let (mut app, _) = app();
+    app.run("paint.setFill", json!({"gradient": {"kind": "diamond"}})).unwrap();
+    app.run("shape.star", json!({"cx": 100, "cy": 50, "radius1": 30, "radius2": 15})).unwrap();
+    let r = app.run("css.copy", json!({"scope": "all", "rasterize": true})).unwrap();
+    let notes = ["diamond gradients are written as radial gradients through their corners", super::css_properties::PICTURES_NOT_COPIED];
+    assert_eq!(r["warnings"], json!(notes));
+    assert_eq!(app.ui.status, format!("Copied with 2 notes: {}", notes[0]));
+    assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes.map(str::to_owned).to_vec())));
 }
 
 /// A CSS export with several notes: the status bar names the first, counts them, and keeps every

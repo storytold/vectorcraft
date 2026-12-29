@@ -4696,7 +4696,7 @@ Browsers mix the colors of a CSS gradient premultiplied by their opacity
 CSS also adds stops between two that differ in both. They keep what shows within half a color level of the canvas, or
 are spaced wider where the written gradient would hold more than 16,384 stops, and are left out where it already does.
 The CSS of objects warns in those two cases, and when a conic gradient's repeats leave out stops. When a swatch library
-saved as CSS leaves out any of these stops, `warnings` names the swatches. When
+saved as CSS leaves out any of these stops, `warnings` names the first 20 affected swatches and counts the rest. When
 the repeats hold more than 256 Smooth midpoints, the stops along their curves are added first and count too; PDF and
 EPS export warn when they leave some of those out. In PDF and EPS, a midpoint between a swatch and another color, whose
 inks one stop can't hold, gets no such stops: it is written Straight, and the export warns. PDF
@@ -13608,9 +13608,9 @@ the document shows and write a Lab spot color as its CMYK equivalent when `swatc
 `useLab: false`. Without `path`
 it returns `{data}`, or `{dataBase64}` for `.ase`, and `user: true` saves into the user library
 folder of the desktop app (listed as category `user`, User Defined). The reply's `count` is the number of swatches
-written: `.gpl` and `.ase` hold solid colors only, and CSS leaves freeform gradients out. Its `warnings` name the
-gradients that a CSS library holds without some of their stops, because they need more than 16,384 of them; the app
-shows them in the status bar. `swatch.library.load {path? | data? |
+written: `.gpl` and `.ase` hold solid colors only, and CSS leaves freeform and contour gradients out. When CSS leaves
+out stops from gradients that need more than 16,384, the warning names the first 20 affected swatches and counts
+the rest. The app shows the warning in the status bar. `swatch.library.load {path? | data? |
 dataBase64?, name?}` loads a `.vcswatches`, `.gpl`, swatch exchange (`.ase`) or color book (`.acb`) file, or another
 document's swatches, as a library to add from. From an `.ase` file it reads RGB, CMYK, Lab and Gray colors as global,
 spot or process swatches and keeps their color groups. A color book (such as a Pantone book you own) gives its RGB,

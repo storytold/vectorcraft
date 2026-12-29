@@ -473,6 +473,8 @@ fn css_warns_when_the_runs_of_a_conic_gradient_lose_stops() {
         let opts = CssOptions { rasterize: true, ..CssOptions::default() };
         let sheet = css_rules(&d, &[star], &opts);
         assert_eq!((losses(&sheet), sheet.rules[0].image.as_deref()), (0, Some("path.png")), "{:?}", sheet.warnings);
+        let sheet = css_rules_with(&d, &[star], &opts, &|_| None);
+        assert_eq!(sheet.warnings, [vectorcraft_svg::WITHOUT_PICTURE]);
         let sheet = css_rules(&d, &[id, star], &opts);
         assert_eq!(losses(&sheet), usize::from(warned), "{:?}", sheet.warnings);
     }

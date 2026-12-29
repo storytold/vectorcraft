@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Swatch Library…",
             ["Window", "Swatches"],
             None,
-            "{path?, format?: \"vcswatches\" (lossless JSON: color models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root; adds stops where neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. Perceptual and hue gradients keep their own mix); gpl and css hold the colors the document shows (a Lab spot color as its CMYK equivalent when Spot Colors uses CMYK values) (default: the path's extension, else vcswatches), names?: [swatch or color group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform gradients out), warnings: [text] (css: the gradients written without some of their stops, because they need more than 16384), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count, warnings}, or {dataBase64, format, count, warnings} for ase",
+            "{path?, format?: \"vcswatches\" (lossless JSON: color models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root; adds stops where neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. Perceptual and hue gradients keep their own mix); gpl and css hold the colors the document shows (a Lab spot color as its CMYK equivalent when Spot Colors uses CMYK values) (default: the path's extension, else vcswatches), names?: [swatch or color group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform and contour gradients out), warnings: [text] (css: when gradients need more than 16384 stops, the warning names the first 20 affected swatches and counts the rest), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count, warnings}, or {dataBase64, format, count, warnings} for ase",
             has_doc,
             save
         ),
@@ -960,7 +960,8 @@ fn stop_limit_warning(names: &[String]) -> Option<String> {
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.save";
     let path = text_param(p, "path", C)?;
-    let ext = path.and_then(|p| std::path::Path::new(p).extension()?.to_str()).filter(|f| !f.is_empty());
+    let file = path.and_then(|p| std::path::Path::new(p).file_name()?.to_str());
+    let ext = file.and_then(|f| f.rsplit_once('.').map(|(_, ext)| ext)).filter(|f| !f.is_empty());
     let format = match text_param(p, "format", C)?.or(ext) {
         Some(f) => PaletteFormat::parse(f).ok_or_else(|| bad(C, format!("unknown format `{f}` (vcswatches, gpl, ase or css)")))?,
         None => PaletteFormat::Native,
@@ -2099,6 +2100,15 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn stop_limit_warning_names_up_to_twenty_swatches() {
+        let names: Vec<String> = (1..=22).map(|i| format!("Swatch {i}")).collect();
+        assert!(stop_limit_warning(&[]).is_none());
+        let warning = stop_limit_warning(&names[..20]).unwrap();
+        assert!(warning.ends_with(&names[..20].join(", ")), "{warning}");
+        assert_eq!(stop_limit_warning(&names).unwrap(), format!("{warning} and 2 more"));
+    }
 
     fn brought(pairs: &[(&str, &str)]) -> Brought {
         let mut b = Brought::default();

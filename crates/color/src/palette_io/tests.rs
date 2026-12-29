@@ -420,15 +420,23 @@ fn css_names_the_gradient_swatches_the_stop_limit_cut() {
         Gradient::new(GradientKind::Linear, stops.collect())
     };
     let over = u16::try_from(MAX_SPREAD_STOPS + 1).unwrap();
+    let mut midpoint = bands(over, 1.0);
+    midpoint.stops[0].midpoint = 0.25;
     let curve = Gradient { method: crate::GradientMethod::HueClockwise, ..bands(4000, 1.0) };
     let runs = Gradient { spread: crate::GradientSpread::Repeat, repeats: 100, ..bands(200, 1.0) };
     let lib = SwatchLibrary {
         name: "x".into(),
-        swatches: vec![swatch("Short", bands(2, 0.0)), swatch("Curve", curve), swatch("Whole", bands(over, 1.0)), swatch("Runs", runs)],
+        swatches: vec![
+            swatch("Short", bands(2, 0.0)),
+            swatch("Curve", curve),
+            swatch("Whole", bands(over, 1.0)),
+            swatch("Midpoint", midpoint),
+            swatch("Runs", runs),
+        ],
         groups: vec![SwatchGroup { name: "Kit".into(), swatches: vec![swatch("Fades", bands(3000, 0.0))] }],
     };
     let css = write_noting(&lib, PaletteFormat::Css).unwrap();
-    assert_eq!(css.limited, ["Curve", "Runs", "Fades"]);
+    assert_eq!(css.limited, ["Curve", "Midpoint", "Runs", "Fades"]);
     let native = write_noting(&lib, PaletteFormat::Native).unwrap();
     assert_eq!(native.limited, [""; 0], "a lossless file leaves nothing out");
 }

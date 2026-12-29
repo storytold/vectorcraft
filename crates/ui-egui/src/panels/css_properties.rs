@@ -204,7 +204,7 @@ pub(crate) const PICTURES_NOT_COPIED: &str = "the copied CSS refers to pictures 
 
 /// `css.copy {scope?, …css.selection options}`: copy the CSS of the selection (or with scope
 /// `all` the document's) → `{css, rules, skipped, warnings}`, the warnings of the CSS and
-/// [`PICTURES_NOT_COPIED`].
+/// [`PICTURES_NOT_COPIED`] when a rule refers to a picture.
 pub(crate) fn copy(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let id = match p.get("scope").map(Value::as_str) {
         None | Some(Some("selection")) => "css.selection",
