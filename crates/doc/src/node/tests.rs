@@ -2489,7 +2489,7 @@ fn crop_marks_of_a_group_of_clipping_pieces_go_around_all_of_them() {
     assert_eq!(kept, ids[1..], "only the effects that change shapes stay beside the marks");
     let painted: Vec<bool> = marks.children().unwrap().iter().map(|c| c.strokes_as_clip()).collect();
     assert_eq!(painted, [false, false], "no stroke is drawn with the marks");
-    assert_eq!(marks.geometric_bounds(), Some(reach.union(Rect::new(30.0, 0.0, 40.0, 10.0))));
+    assert_eq!(marks.visual_bounds(), Some(reach.union(Rect::new(30.0, 0.0, 40.0, 10.0))));
 
     // An image clips by its frame, which the marks go around without its pixels.
     let xf = Affine::translate((50.0, 0.0));
@@ -2631,45 +2631,47 @@ fn group_paint_leaves_out_unstroked_members_of_whole_nested_clipping_pieces() {
     assert_eq!(left_out, [(NodeId(1), false), (NodeId(2), true), (NodeId(7), true)]);
 }
 
-/// The marks of a stroked diagonal line that a Transform effect turns by 45 degrees go around the turned
-/// line and its stroke, not around the turned box of the line. With another effect that changes shapes
-/// they go around the box.
+/// The marks of a stroked square without its stroke have the path of the square, for its effects to
+/// change, and the visual bounds of the square with its stroke, which paints nothing. A square in
+/// perspective or with a contour fill that reaches past it has its visual box as the path.
 #[test]
-fn crop_marks_without_strokes_follow_a_turned_stroke() {
-    let effect = |id: &str, params| crate::Effect { id: id.into(), params, visible: true };
-    let mut line = BezPath::new();
-    line.move_to((0.0, 0.0));
-    line.line_to((100.0, 100.0));
-    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
-    let mut piece = Node::path(NodeId(1), PathData::from_bezpath(&line), look);
-    piece.appearance.effects.push(effect("distort.transform", serde_json::json!({"rotate": 45})));
-    piece.appearance.effects.push(effect(crate::marks::CROP_MARKS, serde_json::json!({})));
-    let turned = |piece: &Node| {
-        let marks = piece.clip_crop_marks().unwrap();
-        assert!(marks.appearance.items.is_empty(), "the marks have no stroke");
-        let mut path = marks.path_data().unwrap().to_bezpath();
-        path.apply_affine(craft_geom::rotate_deg(45.0));
-        let bounds = path.bounding_box();
-        (bounds.width().min(bounds.height()), bounds.width().max(bounds.height()))
-    };
-    let length = 100.0 * std::f64::consts::SQRT_2;
-    let (across, along) = turned(&piece);
-    assert!((across - 4.0).abs() < 0.1, "{across}");
-    assert!((along - length).abs() < 0.1, "{along}");
-
-    // A stroke inside a closed path is within the path.
+fn crop_marks_without_strokes_keep_the_path_and_the_reach_of_the_stroke() {
+    use crate::color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
     let square = Rect::new(0.0, 0.0, 100.0, 100.0);
-    for (align, reach) in [(crate::StrokeAlign::Inside, 0.0), (crate::StrokeAlign::Center, 2.0), (crate::StrokeAlign::Outside, 4.0)] {
-        let mut closed = piece.clone();
-        closed.kind = Node::path(NodeId(1), shapes::rectangle(square), Appearance::default()).kind;
-        closed.appearance.stroke_mut().unwrap().align = align;
-        let bounds = closed.clip_crop_marks().unwrap().path_data().unwrap().to_bezpath().bounding_box();
-        assert!((bounds.width() - 100.0 - 2.0 * reach).abs() < 0.1, "{align:?}: {bounds:?}");
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let mut piece = Node::path(NodeId(1), shapes::rectangle(square), look);
+    piece.appearance.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+    let aligned = |align| {
+        let mut n = piece.clone();
+        n.appearance.stroke_mut().unwrap().align = align;
+        n
+    };
+    let mut projected = piece.clone();
+    let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+    perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+    projected.extras_mut().perspective = Some(Box::new(perspective));
+    let mut filled = piece.clone();
+    filled.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    })));
+    let cases = [
+        ("inside", aligned(crate::StrokeAlign::Inside), true),
+        ("centered", aligned(crate::StrokeAlign::Center), true),
+        ("outside", aligned(crate::StrokeAlign::Outside), true),
+        ("in perspective", projected, false),
+        ("contour fill", filled, false),
+    ];
+    let mut reaches = vec![];
+    for (what, piece, keeps_path) in cases {
+        let marks = piece.clip_crop_marks().unwrap();
+        assert!(!marks.strokes_as_clip() && !marks.appearance.has_drawn_stroke(), "{what}: no stroke is drawn");
+        assert_eq!(marks.path_data() == piece.path_data(), keeps_path, "{what}");
+        let reach = piece.visual_bounds().unwrap();
+        assert_eq!(marks.visual_bounds(), Some(reach), "{what}");
+        reaches.push(reach);
     }
-
-    piece.appearance.effects.push(effect("distort.roughen", serde_json::json!({})));
-    let (across, _) = turned(&piece);
-    assert!(across > length, "{across}");
+    assert_eq!(reaches[..3], [square, square.inflate(2.0, 2.0), square.inflate(4.0, 4.0)]);
 }
 
 /// Without a region, a group of clipping pieces draws its Crop Marks alone over the art. A clipping path

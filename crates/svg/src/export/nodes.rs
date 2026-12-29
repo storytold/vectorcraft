@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
 use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::node::ClipPaint;
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
@@ -1005,6 +1006,15 @@ pub(super) fn drawn_members(n: &Node) -> Vec<Arc<Node>> {
     members
 }
 
+/// What clipping path `clip` writes of its own paint ([`Node::clip_paint`]), with the strokes that a
+/// group of a clipping path's pieces writes over the clipped art ([`Node::strokes_over_clip`]).
+pub(super) fn written_clip_paint(clip: &Node) -> ClipPaint {
+    let mut paint = clip.clip_paint();
+    let has_region = || vectorcraft_effects::stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip)).is_some();
+    paint.stroke = clip.strokes_over_clip(paint.stroke.take(), has_region);
+    paint
+}
+
 /// The one member that group or layer `n` paints, when it paints nothing else.
 fn sole_member(n: &Node) -> Option<usize> {
     let (children, clip) = match &n.kind {
@@ -1021,7 +1031,7 @@ fn sole_member(n: &Node) -> Option<usize> {
         return None;
     }
     if clip {
-        let paint = n.clipping_path()?.clip_paint();
+        let paint = written_clip_paint(n.clipping_path()?);
         if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
             return None;
         }
@@ -1805,7 +1815,7 @@ impl Writer<'_> {
         };
         let paints = |(i, c): &(usize, &Arc<Node>)| {
             if clip == Some(*i) {
-                let paint = c.clip_paint();
+                let paint = written_clip_paint(c);
                 return paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
             }
             live || !paints_nothing(c)
@@ -3464,7 +3474,7 @@ impl Writer<'_> {
             return false;
         }
         let painted = |clip: &Node| {
-            let paint = clip.clip_paint();
+            let paint = written_clip_paint(clip);
             paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
         };
         n.children().into_iter().flatten().enumerate().filter(|(_, c)| (c.visible || self.opts.hidden_layers) && !self.writes_nothing(c)).any(
@@ -4338,7 +4348,7 @@ fn knockout_import(w: &Writer, n: &Node, min_extent: f64) -> (bool, bool) {
             let keeps_group = if let Some(clip) = clipping {
                 // The imported clip group always contains its clipping path. If export adds an
                 // outer wrapper for paint outside the clip, that paint must also fold safely.
-                let paint = clip.clip_paint();
+                let paint = written_clip_paint(clip);
                 [paint.background, paint.stroke].iter().flatten().all(|c| c.opacity >= 1.0 && knockout_import(w, c, min_extent).0)
             } else {
                 // A group that keeps its members includes their opacity and masks in its shape.

@@ -1647,7 +1647,7 @@ fn paints(n: &Node, fill: bool) -> bool {
     use vectorcraft_doc::AppearanceItem;
     let own = n.appearance.items.iter().any(|i| match i {
         AppearanceItem::Fill(f) => fill && f.paint == blue(),
-        AppearanceItem::Stroke(s) => !fill && s.paint == green() && s.width > 0.0,
+        AppearanceItem::Stroke(s) => !fill && s.visible && s.paint == green() && s.width > 0.0,
     });
     own || n.children().into_iter().flatten().any(|c| paints(c, fill))
 }
@@ -3034,6 +3034,86 @@ fn crop_marks_of_clipping_pieces_without_a_region_stay() {
             // The stroke reaches 2 pt past the first square.
             let past = [48.0 - lines.x0, 48.0 - lines.y0, lines.x1 - 350.0, lines.y1 - 82.0];
             assert!(past.iter().all(|p| *p > 1.0), "{lines:?}: the marks go around both squares");
+        }
+    }
+}
+
+/// The Crop Marks of a stroked piece whose stroke is hidden, and those of a group of such pieces, listed
+/// after a Transform effect that makes copies about a corner, go around the copies of the stroke as they
+/// do on an object that does not clip. The art beside the marks holds no stroke.
+#[test]
+fn crop_marks_without_the_strokes_go_around_the_copies_of_the_strokes() {
+    fn drop_strokes(n: &mut Node) {
+        n.appearance.items.clear();
+        for c in n.children_mut().into_iter().flatten() {
+            drop_strokes(Arc::make_mut(c));
+        }
+    }
+    let d = Document::new(800.0, 800.0);
+    let marks_of = |n: &Node| {
+        let art = crate::crop_marks_art(Some(&d), n).expect("the object has marks");
+        let [object, marks] = art.children().unwrap().as_slice() else { panic!("the object and its marks") };
+        let mut strokes = 0;
+        object.walk(&mut |c| strokes += c.appearance.items.len());
+        (marks.geometric_bounds().unwrap(), strokes)
+    };
+    let triangle = || {
+        let mut path = craft_geom::BezPath::new();
+        path.move_to((0.0, 100.0));
+        path.line_to((30.0, 0.0));
+        path.line_to((60.0, 100.0));
+        path.close_path();
+        PathData::from_bezpath(&path)
+    };
+    let mut line = craft_geom::BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((100.0, 100.0));
+    let shapes =
+        [("square", shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0))), ("triangle", triangle()), ("line", PathData::from_bezpath(&line))];
+    for (what, shape) in shapes {
+        for reference in [0, 4] {
+            let what = format!("{what}, reference {reference}");
+            let turned = fx("distort.transform", json!({"rotate": 90, "reference": reference, "moveH": 300, "copies": 1}));
+            let effects = vec![turned, fx(crate::CROP_MARKS, json!({}))];
+            let mut piece = Node::path(NodeId(4), shape.clone(), Appearance::basic(Paint::None, green(), 20.0));
+            let mut group = Node::group(NodeId(3), vec![Arc::new(piece.clone())]);
+            piece.appearance.effects = effects.clone();
+            group.appearance.effects = effects;
+            for (kind, plain) in [("piece", piece), ("group", group)] {
+                let mut clip = plain.clone();
+                if kind == "group" {
+                    clip.extras_mut().clip_pieces = true;
+                }
+                let mut bare = plain.clone();
+                drop_strokes(&mut bare);
+                let (want, (without, _)) = (marks_of(&plain).0, marks_of(&bare));
+                assert!(!near_rect(want, without), "{what}, {kind}: the strokes reach past the copies");
+                let (marks, strokes) = marks_of(&clip.clip_crop_marks().unwrap());
+                assert!(near_rect(marks, want), "{what}, {kind}: {marks:?}, not {want:?}");
+                assert_eq!(strokes, 0, "{what}, {kind}: the strokes are not in the art");
+            }
+        }
+    }
+}
+
+/// A group of clipping pieces shows its fill and strokes while the pieces have a region in common. Apart,
+/// it shows its Crop Marks alone, or nothing.
+#[test]
+fn clipping_pieces_apart_show_no_paint_but_their_crop_marks() {
+    for (second, overlap) in [(60.0, true), (320.0, false)] {
+        for marked in [false, true] {
+            let square = |id: u64, x: f64| {
+                let look = Appearance::basic(blue(), green(), 4.0);
+                Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 50.0, x + 30.0, 80.0)), look))
+            };
+            let mut clip = Node::group(NodeId(3), vec![square(4, 50.0), square(5, second)]);
+            clip.extras_mut().clip_pieces = true;
+            clip.extras_mut().clip_intersect = true;
+            clip.appearance.effects = vec![Effect { visible: marked, ..fx(crate::CROP_MARKS, json!({})) }];
+            let paint = crate::shown_clip_paint(&clip);
+            let stroke = paint.stroke.as_ref();
+            let shown = (paint.fill.is_some(), stroke.is_some_and(|s| paints(s, false)), stroke.is_some_and(crate::has_crop_marks));
+            assert_eq!(shown, (overlap, overlap, marked), "second from {second}, marked: {marked}");
         }
     }
 }

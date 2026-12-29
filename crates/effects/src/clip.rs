@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
-use vectorcraft_doc::node::ClipHooks;
+use vectorcraft_doc::node::{ClipHooks, ClipPaint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, InlineBounds, Node, NodeKind, StrokeLayer};
 use vectorcraft_three_d::{spend_boolean_work, spend_union_work};
 
@@ -31,6 +31,19 @@ pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
 pub(crate) fn clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<(BezPath, FillRule)> {
     reshaped_clip_outline_reserving(clip, reserve)
         .unwrap_or_else(|| clip.clip_outline_with(ClipHooks { text: Some(&outline_text), reserve, ..Default::default() }, &unite, &intersect))
+}
+
+/// What clipping path `clip` paints ([`Node::clip_paint`]) as far as it shows: a group of a clipping
+/// path's pieces without a region to clip to shows no fill, and over the clipped art its Crop Marks alone
+/// ([`Node::strokes_over_clip`]).
+pub fn shown_clip_paint(clip: &Node) -> ClipPaint {
+    let mut paint = clip.clip_paint();
+    let pieces = matches!(clip.kind, NodeKind::Group { .. });
+    if pieces && (paint.fill.is_some() || paint.stroke.is_some()) && clip_outline(clip).is_none() {
+        paint.fill = None;
+        paint.stroke = clip.strokes_over_clip(paint.stroke.take(), || false);
+    }
+    paint
 }
 
 /// The clipping region before live geometry effects are applied.

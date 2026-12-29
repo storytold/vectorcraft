@@ -910,7 +910,7 @@ impl Node {
     /// measured along its shape ([`Appearance::stroked_bounds`]).
     fn stroked_by(&self, appearance: &Appearance, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         // A lone anchor is drawn only as the dot of a round or projecting cap on a closed subpath.
-        let dots = appearance.painted_strokes().any(|s| matches!(s.cap, crate::LineCap::Round | crate::LineCap::Square));
+        let dots = appearance.measured_strokes().any(|s| matches!(s.cap, crate::LineCap::Round | crate::LineCap::Square));
         let b = self.drawn(symbols, dots).or_else(|| self.geometric(symbols))?;
         Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }

@@ -1034,6 +1034,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         plate_source: _,
         brush_placement: _,
         measure_in_clip_fill: _,
+        measure_for_marks: _,
         darkened: _,
         paint,
         width,

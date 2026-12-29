@@ -1026,7 +1026,8 @@ impl<'a> Walk<'a> {
                 let past = vectorcraft_effects::type_reach_within(&self.symbols, n);
                 let region = self.reach(n).map(|b| b.inflate(past, past));
                 // The fill of the clipping path is clipped too, and the rest of what it paints is not.
-                let ClipPaint { background, fill, stroke } = shown(first).next().map(|c| c.clip_paint()).unwrap_or_default();
+                let ClipPaint { background, fill, stroke } =
+                    shown(first).next().map(|c| vectorcraft_effects::shown_clip_paint(c)).unwrap_or_default();
                 let inside = shown(rest).map(|c| &**c).chain(&fill).filter_map(|c| self.painted_box(c, true)).reduce(|a, b| a.union(b));
                 let inside = region.zip(inside).and_then(|(r, a)| common(r, a));
                 let outside = [background, stroke].into_iter().flatten().filter_map(|c| self.painted_box(&c, true));
@@ -1166,7 +1167,7 @@ impl<'a> Walk<'a> {
             NodeKind::SymbolInstance { .. } | NodeKind::Compound { .. } => 0.0,
             NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } => {
                 let clip = n.clipping_path().map_or(&[][..], std::slice::from_ref);
-                let ClipPaint { background, stroke, .. } = shown(clip).next().map(|c| c.clip_paint()).unwrap_or_default();
+                let ClipPaint { background, stroke, .. } = shown(clip).next().map(|c| vectorcraft_effects::shown_clip_paint(c)).unwrap_or_default();
                 [background, stroke].iter().flatten().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max)
             }
             _ => shown(n.editing_children()).map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),

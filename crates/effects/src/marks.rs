@@ -427,6 +427,29 @@ pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -
     Some(if draws_copies() { marks } else { marks.pop().into_iter().collect() })
 }
 
+/// Remove from `n` the hidden strokes that are in it for Crop Marks to go around
+/// ([`vectorcraft_doc::StrokeLayer::measure_for_marks`]). An object in it with visible Crop Marks of its
+/// own keeps them, for its marks.
+fn remove_measured_strokes(n: &mut Node) {
+    fn measured(i: &AppearanceItem) -> bool {
+        matches!(i, AppearanceItem::Stroke(s) if s.measure_for_marks)
+    }
+    fn holds(n: &Node) -> bool {
+        !has_crop_marks(n) && (n.appearance.items.iter().any(measured) || n.children().into_iter().flatten().any(|c| holds(c)))
+    }
+    if !holds(n) {
+        return;
+    }
+    if n.appearance.items.iter().any(measured) {
+        n.appearance.items.retain(|i| !measured(i));
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        if holds(child) {
+            remove_measured_strokes(Arc::make_mut(child));
+        }
+    }
+}
+
 /// The art of an object with Crop Marks: a group (with the object's id, name and transparency) of
 /// the object itself, without the effect, and the marks around its visual bounds (the last Crop
 /// Marks effect's style). Marks listed after a Transform effect that makes copies go around all the
@@ -454,6 +477,7 @@ pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
         art?.visual_bounds_with(&symbols)
     });
     let marks = marks_around(n, at, drawn.or_else(|| art_bounds(doc, &resolved))?);
+    remove_measured_strokes(&mut object);
     let mut g = Node::group(n.id, vec![]);
     (g.visible, g.locked) = (n.visible, n.locked);
     g.name = object.name.take();

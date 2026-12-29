@@ -1,5 +1,5 @@
 use super::kind::NodeKind;
-use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, ObjectAttributes, Outliner, PathData, Rect, shapes};
+use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, ObjectAttributes, Outliner, Rect, shapes};
 use crate::appearance::effects_leave_pixels;
 use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, expanded_with_placed_frames, is_live, with_generation_budget};
 use std::collections::HashSet;
@@ -520,10 +520,11 @@ impl Node {
     /// The `stroke` part of [`Self::clip_paint`] of a path, compound path or type with visible Crop
     /// Marks and no stroke that paints: an object that draws only the marks, where an object that does
     /// not clip has them. It keeps the effects that change the shape of this one, as marks listed after
-    /// a Transform effect that makes copies go around the copies. Type uses its visual box, including
-    /// the reach of its type path's paint, and so does a path or compound path with a stroke that paints,
-    /// which [`Self::clip_crop_marks`] leaves out, or what that stroke covers when a Transform effect turns
-    /// it ([`Self::turned_stroke_shape`]). With `as_art`, it is ordinary art without the mark of a
+    /// a Transform effect that makes copies go around the copies. The strokes that paint of a path or
+    /// compound path, which [`Self::clip_crop_marks`] leaves out, stay as hidden strokes that count in
+    /// its visual bounds ([`crate::StrokeLayer::measure_for_marks`]). Such an object in perspective or
+    /// with a contour fill that reaches past it uses its visual box, and so does type, including the
+    /// reach of its type path's paint. With `as_art`, it is ordinary art without the mark of a
     /// clipping path. With `boxed`, for the marks of a group around this object to go around, it is there
     /// without visible Crop Marks too, and of an image or another object that clips by its frame or its
     /// art, the visual box. `None` for a guide or symbol instance, which clip nothing, for another object
@@ -538,18 +539,17 @@ impl Node {
             return None;
         }
         let mut n = self.only_strokes();
-        if !shape || self.strokes_as_clip() {
+        let stroked = shape && self.strokes_as_clip();
+        if stroked && self.extras().perspective.is_none() && self.appearance.fill_outset() == 0.0 {
+            hide_measured_strokes(&mut n);
+        } else if !shape || stroked {
             if is_type && crate::marks::MarkedFramesLeftOut::on() {
                 return None;
             }
             if matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())) {
                 n.extras_mut().marks_around = Some(std::sync::Arc::new(self.clone()));
             }
-            let turned = if shape { self.turned_stroke_shape() } else { None };
-            let frame = match turned {
-                Some(covered) => covered,
-                None => shapes::rectangle(self.visual_bounds()?),
-            };
+            let frame = shapes::rectangle(self.visual_bounds()?);
             n.kind = Node::path(self.id, frame, Appearance::default()).kind;
             n.appearance.items.clear();
             n.appearance.contents_index = None;
@@ -583,34 +583,6 @@ impl Node {
     pub fn strokes_over_clip(&self, strokes: Option<Node>, has_region: impl FnOnce() -> bool) -> Option<Node> {
         let pieces = matches!(self.kind, NodeKind::Group { .. });
         if strokes.is_some() && pieces && !has_region() { self.clip_crop_marks() } else { strokes }
-    }
-
-    /// What the strokes of this path or compound path cover, with the path itself, when its own effects
-    /// turn, move or scale it: a box around it would be turned as a box and reach past the turned
-    /// strokes. `None` without a visible Transform effect, with another effect that changes shapes, and
-    /// for a stroke with a brush, a width profile, arrowheads or effects, or in perspective.
-    fn turned_stroke_shape(&self) -> Option<PathData> {
-        use crate::appearance::AppearanceItem;
-        use crate::stroke_geometry::{aligned_width, is_closed, line_outline};
-        let mut reshaping = self.appearance.effects.iter().filter(|e| e.visible && reshapes_path(&e.id)).peekable();
-        if reshaping.peek().is_none() || !reshaping.all(|e| e.id == "distort.transform") || self.extras().perspective.is_some() {
-            return None;
-        }
-        let path = self.stroke_path()?;
-        let mut covered = path.clone();
-        for item in self.appearance.items.iter().filter(|i| item_paints(false, i, false)) {
-            let AppearanceItem::Stroke(s) = item else { continue };
-            let plain = s.brush.is_none() && s.profile.is_none() && s.start_arrow.is_none() && s.end_arrow.is_none();
-            if !plain || s.effects.iter().any(|e| e.visible) {
-                return None;
-            }
-            let closed = is_closed(&path);
-            // A stroke inside a closed path reaches no farther than the path.
-            if !closed || s.align != crate::StrokeAlign::Inside {
-                covered.extend(line_outline(&path, s, aligned_width(s, closed), 0.01).iter());
-            }
-        }
-        Some(PathData::from_bezpath(&covered))
     }
 
     /// Whether this object paints a fill or a stroke as the clipping path of a clip group: whether
@@ -855,6 +827,25 @@ fn holds_marks_alone(n: &Node, plate: bool) -> bool {
             }
             _ => is_marked_piece(n) && !pieces_paint(n, false, plate),
         }
+}
+
+/// Hide the strokes of `n` that paint, without their own effects, for Crop Marks to go around
+/// ([`crate::StrokeLayer::measure_for_marks`]). Its other fills and strokes are removed.
+fn hide_measured_strokes(n: &mut Node) {
+    use crate::appearance::AppearanceItem;
+    n.appearance.contents_index = None;
+    n.appearance.items.retain_mut(|item| match item {
+        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => {
+            s.visible = false;
+            s.measure_for_marks = true;
+            // Warps and Twists that use stroke bounds measure it too.
+            s.measure_in_clip_fill = true;
+            s.plate_source = None;
+            s.effects.clear();
+            true
+        }
+        _ => false,
+    });
 }
 
 /// Leave object `n` only its Crop Marks and the effects that change its shape.
