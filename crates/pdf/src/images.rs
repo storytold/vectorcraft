@@ -120,17 +120,26 @@ pub(crate) fn source_icc(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// A `width` × `height` image of straight (not premultiplied) RGBA pixels, written as RGB (as
-/// CMYK when `pixels` converts to CMYK), or as grey when every pixel is grey, with an alpha
-/// channel only when some pixel isn't opaque. With an RGB `icc` profile, pixels that `pixels`
+/// CMYK when `pixels` converts to CMYK), or as grey when every pixel is grey, except with
+/// `keeps_rgb` ([`crate::output::ColorOut::keeps_neutral_rgb`]), with an alpha channel only when some
+/// pixel isn't opaque. With an RGB `icc` profile, pixels that `pixels`
 /// doesn't convert stay RGB and carry it; a grey one tags grey pixels. `interpolate` asks viewers
 /// to smooth it when enlarged (PDF/A forbids it). `None` when `rgba` doesn't hold that many pixels.
-fn from_rgba(rgba: &[u8], width: u32, height: u32, interpolate: bool, pixels: Option<&Pixels>, icc: Option<Vec<u8>>) -> Option<Image> {
+fn from_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    interpolate: bool,
+    pixels: Option<&Pixels>,
+    icc: Option<Vec<u8>>,
+    keeps_rgb: bool,
+) -> Option<Image> {
     let px = rgba.as_chunks::<4>().0;
     if px.len() as u64 != width as u64 * height as u64 || px.is_empty() {
         return None;
     }
     let rgb_icc = pixels.is_none() && icc.as_deref().is_some_and(|icc| valid_icc(icc, *b"RGB "));
-    let (color, space) = if neutral(rgba) && !rgb_icc {
+    let (color, space) = if !keeps_rgb && neutral(rgba) && !rgb_icc {
         (px.iter().map(|p| p[0]).collect(), ImageColorspace::Luma)
     } else if let Some(cmyk) = pixels.and_then(|p| p.cmyk(rgba)) {
         (cmyk, ImageColorspace::Cmyk)
@@ -438,11 +447,11 @@ pub(crate) fn declares_icc(blob: &ImageBlob) -> bool {
 }
 
 /// [`from_rgba`] of pixels converted by `pixels` (when given).
-pub(crate) fn from_rgba_in(mut rgba: Vec<u8>, width: u32, height: u32, interpolate: bool, pixels: Option<&Pixels>) -> Option<Image> {
+pub(crate) fn from_rgba_in(mut rgba: Vec<u8>, width: u32, height: u32, interpolate: bool, pixels: Option<&Pixels>, keeps_rgb: bool) -> Option<Image> {
     if let Some(p) = pixels {
         p.rgb_in_place(&mut rgba);
     }
-    from_rgba(&rgba, width, height, interpolate, pixels, None)
+    from_rgba(&rgba, width, height, interpolate, pixels, None, keeps_rgb)
 }
 
 /// A `width` × `height` image of CMYK ink amounts `inks` (four bytes a pixel), converted by
@@ -591,6 +600,8 @@ pub(crate) struct ImageOutput<'a> {
     pub profiles: SourceProfiles,
     pub to_srgb: Option<ToSrgb<'a>>,
     pub sixteen_bit: bool,
+    /// Color images whose pixels are all grey stay RGB ([`crate::output::ColorOut::keeps_neutral_rgb`]).
+    pub keeps_rgb: bool,
 }
 
 /// What happens to the ICC profile a gray or RGB image carries
@@ -1331,7 +1342,7 @@ pub(crate) fn recode(
     convert: Option<&Pixels>,
     output: ImageOutput,
 ) -> Recoded {
-    let ImageOutput { profiles, to_srgb, sixteen_bit } = output;
+    let ImageOutput { profiles, to_srgb, sixteen_bit, keeps_rgb } = output;
     let keep = Recoded { unconverted: convert.is_some(), ..Recoded::default() };
     let Some(header) = recode_header(bytes) else { return unreadable_header(bytes, keep) };
     let original = header.color;
@@ -1591,6 +1602,7 @@ pub(crate) fn recode(
         return Recoded { image, warning: rule.instead, note, ..keep };
     }
     let rgb_icc = icc.is_some() && kind == Kind::Color;
+    let keeps_rgb = keeps_rgb && kind == Kind::Color;
     let mut rgba = resample(img, &rule, sized(&rule, dims, size)).into_rgba8();
     if kind == Kind::Mono {
         // Resampling greys the edges: back to black and white.
@@ -1613,12 +1625,12 @@ pub(crate) fn recode(
     let jpeg = jpeg_quality(&rule, jpeg)
         .filter(|_| opaque)
         .map(|q| {
-            let gray = kind != Kind::Color || (neutral(&rgba) && !rgb_icc);
+            let gray = kind != Kind::Color || (!keeps_rgb && neutral(&rgba) && !rgb_icc);
             budgeted_jpeg(&rgba, gray, q, interpolate, convert, icc.as_deref(), &budget)
         })
         .transpose();
     let Ok(jpeg) = jpeg else { return refused() };
-    let image = jpeg.flatten().or_else(|| from_rgba(rgba.as_raw(), width, height, interpolate, convert, icc));
+    let image = jpeg.flatten().or_else(|| from_rgba(rgba.as_raw(), width, height, interpolate, convert, icc, keeps_rgb));
     let unconverted = image.is_none() && convert.is_some();
     Recoded { image, warning: rule.instead, note, unconverted, ..keep }
 }

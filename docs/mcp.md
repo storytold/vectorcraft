@@ -11676,7 +11676,7 @@ already walks Image Trace. Short agent entry points:
   go inside the folder this pass created for Save for Web, in subfolders named `<stem>-2`, `<stem>-3`, and so on.
   With `copyBackground: false`, a page looks for a `backgroundImage` with a relative path in its new folder. A whole path
   or a URL gives every page the same background.
-  A `css.export` or `file.print` step keeps its own path.
+  A `css.export`, `document.exportForWeb.saveColorTable`, `links.unembed` or `file.print` step keeps its own path.
   With `overrideExport` off, a recorded export with a `path` writes the same file for every
   source file or data set, and a Data Sets batch warns about it as it does for the other exports.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
@@ -14224,8 +14224,7 @@ in a mode other than Normal, or has a shadow or outer glow that does: it is flat
 layers, in the upper layer, when those layers print, show and are templates alike.
 The targets split into groups. A group holds each object with transparency and every object it
 overlaps, counting 1 pt around each object for antialiasing. It also holds each object without transparency that
-overlaps a member in the same way and lies above that member but below the group's topmost object, whose place the
-group takes.
+overlaps a member in the same way and lies above that member but below the group's topmost object.
 Objects without transparency that overlap only others without transparency stay as they are. Overlapping objects of
 which one is inside a clip group or clipping layer form one group, with transparency or without; groups without
 transparency stay as they are. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
@@ -14316,19 +14315,25 @@ outlines while the open document keeps its links. The options are described in
 that they also reach a linked file without transparency is VectorCraft's own rule.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
-removed, unless that art or the path has a geometry effect that can't be applied in full (see below). A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
-it. When that layer prints, shows or is a template where the clipping layer differs, the clipping layer or a group
-around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
-the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
-layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
-The same happens when the clipping path of another clip group or clipping layer that holds art between the two has a fill
-and the topmost art overlaps that fill or art over it. Topmost art apart from them is flattened with the art below when
-the flat art can go in the place of art below the fill. It cannot when that art is all in clip groups or clipping layers
-that do not hold the topmost art, or when their layers print, show or are templates differently.
-It also cannot when a layer or group with opacity, a blend mode, an opacity mask or effects holds only one of the two, or
-when an isolated one holds only the topmost art. An isolated layer or group around art below allows it, unless art in it
-above that place blends with the art behind it, or some of the art has to stay in its own layer. When the flat art has no
-place below the fill, the topmost art is flattened on its own as above.
+removed, unless that art or the path has a geometry effect that can't be applied in full (see below).
+The flat art of a group goes in the place of the topmost of its objects where all of them look the same. An object does
+not pass art that it overlaps and that is not a target, nor the fill, stroke or type frame of a clipping path that it
+overlaps, and it does not leave or enter a clip group, a clipping layer, or a layer or group with opacity, a blend mode,
+an opacity mask, effects, a fill or a stroke, except that flat art of clipped objects can go outside their clipping path.
+There is one more exception: when the topmost object of another group of objects that flatten together lies between two
+objects of this group in paint order and the two groups touch, this group stays whole in the place of its topmost object.
+The same goes for a knockout layer or group, and for one with Knockout Group off in a knockout group or page.
+The place is also in a layer that prints, shows and is a template as that of the topmost object does. An object that
+blends with the art below it stays with that art in an isolated layer or group, and so does an object under art there that
+is not a target and blends with it. With `preserveAlpha`, an object that blends does not blend with targets that it is
+flattened apart from. Without `preserveAlpha`, the flat art has the fills of the clipping paths around its objects in it,
+so it can go over them. When a group has no such place, the
+topmost objects that have one flatten together, drawn over the fills and over the art below in the same kind of layer as
+its own layers draw it (over nothing with `preserveAlpha`), and the others are flattened on their own. Objects over a fill
+or over art in its clip group or clipping layer flatten apart from the rest when that gives the topmost object a place
+below the fill. Flat art over a stroke or type frame of a clipping path, or over a look of a layer or group, that it does
+not have in it keeps its opacity, unless one of its objects blends or knocks out. Where only objects that are flattened
+apart from it show, the flat art covers nothing, but an image in it that is not clipped covers its whole rectangle.
 A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
 a layer, the clipping path of a clipping layer stays
 as it is, except when it paints a fill, stroke or type frame with transparency, or an opaque one that the flat art of a
@@ -14691,7 +14696,8 @@ Repeat Expand leaves nested Repeats live and keeps their placed samples through 
 If the edit's automatic Text Wrap passes exceed their shared work limit, the edit is refused and the previous artwork is restored.
 Symbol copies with sampled colors become editable artwork, including nested symbol art. Sampled copies in perspective
 or with visible effects on their own fills or strokes stay linked, and so do those in a clipping path, where a symbol
-instance adds nothing to the region. Both commands return their IDs, including copies
+instance adds nothing to the region, and those in a group whose own fill or stroke would paint their art and can't
+become paths. Both commands return their IDs, including copies
 in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
 final IDs after applying effects that make copies. When Object Expand also expands a geometry effect of the Repeater
 itself or of a group around it, a sampled copy with a geometry effect on its own topmost fill or stroke, visible and
@@ -15748,7 +15754,12 @@ a shadow or outer glow has one, each fill and stroke becomes an object or an ima
 art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
 stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a
 fill with both a Multiply Drop Shadow and a Gaussian Blur, the image does not blend with the art behind it, and the
-result says so in `warning` and the export in its `warnings` list (VectorCraft's own rule). When a Transform effect moves the image
+result says so in `warning` and the export in its `warnings` list (VectorCraft's own rule). `file.print` and EMF, WMF and PICT export give it
+too, and each output gives it only for images it writes: not for a symbol or pattern that nothing uses, nor for art on
+artboards it leaves out. Where letters that run opposite ways overlap, the outlines of type give each run of its own
+fills or strokes a path of its own. When these paths pass 2,000,000 path elements, its fills and strokes share the
+outline that strokes follow, and the area where the letters overlap can fill differently (also VectorCraft's own rule).
+When a Transform effect moves the image
 of a fill's or stroke's Rasterize effect, Expand Appearance also makes one image of a path that has several fills and
 strokes, or a shadow or glow beside that image. When the copies of a live object carry raster effects, listed before the
 Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
@@ -15851,6 +15862,17 @@ The fills and strokes of a group or layer can paint other shapes once Object exp
 or live object in it. Expand then makes paths of them among the members first. When it can't, because the group is not
 selected or its effects reshape its members, those objects stay live: `leftLive` lists their IDs and `warning` gives the
 reason, which is the error when nothing else changes (VectorCraft's own rule).
+The commands that replace chosen objects do the same for each group or layer around one, selected or not:
+`symbol.breakLink`, `links.embed` for placed documents, `object.blend.expand`, `object.repeat.expand`, and
+`object.path.outlineStroke` and Expand's `stroke` for paths with strokes. The fills and strokes can't become paths when an
+effect reshapes the members of the group, when one of them has a Transform effect with random values, in a graph,
+Shaper or plug-in group, in a blend, in a dynamic symbol being edited while its instances have appearance changes, or when
+the paths would be more objects than a command can make. The objects then stay as they are: `leftLive` lists their IDs
+and `warning` (`warnings` of `links.embed`) gives the reason, which is the error when nothing else changes. In the stored art
+of a dynamic symbol the fills and strokes always stay. `symbol.delete`, `links.embed` in stored art such as a symbol's,
+and `object.flattenTransparency` where it outlines strokes or takes objects apart, make the paths too, but replace the
+objects also when they can't: the group then paints the new shapes, and `warning` (or `warnings`) says so.
+Hidden effects of the group stay on it, hidden.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
@@ -17886,8 +17908,16 @@ for its colour mode). `profiles` (`all`, `destination`, or `taggedSource` for a 
 the document's CMYK profile, RGB as sRGB, grey with the sRGB tone curve (PDF/A, PDF/X-3 and PDF/X-4 files are
 always tagged, whatever `profiles` says). In PDF/X-3 and PDF/X-4 files, CMYK colors whose profile is the profile of a
 CMYK output intent are written as DeviceCMYK, and the profile is embedded once, as the output intent's. With `none` and a CMYK output intent, PDF/X-3 and PDF/X-4 files write every CMYK color as DeviceCMYK
-(unless colors are converted to a CMYK `destination` of another profile, which then tags them), and RGB and gray
-colors stay tagged. A CMYK image that keeps its numbers carries the CMYK profile it embeds
+(unless colors are converted to a CMYK `destination` of another profile, which then tags them), and RGB
+colors stay tagged. Where CMYK colors are DeviceCMYK, a gray is written as black ink alone (DeviceCMYK `0 0 0 k`), not
+tagged, and a gray image without a profile of its own is DeviceGray, so both print on the black plate only.
+Images of RGB colors stay RGB, also where every pixel is gray.
+Grays and gray images in an opacity mask are written as before, and so are images there with only gray pixels. A gradient
+between a gray and a CMYK color that is written as an RGB image, as a Contour one or one with Dither is, has no black ink
+of its own: it separates as other RGB colors do. So are the gray points of a mesh with RGB ones, and in an
+RGB document the gray stops of a gradient with other colors, which is written in RGB unless colors are converted to a
+CMYK `destination`. In an RGB document whose colors are not converted to a CMYK `destination`, transparency groups
+blend in RGB, so a gray in one can still print in four inks. A CMYK image that keeps its numbers carries the CMYK profile it embeds
 with `all` and `taggedSource`, and in PDF/A, PDF/X-3 and PDF/X-4 unless `profiles` is `destination`, but not when
 CMYK colors are DeviceCMYK and either its profile is the output intent's or `profiles` is `none` (a CMYK JPEG
 then loses its `ICC_PROFILE` segments); PDF/X-1a
@@ -18966,8 +18996,17 @@ refused before a data set is selected, unless a recorded Save or Save As step (n
 file and makes it the document's own first. When `destinationFolder` is set and Override Save points a recorded Save or
 Save As step into it, that step makes each data set's file the document's own, and `saveAndClose` saves each data
 set to its own file. The result carries `warning` when every data set saves over the same file:
-with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template, print or export step (PDF, EPS, DXF, Save for Web,
-Save for Office Documents, cut file, CSS and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
+with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template, print, Unembed or export step (PDF, EPS, DXF, Save for Web,
+Save for Office Documents, cut file, CSS, color table and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`.
+A `document.compare` step with a `diffPath` counts too. A `file.package` step with a `folder` (even an empty string)
+counts when it has a fixed `name` or no Save or Save As step before it gives each data set its own document file through
+Override Save. After a save that comes later, the document still has the last data set's file name when the next one is
+packaged.
+A step that can open, activate or close a document, such as `file.new` or `document.activate`, makes it unsure which
+document the redirected save is for, so `saveAndClose` and such a package count then too. The batch skips
+`document.open` steps, so they don't matter here.
+A `links.unembed` step with a `path` always counts, although it fails for a later data set when the image is still
+linked to the file and no step embeds it again. The dialog shows the same
 warning. For a Data Sets source,
 `datasetFileNaming?: fileNumber | fileDataSetName | dataSetName` chooses File + Number (`source001`),
 File + Data Set Name (`source_Alpha`), or Data Set Name (`Alpha`). An omitted parameter keeps File + Data Set Name
@@ -19037,12 +19076,20 @@ the folder as `folders` sorts them, and `.png` and `.jpg` files beside a DXF or 
 document adds the export settings it remembers. With `zip: true` only a `.zip` file in the folder itself counts. The
 folder is the one in the step's params or in its export preset. When a `document.exportPresets.save` step of the batch
 saves that preset, before or after the export, the files it gives count too. When a `document.exportPresets.import` step
-can give the preset, every format and layout counts, in the step's own `folder` or, without one, in any folder. A save
+can give the preset, every format and layout counts, in the step's own `folder` or, without one, in any folder; with an
+empty `folder` the step writes no file, so none counts. A save
 or an export to a `path` can write artboard files, images or an image map beside its file, so a file there, or in a
-folder there, counts when it has the extension of an export format, `.vctemplate`, `.html` or `.map`. So does a file named
-as the `path` with an extension added, since a path without one gets it as the step runs. Prints, font exports and
-`cut.export` count only by the file they name. A step that Override Save or Override Export points into the destination
-folder is not checked. Canceling the batch once it has made the file does not stop the log from being
+folder there, counts when it has any extension of an export format (`.jpeg` as well as `.jpg`), `.vctemplate`, `.html` or
+`.map`. So does a file beside it with the same extension, whatever that is, and the name in the `path` with `-` or `_`
+and more after it, as an artboard file has. So does a file named
+as the `path` with an extension added, since a path without one gets it as the step runs. For a `file.package` step with a
+`folder`, every file in the package folder there and in its `Links` and `Fonts` folders counts: the folder with its `name`, or without
+one any folder whose name ends in ` Folder`. Without a `name`, every existing file counts when automation may not read the
+step's `folder`, or the folder is there and the system cannot list it. For
+`document.exportForWeb.saveColorTable` and `links.unembed`, the file at `path` and files at that path with an extension
+the step can add count. Prints, font exports and `cut.export` count only by the file they name. A step that Override
+Save or Override Export points into the destination
+folder counts only by the existing file at its own `path`, not by the files it writes in that folder. Canceling the batch once it has made the file does not stop the log from being
 written; one canceled before that leaves a file there as it is. The reply gives the file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the
 batch first wrote, as when a step wrote it (it is kept), the reply gives the reason as `errorLogError`, and the dialog's
 message shows it. The contents are compared right before the log is written. The error of a batch that ended early
@@ -28457,8 +28504,16 @@ tall is set at about 28.6 pt, and its font size stays 20 pt. With a font that ha
 em, the size measures the em box. Auto leading, tracking and kerning follow the em size the characters are set at (the
 Character panel's Leading field shows that Auto leading, and `type.step {attribute: "leading"}` starts from it);
 explicit leading and baseline shift stay in points, and an inline graphic keeps its size.
-SVG, PDF and legacy `.ai` export and the CSS Properties rules write the em size. DXF export writes 0.7 times the em
-size as each TEXT entity's height (group 40, the height of its capitals).
+SVG, PDF and legacy `.ai` export and the CSS Properties rules write the em size. DXF export writes the cap height
+of the run's font, at the em size, as each TEXT entity's height (group 40, the height of its capitals). That font
+is the one the document carries for the run, else the installed face of its family and style or the closest style
+of that family, for a composite font its base font; a character that another font draws for lack of a glyph does
+not change it. The height is 0.7 times the em size for a font that gives no cap height or one outside 0.1 to 2 em,
+and for a family that is missing (the font that stands in is not measured). DXF and DWG import read only the family
+a drawing names for its text, the default font when it names none. They set the text at the size at which the
+capitals of that family's installed Regular face, or of its closest style, are as high as the drawing asks, and at
+the size that height is 0.7 of when the family is missing. Type exported in another face of the family, or in a
+font the document carries, can therefore come back at another size.
 Saved only when not `emBox`. One undo step.
 
 ```json
@@ -28961,7 +29016,9 @@ needs in the style's `features`, so that copied text and Find keep the character
 (`"features":["dlig","sups=2"]`): without them, or with `sups` for `sups=2`, another glyph is drawn. `text.editRange` does
 not check which glyph is drawn, as the panel does, and the characters around the new ones can change it. So check
 afterwards: `chosen` in the reply of `text.glyphAlternates {id, start}`, with the first new character as `start`, is the
-glyph drawn there. `edit.undo` takes the text out again when it is another one. For a glyph that goes in as
+glyph drawn there. `edit.undo` takes the text out again when it is another one. Make the text fit its frame before the
+check: for a character that overflows, `chosen` is the glyph of that character set alone, not the ligature. A change to
+the frame after the insertion is an undo step of its own, so undo it first, then the insertion. For a glyph that goes in as
 U+FFFD, the run's style has the glyph choice. `font` is the face's PostScript
 name and `version` its version string. `text.getRange` gives the whole style of the text there. The character is drawn in that font also when the font has no glyph for U+FFFD:
 

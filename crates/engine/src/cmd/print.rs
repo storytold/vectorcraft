@@ -1160,6 +1160,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
+        warnings.extend(printed_blend_warning(doc, &printed_areas, &lost, bitmap));
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
         super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
         warnings.extend(typed);
@@ -1252,6 +1253,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
+    warnings.extend(printed_blend_warning(doc, &areas, &lost, bitmap));
     note_printed_contours(warning_art, &areas, &contours, bitmap, &mut warnings);
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
@@ -1330,6 +1332,16 @@ fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: 
     let printed = vectorcraft_render::rasterize_band_fallbacks() != flattened
         || flattened != before && super::fileio::rasterize_band_fallback_over(art, &shown_areas(areas, bitmap));
     super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
+}
+
+/// The warning of a print job for the images of raster effects that lose a blend mode, those `lost`
+/// lists, when `art` over the printed `areas` shows one of them. `art` is the document whose raster
+/// effects are images.
+fn printed_blend_warning(art: &Document, areas: &[Rect], lost: &LostImages, bitmap: bool) -> Option<String> {
+    use super::fileio::{HiddenArtwork, writes_blend_loss};
+    // No area means that no artwork was printed.
+    let printed = !areas.is_empty() && writes_blend_loss(art, &shown_areas(areas, bitmap), HiddenArtwork::Omitted, &lost.blends_lost);
+    printed.then(|| super::rasterfx::BLENDS_LOST.to_owned())
 }
 
 /// The areas whose objects print: vector pages write objects within 1 pt of theirs.

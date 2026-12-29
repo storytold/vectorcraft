@@ -193,7 +193,7 @@ fn slider_row(ui: &mut Ui, params: &mut Value, data: &RowsData, spec: Slider, en
 pub(crate) fn main_rows(ui: &mut Ui, params: &mut Value, data: &RowsData, host: RowsHost) -> RowsOutput {
     let mut out = RowsOutput::default();
     let mode = text(params, "mode", "blackAndWhite");
-    let modes: Vec<Entry<String>> = MODES.iter().map(|(id, label)| Entry::new((*id).to_string(), *label)).collect();
+    let modes: Vec<Entry<String>> = MODES.iter().map(|(id, label)| Entry::new((*id).to_string(), tl!(*label))).collect();
     if let Some(k) = select_row(ui, tl!("Mode:"), &modes, &mode, None) {
         // Only Color mode uses a color group.
         if k != "color" {
