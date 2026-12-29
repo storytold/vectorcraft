@@ -23,7 +23,8 @@ const OPENING_DOCUMENT: &str = "__openingDocument";
 const OPENING_REVERTS: &str = "__openingReverts";
 
 /// What becomes of the objects on the plane: (`objects` value, label).
-const OBJECTS: [(&str, &str); 3] = [("none", "Do Not Move"), ("move", "Move All Objects"), ("copy", "Copy All Objects")];
+const OBJECTS: [(&str, &str); 3] =
+    [("none", tl_later!("Do Not Move")), ("move", tl_later!("Move All Objects")), ("copy", tl_later!("Copy All Objects"))];
 
 /// The dialog's title: the plane it moves.
 fn title(plane: Plane) -> String {
@@ -37,7 +38,7 @@ fn title(plane: Plane) -> String {
 
 /// The rows: the location (stored in points, shown in the general unit) and what becomes of the objects.
 fn params(lengths: LengthUnits) -> Vec<Param> {
-    let objects = OBJECTS.iter().map(|(v, l)| (v.to_string(), (*l).into())).collect();
+    let objects = OBJECTS.iter().map(|(v, l)| (v.to_string(), tl!(*l).into())).collect();
     vec![
         Param::number("location", tl!("Location:"), 0.0, 1.0, 3).length(lengths),
         Param::new("objects", "", ParamKind::radio(objects, Some("none".into()))),

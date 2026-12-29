@@ -155,11 +155,16 @@ impl RegionCache {
         self.key = Some(key);
     }
 
-    /// Forgets the map and any map being built (the tool options changed).
+    /// Forgets the map and any map being built (the tool options changed). The old map stays for the
+    /// highlight until the next one is there. It lets go of its sweep now, unless a merge (the last
+    /// one done too) or a build on another thread still has the map.
     pub(super) fn clear(&mut self) {
         self.key = None;
         self.pending = None;
         self.failed = None;
+        if let Some(map) = Arc::get_mut(&mut self.built.map) {
+            map.release_sweep();
+        }
     }
 
     /// Is a map being built on another thread?

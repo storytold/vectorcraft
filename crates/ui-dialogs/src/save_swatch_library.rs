@@ -16,7 +16,7 @@ pub const KIND: &str = "saveSwatchLibrary";
 
 /// Open Save Swatch Library for the document's swatches (`names`: the ones selected in the panel).
 pub fn open(app: &mut VectorcraftApp, names: Vec<String>) -> Result<Value, String> {
-    let formats = PaletteFormat::ALL.map(|f| (f.id().to_string(), f.label().into())).to_vec();
+    let formats = PaletteFormat::ALL.map(|f| (f.id().to_string(), tl!(f.label()).into())).to_vec();
     let rows = vec![
         Param::new("format", tl!("Format:"), ParamKind::choice(formats, Some(PaletteFormat::Native.id().into()))),
         Param::read_only_text("gplNote", "", tl!("GPL palettes keep solid colours only, as RGB.")).full_width().visible_when("format", "gpl"),
