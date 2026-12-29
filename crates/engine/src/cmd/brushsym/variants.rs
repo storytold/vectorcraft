@@ -188,6 +188,62 @@ pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>
 /// the base became static. The instances of a variant left without replacements are the base's. Fails
 /// when flowing area type around the replacements exceeds the limit of `wrap`.
 pub(crate) fn derive_variants(d: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<()> {
+    derive_each(d, |_, base, own, swapped| {
+        // Type that already flows around the replacements is not laid out again.
+        if already_flows(base, own, &swapped) { Ok(own.clone()) } else { refresh_changed_stored_wrap(base, swapped, wrap) }
+    })
+}
+
+/// [`derive_variants`] after Delete Symbol changed the art of the symbols and of the variants `changed`,
+/// whose type is not wrapped around their new art yet. Each variant takes the text wrap options that its
+/// base symbol has now. Where wrapping its type again is more work than `wrap` has left, the type keeps the
+/// shapes it had ([`WrapRefreshBudget::keep_shapes`]).
+pub(super) fn derive_changed_variants(d: &mut Document, changed: &HashSet<String>, wrap: &mut WrapRefreshBudget) -> Result<()> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    derive_each(d, |name, base, own, swapped| {
+        if !changed.contains(name) && already_flows(base, own, &swapped) {
+            return Ok(own.clone());
+        }
+        if let Ok(art) = refresh_changed_stored_wrap(base, swapped.clone(), wrap) {
+            return Ok(art);
+        }
+        wrap.keep_shapes();
+        let mut art = swapped;
+        take_type_shapes(&mut art, own);
+        Ok(art)
+    })
+}
+
+/// Is `own`, the art of a variant, `swapped` with its type wrapped around the replacements? `base` is the
+/// art of the base symbol.
+fn already_flows(base: &Arc<Node>, own: &Arc<Node>, swapped: &Arc<Node>) -> bool {
+    !same_stored_wrap_inputs(base, swapped) && same_but_ids(&[without_wrap(own)], &[without_wrap(swapped)])
+}
+
+/// Give the area type of `art` that wraps around other objects the shapes and measured bounds of the type in
+/// the same place of `from`. Groups that hold another number of objects there keep theirs.
+fn take_type_shapes(art: &mut Arc<Node>, from: &Node) {
+    let n = Arc::make_mut(art);
+    let wraps_others = n.extras().wrap.is_none();
+    if let (NodeKind::Text(t), NodeKind::Text(old)) = (&mut n.kind, &from.kind)
+        && wraps_others
+        && matches!(t.kind, TextKind::Area { .. })
+    {
+        t.wrap.clone_from(&old.wrap);
+        t.cached_bounds = old.cached_bounds;
+    }
+    if let (Some(children), Some(old)) = (n.children_mut(), from.children())
+        && children.len() == old.len()
+    {
+        children.iter_mut().zip(old).for_each(|(c, old)| take_type_shapes(c, old));
+    }
+}
+
+/// [`derive_variants`] with the art that `lay_out` returns for each variant. It gets the variant's name, the
+/// base symbol's art, the art that the variant has, and the base symbol's art with the replacements in it.
+fn derive_each(d: &mut Document, mut lay_out: impl FnMut(&str, &Arc<Node>, &Arc<Node>, Arc<Node>) -> Result<Arc<Node>>) -> Result<()> {
     let mut plain = vec![];
     // The symbols keep their names and places here, so one lookup serves every variant.
     let mut variants = VariantLookup::default();
@@ -207,10 +263,8 @@ pub(crate) fn derive_variants(d: &mut Document, wrap: &mut WrapRefreshBudget) ->
         SymbolOptions::of(d, &v.of).give(d, &name);
         let Some(place) = variants.place(d, &name) else { continue };
         let Some(own) = d.symbols.get(place).map(|s| s.art.clone()) else { continue };
-        // Type that already flows around the replacements is not laid out again.
         let swapped = variants.art_with_swaps(d, &art, &v.swaps);
-        let flows = !same_stored_wrap_inputs(&art, &swapped) && same_but_ids(&[without_wrap(&own)], &[without_wrap(&swapped)]);
-        let art = if flows { own.clone() } else { refresh_changed_stored_wrap(&art, swapped, wrap)? };
+        let art = lay_out(&name, &art, &own, swapped)?;
         // The art keeps its objects' ids while it draws the same.
         let same = same_but_ids(std::slice::from_ref(&own), std::slice::from_ref(&art));
         let art = if same { own } else { Arc::new(d.reid_with_connectors(&art)) };

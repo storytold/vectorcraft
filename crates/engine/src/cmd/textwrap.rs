@@ -61,9 +61,14 @@ impl WrapRefreshBudget {
         Self { first: 0, again: 0, ..Self::new() }
     }
 
-    /// The warning for type that kept its shapes, or for a follow-up pass that did not fit.
+    /// The warning for a follow-up pass that did not fit.
     pub(crate) fn warning(&self) -> Option<&'static str> {
-        if self.kept { Some(KEPT_SHAPES) } else { self.skipped.then_some(NOT_WRAPPED_AGAIN) }
+        self.skipped.then_some(NOT_WRAPPED_AGAIN)
+    }
+
+    /// The warning for type in stored art that kept its shapes ([`Self::keep_shapes`]), and [`Self::warning`].
+    pub(super) fn stored_warnings(&self) -> [Option<&'static str>; 2] {
+        [self.kept.then_some(KEPT_SHAPES), self.warning()]
     }
 
     /// The work left for the first pass of the next refresh.
@@ -1335,6 +1340,8 @@ mod tests {
         let mut budget = super::WrapRefreshBudget::new();
         assert!(budget.resolve(&art, true).unwrap().is_some());
         assert_eq!(budget.warning(), Some(super::NOT_WRAPPED_AGAIN));
+        budget.keep_shapes();
+        assert_eq!(budget.stored_warnings(), [Some(super::KEPT_SHAPES), Some(super::NOT_WRAPPED_AGAIN)]);
 
         let changed = vectorcraft_doc::text::resolve_wrap(None, &mut damaged);
         let mut work = super::MAX_WRAP_WORK;
