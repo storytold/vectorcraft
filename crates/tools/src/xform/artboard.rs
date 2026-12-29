@@ -564,10 +564,6 @@ fn clamp_move_delta(bounds: Rect, mut d: Vec2, da: Rect, preserve_direction: boo
     d
 }
 
-fn clamp_create_point(start: Point, p: Point, da: Rect) -> Point {
-    if rect_contains_inclusive(da, start) { clamp_point_from(start, p, da) } else { p }
-}
-
 /// Clamp `cur` to `da` along the segment from `start` to `cur` so diagonal snapping keeps its
 /// angle instead of collapsing onto an edge.
 fn clamp_point_from(start: Point, cur: Point, da: Rect) -> Point {
@@ -815,6 +811,20 @@ impl ArtboardTool {
         }
     }
 
+    /// Keep the dragged corner on the drawing area. A press outside leaves the drag at its start.
+    fn create_corner(&mut self, cx: &ToolContext, start: Point, p: Point) -> Point {
+        let leave = Leave::diagonal(start, false);
+        if cx.doc.canvas.is_infinite() {
+            return self.draw.drag(cx, p, Some(&leave));
+        }
+        let da = cx.doc.drawing_area();
+        if !rect_contains_inclusive(da, start) {
+            return start;
+        }
+        let cur = self.draw.drag(cx, clamp_point_from(start, p, da), Some(&leave));
+        clamp_point_from(start, cur, da)
+    }
+
     fn pointer_down(&mut self, cx: &ToolContext, p: Point, m: Mods) -> Vec<Action> {
         self.click_art = None;
         self.matched_art = None;
@@ -827,11 +837,17 @@ impl ArtboardTool {
         let art_board = self.press_on_art(cx, p, m);
         if m.shift {
             // Shift-drag inside an artboard draws a new one there, and a Shift-click
-            // toggles the artboard on release. Shift-drag outside every artboard is a
-            // marquee: the artboards it touches toggle on release.
+            // toggles the artboard on release. Outside the drawing area the drag draws
+            // nothing. Shift-drag outside every artboard is a marquee: the artboards it
+            // touches toggle on release.
             match cx.doc.artboard_at(p) {
                 Some(i) => {
-                    let start = self.draw.press(cx, p, &[], None);
+                    let start = if cx.doc.canvas.is_infinite() {
+                        self.draw.press(cx, p, &[], None)
+                    } else {
+                        let da = cx.doc.drawing_area();
+                        if rect_contains_inclusive(da, p) { clamp_point_from(p, self.draw.press(cx, p, &[], None), da) } else { p }
+                    };
                     self.drag = Some(Drag::Create { start, cur: start, raw: p, toggle: Some((i, p)) });
                 }
                 None => self.drag = Some(Drag::Marquee { start: p, cur: p }),
@@ -974,14 +990,7 @@ impl Tool for ArtboardTool {
                 out
             }
             (PointerKind::Drag, Some(Drag::Create { start, toggle, .. })) => {
-                let (target, clamp) = if cx.doc.canvas.is_infinite() {
-                    (p, None)
-                } else {
-                    let da = cx.doc.drawing_area();
-                    (clamp_create_point(start, p, da), Some(da))
-                };
-                let cur = self.draw.drag(cx, target, Some(&Leave::diagonal(start, false)));
-                let cur = clamp.map_or(cur, |da| clamp_create_point(start, cur, da));
+                let cur = self.create_corner(cx, start, p);
                 self.drag = Some(Drag::Create { start, cur, raw: p, toggle });
                 vec![]
             }

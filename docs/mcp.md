@@ -2128,7 +2128,8 @@ played from the Actions panel keeps the earlier rules: `artboards` is rounded an
 `file.new` `canvas` is `standard` or `infinite`, and any other value is an error. Left out, it is the canvas of the
 preset, or `standard` without one. An infinite canvas holds
 art up to 1,000,000,000 pt from the origin, where a standard one holds it up to 4,000,000 pt. It zooms from 0.0001% to
-10,000,000%, where a standard one zooms from 3.13% to 64,000%. It keeps its artboards, whose sizes have the same limits
+10,000,000%, where a standard one zooms from 3.13% to 64,000%, or from 0.313% while an artboard is wider or
+taller than 16,383 pt. It keeps its artboards, whose sizes have the same limits
 on both canvases. `document.setup` `canvas` changes it in one undo step, and the same canvas again records nothing. A
 change to `standard` is refused, and changes nothing, while objects, artboards, guides, slices, the ruler origin
 or an artboard's own ruler origin lie past 4,000,000 pt; the error says which, with counts. New superscript, subscript or small caps sizes
@@ -6310,8 +6311,8 @@ through `$`:
   has none. `views` has `length`, `[i]` and `index(i)`. The view (https://ai-scripting.docsforadobe.dev/jsobjref/View/) has `typename`,
   `parent`, `bounds` (`[left, top, right, bottom]` of the part of the document the canvas shows, the box around a
   rotated canvas), `centerPoint`, `zoom` and `screenMode`, in the run's coordinate system. `zoom` is 1 at the window's
-  displayed 100%. With Display Print Size at 100% Zoom off, the range is 0.0313 to 640 (VectorCraft's own range), and
-  0.000001 to 100000 for a document on an infinite canvas.
+  displayed 100%. With Display Print Size at 100% Zoom off, the range is 0.0313 to 640 (VectorCraft's own range),
+  0.00313 to 640 while an artboard is wider or taller than 16,383 pt, and 0.000001 to 100000 for a document on an infinite canvas.
   With it enabled, the app divides these limits by the window's scale at 100% (the screen points per inch used for
   that window divided by 72). A zoom outside that range, or a `centerPoint` outside the canvas after
   coordinate conversion, throws a `RangeError`. A `centerPoint` that is not two numbers throws a `TypeError`. `screenMode` reads Normal as
@@ -18977,7 +18978,8 @@ plain click of the Artboard tool on an object measures it the same way. Both com
 art: an object's drop shadow or glow adds its farthest reach on every side, and a brushed stroke in a blend, envelope
 or unclipped repeat adds room past its brush art. A brush with random values adds room for any of them in the symbol
 instances, placed files and live objects past the first 4,096. Both commands take 0-based indexes and resize the first
-artboard when the call names none. The desktop app adds
+artboard when the call names none. Both fail, and change nothing, when the fit would move an artboard from the drawing
+area outside it. The desktop app adds
 the selected artboards (those the Artboard tool has selected, else the active one) as `indices` to the
 `artboard.fitToArt` calls it runs without `index` or `indices`. It adds its active artboard as `index` to the
 `artboard.fitToSelection` calls it runs without `index`. Both include MCP's `run_command` calls in remote mode. The
@@ -21458,6 +21460,9 @@ and `showVideoSafeAreas` in `artboard.new`; `moveArt`, `copy`, `patterns` and `l
 and `art` and `lockedAndHidden` in `artboard.copy` and `artboard.cut`. `artboard.setProps` refuses an artboard's `x`, `y`, `width` or
 `height` that is not a number, and `artboard.move` refuses such a `dx` or `dy`, with
 `` `dx` must be a number, not "10" ``. An explicit null is refused; omit the key to keep its default.
+On a standard canvas, `artboard.setProps` fails with the error of `artboard.move` and changes nothing if a move would
+take an artboard from inside the drawing area to outside it. A move changes both edges on either axis. An artboard
+that is already partly or wholly outside can go anywhere. A resize that keeps the opposite edge in place is not checked.
 `artboard.new` refuses an `x`, `y`, `width` or `height` that is not a number with the same message, and
 `artboard.new` and `artboard.setProps` refuse a `name` that is not a string, such as 5, with
 `` `name` must be a string ``. Both leave the artboards and the undo history as they were. A null `name` is also refused; omit it

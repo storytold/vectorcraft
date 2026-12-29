@@ -1218,7 +1218,9 @@ impl VectorcraftApp {
         // panel (Show on Shape Creation).
         panels::transform::show_on_shape_creation(self, &ctx);
         for t in self.session.take_toasts() {
-            toast::post(&ctx, &WindowKey::main(), Toast::new(t.message).tone(tone(t.level)).timeout(Some(t.seconds as f32)));
+            let (tone, seconds) = (tone(t.level), t.seconds as f32);
+            let text = crate::i18n::toast_text(crate::i18n::current(), t);
+            toast::post(&ctx, &WindowKey::main(), Toast::new(text).tone(tone).timeout(Some(seconds)));
         }
         // The menus classify this pass's clicks and keys now, after the canvas marked its own: a rerun's pass gets no
         // events, so a release read only after the frame would be lost.
