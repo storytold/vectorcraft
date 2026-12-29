@@ -6,6 +6,6 @@ The exports add only as many stops as keep the colors within about one level. Wh
 
 When an SVG opens again, a moved midpoint that got such stops beside it is ordinary stops, which look as on the canvas. The other midpoints open as midpoints.
 
-Not yet: a fade to transparent mixes with the art below in inks on the canvas and in RGB in a browser, as all transparency in a CMYK document does. On type, SVG writes conic gradients as linear gradients and diamond gradients as radial gradients.
+Not yet: solid Gray and RGB colors of a CMYK document are written without the separation that the canvas shows them through (#16262), so a gradient that ends in such a color can show an edge beside a solid of it. A fade to transparent mixes with the art below in inks on the canvas and in RGB in a browser, as all transparency in a CMYK document does. On type, SVG writes conic gradients as linear gradients and diamond gradients as radial gradients.
 
 Tests compare the canvas with the SVG opened again for process colors, tints, grays, rich black, paper white and an RGB color, with centered and moved midpoints, in each gradient kind and method, along and across strokes and in an opacity mask.

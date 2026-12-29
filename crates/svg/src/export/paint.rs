@@ -209,37 +209,47 @@ fn look(color: &Color, opacity: f32) -> [f32; 4] {
     [r, g, b, opacity]
 }
 
+/// Is a color and opacity `a` more than [`LEFT_OUT_STRAY`] from `b`, as they show?
+fn strays((a, a_opacity): (Color, f32), (b, b_opacity): (Color, f32)) -> bool {
+    look(&a, a_opacity).iter().zip(look(&b, b_opacity)).any(|(a, b)| (a - b).abs() > LEFT_OUT_STRAY)
+}
+
 /// Gradient `g` as the ink planes of a CMYK document draw it ([`vectorcraft_doc::inks::ink_ramp`]),
-/// with the [`Places`] of its own stops and midpoints. Between two stops where a mix of display colors
-/// stays within [`LEFT_OUT_STRAY`] of the inks, it has the midpoint alone. `None` where that is
-/// so between all of them: the gradient is written as it is.
+/// with the [`Places`] of its own stops and midpoints. Between two stops where a mix of the display
+/// colors that their inks show stays within [`LEFT_OUT_STRAY`] of the inks, it has the midpoint alone.
+/// `None` where that is so between all of them and their inks show the stops' own colors: the gradient
+/// is written as it is.
 fn drawn_in_inks(doc: &vectorcraft_doc::Document, g: &vectorcraft_color::Gradient) -> Option<(vectorcraft_color::Gradient, Places)> {
     let mut drawn = vectorcraft_doc::inks::ink_ramp(doc, g)?;
-    let plain = g.sampler();
-    // For each stop, whether the inks between it and the next one show otherwise.
-    let mut mixed = vec![false; g.stops.len()];
+    // The gradient with the colors that the inks of its own stops show.
+    let mut shown = g.without_links();
     // For each drawn stop, the gradient's own stop at or before it, and whether it is that stop.
     let mut origins = Vec::with_capacity(drawn.stops.len());
     let mut passed = 0;
     for s in &drawn.stops {
-        let own = g.stops.get(passed).filter(|own| own.offset == s.offset);
-        let (color, opacity) = own.map_or_else(|| plain(s.offset), |own| (own.color, own.opacity));
-        passed += usize::from(own.is_some());
-        let at = passed.saturating_sub(1);
-        if look(&color, opacity).iter().zip(look(&s.color, s.opacity)).any(|(a, b)| (a - b).abs() > LEFT_OUT_STRAY) {
-            // The mix before one of the gradient's own stops ends in its color too.
-            let first = if own.is_some() { at.saturating_sub(1) } else { at };
-            mixed[first..=at].fill(true);
+        let own = shown.stops.get_mut(passed).filter(|own| own.offset == s.offset);
+        let is_own = own.is_some();
+        if let Some(own) = own {
+            own.color = s.color;
+            passed += 1;
         }
-        origins.push((at, own.is_some()));
+        origins.push((passed.saturating_sub(1), is_own));
+    }
+    let recolored = g.stops.iter().zip(&shown.stops).any(|(own, inks)| strays((own.color, own.opacity), (inks.color, inks.opacity)));
+    // For each stop, whether the inks between it and the next one show otherwise than a mix of the two.
+    let mut mixed = vec![false; g.stops.len()];
+    let plain = shown.sampler();
+    for (s, &(at, own)) in drawn.stops.iter().zip(&origins) {
+        mixed[at] |= !own && strays(plain(s.offset), (s.color, s.opacity));
     }
     // An offset that isn't a number matches none: then every stop is kept.
     if passed < g.stops.len() {
         mixed.fill(true);
     }
-    if !mixed.contains(&true) {
+    if !recolored && !mixed.contains(&true) {
         return None;
     }
+    // The other methods mix the display colors on a curve, which the drawn stops follow.
     if !g.method.is_classic() {
         mixed.fill(true);
     }

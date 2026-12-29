@@ -479,6 +479,22 @@ fn a_straight_mix_of_inks_keeps_its_stops_and_midpoint() {
     assert!(svg.matches("<stop ").count() == 3 && svg.contains("data-vc-midpoint=\"0.7\""), "{svg}");
 }
 
+/// A fade of one RGB color has another color in the inks of a CMYK document, but needs no stops for them, so
+/// its midpoint comes back.
+#[test]
+fn a_midpoint_between_recolored_stops_comes_back() {
+    let bright = Color::rgb(0.0, 1.0, 0.0);
+    let stops =
+        vec![GradientStop { midpoint: 0.7, ..GradientStop::new(0.0, bright) }, GradientStop { opacity: 0.4, ..GradientStop::new(1.0, bright) }];
+    let svg = export(&cmyk_page(GradientKind::Linear, stops, |_| ()), &ExportOptions::default());
+    assert!(!svg.contains("stop-color=\"#00ff00\""), "in the color of the inks: {svg}");
+    assert_eq!((svg.matches("<stop ").count(), svg.matches("data-vc-midpoint=\"0.7\"").count()), (3, 1), "{svg}");
+    let back = import(&svg).unwrap();
+    let Paint::Gradient(read) = back.layers[0].children().unwrap()[0].appearance.fill_paint() else { panic!("a gradient") };
+    assert_eq!(read.gradient.stops.len(), 2);
+    assert!((read.gradient.stops[0].midpoint - 0.7).abs() < 1e-4, "{:?}", read.gradient.stops);
+}
+
 /// The curve gets the stops that it needs, not all those the canvas draws with, and an even mix gets none.
 #[test]
 fn a_gradient_from_a_spot_ink_has_few_stops() {
