@@ -2357,6 +2357,7 @@ fn bad_pattern_colors_throw_and_change_nothing() {
         ("c.scaleFactor = 50;", "PatternColor.scaleFactor must be"),
         ("c.scaleFactor = [50];", "PatternColor.scaleFactor must be"),
         ("c.scaleFactor = [50, 0];", "PatternColor.scaleFactor cannot hold 0"),
+        ("c.scaleFactor = [5e-324, 100];", "PatternColor.scaleFactor cannot hold 0"),
         ("c.shearAngle = -270;", "PatternColor.shearAngle cannot be"),
         ("c.shearAngle = 89.9; c.scaleFactor = [1e308, 100]; c.matrix = app.getScaleMatrix(1e-304, 100);", "PatternColor.scaleFactor is too large"),
         ("c.shearAxis = null;", "PatternColor.shearAxis must be"),

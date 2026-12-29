@@ -437,7 +437,7 @@ const BAD: &[(&str, &str)] = &[
     ("c = new PatternColor(); c.pattern = null;", "PatternColor.pattern is null"),
     ("c = new PatternColor(); c.pattern = other.patterns.getByName('Dots');", "Cross-document"),
     ("c = new PatternColor(); c.pattern = d.patterns.getByName('Dots'); c.matrix.mValueA = 0;", "PatternColor.matrix cannot be undone"),
-    ("c = new PatternColor(); c.pattern = d.patterns.getByName('Dots'); c.rotation = 5;", "PatternColor.rotation is not available yet"),
+    ("c = new PatternColor(); c.pattern = d.patterns.getByName('Dots'); c.rotation = '5';", "PatternColor.rotation must be"),
 ];
 
 #[test]

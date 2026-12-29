@@ -72,10 +72,12 @@ fn scale_factor(d: &Data) -> std::result::Result<Matrix, HostError> {
     };
     match sides {
         [Data::Number(x), Data::Number(y)] if x.is_finite() && y.is_finite() => {
-            if *x == 0.0 || *y == 0.0 {
+            let scale = scaled(*x, *y);
+            // A percentage next to 0 rounds to a scale of 0.
+            if scale[0] == 0.0 || scale[3] == 0.0 {
                 return Err(HostError::Range("PatternColor.scaleFactor cannot hold 0".into()));
             }
-            Ok(scaled(*x, *y))
+            Ok(scale)
         }
         _ => Err(HostError::Type("PatternColor.scaleFactor must be an array of two finite numbers".into())),
     }
