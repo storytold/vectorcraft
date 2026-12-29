@@ -1029,6 +1029,7 @@ impl Tool for TransformTool {
                     return vec![];
                 }
                 d.box_only = !d.box_only;
+                (d.shift, d.shift_step) = (mods.shift, cx.rotation_shift_step);
                 if !d.began {
                     self.drag = Some(d);
                     return vec![];
@@ -3395,6 +3396,16 @@ mod tests {
         assert_eq!(cmd, "object.rotateBoundingBox");
         let deg = val["angle"].as_f64().unwrap();
         assert!((deg / 45.0 - (deg / 45.0).round()).abs() < 1e-6, "expected 45° multiple, got {deg}");
+
+        // Pressing Shift+B on a stationary pointer after an unsnapped drag must snap immediately.
+        let mut t2 = TransformTool::new(TransformKind::Rotate);
+        t2.pointer(&cx, &ev(PointerKind::Down, 250.0, 150.0));
+        t2.pointer(&cx, &ev(PointerKind::Drag, 235.0, 205.0));
+        let snapped_on_b = t2.key(&cx, ToolKey::Letter('b'), Mods { shift: true, ..Mods::default() });
+        let Action::Preview(cmd, val) = &snapped_on_b[0] else { panic!("expected preview: {snapped_on_b:?}") };
+        assert_eq!(cmd, "object.rotateBoundingBox");
+        let deg_b = val["angle"].as_f64().unwrap();
+        assert!((deg_b / 45.0 - (deg_b / 45.0).round()).abs() < 1e-6, "expected 45° multiple on stationary Shift+B, got {deg_b}");
     }
 
     #[test]

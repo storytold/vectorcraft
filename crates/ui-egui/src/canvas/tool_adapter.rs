@@ -1294,6 +1294,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
             .collect::<Vec<_>>()
     });
     let on_canvas = |at| over(Some(at)) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("vectorcraft.rotate.canvas_layer_id"), ui.layer_id()));
     if !presses.is_empty() && presses.iter().all(|&(at, _, _)| on_canvas(at)) {
         app.canvas.pressed_at = Some(input_pass);
     }
@@ -1635,6 +1636,8 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
 
     let mut b_from_drag = ctx.data(|d| d.get_temp::<bool>(b_from_drag_id).unwrap_or(false));
 
+    let canvas_layer_id = egui::Id::unique("vectorcraft.rotate.canvas_layer_id");
+    let canvas_layer = ctx.data(|d| d.get_temp::<egui::LayerId>(canvas_layer_id));
     let platform = craft::keymap::egui::platform(ctx);
     let space = ctx.input_for(raw.viewport_id, |i| i.key_down(egui::Key::Space));
     let mut held = press_held(app);
@@ -1653,7 +1656,9 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
         }
         if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, pos, .. } = event {
             if *pressed {
-                let on_canvas = held || app.canvas_view().is_some_and(|v| v.rect.contains(*pos));
+                let on_canvas = held
+                    || (app.canvas_view().is_some_and(|v| v.rect.contains(*pos))
+                        && canvas_layer.is_some_and(|layer| ctx.layer_id_at(*pos) == Some(layer)));
                 if on_canvas {
                     held = true;
                     pointer_down_this_frame = true;
