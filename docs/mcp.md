@@ -16385,7 +16385,8 @@ An instance whose stroke needs this correction is written as its own art so SVG 
 After an SVG or SVGZ file opens with a warning about something the document left out or changed (an image, a color, a
 linked file that wasn't found, a script, a filter, editing or variable data…), a save or export to its own path needs
 `acknowledgeLoss: true`, and the desktop app asks first. The same holds for a VectorCraft document that opens without the
-settings of a Mockup, the distortion of an image or matched points of a blend. A warning that a text came in as several
+settings of a Mockup, the distortion of an image or matched points of a blend, and for a `.ai` or EPS file whose brushes
+are left out of the Brushes panel or come in without some of their settings. A warning that a text came in as several
 objects needs no `acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
 stop needing it once they have replaced the file, and `file.revert` decides it again from what it reads. After Save As,
 the file the document was opened from and the file a revert reads each need it, until a save has replaced that one. A
