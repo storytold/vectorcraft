@@ -8,6 +8,7 @@ include!("../../../tests/support/panels/properties/quick_actions/tests.rs");
 
 #[test]
 fn unchanged_quick_actions_share_the_list_until_art_changes() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = new_app();
     front_rect(&mut app);
     let first = super::super::shown_quick_actions(&mut app);
@@ -22,6 +23,7 @@ fn unchanged_quick_actions_share_the_list_until_art_changes() {
 /// gives the same actions. A composite font lent to this thread changes the layout inputs here and on no other thread.
 #[test]
 fn a_font_change_keeps_the_quick_actions_list() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = new_app();
     let path = rect(&mut app, 20.0);
     let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap()["id"].clone();
@@ -944,6 +946,54 @@ fn live_paint_merge_needs_a_live_paint_group() {
     app.run("select.set", json!({"ids": [back, group]})).unwrap();
     app.run(REMOVE, json!({"command": merge})).unwrap();
     assert!(listed_of(&mut app, [merge, "livePaint.release", "livePaint.make"]).contains(&merge));
+}
+
+/// Live Paint › Make is listed for a clip group whose clipping path shows a part of its art, and not for one that hides
+/// all of it, for which the command fails.
+#[test]
+fn live_paint_make_needs_art_that_a_clipping_path_shows() {
+    let mut app = new_app();
+    let make = "livePaint.make";
+    for (mask_x, listed) in [(200.0, false), (40.0, true)] {
+        let (art, mask) = (rect(&mut app, 20.0), rect(&mut app, mask_x));
+        app.run("select.set", json!({"ids": [art, mask]})).unwrap();
+        app.run("object.clippingMask.make", json!({})).unwrap();
+        assert_eq!(listed_of(&mut app, [make]).contains(&make), listed, "a mask at {mask_x}");
+        assert_eq!(app.run(make, json!({})).is_ok(), listed, "a mask at {mask_x}");
+    }
+}
+
+/// Live Paint › Make is listed again once the plug-in whose effect moves a clipping path off its art is removed, which
+/// leaves the document as it was. The panel lists its own Quick Actions again too.
+#[test]
+fn live_paint_make_follows_a_plug_in_on_a_clipping_path() {
+    use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+    let _steady = steady_plugins();
+    let id = "test.ui.quickactions.mask";
+    let away = craft_geom::shapes::rectangle(craft_geom::Rect::new(300.0, 20.0, 340.0, 60.0));
+    let output = json!({"objects": [{"path": away}]}).to_string();
+    registry::install_bytes(&wat::parse_str(tpl::returning(&tpl::manifest(id, "effect", "{}"), &output)).unwrap()).unwrap();
+    let mut app = new_app();
+    let make = "livePaint.make";
+    let (art, mask) = (rect(&mut app, 20.0), rect(&mut app, 20.0));
+    app.run("select.set", json!({"ids": [art, mask]})).unwrap();
+    app.run("object.clippingMask.make", json!({})).unwrap();
+    let mask = vectorcraft_doc::NodeId(mask.as_u64().unwrap());
+    app.session
+        .edit("Add the plug-in effect", |doc, _| {
+            let effect = vectorcraft_doc::Effect { id: vectorcraft_plugins::effect::effect_id(id), params: json!({}), visible: true };
+            doc.node_mut(mask).unwrap().appearance.effects.push(effect);
+            Ok(())
+        })
+        .unwrap();
+    let revision = app.session.active().unwrap().revision;
+    assert_eq!(listed_of(&mut app, [make]), Vec::<&str>::new(), "the plug-in moves the mask off the art");
+    let before = super::super::shown_quick_actions(&mut app);
+    assert!(registry::remove(id));
+    let after = super::super::shown_quick_actions(&mut app);
+    assert!(!std::sync::Arc::ptr_eq(&before, &after), "the panel keeps no list from before the removal");
+    assert_eq!(listed_of(&mut app, [make]), [make], "without the plug-in the mask shows the art");
+    assert_eq!(app.session.active().unwrap().revision, revision);
 }
 
 /// More Quick Actions lists Image Trace › Release and Expand for a traced image and not for the image before it.

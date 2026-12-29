@@ -103,7 +103,7 @@ pub mod params;
 pub mod patch;
 mod path;
 pub use path::can_join_selection;
-pub(crate) use path::{check_handle_move, forget_lost_points};
+pub(crate) use path::{check_handle_move, forget_lost_points, repeat_neighbors};
 pub(crate) mod pathops;
 pub(crate) mod patterncmds;
 pub mod patternlib;

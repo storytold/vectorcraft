@@ -4243,11 +4243,13 @@ fn may_keep_type(n: &Node, moves: &[serde_json::Value]) -> bool {
 /// Type in a clipping path, other type that [`moved_type`] doesn't copy, and type inside live
 /// objects or inside groups with Pathfinder or geometry effects or fills and strokes that paint, is
 /// outlined as [`evaluate_container`] outlines it, and the other members become what it makes of
-/// them. The crop marks that the copies carry go above them ([`crate::marks::marks_apart`]). `None`
-/// when no type stays type, and for a group or layer whose copies each carry the raster effects
-/// listed before their Transform effect ([`crate::outer_effects`]) or marks that the other copies'
-/// marks or something in it that paints past its marks can reach, and a clip group or clipping layer
-/// whose copies carry marks, which are baked as the canvas draws them ([`evaluate_container`]).
+/// them. A live object that the generation budget refuses stays as it does there
+/// ([`crate::group::keeping_refused`]). The crop marks that the copies carry go above them
+/// ([`crate::marks::marks_apart`]). `None` when no type stays type, and for a group or layer whose
+/// copies each carry the raster effects listed before their Transform effect
+/// ([`crate::outer_effects`]) or marks that the other copies' marks or something in it that paints
+/// past its marks can reach, and a clip group or clipping layer whose copies carry marks, which are
+/// baked as the canvas draws them ([`evaluate_container`]).
 fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     fn keep(d: &Document, n: &mut Node, moves: &[serde_json::Value], clipping: bool, kept: &mut bool) {
         if !clipping {
@@ -4306,7 +4308,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         Some(t) => crate::marks::marks_apart(d, n, t, || evaluate_container(Some(d), n))?,
         None => vec![],
     };
-    crate::group::with_three_d_members_drawn(Some(d), n, |n| {
+    let moved = |n: &Node| {
         // The members' raster effects then follow the Transform effects of `n` as well.
         let later = crate::raster::LaterGroups::enter(n);
         // What the live members draw and the other members share one total of placed art.
@@ -4339,7 +4341,8 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
             ch.splice(at..at, marks.iter().cloned());
         }
         Some(m)
-    })
+    };
+    crate::group::keeping_refused(n, || crate::group::with_three_d_members_drawn(Some(d), n, moved))
 }
 
 /// A new path of `n`'s (its geometry `path`, filled under `rule`) painted by `item` alone, with

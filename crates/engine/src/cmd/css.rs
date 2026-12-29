@@ -49,32 +49,34 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
 /// measured its pictures, which cuts them out.
 fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
     let opts = options(p, cmd)?;
-    let d = &s.doc()?.doc;
-    let ids = d.paint_order(ids);
-    // Only pictures are measured, and only the files they show are opened.
-    let pictures = std::cell::RefCell::new(vec![]);
-    let sheet = css_rules_with(d, &ids, &opts, &|n| {
-        pictures.borrow_mut().push(n.id);
-        None
-    });
-    let pictures = pictures.into_inner();
-    if pictures.is_empty() {
-        return Ok((sheet, None));
-    }
-    let output = OutputCrops::of(d, &pictures);
-    let rules = || {
-        output.measure(&pictures, |full| {
-            with_crops(full, |crops| {
-                css_rules_with(d, &ids, &opts, &|n| match output.own(&[n.id]) {
-                    Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
-                    None => crops.get(n.id, opts.position),
+    let doc = &s.doc()?.doc;
+    vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(doc), || {
+        let ids = doc.paint_order(ids);
+        // Only pictures are measured, and only the files they show are opened.
+        let pictures = std::cell::RefCell::new(vec![]);
+        let sheet = css_rules_with(doc, &ids, &opts, &|n| {
+            pictures.borrow_mut().push(n.id);
+            None
+        });
+        let pictures = pictures.into_inner();
+        if pictures.is_empty() {
+            return Ok((sheet, None));
+        }
+        let output = OutputCrops::of(doc, &pictures);
+        let rules = || {
+            output.measure(&pictures, |full| {
+                with_crops(full, |crops| {
+                    css_rules_with(doc, &ids, &opts, &|n| match output.own(&[n.id]) {
+                        Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
+                        None => crops.get(n.id, opts.position),
+                    })
                 })
             })
-        })
-    };
-    let (mut sheet, opened_clips) = super::rasterfx::with_opened_clip_warning(rules);
-    sheet.warnings.extend(opened_clips.map(str::to_owned));
-    Ok((sheet, Some(output)))
+        };
+        let (mut sheet, opened_clips) = super::rasterfx::with_opened_clip_warning(rules);
+        sheet.warnings.extend(opened_clips.map(str::to_owned));
+        Ok((sheet, Some(output)))
+    })
 }
 
 /// What `measure` finds with the crops of the objects of `doc`.
