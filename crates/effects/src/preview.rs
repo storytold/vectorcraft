@@ -404,9 +404,12 @@ pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
 /// `n`, a path, compound path, type or an image whose Rasterize image Transform effects place
 /// ([`rasterize_stage`]), as the areas that its images paint, for the pointer: a group of a path over
 /// each image, turned and scaled with it, that has a hard shadow without an offset, which covers what
-/// the paths do. An image of a path alone follows its painted art. A white image clipped to the path
-/// follows its filled outline. Other images use rectangles, as do paths whose anchors or estimated lines
-/// in all their places exceed [`Budget::EFFECTS`]. For images of fills and strokes, or when raster
+/// the paths do. An image of a path alone follows its painted art. A placed image of copies follows
+/// their art and carried shadows when its outer raster effects are all transparent Rasterize effects.
+/// Create Clipping Mask limits that area to the union of the copies' outlines unless the image is cut
+/// to the stroke. A white image clipped to the path follows its filled outline. Other images use
+/// rectangles, as do paths whose anchors or estimated lines in all their places exceed
+/// [`Budget::EFFECTS`]. For images of fills and strokes, or when raster
 /// effects paint around the images, the drawing group ([`placed_image_group`]) keeps its other members
 /// and uses these areas for each placed image. `None` when no Transform effect places an image of `n`.
 pub fn placed_image_areas(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
@@ -510,6 +513,10 @@ fn with_item_alone(n: &Node, item: &AppearanceItem) -> Node {
 /// Whether one of the Rasterize effects the renderer draws in `fx` has Create Clipping Mask on.
 fn has_raster_clip(fx: &[RasterFx]) -> bool {
     drawn_rasterize(fx).iter().any(|fx| matches!(fx, RasterFx::Rasterize(z) if z.clipping_mask))
+}
+
+fn transparent_rasterize(fx: &RasterFx) -> bool {
+    matches!(fx, RasterFx::Rasterize(z) if !z.white)
 }
 
 /// Whether measuring `fx` needs [`RasterBounds::extent`]: one of the effects the renderer draws can
@@ -2838,23 +2845,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let clip = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::default());
             return Some(Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(area)], clip: true }));
         }
-        let transparent_rasterize = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(z) if !z.white);
-        let clipped_art = |art, (outline, rule): (BezPath, FillRule)| {
-            let mut clip = Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule);
-            clip.appearance = Appearance::default().into();
-            Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true })
-        };
         if images_copies(n) {
-            // The mask clips the copies' painted art to the union of their outlines.
-            let outer = raster_effects_of(outer_effects(n), n.id.0);
-            if outer.iter().all(transparent_rasterize) && has_raster_clip(&outer) && images_transform_art(n) && !cuts_to_stroke(n) {
-                let mut art = Arc::unwrap_or_clone(self.art_of(n)?);
-                let outline = crate::clip_outline(&art)?;
-                art.appearance.effects.retain(|e| e.id != crate::RASTERIZE);
-                art.extras_mut().mask = None;
-                return Some(clipped_art(art, outline));
-            }
-            return None;
+            return self.copied_image_area(n);
         }
         if raster.iter().all(transparent_rasterize) {
             let mut art = self.own_art(n).map(|(art, _)| art).or_else(|| path_art(n))?;
@@ -2864,11 +2856,34 @@ impl<'s, 'd> Drawn<'s, 'd> {
             if self.placed_group(n).is_none()
                 && let Some(outline) = cut()
             {
-                return Some(clipped_art(art, outline));
+                return Some(Self::clipped_image_art(n.id, art, outline));
             }
             return Some(art);
         }
         None
+    }
+
+    /// The copies keep their painted art and carried shadows. Create Clipping Mask clips that art to
+    /// the union of the copies' outlines unless the image is cut to the stroke.
+    fn copied_image_area(&self, n: &Node) -> Option<Node> {
+        let outer = raster_effects_of(outer_effects(n), n.id.0);
+        if !outer.iter().all(transparent_rasterize) || !images_transform_art(n) {
+            return None;
+        }
+        let mut art = Arc::unwrap_or_clone(self.art_of(n)?);
+        let outline = if has_raster_clip(&outer) && !cuts_to_stroke(n) { Some(crate::clip_outline(&art)?) } else { None };
+        art.appearance.effects.retain(|e| e.id != crate::RASTERIZE);
+        art.extras_mut().mask = None;
+        Some(match outline {
+            Some(outline) => Self::clipped_image_art(n.id, art, outline),
+            None => art,
+        })
+    }
+
+    fn clipped_image_art(id: NodeId, art: Node, (outline, rule): (BezPath, FillRule)) -> Node {
+        let mut clip = Self::filled_image_area(id, PathData::from_bezpath(&outline), rule);
+        clip.appearance = Appearance::default().into();
+        Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true })
     }
 
     /// A filled path for the image's painted bounds before Transform effects place it.
@@ -5069,30 +5084,44 @@ mod tests {
     }
 
     #[test]
-    fn a_clipped_transparent_image_leaves_the_gap_between_copies_empty() {
+    fn a_transparent_image_leaves_the_gap_between_copies_empty_with_or_without_a_mask() {
         use serde_json::json;
         use vectorcraft_doc::color::Color;
         use vectorcraft_doc::hit::{HitOptions, hit_test_visible};
 
         let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
         let black = || Paint::solid(Color::BLACK);
-        for filled in [false, true] {
+        for (filled, clipping_mask) in [(false, false), (false, true), (true, false), (true, true)] {
             let look = if filled { Appearance::basic(black(), Paint::None, 0.0) } else { Appearance::basic(Paint::None, black(), 4.0) };
             let mut doc = Document::new(300.0, 300.0);
             let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
             n.appearance.effects = vec![
                 effect("stylize.dropShadow", json!({"x": 0, "y": 5, "blur": 0})),
                 effect("distort.transform", json!({"moveH": 80, "copies": 1})),
-                effect(crate::RASTERIZE, json!({"background": "transparent", "clippingMask": true})),
+                effect(crate::RASTERIZE, json!({"background": "transparent", "clippingMask": clipping_mask})),
                 effect("distort.transform", json!({"moveH": 60})),
             ];
             let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
+            let area = &areas.children().unwrap()[0];
+            assert_eq!(area.clips(), clipping_mask, "filled: {filled}, mask: {clipping_mask}");
+            let mut carried_shadows = 0;
+            area.walk(&mut |node| {
+                carried_shadows += node.appearance.effects.iter().filter(|effect| effect.id == "stylize.dropShadow").count();
+            });
+            assert_eq!(carried_shadows, 2, "filled: {filled}, mask: {clipping_mask}");
             let areas = doc.reid(&areas);
             doc.insert(doc.default_layer(), 0, areas).unwrap();
             let options = HitOptions { tol: 0.0, ..Default::default() };
-            for (x, painted) in [(59.0, false), (61.0, true), (80.0, filled), (120.0, false), (141.0, true), (160.0, filled)] {
-                let hit = hit_test_visible(&doc, Point::new(x, 20.0), options);
-                assert_eq!(hit.is_some(), painted, "at {x}, filled: {filled}");
+            for (x, y, painted) in [
+                (59.0, 20.0, !filled && !clipping_mask),
+                (61.0, 20.0, true),
+                (80.0, 20.0, filled),
+                (120.0, 20.0, false),
+                (141.0, 20.0, true),
+                (160.0, 20.0, filled),
+            ] {
+                let hit = hit_test_visible(&doc, Point::new(x, y), options);
+                assert_eq!(hit.is_some(), painted, "at ({x}, {y}), filled: {filled}, mask: {clipping_mask}");
             }
         }
     }
