@@ -1398,6 +1398,69 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
     d
 }
 
+/// A Transform effect moves the mask of its object along, so the mask art of an object that it brings
+/// onto the artboard counts although it lies beside the artboard itself. The mask of a clip group shows
+/// past the clipping path where that path paints, and only inside it otherwise.
+#[test]
+fn shown_art_keeps_the_mask_art_of_moved_objects_and_of_painted_clipping_paths() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, OpacityMask};
+
+    let board = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square =
+        |doc: &mut Document, x: f64, look: Appearance| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 90.0)), look);
+    // Whether the art counts of a mask at 60 pt, on the artboard, or at 205 pt, beside it.
+    let mask_counts = |mut doc: Document, mut masked: Node, x: f64| {
+        let art = square(&mut doc, x, black());
+        let id = art.id;
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        doc.insert(doc.default_layer(), 0, masked).unwrap();
+        ids_with_masks(&shown_art(&doc, &[board], HiddenArtwork::Omitted)).contains(&id)
+    };
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut moved = square(&mut doc, 200.0, black());
+    moved.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": -180}), visible: true }];
+    assert!(mask_counts(doc, moved, 205.0), "the mask of an object that an effect moves onto the artboard");
+
+    for (paint, counts) in [(Paint::solid(Color::BLACK), true), (Paint::None, false)] {
+        let mut doc = Document::new(100.0, 100.0);
+        let what = format!("a clipping path with {paint:?}");
+        let clip = square(&mut doc, 10.0, Appearance::basic(paint, Paint::None, 0.0));
+        let member = square(&mut doc, 12.0, black());
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        assert_eq!(mask_counts(doc, group, 60.0), counts, "{what}");
+    }
+}
+
+/// The symbols made of changed instances hold a limited number of objects together. An instance past the
+/// limit keeps the document's symbol.
+#[test]
+fn a_changed_instance_past_the_object_limit_keeps_its_symbol() {
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_doc::{Appearance, SymbolOverride};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(art), dynamic: true });
+    let mut instances: Vec<Arc<Node>> = (0..2)
+        .map(|_| {
+            let mut n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Leaf".into(), xf: Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { opacity: Some(0.5), ..Default::default() }];
+            Arc::new(n)
+        })
+        .collect();
+    let mut overridden = OverriddenArt::new(&doc);
+    // Each symbol made takes one object of room and one more for each object in it.
+    overridden.room = 3;
+    overridden.all_apart(&mut instances, false);
+    let keeps_symbol = |n: &Arc<Node>| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Leaf");
+    assert_eq!(instances.iter().map(keeps_symbol).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(overridden.take_made().len(), 1);
+}
+
 /// `doc` with the background colors of `artboards` drawn behind its art
 /// ([`Document::with_artboard_fills`]), what exports and print draw, unless `p` turns
 /// `includeArtboardFill` off (Export for Screens › Include Artboard Fill; on by default).

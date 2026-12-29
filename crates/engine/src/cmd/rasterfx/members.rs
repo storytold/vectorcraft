@@ -7,7 +7,7 @@ use std::sync::Arc;
 use craft_geom::kurbo::PathEl;
 use craft_geom::{Point, Rect};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{AppearanceItem, Document, Knockout, Node, NodeKind, PlacedDocument, TextRun};
+use vectorcraft_doc::{AppearanceItem, Document, Knockout, Node, NodeKind, PlacedDocument, TextObject, TextRun};
 use vectorcraft_render::effects::{self, RasterFx};
 
 use super::{blended_inner_glow, is_container, loses_blend, see_through, soft_edges, translucent};
@@ -19,7 +19,8 @@ use super::{blended_inner_glow, is_container, loses_blend, see_through, soft_edg
 /// image among the members can show the art behind it through transparent pixels. JPEGs and images
 /// with missing or undecodable pixels count as opaque. Art that shows only an opaque member under it
 /// counts as if it showed what is behind the object, but for an opaque background of a placed
-/// document. A mesh shows it through points that are not opaque.
+/// document. An image counts as such a background only when its decoded pixels are known to be opaque
+/// ([`background`]). A mesh shows the art behind it through points that are not opaque.
 pub(crate) fn members_lose_blend(doc: &Document, n: &Node) -> bool {
     if n.isolate || paints_itself(n) {
         return false;
@@ -143,9 +144,9 @@ impl Members<'_> {
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => painted,
             NodeKind::Text(t) => {
-                let mut fills = t.runs.iter().map(|r| &r.style.fill).filter(|fill| !fill.is_none()).peekable();
+                let mut fills = drawn_runs(t).map(|r| &r.style.fill).filter(|fill| !fill.is_none()).peekable();
                 let characters = fills.peek().is_some();
-                fills.any(see_through) || t.runs.iter().any(stroked_only) || (painted && !characters)
+                fills.any(see_through) || drawn_runs(t).any(stroked_only) || (painted && !characters)
             }
             NodeKind::Image(im) => self.doc.image_blob(im).is_some_and(|blob| {
                 blob.mime != "image/jpeg" && *self.transparency.entry(Arc::as_ptr(&blob.bytes)).or_insert_with(|| blob.has_transparency())
@@ -155,9 +156,17 @@ impl Members<'_> {
     }
 }
 
-/// Do the characters of `run` have a stroke and no fill?
+/// The runs of `t` that draw something. Spaces, tabs and line breaks draw only their underline or
+/// strikethrough.
+pub(super) fn drawn_runs(t: &TextObject) -> impl Iterator<Item = &TextRun> {
+    let marks = |c: char| !c.is_whitespace() && !c.is_control();
+    t.runs.iter().filter(move |r| r.style.underline || r.style.strikethrough || r.text.chars().any(marks))
+}
+
+/// Do the characters of `run` have a stroke and no fill? The paint of a run does not apply to an inline
+/// graphic.
 pub(super) fn stroked_only(run: &TextRun) -> bool {
-    run.style.fill.is_none() && run.style.has_stroke()
+    run.inline.is_none() && run.style.fill.is_none() && run.style.has_stroke()
 }
 
 /// Does `n`, or an object in it, paint all of `frame` opaquely over what is behind the art? It counts

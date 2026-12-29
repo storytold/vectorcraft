@@ -1486,7 +1486,7 @@ fn inner_glow_blends(n: &Node) -> bool {
         // Type without fills and strokes of its own has those of its characters.
         let shows = |fill: &Paint| !fill.is_none() && (soft || see_through(fill));
         // Characters with a stroke and no fill leave their outline clear, where the glow paints.
-        let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| shows(&r.style.fill) || members::stroked_only(r)));
+        let characters = matches!(&n.kind, NodeKind::Text(t) if members::drawn_runs(t).any(|r| shows(&r.style.fill) || members::stroked_only(r)));
         if (characters || rows.peek().is_some()) && !rows.any(covers_glow) {
             return true;
         }
