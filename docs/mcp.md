@@ -3541,7 +3541,10 @@ symbol (named after its `data-name`, else its id) with an instance per `<use>`; 
 symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
 filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, is kept as an
-`svg.filter` effect, or left out and listed in `warnings` when that effect can't hold it. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
+`svg.filter` effect, or left out and listed in `warnings` when that effect can't hold it. In an SVG shown as an image no
+filter is kept as an `svg.filter` effect. There, and where that effect can't hold the filter, one of the usual filters
+with such a primitive becomes its live effect without the cut, and one whose blur differs by direction gets an even blur,
+both without a warning. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
 and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). When something drawn uses a gradient, pattern or filter
 whose `href` leads into a circle of links it is not part of, the SVG, or an SVG image in it, opens with one link of the circle left out, and a
 warning says so. `<image>` files (relative links are
@@ -3954,7 +3957,8 @@ given in `flattener` are not used). An opaque image at the bottom of overlapping
 the image settings of the export, when one rectangle around all the art over it lies wholly on the image and inside the
 clipping paths of the image, with room for the pixels at its edge, and has at most half the area of the image's bounds:
 only the parts under that art are flattened with it. This needs an image whose colors the file writes as it writes the flattened art: one without
-an ICC profile of its own (or with the document's CMYK profile, or sRGB in a file that converts to CMYK), without spot
+an ICC profile of its own (or with the document's CMYK profile, unless the file keeps CMYK numbers in a destination of
+another CMYK profile, which that image is converted to, or sRGB in a file that converts to CMYK), without spot
 plates, a color mask or a colorize paint, and for an RGB one, with color in at least half of the samples under that art.
 The samples are a grid of 64 by 64 cells over the image, and one whose channels are less than 4 of 255 apart counts as gray. A
 CMYK image stays in a CMYK document, and an RGB one also there when the export converts it to the document's CMYK
@@ -9753,11 +9757,17 @@ changes nothing. With `mode` `replace`, `add`, `remove` or `intersect` it change
 and returns the selected `ids` with their `count`, `matched` (the number found) and `notSelected: {locked, hidden}`.
 Locked and hidden objects are searched only with `lockedLayers` and `hiddenLayers`, and `replace` and `add` leave them
 unselected. A match inside another match is selected with it. Select > Reselect repeats `mode: "replace"`.
+`remove` and `intersect` also reach the matches inside a selected group: `remove` selects the other objects of the group
+in its place, as `select.remove` does, and `intersect` selects the matching ones. A group without a match stays selected
+with `remove` and not with `intersect`. A locked or hidden match does not take its group apart with `remove`, and
+`intersect` leaves it unselected and counts it in `notSelected`.
 
 `art.replace` takes the same filters without `mode` and changes the objects they find, in one undo step. It returns
 `{count, changed, notChanged: {locked, hidden}}`. `remove` with `objects` or `invisible` takes no replacement beside it.
 When an object to be removed has to stay, the reply adds `notRemoved`; with `invisible`, that leaves out the matches that
-are visible. `simplifyTolerance` is 0.0001 to 10000 pt. When rotation or scaling skips a match that holds hidden or locked art, it adds `notTransformed` even if another
+are visible. A key of a blend, or a part of one, counts as visible while the steps of the blend can show. Each match turns
+and scales about the center of its box, in which a symbol instance has the size of its art.
+`simplifyTolerance` is 0.0001 to 10000 pt. When rotation or scaling skips a match that holds hidden or locked art, it adds `notTransformed` even if another
 replacement changes the same match. Both lists contain `{id, reason}` entries. When nothing changes it records no undo
 step. `replaceColor` recolors the paints that match the color filters, or both paints without a color filter.
 `anyColor` compares the fill and the stroke, and only the ones that match are recolored: with a red fill and a blue
@@ -11563,8 +11573,9 @@ already walks Image Trace. Short agent entry points:
   `command.batch` count as steps of their own, and each plays with the marks of its batch too, at most 128 marks in
   all. Recording adds no mark past these limits, and later steps then keep the recorded ids of that art. A mark that a
   reference names cannot contain `:`, where the reference splits. A mark that begins with
-  `+` goes on from the first step with that mark: it stands for every object made since that step began that is still in the
-  document, so `count` includes those of unmarked steps in between. A batch with `discard: true` refuses
+  `+` goes on from the first step with that mark: after each step with the mark, it stands for every object made since that
+  first step began that is still in the document. Objects that an unmarked step makes in between, and objects deleted since,
+  change `count` only once a later step with the mark has run. A batch with `discard: true` refuses
   steps with `madeArt` or `pickedArt`. Recording adds no references to steps inside a batch that can open,
   activate, or close a document. Duplicating a step gives the copy fresh marks and updates its references to art made
   within the copy. The ids that a step takes from a `sourceDocument` never get references. A step with a main id from
@@ -18935,9 +18946,16 @@ when it cannot be written, when a file there cannot be read, or when it is a sou
 an existing file that a step names. It also stops when the file is there and is the print or cut file of a
 `cut.exportPdfs` step, or a file that a `document.exportForScreens`, `assets.export` or `assets.export3D` step can write in
 its folder. For `document.exportForScreens` these are the files with the extension of one of its format rows, as deep in
-the folder as `folders` sorts them. For `assets.export` every format and every `folders` layout counts, since each source
+the folder as `folders` sorts them, and `.png` and `.jpg` files beside a DXF or DWG drawing, which can link to images. For
+`assets.export` every format and every `folders` layout counts, since each source
 document adds the export settings it remembers. With `zip: true` only a `.zip` file in the folder itself counts. The
-folder is the one in the step's params or in its export preset; a step that Override Export points into the destination
+folder is the one in the step's params or in its export preset. When a `document.exportPresets.save` step of the batch
+saves that preset, before or after the export, the files it gives count too. When a `document.exportPresets.import` step
+can give the preset, every format and layout counts, in the step's own `folder` or, without one, in any folder. A save
+or an export to a `path` can write artboard files, images or an image map beside its file, so a file there, or in a
+folder there, counts when it has the extension of an export format, `.vctemplate`, `.html` or `.map`. So does a file named
+as the `path` with an extension added, since a path without one gets it as the step runs. Prints, font exports and
+`cut.export` count only by the file they name. A step that Override Save or Override Export points into the destination
 folder is not checked. Canceling the batch once it has made the file does not stop the log from being
 written; one canceled before that leaves a file there as it is. The reply gives the file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the
 batch first wrote, as when a step wrote it (it is kept), the reply gives the reason as `errorLogError`, and the dialog's
@@ -23462,8 +23480,8 @@ Batch exports (#1935):
   `files`. In a browser, the dialog and the Asset Export panel download a drawing and its images as one `.zip`. The
   plots of one row share one pen table, so a color has the same pen in each of them. A `dxfPreset` in a row sets its
   options over `settings`. With `selection: "each"`, an object has a file in each format that shows some of it. So a
-  placed image has no `hpgl` or `cmx` file, no `dxf` or `dwg` file with `includeImages: false` and no `dxf` file of
-  version `R12`. Builds
+  placed image without a fill, a stroke, crop marks or halftone dots of its own has no `hpgl` or `cmx` file, no `dxf` or
+  `dwg` file with `includeImages: false` and no `dxf` file of version `R12`. Builds
   without the DWG converter refuse `dwg` rows, and the dialog does not list the format. `subfolders` puts plots in a
   folder named `PLT`. `txt` and `template` are refused.
 - **Presets:** `document.exportPresets.list` (built-in: Logo Package, Print-Ready PDF), `.save {name, settings}`
@@ -24534,9 +24552,10 @@ layer. The marks layer must be separate from the cut layer and free of cut or fo
 The command fails when the cut layer, the marks layer or the artwork has nothing on an artboard. What an object draws
 counts, its strokes included, where the live effects on it and on the groups and layers around it put it, and only inside
 the clipping paths around it. The fills and strokes of a group or a layer itself count as artwork too. The check compares
-bounding boxes, so a line in a hole of a clipping path, or beside its outline but inside its box, still counts. When the
-effects of a group or layer make more objects than an export may, what is in it counts where it is without those effects
-and clipping paths. Look at the PDFs before cutting: a job that is written can still have lines that do not show.
+bounding boxes, so a line in a hole of a clipping path, or beside its outline but inside its box, still counts. To
+measure a group or layer with live effects, the check may make four times the objects that an export may. When the
+effects need more, what is in it counts where it is without those effects and clipping paths. Look at the PDFs before
+cutting: a job that is written can still have lines that do not show.
 
 A role counts only when the top stroke is visible and has positive width and opacity. Objects with cut or fold
 lines on layers other than the cut layer and the marks layer are in neither file. Their fills are omitted too.
@@ -28772,8 +28791,13 @@ A glyph that is an alternate of the selected character, or of the character befo
 character instead, unless the character is drawn with it already and nothing is selected. When the characters around the
 caret or their style keep the glyph from being drawn, the status says so and the text stays as it is.
 
-An agent inserts a ligature's glyph with `text.editRange` too, as the ligature's characters with its feature in the
-style's `features` (`"features":["dlig"]`), so that copied text and Find keep the characters. For a glyph that goes in as
+An agent inserts a ligature's glyph with `text.editRange` too, as the ligature's characters with every feature the glyph
+needs in the style's `features`, so that copied text and Find keep the characters. Often that is the ligature's own
+(`"features":["dlig"]`). A ligature of alternate glyphs also needs the features that draw those, with their values
+(`"features":["dlig","sups=2"]`): without them, or with `sups` for `sups=2`, another glyph is drawn. `text.editRange` does
+not check which glyph is drawn, as the panel does, and the characters around the new ones can change it. So check
+afterwards: `chosen` in the reply of `text.glyphAlternates {id, start}`, with the first new character as `start`, is the
+glyph drawn there. `edit.undo` takes the text out again when it is another one. For a glyph that goes in as
 U+FFFD, the run's style has the glyph choice. `font` is the face's PostScript
 name and `version` its version string. `text.getRange` gives the whole style of the text there. The character is drawn in that font also when the font has no glyph for U+FFFD:
 

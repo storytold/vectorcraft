@@ -999,6 +999,7 @@ fn flatten_for(
     o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);
     o.process_mixes = o.process_images;
     (o.keeps_images, o.separates_images) = (true, vectorcraft_pdf::separates_images_as_shown(doc, set));
+    o.converts_profiled_images = vectorcraft_pdf::converts_profiled_images(doc, set);
     let color = &set.compression.color;
     o.downsamples_images = (color.downsample != vectorcraft_pdf::Downsample::None).then_some((color.ppi, color.above_ppi));
     // Without soft masks a rasterized area can't be a rectangle with see-through pixels around
