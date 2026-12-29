@@ -4238,10 +4238,8 @@ impl ClippedPage {
         let Ok(hit) = po::try_boolean(visible, FillRule::NonZero, path, rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION) else {
             if !complex_covers_part_of(path, rule, clip.bounds) {
                 clip.bounds = Rect::ZERO;
-            } else if let Some(visible) = clip.outline.as_deref()
-                && let Some(inside) = clip_by_contours(visible, path, rule)
-            {
-                // This can cover gaps in `path`, but not the holes in what is visible.
+            } else if let Some(inside) = clip_by_contours(visible, path, rule) {
+                // Clipping by contours can include gaps in `path` while preserving holes in `visible`.
                 clip.bounds = clip.bounds.intersect(inside.path.bounds().unwrap_or(Rect::ZERO));
                 clip.outline = Some(Arc::new(inside.path));
             }
@@ -10365,6 +10363,18 @@ mod tests {
         let right_half = Rect::new(f64::midpoint(bounds.x0, bounds.x1), bounds.y0, bounds.x1, bounds.y1);
         assert_eq!(clipped.within(right_half).shown_bounds(), Some(right_half));
         assert!(!clipped.shows(hole));
+    }
+
+    /// A rectangular clip that reaches only the separate square tightens the bounds to that square.
+    #[test]
+    fn a_rectangular_clip_tightens_shown_bounds_of_complex_art() {
+        let art = ReplacedArt::filling(bars_too_complex_to_intersect(), FillRule::NonZero).unwrap();
+        let clip = ClipArea::new(shapes::rectangle(Rect::new(551.0, 0.0, 800.0, 550.0)), FillRule::NonZero);
+        let shown = clip.cut(vec![art]);
+        let bounds = shown[0].shown_bounds().unwrap();
+        for (at, want) in [(bounds.x0, 740.0), (bounds.y0, 300.0), (bounds.x1, 750.0), (bounds.y1, 310.0)] {
+            assert!((at - want).abs() <= 0.01, "{bounds:?}");
+        }
     }
 
     /// The hole of a gradient ring beside bars too complex to intersect with holds no gradient, so a page

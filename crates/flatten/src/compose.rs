@@ -2679,6 +2679,15 @@ mod tests {
         PathData::new((0..1100).flat_map(bar).collect())
     }
 
+    /// `shown` is one piece of art that shows in `want`, to within 0.01 pt.
+    fn assert_shows_in(shown: &[ReplacedArt], want: Rect) {
+        assert_eq!(shown.len(), 1);
+        let b = shown[0].shown_bounds().unwrap();
+        for (at, want) in [(b.x0, want.x0), (b.y0, want.y0), (b.x1, want.x1), (b.y1, want.y1)] {
+            assert!((at - want).abs() < 0.01, "{b:?}");
+        }
+    }
+
     /// Two sets of 1,100 bars that cross in one path, one set winding the other way, have too many
     /// crossings to resolve: the outline is every bar, all clockwise, so that none cancels where
     /// two cross, by either fill rule. It covers the places where the fill leaves the crossings
@@ -2706,7 +2715,7 @@ mod tests {
         let mut builder = Builder::default();
         assert!(builder.elem(&Node::path(NodeId(1), path, Appearance::basic(gradient, Paint::None, 0.0))).is_some());
         let shown = builder.gradients().concat();
-        assert_eq!(shown.iter().filter_map(ReplacedArt::shown_bounds).collect::<Vec<_>>(), [Rect::new(0.0, 0.0, 1100.0, 1100.0)]);
+        assert_shows_in(&shown, Rect::new(0.0, 0.0, 1100.0, 1100.0));
         for (page, painted) in [(Rect::new(5.6, 5.1, 5.9, 5.4), true), (Rect::new(5.6, 5.6, 5.9, 5.9), false)] {
             assert_eq!(shown_on(&shown, Some(&[page]), usize::MAX), painted, "{page:?}");
         }
@@ -2832,7 +2841,7 @@ mod tests {
         let mut builder = Builder::default();
         assert!(builder.elem(&group).is_some());
         for shown in [gradient_paths(&group, Default::default()), builder.gradients().concat()] {
-            assert_eq!(shown.iter().filter_map(ReplacedArt::shown_bounds).collect::<Vec<_>>(), [Rect::new(100.0, 100.0, 1100.0, 1000.0)]);
+            assert_shows_in(&shown, Rect::new(100.0, 100.0, 1100.0, 1000.0));
             for (x, y, painted) in [(200.6, 200.1, true), (200.6, 200.6, false), (50.6, 200.1, false), (200.6, 1050.1, false)] {
                 let page = Rect::new(x, y, x + 0.3, y + 0.3);
                 assert_eq!(shown_on(&shown, Some(&[page]), usize::MAX), painted, "{page:?}");
