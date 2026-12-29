@@ -1362,6 +1362,69 @@ fn a_shared_handle_preview_refuses_an_unknown_anchor_of_a_locked_path() {
     s.commit_interaction().unwrap();
 }
 
+/// A preview whose shared handles are all on locked paths changes nothing, and still refuses what the command
+/// refuses.
+#[test]
+fn a_shared_handle_preview_of_locked_paths_alone_refuses_bad_params() {
+    let mut s = session();
+    let [_, right] = curved_edge(&mut s);
+    run(&mut s, "layer.setProps", json!({"id": right, "locked": true}));
+    let before = document(&s);
+    let params = json!({"handles": [{"id": right, "anchor": 0, "which": "in"}], "dx": 10, "dy": 20, "shared": true});
+    s.begin_interaction("Reshape").unwrap();
+    for (key, bad) in [("dx", json!("bad")), ("dy", Value::Null), ("dx", json!(1e12)), ("independent", json!(3)), ("drawn", json!("maybe"))] {
+        let mut wrong = params.clone();
+        wrong[key] = bad;
+        s.preview("path.moveHandles", &wrong).unwrap_err();
+        assert_eq!(document(&s), before, "{key}: {}", wrong[key]);
+    }
+    s.preview("path.moveHandles", &params).unwrap();
+    assert_eq!(document(&s), before);
+    s.commit_interaction().unwrap();
+}
+
+/// An arrow key moves a visible corner, edge or curve without what lies on it where a clipping mask hides that.
+#[test]
+fn an_arrow_key_leaves_what_a_mask_hides() {
+    let corners = |s: &Session, id: NodeId| [0, 1, 2, 3].map(|i| anchor(s, id, i));
+    let mask = json!([{"x": 250, "y": 90}, {"x": 310, "y": 90}, {"x": 310, "y": 210}, {"x": 250, "y": 210}]);
+    // The left shape's corner at the top of the edge, and the curved edge itself.
+    for (at, moved) in [((200.0, 100.0), (205.0, 100.0)), ((222.5, 124.0625), (200.0, 100.0))] {
+        let mut s = session();
+        let [left, right] = curved_edge_in_a_mask(&mut s, mask.clone());
+        ready(&mut s);
+        click(&mut s, at, Mods::default());
+        let hidden = corners(&s, right);
+        nudge(&mut s, 5.0);
+        near(anchor(&s, left, 1).p, moved);
+        assert!(anchor(&s, left, 1).h_out.x > 240.5, "the visible shape changes: {:?}", anchor(&s, left, 1));
+        assert_eq!(corners(&s, right), hidden, "{at:?}");
+    }
+}
+
+/// An edge and an anchor that a clipping mask hides stay when the visible edge or corner they lie on is dragged.
+#[test]
+fn what_a_mask_hides_stays_when_the_edge_or_corner_under_it_moves() {
+    let edge = ((200.0, 150.0), (220.0, 150.0), [(220.0, 100.0), (220.0, 200.0)]);
+    let corner = ((200.0, 100.0), (210.0, 80.0), [(210.0, 80.0), (200.0, 200.0)]);
+    for (from, to, moved) in [edge, corner] {
+        let mut s = session();
+        let hidden = shape(&mut s, json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 300, "y": 300}, {"x": 200, "y": 300}]));
+        let mask = shape(&mut s, json!([{"x": 190, "y": 220}, {"x": 310, "y": 220}, {"x": 310, "y": 310}, {"x": 190, "y": 310}]));
+        run(&mut s, "select.set", json!({"ids": [hidden, mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        let shown = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]));
+        ready(&mut s);
+        drag(&mut s, from, to);
+        for (i, at) in [1, 2].into_iter().zip(moved) {
+            near(anchor(&s, shown, i).p, at);
+        }
+        for (i, at) in [(200.0, 100.0), (300.0, 100.0), (300.0, 300.0), (200.0, 300.0)].into_iter().enumerate() {
+            near(anchor(&s, hidden, i).p, at);
+        }
+    }
+}
+
 /// `path.removeAnchor` leaves a path listed with no anchors alone, a single point included.
 #[test]
 fn remove_anchor_leaves_a_path_listed_with_no_anchors() {
