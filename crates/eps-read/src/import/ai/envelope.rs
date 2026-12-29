@@ -34,7 +34,7 @@ use craft_geom::PathData;
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::live::{
-    EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
+    CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::{
@@ -970,7 +970,8 @@ fn envelope_as(o: &Obj, before: Option<Node>, inner: Vec<Node>, on_grid: bool, s
             let (rows, cols, pts) = upright(shape?)?;
             // The outline runs clockwise from the top left corner, one segment per grid edge.
             let corners = [0, cols, cols.checked_add(rows)?, cols.checked_mul(2)?.checked_add(rows)?];
-            EnvelopeKind::TopObject { path: outline(rows, cols, &pts)?, corners: Some(corners) }
+            // Axes along the page draw what the saved corners draw, and turn with the envelope.
+            EnvelopeKind::TopObject { path: outline(rows, cols, &pts)?, corners: Some(corners), axes: Some(CornerAxes::PAGE) }
         }
         _ => return None,
     };

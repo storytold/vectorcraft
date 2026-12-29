@@ -739,7 +739,8 @@ pub(crate) fn with_contour_scale_warning(mut result: Value, skipped: &[(u64, &'s
 /// outline that its stroke follows ([`type_outline`](vectorcraft_render::effects::type_outline)).
 fn type_piece(d: &mut Document, n: &Node, t: &TextObject, bounds: kurbo::Rect, run: usize, outline: &kurbo::BezPath) -> Vec<Node> {
     let st = t.runs.get(run).map(|r| r.style.clone()).unwrap_or_else(|| t.first_style());
-    let path = PathData::from_bezpath(&vectorcraft_render::effects::type_outline(outline, st.has_stroke()));
+    let stroked = st.has_stroke() || (n.extras().hidden_text_strokes && st.stroke_width > 0.0);
+    let path = PathData::from_bezpath(&vectorcraft_render::effects::type_outline(outline, stroked));
     if path.is_empty() {
         return vec![];
     }
@@ -776,20 +777,24 @@ fn complete_plane_strokes<T>(prepare: impl FnOnce() -> T) -> Result<T> {
 /// as they move its letters; any other geometry effect bends them, so they become their art
 /// reshaped with the letters, as the canvas draws them. Type in a clipping path (`clipping`) has no
 /// graphics in `outlines` ([`outline_children`]), and its color glyphs give their outlines in place
-/// of their art, so only its glyphs give the clipping region.
+/// of their art, so only its glyphs give the clipping region. `holder` holds the type.
 /// The group keeps the type's name, transparency, opacity mask, raster effects and plane
 /// attachment. Returns an error when reshaping fails, its geometry effects cannot be applied in
 /// full, or a limit leaves the art of an inline graphic out. A member with a 3D effect in Rendered
 /// mode in a reshaped graphic gives its image, or its shaded faces with `faces`
 /// ([`super::flatten::with_three_d_art`]).
-fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node, clipping: bool, faces: bool) -> Result<Node> {
+fn outlines_on_plane(d: &mut Document, holder: Option<NodeId>, n: &Node, outlines: &Node, clipping: bool, faces: bool) -> Result<Node> {
     use vectorcraft_render::effects;
 
     let incomplete = || EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into());
     let has_instances = outlines.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }));
     let reshape_inline_art = has_instances && bends_inline_graphics(n);
-    let flat = || if clipping { effects::clipping_text_runs(n) } else { effects::outline_text(n) };
-    let runs = if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) { complete_plane_strokes(flat)? } else { None };
+    let runs = if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) {
+        let clip = || effects::outlining_clip_in(d, holder, || effects::clipping_text_runs(n));
+        complete_plane_strokes(|| if clipping { clip() } else { effects::outline_text_to_paint(n) })?
+    } else {
+        None
+    };
     let mut g = if reshape_inline_art {
         super::flatten::with_three_d_art(faces, || effects::reshape_type_with_inline_art_checked(d, n)).ok_or_else(incomplete)?
     } else if let Some(mut runs) = runs {
@@ -1008,24 +1013,19 @@ pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
     outline_selected_texts(s, roots, texts)
 }
 
-/// Whether the first ancestor with visible geometry effects reshapes the type's run paths.
-/// An overlap in the clipping path is measured before its own effects. The container that
-/// uses the clipping path evaluates its members, including the clipping path.
+/// Whether the first ancestor with visible geometry effects reshapes the run paths of clipping type.
+/// An overlap in the clipping path is measured before its own effects. The group or layer that uses
+/// the clipping path and those around it evaluate their members, including the clipping path.
 fn clipping_ancestor_reshapes_runs(d: &Document, id: NodeId) -> bool {
     let mut child = id;
     while let Some(parent) = d.parent_of(child) {
         let Some(n) = d.node(parent) else { break };
-        let holder = n.clips() && matches!(super::flatten::clips_by(d, child), Clips::Holder(id) if id == parent);
-        if vectorcraft_render::effects::has_geometry(&n.appearance.effects) {
-            if holder {
-                return true;
-            }
-            if super::flatten::in_clipping_path(d, parent) {
-                return !n.clips_by_overlap();
-            }
-        }
-        if holder {
+        let clipping = super::flatten::in_clipping_path(d, parent);
+        if !clipping && !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
             break;
+        }
+        if vectorcraft_render::effects::has_geometry(&n.appearance.effects) {
+            return !(clipping && n.clips_by_overlap());
         }
         child = parent;
     }
@@ -1061,7 +1061,8 @@ fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId, work: &mut sup
 fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, preserved: Option<Node>) -> Result<Option<NodeId>> {
     let runs = preserved.or_else(|| {
         let reshapes = (!n.visible || !pieces.contains(&n.id)) && clipping_ancestor_reshapes_runs(d, n.id);
-        reshapes.then(|| vectorcraft_render::effects::clipping_text_outline(n)).flatten()
+        let outline = || vectorcraft_render::effects::clipping_text_outline(n);
+        reshapes.then(|| vectorcraft_render::effects::outlining_clip_in(d, d.parent_of(n.id), outline)).flatten()
     });
     let Some(runs) = runs.filter(|runs| runs.children().is_some_and(|children| !children.is_empty())) else { return Ok(None) };
     let runs = d.reid(&runs);
@@ -1081,18 +1082,15 @@ fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, p
 /// The group takes `seed`, the id of the type its paint was separated from, which seeds random
 /// effects, when no other object has it, and otherwise `n`'s id. It keeps the type's name,
 /// visibility, lock, transparency, opacity mask and effects, live. Type without letters becomes an
-/// empty path with them. The type's strokes stay as hidden strokes when an Outline Stroke effect
-/// takes their settings ([`Node::only_fills`]). The id of the replacement.
-fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId) -> Result<NodeId> {
-    let runs = vectorcraft_render::effects::clipping_text_runs(&n.only_fills()).filter(|runs| runs.children().is_some_and(|c| !c.is_empty()));
-    let mut g = match runs {
-        Some(runs) => {
-            let mut g = d.reid(&runs);
-            clear_fills(&mut g);
-            g
-        }
-        None => Node::path(n.id, PathData::default(), Appearance::default()),
-    };
+/// empty path with them. `preserved` holds the run paths from before paint separation, including any
+/// hidden strokes that an effect reads. Returns the replacement id.
+fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId, preserved: Option<Node>) -> Result<NodeId> {
+    let runs = preserved.or_else(|| {
+        let outline = || vectorcraft_render::effects::unpainted_clipping_text_runs(n, true);
+        vectorcraft_render::effects::outlining_clip_in(d, d.parent_of(n.id), outline)
+    });
+    let runs = runs.filter(|runs| runs.children().is_some_and(|c| !c.is_empty()));
+    let mut g = runs.map_or_else(|| Node::path(n.id, PathData::default(), Appearance::default()), |runs| d.reid(&runs));
     let (par, idx, _) = d.position(n.id).ok_or(EngineError::NoNode(n.id))?;
     d.remove(n.id)?;
     g.id = if d.node(seed).is_none() { seed } else { n.id };
@@ -1102,14 +1100,6 @@ fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId) -> R
     let gid = g.id;
     d.insert(par, idx, g)?;
     Ok(gid)
-}
-
-/// Clear the fills of `n` and everything in it.
-fn clear_fills(n: &mut Node) {
-    n.appearance.items.retain(|i| !i.is_fill());
-    for c in n.children_mut().into_iter().flatten() {
-        clear_fills(Arc::make_mut(c));
-    }
 }
 
 /// [`outline_children`], or for type whose letters a Pathfinder effect combines
@@ -1144,11 +1134,28 @@ fn outline_shapes(
     Ok(g.children_mut().map(std::mem::take).unwrap_or_default())
 }
 
+/// The letters and ruby glyphs of `t`, laid out as `lay`, on one path that paints nothing, as clipping
+/// type clips by them. `None` when a path for each letter covers the same area, which it doesn't where
+/// letters whose contours run against each other overlap.
+fn letters_on_one_path(d: &mut Document, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<Arc<Node>> {
+    let mut paths = vectorcraft_render::effects::TypePaths::default();
+    lay.glyphs.iter().chain(&lay.ruby).for_each(|g| paths.push(&g.outline, false));
+    if paths.is_empty() || paths.letters_fill_alone() {
+        return None;
+    }
+    let whole = PathData::from_bezpath(paths.fill()).transformed(t.xf);
+    Some(unpainted(shape_node(d, whole, None)))
+}
+
 /// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
 /// glyphs, inline graphics, colour glyphs, ruby, bars, the object's own fills and strokes and its
 /// frame. With `letters`, a path per letter and ruby glyph, without paint, and nothing else, as a
-/// region to clip by. Type in a clipping path (`clipping`) gives no inline graphics and no frame.
+/// region to clip by ([`letters_on_one_path`] where those paths cover more). Type in a clipping path
+/// (`clipping`) gives no inline graphics and no frame.
 fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, letters: bool, clipping: bool) -> Vec<Arc<Node>> {
+    if letters && let Some(whole) = letters_on_one_path(d, t, lay) {
+        return vec![whole];
+    }
     let mut children = vec![];
     // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
     // run, before the runs after it, so its outlines go there too.
@@ -1223,13 +1230,18 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     // The object's own fills and strokes (not its characters') paint the whole outline:
     // those below the Characters row under the characters, the others over them, with
     // their unplaced gradients fixed to the layout's bounds in the document.
-    let own = &n.appearance.items;
-    let all = if own.is_empty() { Default::default() } else { vectorcraft_render::effects::whole_type_outline(lay, &bars, own) };
-    if !all.is_empty() {
+    if !n.appearance.items.is_empty() {
         let (below, above) = n.appearance.split_contents();
         let tb = t.xf.transform_rect_bbox(lay.bounds);
         let one_path = clipping || vectorcraft_render::effects::outlines_as_one_path(n);
+        let holder = d.parent_of(n.id);
         let mut whole = |items: &[AppearanceItem]| -> Vec<Arc<Node>> {
+            // An Outline Stroke effect around the type takes strokes that show nothing too.
+            let outline = || vectorcraft_render::effects::whole_type_outline_of(lay, &bars, items, &n.appearance);
+            let all = vectorcraft_render::effects::outlining_clip_in(d, holder, outline);
+            if all.is_empty() {
+                return vec![];
+            }
             let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
             ap.pin_gradients(tb);
             let rows = if one_path { vec![(all.stroke(), ap.items.as_slice())] } else { all.rows(&ap.items) };
@@ -1305,6 +1317,23 @@ fn clip_unpainted(d: &mut Document, n: &Node, clip: NodeId, reshaped: bool, on_p
     Ok(())
 }
 
+/// The run paths that take the place of object `clip`, which type `n` clips by once its paint is art of
+/// its own, for the effects that reshape them: those of a group around the type (`preserve`), or its own
+/// off a plane (`reshaped`). `None` when the type goes on clipping by its letters.
+fn separated_clip_runs(d: &Document, n: &Node, clip: NodeId, preserve: bool, reshaped: bool) -> Option<Node> {
+    use vectorcraft_render::effects;
+
+    let holder = d.parent_of(clip);
+    if preserve {
+        return effects::outlining_clip_in(d, holder, || effects::clipping_text_outline(n));
+    }
+    if !reshaped || n.projection().is_some() {
+        return None;
+    }
+    // Visible type gives an Outline Stroke effect around it the outside of its letters, at the default stroke width.
+    effects::outlining_clip_in(d, holder, || effects::unpainted_clipping_text_runs(n, !n.visible))
+}
+
 /// Outline the text in the selected roots and report any omitted parts, paint, or wrap options.
 fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<Value> {
     let ((ids, boundary_parts_dropped), wrap_dropped) = with_dropped(|| outline_in_one_step(s, roots, texts))?;
@@ -1356,6 +1385,20 @@ fn outline_filled_type(d: &mut Document, id: NodeId) -> Result<Option<bool>> {
     Ok(Some(dropped))
 }
 
+/// Mark object `id` and each object around it that is the clipping path of its clip by its place alone
+/// ([`Node::set_clipping_path`]). The outlines that take the place of a clipping path take its mark, and
+/// an edit releases a clip whose clipping path is replaced by an object without one.
+fn mark_clipping_paths_around(d: &mut Document, id: NodeId) {
+    let around = d.ancestry(id).unwrap_or_default();
+    let unmarked = |holder: NodeId, path: NodeId| d.node(holder).zip(d.node(path)).is_some_and(|(h, p)| !p.is_clipping_path() && h.clips_by(p));
+    let paths: Vec<NodeId> = around.iter().zip(around.iter().skip(1)).filter(|(h, p)| unmarked(**h, **p)).map(|(_, p)| *p).collect();
+    for path in paths {
+        if let Some(n) = d.node_mut(path) {
+            n.set_clipping_path(true);
+        }
+    }
+}
+
 /// Outline text in one undo step and keep other roots selected.
 /// Return the outline IDs and whether any Repeater boundary paint or parts were omitted.
 fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<(Vec<NodeId>, bool)> {
@@ -1382,8 +1425,9 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
         let mut queued: HashSet<NodeId> = texts.iter().copied().collect();
         let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id, None)).collect();
         let mut live_clips = super::flatten::LiveClipWork::default();
-        while let Some((tid, seed, preserved_runs)) = queue.pop_front() {
+        while let Some((tid, seed, mut preserved_runs)) = queue.pop_front() {
             queued.remove(&tid);
+            mark_clipping_paths_around(d, tid);
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
             let mut n = n.clone();
@@ -1434,9 +1478,9 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             let parts = if on_plane { complete_plane_strokes(separate)? } else { separate() }
                 .map_err(|_| EngineError::Other(if on_plane { INCOMPLETE_PLANE_OUTLINES } else { INCOMPLETE_CLIPPING_OUTLINES }.into()))?;
             if let Some(parts) = parts {
-                let mut runs = if preserve_runs { vectorcraft_render::effects::clipping_text_outline(&n) } else { None };
+                let mut runs = separated_clip_runs(d, &n, parts.id, preserve_runs, reshaped && !on_plane);
                 clip_unpainted(d, &n, parts.id, reshaped, on_plane)?;
-                // Type in a clip built without marks has none for its region to take.
+                // The region is the clipping path in place of the type.
                 d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))?.set_clipping_path(true);
                 // Type goes on clipping with its wrap options, which its outlines take below.
                 let clips_as_type = d.node(parts.id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
@@ -1468,14 +1512,14 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             }
             if clipping
                 && !reshaped
-                && let Some(gid) = outline_runs_in_place(d, &n, &pieces, preserved_runs)?
+                && let Some(gid) = outline_runs_in_place(d, &n, &pieces, preserved_runs.take())?
             {
                 out.push(gid);
                 new_sel.extend(selected.contains(&tid).then_some(gid));
                 continue;
             }
             if clipping && reshaped && !on_plane && n.projection().is_none() {
-                let gid = outline_reshaped_clip_in_place(d, &n, seed)?;
+                let gid = outline_reshaped_clip_in_place(d, &n, seed, preserved_runs)?;
                 out.push(gid);
                 new_sel.extend(selected.contains(&tid).then_some(gid));
                 continue;
@@ -1515,7 +1559,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             } else if on_plane {
                 // The separated paint still uses the original type's id for random effects.
                 n.id = seed;
-                outlines_on_plane(d, &n, &g, clipping, faces)?
+                outlines_on_plane(d, par, &n, &g, clipping, faces)?
             } else {
                 super::flatten::carry(d, &n, g, clipping)
             };

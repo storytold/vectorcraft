@@ -12,9 +12,7 @@ use vectorcraft_doc::{Document, ImageBlob, NodeId, Selection};
 use super::graph::{follow_wedge_shades, recolor_with_wedge_labels, wedge_shades};
 use super::library::{SwatchTarget, add_swatches};
 use super::paint::paint_from;
-use super::{
-    CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc, index, ok, str_param, switch_or, text_param,
-};
+use super::{CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc, index, ok, switch_or, text_param};
 use crate::EngineError;
 use crate::session::EditValidation;
 
@@ -327,7 +325,9 @@ fn swatch_paint(s: &Session, p: &Value, source: &Value, cmd: &str) -> Result<Opt
             None => Err(bad(cmd, format!("no pattern `{name}`"))),
         };
     }
-    let keeps = str_param(p, "mode").is_some() || bool_or(source, "keepModel", bool_or(p, "keepModel", false));
+    // A null `mode` counts as left out.
+    let has_mode = !p["mode"].is_null() && super::recorded_text(p, "mode", cmd)?.is_some();
+    let keeps = has_mode || bool_or(source, "keepModel", super::switch_or(p, "keepModel", false, cmd)?);
     if keeps { paint_from(s, &keeping_model(source)) } else { paint_from(s, source) }
 }
 
@@ -780,11 +780,6 @@ fn checked_swatch_names(p: &Value, key: &str, cmd: &str) -> Result<Vec<String>> 
         .flatten()
         .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, format!("`{key}` must contain only strings"))))
         .collect()
-}
-
-/// A list-of-strings parameter (missing or non-string entries are skipped).
-pub(super) fn str_list(p: &Value, key: &str) -> Vec<String> {
-    p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
 
 /// A trimmed, non-empty name parameter.

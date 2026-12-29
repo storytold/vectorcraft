@@ -116,6 +116,60 @@ fn the_status_bar_says_when_retype_reached_a_limit() {
     }
 }
 
+/// A successful Retype that leaves something out names it in the status bar, with and without a thread.
+#[test]
+fn the_status_bar_counts_what_a_successful_retype_left_out() {
+    for away in [true, false] {
+        let (mut app, g) = outlined();
+        app.retype_runs.off_the_ui_thread = away;
+        // A shape that is no glyph.
+        let star = json!({"cx": 400, "cy": 300, "radius1": 40, "radius2": 13, "points": 11});
+        let star = app.session.execute("shape.star", &star).unwrap()["id"].clone();
+        app.session.execute("select.set", &json!({"ids": [g, star]})).unwrap();
+        let before = undos(&app);
+        retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
+        retype_runs::wait(&mut app);
+        assert_eq!(undos(&app), before + 1, "the words are type again: {}", app.ui.status);
+        assert!(app.ui.status.contains("left 1 shape "), "away: {away}: {}", app.ui.status);
+    }
+}
+
+/// A run that reached a limit and left a shape out shows both messages, the limit first.
+#[test]
+fn the_status_bar_shows_a_limit_before_what_retype_left_out() {
+    let (mut app, g) = outlined();
+    let star = json!({"cx": 400, "cy": 300, "radius1": 40, "radius2": 13, "points": 11});
+    let star = app.session.execute("shape.star", &star).unwrap()["id"].clone();
+    // A rectangle in more nested groups than Retype looks into.
+    let mut deep = app.session.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap()["id"].clone();
+    for _ in 0..20 {
+        app.session.execute("select.set", &json!({"ids": [deep]})).unwrap();
+        deep = app.session.execute("object.group", &json!({})).unwrap()["id"].clone();
+    }
+    app.session.execute("select.set", &json!({"ids": [g, star, deep]})).unwrap();
+    retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
+    retype_runs::wait(&mut app);
+    let parts = app.status_parts();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(parts[0].contains("limit") && parts[1].contains("left 1 shape "), "{parts:?}");
+}
+
+/// Each count of the reply has a message of its own, and a complete run has none.
+#[test]
+fn each_kind_retype_left_out_has_a_message() {
+    let reply = |shapes: usize, letters: u64, images: usize, fonts: u64| {
+        let ids = |n: usize| (1..=n).collect::<Vec<_>>();
+        json!({"unmatched": ids(shapes), "imageLettersUnmatched": letters, "imagesNotRead": ids(images), "installed": {"read": 0, "skipped": fonts}})
+    };
+    assert_eq!(retype_runs::left_out(&reply(0, 0, 0, 0)), Vec::<String>::new());
+    let all = retype_runs::left_out(&reply(2, 3, 4, 5));
+    assert_eq!(all.len(), 4);
+    for (message, (count, kind)) in all.iter().zip([("2", "shapes"), ("3", "image letters"), ("4", "images"), ("5", "installed fonts")]) {
+        assert!(message.contains(&format!("{count} {kind}")), "{message}");
+    }
+    assert!(retype_runs::left_out(&reply(0, 1, 0, 0))[0].ends_with("1 image letter"));
+}
+
 #[test]
 fn without_a_thread_or_with_plain_shapes_alone_the_command_runs_at_once() {
     let (mut app, _) = outlined();

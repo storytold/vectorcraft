@@ -674,9 +674,18 @@ pub struct Scaling {
     /// so no single angle describes them. Set for shear operations; every other transform tracks
     /// where it takes the object's x axis, as before.
     pub keep_box_angle: bool,
+    /// The content of an envelope made with a top object that has no corner axes so far, one saved
+    /// before top objects had them ([`crate::live::CornerAxes`]), turns with it from here on. Set for
+    /// edits ([`Self::for_edit`]): art placed to be drawn, as a symbol's, keeps the look it had.
+    pub start_corner_axes: bool,
 }
 
 impl Scaling {
+    /// The same for an edit of the art, or a trial of one, with [`Self::start_corner_axes`] on.
+    pub fn for_edit(self) -> Self {
+        Self { start_corner_axes: true, ..self }
+    }
+
     /// The same, with every Repeater scaled whole and none given a choice.
     pub fn with_repeaters_whole(self) -> Self {
         Self { repeater_extent: RepeaterExtent::Whole, repeater_choice: None, ..self }

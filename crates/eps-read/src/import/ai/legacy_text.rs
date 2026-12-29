@@ -84,9 +84,9 @@ const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits
 /// to area only in the document's layers), or the group of the frames would be deeper than a document
 /// can hold.
 pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
-/// The warning when paths in a compound path with type that doesn't clip lose the opacity mask of a group they were in: they
-/// become one compound path, which has no mask for some of its paths.
-pub(crate) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in a compound path with type were left out";
+/// The warning when paths in a compound path lose the opacity mask of a group they were in: they become one compound path,
+/// which has no mask for some of its paths.
+pub(crate) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in compound paths were left out";
 /// The warning when painted type in linked areas, used as a mask, loses its opacity mask: the mask's art would be deeper than a
 /// document can hold ([`Reader::unclip_deep_linked_type`]).
 pub(crate) const TYPE_MASK_LEFT_OUT: &str = "some opacity masks of painted linked type used as a mask were left out (nested too deeply)";

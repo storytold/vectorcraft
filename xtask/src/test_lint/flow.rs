@@ -618,7 +618,7 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
 }
 
 /// The innermost closure around `at`: its text, and its index in `all` when a `let` names it.
-fn closure_around(m: &[u8], all: &[Callable], at: usize) -> Option<(Span, Option<usize>)> {
+pub(super) fn closure_around(m: &[u8], all: &[Callable], at: usize) -> Option<(Span, Option<usize>)> {
     let named = || holder(all, at).filter(|&own| all[own].scope.is_some()).map(|own| (all[own].span, Some(own)));
     unnamed(m, all, at).map(|span| (span, None)).or_else(named)
 }
@@ -636,7 +636,7 @@ fn changes(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
 
 /// Whether the code at `at` can run before `pos`. A closure around it that does not hold `pos` runs, unless all that its
 /// scope does with it is to drop it: a use after `pos` can come before it in the next turn of a loop. `idle` has the start of each closure that was found not to run.
-fn can_run(m: &[u8], all: &[Callable], at: usize, pos: usize, idle: &mut BTreeSet<usize>) -> bool {
+pub(super) fn can_run(m: &[u8], all: &[Callable], at: usize, pos: usize, idle: &mut BTreeSet<usize>) -> bool {
     let Some((span, own)) = closure_around(m, all, at).filter(|(span, _)| !(span.0 <= pos && pos <= span.1)) else { return true };
     // The search ends at the first closure that runs.
     if !idle.insert(span.0) {

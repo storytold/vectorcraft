@@ -1352,11 +1352,24 @@ mod tests {
             assert_eq!(result, !depth, "a newly visible graphic must also pass the draw depth check");
             assert_eq!(index.definition_roots().contains(&late), !depth, "refresh inline users and roll back on refusal");
 
-            assert_eq!(super::super::place_repainted_instances(&mut doc, false).placement_limited, depth);
-            assert_eq!(matches!(doc.symbols[0].art.kind, NodeKind::Repeat(_)), depth);
+            // Placement keeps the size of the lead graphic, so the second one stays out of the frame.
+            let size = doc.inline_art_bounds("Lead");
+            assert!(!super::super::place_repainted_instances(&mut doc, false).placement_limited);
+            assert!(!matches!(doc.symbols[0].art.kind, NodeKind::Repeat(_)), "the lead graphic is placed");
+            assert_eq!(doc.inline_art_bounds("Lead"), size);
+            assert_ne!(doc.symbol_art_bounds("Lead"), size);
+            let mut shown = vec![];
+            for layer in &doc.layers {
+                layer.walk(&mut |node| {
+                    if let NodeKind::Text(text) = &node.kind {
+                        shown.extend(drawn_inline_symbols(&doc, text).map(str::to_owned));
+                    }
+                });
+            }
+            assert_eq!(shown, ["Lead"]);
             let mut live_repeat = false;
             doc.symbols[1].art.walk(&mut |node| live_repeat |= matches!(node.kind, NodeKind::Repeat(_)));
-            assert_eq!(live_repeat, depth, "the next placement pass must discover newly visible inline art");
+            assert!(live_repeat, "art that nothing draws is not placed");
         }
     }
 
