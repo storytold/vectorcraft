@@ -1579,7 +1579,9 @@ fn an_image_of_type_has_the_room_of_the_shadows_around_its_letters() {
         let mut d = doc();
         let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
         let mut row = if stroke > 0.0 {
-            AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black(), stroke))
+            // Round joins reach half the width, and miter joins could reach further.
+            let join = vectorcraft_doc::LineJoin::Round;
+            AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer { join, ..vectorcraft_doc::StrokeLayer::new(black(), stroke) })
         } else {
             AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(black()))
         };
