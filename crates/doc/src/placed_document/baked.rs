@@ -15,22 +15,28 @@ pub(super) struct BakedArt {
     pub(super) art: Arc<Node>,
     /// [`Node::count`] of `art`, which each placement of the file is charged.
     pub(super) count: usize,
-    /// The mounted keys of the files that lost a place in `art` ([`lost_places`]).
+    /// The mounted keys of the files that lost a place in `art` ([`lost_places`]), and of those that a
+    /// symbol, a pattern, a graph design or a brush of the file places. What became of an object that
+    /// shows one of these is not followed.
     lost: Arc<BTreeSet<String>>,
 }
 
 impl BakedArt {
     /// `art`, made from what `read`, mounted under `key`, shows without it.
     pub(super) fn new(art: Node, read: &ReadDocument, key: &str) -> Self {
-        let lost = match read.replaced_art() {
+        let mut lost = match read.replaced_art() {
             Some(source) => lost_places(source, "", &art),
             None => lost_places(&read.art, &read.resource_prefix(key), &art),
         };
+        let prefix = read.mounted_prefix(key);
+        read.doc.visit_placed(|_, p| {
+            lost.insert(format!("{prefix}{}", p.key));
+        });
         Self { count: art.count(), art: Arc::new(art), lost: Arc::new(lost) }
     }
 
     /// Whether the art still shows the file mounted under `key` at each place that the art it was
-    /// made from has for it.
+    /// made from has for it. `false` when a definition of the file places it too.
     pub(super) fn keeps(&self, key: &str) -> bool {
         !self.lost.contains(key)
     }
