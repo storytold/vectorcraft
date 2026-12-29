@@ -662,6 +662,10 @@ pub struct Document {
     /// ([`Document::keep_inline_sizes_of`]), never saved.
     #[serde(skip)]
     kept_inline_sizes: inline::KeptInlineSizes,
+    /// The boxes that the symbols' 9-slice guides cut in a copy for output
+    /// ([`Document::keep_slice_boxes_of`]), never saved.
+    #[serde(skip)]
+    kept_slice_boxes: symbol_nine_slice::KeptSliceBoxes,
     /// Art kept elsewhere in the document's data (the art of the stored brushes, which
     /// `vectorcraft-brush` reads from [`Self::unknown`]) while it is set here, each root with the
     /// `owner` the Links panel names for it, so the stored-art lookups ([`StoredRoot::Mounted`])

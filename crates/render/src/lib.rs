@@ -59,7 +59,10 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{PluginEffectObjects, casts_alone, each_brushed_stroke, pinned_appearance_for_geometry_edit, plugin_overlays, solid_hides_brushes};
+pub use fx::{
+    BrushPlace, BrushRoom, PluginEffectObjects, can_hold_brush, casts_alone, each_brushed_stroke, each_brushed_stroke_in_art, live_brush_art,
+    pinned_appearance_for_geometry_edit, plugin_overlays, solid_hides_brushes, solid_keeps_brushes,
+};
 pub use images::{IMAGE_CACHE_MAX, follow_installed_memory, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::{JoinedPieces, expand_live, joined_warp_pieces};
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
@@ -727,8 +730,8 @@ mod view_items;
 pub use bounds::with_path_brush_hits;
 pub use bounds::{
     bounds_within_limit, brush_art_meets_with, drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_bounds_with_brush_art_each,
-    drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, export_bounds, export_bounds_each,
-    export_bounds_without_brush_art_each, output_bounds, output_bounds_each, painted_bounds, painted_bounds_with, painted_extent,
+    drawn_outline, drawn_outline_on_pixels, drawn_outlines, effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, export_bounds,
+    export_bounds_each, export_bounds_without_brush_art_each, output_bounds, output_bounds_each, painted_bounds, painted_bounds_with, painted_extent,
     painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;

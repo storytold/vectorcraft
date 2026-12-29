@@ -104,6 +104,215 @@ fn a_queued_drag_of_a_key_that_a_patch_turns_goes_by_where_the_key_is_drawn() {
     assert_at(&drawn(&s, bar), &want, "the release stretches the key as it is drawn");
 }
 
+/// Sends a `document.patch` that gives `blend` the orientation `to` and keeps its keys, and returns the reply.
+fn patch_orientation(s: &mut Session, blend: NodeId, to: BlendOrientation) -> Value {
+    let mut patched = stored(s, blend);
+    let NodeKind::Blend { spec, .. } = &mut patched.kind else { panic!("not a blend") };
+    spec.orientation = to;
+    let mut patched = serde_json::to_value(patched).unwrap();
+    patched["kind"].as_object_mut().unwrap().remove("children").unwrap();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [patched]});
+    s.execute("document.patch", &patch).unwrap()
+}
+
+/// With Real-time Drawing on, a `document.patch` that turns a key, or turns it back, beneath the drag
+/// of an object in it applies the drag's preview again where the object is drawn then. The release
+/// keeps that, and Undo takes back the drag and leaves the patch.
+#[test]
+fn a_live_drag_in_a_key_that_a_patch_turns_goes_by_where_the_object_is_drawn() {
+    // The bar of `quarter_turned_group`, drawn turned and square to the page.
+    let turned = [(255.0, 255.0), (255.0, 285.0), (245.0, 285.0), (245.0, 255.0)].map(|(x, y)| Point::new(x, y));
+    let square = [(255.0, 245.0), (285.0, 245.0), (285.0, 255.0), (255.0, 255.0)].map(|(x, y)| Point::new(x, y));
+    let turns = [
+        ("page", BlendOrientation::AlignToPath, (280.0, 255.0), (290.0, 255.0), square, turned),
+        ("path", BlendOrientation::AlignToPage, (270.0, 280.0), (275.0, 280.0), turned, square),
+    ];
+    for (began, to, from, by, before, after) in turns {
+        let what = format!("{began} to {to:?}");
+        let mut s = session();
+        let (key, _, bar) = super::boxes::quarter_turned_group(&mut s);
+        let blend = s.doc().unwrap().doc.parent_of(key).unwrap();
+        s.execute("object.blend.options", &json!({"id": blend.0, "orientation": began})).unwrap();
+        assert_at(&drawn(&s, bar), &before, &format!("{what}: before the drag"));
+        let steps = undo_steps(&s);
+        drag(&mut s, bar, "scale", from, by);
+        assert_at(&drawn(&s, bar), &stretched(&before, &previewed(&s, "object.transform")), &format!("{what}: the drag"));
+
+        let reply = patch_orientation(&mut s, blend, to);
+        assert_eq!(reply["skipped"], json!([]), "{what}: the drag leaves the blend's own settings alone");
+        let params = previewed(&s, "object.transform");
+        assert_eq!(params["drawn"], true, "{what}");
+        let want = stretched(&after, &params);
+        assert_at(&drawn(&s, bar), &want, &format!("{what}: after the patch"));
+        assert!(reply["revision"].as_u64().unwrap() < s.doc().unwrap().revision, "{what}: the preview changed the document after the patch");
+
+        s.apply_actions(vec![Action::Commit]).unwrap();
+        assert_at(&drawn(&s, bar), &want, &format!("{what}: after the release"));
+        assert_eq!(undo_steps(&s), steps + 1, "{what}: the drag alone is a step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_at(&drawn(&s, bar), &after, &format!("{what}: Undo takes back the drag"));
+    }
+}
+
+/// A rectangle drawn into an isolated key stays where it was drawn when a patch turns the key.
+#[test]
+fn a_rectangle_drawn_in_a_key_that_a_patch_turns_stays_where_it_was_drawn() {
+    let mut s = session();
+    let small = small_square_in_a_turned_key(&mut s, 0.0, false);
+    let key = s.doc().unwrap().doc.parent_of(small).unwrap();
+    let blend = s.doc().unwrap().doc.parent_of(key).unwrap();
+    s.execute("object.blend.options", &json!({"id": blend.0, "orientation": "page"})).unwrap();
+    s.execute("object.isolate", &json!({"id": key.0})).unwrap();
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("rectangle", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 200.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 340.0, 220.0), v).unwrap();
+    previewed(&s, "shape.rectangle");
+    let points = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let new = doc.node(key).unwrap().children().unwrap().last().unwrap().id;
+        assert_ne!(new, small, "the rectangle is in the key");
+        let mut at = drawn(s, new);
+        at.sort_by(|a, b| (a.x.round(), a.y.round()).partial_cmp(&(b.x.round(), b.y.round())).unwrap());
+        at
+    };
+    let want = points(&s);
+    assert!(!want.is_empty(), "the rectangle has drawn points");
+
+    let reply = patch_orientation(&mut s, blend, BlendOrientation::AlignToPath);
+    assert_eq!(reply["skipped"], json!([]), "the drawing leaves the blend's own settings alone");
+    assert_ne!(vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, key), Affine::IDENTITY, "the patch turns the key");
+    assert_at(&points(&s), &want, "after the patch");
+    s.apply_actions(vec![Action::Commit]).unwrap();
+    assert_at(&points(&s), &want, "after the release");
+}
+
+/// Draw Inside keeps a rectangle where it was drawn when a patch turns the target key.
+#[test]
+fn a_rectangle_drawn_inside_a_key_stays_where_it_was_drawn_when_a_patch_turns_the_key() {
+    let mut s = session();
+    let (bar, blend) = bar_square_to_the_page(&mut s);
+    s.execute("select.set", &json!({"ids": [bar.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("rectangle", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 243.0, 246.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 255.0, 253.0), v).unwrap();
+    previewed(&s, "shape.rectangle");
+    let points = |s: &Session| {
+        let st = s.doc().unwrap();
+        let new = st.selection.objects[0];
+        let clip = st.doc.parent_of(bar).unwrap();
+        assert_ne!(new, bar);
+        assert_eq!(st.doc.parent_of(new), Some(clip));
+        assert_eq!(st.doc.parent_of(clip), Some(blend));
+        drawn(s, new)
+    };
+    let want = points(&s);
+
+    let reply = patch_orientation(&mut s, blend, BlendOrientation::AlignToPath);
+    assert_eq!(reply["skipped"], json!([]));
+    assert_ne!(vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, bar), Affine::IDENTITY, "the patch turns the key");
+    assert_at(&points(&s), &want, "after the patch");
+    s.apply_actions(vec![Action::Commit]).unwrap();
+    assert_at(&points(&s), &want, "after the release");
+}
+
+/// Draw Inside does not make a Scale drag of another object run again when a patch turns the target key.
+#[test]
+fn a_patch_that_turns_the_draw_inside_target_leaves_a_scale_drag_outside_the_blend_alone() {
+    let mut s = session();
+    let (bar, blend) = bar_square_to_the_page(&mut s);
+    let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+    s.execute("select.set", &json!({"ids": [bar.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    let before = drawn(&s, plain);
+    drag(&mut s, plain, "scale", (515.0, 310.0), (535.0, 310.0));
+    assert_eq!(s.draw_mode, vectorcraft_engine::DrawMode::Inside);
+    assert_eq!(s.draw_inside, Some(bar));
+    let scaled = drawn(&s, plain);
+    assert_ne!(scaled, before, "the drag previews the stretch");
+    let previews = s.preview_count();
+
+    let reply = patch_orientation(&mut s, blend, BlendOrientation::AlignToPath);
+    assert_eq!(reply["skipped"], json!([]));
+    assert_ne!(vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, bar), Affine::IDENTITY, "the patch turns the key");
+    assert_eq!(s.preview_count(), previews);
+    assert_at(&drawn(&s, plain), &scaled, "after the patch");
+}
+
+/// Turning a selected key leaves a rectangle preview on an ordinary layer alone.
+#[test]
+fn a_patch_that_turns_a_selected_key_leaves_a_rectangle_preview_on_the_layer() {
+    let mut s = session();
+    let (bar, blend) = bar_square_to_the_page(&mut s);
+    s.execute("select.set", &json!({"ids": [bar.0]})).unwrap();
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("rectangle", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 200.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 340.0, 220.0), v).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.interaction.as_ref().unwrap().selection.objects.contains(&bar));
+    let new = st.doc.layers[0].children().unwrap().last().unwrap().id;
+    assert_ne!(new, blend, "the rectangle is on the layer");
+    let previews = s.preview_count();
+
+    let reply = patch_orientation(&mut s, blend, BlendOrientation::AlignToPath);
+    assert_ne!(vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, bar), Affine::IDENTITY, "the patch turns the key");
+    assert_eq!(s.preview_count(), previews);
+    assert_eq!(reply["revision"], s.doc().unwrap().revision);
+}
+
+/// A refused patch, an empty patch, and a rename all leave the drag's preview alone.
+#[test]
+fn a_patch_that_turns_nothing_leaves_the_preview_of_a_live_drag() {
+    let mut s = session();
+    let (key, _, bar) = super::boxes::quarter_turned_group(&mut s);
+    let blend = s.doc().unwrap().doc.parent_of(key).unwrap();
+    drag(&mut s, bar, "scale", (270.0, 280.0), (275.0, 280.0));
+    let (previews, at) = (s.preview_count(), drawn(&s, bar));
+
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let mut patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "remove": [u64::MAX]});
+    s.execute("document.patch", &patch).unwrap_err();
+    assert_eq!((s.preview_count(), drawn(&s, bar)), (previews, at.clone()), "a refused patch");
+
+    patch["remove"] = json!([]);
+    patch["replace"] = json!([]);
+    let revision = s.doc().unwrap().revision;
+    let reply = s.execute("document.patch", &patch).unwrap();
+    assert_eq!((s.preview_count(), s.doc().unwrap().revision), (previews, revision), "an empty patch");
+    assert_eq!(reply["revision"], revision);
+
+    let mut renamed = serde_json::to_value(stored(&s, blend)).unwrap();
+    renamed["kind"].as_object_mut().unwrap().remove("children").unwrap();
+    renamed["name"] = json!("renamed");
+    patch["replace"] = json!([renamed]);
+    let reply = s.execute("document.patch", &patch).unwrap();
+    assert_eq!(stored(&s, blend).name.as_deref(), Some("renamed"));
+    assert_eq!((s.preview_count(), drawn(&s, bar)), (previews, at), "a new name");
+    assert_eq!(reply["revision"], s.doc().unwrap().revision, "the reply is the base of the next patch");
+}
+
+/// A live preview that no tool sent keeps the coordinates its caller gave when a `document.patch`
+/// turns the key.
+#[test]
+fn a_callers_live_preview_in_a_key_that_a_patch_turns_goes_by_the_stored_object() {
+    let mut s = session();
+    let (key, _, bar) = super::boxes::quarter_turned_group(&mut s);
+    let blend = s.doc().unwrap().doc.parent_of(key).unwrap();
+    s.execute("object.blend.options", &json!({"id": blend.0, "orientation": "page"})).unwrap();
+    s.execute("select.set", &json!({"ids": [bar.0]})).unwrap();
+    s.begin_interaction("Panel").unwrap();
+    s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 10, 0]})).unwrap();
+    patch_orientation(&mut s, blend, BlendOrientation::AlignToPath);
+    assert_eq!(previewed(&s, "object.transform").get("drawn"), None);
+    // Stored 10 to the right, the bar is drawn 10 further down.
+    let moved = [(255.0, 265.0), (255.0, 295.0), (245.0, 295.0), (245.0, 265.0)].map(|(x, y)| Point::new(x, y));
+    assert_at(&drawn(&s, bar), &moved, "after the patch");
+}
+
 /// A preview that no tool sent keeps the coordinates its caller gave, those of the stored key, when a
 /// command turns the key: the same transform without `drawn` gives the same result. The command runs
 /// inside a panel's own interaction, and beneath a tool's drag whose preview the caller replaced.
