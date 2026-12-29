@@ -465,26 +465,31 @@ fn encode_flattening(
     }
     let uncut = written_strokes_warning(source, regions.as_deref().unwrap_or_default(), &opts, uncut_before);
     enc.warnings.extend(uncut.map(str::to_owned));
-    let members = member_effects_warning(doc, regions.as_deref().unwrap_or_default(), &opts);
+    let members = member_effects_warning(doc, regions.as_deref().unwrap_or_default(), &opts, &lost.members_left);
     enc.warnings.extend(members.map(str::to_owned));
     Ok(enc)
 }
 
-/// The warning for raster effects that prepared `doc` still has on the members of live objects, in the
-/// art over `regions` that an SVG with options `opts` writes ([`warning_art`]). An empty region list
-/// means the whole document.
-fn member_effects_warning(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions) -> Option<&'static str> {
+/// The warning for raster effects that prepared `doc` still has on the members of live objects, or of the
+/// groups `left` in place of some ([`LostImages::members_left`]), in the art over `regions` that an SVG
+/// with options `opts` writes ([`warning_art`]). An empty region list means the whole document.
+fn member_effects_warning(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    opts: &ExportOptions,
+    left: &std::collections::BTreeSet<vectorcraft_doc::NodeId>,
+) -> Option<&'static str> {
     use crate::cmd::rasterfx::{MEMBER_EFFECTS_LOST, holds_member_effects};
     use vectorcraft_render::effects::stroke::without_lobe_fallback;
 
     let filters = opts.profile != vectorcraft_svg::Profile::Tiny12;
     // Checked first: the written art is a copy.
-    if !holds_member_effects(doc, filters) {
+    if !holds_member_effects(doc, filters, left) {
         return None;
     }
     // Finding the art over the regions draws again, which reports nothing of its own.
     let written = without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| warning_art(doc, regions, opts)));
-    holds_member_effects(&written, filters).then_some(MEMBER_EFFECTS_LOST)
+    holds_member_effects(&written, filters, left).then_some(MEMBER_EFFECTS_LOST)
 }
 
 /// An SVG warns about the Rasterize effect of a live object's members that it leaves out, when the
@@ -524,6 +529,50 @@ fn svg_warns_of_member_effects_only_when_it_writes_their_object() {
                 assert_eq!(warned, kept && artboard == 1, "kept {kept}, {profile}, artboard {artboard}: {:?}", out.warnings);
             }
         }
+    }
+}
+
+/// The warning is for effects that show: a repeat with more images than one export makes gives it, in an
+/// opacity mask only in a file with masks. A hidden key whose Rasterize effect no step takes gives none.
+#[cfg(test)]
+#[test]
+fn svg_warns_of_member_effects_past_the_image_limit_and_in_masks() {
+    use crate::cmd::rasterfx::MEMBER_EFFECTS_LOST;
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, OpacityMask, RepeatKind, RepeatSpec};
+    use vectorcraft_render::effects::{MAX_IMAGE_DRAWS, new_effect};
+
+    for (what, warned) in [("a hidden key", [false, false]), ("a repeat", [true, true]), ("a repeat in a mask", [true, false])] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        let mut rasterized = Appearance::default_art();
+        rasterized.effects.push(new_effect("rasterize", &json!({})).unwrap());
+        let mut square = |x: f64, size: f64, look: &Appearance| {
+            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + size, 20.0 + size)), look.clone())
+        };
+        let object = if what == "a hidden key" {
+            let mut hidden = square(10.0, 20.0, &rasterized);
+            hidden.visible = false;
+            let children = vec![Arc::new(hidden), Arc::new(square(60.0, 20.0, &Appearance::default_art()))];
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+            Node::new(doc.alloc_id(), NodeKind::Blend { children, spec })
+        } else {
+            let mut spec = RepeatSpec::grid(vec![Arc::new(square(10.0, 1.0, &rasterized))], 0.0, 0.0);
+            let backdrop = square(0.0, 80.0, &Appearance::default_art());
+            if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+                let side = MAX_IMAGE_DRAWS.isqrt() as u32 + 1;
+                (*rows, *cols) = (side, side);
+            }
+            let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+            if what == "a repeat" { repeat } else { backdrop.with_mask(Some(Box::new(OpacityMask::new(repeat, true)))) }
+        };
+        doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+        let found = ["svg11", "tiny12"].map(|profile| {
+            let out = encode(&doc, &json!({"profile": profile}), false, LinkBase::default()).unwrap();
+            out.warnings.iter().any(|w| w == MEMBER_EFFECTS_LOST)
+        });
+        assert_eq!(found, warned, "{what}");
     }
 }
 

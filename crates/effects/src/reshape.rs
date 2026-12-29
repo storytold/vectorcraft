@@ -3302,25 +3302,31 @@ pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) 
 }
 
 /// [`outline_art`] for the canvas, which draws the art's members with their own effects. In the art of a
-/// symbol instance that neither reshapes nor recolors it, type whose own effects place an image of it
-/// ([`places_own_image`]), or whose inline graphics hold an object that does, stays live when its painted
-/// fills and strokes have no visible geometry or raster effects. The Transform effects then move that
-/// image, as in a group. Clipping paths are outlined.
+/// symbol instance, blend, repeat or Intertwine group that does not reshape it, type whose own effects
+/// place an image of it ([`places_own_image`]), or whose inline graphics hold an object that does, stays
+/// live when its painted fills and strokes have no visible geometry or raster effects. The Transform
+/// effects then move that image, as in a group, and color adjustments around it recolor the type. Type
+/// with inline graphics in recolored art is outlined, and so are clipping paths and the type that an
+/// envelope bends or a Repeater's boundary distorts.
 pub fn canvas_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     let _painted = PaintedType::enter(n);
     let to = if keeps_canvas_type(n) { ArtUse::Canvas } else { ArtUse::Plain };
     outline_art_with(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (to, OutlinePaint::Standard))
 }
 
-/// Does the canvas art of `n` keep type whose own effects place an image of it?
-fn keeps_canvas_type(n: &Node) -> bool {
+/// Does the canvas art of `n` keep type whose own effects place an image of it ([`canvas_art`])? The
+/// members of such a blend, repeat, Intertwine group or symbol instance draw as those of a group do.
+pub fn keeps_canvas_type(n: &Node) -> bool {
     let passes = |fx: &[Effect]| fx.iter().any(is_visible_row_effect);
-    matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && geometry_effects(n).is_empty()
-        && !crate::has_adjustment(n)
-        && n.projection().is_none()
-        && !active_fill(n).is_some_and(|f| passes(&f.effects))
-        && !active_stroke(n).is_some_and(|s| passes(&s.effects))
+    let keeps = match &n.kind {
+        NodeKind::SymbolInstance { .. } => {
+            !active_fill(n).is_some_and(|f| passes(&f.effects)) && !active_stroke(n).is_some_and(|s| passes(&s.effects))
+        }
+        NodeKind::Blend { .. } | NodeKind::Intertwine { .. } => true,
+        NodeKind::Repeat(r) => !r.distorted(),
+        _ => false,
+    };
+    keeps && geometry_effects(n).is_empty() && n.projection().is_none()
 }
 
 /// What the art that [`outline_art_with`] makes is for.
@@ -3646,7 +3652,8 @@ fn outlined_art(
     if reserve.is_some_and(|charge| !charge(0)) {
         return None;
     }
-    outline_type_in(paint_doc, &mut art, false, (to == ArtUse::Canvas, false));
+    let keep_images = if to == ArtUse::Canvas { KeepImages::All.under(n) } else { KeepImages::None };
+    outline_type_in(paint_doc, &mut art, false, (keep_images, false));
     // The boundary's effects are the ones that evaluating the art applies.
     drop(boundary);
     if matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
@@ -5608,13 +5615,38 @@ pub(crate) fn clip_bounds(doc: Option<&Document>, n: &Node) -> Option<Rect> {
 /// keep its shape mode. The swatches and patterns that
 /// live-effect plug-ins painting their pieces name are looked up in `doc`.
 pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping: bool) {
-    outline_type_in(doc, n, clipping, (false, false));
+    outline_type_in(doc, n, clipping, (KeepImages::None, false));
 }
 
 /// [`outline_nested_text`]. With `keep_marked_frames`, ordinary text members in painted art use
 /// [`marked_frame_art`].
 pub(crate) fn outline_nested_text_in(doc: Option<&Document>, n: &mut Node, clipping: bool, keep_marked_frames: bool) {
-    outline_type_in(doc, n, clipping, (false, keep_marked_frames));
+    outline_type_in(doc, n, clipping, (KeepImages::None, keep_marked_frames));
+}
+
+/// The type that [`outline_type_in`] keeps live when its own effects place an image of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeepImages {
+    None,
+    /// Type without inline graphics: an adjustment around live type does not recolor its graphics.
+    Recolored,
+    All,
+}
+
+impl KeepImages {
+    /// What is kept in the art of `n`, a member of art with this setting.
+    fn under(self, n: &Node) -> Self {
+        if self == Self::All && crate::has_adjustment(n) { Self::Recolored } else { self }
+    }
+
+    /// Can type `n` stay live?
+    fn keeps(self, n: &Node) -> bool {
+        match self {
+            Self::None => false,
+            Self::Recolored => !matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())),
+            Self::All => true,
+        }
+    }
 }
 
 /// [`outline_nested_text_in`]. Where members supply shapes, their unpainted type frames and Crop Marks
@@ -5622,9 +5654,9 @@ pub(crate) fn outline_nested_text_in(doc: Option<&Document>, n: &mut Node, clipp
 /// under a Pathfinder or 3D effect, and under an object with a fill or stroke of its own.
 /// With `keep_images`, type whose own effects place an image of it
 /// ([`places_own_image`]), or whose inline graphics hold an object that does ([`inlines_place_images`]),
-/// stays live outside clipping paths and groups with color adjustments, provided its painted fills and
-/// strokes have no visible geometry or raster effects.
-fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_images, keep_marked_frames): (bool, bool)) {
+/// stays live outside clipping paths, provided its painted fills and strokes have no visible geometry or
+/// raster effects. In art with color adjustments, type with inline graphics is outlined.
+fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_images, keep_marked_frames): (KeepImages, bool)) {
     let takes_shapes = clipping
         || PathShapes::on()
         || crate::group::has_pathfinder(n)
@@ -5641,10 +5673,11 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_i
     let Some(ch) = n.children_mut() else { return };
     for (i, c) in ch.iter_mut().enumerate() {
         let clipping = clipping || Some(i) == clip;
+        let kept = keep_images.under(c);
         let art = match &c.kind {
             NodeKind::Text(_) if clipping => clipping_text_outline(c),
             NodeKind::Text(_)
-                if keep_images
+                if kept.keeps(c)
                     && !c.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(is_visible_row_effect))
                     && (places_own_image(c) || inlines_place_images(doc, c)) =>
             {
@@ -5660,8 +5693,7 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_i
             *c = Arc::new(o);
         } else if c.children().is_some() {
             let _later = later_effects_of(c);
-            let keep_images = keep_images && !crate::has_adjustment(c);
-            outline_type_in(doc, Arc::make_mut(c), clipping, (keep_images, keep_marked_frames));
+            outline_type_in(doc, Arc::make_mut(c), clipping, (kept, keep_marked_frames));
         }
         // The art of an object in an Intertwine group is raised where the object is.
         if raised.is_some() || !tiers.is_empty() {
@@ -6060,9 +6092,10 @@ pub fn instance_as_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Nod
 }
 
 /// The art of a symbol instance with effects, with its outer raster effects and attributes for measurement.
-/// Type that places its own image stays live in [`canvas_art`]; reshaped art outlines it.
+/// Type that places its own image stays live in [`canvas_art`]; reshaped art outlines it. `None` for
+/// other kinds of objects.
 pub fn instance_as_drawn(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
-    if keeps_canvas_type(n) && !has_transform_art(n) {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) && keeps_canvas_type(n) && !has_transform_art(n) {
         canvas_art(doc, n, symbol_art).map(|art| with_attributes(dressed(art, n), n))
     } else {
         instance_as_art(doc, n, symbol_art)
