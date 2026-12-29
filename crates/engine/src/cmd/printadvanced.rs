@@ -18,8 +18,8 @@ use vectorcraft_doc::marks::outset;
 use vectorcraft_doc::overprint::{DiscardWhite, any_overprints, clear_overprints, darken_overprints};
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
-    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes,
-    TextObject, live,
+    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
+    SymbolBoxes, TextObject, live,
 };
 use vectorcraft_eps::Level;
 use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
@@ -879,13 +879,14 @@ impl<'a> CharacterOutlines<'a> {
             self.check_outline_depth(clip, depth, inline_depth)?;
         }
         let _shapes = effects::TypeOnOnePath::in_members_of(node);
-        let mut outline = |child: &mut Arc<Node>| {
+        let outline = |child: &mut Arc<Node>| {
             if paints(child) { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
         };
         // What the clipping type paints takes no effects of an instance around it, also as separate art. The
         // other parts are the members of the group.
+        let members: HashSet<_> = clip.and_then(|_| node.children()).into_iter().flatten().map(Arc::as_ptr).collect();
         let outline_part = |part: &mut Arc<Node>| -> Result<()> {
-            let member = node.children().into_iter().flatten().any(|c| Arc::ptr_eq(c, part));
+            let member = members.contains(&Arc::as_ptr(part));
             outline(part)?;
             if !member {
                 effects::mark_clip_paint(Arc::make_mut(part));
@@ -934,13 +935,13 @@ impl<'a> CharacterOutlines<'a> {
         if turn != 0.0 {
             placed.turn_boxes(turn);
         }
-        let clip_groups = |root: &Node| -> HashSet<_> {
-            paths
-                .iter()
-                .filter_map(|path| path.iter().try_fold(root, |node, &i| Some(node.children()?.get(i)?.as_ref())))
-                .map(std::ptr::from_ref)
-                .collect()
-        };
+        // Outlining and the members' effects can move these groups to another place in the art.
+        let sliced: HashSet<NodeId> = paths
+            .iter()
+            .filter_map(|path| path.iter().try_fold(&placed, |node, &i| Some(node.children()?.get(i)?.as_ref())))
+            .map(|group| group.id)
+            .collect();
+        let clip_groups = |root: &Node| slice_groups(root, &sliced);
         let mut placed = Arc::new(placed);
         let on_plane = drawn_projection(node).is_some() && !depth.leaves_flat();
         // Before a plane takes the art, the effects of its members run on it without the effects that the
@@ -959,9 +960,7 @@ impl<'a> CharacterOutlines<'a> {
         let rows = self.with_row_transfer(depth, inline_depth, |reserve, outline| {
             self.row_effects.transfer_instance(node, Arc::make_mut(&mut placed), reserve, outline, &groups)
         })?;
-        // The transfer can leave type in the live art that it evaluates. Resolve identities after the
-        // placement's mutations. A clipping text split can shift child indices while keeping the original
-        // Arc of each child it visits.
+        // The transfer can leave type in the live art that it evaluates, and it can copy these groups.
         let groups = clip_groups(&placed);
         self.outline_placed(node, &mut placed, &groups, depth, inline_depth, &rows)?;
         if on_plane && !members_first {
@@ -1036,6 +1035,24 @@ impl<'a> CharacterOutlines<'a> {
         *placed = art.ok_or_else(|| self.row_effect_error())?;
         Ok(())
     }
+}
+
+/// The groups in `root` that enclose the 9-slice cells of the objects with the ids `sliced`: every member of
+/// one is a clip group, and the clip group has no id of its own.
+fn slice_groups(root: &Node, sliced: &HashSet<NodeId>) -> HashSet<*const Node> {
+    let mut found = HashSet::new();
+    let mut pending = if sliced.is_empty() { vec![] } else { vec![root] };
+    while let Some(node) = pending.pop() {
+        let Some(children) = node.children() else { continue };
+        let encloses_cells = sliced.contains(&node.id) && !children.is_empty() && children.iter().all(|c| c.clips() && c.id == NodeId(0));
+        if encloses_cells {
+            // The copies in the cells have the id of the object too.
+            found.insert(std::ptr::from_ref(node));
+        } else {
+            pending.extend(children.iter().map(Arc::as_ref));
+        }
+    }
+    found
 }
 
 /// The projection that the art of `node` is drawn through. `None` for an object with a 3D effect, which draws

@@ -899,6 +899,47 @@ fn simulated_character_outlines_skip_unneeded_slice_depth() {
     });
 }
 
+/// Print separates clipping type into its region and its paint, so the members after it are one place further on
+/// when an instance in perspective adds the effect of its fill to them. The drawing levels of the 9-slice cells
+/// still count for the sliced type only, and not for the group before it, whose type is past the drawing depth.
+#[test]
+fn simulated_character_outlines_count_slice_depth_for_the_sliced_member_on_a_plane() {
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+
+    with_deep_stack(|| {
+        let mut doc = Document::new(300.0, 100.0);
+        let across = Affine::translate((100.0, 160.0)) * Affine::scale(5.0);
+        let mut mask = text(&mut doc, true, &[]);
+        mask.transform(across, true);
+        let deep = text(&mut doc, true, &[]);
+        let mut beside = Node::group(doc.alloc_id(), vec![Arc::new(deep)]);
+        beside.name = Some("Beside".into());
+        let mut crossing = text(&mut doc, false, &[]);
+        crossing.name = Some("Across guides".into());
+        crossing.transform(across, true);
+        let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(beside), Arc::new(crossing)]);
+        clip.set_clips(true);
+        define(&mut doc, "Mixed", clip);
+        doc.set_symbol_nine_slice("Mixed", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let mut sliced = instance(&mut doc, "Sliced", "Mixed", Affine::scale_non_uniform(2.0, 1.5));
+        sliced.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+        let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &json!({})).unwrap();
+        sliced.appearance.fill_mut().unwrap().effects.push(shadow);
+        attach_projection(&mut sliced, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]).to_array());
+        // The members of the clip group are at the last drawing level.
+        let art = nested_instances(&mut doc, sliced, MAX_DRAWN_DEPTH - 4);
+        insert(&mut doc, art);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert!(named(&doc.layers[0], "Beside").is_some());
+        let mut sliced = false;
+        doc.layers[0].walk(&mut |node| {
+            sliced |= node.name.as_deref() == Some("Across guides") && node.children().is_some_and(|cells| cells.iter().any(|cell| cell.clips()));
+        });
+        assert!(sliced, "the group around the cells keeps the name of the type");
+    });
+}
+
 #[test]
 fn simulated_character_outlines_ignore_inline_already_beyond_slice_depth() {
     use vectorcraft_color::BlendMode;

@@ -709,11 +709,13 @@ type PrintOutliner<'a> = &'a dyn Fn(&Node, usize, usize, bool) -> Option<Node>;
 pub struct InstanceEffectTransfer<'a> {
     symbols: &'a SymbolBoxes<'a>,
     recursive: RefCell<HashMap<String, HashMap<String, bool>>>,
+    /// The answers of [`Self::shows_a_symbol_in_itself`].
+    in_itself: RefCell<HashMap<String, bool>>,
 }
 
 impl<'a> InstanceEffectTransfer<'a> {
     pub fn new(symbols: &'a SymbolBoxes<'a>) -> Self {
-        Self { symbols, recursive: RefCell::new(HashMap::new()) }
+        Self { symbols, recursive: RefCell::new(HashMap::new()), in_itself: RefCell::new(HashMap::new()) }
     }
 
     /// Transfer an instance's active effects using the print artwork budget.
@@ -757,40 +759,58 @@ impl<'a> InstanceEffectTransfer<'a> {
     /// Does the symbol named `symbol`, or one that its art shows at any depth, show itself again? Those
     /// instances take no effects from the instance around them. `None` once `reserve` refuses.
     pub fn shows_a_symbol_in_itself(&self, symbol: &str, reserve: &dyn Fn(usize) -> bool) -> Option<bool> {
-        let shown = |name: &str| {
-            let mut names = vec![];
-            if let Some(definition) = self.symbols.symbol(name) {
-                definition.art.walk(&mut |node| {
-                    if let NodeKind::SymbolInstance { symbol, .. } = &node.kind {
-                        names.push(symbol.clone());
-                    }
-                });
-            }
-            names
-        };
+        let known = |name: &str| self.in_itself.borrow().get(name).copied();
+        if let Some(found) = known(symbol) {
+            return Some(found);
+        }
         // Each symbol is looked into once: `open` holds those on the way to the current one.
-        let mut stack = vec![(symbol.to_string(), shown(symbol))];
-        let (mut open, mut done) = (HashSet::from([symbol.to_string()]), HashSet::new());
+        let mut stack = vec![(symbol.to_string(), self.symbols_shown_in(symbol, reserve)?)];
+        let mut open = HashSet::from([symbol.to_string()]);
         while let Some((name, pending)) = stack.last_mut() {
             if !reserve(0) {
                 return None;
             }
-            match pending.pop() {
-                Some(next) if open.contains(&next) => return Some(true),
-                Some(next) if done.contains(&next) => {}
-                Some(next) => {
-                    let names = shown(&next);
+            let Some(next) = pending.pop() else {
+                open.remove(name.as_str());
+                self.in_itself.borrow_mut().insert(std::mem::take(name), false);
+                stack.pop();
+                continue;
+            };
+            let found = if open.contains(&next) { Some(true) } else { known(&next) };
+            match found {
+                Some(true) => {
+                    // Each open symbol shows the next one of them, and the last shows the one that was found.
+                    self.in_itself.borrow_mut().extend(open.into_iter().map(|name| (name, true)));
+                    return Some(true);
+                }
+                Some(false) => {}
+                None => {
+                    let names = self.symbols_shown_in(&next, reserve)?;
                     open.insert(next.clone());
                     stack.push((next, names));
-                }
-                None => {
-                    open.remove(name.as_str());
-                    done.insert(std::mem::take(name));
-                    stack.pop();
                 }
             }
         }
         Some(false)
+    }
+
+    /// The names of the symbols whose instances are in the art of the symbol named `name`. `None` once `reserve`
+    /// refuses.
+    fn symbols_shown_in(&self, name: &str, reserve: ReserveArtwork<'_>) -> Option<Vec<String>> {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        let mut names = vec![];
+        let Some(definition) = self.symbols.symbol(name) else { return Some(names) };
+        let walked = definition.art.try_walk(&mut |node| {
+            if !reserve(0) {
+                return Break(());
+            }
+            if let NodeKind::SymbolInstance { symbol, .. } = &node.kind {
+                names.push(symbol.clone());
+            }
+            Continue(())
+        });
+        walked.is_continue().then_some(names)
     }
 
     fn print_transfer<'b>(&'b self, reserve: ReserveArtwork<'b>, outline: PrintOutliner<'b>) -> RowTransfer<'b> {
