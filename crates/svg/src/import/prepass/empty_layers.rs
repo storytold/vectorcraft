@@ -101,7 +101,7 @@ impl<'a, 'i> ClipReader<'a, 'i> {
             let clip = reader.css.own_as(n, "clip-path", |v| named.get(svgtypes::FuncIRI::from_str(v).ok()?.0).copied());
             let is_use = n.tag_name().name() == "use";
             let shown = if is_use { shown_by_use(n, &ids) } else { None };
-            let needs: Vec<XNode> = n.children().filter(|c| !is_use && is_part(c)).chain(clip).chain(shown).collect();
+            let needs: Vec<XNode> = n.children().filter(|c| !is_use && is_given(c)).chain(clip).chain(shown).collect();
             if needs.is_empty() {
                 ready.push(n);
             }
@@ -157,18 +157,20 @@ impl<'a, 'i> ClipReader<'a, 'i> {
         match n.tag_name().name() {
             _ if !is_drawn(n) => Look::LeftOut,
             "use" => self.looks.get(&n.id()).copied().unwrap_or(Look::Shows),
-            "path" | "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "line" | "image" | "text" => {
+            "path" | "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "line" | "image" | "text" | "flowRoot" => {
                 self.looks.get(&n.id()).copied().unwrap_or_else(|| self.look(n))
             }
-            // Import reads it as a text.
-            "flowRoot" if self.css.display_in_usvg(n) != "none" => Look::Shows,
             _ => Look::LeftOut,
         }
     }
 
     /// May `n` have a property that usvg makes a group for?
     fn has_group_look(&self, n: XNode) -> bool {
-        ["transform", "mix-blend-mode", "isolation"].iter().any(|name| self.css.own_as(n, name, |_| Some(())).is_some())
+        // A value that svgtypes can't read may be a CSS transform.
+        let moves = |v: &str| v.trim() != "none" && v.parse::<svgtypes::Transform>().ok() != Some(svgtypes::Transform::default());
+        self.css.own_as(n, "transform", |v| moves(v).then_some(())).is_some()
+            || self.css.own_as(n, "mix-blend-mode", |v| (v.trim() != "normal").then_some(())).is_some()
+            || self.css.own_as(n, "isolation", |v| (v.trim() != "auto").then_some(())).is_some()
     }
 }
 
@@ -183,10 +185,14 @@ fn first_ids<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode
     ids
 }
 
-/// The element that `<use>` `u` shows: one that usvg reads, or a `<flowRoot>`, which import reads as a
-/// text. `ids` are the [`first_ids`].
+/// Does usvg read `n`? Import gives it a `<flowRoot>` as a text.
+fn is_given(n: &XNode) -> bool {
+    is_part(n) || is_drawn(*n) && n.tag_name().name() == "flowRoot"
+}
+
+/// The element that `<use>` `u` shows. `ids` are the [`first_ids`].
 fn shown_by_use<'a, 'i>(u: XNode<'a, 'i>, ids: &HashMap<&'a str, XNode<'a, 'i>>) -> Option<XNode<'a, 'i>> {
-    link_target(u, ids).filter(|shown| *shown != u && (is_part(shown) || shown.tag_name().name() == "flowRoot"))
+    link_target(u, ids).filter(|shown| *shown != u && is_given(shown))
 }
 
 /// What usvg leaves out of its tree, with all it holds.
@@ -199,14 +205,10 @@ struct LeftOut<'a> {
 
 impl LeftOut<'_> {
     /// An undisplayed `<svg>` or `<switch>` clipped to nothing is not in it: the `<g>` around it that keeps
-    /// it hidden ([`hidden_objects`](super::hidden_objects)) has no clip path. Nor is a clipped `<flowRoot>`,
-    /// which import reads without its clip path.
+    /// it hidden ([`hidden_objects`](super::hidden_objects)) has no clip path.
     fn holds(&self, n: XNode, css: &css::Styles) -> bool {
-        let loses_clip = || match n.tag_name().name() {
-            "svg" | "switch" => css.display_in_usvg(n) == "none",
-            name => name == "flowRoot",
-        };
-        self.unread.contains(&n.id()) || is_clipped_by(n, self.clips, css) && !loses_clip()
+        let is_wrapped = || matches!(n.tag_name().name(), "svg" | "switch") && css.display_in_usvg(n) == "none";
+        self.unread.contains(&n.id()) || is_clipped_by(n, self.clips, css) && !is_wrapped()
     }
 }
 

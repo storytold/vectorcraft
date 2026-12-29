@@ -447,7 +447,7 @@ fn a_layer_is_empty_when_nothing_shows_through_chains_of_clip_paths_and_uses() {
 }
 
 /// Art that isn't drawn beside a layer that shows nothing leaves the layer in its place: another child of
-/// a `<switch>`, art whose conditions don't hold and a `<use>` that links to nothing.
+/// a `<switch>`, art whose conditions don't hold, a `<use>` that links to nothing and art clipped to nothing.
 #[test]
 fn a_layer_that_shows_nothing_stays_beside_art_that_is_not_drawn() {
     let layers = r##"<g id="First"><rect width="10" height="10"/></g><g id="Art" clip-path="url(#Open)"><rect width="10" height="10"/></g>"##;
@@ -457,6 +457,9 @@ fn a_layer_that_shows_nothing_stays_beside_art_that_is_not_drawn() {
         format!(r#"<switch><g requiredExtensions="urn:none">{shape}</g><g>{layers}</g><g>{shape}</g></switch>"#),
         format!(r#"{layers}<rect width="10" height="10" requiredExtensions="urn:none"/>"#),
         format!(r##"{layers}<use href="#Gone"/>"##),
+        format!(
+            r##"{layers}<clipPath id="Flat"><path d="" transform="translate(0 0)"/></clipPath><rect width="10" height="10" clip-path="url(#Flat)"/>"##
+        ),
     ] {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/></defs>{body}</svg>"#);
         let doc = import(&svg).unwrap();
