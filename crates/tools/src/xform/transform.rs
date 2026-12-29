@@ -775,13 +775,10 @@ impl Tool for TransformTool {
                 let axis_end = self.drag.filter(|d| d.began && d.draws_axis).map(|_| self.snap_drag(cx, p, copy).0);
                 // Other transforms keep their last drag position. If Alt changed at release,
                 // snap that sample again with the targets for the transform being committed.
-                let copy_sample = self
-                    .drag
-                    .filter(|d| d.transforming() && !d.draws_axis && copy != d.copies && self.copy_snap.is_some())
-                    .map(|d| {
-                        let (point, _, hit) = self.snap_drag(cx, d.start + d.moved, copy);
-                        (point, hit)
-                    });
+                let copy_sample = self.drag.filter(|d| d.transforming() && !d.draws_axis && copy != d.copies && self.copy_snap.is_some()).map(|d| {
+                    let (point, _, hit) = self.snap_drag(cx, d.start + d.moved, copy);
+                    (point, hit)
+                });
                 // The levels end with the drag, but its release may work out the turn again.
                 let (level, copy_level) = (self.level.take(), self.copy_level.take());
                 let Some(mut d) = self.end_drag() else { return vec![] };

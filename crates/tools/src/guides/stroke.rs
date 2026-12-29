@@ -124,12 +124,8 @@ impl StrokeTargets {
         }
         nearby.sort_unstable_by(order);
         let mut out = StrokeOutlines::default();
-        let mut work = Work {
-            expansion: MAX_EXPANSION,
-            profile_curves: MAX_PROFILE_CURVES,
-            boundary: MAX_BOUNDARY_WORK,
-            large_boundary_available: true,
-        };
+        let mut work =
+            Work { expansion: MAX_EXPANSION, profile_curves: MAX_PROFILE_CURVES, boundary: MAX_BOUNDARY_WORK, large_boundary_available: true };
         for (_, _, candidate) in nearby {
             if out.segments.len() == MAX_TARGET_SEGMENTS || work.expansion == 0 || work.boundary == 0 {
                 break;
@@ -408,12 +404,8 @@ mod tests {
         }
         let appearance = Appearance::default_art();
         let stroke = appearance.stroke().unwrap();
-        let mut work = Work {
-            expansion: MAX_EXPANSION,
-            profile_curves: MAX_PROFILE_CURVES,
-            boundary: MAX_BOUNDARY_WORK,
-            large_boundary_available: true,
-        };
+        let mut work =
+            Work { expansion: MAX_EXPANSION, profile_curves: MAX_PROFILE_CURVES, boundary: MAX_BOUNDARY_WORK, large_boundary_available: true };
         assert!(charge_outline(&line, stroke, &mut work));
         assert_eq!(work.expansion, MAX_EXPANSION - line.elements().len() - 32 * 512);
         let band_size = line_outline(&line, stroke, stroke.width, OUTLINE_TOL).elements().len();

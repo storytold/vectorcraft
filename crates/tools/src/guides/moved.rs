@@ -448,9 +448,7 @@ impl Targets {
         let tol = search.tol;
         if let Some(c) = onto {
             let p = c.point + d;
-            return self
-                .snap_held_onto_path(p, r, tol, rulers)
-                .map(|(q, guides)| LandedArt { shift: q - p, guides, anchor: AnchorContact::Path(q) });
+            return self.snap_held_onto_path(p, r, tol, rulers).map(|(q, guides)| LandedArt { shift: q - p, guides, anchor: AnchorContact::Path(q) });
         }
         let c = under?;
         let mut way = c.point - c.on;

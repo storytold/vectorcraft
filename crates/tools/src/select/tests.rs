@@ -6697,13 +6697,8 @@ fn a_stroke_entering_the_view_can_snap_a_move_already_in_progress() {
 
     let (mut selection, paint) = (Selection::default(), paint());
     selection.add(moving);
-    let screen = crate::ScreenFrame {
-        origin: Point::ZERO,
-        right: Vec2::new(1.0, 0.0),
-        down: Vec2::new(0.0, 1.0),
-        size: (400.0, 400.0),
-        bars: (0.0, 0.0),
-    };
+    let screen =
+        crate::ScreenFrame { origin: Point::ZERO, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (400.0, 400.0), bars: (0.0, 0.0) };
     let cx = ToolContext {
         screen: Some(screen),
         snap_to_stroke_edges: true,
