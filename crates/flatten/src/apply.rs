@@ -989,8 +989,9 @@ fn plan_keeping(
         // The objects under the group show in the document, and art that is not flattened can lie over
         // them there. The flat art covers only what replaces the group.
         let stays = if o.in_layers { under.len() } else { stays };
-        let by_alpha = g.iter().map(|&i| knocks_out_by_alpha(&plain[i])).fold((false, true), |(any, all), (a, b)| (any || a, all && b));
-        let under_shown = under.iter().copied().filter(|&i| drawn_under(i) && !(o.in_layers && removes(src, roots[i], top, by_alpha)));
+        let over: Vec<(NodeId, &Node)> = g.iter().map(|&i| (roots[i], &plain[i])).collect();
+        let mut known = HashMap::new();
+        let under_shown = under.iter().copied().filter(|&i| drawn_under(i) && !(o.in_layers && removes(src, roots[i], top, &over, &mut known)));
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
         // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
@@ -2159,20 +2160,36 @@ fn knocks_out_by_alpha(n: &Node) -> (bool, bool) {
     (by_alpha > 0, by_alpha > 0 && by_alpha == elements.len())
 }
 
-/// Whether the art of objects over object `id` of `src`, the topmost of which is `top`, removes it from
-/// under them: a knockout page or group is around them all. `by_alpha` tells whether any of those objects,
-/// and whether all, hide it only as far as they paint ([`knocks_out_by_alpha`]).
-fn removes(src: &Document, id: NodeId, top: Option<NodeId>, by_alpha: (bool, bool)) -> bool {
+/// [`knocks_out_by_alpha`] for object `id` of `src`, drawn as `art`, among the elements of the knockout
+/// group that holds the `depth` outermost layers and groups around it. A layer or group below those that
+/// is one element hides what is below it as far as the art in it paints.
+fn hides_by_alpha(src: &Document, id: NodeId, depth: usize, art: &Node) -> (bool, bool) {
+    match own_layers(src, id, None).into_iter().skip(depth).find(|a| !a.passes_knockout_through()) {
+        Some(a) => {
+            let as_painted = a.opacity >= 1.0 && a.blend == BlendMode::Normal && !masked(a) && !reads_backdrop(art);
+            (true, a.knockout_shape || as_painted)
+        }
+        None => knocks_out_by_alpha(art),
+    }
+}
+
+/// Whether the art of the objects `over` object `id` of `src`, the topmost of which is `top`, removes it
+/// from under them: a knockout page or group is around them all, and they hide it whole
+/// ([`hides_by_alpha`]). `known` keeps the answer for each innermost layer or group around both.
+fn removes(src: &Document, id: NodeId, top: Option<NodeId>, over: &[(NodeId, &Node)], known: &mut HashMap<Option<NodeId>, bool>) -> bool {
     let own = own_layers(src, id, top).len();
     let all = own_layers(src, id, None);
-    let shared: Vec<&Node> = all.iter().copied().take(all.len().saturating_sub(own)).collect();
-    if !shared.iter().fold(src.page_knockout, |knockout, a| a.knocks_out(knockout)) {
-        return false;
-    }
-    // Elements of the page knock each other out in the flat art. The objects in another knockout group
-    // that stay are in a group apart there ([`in_containers`]).
-    let on_page = shared.iter().all(|a| a.passes_knockout_through());
-    if on_page { !by_alpha.0 } else { !by_alpha.1 }
+    let shared = &all[..all.len().saturating_sub(own)];
+    *known.entry(shared.last().map(|a| a.id)).or_insert_with(|| {
+        if !shared.iter().fold(src.page_knockout, |knockout, a| a.knocks_out(knockout)) {
+            return false;
+        }
+        let mut by_alpha = over.iter().map(|&(id, art)| hides_by_alpha(src, id, shared.len(), art));
+        // Elements of the page knock each other out in the flat art. The objects in another knockout group
+        // that stay are in a group apart there ([`in_containers`]).
+        let on_page = shared.iter().all(|a| a.passes_knockout_through());
+        if on_page { !by_alpha.any(|(any, _)| any) } else { !by_alpha.all(|(_, all)| all) }
+    })
 }
 
 /// An object that flattens on a knockout page or in a knockout group, and what it is in.
