@@ -1918,6 +1918,7 @@ impl Builder<'_> {
                 overprint: g.look.overprint_stroke,
                 glyph: glyph_run(&o.glyph, o.m, drawn, g.opacity, o.ctm, o.overprint, o.text),
                 actual: Some(SpanGlyphId(g.glyph)),
+                operator: None,
                 apart: false,
                 first: (0, 0),
             };
