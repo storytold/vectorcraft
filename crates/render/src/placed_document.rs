@@ -2338,6 +2338,7 @@ impl Renderer {
                 ctx.set_transform(m);
                 ctx.set_paint_transform(Affine::scale_non_uniform(sx, sy));
                 ctx.fill_rect(&kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1));
+                self.count_image(ctx, m, &rect);
                 ctx.reset_paint_transform();
             }
             None => {

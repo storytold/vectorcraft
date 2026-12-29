@@ -300,7 +300,7 @@ impl Renderer {
                 ctx.set_fill_rule(fill_rule(rule));
             }
             ctx.push_layer(clip.map(|(p, _)| p), Some(blend_mode(c.blend)), Some(opacity), None, None);
-            draw_pixmap(ctx, Arc::new(content), (f64::from(r.x), f64::from(r.y)));
+            self.draw_picture(ctx, Arc::new(content), (f64::from(r.x), f64::from(r.y)));
             ctx.pop_layer();
             self.offscreen_live = self.offscreen_live.saturating_sub(art_cost);
         } else {
@@ -319,7 +319,7 @@ impl Renderer {
             ctx.set_fill_rule(fill_rule(rule));
         }
         ctx.push_layer(clip.map(|(p, _)| p), Some(blend_mode(Blend::Normal)), Some(opacity), None, None);
-        draw_pixmap(ctx, Arc::new(painted), (f64::from(r.x), f64::from(r.y)));
+        self.draw_picture(ctx, Arc::new(painted), (f64::from(r.x), f64::from(r.y)));
         ctx.pop_layer();
         self.offscreen_live = self.offscreen_live.saturating_sub(coverage_cost);
     }
@@ -397,7 +397,7 @@ impl Renderer {
                 if mask.is_some() {
                     let mut black = Pixmap::new(r.w, r.h);
                     black.data_mut().iter_mut().for_each(|p| p.a = 255);
-                    draw_pixmap(ctx, Arc::new(masked(black)), at);
+                    self.draw_picture(ctx, Arc::new(masked(black)), at);
                 } else {
                     ctx.set_transform(Affine::IDENTITY);
                     ctx.set_paint(peniko::Color::BLACK);
@@ -410,7 +410,7 @@ impl Renderer {
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
                 push(ctx, BlendMode::new(Mix::Normal, Compose::SrcOver));
-                draw_pixmap(ctx, Arc::new(masked(content)), at);
+                self.draw_picture(ctx, Arc::new(masked(content)), at);
                 ctx.pop_layer();
             }
             // A blend mode applies to the group as an object of its own: take the backdrop's share
@@ -418,11 +418,11 @@ impl Renderer {
             Some(b) => {
                 let alone = self.drawing_again(made, |s| s.offscreen(r, &sub, None, draw));
                 push(ctx, blend_mode(blend));
-                draw_pixmap(ctx, Arc::new(masked(remove_backdrop(content, &alone, &b))), at);
+                self.draw_picture(ctx, Arc::new(masked(remove_backdrop(content, &alone, &b))), at);
             }
             None => {
                 push(ctx, blend_mode(blend));
-                draw_pixmap(ctx, Arc::new(masked(content)), at);
+                self.draw_picture(ctx, Arc::new(masked(content)), at);
             }
         }
         ctx.pop_layer();
@@ -438,7 +438,7 @@ impl Renderer {
         let settings = self.context_raster();
         let all = self.finish(ctx, settings);
         ctx.reset();
-        self.queued = 0;
+        self.queued = Default::default();
         let crop = if (r.x, r.y, r.w, r.h) == (0, 0, all.width(), all.height()) { None } else { Some(Arc::new(cropped(&all, r))) };
         let all = Arc::new(all);
         // With 8-bit compositing, rendering over the picture gives the pixels that drawing it back
@@ -672,7 +672,7 @@ impl Renderer {
         let shape = self.drawing_again(made, |s| s.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver)));
         ctx.set_transform(Affine::IDENTITY);
         ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
-        draw_pixmap(ctx, Arc::new(inside_shape(over, &shape, &below)), (r.x as f64, r.y as f64));
+        self.draw_picture(ctx, Arc::new(inside_shape(over, &shape, &below)), (r.x as f64, r.y as f64));
         ctx.pop_layer();
     }
 
@@ -690,7 +690,7 @@ impl Renderer {
         let own = self.offscreen(r, &sub, None, &mut |s, cx, fr| s.draw_apart(cx, fr, c));
         ctx.set_transform(Affine::IDENTITY);
         ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
-        draw_pixmap(ctx, Arc::new(own), (r.x as f64, r.y as f64));
+        self.draw_picture(ctx, Arc::new(own), (r.x as f64, r.y as f64));
         ctx.pop_layer();
     }
 
@@ -760,27 +760,27 @@ impl Renderer {
             None => (Some(shape.clone()), opacity),
             Some(m) => (self.object_mask_values(&sub, m, r.w, r.h).map(|v| Arc::new(apply_mask(Pixmap::clone(&shape), &v))), opacity),
         };
-        let layer = |ctx: &mut RenderContext, mode: BlendMode, opacity: f32, pm: Arc<Pixmap>, at: (f64, f64)| {
+        let layer = |s: &mut Self, ctx: &mut RenderContext, mode: BlendMode, opacity: f32, pm: Arc<Pixmap>, at: (f64, f64)| {
             ctx.set_transform(Affine::IDENTITY);
             ctx.push_layer(None, Some(mode), Some(opacity), None, None);
-            draw_pixmap(ctx, pm, at);
+            s.draw_picture(ctx, pm, at);
             ctx.pop_layer();
         };
         let at = (r.x as f64, r.y as f64);
-        layer(ctx, BlendMode::new(Mix::Normal, Compose::DestOut), 1.0, shape.clone(), at);
+        layer(self, ctx, BlendMode::new(Mix::Normal, Compose::DestOut), 1.0, shape.clone(), at);
         let plus = BlendMode::new(Mix::Normal, Compose::Plus);
         match (backdrop, own) {
             (Some(b), own) => {
                 let whole = (r.x, r.y, r.w, r.h) == (0, 0, b.width(), b.height());
                 let below = if whole { b.clone() } else { Arc::new(cropped(b, r)) };
-                let over = self.offscreen(r, &sub, Some(below.clone()), &mut |_, cx, _| {
+                let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, _| {
                     if let Some(own) = &own {
-                        layer(cx, blend_mode(blend), opacity, own.clone(), (0.0, 0.0));
+                        layer(s, cx, blend_mode(blend), opacity, own.clone(), (0.0, 0.0));
                     }
                 });
-                layer(ctx, plus, 1.0, Arc::new(inside_shape(over, &shape, &below)), at);
+                layer(self, ctx, plus, 1.0, Arc::new(inside_shape(over, &shape, &below)), at);
             }
-            (None, Some(own)) => layer(ctx, plus, opacity, own, at),
+            (None, Some(own)) => layer(self, ctx, plus, opacity, own, at),
             (None, None) => {}
         }
         self.offscreen_live = self.offscreen_live.saturating_sub(cost);
