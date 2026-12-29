@@ -195,8 +195,7 @@ impl Writer<'_> {
         let mut unpainted_clips = HashSet::new();
         self.doc.walk(|n| {
             if let Some(clip) = n.clipping_path().filter(|clip| clip.name.is_some()) {
-                let paint = super::nodes::written_clip_paint(clip);
-                if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
+                if !self.clip_regions.paints(clip) {
                     unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));
                 }
             }

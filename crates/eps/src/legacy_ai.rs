@@ -1044,7 +1044,7 @@ fn add_runs(n: &Node, sketched: &Sketched, left_out: LeftOut, runs: &mut Vec<boo
             }
             let paints = |items: &[AppearanceItem]| items.iter().any(|i| i.visible() && !i.paint().is_none());
             let (below, above) = n.appearance.split_contents();
-            let clip_paint = clip.map(|clip| clip.clip_paint());
+            let clip_paint = clip.map(|clip| vectorcraft_effects::shown_clip_paint(clip));
             if paints(below) || clip_paint.as_ref().is_some_and(|p| p.background.is_some() || p.fill.is_some()) {
                 add(runs, &[false]);
             }
@@ -1068,7 +1068,7 @@ fn without_paint(clip: &Node) -> Option<Node> {
     if bare.appearance.effects.is_empty() && bare.appearance.items.iter().all(|i| i.effects().is_empty()) {
         bare.appearance.items.clear();
     }
-    let paint = bare.clip_paint();
+    let paint = vectorcraft_effects::shown_clip_paint(&bare);
     (paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none()).then_some(bare)
 }
 
@@ -1275,7 +1275,7 @@ fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clip
             // The fills and strokes of a clipping group draw in the region it clips to, whatever it holds.
             let region_paints = clip.is_some() && paints();
             let clip_paints = || {
-                let paint = clip.filter(|clip| clip.opacity > 0.0).map(|clip| clip.clip_paint());
+                let paint = clip.filter(|clip| clip.opacity > 0.0).map(|clip| vectorcraft_effects::shown_clip_paint(clip));
                 paint.is_some_and(|p| p.background.is_some() || p.fill.is_some() || p.stroke.is_some())
             };
             (effects || paints() || n.is_compound_shape())
@@ -1577,7 +1577,7 @@ fn split_hidden(
         return false;
     }
     let mut lost = false;
-    let clip = n.clipping_path().filter(|c| c.opacity > 0.0).map(|c| c.clip_paint());
+    let clip = n.clipping_path().filter(|c| c.opacity > 0.0).map(|c| vectorcraft_effects::shown_clip_paint(c));
     *shown |= clip.as_ref().is_some_and(|p| p.background.is_some() || p.fill.is_some());
     let source = source_child(n);
     for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != source) {
