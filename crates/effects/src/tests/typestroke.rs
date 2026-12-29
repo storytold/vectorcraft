@@ -771,7 +771,7 @@ fn a_moved_group_with_own_paint_keeps_the_painted_contours_of_stroked_type() {
     for text in [crossed(true), stretched] {
         let art = evaluate_container(None, &grouped(text, vec![fill.clone()], moved())).unwrap();
         let own: Painted = art.children().unwrap().iter().filter(|c| c.id == NodeId(8)).flat_map(|c| painted_leaves(c)).collect();
-        assert_eq!(own, [own_fill.clone()]);
+        assert_eq!(own, std::slice::from_ref(&own_fill));
     }
 }
 
