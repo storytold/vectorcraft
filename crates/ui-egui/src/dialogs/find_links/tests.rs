@@ -499,6 +499,58 @@ fn the_links_panel_looks_for_the_selected_or_the_missing_files() {
 #[test]
 fn a_row_without_its_path_shows_the_files_found_for_its_objects() {
     let found = [json!({"name": "a.png", "path": "/elsewhere/a.png", "ids": [3], "files": [{"path": "/root/a.png"}]})];
-    assert_eq!(files_for(&found, &json!({"name": "a.png", "ids": [3]})), [json!({"path": "/root/a.png"})]);
-    assert!(files_for(&found, &json!({"name": "a.png", "ids": [4]})).is_empty());
+    let found = FoundFiles::new(&found);
+    assert_eq!(found.of(&json!({"name": "a.png", "ids": [3]})), [json!({"path": "/root/a.png"})]);
+    assert!(found.of(&json!({"name": "a.png", "ids": [4]})).is_empty());
+}
+
+/// Of the results with a row's ids, the first with its path or without a path is the row's.
+#[test]
+fn a_row_shows_the_files_of_the_first_result_it_matches() {
+    let result = |ids: Value, path: Value, file: &str| json!({"ids": ids, "path": path, "files": [{"path": file}]});
+    let found = [
+        result(json!([3]), json!("/a.png"), "a"),
+        result(json!([3]), json!("/b.png"), "b"),
+        result(json!([3]), json!("/a.png"), "a again"),
+        result(json!([3]), Value::Null, "no path"),
+        result(json!([3]), json!("/c.png"), "c"),
+        result(json!([4]), json!("/a.png"), "other ids"),
+    ];
+    let found = FoundFiles::new(&found);
+    let file = |ids: Value, path: Value| found.of(&json!({"ids": ids, "path": path})).first().map(|f| f["path"].clone());
+    assert_eq!(file(json!([3]), json!("/a.png")), Some(json!("a")));
+    assert_eq!(file(json!([3]), json!("/b.png")), Some(json!("b")));
+    assert_eq!(file(json!([3]), json!("/c.png")), Some(json!("no path")), "the result without a path comes first");
+    assert_eq!(file(json!([3]), json!("/d.png")), Some(json!("no path")));
+    assert_eq!(file(json!([3]), Value::Null), Some(json!("a")));
+    assert_eq!(file(json!([4]), json!("/b.png")), None);
+}
+
+/// A search's answer and a pass that draws the dialog each index the results once, however many
+/// files are missing.
+#[test]
+fn the_results_are_indexed_once_for_all_rows() {
+    let mut app = drive::app();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let rows = |file: bool| -> Vec<Value> {
+        let row = |i: usize| {
+            let mut row = json!({"name": format!("{i}.png"), "path": format!("/{i}.png"), "ids": [i]});
+            if file {
+                row["files"] = json!([{"path": format!("/found/{i}.png")}]);
+            }
+            row
+        };
+        (0..20).map(row).collect()
+    };
+    let mut fields = dialog(&app, rows(false), vec![], false).unwrap();
+    FOUND_ROWS_READ.set(0);
+    update(&mut fields, &json!({"state": "done", "links": rows(true)}));
+    assert_eq!(FOUND_ROWS_READ.get(), 20);
+    assert_eq!(fields["picks"][19], json!("/found/19.png"));
+    open(&mut app, fields).unwrap();
+    FOUND_ROWS_READ.set(0);
+    drive::frame(&mut app);
+    // A frame may draw the dialog in more than one pass.
+    let read = FOUND_ROWS_READ.get();
+    assert!((20..20 * 20).contains(&read), "{read} rows read");
 }

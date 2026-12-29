@@ -1206,7 +1206,9 @@ impl RetypeSearch {
                 let (pieces, others) = super::inks::split(Vec::from(pieces));
                 let super::Lookup { groups, wanted, near, .. } = super::Lookup::new(&pieces, tolerance, at);
                 let index = build(&wanted, &near);
-                let (found, _) = super::match_pieces(&pieces, &groups, &[&index], tolerance, at, None, !others.is_empty());
+                let (mut found, ran_out) = super::match_pieces(&pieces, &groups, &[&index], tolerance, at, None, !others.is_empty());
+                // The command compares the outlines cut short again: only those that then match nothing are searched for.
+                super::match_cut_again(&pieces, &groups, &mut found, &ran_out.cut, &index, tolerance)?;
                 let outlines = pieces.iter().zip(found).filter(|(pc, _)| !pc.keeps_outline && pc.image.is_none());
                 (wanted, near, index, outlines.map(|(_, parts)| parts).collect::<Vec<_>>())
             }

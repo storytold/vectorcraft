@@ -19,14 +19,17 @@ use vectorcraft_trace as tr;
 
 use super::super::Result;
 use super::image::{Ink, InkEdges, MAX_ANCHORS, MAX_PARTS, Sampled, grouped, kept_parts, other_parts, outlines, reading_order, without_specks};
-use super::{MAX_PIECES, Piece, apply_retry, face_votes, is_spent, shared_face_matches, touching, traced_painted};
+use super::{MAX_PIECES, Piece, apply_retry, face_votes, is_spent, shared_face_matches, sort_near, touching, traced_painted};
 
 /// The share of its convex hull that a solid shape fills, at least. A bar, a disc and the counters of
 /// most letters fill more; a letter with one contour and a bend fills less.
 const SOLID: f64 = 0.9;
 
 /// The minimum height in traced pixels of a letter that shows lettering, including its dot or accent.
-const LEAST_HEIGHT: f64 = 6.0;
+pub(super) const LEAST_HEIGHT: f64 = 6.0;
+
+/// The letters outside a scanned area that tell whether the solid shapes of their group in it are lettering, at most.
+const MAX_AROUND: usize = 16;
 
 /// The box checks and outline elements that finding the part around each part of one image may take.
 const AROUND_WORK: usize = 100_000_000;
@@ -310,6 +313,23 @@ fn letters_inner(
     Ok(out)
 }
 
+/// The letters of `group`, a group of the other ink, to read for a scan of `area`: those centered in it. When
+/// all of those are solid shapes, as the I of TI is, which show no lettering by themselves, the closest
+/// letters around them, at most [`MAX_AROUND`], come after them: [`read`] judges the group by them and
+/// leaves them out.
+pub(super) fn in_area(group: Vec<BezPath>, area: Rect) -> Vec<BezPath> {
+    let (mut inside, around): (Vec<BezPath>, Vec<BezPath>) = group.into_iter().partition(|path| area.contains(path.bounding_box().center()));
+    if inside.iter().all(is_solid_shape)
+        && let Some(held) = inside.iter().map(|path| path.bounding_box()).reduce(|a, b| a.union(b))
+    {
+        let off = |path: &BezPath| path.bounding_box().center().distance_squared(held.center());
+        let mut around: Vec<(f64, BezPath)> = around.into_iter().map(|path| (off(&path), path)).collect();
+        around.sort_by(|a, b| a.0.total_cmp(&b.0));
+        inside.extend(around.into_iter().take(MAX_AROUND).map(|(_, path)| path));
+    }
+    inside
+}
+
 /// The pieces of group `group` of the letters in the other ink of image `n`, held by `parent`. They
 /// take their ids once the command has all its pieces ([`add`]).
 pub(super) fn pieces_of(
@@ -339,6 +359,37 @@ pub(super) fn pieces_of(
         .collect()
 }
 
+/// Whether `pc` is centered in `area`, when one is given.
+fn is_centered_in(pc: &Piece, area: Option<Rect>) -> bool {
+    area.is_none_or(|area| area.contains(pc.path.bounding_box().center()))
+}
+
+/// `next`, the letters in the other ink of one more image, to put after `others`, those of the images before
+/// it. When these and the `first` pieces in the first ink are more than [`MAX_PIECES`], the letters around the
+/// `area` ([`in_area`]) go from both, so that they take no slot from one in it. `places` is as [`add`] takes it.
+/// Returns the remaining letters from `next` and whether any letters were removed.
+pub(super) fn with_room(
+    mut next: Vec<Piece>,
+    first: usize,
+    others: &mut Vec<Piece>,
+    places: &mut [(usize, usize)],
+    area: Option<Rect>,
+) -> (Vec<Piece>, bool) {
+    let total = others.len() + next.len();
+    if area.is_none() || first + total <= MAX_PIECES {
+        return (next, false);
+    }
+    next.retain(|pc| is_centered_in(pc, area));
+    let mut letters = std::mem::take(others).into_iter();
+    for (_, count) in places {
+        let before = others.len();
+        others.extend(letters.by_ref().take(*count).filter(|pc| is_centered_in(pc, area)));
+        *count = others.len() - before;
+    }
+    let removed = others.len() + next.len() < total;
+    (next, removed)
+}
+
 /// The first `room` of `others`, letters in the other ink, and whether that leaves some out. The letters
 /// kept of a group that loses some are painted with the color of their own pixels.
 pub(super) fn first_of(mut others: Vec<Piece>, room: usize) -> (Vec<Piece>, bool) {
@@ -353,6 +404,31 @@ pub(super) fn first_of(mut others: Vec<Piece>, room: usize) -> (Vec<Piece>, bool
         }
     }
     (others, true)
+}
+
+/// Gives the pieces centered in the area first claim on the room, keeping the selected pieces in
+/// their input order. An empty source map means the retained pieces use their original numbers.
+fn first_for_read(mut others: Vec<Piece>, room: usize, area: Option<Rect>) -> (Vec<Piece>, Vec<usize>, bool) {
+    if area.is_none() || others.len() <= room {
+        let (others, cut) = first_of(others, room);
+        return (others, vec![], cut);
+    }
+
+    let mut inside = others.iter().filter(|pc| is_centered_in(pc, area)).count().min(room);
+    let mut context = room - inside;
+    let mut from = Vec::with_capacity(room);
+    let mut i = 0;
+    others.retain(|pc| {
+        let slots = if is_centered_in(pc, area) { &mut inside } else { &mut context };
+        let keep = *slots > 0;
+        if keep {
+            *slots -= 1;
+            from.push(i);
+        }
+        i += 1;
+        keep
+    });
+    (others, from, true)
 }
 
 /// Puts the letters in the other ink, `others`, into `pieces`, their ids from `next` on. `places` holds,
@@ -398,15 +474,17 @@ impl Near {
 
     /// Reuses an admitted key or takes a slot for a new one.
     pub(super) fn admit(&mut self, key: NearKey) -> bool {
-        if self.admitted.contains(&key) {
-            return true;
+        self.slot(key).is_some()
+    }
+
+    /// The slot of an admitted key, or a new one for another key. `None` when none is left.
+    fn slot(&mut self, key: NearKey) -> Option<usize> {
+        if let Some(slot) = self.admitted.iter().position(|admitted| *admitted == key) {
+            return Some(slot);
         }
-        if self.keys == 0 {
-            return false;
-        }
-        self.keys -= 1;
+        self.keys = self.keys.checked_sub(1)?;
         self.admitted.push(key);
-        true
+        Some(self.admitted.len() - 1)
     }
 }
 
@@ -453,17 +531,34 @@ pub(super) struct OtherInk {
 /// Reads the letters `others` in the other ink, matched with the fonts `faces` gives, [`MAX_FACES`]
 /// at a time, and with those of the letters beside them, and cut where they touch. The comparisons and
 /// the cuts come out of what the first ink left of the command's limits, `near` and `cuts`.
-pub(super) fn read(
+pub(super) fn read(s: &Search, others: Vec<Piece>, near: Near, cuts: touching::Room, faces: impl FnOnce() -> Vec<Arc<FontFace>>) -> Result<OtherInk> {
+    read_in(s, others, near, cuts, faces, matched)
+}
+
+/// [`read`] for a list of fonts: each letter is compared with every font, also past the ones that match it.
+pub(super) fn read_for_list(
+    s: &Search,
+    others: Vec<Piece>,
+    near: Near,
+    cuts: touching::Room,
+    faces: impl FnOnce() -> Vec<Arc<FontFace>>,
+) -> Result<OtherInk> {
+    read_in(s, others, near, cuts, faces, matched_in_all)
+}
+
+/// [`read`], the letters matched whole as `matched` does.
+fn read_in(
     s: &Search,
     others: Vec<Piece>,
     mut near: Near,
     cuts: touching::Room,
     faces: impl FnOnce() -> Vec<Arc<FontFace>>,
+    matched: impl FnOnce(&Search, &[Piece], &mut Near, &[Arc<FontFace>]) -> Result<Matched>,
 ) -> Result<OtherInk> {
     #[cfg(test)]
     super::reading_starts();
     let (all, mut cuts) = (others.len(), cuts);
-    let (others, cut) = first_of(others, cuts.take(all));
+    let (others, source, cut) = first_for_read(others, cuts.take(all), s.area);
     if others.is_empty() {
         return Ok(OtherInk { limited: cut, ..OtherInk::default() });
     }
@@ -493,12 +588,18 @@ pub(super) fn read(
     let search = touching::Search { db: s.db, d: s.d, pieces: &others, fitted: &fitted, script: s.script, tolerance: s.tolerance };
     let (apart, cut) = touching::read_with_near(&search, &mut cuts, Some(&mut near), || faces)?;
     limited |= cut;
-    let separated = touching::separated(others, apart, s.area);
+    let parts_in_area: Vec<bool> = others.iter().map(|pc| is_centered_in(pc, s.area)).collect();
+    // Letters outside the area stay until [`settled`] has judged their group by them.
+    let separated = touching::separated(others, apart, None);
     // The letters cut from a part keep the glyphs of one font for the type, and of every font for the list.
     let (from, every) = (separated.from.clone(), separated.matches.clone());
     let (pieces, split_letters) = separated.renumbered(&mut found, &mut rescued);
     let votes = if votes.is_empty() { face_votes(&found) } else { votes };
-    let (kept, hidden) = settled(s, &pieces, &found)?;
+    // A letter is listed when its middle and that of the part it was cut from lie in the area. The letters
+    // around those only tell whether the group is lettering ([`in_area`]).
+    let listed: Vec<bool> =
+        pieces.iter().zip(&from).map(|(pc, from)| is_centered_in(pc, s.area) && parts_in_area.get(*from) == Some(&true)).collect();
+    let (kept, hidden) = settled(s, &pieces, &found, &listed)?;
     // The indexes hold the comparisons kept back for them.
     let left = indexes.iter().map(RetypeIndex::near_work_left).fold(near.work, u64::saturating_add);
     let used = given.saturating_sub(left);
@@ -506,7 +607,7 @@ pub(super) fn read(
     // A group starts a line, and so does the letter after one that is left out.
     let (mut last, mut barrier) = (None, true);
     for (i, ((((mut pc, from), every), parts), kept)) in pieces.into_iter().zip(from).zip(every).zip(found).zip(kept).enumerate() {
-        if !kept {
+        if !kept || listed.get(i) != Some(&true) {
             barrier = true;
             continue;
         }
@@ -517,7 +618,7 @@ pub(super) fn read(
             out.rescued.insert(out.pieces.len());
         }
         out.pieces.push(pc);
-        out.from.push(from);
+        out.from.push(source.get(from).copied().unwrap_or(from));
         out.matches.push(every.or_else(|| parts.first().cloned()));
         out.found.push(parts);
     }
@@ -534,16 +635,7 @@ type Matched = (Vec<RetypeIndex>, Vec<Vec<Vec<GlyphMatch>>>, Vec<NearKey>, u64, 
 /// them have none of.
 fn matched(s: &Search, others: &[Piece], near: &mut Near, faces: &[Arc<FontFace>]) -> Result<Matched> {
     let keys = others.iter().filter_map(|pc| shape_key(&pc.path)).collect();
-    let (mut near_keys, mut limited) = (vec![], false);
-    if s.tolerance > 0.0 {
-        for key in others.iter().filter_map(|pc| near_key(&pc.path)) {
-            let admitted = near.admit(key);
-            limited |= !admitted;
-            if admitted && !near_keys.contains(&key) {
-                near_keys.push(key);
-            }
-        }
-    }
+    let (near_keys, mut limited) = admitted_keys(s, others, near);
     let sets = faces.chunks(MAX_FACES);
     let share = near.work / (sets.len() as u64 + 1);
     let tolerance = if near_keys.is_empty() { 0.0 } else { s.tolerance };
@@ -577,6 +669,52 @@ fn matched(s: &Search, others: &[Piece], near: &mut Near, faces: &[Arc<FontFace>
     near.work -= share * indexes.len() as u64;
     limited |= tolerance > 0.0 && indexes.iter().any(RetypeIndex::near_work_is_spent);
     Ok((indexes, found, near_keys, share, limited))
+}
+
+/// The near keys of `others` that take a slot of `near`, and whether some find none.
+fn admitted_keys(s: &Search, others: &[Piece], near: &mut Near) -> (Vec<NearKey>, bool) {
+    let (mut keys, mut slots, mut limited) = (vec![], HashSet::new(), false);
+    if s.tolerance > 0.0 {
+        for key in others.iter().filter_map(|pc| near_key(&pc.path)) {
+            match near.slot(key) {
+                Some(slot) if slots.insert(slot) => keys.push(key),
+                Some(_) => {}
+                None => limited = true,
+            }
+        }
+    }
+    (keys, limited)
+}
+
+/// [`matched`] with the glyphs of every font of `faces` for each letter, the closest first ([`sort_near`]).
+/// The one index given back is of the first fonts.
+fn matched_in_all(s: &Search, others: &[Piece], near: &mut Near, faces: &[Arc<FontFace>]) -> Result<Matched> {
+    let keys = others.iter().filter_map(|pc| shape_key(&pc.path)).collect();
+    let (near_keys, mut limited) = admitted_keys(s, others, near);
+    let sets = faces.chunks(MAX_FACES);
+    let share = near.work / (sets.len() as u64 + 1);
+    let tolerance = if near_keys.is_empty() { 0.0 } else { s.tolerance };
+    let mut indexes: Vec<RetypeIndex> = vec![];
+    let mut every: Vec<Vec<GlyphMatch>> = vec![vec![]; others.len()];
+    for faces in sets {
+        let index = RetypeIndex::build_near_in(s.db, faces.iter().cloned(), &keys, &near_keys, s.script).with_near_work(share);
+        for (pc, matches) in others.iter().zip(&mut every) {
+            vectorcraft_doc::cancel::check()?;
+            matches.extend(candidates(&[&index], &pc.path, tolerance));
+        }
+        limited |= tolerance > 0.0 && index.near_work_is_spent();
+        if indexes.is_empty() {
+            near.work -= share;
+            indexes.push(index);
+        } else {
+            near.work -= share - index.near_work_left();
+        }
+    }
+    let parts = |mut matches: Vec<GlyphMatch>| {
+        sort_near(&mut matches);
+        if matches.is_empty() { vec![] } else { vec![matches] }
+    };
+    Ok((indexes, every.into_iter().map(parts).collect(), near_keys, share, limited))
 }
 
 /// Matches each of `others` again in all of `indexes`: a letter that matched in one set of fonts can take
@@ -647,7 +785,9 @@ type Group = (Option<NodeId>, Option<usize>);
 /// least half of what is left of it matches glyphs, including a letter or digit whose whole path
 /// has multiple contours or bends away from its hull. A dotted i counts here, and a solid counter
 /// on its own does not.
-fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>]) -> Result<(Vec<bool>, HashSet<usize>)> {
+///
+/// `listed` tells which of `others` the result can hold. What lies in any other stays.
+fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>], listed: &[bool]) -> Result<(Vec<bool>, HashSet<usize>)> {
     let is_read = |i: usize| found.get(i).is_some_and(|parts| parts.iter().flatten().any(|m| !is_combining_mark(m.ch)));
     let first_read = |i: usize| s.read.get(i).copied().unwrap_or(false);
     let (first, places) = (Places::new(s.first), Places::new(others));
@@ -686,6 +826,7 @@ fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>]) -> Resu
     for (pc, kept) in others.iter().zip(&mut kept) {
         *kept &= groups.get(&(pc.image, pc.other)).is_some_and(|(all, read, lettering)| *lettering && 2 * read >= *all);
     }
-    let hidden = inside.into_iter().filter(|(_, i)| kept.get(*i) == Some(&true)).map(|(k, _)| k).collect();
+    let is_listed = |i: usize| kept.get(i) == Some(&true) && listed.get(i) == Some(&true);
+    let hidden = inside.into_iter().filter(|(_, i)| is_listed(*i)).map(|(k, _)| k).collect();
     Ok((kept, hidden))
 }

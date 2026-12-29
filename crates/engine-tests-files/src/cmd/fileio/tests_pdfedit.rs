@@ -251,13 +251,23 @@ fn save_as_template_names_its_file_after_the_template_format() {
         let _ = std::fs::create_dir_all(std::path::Path::new(&typed).parent().unwrap());
         let _ = std::fs::remove_file(&typed);
         let _ = std::fs::remove_file(&want);
-        let r = s.execute("file.saveAsTemplate", &json!({"path": typed, "format": format})).unwrap();
+        let mut p = json!({"path": typed});
+        if let Some(format) = format {
+            p["format"] = json!(format);
+        }
+        let r = s.execute("file.saveAsTemplate", &p).unwrap();
         assert_eq!(r["path"], want.as_str(), "{name}: {r}");
         let bytes = std::fs::read(&want).unwrap_or_else(|e| panic!("{name}: {saved} not written: {e}"));
         let ait = saved.ends_with(".ait");
         assert_eq!(bytes.starts_with(b"%PDF"), ait, "{name}");
         assert!(ait || vectorcraft_format::load(&bytes).is_ok_and(|d| d.template), "{name}: a native template");
         assert!(!std::path::Path::new(&typed).exists(), "{name}: nothing written under the typed name");
+    }
+    for format in [json!("svg"), json!("tempalte"), json!(5)] {
+        let p = json!({"format": format});
+        let error = s.execute("file.saveAsTemplate", &p).unwrap_err().to_string();
+        assert!(error.contains("`format`"), "{format}: {error}");
+        assert_eq!(s.replay("file.saveAsTemplate", &p).unwrap()["format"], "template", "{format}");
     }
     for (cmd, p) in [("file.saveAs", json!({"format": "ait"})), ("document.save", json!({"path": tmp(&scratch, "card.ait")}))] {
         let e = s.execute(cmd, &p).unwrap_err().to_string();
