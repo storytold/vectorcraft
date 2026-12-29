@@ -3037,11 +3037,17 @@ fn pathfinder_pieces(
                 return past_budget(lv, members, nodes, taken_in);
             };
             taken_in = true;
+            // The shapes have the opacity of the groups around them, but not their masks, and lose their own blend
+            // mode in one that isolates it ([`within`]).
+            let mut covers = HashMap::new();
+            stack.iter().for_each(|n| crate::trap::add_covers(n, crate::trap::Cover::Opaque, &mut covers));
             let (from, srcs): (Vec<&Node>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
                 .filter_map(|l| {
                     let (path, rule) = geometry(l)?;
-                    Some((l, crate::trap::TrapSource { path, rule, fill: crate::trap::top_fill(&l.appearance) }))
+                    let source = crate::trap::TrapSource::of(path, rule, l, &l.appearance, doc);
+                    let cover = source.cover.max(covers.get(&l.id).copied().unwrap_or_default());
+                    Some((l, crate::trap::TrapSource { cover, ..source }))
                 })
                 .unzip();
             let options = crate::trap::TrapOptions::from_params(&e.params);
@@ -4241,9 +4247,56 @@ pub fn evaluate_container_with_paint_budget(doc: Option<&Document>, n: &Node) ->
 /// [`evaluate_container`] that makes art of the own fills and strokes of `n` that `keep` picks, at
 /// their place in the paint order. A hidden one ([`paints_when_shown`]) makes paths whose one fill or
 /// stroke is hidden: they draw nothing, but count toward the effects budget and the bounds that the
-/// effects measure like the other paths.
+/// effects measure like the other paths. A live object in `n` that the generation budget refuses stays
+/// live and draws without the effects around it ([`put_back_refused`]), except in art of which the shapes
+/// alone are taken: an operand or part of a clipping path.
 pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<Node> {
-    evaluate_container_carrying(doc, n, None, keep, false).map(|(art, _)| art)
+    let refusals = generation_refusals();
+    let (mut art, _) = evaluate_container_carrying(doc, n, None, keep, false)?;
+    let shapes_only = OPERAND_ART.get() || IN_REGION.get() || crate::reshape::PathShapes::on();
+    if generation_refusals() != refusals
+        && !shapes_only
+        && let Some(whole) = put_back_refused(n, &art)
+    {
+        art = whole;
+        crate::reshape::note_unexpanded_live_art();
+    }
+    Some(art)
+}
+
+/// `art`, what evaluation makes of group or layer `n`, with the live objects of `n` back in place of the
+/// empty groups that live evaluation makes of those it refuses, at any depth of its groups and layers.
+/// Those in a clipping path, the operands of a Pathfinder effect and the objects that a Transform effect
+/// copies are left out: each copy of a live object would be evaluated with a budget of its own. So are
+/// members of one group that share an id, which the art does not tell apart. `None` when nothing is put
+/// back.
+fn put_back_refused(n: &Node, art: &Node) -> Option<Node> {
+    if !is_container(n) || has_pathfinder(n) || crate::reshape::geometry_makes_copies(&n.appearance.effects) {
+        return None;
+    }
+    let clip = n.clipping_path_index();
+    let mut sources: HashMap<NodeId, Option<&Arc<Node>>> = HashMap::new();
+    for (_, c) in n.children()?.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
+        sources.entry(c.id).and_modify(|other| *other = None).or_insert(Some(c));
+    }
+    let mut out: Option<Node> = None;
+    for (i, c) in art.children()?.iter().enumerate().filter(|(_, c)| is_container(c)) {
+        let member = match sources.get(&c.id).copied().flatten() {
+            Some(source) if vectorcraft_doc::live::is_live(source) => {
+                c.children().is_some_and(|members| members.is_empty()).then(|| Arc::clone(source))
+            }
+            Some(source) => put_back_refused(source, c).map(Arc::new),
+            // The clip group of painted type has the id of the group that holds it and the strokes.
+            None if c.id == n.id && c.clips() => put_back_refused(n, c).map(Arc::new),
+            None => None,
+        };
+        if let Some(member) = member
+            && let Some(slot) = out.get_or_insert_with(|| art.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = member;
+        }
+    }
+    out
 }
 
 /// `solids`, the art that a 3D effect of an object builds, after the geometry effects listed after

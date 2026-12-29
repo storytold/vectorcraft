@@ -502,6 +502,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus; the View menu and the shortcuts still change snapping.",
     ),
     (
+        "showStatusBarTimings",
+        "The status bar shows how long the last canvas render and the last interface frame took, and the frame rate, when it has room for them. You can also turn this on or off in the menu you get by right-clicking an empty part of the status bar.",
+    ),
+    (
         "hidePropertiesSnapOptions",
         "The Properties panel leaves out the Snap Options section it shows with nothing selected; the View menu and the shortcuts still change snapping.",
     ),

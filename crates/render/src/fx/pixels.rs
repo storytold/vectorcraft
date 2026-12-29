@@ -2241,16 +2241,18 @@ impl Renderer {
             });
             let reach = bounds.into_iter().chain(art.as_ref().map(|a| a.bounds)).fold(ib.inflate(outset, outset), |acc, b| acc.union(b));
             let brushed = art.as_ref().and_then(|a| a.outline.as_ref());
+            let loose = brushed.is_some_and(|(_, loose)| *loose);
+            let repeats = self.brush_repeats(art.is_some(), loose, &rfx);
             let content = Content {
                 node: n,
                 owner: None,
-                instance: None,
+                instance: repeats,
                 cache: Some((j + 1) * super::renderer::ITEM_SLOTS),
                 reach,
                 object: reach,
                 outline: brushed.map(|(g, _)| (&**g, FillRule::NonZero)).or(outline.as_ref().map(|g| (g, orule))),
                 letters: None,
-                loose: brushed.is_some_and(|(_, loose)| *loose),
+                loose,
                 bounds,
                 kept: None,
                 split: None,
@@ -2259,7 +2261,7 @@ impl Renderer {
                 blend: crate::renderer::coverage_item(f, item).blend(),
                 part: StackPart::default(),
             };
-            self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None, counts));
+            self.raster_fx_repeating(ctx, f, &content, &rfx, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None, counts));
             ctx.set_transform(Affine::IDENTITY);
             if last {
                 break;
