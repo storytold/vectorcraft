@@ -48,7 +48,8 @@ const PREVIEW_LABEL: &str = "Blend Options";
 const MAKE_LABEL: &str = "Make Blend";
 
 /// Spacing modes: (value, label).
-pub(crate) const SPACING: [(&str, &str); 3] = [("smooth", "Smooth Color"), ("steps", "Specified Steps"), ("distance", "Specified Distance")];
+pub(crate) const SPACING: [(&str, &str); 3] =
+    [("smooth", tl_later!("Smooth Color")), ("steps", tl_later!("Specified Steps")), ("distance", tl_later!("Specified Distance"))];
 
 pub(crate) struct Open {
     opening: Arc<()>,

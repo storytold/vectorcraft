@@ -484,6 +484,11 @@ is active (its chip or text field was clicked or focused last), these actions an
 panel set the field without painting the art. The field accepts solid color swatches and None. Choosing a gradient
 or pattern swatch leaves the field as it is and shows a status message. The first Escape turns off an armed eyedropper,
 and the next Escape ends the active field.
+You can drag a color chip onto art, onto a Find or Replace color, or to another place in the Swatches panel. Dropping
+it on the canvas where there is no art places a rectangle filled with the swatch. The None chip takes the paint off
+the art it is dropped on and sets a Find or Replace color to None. The Swatches panel and the canvas where there is no
+art do not accept the None chip. A Find or Replace color takes a solid color or None dragged from any panel, whether
+or not the color is active, and records no undo step.
 
 The Fonts panel (`window.panel {panel: "fonts"}`, desktop only) has a Browse tab that searches the font list on this
 computer. The list starts as the one that ships with the app and reflects updates and sources added in Font Sources.
@@ -1135,7 +1140,15 @@ running. It also returns an error under automation roots because the font store 
 `ui.missingFontsDialog {folder?}` opens the dialog for the active document, searching `folder` when given.
 `ui.findFontsInFolder {folder?}` (Find in Folder… in Type › Find Font…, shown when the document misses fonts) asks for a
 folder, then opens the dialog searching it. The web shows a status line instead of the dialog, and both commands are
-disabled there.
+disabled there. The line is updated, or goes away, when fonts arrive while it shows.
+
+Added Fonts (web only): `type.addedFonts` opens the `addedFonts` dialog, which lists the font files the browser keeps
+from Type › Add Font Files…. Fields: `selected` (the `id` of a listed font, or null) and, read only, `fonts` (`[{id,
+name, size}]`, `size` in bytes), `state` (`reading`, `ready` or `failed`) and `error` (why the list could not be read,
+else null). Its Remove and Remove All buttons remove the selected font or all of them from the
+browser; they stay in use until the page reloads. `type.addedFonts` with `{"remove": "<id>"}` or `{"remove": "all"}` does
+the same without the dialog and returns `{background: true, status}`. Follow the status line (`ui.inspect` → `ui.status`)
+for success or failure. The dialog's `fonts` field shows the refreshed list. Opening the dialog returns null.
 
 Text Import Options: placing a `.txt` file through the app (`file.place` with a file and no `text` options, the Place
 dialog, a drop) opens the `textImport` dialog (fields `platform`: `windows`/`mac`, `characterSet`: a `text.characterSet` value,
