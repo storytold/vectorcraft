@@ -1150,7 +1150,7 @@ fn a_baked_live_object_is_evaluated_before_the_effects_of_its_contents() {
     let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 60.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
     let points = [(30.0, 40.0), (50.0, 30.0), (30.0, 60.0), (44.0, 60.0)].map(Point::from).to_vec();
     let mesh = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
-    let circle = EnvelopeKind::TopObject { path: shapes::ellipse(Rect::new(25.0, 35.0, 60.0, 70.0)), corners: None };
+    let circle = EnvelopeKind::TopObject { path: shapes::ellipse(Rect::new(25.0, 35.0, 60.0, 70.0)), corners: None, axes: None };
 
     let mut cases = vec![];
     for (kind_name, kind) in [("warp", warp), ("mesh", mesh), ("top object", circle)] {
