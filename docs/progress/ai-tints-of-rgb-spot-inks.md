@@ -4,7 +4,7 @@ A CMYK `.ai` file can hold spot inks defined in RGB, with CMYK values beside the
 
 The document keeps the ink's RGB color with its swatch, so a tint made after opening is mixed from it too: in the Color panel, Swatch Options, the Gradient panel, a merged, renamed or copied swatch, and art pasted into another CMYK document or placed there from an embedded file. The RGB color no longer counts once the swatch gets another color, is no longer a spot color or is in an RGB document.
 
-The editing data of a saved `.ai` file now holds the RGB values of an ink whose tints are mixed from them, so the tints open again as they were. A gradient mesh whose points hold CMYK tints of such an ink is written there as its drawn look, with a warning, as its points would open in the RGB tints.
+The editing data of a saved `.ai` file now holds the RGB values of an ink whose tints are mixed from them, so the tints open again as they were. A gradient mesh whose points hold both CMYK and RGB tints of such an ink is written there as its drawn look, with a warning.
 
 The CMYK values that an `.ai` file writes beside a tint are the tint's own, not the ink's. They were read as the ink's and then scaled again, which made a flat tint far too light, and could give the swatch the tint's color.
 
