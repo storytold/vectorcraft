@@ -14855,9 +14855,12 @@ effects in the art of symbol instances outside these objects may make another 4,
 opacity masks and pattern tiles prepared after that, each have limits of their own of the same size. A mask that several
 objects share counts for each of them. An object that does not fit, such as a
 symbol instance, an envelope, a blend, a repeat or a group with effects, is written without the effects and copies that
-it and the objects in it have, and so are the later objects whose copies count toward the same limit. The steps of a
+it and the objects in it have, and so are the later objects whose copies count toward the same limit. The clipping
+paths in it then clip without the copies too, and so do those in symbols that are drawn inline in type. The steps of a
 blend can differ from the canvas. An HP-GL plot instead leaves out a blend, an envelope, a repeat, an Intertwine group or a
-placed document whose art does not fit, its own objects included, and the later ones too. The reply has a warning for each of these. A distorted Repeater that does not fit is written without the distortion and without
+placed document whose art does not fit, its own objects included, and the later ones too. The reply has a warning for each of these. The images that Transform effects place of
+rasterized objects may add another 4,000,000 objects; an object whose placements do not fit is written as one image that
+holds its copies, or one for each ink when it has spot inks. A distorted Repeater that does not fit is written without the distortion and without
 geometry effects or color adjustments of its own, and the reply's `warnings`
 says so. The limit also counts the distorted Repeaters in a group, layer or live object with a geometry effect, and those
 in a compound shape or in a group or layer with a Pathfinder effect. When they do not fit, that group, layer or live
@@ -15658,7 +15661,8 @@ of the raster limit.
 The effects of one Expand Appearance make at most 4,000,000 objects in all. Copies and the paths they become count,
 including the subpaths of compound paths. Brush art, Vector Bevel facets, Vector Halftone dots, 3D faces, Crop Marks,
 and the art of a recolored symbol instance also count. Images of raster effects and the groups around them have the
-separate limits above and do not count toward this limit. An object whose effects would go past that stays as it is,
+separate limits above and do not count toward this limit, but the copies that Transform effects place of such an image
+do, without the first. An object whose effects would go past that stays as it is,
 as one with a geometry effect that can't be applied in full does, with the same warning or error.
 `object.expand` keeps to this limit too when it expands effects. The blend steps it makes have a limit of 4,000,000
 objects of their own. The effects of a path whose strokes it outlines, or whose gradient or pattern fill it expands,

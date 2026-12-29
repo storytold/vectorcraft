@@ -19,6 +19,7 @@
 //! the caller).
 
 mod copies;
+mod left_clips;
 mod made;
 pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
@@ -1242,6 +1243,7 @@ pub(crate) fn charged_to_repeaters(
     }
     let baked = baked.ok_or(RepeaterRefused).and(attempt);
     if baked.is_err() {
+        left_clips::note_left();
         crate::note_incomplete_effect();
     }
     baked
@@ -1434,6 +1436,9 @@ fn with_repeaters_charged(
     let art = vectorcraft_doc::live::with_distorted_repeater_work(&mut left, undrawn, in_blend, evaluate);
     if !matches!(art, Some(None)) {
         REPEATER_LEFT.with(|c| c.set(Some(left)));
+    }
+    if art.is_none() {
+        left_clips::note_left();
     }
     art.ok_or(RepeaterRefused)
 }
@@ -1746,6 +1751,7 @@ fn draws_within_depth(d: &Document, baked: &Node) -> bool {
 
 /// Counts one more instance, or a blend whose steps draw too deep, in [`LEFT_OUT`].
 fn note_left_out() {
+    left_clips::note_left();
     LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
 }
 
@@ -3038,6 +3044,7 @@ fn bake_kept_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
     if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_)) {
         let drawn = drawn_objects(d, &m);
         if drawn > made::limit() && drawn > drawn_objects(d, n) {
+            left_clips::note_left();
             crate::note_incomplete_effect();
             count_left_out_art();
             return None;
@@ -5015,6 +5022,15 @@ pub fn bake_art_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) ->
     left.spend(|| bake_art(doc, n))
 }
 
+/// Bakes art for export and drops live copies from its clipping paths after a refusal.
+pub fn bake_art_for_export_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) -> Option<Node> {
+    let (baked, refused) = left_clips::noting_left(|| bake_art_within(doc, n, left));
+    if refused && let Some(cleaned) = left_clips::drop_art_clip_copies(baked.as_ref().unwrap_or(n)) {
+        return Some(cleaned);
+    }
+    baked
+}
+
 /// [`bake_document_leaving_files`] for one of many documents that share the limits on what baking makes,
 /// as [`bake_art_within`] does for art.
 pub fn bake_document_leaving_files_within(doc: &Document, left: &mut ArtAllowance) -> Option<Document> {
@@ -5151,8 +5167,26 @@ type LayersOf<'a> = &'a dyn Fn(&Node) -> WrittenLayers;
 /// [`bake`] with the `faces` of [`bake_isolated_document`], and with [`Placing::layers`] by top-level
 /// layer. `files`: whether the export draws opacity masks, when the art of the placed files is baked
 /// too ([`PlacedFiles::of`]), as an export that writes the same in every layer does. `incomplete` gets
-/// a value for each object that `faces` has one for ([`incomplete_in_isolated_document`]).
+/// a value for each object that `faces` has one for ([`incomplete_in_isolated_document`]). When a limit
+/// leaves art as it is, its clipping paths lose the effects that make copies
+/// ([`left_clips::drop_clip_copies`]).
 fn bake_with(
+    doc: &Document,
+    placing: Option<(bool, u64, LayersOf<'_>)>,
+    files: Option<bool>,
+    faces: &[bool],
+    incomplete: Option<&mut Vec<bool>>,
+) -> Option<Document> {
+    let (baked, left) = left_clips::noting_left(|| bake_all(doc, placing, files, faces, incomplete));
+    let mut baked = baked?;
+    if left {
+        left_clips::drop_clip_copies(&mut baked, placing.is_some());
+    }
+    Some(baked)
+}
+
+/// [`bake_with`] with the art that the limits leave as it is.
+fn bake_all(
     doc: &Document,
     placing: Option<(bool, u64, LayersOf<'_>)>,
     files: Option<bool>,
