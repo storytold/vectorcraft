@@ -226,6 +226,14 @@ impl FollowedLinks {
         &self.objects
     }
 
+    /// Leaves out these objects so the next look sees their changes again.
+    pub fn leave_out(&mut self, objects: &BTreeSet<u64>) {
+        self.objects.retain(|id| !objects.contains(id));
+        for ids in self.leads.values_mut() {
+            ids.retain(|id| !objects.contains(id));
+        }
+    }
+
     /// Whether the link of object `id` leads to `place`, which is there.
     fn leads(&self, place: &WatchedPlace, id: u64) -> bool {
         self.there.contains(place) && self.leads.get(&place.main).is_some_and(|objects| objects.contains(&id))
@@ -242,13 +250,6 @@ impl ChangedLinks {
     /// The params of the `links.update` that reads the files.
     pub fn params(&self) -> Value {
         json!({ "ids": self.ids() })
-    }
-
-    /// Whether `read`, which another `links.update` uses, is for one of these objects too.
-    pub fn shares_objects(&self, read: &crate::cmd::links::UpdateRead) -> bool {
-        let Some(links) = read.links() else { return true };
-        let ids: HashSet<u64> = links.ids().collect();
-        self.changed.iter().flat_map(|change| &change.ids).any(|id| ids.contains(id))
     }
 
     /// Whether this only tries files again that the last update could not read, without anyone asking for it.

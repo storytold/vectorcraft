@@ -223,9 +223,9 @@ pub struct Pending {
     /// The linked files changed on disk that it reads again ([`update_changed`]).
     #[cfg(not(target_arch = "wasm32"))]
     changed: Option<ChangedLinks>,
-    /// Whether an Update Link of one of its objects was done since. What it reads can be older then.
+    /// The objects that an Update Link updated since its read started. What it reads for them can be older.
     #[cfg(not(target_arch = "wasm32"))]
-    superseded: bool,
+    superseded: BTreeSet<u64>,
     /// Whether it only tries linked files again that could not be read in the last look either. The status bar
     /// does not show it: the watch does so in every look.
     quiet: bool,
@@ -419,12 +419,12 @@ impl Placing {
         self.pending.is_empty() && self.updates.is_empty()
     }
 
-    /// Notes the updates of changed linked files in document `doc` that `read`, which Update Link uses now, is newer
-    /// than.
+    /// Has the updates of changed linked files in document `doc` leave out the objects of `read`, which Update Link
+    /// updates now.
     #[cfg(not(target_arch = "wasm32"))]
     fn supersede_updates(&mut self, doc: u64, read: &UpdateRead) {
         for older in self.updates.iter_mut().filter(|older| older.doc == doc) {
-            older.superseded |= older.changed.as_ref().is_some_and(|changed| changed.shares_objects(read));
+            older.superseded.extend(read.read_objects());
         }
     }
 }
@@ -834,10 +834,10 @@ fn report_changed(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Value>
 
 /// Updates the objects of `changed` with their files, which `p` read ([`update_changed`]). A document that is
 /// not in front, or was closed, is left as it is: a look at it sees the changes again. So does a look at one
-/// whose links or color settings the files were not read for, as after Save As, and at one where Update Link read
-/// a file for the same objects meanwhile ([`Pending::superseded`]). If Update Links no longer
+/// whose links or color settings the files were not read for, as after Save As. If Update Links no longer
 /// calls for an automatic update, the next look acts on the changes under the new setting. File → Revert
-/// drops what was read.
+/// drops what was read. Objects that an Update Link updated meanwhile stay as they are, and the next
+/// look sees their change again.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_changed(app: &mut VectorcraftApp, p: &Pending, mut changed: ChangedLinks, r: Result<Read, String>) {
     if app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts != p.reverts) {
@@ -845,16 +845,18 @@ fn finish_changed(app: &mut VectorcraftApp, p: &Pending, mut changed: ChangedLin
         return;
     }
     let front = app.session.active().filter(|st| st.uid == p.doc);
-    if p.superseded
-        || !app.session.should_read_changed_links(&changed)
-        || front.is_none_or(|st| matches!(&r, Ok(Read::Changed(read, _)) if read.again(st).is_some()))
-    {
+    let outdated = |st: &vectorcraft_engine::DocState| matches!(&r, Ok(Read::Changed(read, _)) if read.again_except(st, &p.superseded).is_some());
+    if !app.session.should_read_changed_links(&changed) || front.is_none_or(outdated) {
         app.session.look_again(&changed);
         return;
     }
     match r {
-        Ok(Read::Changed(read, followed)) => {
+        Ok(Read::Changed(read, mut followed)) => {
             let lost = read.links().map_or_else(BTreeSet::new, |links| app.session.links_lost(links));
+            if !p.superseded.is_disjoint(followed.objects()) {
+                app.session.look_again(&changed);
+                followed.leave_out(&p.superseded);
+            }
             app.session.hand_in_update(Some(*read));
             let r = app.session.update_changed_links(changed, &followed, &lost);
             app.session.hand_in_update(None);
@@ -1023,7 +1025,7 @@ fn new_read(
         #[cfg(not(target_arch = "wasm32"))]
         changed: None,
         #[cfg(not(target_arch = "wasm32"))]
-        superseded: false,
+        superseded: BTreeSet::new(),
         quiet: false,
         links: None,
         converts: false,
@@ -1775,7 +1777,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         #[cfg(not(target_arch = "wasm32"))]
         changed: None,
         #[cfg(not(target_arch = "wasm32"))]
-        superseded: false,
+        superseded: BTreeSet::new(),
         quiet: false,
         links: None,
         converts: false,

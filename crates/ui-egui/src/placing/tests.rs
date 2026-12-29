@@ -755,30 +755,50 @@ fn a_slow_read_of_a_changed_file_holds_up_nothing_the_user_starts() {
     assert!(state(&app) == relinked, "the image keeps the link it was given: {}", app.ui.status);
 }
 
-/// What was read of a changed file does not replace what a later Update Link shows, when the file is by then what
-/// it was before the change.
+/// Waits for the read of the changed linked files and keeps its result back → what lets it arrive.
+fn keep_back(app: &mut VectorcraftApp) -> impl FnOnce() + use<> {
+    let Placing { updates, update_lane, .. } = &mut app.placing;
+    wait_read(&mut updates[0], update_lane);
+    let (arrives, done) = channel();
+    let read = std::mem::replace(&mut updates[0].done, done).recv().unwrap();
+    move || assert!(arrives.send(read).is_ok())
+}
+
+/// What was read of a changed file does not replace what a later Update Link shows, also when the file is by then
+/// what it was before the change. The other files read with it are still updated.
 #[test]
 fn an_update_link_goes_ahead_of_an_older_read_of_a_changed_file() {
     let test = "changed-superseded";
     let (mut app, id) = watching_app(test, "automatically");
     look(&mut app);
-    // The changed file is read, and its result arrives after the Update Link is done.
-    let Placing { updates, update_lane, .. } = &mut app.placing;
-    wait_read(&mut updates[0], update_lane);
-    let (arrives, done) = channel();
-    let read = std::mem::replace(&mut updates[0].done, done).recv().unwrap();
+    let arrive = keep_back(&mut app);
     saved(test, "photo.png", &picture(Png, 20, 10));
     crate::panels::links::update(&mut app, vec![id]);
     placed(&mut app);
     let shown = state(&app);
     assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (20, "Updated 1 image"));
-    assert!(arrives.send(read).is_ok());
+    arrive();
     updated(&mut app);
     assert!(state(&app) == shown, "the older picture is not shown: {}", app.ui.status);
-    look(&mut app);
-    assert!(app.placing.idle(), "the file is what it was before the change");
 
-    // With both ready, the Update Link uses what it read, and the look after it finds nothing older to show.
+    let test = "changed-superseded-one";
+    let (mut app, id) = watching_app(test, "automatically");
+    let second = saved(test, "second.png", &picture(Png, 8, 8));
+    let second = app.run("file.place", json!({"path": second})).unwrap()["ids"][0].as_u64().unwrap();
+    look(&mut app);
+    updated(&mut app);
+    saved(test, "photo.png", &picture(Png, 40, 40));
+    saved(test, "second.png", &picture(Png, 9, 9));
+    look(&mut app);
+    let arrive = keep_back(&mut app);
+    saved(test, "photo.png", &picture(Png, 12, 12));
+    crate::panels::links::update(&mut app, vec![id]);
+    placed(&mut app);
+    arrive();
+    updated(&mut app);
+    assert_eq!([id, second].map(|id| pixel_width(&app, id)), [12, 9]);
+
+    // With both ready, the Update Link uses what it read.
     let (mut app, id) = watching_app("changed-both-ready", "automatically");
     look(&mut app);
     crate::panels::links::update(&mut app, vec![id]);
@@ -788,6 +808,20 @@ fn an_update_link_goes_ahead_of_an_older_read_of_a_changed_file() {
     poll(&mut app);
     assert!(app.placing.idle(), "neither file is read again");
     assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (30, "Updated 1 image"));
+
+    let test = "changed-update-link-read-earlier";
+    let (mut app, id) = watching_app(test, "automatically");
+    crate::panels::links::update(&mut app, vec![id]);
+    wait(&mut app);
+    saved(test, "photo.png", &picture(Png, 40, 40));
+    look(&mut app);
+    let Placing { updates, update_lane, .. } = &mut app.placing;
+    wait_read(&mut updates[0], update_lane);
+    poll(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+    look(&mut app);
+    updated(&mut app);
+    assert_eq!(pixel_width(&app, id), 40);
 }
 
 /// Canceling a Place leaves the changed linked files that are read at the same time, and the image is updated.
