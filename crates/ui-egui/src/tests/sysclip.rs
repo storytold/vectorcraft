@@ -607,6 +607,62 @@ fn a_picture_supplied_when_asked_for_still_pastes() {
     assert!(matches!(pasted(&app)[0].kind, NodeKind::Image(_)), "{:?}", pasted(&app)[0].kind);
 }
 
+/// An invalid paste parameter is refused before the internal clipboard is replaced. The next paste
+/// still takes what the other app copied.
+#[test]
+fn a_refused_paste_leaves_the_internal_clipboard() {
+    let (mut app, board) = app();
+    copy_elsewhere(&board, vec![(PNG, blue_png())]);
+    for cmd in ["edit.paste", "edit.pasteWithoutFormatting"] {
+        for (params, named) in [
+            (json!({"center": [1, 2, 3]}), "`center` must be [x, y]"),
+            (json!({"artboardsAt": "here"}), "`artboardsAt` must be [x, y]"),
+            (json!({"dx": "7"}), "`dx` must be a number"),
+            (json!({"dy": "7"}), "`dy` must be a number"),
+        ] {
+            let error = app.run(cmd, params.clone()).unwrap_err();
+            assert!(error.starts_with(&format!("invalid parameters for `{cmd}`:")), "{cmd} {params}: {error}");
+            assert!(error.contains(named), "{cmd} {params}: {error}");
+            assert!(app.session.clipboard.is_empty(), "{cmd} {params}");
+        }
+    }
+    for cmd in ["edit.paste", "edit.pasteWithoutFormatting", "edit.pasteInFront", "edit.pasteInBack", "edit.pasteInPlace", "edit.pasteOnAllArtboards"]
+    {
+        for (params, named) in [
+            (json!({"swatchConflict": "replace"}), "swatchConflict must be \"merge\" or \"add\""),
+            (json!({"profileMismatch": "replace"}), "`profileMismatch` must be one of"),
+        ] {
+            let error = app.run(cmd, params.clone()).unwrap_err();
+            assert!(error.contains(named), "{cmd} {params}: {error}");
+            assert!(app.session.clipboard.is_empty(), "{cmd} {params}");
+        }
+    }
+    run(&mut app, "edit.paste", json!({}));
+    assert!(matches!(pasted(&app)[0].kind, NodeKind::Image(_)), "{:?}", pasted(&app)[0].kind);
+}
+
+#[test]
+fn a_replayed_paste_accepts_centers_from_saved_steps() {
+    for center in [json!([80, 90, 3]), json!(null)] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(PNG, blue_png())]);
+        app.replay("edit.paste", json!({"center": center})).unwrap();
+        assert!(matches!(pasted(&app)[0].kind, NodeKind::Image(_)));
+    }
+}
+
+/// Without a view to center on, what another app copied is centered on the first artboard.
+#[test]
+fn a_copy_adopted_without_a_view_is_centered_on_the_artboard() {
+    let (mut app, _) = app();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="20"/></svg>"#.to_vec();
+    app.adopt_flavour(&Flavour { mime: SVG, data: svg }, None).unwrap();
+    app.session.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let art = pasted(&app)[0].geometric_bounds().unwrap().center();
+    let artboard = app.session.active().unwrap().doc.artboards[0].rect.center();
+    assert!(art.distance(artboard) < 1e-6, "{art:?} {artboard:?}");
+}
+
 /// A paste whose bitmap is read off the UI thread takes the pixels the clipboard gives as they are:
 /// it encodes them once for the document and decodes nothing, before or after the paste.
 #[test]

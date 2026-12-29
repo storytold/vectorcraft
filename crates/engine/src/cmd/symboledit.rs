@@ -71,6 +71,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     if st.doc.pattern_edit.is_some() {
         return Err(bad(C, "finish editing the pattern first"));
     }
+    let view_center = super::optional_point(p, "viewCenter", C)?;
     let ids = super::ids_param(p, "ids", C)?;
     let given = object_param(p, "id", C)?.map(|i| vec![i]).or_else(|| ids.filter(|v| !v.is_empty()));
     let (name, xf, instance) = match given {
@@ -108,7 +109,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
                     let artboard = p.get("artboard").and_then(Value::as_u64).map_or(0, super::index);
                     let center = match d.artboards.get(artboard).or(d.artboards.first()) {
                         Some(a) => a.rect.center(),
-                        None => super::point_param(p, "viewCenter").unwrap_or(Point::ZERO),
+                        None => view_center.unwrap_or(Point::ZERO),
                     };
                     let at = Point::new(number_or(p, "x", center.x, C)?, number_or(p, "y", center.y, C)?);
                     (name.clone(), place_xf(at, natural_size(d, &name), SymbolRegistration::CENTER), None)

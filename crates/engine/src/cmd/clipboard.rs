@@ -48,7 +48,7 @@ pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
 use super::links::LinkPaths;
-use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, point_param, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, optional_point, str_param};
 use crate::DocState;
 use crate::file_access::ScopeHandle;
 use crate::session::each_text_in;
@@ -1269,7 +1269,7 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the SVG has no drawable objects"));
     }
     clip.read_warnings.clone_from(&warnings);
-    let count = s.load_clipboard(clip, p)?;
+    let count = s.load_clipboard(clip, p, C)?;
     Ok(json!({ "count": count, "warnings": warnings }))
 }
 
