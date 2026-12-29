@@ -324,26 +324,33 @@ fn type_that_a_color_adjustment_makes_outlines_of_gives_the_warning() {
 }
 
 #[test]
-fn outlined_type_gives_the_warning_when_a_pattern_instance_shares_its_id() {
-    let mut doc = one_swatch_document(300.0, 200.0);
-    let plain = label(&mut doc, 20.0, 90.0, "Plain");
-    let leaf = square(&mut doc, Rect::new(5.0, 5.0, 20.0, 20.0), LEAF);
-    doc.symbols.push(Symbol { name: "Label".into(), art: Arc::new(plain), dynamic: false });
-    doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(leaf), dynamic: false });
-    let mut shown = instance(&mut doc, "Label", Affine::IDENTITY);
-    shown.appearance.effects = vec![old_warp()];
-    let mut placed = instance(&mut doc, "Leaf", Affine::IDENTITY);
-    placed.appearance.effects = vec![old_warp()];
-    placed.id = shown.id;
-    put(&mut doc, shown);
-    let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(placed)]);
-    tile.tile = Rect::new(0.0, 0.0, 30.0, 30.0);
-    doc.patterns.push(tile);
-    let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
-    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 50.0)), vec![AppearanceItem::Fill(fill)]);
-    put(&mut doc, n);
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+fn outlined_type_gives_the_warning_when_an_object_in_a_pattern_shares_its_id() {
+    for (warped, tile_object) in [(true, "warped instance"), (false, "plain path")] {
+        let mut doc = one_swatch_document(300.0, 200.0);
+        let plain = label(&mut doc, 20.0, 90.0, "Plain");
+        doc.symbols.push(Symbol { name: "Label".into(), art: Arc::new(plain), dynamic: false });
+        let mut shown = instance(&mut doc, "Label", Affine::IDENTITY);
+        shown.appearance.effects = vec![old_warp()];
+        let leaf = square(&mut doc, Rect::new(5.0, 5.0, 20.0, 20.0), LEAF);
+        let mut placed = if warped {
+            doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(leaf), dynamic: false });
+            let mut placed = instance(&mut doc, "Leaf", Affine::IDENTITY);
+            placed.appearance.effects = vec![old_warp()];
+            placed
+        } else {
+            leaf
+        };
+        placed.id = shown.id;
+        put(&mut doc, shown);
+        let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(placed)]);
+        tile.tile = Rect::new(0.0, 0.0, 30.0, 30.0);
+        doc.patterns.push(tile);
+        let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 50.0)), vec![AppearanceItem::Fill(fill)]);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{tile_object}: {:?}", out.warnings);
+    }
 }
 
 /// An instance in a pattern's tile is measured where its symbol's 9-slice guides put the art, by the box

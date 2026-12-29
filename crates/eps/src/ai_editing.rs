@@ -667,7 +667,7 @@ fn export_held_inner(
         Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
         _ => writer::ExpandedType::new(),
     };
-    let type_outlined = baked.as_ref().is_some_and(|baked| writer::outlines_instance_type(doc, baked, &instances, &expanded_type));
+    let type_outlined = baked.as_ref().is_some_and(|baked| writer::outlines_instance_type(doc, baked, &expanded_type));
     if let Some(b) = &baked {
         let (copied, patterns) = writer::baked_copies_lose_warp(doc, b, &symbol_styled);
         unstyled_warps |= copied;

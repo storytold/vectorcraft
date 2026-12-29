@@ -54,9 +54,9 @@ pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, cop
 }
 
 /// Does baking `doc` make outlines of type in the art of a symbol instance that it expands for the
-/// instance's own effects or perspective? `baked` is what it left, with the type that [`type_back`] put
-/// back, `put_back` that type, and `instances` the ids of the instances ([`super::instance_ids`]).
-pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Document, instances: &HashSet<NodeId>, put_back: &ExpandedType) -> bool {
+/// instance's own effects or perspective? `baked` includes the type that [`type_back`] restores,
+/// and `put_back` tracks that type.
+pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Document, put_back: &ExpandedType) -> bool {
     let mut types = ShownType::new(doc);
     let mut loses_type = |before: &[Arc<Node>], after: &[Arc<Node>], put_back: Option<&ExpandedType>| {
         // Instances with one id in this tree show at least the least of their counts.
@@ -64,7 +64,7 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
         for root in before {
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
                 if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                    && instances.contains(&n.id)
+                    && n.id != NodeId(0)
                     && vectorcraft_effects::needs_bake(n)
                 {
                     let count = types.in_symbol(symbol, 0);
@@ -73,18 +73,17 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
             });
         }
         shown.retain(|_, count| *count > 0);
-        let mut lost = false;
+        // Other expanded symbols can contain unrelated objects with the same id, so keep the largest count per id.
+        let mut retained: HashMap<NodeId, usize> = HashMap::new();
         for root in after.iter().take_while(|_| !shown.is_empty()) {
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
-                if !lost
-                    && !matches!(n.kind, NodeKind::SymbolInstance { .. })
-                    && let Some(count) = shown.get(&n.id)
-                {
-                    lost = types.of(n, put_back.and_then(|types| types.get(&n.id)), 0, false) < *count;
+                if !matches!(n.kind, NodeKind::SymbolInstance { .. }) && shown.contains_key(&n.id) {
+                    let count = types.of(n, put_back.and_then(|types| types.get(&n.id)), 0, false);
+                    retained.entry(n.id).and_modify(|c| *c = count.max(*c)).or_insert(count);
                 }
             });
         }
-        lost
+        shown.into_iter().any(|(id, count)| retained.get(&id).is_some_and(|&kept| kept < count))
     };
     loses_type(&doc.layers, &baked.layers, Some(put_back))
         || doc
