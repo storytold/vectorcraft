@@ -1213,6 +1213,21 @@ fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
     read_meanwhile(p, blob, &read_later(p, blob, false), bytes)
 }
 
+/// `p`'s file for a canvas frame that draws a placed document of its own document exactly, as pattern
+/// tiles and proofing frames do, when only the preview is stored and the bytes are not at hand. A
+/// worker reads the file, and the preview shows until then. `None` outside a canvas frame.
+fn read_linked_later(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
+    use vectorcraft_doc::placed_document::{full_bytes_cached, read_cached_file};
+    if !reads_later() {
+        return None;
+    }
+    // A worker was asked to parse bytes at hand ([`read_placed_at_depth`]).
+    if let Some(bytes) = full_bytes_cached(p, blob) {
+        return read_cached_file(p, &bytes);
+    }
+    read_meanwhile(p, blob, &read_later(p, blob, false), None)
+}
+
 /// What a canvas frame shows of `p`'s file (`blob`) after it asked for the file and `later` was the
 /// answer: the read made here where no worker started, or one made now of `bytes`, those at hand, when
 /// workers read the file too often. `None` shows its preview.
@@ -1610,7 +1625,7 @@ pub(crate) fn read_reshaped_files(symbols: &SymbolBoxes, art: &Node) {
         }
         let live = !matches!(n.kind, NodeKind::PlacedDocument(_)) && vectorcraft_doc::live::is_drawn_live(n);
         if live || crate::fx::has_object_fx(n) || crate::effects::has_pathfinder(n) {
-            found.extend(unread_files(symbols, n, false));
+            found.extend(unread_files(symbols, n, reads_later()));
             continue;
         }
         let mut symbol = |name: &str| {
@@ -1631,7 +1646,11 @@ pub(crate) fn read_reshaped_files(symbols: &SymbolBoxes, art: &Node) {
     for p in found {
         let Some(blob) = doc.images.get(&p.key) else { continue };
         if reads_later() {
-            leave_reshaped_file(&p, blob);
+            if !wants_read(&p, true) && wants_bytes(&p, doc) {
+                leave_file_without_bytes(&p, blob, doc);
+            } else {
+                leave_reshaped_file(&p, blob);
+            }
         } else if FOR_CANVAS.get() && needs_pause(&p) && !pause_over(&nested_key(&p, blob, true)) {
             PAUSED_READS.set(PAUSED_READS.get().wrapping_add(1));
             note_known_unread(&p);
@@ -1668,6 +1687,22 @@ fn leave_reshaped_file(p: &PlacedDocument, blob: &ImageBlob) {
     if read_of_file(p).is_none() {
         note_unread(&p.key, false);
         vectorcraft_doc::placed_document::read_saved_preview(p, blob);
+    }
+}
+
+/// Have a worker read the bytes of `p`'s file (`blob`) for a later canvas frame, when the file is kept
+/// read for another document and `doc` can't show that read ([`wants_bytes`]). This frame makes the
+/// art of effects and live objects of the saved preview.
+fn leave_file_without_bytes(p: &PlacedDocument, blob: &ImageBlob, doc: &Document) {
+    // As a file drawn as it is: one whose bytes can't be read has failed, though it is kept read.
+    let later = read_later(p, blob, false);
+    // Where no worker started, the bytes were read here and are at hand now.
+    if !wants_bytes(p, doc) {
+        return;
+    }
+    note_unread(&p.key, true);
+    if !matches!(later, Later::Unreadable) {
+        STAND_INS.set(STAND_INS.get().wrapping_add(1));
     }
 }
 
@@ -2084,7 +2119,11 @@ impl Renderer {
         let Some(blob) = f.doc.images.get(&p.key) else { return };
         // A draft draws the file exactly, read again when it is no longer kept read, rather than from
         // its bitmap.
-        let read_again = || if f.opts.three_d_draft && depth() == 0 { read_for_draft(p, blob) } else { None };
+        let read_again = || match depth() {
+            0 if f.opts.three_d_draft => read_for_draft(p, blob),
+            0 => read_linked_later(p, blob),
+            _ => None,
+        };
         let e = if let Some(read) = mounted {
             read.clone()
         } else {
